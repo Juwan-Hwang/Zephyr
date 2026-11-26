@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const prism = { rebuild: vi.fn(), overrideApplyAll: vi.fn() };
 const memory = { restoreProxySelectionResult: vi.fn(), waitForMihomoReady: vi.fn() };
-const proxies = { startSmartAutoTest: vi.fn(), syncCoreConfig: vi.fn() };
+const proxies = { startSmartAutoTest: vi.fn(), stopSmartAutoTest: vi.fn(), syncCoreConfig: vi.fn() };
 
 vi.mock('../api.js', () => ({ abortLatencyTests: vi.fn(), closeAllConnections: vi.fn(), restartCore: vi.fn(), invoke: vi.fn(), proxySwitchMark: vi.fn(() => 0), settleProxySwitches: vi.fn(async () => true), coreReplacements: vi.fn(() => 0), proxySwitchedSince: vi.fn(() => false) }));
 vi.mock('@zephyr/shared', () => ({ COMMANDS: {} }));
@@ -24,7 +24,7 @@ const { postRestartRecovery } = await import('./lifecycle.js');
 describe('postRestartRecovery result', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        prism.rebuild.mockResolvedValue(undefined);
+        prism.rebuild.mockResolvedValue({ hot_reload_success: true });
         prism.overrideApplyAll.mockResolvedValue([{ success: true }]);
         memory.restoreProxySelectionResult.mockResolvedValue('restored');
         memory.waitForMihomoReady.mockResolvedValue(true);
@@ -33,17 +33,19 @@ describe('postRestartRecovery result', () => {
 
     it('reports no failures when every step completes', async () => {
         await expect(postRestartRecovery('a.yaml')).resolves.toEqual({ failed: 0 });
+        expect(prism.rebuild).toHaveBeenCalledWith(undefined, { withOverrides: true });
+        expect(prism.overrideApplyAll).not.toHaveBeenCalled();
     });
 
-    it('counts override scripts that failed to apply', async () => {
-        prism.overrideApplyAll.mockResolvedValue([{ success: true }, { success: false }, { success: false }]);
-        await expect(postRestartRecovery('a.yaml')).resolves.toEqual({ failed: 2 });
+    it('counts a rejected combined script build and skips selection restoration', async () => {
+        prism.rebuild.mockRejectedValue(new Error('script failed'));
+        await expect(postRestartRecovery('a.yaml')).resolves.toEqual({ failed: 1 });
+        expect(memory.restoreProxySelectionResult).not.toHaveBeenCalled();
     });
 
     it('counts failed steps and still runs the rest', async () => {
-        prism.rebuild.mockRejectedValue(new Error('patch'));
         memory.restoreProxySelectionResult.mockRejectedValue(new Error('select'));
-        await expect(postRestartRecovery('a.yaml')).resolves.toEqual({ failed: 2 });
+        await expect(postRestartRecovery('a.yaml')).resolves.toEqual({ failed: 1 });
         expect(proxies.startSmartAutoTest).toHaveBeenCalled();
     });
 
@@ -58,7 +60,24 @@ describe('postRestartRecovery result', () => {
         prism.rebuild.mockResolvedValue({ hot_reload_success: false });
         await expect(postRestartRecovery('a.yaml')).resolves.toEqual({ failed: 1 });
         prism.rebuild.mockResolvedValue({ hot_reload_success: null });
-        await expect(postRestartRecovery('a.yaml')).resolves.toEqual({ failed: 0 });
+        await expect(postRestartRecovery('a.yaml')).resolves.toEqual({ failed: 1 });
+        expect(memory.restoreProxySelectionResult).not.toHaveBeenCalled();
+    });
+
+    it('keeps an unanswered combined reload unknown for runtime restoration', async () => {
+        const { Bus } = await import('./events.js');
+        prism.rebuild.mockResolvedValue({ hot_reload_success: false, hot_reload_uncertain: true });
+        await expect(postRestartRecovery('a.yaml')).resolves.toEqual({ failed: 1 });
+        expect(memory.restoreProxySelectionResult).not.toHaveBeenCalled();
+        expect(Bus.emit).toHaveBeenCalledWith('config-updated', expect.objectContaining({ reloaded: false, restoreRuntime: true }));
+        expect(proxies.startSmartAutoTest).not.toHaveBeenCalled();
+        expect(proxies.stopSmartAutoTest).toHaveBeenCalledOnce();
+    });
+
+    it('restores the saved node in the running base after an explicit candidate rejection', async () => {
+        prism.rebuild.mockResolvedValue({ hot_reload_success: false, hot_reload_uncertain: false, hot_reload_error: 'Core rejected reload with HTTP 400' });
+        await expect(postRestartRecovery('a.yaml')).resolves.toEqual({ failed: 1 });
+        expect(memory.restoreProxySelectionResult).toHaveBeenCalledExactlyOnceWith('a.yaml');
     });
 
     it('counts a core that did not become ready once, waits once, and still refreshes', async () => {
@@ -77,6 +96,8 @@ describe('postRestartRecovery result', () => {
             data?.waitFor?.(Promise.resolve(true));
         });
         await expect(postRestartRecovery('a.yaml')).resolves.toEqual({ failed: 2 });
+        expect(proxies.startSmartAutoTest).not.toHaveBeenCalled();
+        expect(proxies.stopSmartAutoTest).toHaveBeenCalledOnce();
         Bus.emit.mockReset();
     });
 
@@ -97,9 +118,11 @@ describe('postRestartRecovery result', () => {
         const p = postRestartRecovery('a.yaml').then(() => { done = true; });
         await new Promise((r) => setTimeout(r, 10));
         expect(done).toBe(false);
+        expect(proxies.startSmartAutoTest).not.toHaveBeenCalled();
         finish();
         await p;
         expect(done).toBe(true);
+        expect(proxies.startSmartAutoTest).toHaveBeenCalledWith({ confirmedRuntime: true });
         Bus.emit.mockReset();
     });
 });

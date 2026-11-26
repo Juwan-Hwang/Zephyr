@@ -1,14 +1,142 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-vi.mock('../api.js', () => ({ getConnections: vi.fn(), getProxiesMerged: vi.fn() }));
-vi.mock('./cache.js', () => ({ getProxiesCached: vi.fn() }));
+vi.mock('../api.js', () => ({ getConnections: vi.fn(), getProxiesMerged: vi.fn(), lookupExitIp: vi.fn(), SPECIAL_PROXY_NAMES: new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE']) }));
+vi.mock('./cache.js', () => ({ getProxiesCached: vi.fn(), getSettingsCached: vi.fn(async () => ({})) }));
+vi.mock('./exit-ip.js', () => ({ exitIpFor: vi.fn(async () => null), resetExitIp: vi.fn(), retryFailedExitIp: vi.fn(), onExitIpRefreshed: vi.fn(() => () => {}) }));
+vi.mock('./speed-test.js', () => ({ isSpeedTestBusy: vi.fn(() => false), onSpeedTestChange: vi.fn(() => () => {}) }));
+vi.mock('./node-details.js', () => ({ exitIpSummary: vi.fn(), openNodeDetails: vi.fn(), closeNodeDetails: vi.fn(), adoptNodeDetails: vi.fn(), dropOrphanedNodeDetails: vi.fn() }));
 
-const { splitBytes, resolveLeaf, displayedLeaf, initHomeStats } = await import('./home-stats.js');
+const { splitBytes, resolveLeaf, displayedLeaf, initHomeStats, splitFlag, lastDelay, lowerLatencyNodes } = await import('./home-stats.js');
 const api = await import('../api.js');
 const cache = await import('./cache.js');
+const ip = await import('./exit-ip.js');
+const speedTest = await import('./speed-test.js');
+const details = await import('./node-details.js');
 const { appStore } = await import('./state.js');
+const { Bus, Events } = await import('./events.js');
 
 describe('home stats helpers', () => {
+    beforeEach(async () => {
+        vi.mocked(api.getConnections).mockReset().mockResolvedValue({ connections: [] });
+        vi.mocked(api.getProxiesMerged).mockReset().mockImplementation(async (data) => data);
+        vi.mocked(cache.getProxiesCached).mockReset().mockResolvedValue({});
+        vi.mocked(ip.exitIpFor).mockReset().mockResolvedValue(null);
+        vi.mocked(speedTest.isSpeedTestBusy).mockReset().mockReturnValue(false);
+        appStore.set({ uiGroupName: null, uiPrimaryGroupName: null, observedGroupName: null, observedNodeName: null, currentOutboundMode: 'rule' });
+        // Finish prior/setup store notifications before mounting this test's view.
+        await Promise.resolve();
+    });
+
+    it('clears alternatives immediately when only the effective group changes', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><span id="current-node-name" data-group="HK">HK</span><span id="home-node-name"></span><span id="home-node-sub"></span><div id="home-alts"><div id="home-alts-list"></div></div></div></div>';
+        appStore.set('uiGroupName', 'First');
+        appStore.set('uiPrimaryGroupName', null);
+        vi.mocked(api.getConnections).mockResolvedValue({ connections: [] });
+        vi.mocked(cache.getProxiesCached).mockResolvedValue({
+            First: { all: ['HK', 'JP'], now: 'HK' },
+            HK: { name: 'HK', history: [{ delay: 60 }] },
+            JP: { name: 'JP', history: [{ delay: 20 }] },
+        });
+        const stop = initHomeStats();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.querySelector('.home-alt')?.getAttribute('data-group')).toBe('First');
+            vi.mocked(cache.getProxiesCached).mockRejectedValueOnce(new Error('new group unavailable'));
+            appStore.set('uiGroupName', 'Second');
+            // Store subscribers publish in a microtask, before the new read settles.
+            await Promise.resolve();
+            expect(document.querySelector('.home-alt')).toBeNull();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.querySelector('.home-alt')).toBeNull();
+        } finally {
+            stop();
+            appStore.set('uiGroupName', null);
+            vi.useRealTimers();
+            document.body.innerHTML = '';
+        }
+    });
+
+    it('polls a settled node named Switching and honors the explicit pending marker', async () => {
+        const { t } = await import('../i18n.js');
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><span id="current-node-name"></span><span id="home-node-name"></span><span id="home-node-sub"></span></div></div>';
+        const pill = document.getElementById('current-node-name');
+        const name = t('switching');
+        pill.textContent = name;
+        pill.dataset.group = name;
+        appStore.set('uiGroupName', null);
+        appStore.set('uiPrimaryGroupName', null);
+        vi.mocked(api.getConnections).mockResolvedValue({ connections: [] });
+        vi.mocked(cache.getProxiesCached).mockResolvedValue({ [name]: { name, history: [{ delay: 30 }] } });
+        const stop = initHomeStats();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.querySelector('.home-ms-value')?.textContent).toBe('30 ms');
+            pill.dataset.homeSwitchPending = '1';
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.querySelector('.home-ms-value')?.textContent).toBe('—');
+            delete pill.dataset.homeSwitchPending;
+            await vi.advanceTimersByTimeAsync(2000);
+            expect(document.querySelector('.home-ms-value')?.textContent).toBe('30 ms');
+        } finally { stop(); vi.useRealTimers(); document.body.innerHTML = ''; }
+    });
+
+    it('drops previous-mode latency immediately when the new mode read fails', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><span id="current-node-name" data-group="HK">HK</span><span id="home-node-name"></span><span id="home-node-sub"></span></div></div>';
+        appStore.set('uiGroupName', null);
+        appStore.set('uiPrimaryGroupName', null);
+        appStore.set('currentOutboundMode', 'rule');
+        vi.mocked(api.getConnections).mockResolvedValue({ connections: [] });
+        vi.mocked(cache.getProxiesCached).mockResolvedValue({ HK: { name: 'HK', history: [{ delay: 30 }] } });
+        const stop = initHomeStats();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.querySelector('.home-ms-value')?.textContent).toBe('30 ms');
+            vi.mocked(cache.getProxiesCached).mockRejectedValueOnce(new Error('unavailable'));
+            appStore.set('currentOutboundMode', 'global');
+            await Promise.resolve();
+            expect(document.querySelector('.home-ms-value')?.textContent).toBe('—');
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.querySelector('.home-ms-value')?.textContent).toBe('—');
+        } finally { stop(); appStore.set('currentOutboundMode', 'rule'); vi.useRealTimers(); document.body.innerHTML = ''; }
+    });
+
+    it('does not renew the automatic IP retry after a speed test interrupts it', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><span id="current-node-name" data-group="HK">HK</span><span id="home-node-name"></span><span id="home-node-sub"></span></div></div>';
+        appStore.set('uiGroupName', null);
+        appStore.set('uiPrimaryGroupName', null);
+        vi.mocked(api.getConnections).mockResolvedValue({ connections: [] });
+        vi.mocked(cache.getProxiesCached).mockResolvedValue({ HK: { name: 'HK' } });
+        vi.mocked(speedTest.isSpeedTestBusy).mockReturnValue(false);
+        let finishRetry = (/** @type {any} */ _value) => {};
+        vi.mocked(ip.exitIpFor).mockClear().mockResolvedValueOnce(null)
+            .mockImplementationOnce(() => new Promise((resolve) => { finishRetry = resolve; }));
+        const stop = initHomeStats();
+        try {
+            // The retry deadline starts when the initial lookup returns null.
+            await vi.advanceTimersByTimeAsync(0);
+            expect(ip.exitIpFor).toHaveBeenCalledOnce();
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ip.exitIpFor).toHaveBeenCalledTimes(2);
+            vi.mocked(speedTest.isSpeedTestBusy).mockReturnValue(true);
+            finishRetry(null);
+            await vi.advanceTimersByTimeAsync(0);
+            vi.mocked(speedTest.isSpeedTestBusy).mockReturnValue(false);
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(ip.exitIpFor).toHaveBeenCalledTimes(2);
+        } finally {
+            finishRetry(null);
+            stop();
+            vi.mocked(ip.exitIpFor).mockResolvedValue(null);
+            vi.mocked(speedTest.isSpeedTestBusy).mockReturnValue(false);
+            vi.useRealTimers();
+            document.body.innerHTML = '';
+        }
+    });
+
     it('splits a formatted size into figure and unit', () => {
         expect(splitBytes(0)).toEqual(['0', 'B']);
         expect(splitBytes(1_500_000)).toEqual(['1.50', 'MB']);
@@ -46,7 +174,11 @@ describe('home stats helpers', () => {
         };
         appStore.set('observedGroupName', 'Auto');
         appStore.set('observedNodeName', 'SG');
-        expect(displayedLeaf(proxies, 'Select')?.name).toBe('SG');
+        expect(displayedLeaf(proxies, 'Auto')?.name).toBe('SG');
+        expect(displayedLeaf(proxies, 'Select')?.name).toBe('HK');
+        appStore.set('observedGroupName', 'Manual');
+        expect(displayedLeaf(proxies, 'Auto')?.name).toBe('HK');
+        appStore.set('observedGroupName', 'Auto');
         appStore.set('observedNodeName', 'US');
         expect(displayedLeaf(proxies, 'Select')?.name).toBe('HK');
         appStore.set('observedNodeName', null);
@@ -68,9 +200,30 @@ describe('home stats helpers', () => {
         appStore.set('observedGroupName', null);
     });
 
+    it('uses the selected outer selector observation only for its current nested member', () => {
+        const proxies = {
+            Select: { name: 'Select', type: 'Selector', all: ['Auto'], now: 'Auto' },
+            Auto: { name: 'Auto', type: 'URLTest', all: ['HK', 'SG'], now: 'HK' },
+            Manual: { name: 'Manual', type: 'Selector', all: ['SG'], now: 'SG' },
+            HK: { name: 'HK' }, SG: { name: 'SG' }, US: { name: 'US' },
+        };
+        appStore.set('uiGroupName', 'Select');
+        appStore.set('observedGroupName', 'Select');
+        appStore.set('observedNodeName', 'SG');
+        expect(displayedLeaf(proxies, 'Auto')?.name).toBe('SG');
+        appStore.set('observedGroupName', 'Manual');
+        expect(displayedLeaf(proxies, 'Auto')?.name).toBe('HK');
+        appStore.set('observedGroupName', 'Select');
+        appStore.set('observedNodeName', 'US');
+        expect(displayedLeaf(proxies, 'Auto')?.name).toBe('HK');
+        appStore.set('uiGroupName', null);
+        appStore.set('observedGroupName', null);
+        appStore.set('observedNodeName', null);
+    });
+
     it('reads the proxy map for latency only every fifth poll unless the node changes', async () => {
         vi.useFakeTimers();
-        document.body.innerHTML = '<div data-page="home"><div id="home-stats"></div><span id="current-node-name" data-group="HK">HK</span><span id="home-stat-lat"></span></div>';
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><span id="current-node-name" data-group="HK">HK</span><span id="home-node-name"></span><span id="home-node-sub"></span></div></div>';
         vi.mocked(api.getConnections).mockResolvedValue({ connections: [] });
         vi.mocked(cache.getProxiesCached).mockResolvedValue({ HK: { name: 'HK', history: [{ delay: 30 }] } });
         const stop = initHomeStats();
@@ -93,5 +246,235 @@ describe('home stats helpers', () => {
         stop();
         vi.useRealTimers();
         document.body.innerHTML = '';
+    });
+
+    it('preserves whitespace in the selected proxy-map key', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><span id="current-node-name" data-group=" HK ">HK</span><span id="home-node-name"></span><span id="home-node-sub"></span></div></div>';
+        appStore.set('uiGroupName', 'Select');
+        appStore.set('uiPrimaryGroupName', null);
+        vi.mocked(api.getConnections).mockResolvedValue({ connections: [] });
+        vi.mocked(cache.getProxiesCached).mockResolvedValue({ Select: { all: [' HK '], now: ' HK ' }, ' HK ': { name: ' HK ', history: [{ delay: 40 }] } });
+        const stop = initHomeStats();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.querySelector('.home-ms-value')?.textContent).toBe('40 ms');
+            expect(document.getElementById('home-node-name')?.title).toBe(' HK ');
+        } finally {
+            stop();
+            appStore.set('uiGroupName', null);
+            vi.useRealTimers();
+            document.body.innerHTML = '';
+        }
+    });
+
+    it('keeps IP focus on latency updates and returns it to the trigger when the address disappears', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><button id="home-node-trigger"><span id="current-node-name" data-group="HK">HK</span></button><span id="home-node-name"></span><span id="home-node-sub"></span></div></div>';
+        appStore.set('uiGroupName', null);
+        appStore.set('uiPrimaryGroupName', null);
+        vi.mocked(api.getConnections).mockResolvedValue({ connections: [] });
+        vi.mocked(cache.getProxiesCached).mockResolvedValue({ HK: { name: 'HK', history: [{ delay: 40 }] } });
+        vi.mocked(ip.exitIpFor).mockResolvedValue({ ip: '192.0.2.1', country: 'US', source: 'cloudflare' });
+        vi.mocked(details.exitIpSummary).mockReturnValue({ ip: 'IP 192.0.2.1', place: 'US', title: '' });
+        const stop = initHomeStats();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            const button = /** @type {HTMLButtonElement} */ (document.querySelector('.home-ip-btn'));
+            expect(button).not.toBeNull();
+            button.focus();
+            vi.mocked(cache.getProxiesCached).mockResolvedValue({ HK: { name: 'HK', history: [{ delay: 45 }] } });
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(document.querySelector('.home-ip-btn')).toBe(button);
+            expect(document.activeElement).toBe(button);
+            expect(document.querySelector('.home-ms-value')?.textContent).toBe('45 ms');
+            vi.mocked(ip.exitIpFor).mockResolvedValue(null);
+            vi.mocked(cache.getProxiesCached).mockResolvedValue({ JP: { name: 'JP' } });
+            const pill = /** @type {HTMLElement} */ (document.getElementById('current-node-name'));
+            pill.dataset.group = 'JP';
+            pill.textContent = 'JP';
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.querySelector('.home-ip-btn')).toBeNull();
+            expect(document.activeElement).toBe(document.getElementById('home-node-trigger'));
+        } finally {
+            stop();
+            vi.useRealTimers();
+            vi.mocked(ip.exitIpFor).mockResolvedValue(null);
+            document.body.innerHTML = '';
+        }
+    });
+
+    it.each([false, true])('clears the old node and address when its group no longer has a selection (nested: %s)', async (nested) => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><span id="current-node-name" data-group="HK">HK</span><span id="home-node-name"></span><span id="home-node-sub"></span></div></div>';
+        appStore.set('uiGroupName', 'Select');
+        appStore.set('uiPrimaryGroupName', null);
+        vi.mocked(api.getConnections).mockResolvedValue({ connections: [] });
+        const node = { name: 'HK', history: [{ delay: 40 }] };
+        const selected = nested ? 'Auto' : 'HK';
+        document.getElementById('current-node-name').dataset.group = selected;
+        const initial = { Select: { all: [selected], now: selected }, Auto: { all: ['HK'], now: 'HK', history: [{ delay: 5 }] }, HK: node };
+        vi.mocked(cache.getProxiesCached).mockResolvedValue(initial);
+        vi.mocked(ip.exitIpFor).mockResolvedValue({ ip: '192.0.2.1', country: 'US', source: 'cloudflare' });
+        vi.mocked(details.exitIpSummary).mockReturnValue({ ip: 'IP 192.0.2.1', place: 'US', title: '' });
+        const stop = initHomeStats();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.querySelector('.home-ip-btn')).not.toBeNull();
+            const lookups = vi.mocked(ip.exitIpFor).mock.calls.length;
+            vi.mocked(cache.getProxiesCached).mockResolvedValue(nested
+                ? { ...initial, Auto: { all: ['HK'], now: null, history: [{ delay: 5 }] } }
+                : { ...initial, Select: { all: ['HK'], now: null } });
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(document.getElementById('home-node-name')?.textContent).toBe('—');
+            expect(document.querySelector('.home-ip-btn')).toBeNull();
+            expect(document.querySelector('.home-ms-value')?.textContent).toBe('—');
+            expect(ip.exitIpFor).toHaveBeenCalledTimes(lookups);
+            vi.mocked(cache.getProxiesCached).mockResolvedValue(initial);
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(document.querySelector('.home-ms-value')?.textContent).toBe('40 ms');
+            expect(ip.exitIpFor).toHaveBeenLastCalledWith('HK');
+        } finally {
+            stop();
+            appStore.set('uiGroupName', null);
+            vi.useRealTimers();
+            vi.mocked(ip.exitIpFor).mockResolvedValue(null);
+            document.body.innerHTML = '';
+        }
+    });
+
+    it('clears a cached address while the selected leaf is absent from refreshed proxies', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><span id="current-node-name" data-group="HK">HK</span><span id="home-node-name"></span><span id="home-node-sub"></span></div></div>';
+        appStore.set('uiGroupName', 'Select');
+        vi.mocked(cache.getProxiesCached).mockResolvedValue({ Select: { all: ['HK'], now: 'HK' }, HK: { name: 'HK', history: [{ delay: 40 }] } });
+        vi.mocked(ip.exitIpFor).mockResolvedValue({ ip: '192.0.2.1', country: 'US', source: 'cloudflare' });
+        vi.mocked(details.exitIpSummary).mockReturnValue({ ip: 'IP 192.0.2.1', place: 'US', title: '' });
+        const stop = initHomeStats();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.querySelector('.home-ip-btn')).not.toBeNull();
+            const lookups = vi.mocked(ip.exitIpFor).mock.calls.length;
+            vi.mocked(cache.getProxiesCached).mockResolvedValue({ Select: { all: ['HK'], now: 'HK' } });
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(document.querySelector('.home-ip-btn')).toBeNull();
+            expect(document.getElementById('home-node-name')?.textContent).toBe('—');
+            expect(ip.exitIpFor).toHaveBeenCalledTimes(lookups);
+            vi.mocked(cache.getProxiesCached).mockResolvedValue({ Select: { all: ['HK'], now: 'HK' }, HK: { name: 'HK', history: [{ delay: 20 }] } });
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(document.querySelector('.home-ms-value')?.textContent).toBe('20 ms');
+            expect(ip.exitIpFor).toHaveBeenCalledTimes(lookups + 1);
+        } finally { stop(); appStore.set('uiGroupName', null); vi.useRealTimers(); document.body.innerHTML = ''; }
+    });
+
+    it.each([false, true])('waits through a long download batch without spending the IP retry (initial failure: %s)', async (initialFailure) => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><span id="current-node-name" data-group="HK">HK</span><span id="home-node-name"></span><span id="home-node-sub"></span></div></div>';
+        appStore.set('uiGroupName', null);
+        appStore.set('uiPrimaryGroupName', null);
+        vi.mocked(api.getConnections).mockResolvedValue({ connections: [] });
+        vi.mocked(cache.getProxiesCached).mockResolvedValue({ HK: { name: 'HK' } });
+        vi.mocked(speedTest.isSpeedTestBusy).mockReturnValue(!initialFailure);
+        vi.mocked(ip.exitIpFor).mockResolvedValue(null);
+        const reads = vi.mocked(ip.exitIpFor).mock.calls.length;
+        const retries = vi.mocked(ip.retryFailedExitIp).mock.calls.length;
+        const stop = initHomeStats();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            vi.mocked(speedTest.isSpeedTestBusy).mockReturnValue(true);
+            await vi.advanceTimersByTimeAsync(40_000);
+            expect(ip.exitIpFor).toHaveBeenCalledTimes(reads + Number(initialFailure));
+            expect(ip.retryFailedExitIp).toHaveBeenCalledTimes(retries);
+            vi.mocked(speedTest.isSpeedTestBusy).mockReturnValue(false);
+            vi.mocked(ip.exitIpFor).mockResolvedValue({ ip: '192.0.2.4', country: 'US', source: 'cloudflare' });
+            vi.mocked(details.exitIpSummary).mockReturnValue({ ip: 'IP 192.0.2.4', place: 'US', title: '' });
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(document.querySelector('.home-ip-btn')?.textContent).toContain('192.0.2.4');
+            expect(ip.retryFailedExitIp).toHaveBeenCalledTimes(retries + Number(initialFailure));
+        } finally {
+            stop();
+            vi.mocked(speedTest.isSpeedTestBusy).mockReturnValue(false);
+            vi.mocked(ip.exitIpFor).mockResolvedValue(null);
+            vi.useRealTimers();
+            document.body.innerHTML = '';
+        }
+    });
+
+    it('does not let a stopped instance update a newly mounted home', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><span id="current-node-name" data-group="HK">HK</span><span id="home-node-name"></span><span id="home-node-sub"></span></div><span id="home-total-down"></span></div>';
+        /** @type {(value: any) => void} */
+        let finishOld = () => {};
+        vi.mocked(api.getConnections).mockReturnValueOnce(new Promise((resolve) => { finishOld = resolve; }));
+        const stopOld = initHomeStats();
+        stopOld();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><span id="current-node-name" data-group="HK">HK</span><span id="home-node-name"></span><span id="home-node-sub"></span></div><span id="home-total-down"></span></div>';
+        vi.mocked(api.getConnections).mockResolvedValue({ downloadTotal: 1234, connections: [] });
+        vi.mocked(cache.getProxiesCached).mockResolvedValue({ HK: { name: 'HK', history: [{ delay: 10 }] } });
+        const stopNew = initHomeStats();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            const before = document.getElementById('home-total-down')?.textContent;
+            expect(before).toContain('1.23 KB');
+            const nodeReads = vi.mocked(cache.getProxiesCached).mock.calls.length;
+            finishOld({ downloadTotal: 9999999, connections: [] });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.getElementById('home-total-down')?.textContent).toBe(before);
+            expect(cache.getProxiesCached).toHaveBeenCalledTimes(nodeReads);
+        } finally {
+            stopNew();
+            vi.useRealTimers();
+            document.body.innerHTML = '';
+        }
+    });
+
+    it('drops connection counters from a core replaced while the request was pending', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><span id="current-node-name">HK</span><span id="home-node-name"></span><span id="home-node-sub"></span></div><span id="home-total-down"></span><span id="home-total-up"></span><span id="home-conn-text"></span></div>';
+        /** @type {(value: any) => void} */
+        let finish = () => {};
+        vi.mocked(api.getConnections).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+        const stop = initHomeStats();
+        try {
+            Bus.emit(Events.CORE_RESTARTED);
+            finish({ downloadTotal: 999999, uploadTotal: 55555, connections: [{}] });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.getElementById('home-total-down')?.textContent).toBe('—');
+            expect(document.getElementById('home-conn-text')?.dataset.i18n).toBe('navConnections');
+            expect(document.getElementById('home-conn-text')?.textContent).not.toBe('—');
+        } finally {
+            stop();
+            vi.useRealTimers();
+            document.body.innerHTML = '';
+        }
+    });
+
+    it('splits a leading flag off a node name', () => {
+        expect(splitFlag('🇭🇰 香港 03')).toEqual({ flag: '🇭🇰', label: '香港 03' });
+        expect(splitFlag('🇭🇰')).toEqual({ flag: '', label: '🇭🇰' });
+        expect(splitFlag('Tokyo 01')).toEqual({ flag: '', label: 'Tokyo 01' });
+    });
+
+    it('reads the newest delay and treats timeouts as none', () => {
+        expect(lastDelay({ history: [{ delay: 40 }, { delay: 22 }] })).toBe(22);
+        expect(lastDelay({ history: [{ delay: 0 }] })).toBeNull();
+        expect(lastDelay({})).toBeNull();
+    });
+
+    it('offers the group\'s fastest real nodes, current one and groups left out', () => {
+        const proxies = {
+            Select: { all: ['Auto', 'DIRECT', 'Resolver', 'A', 'B', 'C', 'D'] },
+            Auto: { all: ['A'], history: [{ delay: 5 }] },
+            DIRECT: { type: 'Direct', history: [{ delay: 1 }] },
+            A: { history: [{ delay: 60 }] },
+            B: { history: [{ delay: 20 }] },
+            C: { history: [{ delay: 0 }] },
+            D: { history: [{ delay: 40 }] },
+            Resolver: { type: 'Dns', history: [{ delay: 2 }] },
+        };
+        expect(lowerLatencyNodes(proxies, 'Select', 'B')).toEqual([]);
+        expect(lowerLatencyNodes(proxies, 'Select', 'A')).toEqual([{ name: 'B', delay: 20 }, { name: 'D', delay: 40 }]);
+        expect(lowerLatencyNodes(proxies, 'Select', 'X', 1)).toEqual([{ name: 'B', delay: 20 }]);
+        expect(lowerLatencyNodes(proxies, 'missing', 'X')).toEqual([]);
     });
 });

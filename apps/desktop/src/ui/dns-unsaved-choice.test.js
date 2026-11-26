@@ -4,10 +4,11 @@ vi.mock('./settings-helpers.js', () => ({
     getSetting: vi.fn(),
     saveSetting: vi.fn(async () => {}),
     saveSettingChecked: vi.fn(),
+    saveSettingsChecked: vi.fn(),
 }));
 
-import { getSetting, saveSettingChecked } from './settings-helpers.js';
-import { persistDnsChoice, dnsRewriteWanted, forgetUnsavedDnsChoice } from './dns-shared.js';
+import { getSetting, saveSettingChecked, saveSettingsChecked } from './settings-helpers.js';
+import { persistDnsChoice, dnsRewriteWanted, forgetUnsavedDnsChoice, rememberUnsavedDnsChoice } from './dns-shared.js';
 
 describe('DNS rewrite choice that could not be saved', () => {
     beforeEach(() => {
@@ -28,6 +29,46 @@ describe('DNS rewrite choice that could not be saved', () => {
         vi.mocked(saveSettingChecked).mockResolvedValueOnce(undefined);
         await expect(persistDnsChoice(true)).resolves.toBe(true);
         await expect(dnsRewriteWanted()).resolves.toBe(true);
+    });
+
+    it.each([false, true])('keeps newer intent after an older save settles (rejected=%s)', async (rejected) => {
+        let finish = () => {};
+        vi.mocked(getSetting).mockResolvedValue(false);
+        vi.mocked(saveSettingChecked).mockImplementationOnce(() => new Promise((resolve, reject) => {
+            finish = () => rejected ? reject(new Error('disk full')) : resolve(undefined);
+        }));
+        rememberUnsavedDnsChoice(false);
+        const pending = persistDnsChoice(false);
+        try {
+            await vi.waitFor(() => expect(saveSettingChecked).toHaveBeenCalledOnce());
+            rememberUnsavedDnsChoice(true);
+            finish();
+            await expect(pending).resolves.toBe(!rejected);
+            await expect(dnsRewriteWanted()).resolves.toBe(true);
+        } finally { finish(); await pending; }
+    });
+
+    it('keeps an off intent when restoration is cancelled before its queued save', async () => {
+        const { queueSmartConfigWrite } = await import('./settings/auto-switch.js');
+        let release;
+        const blocker = queueSmartConfigWrite(() => new Promise((resolve) => { release = resolve; }));
+        const cancel = new AbortController();
+        rememberUnsavedDnsChoice(false);
+        vi.mocked(saveSettingsChecked).mockClear();
+        let eligible;
+        vi.mocked(saveSettingsChecked).mockImplementationOnce(async (_patch, shouldSave) => {
+            eligible = shouldSave();
+        });
+        const pending = persistDnsChoice(false, cancel.signal);
+        try {
+            await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+            cancel.abort();
+            release();
+            await blocker;
+            await expect(pending).resolves.toBe(false);
+            expect(eligible).toBe(false);
+            await expect(dnsRewriteWanted()).resolves.toBe(false);
+        } finally { release?.(); await blocker; await pending; }
     });
 
     it('reads the setting again after another save wrote the choice', async () => {

@@ -42,6 +42,7 @@ export function ruleTypeLabel(value, t) {
 /**
  * Split on commas outside parentheses, so a logical rule
  * ("AND,((DOMAIN,a),(NETWORK,UDP)),REJECT") keeps its condition in one field.
+ * Within regex payloads, escaped delimiters and character classes are text.
  * @param {string} line
  * @returns {string[]}
  */
@@ -50,11 +51,32 @@ function splitTopLevel(line) {
     const parts = [];
     let depth = 0;
     let start = 0;
+    let fieldStart = 0;
+    /** @type {number|null} Parenthesis depth at a regex payload's start. */
+    let regexDepth = null;
+    let characterClass = false;
     for (let i = 0; i < line.length; i++) {
         const ch = line[i];
-        if (ch === '(') depth += 1;
-        else if (ch === ')') depth = Math.max(0, depth - 1);
-        else if (ch === ',' && depth === 0) { parts.push(line.slice(start, i)); start = i + 1; }
+        const inRegex = regexDepth !== null;
+        if (inRegex) {
+            if (ch === '\\') { i++; continue; }
+            if (ch === '[') { characterClass = true; continue; }
+            if (ch === ']') { characterClass = false; continue; }
+            if (characterClass) continue;
+            if ((ch === ',' || ch === ')') && depth === regexDepth) regexDepth = null;
+        }
+        if (ch === '(') {
+            depth += 1;
+            if (regexDepth === null) fieldStart = i + 1;
+        } else if (ch === ')') {
+            depth = Math.max(0, depth - 1);
+            if (regexDepth === null) fieldStart = i + 1;
+        }
+        else if (ch === ',') {
+            if (!inRegex && /^[A-Z][A-Z0-9-]*-REGEX$/i.test(line.slice(fieldStart, i).trim())) regexDepth = depth;
+            fieldStart = i + 1;
+            if (depth === 0) { parts.push(line.slice(start, i)); start = i + 1; }
+        }
     }
     parts.push(line.slice(start));
     return parts;
