@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach, beforeAll } from 'vitest';
 
 vi.mock('../api.js', () => ({
+    SPECIAL_PROXY_NAMES: new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE']),
     invoke: vi.fn().mockImplementation((cmd) => {
         if (cmd === 'list_configs') return Promise.resolve([]);
         return Promise.resolve({});
@@ -11,6 +12,8 @@ vi.mock('../api.js', () => ({
     getProxies: vi.fn().mockResolvedValue({ proxies: {} }),
     getProxiesMerged: vi.fn(async (data) => data),
     testProxy: vi.fn().mockResolvedValue({ delay: 100 }),
+    coreReplacements: vi.fn(() => 0),
+    abortLatencyTests: vi.fn(),
     getLatencyTestSignal: vi.fn(() => new AbortController().signal),
     resetLatencyTestController: vi.fn(),
     switchProxy: vi.fn().mockResolvedValue(true),
@@ -64,6 +67,7 @@ import { testProxy, getLatencyTestSignal, resetLatencyTestController } from '../
 import { appStore } from './state.js';
 import { showNotification } from './notifications.js';
 import { t } from '../i18n.js';
+import * as speedTest from './speed-test.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -237,8 +241,74 @@ describe('Console Dashboard Width Threshold and Notification', () => {
                 const tunToggle = document.getElementById('dz-tun-toggle');
                 expect(tunToggle).not.toBeNull();
                 expect(freshMirror).toHaveBeenCalledWith(tunToggle);
+                /** @type {HTMLInputElement} */ (tunToggle).indeterminate = true;
+                tunToggle.dispatchEvent(new Event('tun-state-synced'));
+                expect(document.getElementById('dz-tun-sub').dataset.i18n).toBe('unknown');
+                /** @type {HTMLInputElement} */ (tunToggle).indeterminate = false;
+                tunToggle.dispatchEvent(new Event('tun-state-synced'));
+                expect(document.getElementById('dz-tun-sub').dataset.i18n).toBe(appStore.get('isTunEnabled') ? 'stateOn' : 'stateOff');
             } finally {
                 fresh.deactivateConsole();
+            }
+        });
+
+        it('keeps picker focus through a preserved diagnostic refresh and closes on replacement', async () => {
+            document.body.innerHTML = '<div data-page="console"></div><div data-page="home"></div>';
+            vi.resetModules();
+            const groups = await import('./proxy-groups.js');
+            const proxies = await import('./proxies.js');
+            const api = await import('../api.js');
+            const state = await import('./state.js');
+            const { Bus, Events } = await import('./events.js');
+            const snapshot = {
+                uiGroupName: 'Main', mainGroup: 'Main', current: 'A',
+                data: { proxies: {
+                    Main: { type: 'Selector', now: 'A', all: ['A', 'B'] },
+                    A: { name: 'A', type: 'Shadowsocks', history: [{ delay: 20 }] },
+                    B: { name: 'B', type: 'Shadowsocks', history: [{ delay: 30 }] },
+                } },
+            };
+            const read = vi.spyOn(groups, 'fetchProxyGroups').mockResolvedValue(/** @type {any} */ (snapshot));
+            const sync = vi.spyOn(proxies, 'syncCoreConfig').mockResolvedValue(undefined);
+            state.appStore.set({ uiGroupName: 'Main', currentOutboundMode: 'rule', isNetworkUpdating: false });
+            const fresh = await import('./console-home.js');
+            /** @type {((value: any) => void)|undefined} */
+            let finishRead;
+            vi.useFakeTimers();
+            try {
+                fresh.activateConsole();
+                await vi.advanceTimersByTimeAsync(0);
+                expect(document.querySelectorAll('#dz-picker-list [data-node]')).toHaveLength(2);
+                document.getElementById('dz-node-picker-btn')?.click();
+                const row = /** @type {HTMLElement} */ (document.querySelector('#dz-picker-list [data-node="B"]'));
+                row.focus();
+                read.mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve; }));
+                vi.mocked(api.switchProxyResult).mockClear();
+                Bus.emit(Events.DIAGNOSTICS_INVALIDATED, { rulesChanged: false, selectionsPreserved: true });
+                await vi.advanceTimersByTimeAsync(0);
+                expect(finishRead).toBeTypeOf('function');
+                expect(document.activeElement).toBe(row);
+                expect(row.getAttribute('aria-disabled')).toBe('true');
+                row.click();
+                await vi.advanceTimersByTimeAsync(0);
+                expect(api.switchProxyResult).not.toHaveBeenCalled();
+                expect(document.getElementById('dz-node-picker')?.classList.contains('dz-hidden')).toBe(false);
+                finishRead?.(snapshot);
+                await vi.advanceTimersByTimeAsync(0);
+                const refreshed = document.querySelector('#dz-picker-list [data-node="B"]');
+                expect(refreshed).not.toBe(row);
+                expect(document.activeElement).toBe(refreshed);
+                expect(refreshed?.getAttribute('aria-disabled')).not.toBe('true');
+                Bus.emit(Events.DIAGNOSTICS_INVALIDATED, { restoreRuntime: true });
+                expect(document.getElementById('dz-node-picker')?.classList.contains('dz-hidden')).toBe(true);
+                expect(document.activeElement).toBe(document.getElementById('dz-node-picker-btn'));
+                await vi.advanceTimersByTimeAsync(0);
+            } finally {
+                finishRead?.(snapshot);
+                fresh.deactivateConsole();
+                read.mockRestore(); sync.mockRestore();
+                vi.clearAllTimers(); vi.useRealTimers();
+                document.body.innerHTML = '';
             }
         });
     });
@@ -578,6 +648,38 @@ describe('Console Dashboard Width Threshold and Notification', () => {
             expect(cancelled).not.toHaveBeenCalled();
         });
 
+        it.each([false, true])('waits for the stopped download route before retrying (cancelled=%s)', async (cancelled) => {
+            /** @type {() => void} */
+            let changed = () => {};
+            /** @type {() => void} */
+            let release = () => {};
+            const running = vi.spyOn(speedTest, 'isSpeedTestBusy').mockReturnValue(true);
+            const listen = vi.spyOn(speedTest, 'onSpeedTestChange').mockImplementation((callback) => {
+                changed = callback;
+                return () => {};
+            });
+            const barrier = vi.spyOn(speedTest, 'withSpeedTestGroup').mockImplementation(() => new Promise((resolve) => {
+                release = () => resolve(undefined);
+            }));
+            try {
+                const run = vi.fn();
+                const stop = scheduleLatencyRetry(run);
+                running.mockReturnValue(false);
+                changed();
+                await Promise.resolve();
+                expect(run).not.toHaveBeenCalled();
+                if (cancelled) stop();
+                release();
+                await Promise.resolve(); await Promise.resolve();
+                expect(run).toHaveBeenCalledTimes(cancelled ? 0 : 1);
+                stop();
+            } finally {
+                running.mockRestore();
+                listen.mockRestore();
+                barrier.mockRestore();
+            }
+        });
+
         it('keeps a usable delay even if a stop lands right after it', async () => {
             const stop = new AbortController();
             vi.mocked(getLatencyTestSignal).mockReturnValue(stop.signal);
@@ -589,6 +691,23 @@ describe('Console Dashboard Width Threshold and Notification', () => {
             vi.mocked(getLatencyTestSignal).mockReturnValue(new AbortController().signal);
             vi.mocked(testProxy).mockResolvedValueOnce(999999);
             expect(await measureLatency('JP')).toEqual({ delay: -1, cancelled: false });
+        });
+
+        it('discards a positive delay when a newer pass replaced its controller', async () => {
+            const busy = vi.spyOn(speedTest, 'isSpeedTestBusy').mockReturnValue(false);
+            vi.mocked(testProxy).mockClear();
+            vi.mocked(getLatencyTestSignal).mockReturnValue(new AbortController().signal);
+            vi.mocked(testProxy).mockImplementationOnce(async () => {
+                vi.mocked(getLatencyTestSignal).mockReturnValue(new AbortController().signal);
+                return 42;
+            });
+            try {
+                const outcome = await measureLatency('JP');
+                expect(testProxy).toHaveBeenCalledWith('JP', 5000);
+                expect(outcome).toEqual({ delay: -1, cancelled: true });
+            } finally {
+                busy.mockRestore();
+            }
         });
     });
 });

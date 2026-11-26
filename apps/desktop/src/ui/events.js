@@ -207,11 +207,16 @@ export const Events = Object.freeze({
     SYS_PROXY_CHANGED: 'sys-proxy-changed',
     CONFIG_SYNCED: 'config-synced',
     CONFIG_UPDATED: 'config-updated',
+    DIAGNOSTICS_INVALIDATED: 'diagnostics-invalidated',
+    DNS_RECONCILE: 'dns-reconcile',
+    EXIT_IP_SETTING_CHANGED: 'exit-ip-setting-changed',
     CORE_RESTARTED: 'core-restarted',
     RULES_CHANGED: 'rules-changed',
     HOME_PAGE_MODE_CHANGED: 'home-page-mode-changed',
     TRAFFIC_UPDATE: 'traffic-update',
     CONNECTIONS_FLUSHED: 'connections-flushed',
+    CONNECTIONS_PAGE_LEFT: 'connections-page-left',
+    CONNECTION_DETAIL_OPENED: 'connection-detail-opened',
     TRAY_MENU_UPDATE: 'tray-menu-update',
     NOTIFICATION: 'notification',
     PRISM_EVENT: 'prism-event',
@@ -221,3 +226,59 @@ export const Events = Object.freeze({
     /** The smart engine's `enabled` was read from the engine (fires even when unchanged). */
     SMART_ENABLED_SYNCED: 'smart-enabled-synced',
 });
+
+// Connection details load lazily. Retain reload history here so a connection
+// that predates a reload is never attributed to a newly matching rule file.
+let rulesRevision = 0;
+const RULE_CLOCK_MARGIN_MS = 5;
+// A fixed offset detects cumulative clock changes as well as a single jump.
+// A discontinuity makes timestamp attribution unknown until the old process
+// and its connections are gone; no compile identity is inferred from it.
+function sampleRuleClock() {
+    const before = performance.now();
+    const wall = Date.now();
+    const after = performance.now();
+    return { min: wall - after, max: wall - before, after };
+}
+let ruleClockOffset = sampleRuleClock();
+// This view has no history of reloads that happened while it was absent.
+// Treat every pre-existing connection as unknown until a newer one starts.
+let rulesChangedAfter = ruleClockOffset.after;
+let ruleClockUpperOffset = ruleClockOffset.max + RULE_CLOCK_MARGIN_MS;
+let ruleClockUncertain = false;
+function checkRuleClock() {
+    const offset = sampleRuleClock();
+    if (offset.max < ruleClockOffset.min - RULE_CLOCK_MARGIN_MS
+        || offset.min > ruleClockOffset.max + RULE_CLOCK_MARGIN_MS) ruleClockUncertain = true;
+    return offset;
+}
+const noteRulesChanged = () => {
+    const sample = checkRuleClock();
+    rulesRevision += 1;
+    rulesChangedAfter = sample.after;
+    // A scheduling pause widens this revision's cutoff, not every later one.
+    // Keep the baseline tolerance for wall-clock swings and its sticky uncertainty.
+    ruleClockUpperOffset = Math.max(ruleClockOffset.max + RULE_CLOCK_MARGIN_MS, sample.max);
+};
+Bus.on(Events.CONFIG_UPDATED, (/** @type {any} */ data) => {
+    if (data?.reloaded || data?.restoreRuntime) noteRulesChanged();
+});
+Bus.on(Events.CORE_RESTARTED, () => {
+    ruleClockOffset = sampleRuleClock();
+    ruleClockUpperOffset = ruleClockOffset.max + RULE_CLOCK_MARGIN_MS;
+    ruleClockUncertain = false;
+    noteRulesChanged();
+});
+Bus.on(Events.DIAGNOSTICS_INVALIDATED, (/** @type {any} */ data) => {
+    if (data?.rulesChanged !== false) noteRulesChanged();
+});
+
+/** @returns {{ revision: number, changedAt: number, clockUncertain: boolean }} */
+export function currentRulesVersion() {
+    checkRuleClock();
+    return {
+        revision: rulesRevision,
+        changedAt: rulesChangedAfter + ruleClockUpperOffset,
+        clockUncertain: ruleClockUncertain,
+    };
+}
