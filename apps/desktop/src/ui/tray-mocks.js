@@ -32,6 +32,7 @@ export const trayTestApi = {
 export const trayTestMemory = { saveProxySelection: vi.fn(async () => {}) };
 
 export const trayTestNotifications = { showNotification: vi.fn() };
+export const trayTestCache = { ttl: 0 };
 
 vi.mock('../api.js', () => trayTestApi);
 vi.mock('./proxy-memory.js', () => trayTestMemory);
@@ -42,6 +43,12 @@ vi.mock('../utils/logger.js', () => {
     const log = () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() });
     return { trayLogger: log(), createLogger: log, apiLogger: log(), settingsLogger: log() };
 });
-vi.mock('./cache.js', () => ({ trayMenuCache: {}, TRAY_CACHE_TTL: 0, invalidateProxiesCache: vi.fn() }));
+vi.mock('./cache.js', () => ({ trayMenuCache: {}, get TRAY_CACHE_TTL() { return trayTestCache.ttl; }, invalidateProxiesCache: vi.fn() }));
 vi.mock('./run-config-cache.js', () => ({ invalidateRunConfigCache: vi.fn() }));
-vi.mock('@zephyr/shared', () => ({ COMMANDS: { GET_SETTINGS: 'get_settings', UPDATE_TRAY_MENU: 'update_tray_menu' } }));
+vi.mock('@zephyr/shared', () => ({ COMMANDS: {
+    GET_SETTINGS: 'get_settings',
+    LIST_CONFIGS: 'list_configs',
+    UPDATE_TRAY_MENU: 'update_tray_menu',
+    UPDATE_TRAY_FULL_MENU: 'update_tray_full_menu',
+    RELEASE_TUN_TOGGLE: 'release_tun_toggle',
+} }));

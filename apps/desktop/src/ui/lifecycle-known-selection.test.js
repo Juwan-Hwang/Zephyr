@@ -10,7 +10,7 @@ const api = {
 };
 vi.mock('../api.js', () => api);
 vi.mock('./notifications.js', () => ({ showNotification: vi.fn() }));
-vi.mock('./prism.js', () => ({ rebuild: vi.fn(async () => {}), overrideApplyAll: vi.fn(async () => []) }));
+vi.mock('./prism.js', () => ({ rebuild: vi.fn(async () => ({ hot_reload_success: true })), overrideApplyAll: vi.fn(async () => []) }));
 vi.mock('./proxy-memory.js', () => ({
     restoreProxySelection: vi.fn(async () => {}),
     restoreProxySelectionResult: vi.fn(async () => 'restored'),
@@ -18,7 +18,7 @@ vi.mock('./proxy-memory.js', () => ({
     waitForMihomoReady: vi.fn(async () => true),
 }));
 vi.mock('./proxy-groups.js', () => ({ fetchProxyGroups: vi.fn() }));
-vi.mock('./proxies.js', () => ({ startSmartAutoTest: vi.fn(), syncCoreConfig: vi.fn(async () => {}) }));
+vi.mock('./proxies.js', () => ({ startSmartAutoTest: vi.fn(), stopSmartAutoTest: vi.fn(), syncCoreConfig: vi.fn(async () => {}) }));
 
 const { switchToConfig } = await import('./lifecycle.js');
 const memory = await import('./proxy-memory.js');

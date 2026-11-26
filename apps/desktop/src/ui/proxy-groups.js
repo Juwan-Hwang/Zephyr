@@ -55,6 +55,36 @@ export function isNonProxyExit(name, node) {
     return NON_PROXY_EXIT_TYPES.has(String(node?.type || '').toUpperCase().replace(/[-_]/g, ''));
 }
 
+/** Whether an observed exit is reachable through the current selector choices.
+ * Automatic groups may use several members; manual selectors only use `now`.
+ * @param {Record<string, any>} proxies @param {string} group @param {string} node
+ */
+export function observationMatchesSelection(proxies, group, node) {
+    const seen = new Set();
+    const pending = [group];
+    while (pending.length) {
+        const name = /** @type {string} */ (pending.pop());
+        if (seen.has(name)) continue;
+        seen.add(name);
+        const entry = proxies?.[name];
+        if (isNonProxyExit(name, entry)) continue;
+        // Provider leaves may be absent from /proxies even though a group's
+        // current membership proves this route reaches the observed name.
+        if (!entry) {
+            if (name === node && name !== group) return true;
+            continue;
+        }
+        if (!Array.isArray(entry.all)) {
+            if (name === node) return true;
+            continue;
+        }
+        if (isWritableGroupType(entry.type)) {
+            if (typeof entry.now === 'string' && entry.all.includes(entry.now)) pending.push(entry.now);
+        } else pending.push(...entry.all);
+    }
+    return false;
+}
+
 /**
  * A node that can win "fastest": not DIRECT/REJECT-like (by name or type) and not a group,
  * even an empty one (a group's delay is only one of its members').

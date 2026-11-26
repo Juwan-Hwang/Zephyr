@@ -22,6 +22,35 @@ use crate::prism::PrismState;
 /// two overrides simultaneously) both read the same stale meta.json.
 static META_LOCK: Mutex<()> = Mutex::new(());
 
+type ContentVersion = std::sync::Arc<std::sync::atomic::AtomicU64>;
+type ContentVersions =
+    std::collections::BTreeMap<PathBuf, std::sync::Weak<std::sync::atomic::AtomicU64>>;
+static CONTENT_VERSIONS: Mutex<ContentVersions> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Only in-flight refreshes retain counters; ordinary writes leave no registry history.
+pub(crate) fn watch_content_version(path: &std::path::Path) -> ContentVersion {
+    let mut versions = CONTENT_VERSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    versions.retain(|_, version| version.strong_count() > 0);
+    if let Some(version) = versions.get(path).and_then(std::sync::Weak::upgrade) {
+        return version;
+    }
+    let version = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    versions.insert(path.to_path_buf(), std::sync::Arc::downgrade(&version));
+    version
+}
+
+fn note_content_write(path: &std::path::Path) {
+    let mut versions = CONTENT_VERSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    versions.retain(|_, version| version.strong_count() > 0);
+    if let Some(version) = versions.get(path).and_then(std::sync::Weak::upgrade) {
+        version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Acquire the meta lock, returning a guard on success.
 fn acquire_meta_lock() -> Result<std::sync::MutexGuard<'static, ()>, String> {
     META_LOCK
@@ -54,6 +83,30 @@ pub fn save_meta(state: &PrismState, meta: &OverrideMeta) -> Result<(), String> 
     save_meta_inner(state, meta)
 }
 
+/// Update removal tracking without overwriting concurrent metadata fields.
+pub(crate) fn set_pending_removals(
+    state: &PrismState,
+    ids: &[String],
+    pending: bool,
+) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let _guard = acquire_meta_lock()?;
+    let mut meta = load_meta_inner(state)?;
+    let mut changed = false;
+    for item in &mut meta.items {
+        if ids.contains(&item.id) && item.pending_removal != pending {
+            item.pending_removal = pending;
+            changed = true;
+        }
+    }
+    if changed {
+        save_meta_inner(state, &meta)?;
+    }
+    Ok(())
+}
+
 /// Load a single override item by ID.
 pub fn load_item(state: &PrismState, id: &str) -> Result<OverrideItem, String> {
     validate_override_id(id)?;
@@ -68,9 +121,14 @@ pub fn load_item(state: &PrismState, id: &str) -> Result<OverrideItem, String> {
 ///
 /// All reads and writes to meta.json happen within a single lock acquisition,
 /// eliminating the order-assignment race condition between concurrent creates.
-pub fn create_item(state: &PrismState, mut item: OverrideItem) -> Result<OverrideItem, String> {
+pub fn create_item(
+    state: &PrismState,
+    mut item: OverrideItem,
+    content: &str,
+) -> Result<OverrideItem, String> {
     let _guard = acquire_meta_lock()?;
     let mut meta = load_meta_inner(state)?;
+    let content_path = overrides_dir(state)?.join(item.content_filename());
     // Use max existing order + 1 to avoid duplicates after deletions
     item.order = meta
         .items
@@ -79,8 +137,43 @@ pub fn create_item(state: &PrismState, mut item: OverrideItem) -> Result<Overrid
         .max()
         .map_or(0, |m| m + 1);
     meta.items.push(item.clone());
-    save_meta_inner(state, &meta)?;
+    publish_new_override_content(&content_path, content, || save_meta_inner(state, &meta))?;
     Ok(item)
+}
+
+fn publish_new_override_content(
+    path: &std::path::Path,
+    content: &str,
+    save_metadata: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Failed to inspect new override content: {error}")),
+        Ok(_) => return Err("Override content already exists; creation was not applied".to_owned()),
+    }
+    write_file_secure(path, content)
+        .map_err(|error| format!("Failed to create content file: {error}"))?;
+    if let Err(error) = save_metadata() {
+        match fs::read_to_string(path) {
+            Ok(current) if current == content => {}
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Err(error),
+            Ok(_) | Err(_) => {
+                return Err(format!(
+                    "{error}; unpublished override content changed or could not be inspected at {} and was retained",
+                    path.display()
+                ));
+            }
+        }
+        return Err(match fs::remove_file(path) {
+            Ok(()) => error,
+            Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => error,
+            Err(cleanup) => format!(
+                "{error}; failed to remove unpublished override content at {}: {cleanup}",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Update specific fields of an existing override item atomically.
@@ -129,6 +222,12 @@ pub fn delete_item(state: &PrismState, id: &str) -> Result<(), String> {
         .iter()
         .position(|i| i.id == id)
         .ok_or_else(|| format!("Override item not found: {id}"))?;
+    if meta.items.get(pos).is_some_and(|item| item.pending_removal) {
+        return Err(
+            "Override removal is still pending; retry Apply All before deleting this item"
+                .to_owned(),
+        );
+    }
     let item = meta.items.remove(pos);
 
     // Persist updated metadata first — if this fails, files stay intact for retry
@@ -214,9 +313,8 @@ fn reorder_items_in_place(meta: &mut OverrideMeta, ids: &[String]) {
 
 /// Batch import override items with their content.
 ///
-/// All metadata updates happen within a single lock acquisition, and content
-/// files are written after the lock is released. This reduces I/O overhead
-/// and lock contention compared to per-item create/write/update cycles.
+/// Validate metadata before publishing content, then retain the same lock
+/// through the content writes and the ownership records they create.
 ///
 /// # Arguments
 /// * `items` - Vec of (`OverrideItem`, content) tuples. Items should have
@@ -231,6 +329,8 @@ pub fn import_items_batch(
     if items.is_empty() {
         return Ok(0);
     }
+    let guard = acquire_meta_lock()?;
+    let mut meta = load_meta_inner(state)?;
 
     // Phase 1: Write content files first (before metadata).
     // If any write fails, we skip that item and don't add it to meta,
@@ -257,9 +357,7 @@ pub fn import_items_batch(
         return Ok(0);
     }
 
-    // Phase 2: Update metadata under single lock (only for items with content written)
-    let guard = acquire_meta_lock()?;
-    let mut meta = load_meta_inner(state)?;
+    // Phase 2: Publish ownership only for successfully written content.
 
     let start_order = meta
         .items
@@ -305,7 +403,9 @@ pub fn write_content(state: &PrismState, id: &str, content: &str) -> Result<(), 
         .ok_or_else(|| format!("Override item not found: {id}"))?;
     let dir = overrides_dir(state)?;
     let path = dir.join(item.content_filename());
-    write_file_secure(&path, content).map_err(|e| format!("Failed to write content: {e}"))
+    write_file_secure(&path, content).map_err(|e| format!("Failed to write content: {e}"))?;
+    note_content_write(&path);
+    Ok(())
 }
 
 // ===========================================================================
@@ -369,9 +469,11 @@ fn load_meta_inner(state: &PrismState) -> Result<OverrideMeta, String> {
     }
     let content =
         fs::read_to_string(&path).map_err(|e| format!("Failed to read meta.json: {e}"))?;
-    // Handle empty file gracefully (return default instead of error)
     if content.trim().is_empty() {
-        return Ok(OverrideMeta::default());
+        return Err(format!(
+            "Override metadata is empty at {}. Restore this file from a backup before retrying; its ownership records cannot be safely reconstructed from an empty file. If no backup exists, follow the empty-metadata recovery procedure in override-system-guide.md before resetting anything.",
+            path.display()
+        ));
     }
     serde_json::from_str(&content).map_err(|e| format!("Failed to parse meta.json: {e}"))
 }
@@ -382,4 +484,52 @@ fn save_meta_inner(state: &PrismState, meta: &OverrideMeta) -> Result<(), String
     let json =
         serde_json::to_string_pretty(meta).map_err(|e| format!("Failed to serialize meta: {e}"))?;
     write_file_secure(&path, &json).map_err(|e| format!("Failed to write meta.json: {e}"))
+}
+
+#[cfg(test)]
+mod content_version_tests {
+    use super::*;
+
+    #[test]
+    fn failed_creation_removes_only_its_new_content() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("new.js");
+        let failure = publish_new_override_content(&path, "new content", || {
+            Err("metadata save failed".to_owned())
+        })
+        .unwrap_err();
+        assert_eq!(failure, "metadata save failed");
+        assert!(!path.exists());
+        fs::write(&path, "existing content").unwrap();
+        assert!(publish_new_override_content(&path, "replacement", || Ok(())).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "existing content");
+        fs::remove_file(&path).unwrap();
+        let changed = publish_new_override_content(&path, "new content", || {
+            fs::write(&path, "external change").unwrap();
+            Err("metadata save failed".to_owned())
+        })
+        .unwrap_err();
+        assert!(changed.contains("was retained"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external change");
+        fs::remove_file(&path).unwrap();
+        publish_new_override_content(&path, "committed content", || Ok(())).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "committed content");
+    }
+
+    #[test]
+    fn refresh_versions_track_writes_even_when_original_bytes_return() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.js");
+        let second = directory.path().join("second.js");
+        let version = watch_content_version(&first);
+        let other = watch_content_version(&second);
+        let initial = version.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(initial, 0);
+        note_content_write(&first); // A -> B
+        note_content_write(&first); // B -> A
+        assert_ne!(version.load(std::sync::atomic::Ordering::SeqCst), initial);
+        assert_eq!(other.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let same = watch_content_version(&first);
+        assert!(std::sync::Arc::ptr_eq(&version, &same));
+    }
 }

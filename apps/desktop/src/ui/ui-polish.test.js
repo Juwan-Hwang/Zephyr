@@ -39,14 +39,14 @@ describe('TUN status labels', () => {
         el.className = 'text-2xs text-[var(--text-muted)]';
 
         renderTunStatus(el, true);
-        expect(el.textContent).toBe('TUN 已启用');
-        expect(el.dataset.i18n).toBe('tunActive');
+        expect(el.textContent).toBe('已打开');
+        expect(el.dataset.i18n).toBe('stateOn');
         expect(el.classList.contains('text-accent')).toBe(true);
         expect(el.classList.contains('text-[var(--text-muted)]')).toBe(false);
 
         renderTunStatus(el, false);
-        expect(el.textContent).toBe('TUN 已关闭');
-        expect(el.dataset.i18n).toBe('tunInactive');
+        expect(el.textContent).toBe('已关闭');
+        expect(el.dataset.i18n).toBe('stateOff');
         expect(el.classList.contains('text-accent')).toBe(false);
         expect(el.classList.contains('text-[var(--text-muted)]')).toBe(true);
     });
@@ -57,7 +57,7 @@ describe('TUN status labels', () => {
         const el = /** @type {HTMLElement} */ (document.getElementById('tun-status-text'));
         renderTunStatus(el, true);
         setLanguage('ja');
-        expect(el.textContent).toBe(all.ja.tunActive);
+        expect(el.textContent).toBe(all.ja.stateOn);
         document.body.innerHTML = '';
     });
 
@@ -81,17 +81,19 @@ describe('TUN status labels', () => {
         expect(proxies).toMatch(/renderTunStatus\(/);
     });
 
-    it('TUN card uses the same two rows as the mode card: header, then a 36px status row', () => {
+    it('TUN references its accessible title and status', () => {
         const doc = parseIndex();
         const status = /** @type {HTMLElement} */ (doc.getElementById('tun-status-text'));
         expect(status).toBeTruthy();
-        expect(status.dataset.i18n).toBe('tunInactive');
-        const title = /** @type {HTMLElement} */ (doc.querySelector('[data-i18n="tunMode"]'));
-        const card = title.closest('.glass-card');
-        expect(card?.contains(status)).toBe(true);
-        // The status sits in its own control row, the counterpart of #mode-selector-container.
+        expect(status.dataset.i18n).toBe('stateOff');
+        const toggle = doc.getElementById('tun-proxy-toggle');
+        expect(toggle?.getAttribute('aria-labelledby')?.split(/\s+/)).toContain('home-tun-title');
+        expect(toggle?.getAttribute('aria-describedby')?.split(/\s+/)).toContain('tun-status-text');
+        expect(doc.getElementById('home-tun-title')).toBeTruthy();
+        const strip = doc.getElementById('home-strip');
+        expect(strip?.contains(toggle)).toBe(true);
+        expect(strip?.contains(doc.getElementById('mode-selector-container'))).toBe(true);
         expect(status.closest('.home-tun-status')).toBeTruthy();
-        expect(card?.contains(doc.getElementById('tun-proxy-toggle'))).toBe(true);
     });
 });
 
@@ -183,11 +185,75 @@ describe('sidebar nav tooltips', () => {
         expect(tip().parentElement).toBe(document.body);
     });
 
+    it('uses the clipped hovered label when the focused label fits after expansion', () => {
+        const home = btn('home');
+        const logs = btn('logs');
+        const homeLabel = /** @type {HTMLElement} */ (home.querySelector('span'));
+        const logLabel = /** @type {HTMLElement} */ (logs.querySelector('span'));
+        homeLabel.classList.add('nav-label');
+        logLabel.classList.add('nav-label');
+        Object.defineProperties(homeLabel, { clientWidth: { value: 80 }, scrollWidth: { value: 40 } });
+        Object.defineProperties(logLabel, { clientWidth: { value: 40 }, scrollWidth: { value: 80 } });
+        const focused = vi.spyOn(home, 'matches').mockReturnValue(true);
+        try {
+            home.focus();
+            over(logs);
+            vi.advanceTimersByTime(NAV_TOOLTIP_HOVER_DELAY);
+            document.documentElement.classList.add('sidebar-expanded');
+            document.dispatchEvent(new Event('zephyr:sidebar-change'));
+            expect(tip().classList.contains('is-visible')).toBe(true);
+            expect(tip().textContent).toBe('日志');
+        } finally {
+            focused.mockRestore();
+            document.documentElement.classList.remove('sidebar-expanded');
+        }
+    });
+
     it('reads the localized label from the sr-only span', () => {
         expect(getNavLabel(btn('home'))).toBe('首页');
         const bare = document.createElement('button');
         bare.setAttribute('aria-label', 'Settings');
         expect(getNavLabel(bare)).toBe('Settings');
+    });
+
+    it('keeps the hovered label ahead of keyboard focus after collapse', () => {
+        const home = btn('home');
+        const focused = vi.spyOn(home, 'matches').mockReturnValue(true);
+        try {
+            document.documentElement.classList.add('sidebar-expanded');
+            home.focus();
+            over(btn('logs'));
+            vi.advanceTimersByTime(NAV_TOOLTIP_HOVER_DELAY);
+            document.documentElement.classList.remove('sidebar-expanded');
+            document.dispatchEvent(new Event('zephyr:sidebar-change'));
+            expect(tip().textContent).toBe('日志');
+            expect(tip().classList.contains('is-visible')).toBe(true);
+        } finally {
+            focused.mockRestore();
+            document.documentElement.classList.remove('sidebar-expanded');
+        }
+    });
+
+    it('refreshes focused labels after an instant resize collapse', () => {
+        const home = btn('home');
+        const focused = vi.spyOn(home, 'matches').mockReturnValue(true);
+        try {
+            document.documentElement.classList.add('sidebar-expanded');
+            home.focus();
+            document.documentElement.classList.remove('sidebar-expanded');
+            document.dispatchEvent(new Event('zephyr:sidebar-change'));
+            window.dispatchEvent(new Event('resize'));
+            vi.advanceTimersByTime(0);
+            expect(tip().textContent).toBe('首页');
+            expect(tip().classList.contains('is-visible')).toBe(true);
+            window.dispatchEvent(new Event('resize'));
+            window.dispatchEvent(new Event('blur'));
+            vi.advanceTimersByTime(0);
+            expect(tip().classList.contains('is-visible')).toBe(false);
+        } finally {
+            focused.mockRestore();
+            document.documentElement.classList.remove('sidebar-expanded');
+        }
     });
 
     it('shows after the hover intent delay and hides on leave', () => {
