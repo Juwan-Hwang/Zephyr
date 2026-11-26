@@ -1,4 +1,5 @@
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tauri::{AppHandle, Manager as _};
 
 #[cfg(not(target_os = "macos"))]
@@ -56,6 +57,83 @@ pub fn release_tun_toggle() {
 /// Check if TUN toggle is in progress
 pub fn is_tun_toggling() -> bool {
     TUN_TOGGLING.load(Ordering::SeqCst)
+}
+
+fn tun_config_lock_error(error: &str) -> String {
+    let marker = if error.starts_with(crate::config_manager::RUN_CONFIG_POISONED) {
+        "TUN_UPDATE_POISONED"
+    } else {
+        "TUN_UPDATE_BUSY"
+    };
+    format!("{marker}: {error}")
+}
+
+/// Apply only the live TUN value, serialized with full runtime DNS reloads.
+/// The caller confirms it through the controller before recording a preference.
+#[tauri::command]
+pub async fn apply_runtime_tun(app: AppHandle, enable: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
+            .map_err(|error| tun_config_lock_error(&error))?;
+        if crate::prism::pipeline::core_start_in_progress() {
+            return Err("TUN_UPDATE_BUSY: core startup or reload is in progress".to_owned());
+        }
+        let state = app.state::<super::MihomoState>();
+        let (port, secret, instance) = {
+            let core = crate::backend_event::lock_best_effort(&state.0);
+            require_confirmed_tun_runtime(&core)?;
+            (
+                core.last_port().ok_or("Core is stopped")?,
+                core.last_secret().to_owned(),
+                core.started_at(),
+            )
+        };
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(1))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|error| error.to_string())?;
+        client
+            .patch(format!("http://127.0.0.1:{port}/configs"))
+            .bearer_auth(&secret)
+            .json(&serde_json::json!({ "tun": { "enable": enable } }))
+            .send()
+            .map_err(|error| {
+                if crate::config_manager::reload_may_still_land(&error) {
+                    let mut core = crate::backend_event::lock_best_effort(&state.0);
+                    let same_instance = core.last_port() == Some(port)
+                        && core.last_secret() == secret
+                        && core.started_at() == instance;
+                    if same_instance {
+                        core.mark_runtime_reload_unconfirmed();
+                    }
+                    drop(core);
+                    if same_instance {
+                        crate::speed_test::speed_test_cancel(None);
+                        crate::speed_test::lookup_exit_ip_cancel();
+                        crate::speed_test::notify_reloaded(&app);
+                    }
+                    format!("TUN_UPDATE_UNCONFIRMED: {}", error.without_url())
+                } else {
+                    error.without_url().to_string()
+                }
+            })?
+            .error_for_status()
+            .map_err(|error| error.without_url().to_string())?;
+        let core = crate::backend_event::lock_best_effort(&state.0);
+        if core.last_port() != Some(port)
+            || core.last_secret() != secret
+            || core.started_at() != instance
+            || crate::prism::pipeline::core_start_in_progress()
+        {
+            return Err("TUN_UPDATE_UNCONFIRMED: core changed during TUN update".to_owned());
+        }
+        drop(core);
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// TUN state the running core has confirmed after an override hot-reload,
@@ -300,7 +378,7 @@ impl From<String> for RootStartError {
 /// processes: an unrelated root mihomo service that happens to (re)start or
 /// hold the controller port must not make the app's core look started.
 #[cfg(target_os = "macos")]
-async fn get_managed_root_pids_async(core_path: std::path::PathBuf) -> Vec<i32> {
+pub(super) async fn get_managed_root_pids_async(core_path: std::path::PathBuf) -> Vec<i32> {
     tokio::task::spawn_blocking(move || managed_root_mihomo_pids(Some(&core_path)))
         .await
         .unwrap_or_default()
@@ -309,8 +387,8 @@ async fn get_managed_root_pids_async(core_path: std::path::PathBuf) -> Vec<i32> 
 /// Write back the run config the still-running core was started with, after a
 /// privileged restart failed without the script having run.
 #[cfg(target_os = "macos")]
-fn restore_run_config(config_file: &std::path::Path, original_config: &str) {
-    if let Err(e) = write_file_secure(config_file, original_config) {
+fn restore_run_config(config_file: &std::path::Path, original_config: &str, stop_epoch: u64) {
+    if let Err(e) = write_tun_config_unless_stopped(config_file, original_config, stop_epoch) {
         crate::emit_warn!(
             Config,
             CONFIG_PERSIST_FAILED,
@@ -329,8 +407,9 @@ fn root_script_failure(
     child: &mut std::process::Child,
     config_file: &std::path::Path,
     original_config: &str,
+    stop_epoch: u64,
 ) -> RootStartError {
-    restore_run_config(config_file, original_config);
+    restore_run_config(config_file, original_config, stop_epoch);
     let mut err = String::new();
     if let Some(mut stderr) = child.stderr.take() {
         let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
@@ -436,7 +515,19 @@ pub fn cancel_pending_root_start() {
 pub async fn restart_core_as_root(
     app: &AppHandle,
     enable_tun: bool,
+    stop_epoch: u64,
 ) -> Result<String, RootStartError> {
+    restart_core_as_root_with_config(app, enable_tun, stop_epoch)
+        .await
+        .map(|(secret, _)| secret)
+}
+
+#[cfg(target_os = "macos")]
+async fn restart_core_as_root_with_config(
+    app: &AppHandle,
+    enable_tun: bool,
+    stop_epoch: u64,
+) -> Result<(String, String), RootStartError> {
     let paths = resolve_app_paths(app)?;
     let core_path = get_core_exe_path(app)?;
     ensure_executable(&core_path)?;
@@ -470,7 +561,7 @@ pub async fn restart_core_as_root(
     let updated = update_tun_in_yaml(&content, enable_tun)
         .and_then(|toggled| set_secret_in_yaml(&toggled, &secret).map_err(|e| e.to_string()))?;
 
-    write_file_secure(&config_file, &updated)
+    write_tun_config_unless_stopped(&config_file, &updated, stop_epoch)
         .map_err(|e| format!("Failed to write config: {e}"))?;
 
     // Build the command: kill all mihomo (including root), wait, then start new
@@ -563,13 +654,13 @@ pub async fn restart_core_as_root(
         Ok(Some(spawned)) => spawned,
         Ok(None) => {
             // The app is quitting: no authorization is asked for.
-            restore_run_config(&config_file, &content);
+            restore_run_config(&config_file, &content, stop_epoch);
             return Err(RootStartError::ExecutionFailed(
                 "The app is quitting; the root core was not started".to_owned(),
             ));
         }
         Err(e) => {
-            restore_run_config(&config_file, &content);
+            restore_run_config(&config_file, &content, stop_epoch);
             return Err(RootStartError::ExecutionFailed(format!(
                 "Failed to spawn osascript: {e}"
             )));
@@ -583,7 +674,12 @@ pub async fn restart_core_as_root(
     match pending_script.try_wait(&mut child) {
         Ok(Some(status)) => {
             if !status.success() {
-                return Err(root_script_failure(&mut child, &config_file, &content));
+                return Err(root_script_failure(
+                    &mut child,
+                    &config_file,
+                    &content,
+                    stop_epoch,
+                ));
             }
         }
         Ok(None) => {
@@ -616,7 +712,12 @@ pub async fn restart_core_as_root(
             match pending_script.try_wait(&mut child) {
                 Ok(Some(status)) => {
                     if !status.success() {
-                        return Err(root_script_failure(&mut child, &config_file, &content));
+                        return Err(root_script_failure(
+                            &mut child,
+                            &config_file,
+                            &content,
+                            stop_epoch,
+                        ));
                     }
                     script_finished = true;
                     // This run re-verified every legacy candidate as root, just
@@ -794,7 +895,7 @@ pub async fn restart_core_as_root(
                 ));
             }
             // The script never ran, so the running core still uses the old config.
-            restore_run_config(&config_file, &content);
+            restore_run_config(&config_file, &content, stop_epoch);
             return Err(RootStartError::PrivilegeTimeout(
                 "osascript failed: timed out waiting for administrator privileges".to_owned(),
             ));
@@ -847,7 +948,7 @@ pub async fn restart_core_as_root(
     // still identify it if the binary is replaced or removed.
     record_root_core_exe(&core_path);
 
-    Ok(secret)
+    Ok((secret, updated))
 }
 
 /// On non-macOS platforms, this is a no-op
@@ -856,6 +957,7 @@ pub async fn restart_core_as_root(
 pub const fn restart_core_as_root(
     _app: &AppHandle,
     _enable_tun: bool,
+    _stop_epoch: u64,
 ) -> Result<String, RootStartError> {
     Ok(String::new())
 }
@@ -870,6 +972,82 @@ mod tests {
     use super::*;
     use serde_yaml::Value as YamlValue;
     use zephyr_core::config::tun::ensure_dns_hijack_entries;
+
+    #[test]
+    fn tun_config_lock_poison_is_not_reported_as_contention() {
+        assert!(
+            tun_config_lock_error(crate::config_manager::RUN_CONFIG_BUSY)
+                .starts_with("TUN_UPDATE_BUSY:")
+        );
+        let poison = format!(
+            "{}: Run config lock poisoned: another task failed",
+            crate::config_manager::RUN_CONFIG_POISONED
+        );
+        assert_eq!(
+            tun_config_lock_error(&poison),
+            format!("TUN_UPDATE_POISONED: {poison}")
+        );
+    }
+
+    #[test]
+    fn a_retired_tun_edit_cannot_recreate_the_runtime_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run_config.yaml");
+        let stale = super::super::core_process::user_stop_count().wrapping_sub(1);
+        assert!(write_tun_config_unless_stopped(&path, "tun: {enable: true}", stale).is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, "replacement").unwrap();
+        assert!(write_tun_config_unless_stopped(&path, "old backup", stale).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn recording_tun_changes_no_other_tun_fields() {
+        let source = "tun: {enable: false, dns-hijack: ['any:53']}\nrules: ['MATCH,DIRECT']\n";
+        let updated = record_tun_in_yaml(source, true).unwrap();
+        let actual: serde_yaml::Value = serde_yaml::from_str(&updated).unwrap();
+        let mut expected: serde_yaml::Value = serde_yaml::from_str(source).unwrap();
+        expected["tun"]["enable"] = serde_yaml::Value::Bool(true);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn tun_writes_wait_for_replacement_after_an_unknown_reload() {
+        let mut core = super::super::CoreData::new();
+        let instance = std::time::Instant::now();
+        core.set_started_at(Some(instance));
+        assert!(require_confirmed_tun_runtime(&core).is_ok());
+        core.mark_runtime_reload_unconfirmed();
+        assert!(require_confirmed_tun_runtime(&core)
+            .unwrap_err()
+            .starts_with("TUN_UPDATE_UNCONFIRMED:"));
+        core.set_started_at(Some(instance + Duration::from_secs(1)));
+        assert!(require_confirmed_tun_runtime(&core).is_ok());
+    }
+
+    #[test]
+    fn tun_records_require_the_observed_native_instance() {
+        let mut core = super::super::CoreData::new();
+        let stopped = core.instance_revision();
+        assert!(require_current_tun_record(&core, Some(stopped), false).is_ok());
+        assert!(require_current_tun_record(&core, Some(stopped), true).is_err());
+        core.set_last_port(Some(9090));
+        let first = std::time::Instant::now();
+        core.set_started_at(Some(first));
+        let running = core.instance_revision();
+        assert_ne!(running, stopped);
+        assert!(require_current_tun_record(&core, Some(stopped), false).is_err());
+        assert!(require_current_tun_record(&core, Some(running), true).is_ok());
+        assert!(require_current_tun_record(&core, None, true).is_err());
+        core.set_started_at(Some(first));
+        assert_eq!(core.instance_revision(), running);
+        core.set_started_at(Some(first + Duration::from_secs(1)));
+        assert!(require_current_tun_record(&core, Some(running), false).is_err());
+        core.set_last_port(None);
+        core.set_started_at(None);
+        assert!(require_current_tun_record(&core, Some(running), false).is_err());
+        assert!(require_current_tun_record(&core, Some(core.instance_revision()), false).is_ok());
+    }
 
     #[test]
     fn saved_tun_pref_reads_only_a_set_preference() {
@@ -1749,6 +1927,18 @@ pub async fn kill_all_mihomo_as_root_cmd(app: tauri::AppHandle) -> Result<(), St
 #[tauri::command]
 #[cfg(target_os = "macos")]
 pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<bool, String> {
+    // Keep replacement starts excluded until the verified teardown and its
+    // TUN-off preference commit both finish.
+    let _start_guard =
+        super::wait_for_start_lock(&super::CORE_START_LOCK, super::StartLockWait::Bounded)
+            .await
+            .ok_or_else(|| super::CORE_ALREADY_STARTING.to_owned())?;
+    let diagnostics = crate::speed_test::ReloadGuard::acquire();
+    let core_instance = {
+        let state = app.state::<super::MihomoState>();
+        let core = crate::backend_event::lock_best_effort(&state.0);
+        core.started_at()
+    };
     // Scope the privileged cleanup to this app's managed core: unrelated root
     // mihomo services must never be killed, and a self-restarting external
     // service must not be able to block TUN from being disabled.
@@ -1767,6 +1957,20 @@ pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<bool, String> {
     .await
     .map_err(|e| e.to_string())??;
 
+    {
+        let state = app.state::<super::MihomoState>();
+        let mut core = crate::backend_event::lock_best_effort(&state.0);
+        // A replacement may have been published after the root-exit check.
+        // Its confirmed diagnostic route belongs to that newer core.
+        if core.started_at() == core_instance && core.process().is_none() {
+            // Retire admission identity too, so a probe started before the
+            // verified kill cannot republish this core's diagnostic state.
+            core.set_last_port(None);
+            core.set_started_at(None);
+        }
+    }
+    drop(diagnostics);
+    crate::speed_test::notify_reloaded(&app);
     set_tun_mode(false);
     // Only the preference is recorded: the frontend restarts the core next, and
     // every start regenerates `run_config.yaml` from it. Nothing after the kill
@@ -1781,11 +1985,14 @@ pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<bool, String> {
 #[tauri::command]
 #[cfg(not(target_os = "macos"))]
 #[allow(clippy::needless_pass_by_value)]
-pub fn disable_tun_cmd(app: tauri::AppHandle) -> Result<(), String> {
-    set_tun_mode(false);
+pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<(), String> {
     // On Windows/Linux, TUN is handled via config change, no need for root kill
     // Just update the config
-    set_tun_enabled_internal(&app, false)
+    tokio::task::spawn_blocking(move || set_tun_enabled_internal(&app, false))
+        .await
+        .map_err(|error| format!("TUN config task failed: {error}"))??;
+    set_tun_mode(false);
+    Ok(())
 }
 
 /// Persist the `tun_enabled` preference in `settings.json` (never touches
@@ -1884,8 +2091,61 @@ pub fn record_tun_started(app: &AppHandle) -> bool {
     false
 }
 
+fn require_confirmed_tun_runtime(core: &super::CoreData) -> Result<(), String> {
+    if core.runtime_reload_unconfirmed() {
+        return Err(
+            "TUN_UPDATE_UNCONFIRMED: an earlier configuration reload may still apply; restart the core first"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn require_current_tun_record(
+    core: &super::CoreData,
+    expected_instance: Option<u64>,
+    enable: bool,
+) -> Result<(), String> {
+    if expected_instance != Some(core.instance_revision()) || (enable && core.last_port().is_none())
+    {
+        return Err("TUN_RECORD_RETIRED: the observed core is no longer current".to_owned());
+    }
+    require_confirmed_tun_runtime(core)
+}
+
+fn record_tun_in_yaml(source: &str, enable: bool) -> Result<String, String> {
+    let mut document: serde_yaml::Value =
+        serde_yaml::from_str(source).map_err(|error| error.to_string())?;
+    let mapping = document
+        .as_mapping_mut()
+        .ok_or("Runtime config must be a mapping")?;
+    let mut tun = zephyr_core::config::sanitizer::merged_mapping_get(mapping, "tun", 0)
+        .cloned()
+        .unwrap_or_else(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+    let fields = tun.as_mapping_mut().ok_or("Runtime TUN must be a mapping")?;
+    fields.insert(
+        serde_yaml::Value::String("enable".to_owned()),
+        serde_yaml::Value::Bool(enable),
+    );
+    mapping.insert(serde_yaml::Value::String("tun".to_owned()), tun);
+    serde_yaml::to_string(&document).map_err(|error| error.to_string())
+}
+
 /// Update TUN enable setting in `run_config.yaml` (without restarting core)
 pub fn set_tun_enabled_internal(app: &AppHandle, enable: bool) -> Result<(), String> {
+    let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
+        .map_err(|error| tun_config_lock_error(&error))?;
+    let stop_epoch = super::core_process::user_stop_count();
+    {
+        let state = app.state::<super::MihomoState>();
+        let core = crate::backend_event::lock_best_effort(&state.0);
+        require_confirmed_tun_runtime(&core)?;
+    }
+    if crate::prism::pipeline::core_start_in_progress() {
+        return Err(
+            "TUN config update refused during a core start or configuration reload".to_owned(),
+        );
+    }
     let paths = resolve_app_paths(app)?;
     let config_file = paths.core_dir.join("run_config.yaml");
 
@@ -1898,7 +2158,7 @@ pub fn set_tun_enabled_internal(app: &AppHandle, enable: bool) -> Result<(), Str
 
     let updated = update_tun_in_yaml(&content, enable)?;
 
-    write_file_secure(&config_file, &updated)
+    write_tun_config_unless_stopped(&config_file, &updated, stop_epoch)
         .map_err(|e| format!("Failed to write config: {e}"))?;
 
     if let Err(e) = sync_tun_settings(app, enable) {
@@ -1906,18 +2166,34 @@ pub fn set_tun_enabled_internal(app: &AppHandle, enable: bool) -> Result<(), Str
         // Roll the YAML back so the two files cannot disagree; if the rollback
         // itself fails, surface the original error (the next start reconciles
         // from the authoritative settings).
-        let _ = write_file_secure(&config_file, &content);
+        let _ = write_tun_config_unless_stopped(&config_file, &content, stop_epoch);
         return Err(e);
     }
 
     Ok(())
 }
 
+fn write_tun_config_unless_stopped(
+    path: &std::path::Path,
+    content: &str,
+    stop_epoch: u64,
+) -> Result<(), String> {
+    let _cleanup = super::core_process::RUN_CONFIG_CLEANUP_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if super::core_process::user_stopped_since(stop_epoch) {
+        return Err("TUN config write cancelled because the core was stopped".to_owned());
+    }
+    write_file_secure(path, content)
+}
+
 /// Tauri command to set TUN enabled in config (without restarting)
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn set_tun_enabled(app: tauri::AppHandle, enable: bool) -> Result<(), String> {
-    set_tun_enabled_internal(&app, enable)
+pub async fn set_tun_enabled(app: tauri::AppHandle, enable: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || set_tun_enabled_internal(&app, enable))
+        .await
+        .map_err(|error| format!("TUN config task failed: {error}"))?
 }
 
 /// Record the TUN preference for a state a caller has applied — or, with
@@ -1926,8 +2202,8 @@ pub fn set_tun_enabled(app: tauri::AppHandle, enable: bool) -> Result<(), String
 /// [`set_tun_enabled`] is the command for "make the core like this"; this one
 /// is for the flows that handle the core themselves — the privileged macOS
 /// restart, the non-macOS config patch, the Linux permission-gated restart —
-/// and only need the setting recorded. It deliberately does not touch
-/// `run_config.yaml`, so it cannot undo a change those flows made.
+/// and need the setting recorded. A confirmed live value also updates only
+/// `tun.enable` in `run_config.yaml`, so unrelated path reloads retain it.
 ///
 /// It exists so `patch_settings` can reject a non-null `tun_enabled`: a generic
 /// settings write is not aware that the flag describes the *running* core, and a
@@ -1945,26 +2221,113 @@ pub fn set_tun_enabled(app: tauri::AppHandle, enable: bool) -> Result<(), String
 /// preference the user was just told did not take effect.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn record_tun_enabled(
+pub async fn record_tun_enabled(
     app: tauri::AppHandle,
     enable: bool,
     already_applied: bool,
+    expected_instance: Option<u64>,
 ) -> Result<(), String> {
-    if !already_applied {
-        return sync_tun_settings(&app, enable);
-    }
-    if !enable {
-        return if record_tun_disabled(&app) {
+    tokio::task::spawn_blocking(move || {
+        if !already_applied {
+            return sync_tun_settings(&app, enable);
+        }
+        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
+            .map_err(|error| tun_config_lock_error(&error))?;
+        let state = app.state::<super::MihomoState>();
+        let (port, secret, instance, launch_config) = {
+            let core = crate::backend_event::lock_best_effort(&state.0);
+            require_current_tun_record(&core, expected_instance, enable)?;
+            (
+                core.last_port(),
+                core.last_secret().to_owned(),
+                core.started_at(),
+                core.confirmed_runtime_config()
+                    .filter(|_| {
+                        core.last_port() == Some(0) && core.process().is_none() && is_tun_mode()
+                    })
+                    .map(str::to_owned),
+            )
+        };
+        if crate::prism::pipeline::core_start_in_progress() {
+            return Err("TUN_RECORD_RETIRED: core configuration is changing".to_owned());
+        }
+        if port == Some(0)
+            && !(cfg!(target_os = "macos")
+                && instance.is_some()
+                && launch_config
+                    .as_deref()
+                    .is_some_and(|source| extract_tun_enabled_from_yaml(source) == enable))
+        {
+            return Err(
+                "TUN_RECORD_UNCONFIRMED: no confirmed controller-disabled launch".to_owned(),
+            );
+        }
+        if let Some(controller_port) = port.filter(|value| *value != 0) {
+            let live = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(1))
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|error| error.to_string())?
+                .get(format!("http://127.0.0.1:{controller_port}/configs"))
+                .bearer_auth(&secret)
+                .send()
+                .and_then(reqwest::blocking::Response::error_for_status)
+                .and_then(reqwest::blocking::Response::json::<serde_json::Value>)
+                .map_err(|error| format!("TUN_RECORD_UNCONFIRMED: {}", error.without_url()))?;
+            if live
+                .get("tun")
+                .and_then(|tun| tun.get("enable"))
+                .and_then(serde_json::Value::as_bool)
+                != Some(enable)
+            {
+                return Err(
+                    "TUN_RECORD_UNCONFIRMED: the running core has a different TUN state".to_owned(),
+                );
+            }
+        }
+        let _cleanup = super::core_process::RUN_CONFIG_CLEANUP_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Revalidate after I/O, then keep identity stable through publication.
+        let core = crate::backend_event::lock_best_effort(&state.0);
+        require_current_tun_record(&core, expected_instance, enable)?;
+        if core.last_port() != port
+            || core.last_secret() != secret
+            || core.started_at() != instance
+            || crate::prism::pipeline::core_start_in_progress()
+        {
+            return Err("TUN_RECORD_RETIRED: the observed core is no longer current".to_owned());
+        }
+        let runtime_saved = if port.is_some() {
+            resolve_app_paths(&app).and_then(|paths| {
+                let path = paths.core_dir.join("run_config.yaml");
+                let source = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+                let updated = record_tun_in_yaml(&source, enable)?;
+                write_file_secure(&path, &updated)?;
+                crate::prism::host::invalidate_rule_insert_cache();
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        let saved = if enable {
+            record_tun_started(&app)
+        } else {
+            record_tun_disabled(&app)
+        };
+        drop(core);
+        runtime_saved.map_err(|error| {
+            format!("TUN was applied, but saving the runtime configuration failed: {error}")
+        })?;
+        if saved {
             Ok(())
         } else {
-            Err("TUN is off, but saving that preference failed".to_owned())
-        };
-    }
-    if record_tun_started(&app) {
-        Ok(())
-    } else {
-        Err("TUN is on, but saving that preference failed".to_owned())
-    }
+            Err("TUN was applied, but saving that preference failed".to_owned())
+        }
+    })
+    .await
+    .map_err(|error| format!("TUN preference save task failed: {error}"))?
 }
 
 /// Reconcile the live TUN state with the `tun.enable` the running core
@@ -2193,22 +2556,55 @@ pub async fn restart_core_as_root_cmd(
     if !super::core_process::wait_for_running_stops().await {
         return Err(super::core_process::CORE_STILL_STOPPING.to_owned());
     }
+    let stop_epoch = super::core_process::user_stop_count();
     if super::core_process::user_stop_begins() != stops_before {
         return Err(super::core_process::CORE_STOPPED_BEFORE_START.to_owned());
     }
     let user_stopped = || super::core_process::user_stop_begins() != stops_before;
-    let restarted = restart_core_as_root(&app, enable_tun).await;
+    // Adopt from the same runtime file the privileged launch reads. Set the
+    // start guard under the writers' lock, then retain it through adoption so
+    // a no-reload Prism write cannot replace that file while authorization waits.
+    let config_start = tokio::task::spawn_blocking(|| {
+        let _config = crate::prism::pipeline::RUN_CONFIG_LOCK
+            .lock()
+            .map_err(|error| format!("Run config lock poisoned: {error}"))?;
+        Ok::<_, String>(crate::prism::pipeline::CoreStartGuard::acquire())
+    })
+    .await
+    .map_err(|error| format!("Start guard task failed: {error}"))??;
+    if user_stopped() {
+        return Err(super::core_process::CORE_STOPPED_BEFORE_START.to_owned());
+    }
+    let restarted = restart_core_as_root_with_config(&app, enable_tun, stop_epoch).await;
+    if let Some(error) = restarted.as_ref().err().filter(|error| error.script_ran()) {
+        // The helper may have replaced the tracked child before failing.
+        // Its old diagnostic route is no longer evidence of a live listener.
+        // Recovery/adoption will confirm a surviving or restarted core.
+        let state = app.state::<super::MihomoState>();
+        let mut core = crate::backend_event::lock_best_effort(&state.0);
+        core.set_speed_test_listener(None);
+        core.set_speed_test_group_owned(None);
+        core.set_confirmed_runtime_config(None);
+        drop(core);
+        drop(config_start);
+        crate::speed_test::notify_reloaded(&app);
+        return Err(if user_stopped() {
+            super::core_process::CORE_STOPPED_MEANWHILE.to_owned()
+        } else {
+            format!("{}: {}", ROOT_START_FAILED_MARKER, error.message())
+        });
+    }
     // The user stopped the core while the authorization waited: a failed
     // restart is not recovered (that would start the core they stopped),
     // and a root core it brought up is adopted only to be stopped again.
     if user_stopped() {
-        if let Ok(secret) = &restarted {
-            adopt_toggled_root_core(&app, secret).await;
+        if let Ok((secret, launch_content)) = &restarted {
+            adopt_toggled_root_core(&app, secret, launch_content).await;
             return stop_root_core_after_user_stop(&app, secret).await;
         }
         return Err(super::core_process::CORE_STOPPED_MEANWHILE.to_owned());
     }
-    let secret = restarted.map_err(|e| {
+    let (secret, launch_content) = restarted.map_err(|e| {
         // Preserve the "script ran" classification across the string boundary.
         // `root_start_failed` is what makes the frontend run its recovery: for
         // these variants the script already killed the user's core, so reporting
@@ -2220,13 +2616,15 @@ pub async fn restart_core_as_root_cmd(
             e.to_string()
         }
     })?;
-    adopt_toggled_root_core(&app, &secret).await;
+    adopt_toggled_root_core(&app, &secret, &launch_content).await;
     // A stop that ran while the adoption awaited the old child's exit found
     // no root core to stop yet, and the adoption then marked it running:
     // stop it now, as when the stop came during the authorization.
     if user_stopped() {
         return stop_root_core_after_user_stop(&app, &secret).await;
     }
+    drop(config_start);
+    crate::speed_test::notify_reloaded(&app);
     Ok(secret)
 }
 
@@ -2271,12 +2669,12 @@ async fn stop_root_core_after_user_stop(app: &AppHandle, secret: &str) -> Result
 ///
 /// The privileged script killed the tracked unprivileged child and started a
 /// root core on `run_config.yaml`. The controller port and proxy endpoint are
-/// re-read from that file rather than kept: a core that crashed before the
+/// taken from the launch snapshot rather than kept: a core that crashed before the
 /// toggle has had them cleared, and without them status reports the core as
 /// stopped, the next non-forced start cannot reuse the root core (and prompts
 /// for administrator rights again), and the system proxy has no endpoint.
 #[cfg(target_os = "macos")]
-async fn adopt_toggled_root_core(app: &AppHandle, secret: &str) {
+async fn adopt_toggled_root_core(app: &AppHandle, secret: &str, launch_content: &str) {
     let tracked = {
         let state = app.state::<super::MihomoState>();
         let mut guard = crate::backend_event::lock_best_effort(&state.0);
@@ -2290,24 +2688,26 @@ async fn adopt_toggled_root_core(app: &AppHandle, secret: &str) {
         })
         .await;
     }
-    let run_config = resolve_app_paths(app)
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p.core_dir.join("run_config.yaml")).ok());
-    let state = app.state::<super::MihomoState>();
-    let mut guard = crate::backend_event::lock_best_effort(&state.0);
-    if let Some(content) = run_config {
+    let listener = crate::speed_test::route_from_config(launch_content);
+    {
+        let state = app.state::<super::MihomoState>();
+        let mut guard = crate::backend_event::lock_best_effort(&state.0);
         guard.set_last_proxy_endpoint(super::core_process::extract_configured_proxy_endpoint(
-            &content,
+            launch_content,
         ));
         guard.set_last_port(Some(zephyr_core::process::parse_external_controller_port(
-            content,
+            launch_content.to_owned(),
         )));
+        guard.set_last_secret(secret.to_owned());
+        guard.set_last_custom_args(None);
+        guard.set_last_log_path(Some(get_tun_log_path()));
+        guard.set_started_at(Some(std::time::Instant::now()));
     }
-    guard.set_last_secret(secret.to_owned());
-    guard.set_last_custom_args(None);
-    guard.set_last_log_path(Some(get_tun_log_path()));
-    guard.set_started_at(Some(std::time::Instant::now()));
-    drop(guard);
+    let app_for_listener = app.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::speed_test::confirm_listener(&app_for_listener, listener);
+    })
+    .await;
 }
 
 /// On non-macOS platforms, this is a no-op

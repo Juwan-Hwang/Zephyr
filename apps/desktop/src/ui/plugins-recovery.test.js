@@ -1,0 +1,90 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+vi.mock('./prism.js', () => ({
+    overrideList: vi.fn(), overrideCreate: vi.fn(), overrideUpdate: vi.fn(), overrideDelete: vi.fn(),
+    overrideGetContent: vi.fn(), overrideSetContent: vi.fn(), overrideReorder: vi.fn(), overrideToggle: vi.fn(),
+    overrideTest: vi.fn(), overrideRefreshRemote: vi.fn(), overrideApplyAll: vi.fn(), overrideExport: vi.fn(), overrideImport: vi.fn(),
+}));
+vi.mock('../utils/logger.js', () => ({ rulesLogger: { warn: vi.fn(), debug: vi.fn(), info: vi.fn(), error: vi.fn() } }));
+vi.mock('./icons.js', () => ({ SVG_ICONS: {} }));
+vi.mock('./proxies.js', () => ({ stopSmartAutoTest: vi.fn(), startSmartAutoTest: vi.fn(), refreshProxies: vi.fn() }));
+vi.mock('../i18n.js', () => ({ t: (key) => key, currentLang: 'en' }));
+vi.mock('./notifications.js', () => ({ showNotification: vi.fn(), showModal: vi.fn(), showConfirmModal: vi.fn() }));
+vi.mock('../utils/focus-trap.js', () => ({ createFocusTrap: vi.fn(() => ({ activate: vi.fn(), deactivate: vi.fn() })) }));
+vi.mock('./link-dialog.js', () => ({ showLinkDialog: vi.fn() }));
+vi.mock('./editor/prism-editor.js', () => ({ createEditor: vi.fn(), getEditorContent: vi.fn() }));
+vi.mock('./events.js', () => ({ Bus: { on: vi.fn(), emit: vi.fn() }, Events: { I18N_APPLIED: 'i18n-applied' } }));
+vi.mock('./tray.js', () => ({ getLatestLandedSeq: vi.fn(), noteExternalClipboardWrite: vi.fn(), nextClipboardSeq: vi.fn(), withClipboardTimeout: (promise) => promise }));
+
+import { initPlugins } from './plugins.js';
+import { overrideList, overrideToggle, overrideApplyAll } from './prism.js';
+import { showNotification } from './notifications.js';
+
+const override = (id, enabled = true, pendingRemoval = false) => ({
+    id, name: id, enabled, pendingRemoval, ext: 'prismYaml', type: 'local', global: true,
+    profileIds: [], url: null, order: 0, createdAt: 0, updatedAt: null, lastSuccess: null,
+});
+
+describe('override recovery reads', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        overrideList.mockReset();
+        overrideToggle.mockReset();
+        document.body.innerHTML = '<button id="open-plugins-btn"></button><button id="plugin-disable-all-btn"></button><div id="plugin-panel"><div id="plugin-list"></div></div>';
+        initPlugins();
+    });
+    afterEach(() => document.body.replaceChildren());
+
+    it.each([false, true])('retains cards and returns focus only when Retry owns focus (%s)', async (focusedRetry) => {
+        overrideList.mockResolvedValueOnce([override('first')]).mockRejectedValueOnce(new Error('Unreadable metadata'))
+            .mockResolvedValueOnce([override('first', false, true)]);
+        overrideToggle.mockRejectedValueOnce(new Error('OVERRIDE_REMOVAL_PENDING: Removal needs Apply All'));
+        document.getElementById('open-plugins-btn').click();
+        await vi.waitFor(() => expect(document.querySelector('#plugin-list > [data-id]')).not.toBeNull());
+        const card = document.querySelector('#plugin-list > [data-id]');
+        card.querySelector('input[type="checkbox"]').click();
+        await vi.waitFor(() => expect(document.getElementById('plugin-list-retry')).not.toBeNull());
+        expect(document.querySelector('#plugin-list > [data-id]')).toBe(card);
+        expect(document.getElementById('plugin-list').dataset.unverified).toBe('true');
+        expect(document.getElementById('plugin-list').inert).toBe(true);
+        const retry = document.getElementById('plugin-list-retry');
+        const other = document.getElementById('open-plugins-btn');
+        (focusedRetry ? retry : other).focus();
+        retry.click();
+        await vi.waitFor(() => expect(document.getElementById('plugin-list-retry')).toBeNull());
+        expect(document.querySelector('#plugin-list > [data-id] input').checked).toBe(false);
+        expect(document.getElementById('plugin-list').inert).toBe(false);
+        expect(document.activeElement).toBe(focusedRetry ? document.querySelector('#plugin-list > [data-id]') : other);
+        expect(showNotification).toHaveBeenCalledWith('Removal needs Apply All', 'warning');
+    });
+
+    it('retries disabled pending removals and continues Disable All after a saved pending result', async () => {
+        overrideList.mockResolvedValueOnce([override('pending', false, true), override('active')])
+            .mockResolvedValueOnce([override('pending', false, true), override('active', false)]);
+        overrideToggle.mockRejectedValueOnce(new Error('OVERRIDE_REMOVAL_PENDING: Removal needs Apply All')).mockResolvedValueOnce(undefined);
+        document.getElementById('open-plugins-btn').click();
+        await vi.waitFor(() => expect(document.querySelectorAll('#plugin-list > [data-id]')).toHaveLength(2));
+        document.getElementById('plugin-disable-all-btn').click();
+        await vi.waitFor(() => expect(overrideList).toHaveBeenCalledTimes(2));
+        expect(overrideToggle).toHaveBeenNthCalledWith(1, 'pending', false);
+        expect(overrideToggle).toHaveBeenNthCalledWith(2, 'active', false);
+        expect(overrideApplyAll).not.toHaveBeenCalled();
+        await vi.waitFor(() => expect(showNotification).toHaveBeenCalledWith('Removal needs Apply All', 'warning'));
+    });
+
+    it('does not publish an older list after a newer recovery read failed', async () => {
+        overrideList.mockResolvedValueOnce([override('current')]);
+        document.getElementById('open-plugins-btn').click();
+        await vi.waitFor(() => expect(document.querySelector('#plugin-list > [data-id]')?.dataset.id).toBe('current'));
+        let release;
+        overrideList.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }))
+            .mockRejectedValueOnce(new Error('Current read failed'));
+        document.getElementById('open-plugins-btn').click();
+        document.getElementById('open-plugins-btn').click();
+        await vi.waitFor(() => expect(document.getElementById('plugin-list-retry')).not.toBeNull());
+        release([override('stale')]);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(document.querySelector('#plugin-list > [data-id]').dataset.id).toBe('current');
+        expect(document.getElementById('plugin-list').dataset.unverified).toBe('true');
+    });
+});

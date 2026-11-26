@@ -56,6 +56,161 @@ describe('tunnel list saves', () => {
         vi.clearAllMocks();
     });
 
+    it('retains the latest intent when a read matches an earlier unanswered save', async () => {
+        const { answers, save, tunnelsList, api, first, second } = await twoHeldDeletes();
+        answers[0]('unconfirmed');
+        await first;
+        await vi.waitFor(() => expect(answers).toHaveLength(2));
+        answers[1]('unconfirmed');
+        await second;
+        api.setTunnels([tunnelB], api.readMark(), 'a.yaml');
+        expect(deleteButtons(tunnelsList)).toHaveLength(0);
+        expect(unsavedRow(tunnelsList)).not.toBeNull();
+        api.setTunnels([tunnelA, tunnelB], api.readMark(), 'a.yaml');
+        expect(deleteButtons(tunnelsList)).toHaveLength(0);
+        expect(unsavedRow(tunnelsList)).not.toBeNull();
+        save.mockResolvedValueOnce(true);
+        await unsavedRow(tunnelsList).querySelector('button').onclick();
+        expect(save).toHaveBeenLastCalledWith({ tunnels: [] }, 'a.yaml');
+        expect(unsavedRow(tunnelsList)).toBeNull();
+    });
+
+    it('does not publish Retry for a core replaced during a dispatched save', async () => {
+        document.body.innerHTML = '<div id="list"></div><div id="empty"></div>';
+        const tunnelsList = document.getElementById('list');
+        let generation = 1;
+        const { save, answers } = heldSaves();
+        const api = initTunnelSettings({ addTunnelBtn: null, tunnelsList,
+            tunnelsEmpty: document.getElementById('empty'), initialTunnels: [], initialKnown: false,
+            saveConfigToCore: save, coreGeneration: () => generation });
+        api.setTunnels([tunnelA, tunnelB], undefined, 'a.yaml');
+        const pending = deleteButtons(tunnelsList)[0].onclick();
+        await vi.waitFor(() => expect(answers).toHaveLength(1));
+        generation = 2;
+        answers[0]('unconfirmed');
+        await pending;
+        expect(unsavedRow(tunnelsList)).toBeNull();
+        expect(save).toHaveBeenCalledOnce();
+    });
+
+    it('blocks stale Retry while a newer deletion is pending', async () => {
+        let finish = (/** @type {boolean} */ _result) => {};
+        const save = vi.fn().mockResolvedValueOnce('unconfirmed')
+            .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+            .mockResolvedValue(true);
+        const { tunnelsList } = mount(save);
+        await deleteButtons(tunnelsList)[0].onclick();
+        const deletion = deleteButtons(tunnelsList)[0].onclick();
+        try {
+            await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+            const retry = unsavedRow(tunnelsList).querySelector('button');
+            expect(retry.disabled).toBe(true);
+            await retry.onclick();
+            expect(save).toHaveBeenCalledTimes(2);
+        } finally { finish(false); await deletion; }
+        await unsavedRow(tunnelsList).querySelector('button').onclick();
+        expect(save).toHaveBeenLastCalledWith({ tunnels: [tunnelB] }, 'a.yaml');
+    });
+
+    it('does not retry a newer list whose edit finished while Retry read the profile', async () => {
+        document.body.innerHTML = '<div id="list"></div><div id="empty"></div>';
+        const tunnelsList = document.getElementById('list');
+        const save = vi.fn(async () => 'partial');
+        const readProfile = vi.fn(async () => 'a.yaml');
+        const api = initTunnelSettings({ addTunnelBtn: null, tunnelsList,
+            tunnelsEmpty: document.getElementById('empty'), initialTunnels: [], initialKnown: false,
+            saveConfigToCore: save, readFromCore: vi.fn(), readProfile });
+        api.setTunnels([tunnelA, tunnelB], undefined, 'a.yaml');
+        await deleteButtons(tunnelsList)[0].onclick();
+        let finishProfile;
+        readProfile.mockImplementationOnce(() => new Promise((resolve) => { finishProfile = resolve; }));
+        const retry = unsavedRow(tunnelsList).querySelector('button').onclick();
+        try {
+            await vi.waitFor(() => expect(finishProfile).toBeTypeOf('function'));
+            await deleteButtons(tunnelsList)[0].onclick();
+            expect(save).toHaveBeenCalledTimes(2);
+            expect(save).toHaveBeenLastCalledWith({ tunnels: [] }, 'a.yaml');
+            finishProfile('a.yaml');
+            await retry;
+            expect(save).toHaveBeenCalledTimes(2);
+            expect(unsavedRow(tunnelsList)).not.toBeNull();
+        } finally { finishProfile?.('a.yaml'); await retry; }
+    });
+
+    it.each([true, 'partial', 'unconfirmed'])('keeps Add recovery tied to its confirmation after core replacement: %s', async (result) => {
+        const { showModal } = await import('../notifications.js');
+        document.body.innerHTML = '<button id="add"></button><div id="list"></div><div id="empty"></div><div id="dialog"></div>';
+        const tunnelsList = document.getElementById('list');
+        const close = vi.fn();
+        vi.mocked(showModal).mockImplementationOnce((_title, _placeholder, _value, _custom, html, ready) => {
+            const area = document.getElementById('dialog');
+            // eslint-disable-next-line no-unsanitized/property -- trusted test markup from the tunnel dialog
+            area.innerHTML = html; // nosemgrep: js-innerhtml-assignment — trusted test markup from the tunnel dialog
+            ready(area, close);
+            return Promise.resolve(null);
+        });
+        let generation = 1;
+        let api;
+        const { save, answers } = heldSaves();
+        const readFromCore = vi.fn(async () => { api.setTunnels([tunnelB], undefined, 'a.yaml'); });
+        api = initTunnelSettings({ addTunnelBtn: document.getElementById('add'), tunnelsList,
+            tunnelsEmpty: document.getElementById('empty'), initialTunnels: [], initialKnown: false,
+            saveConfigToCore: save, coreGeneration: () => generation, readFromCore });
+        api.setTunnels([tunnelA], undefined, 'a.yaml');
+        document.getElementById('add').click();
+        await vi.waitFor(() => expect(document.getElementById('tunnel-confirm-btn')).not.toBeNull());
+        document.getElementById('tunnel-address-input').value = '127.0.0.1:7003';
+        document.getElementById('tunnel-target-input').value = 'c.example.com:80';
+        document.getElementById('tunnel-confirm-btn').click();
+        try {
+            await vi.waitFor(() => expect(answers).toHaveLength(1));
+            generation = 2;
+            answers[0](result);
+            if (result === 'unconfirmed') {
+                await vi.waitFor(() => expect(document.getElementById('tunnel-confirm-btn').disabled).toBe(false));
+                expect(close).not.toHaveBeenCalled();
+                expect(document.getElementById('tunnel-address-input').value).toBe('127.0.0.1:7003');
+                expect(document.getElementById('tunnel-target-input').value).toBe('c.example.com:80');
+            } else await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+            expect(readFromCore).toHaveBeenCalledOnce();
+            expect(tunnelsList.textContent).toContain(tunnelB.target);
+            expect(unsavedRow(tunnelsList)).toBeNull();
+        } finally { answers[0]?.(result); }
+    });
+
+    it('does not add a second copy when a replacement core already loaded the unconfirmed Add', async () => {
+        const { showModal } = await import('../notifications.js');
+        document.body.innerHTML = '<button id="add"></button><div id="list"></div><div id="empty"></div><div id="dialog"></div>';
+        const close = vi.fn();
+        vi.mocked(showModal).mockImplementationOnce((_title, _placeholder, _value, _custom, html, ready) => {
+            const area = document.getElementById('dialog');
+            // eslint-disable-next-line no-unsanitized/property -- trusted dialog fixture
+            area.innerHTML = html; // nosemgrep: js-innerhtml-assignment — trusted dialog fixture
+            ready(area, close);
+            return Promise.resolve(null);
+        });
+        let generation = 1;
+        let api;
+        const added = { network: ['tcp'], address: '127.0.0.1:7003', target: 'c.example.com:80' };
+        const save = vi.fn(async () => { generation = 2; return 'unconfirmed'; });
+        api = initTunnelSettings({ addTunnelBtn: document.getElementById('add'), tunnelsList: document.getElementById('list'),
+            tunnelsEmpty: document.getElementById('empty'), initialTunnels: [], initialKnown: false,
+            saveConfigToCore: save, coreGeneration: () => generation,
+            readFromCore: async () => { api.setTunnels([tunnelA, added], undefined, 'a.yaml'); } });
+        api.setTunnels([tunnelA], undefined, 'a.yaml');
+        document.getElementById('add').click();
+        await vi.waitFor(() => expect(document.getElementById('tunnel-confirm-btn')).not.toBeNull());
+        document.getElementById('tunnel-address-input').value = added.address;
+        document.getElementById('tunnel-target-input').value = added.target;
+        document.getElementById('tunnel-confirm-btn').click();
+        await vi.waitFor(() => expect(document.getElementById('tunnel-confirm-btn').disabled).toBe(false));
+        expect(save).toHaveBeenCalledOnce();
+        document.getElementById('tunnel-confirm-btn').click();
+        await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+        expect(save).toHaveBeenCalledOnce();
+        expect(deleteButtons(document.getElementById('list'))).toHaveLength(2);
+    });
+
     it('a full save shows no retry', async () => {
         const save = vi.fn(async () => true);
         const { tunnelsList } = mount(save);
@@ -285,6 +440,280 @@ describe('tunnel list saves', () => {
         expect(row).not.toBeNull();
         await row.querySelector('button').onclick();
         expect(save).toHaveBeenLastCalledWith({ tunnels: [] }, 'a.yaml');
+        expect(unsavedRow(tunnelsList)).toBeNull();
+    });
+
+    it('claims a Retry before its profile read finishes', async () => {
+        document.body.innerHTML = '<div id="list"></div><div id="empty"></div>';
+        const tunnelsList = document.getElementById('list');
+        let answer;
+        const readProfile = vi.fn(() => new Promise((resolve) => { answer = resolve; }));
+        const save = vi.fn(async () => 'unconfirmed');
+        const api = initTunnelSettings({
+            addTunnelBtn: null, tunnelsList, tunnelsEmpty: document.getElementById('empty'),
+            initialTunnels: [], initialKnown: false, saveConfigToCore: save,
+            readFromCore: vi.fn(async () => { api.setTunnels([], api.readMark(), 'a.yaml'); }), readProfile,
+        });
+        api.setTunnels([tunnelA], undefined, 'a.yaml');
+        api.resetAfterSave(await api.saveAfterPending(async () => 'unconfirmed', 'a.yaml'));
+        const retry = unsavedRow(tunnelsList).querySelector('button');
+        const first = retry.onclick();
+        try {
+            await vi.waitFor(() => expect(readProfile).toHaveBeenCalledOnce());
+            await retry.onclick();
+            expect(readProfile).toHaveBeenCalledOnce();
+            answer('a.yaml');
+            await first;
+            expect(save).toHaveBeenCalledExactlyOnceWith({ tunnels: [] }, 'a.yaml');
+        } finally { answer?.('a.yaml'); await first; }
+    });
+
+    it('retains an unconfirmed reset as the retry intent after a failed retry', async () => {
+        const save = vi.fn(async () => false);
+        const { tunnelsList, api } = mount(save);
+        const result = await api.saveAfterPending(async () => 'unconfirmed', 'a.yaml');
+        expect(api.resetAfterSave(result)).toBe(true);
+        expect(deleteButtons(tunnelsList)).toHaveLength(0);
+        api.setTunnels([{ ...tunnelA }, { ...tunnelB }], api.readMark(), 'a.yaml');
+        expect(deleteButtons(tunnelsList)).toHaveLength(0);
+        const row = unsavedRow(tunnelsList);
+        expect(row).not.toBeNull();
+        await row.querySelector('button').onclick();
+        expect(deleteButtons(tunnelsList)).toHaveLength(0);
+        expect(unsavedRow(tunnelsList)).not.toBeNull();
+        expect(save).toHaveBeenCalledExactlyOnceWith({ tunnels: [] }, 'a.yaml');
+        save.mockResolvedValue(true);
+        await unsavedRow(tunnelsList).querySelector('button').onclick();
+        expect(save).toHaveBeenCalledTimes(2);
+        expect(save).toHaveBeenLastCalledWith({ tunnels: [] }, 'a.yaml');
+        expect(unsavedRow(tunnelsList)).toBeNull();
+    });
+
+    it.each(['a.yaml', 'b.yaml'])('shows a differing first read instead of retrying an unknown baseline: %s', async (readProfile) => {
+        document.body.innerHTML = '<div id="list"></div><div id="empty"></div>';
+        const tunnelsList = document.getElementById('list');
+        const save = vi.fn(async () => true);
+        const api = initTunnelSettings({
+            addTunnelBtn: null,
+            tunnelsList,
+            tunnelsEmpty: document.getElementById('empty'),
+            initialTunnels: [], initialKnown: false,
+            saveConfigToCore: save,
+            coreGeneration: () => 1,
+        });
+        api.resetAfterSave(await api.saveAfterPending(async () => 'unconfirmed', 'a.yaml'));
+        api.setTunnels([{ ...tunnelA }], api.readMark(), readProfile);
+        expect(deleteButtons(tunnelsList)).toHaveLength(1);
+        expect(unsavedRow(tunnelsList)).toBeNull();
+        expect(save).not.toHaveBeenCalled();
+    });
+
+    it('does not move an old pending intent into a failed reset of another profile', async () => {
+        document.body.innerHTML = '<div id="list"></div><div id="empty"></div>';
+        const tunnelsList = document.getElementById('list');
+        const save = vi.fn(async () => 'unconfirmed');
+        const api = initTunnelSettings({
+            addTunnelBtn: null, tunnelsList, tunnelsEmpty: document.getElementById('empty'),
+            initialTunnels: [], initialKnown: false, saveConfigToCore: save,
+            coreGeneration: () => 1, readResetBaseline: async () => [{ ...tunnelA }],
+        });
+        api.setTunnels([{ ...tunnelA }, { ...tunnelB }], undefined, 'a.yaml');
+        await deleteButtons(tunnelsList)[0].onclick();
+        expect(unsavedRow(tunnelsList)).not.toBeNull();
+        api.resetAfterSave(await api.saveAfterPending(async () => false, 'b.yaml'));
+        expect(unsavedRow(tunnelsList)).toBeNull();
+        expect(deleteButtons(tunnelsList)).toHaveLength(1);
+        expect(tunnelsList.textContent).toContain(tunnelA.address);
+        expect(tunnelsList.textContent).not.toContain(tunnelB.address);
+    });
+
+    it.each([false, true])('captures a replacement profile baseline before an unconfirmed reset: readable=%s', async (readable) => {
+        document.body.innerHTML = '<div id="list"></div><div id="empty"></div>';
+        const tunnelsList = document.getElementById('list');
+        let generation = 1;
+        const readResetBaseline = vi.fn(async () => readable ? [{ ...tunnelB }] : null);
+        const api = initTunnelSettings({
+            addTunnelBtn: null, tunnelsList, tunnelsEmpty: document.getElementById('empty'),
+            initialTunnels: [], initialKnown: false, saveConfigToCore: vi.fn(async () => true),
+            coreGeneration: () => generation, readResetBaseline,
+        });
+        api.setTunnels([{ ...tunnelA }], undefined, 'a.yaml');
+        generation = 2;
+        const result = await api.saveAfterPending(async () => 'unconfirmed', 'b.yaml');
+        expect(readResetBaseline).toHaveBeenCalledWith('b.yaml');
+        api.resetAfterSave(result);
+        api.setTunnels([{ ...tunnelB }], api.readMark(), 'b.yaml');
+        expect(deleteButtons(tunnelsList)).toHaveLength(readable ? 0 : 1);
+        expect(unsavedRow(tunnelsList) !== null).toBe(readable);
+    });
+
+    it('does not retain a reset merely because a new target matches the old baseline', async () => {
+        document.body.innerHTML = '<div id="list"></div><div id="empty"></div>';
+        const tunnelsList = document.getElementById('list');
+        let generation = 1;
+        const api = initTunnelSettings({
+            addTunnelBtn: null, tunnelsList, tunnelsEmpty: document.getElementById('empty'),
+            initialTunnels: [], initialKnown: false, saveConfigToCore: vi.fn(async () => true),
+            coreGeneration: () => generation,
+        });
+        api.setTunnels([{ ...tunnelA }], undefined, 'a.yaml');
+        generation = 2;
+        api.resetAfterSave(await api.saveAfterPending(async () => 'unconfirmed', 'b.yaml'));
+        api.setTunnels([{ ...tunnelA }], api.readMark(), 'b.yaml');
+        expect(deleteButtons(tunnelsList)).toHaveLength(1);
+        expect(unsavedRow(tunnelsList)).toBeNull();
+    });
+
+    it('shows newer tunnels from the same core instead of retrying a stale reset', async () => {
+        const save = vi.fn(async () => true);
+        const { tunnelsList, api } = mount(save);
+        api.resetAfterSave(await api.saveAfterPending(async () => 'unconfirmed', 'a.yaml'));
+        const newer = { network: ['tcp'], address: '127.0.0.1:7003', target: 'new.example.com:80' };
+        api.setTunnels([tunnelA, tunnelB, newer], api.readMark(), 'a.yaml');
+        expect(deleteButtons(tunnelsList)).toHaveLength(3);
+        expect(tunnelsList.textContent).toContain(newer.address);
+        expect(unsavedRow(tunnelsList)).toBeNull();
+        expect(save).not.toHaveBeenCalled();
+    });
+
+    it('does not retry an unconfirmed edit over a replacement core list for the same profile', async () => {
+        document.body.innerHTML = '<div id="list"></div><div id="empty"></div>';
+        const tunnelsList = document.getElementById('list');
+        const save = vi.fn(async () => 'unconfirmed');
+        const newer = { network: ['tcp'], address: '127.0.0.1:7003', target: 'new.example.com:80' };
+        let generation = 1;
+        const readFromCore = vi.fn(async () => { api.setTunnels([{ ...tunnelA }, { ...tunnelB }, newer], api.readMark(), 'a.yaml'); });
+        const api = initTunnelSettings({
+            addTunnelBtn: null,
+            tunnelsList,
+            tunnelsEmpty: document.getElementById('empty'),
+            initialTunnels: [], initialKnown: false,
+            saveConfigToCore: save,
+            readFromCore,
+            readProfile: async () => 'a.yaml',
+            coreGeneration: () => generation,
+        });
+        api.setTunnels([{ ...tunnelA }, { ...tunnelB }], undefined, 'a.yaml');
+        await deleteButtons(tunnelsList)[0].onclick();
+        const retry = unsavedRow(tunnelsList).querySelector('button');
+        generation = 2;
+        await retry.onclick();
+        expect(readFromCore).toHaveBeenCalledOnce();
+        expect(save).toHaveBeenCalledOnce();
+        expect(deleteButtons(tunnelsList)).toHaveLength(3);
+        expect(tunnelsList.textContent).toContain(newer.address);
+        expect(unsavedRow(tunnelsList)).toBeNull();
+    });
+
+    it('does not overwrite a newer same-core list discovered before Retry', async () => {
+        document.body.innerHTML = '<div id="list"></div><div id="empty"></div>';
+        const tunnelsList = document.getElementById('list');
+        const { save, answers } = heldSaves();
+        const newer = { network: ['tcp'], address: '127.0.0.1:7003', target: 'new.example:80' };
+        let live = [tunnelA, tunnelB];
+        const api = initTunnelSettings({ addTunnelBtn: null, tunnelsList,
+            tunnelsEmpty: document.getElementById('empty'), initialTunnels: [], initialKnown: false,
+            saveConfigToCore: save, readProfile: async () => 'a.yaml',
+            readFromCore: async () => { api.setTunnels(live, api.readMark(), 'a.yaml'); } });
+        api.setTunnels(live, undefined, 'a.yaml');
+        const deleting = deleteButtons(tunnelsList)[0].onclick();
+        try {
+            await vi.waitFor(() => expect(answers).toHaveLength(1));
+            live = [tunnelA, tunnelB, newer];
+            expect(api.setTunnels(live, api.readMark(), 'a.yaml')).toBe(false);
+            answers[0]('unconfirmed');
+            await deleting;
+            await unsavedRow(tunnelsList).querySelector('button').onclick();
+            expect(save).toHaveBeenCalledOnce();
+            expect(tunnelsList.textContent).toContain(newer.target);
+            expect(unsavedRow(tunnelsList)).toBeNull();
+        } finally { answers[0]?.('unconfirmed'); await deleting; }
+    });
+
+    it('retains the first baseline through repeated unconfirmed resets', async () => {
+        document.body.innerHTML = '<div id="list"></div><div id="empty"></div>';
+        const tunnelsList = document.getElementById('list');
+        let generation = 1;
+        const save = vi.fn(async () => true);
+        const api = initTunnelSettings({ addTunnelBtn: null, tunnelsList,
+            tunnelsEmpty: document.getElementById('empty'), initialTunnels: [], initialKnown: false,
+            saveConfigToCore: save, coreGeneration: () => generation });
+        api.setTunnels([tunnelA], undefined, 'a.yaml');
+        api.resetAfterSave(await api.saveAfterPending(async () => 'unconfirmed', 'a.yaml'));
+        api.setTunnels([], api.readMark(), 'a.yaml');
+        api.resetAfterSave(await api.saveAfterPending(async () => 'unconfirmed', 'a.yaml'));
+        generation = 2;
+        api.setTunnels([tunnelA], api.readMark(), 'a.yaml');
+        expect(deleteButtons(tunnelsList)).toHaveLength(0);
+        expect(unsavedRow(tunnelsList)).not.toBeNull();
+        await unsavedRow(tunnelsList).querySelector('button').onclick();
+        expect(save).toHaveBeenCalledWith({ tunnels: [] }, 'a.yaml');
+    });
+
+    it('captures a queued save baseline after the preceding save confirms', async () => {
+        document.body.innerHTML = '<div id="list"></div><div id="empty"></div>';
+        const tunnelsList = document.getElementById('list');
+        const { save, answers } = heldSaves();
+        let generation = 1;
+        const api = initTunnelSettings({ addTunnelBtn: null, tunnelsList,
+            tunnelsEmpty: document.getElementById('empty'), initialTunnels: [], initialKnown: false,
+            saveConfigToCore: save, coreGeneration: () => generation });
+        api.setTunnels([tunnelA, tunnelB], undefined, 'a.yaml');
+        const first = deleteButtons(tunnelsList)[0].onclick();
+        await confirmed();
+        const second = deleteButtons(tunnelsList)[0].onclick();
+        try {
+            await vi.waitFor(() => expect(answers).toHaveLength(1));
+            answers[0](true); await first;
+            await vi.waitFor(() => expect(answers).toHaveLength(2));
+            answers[1]('unconfirmed'); await second;
+            generation = 2;
+            api.setTunnels([tunnelB], api.readMark(), 'a.yaml');
+            expect(deleteButtons(tunnelsList)).toHaveLength(0);
+            expect(unsavedRow(tunnelsList)).not.toBeNull();
+        } finally {
+            save.mockImplementation(async () => false);
+            answers[0]?.(false); answers[1]?.(false);
+            await Promise.all([first, second]);
+        }
+    });
+
+    it.each(['same', 'profile-changed', 'list-changed'])('retains a pending deletion after restart only with its original baseline: %s', async (state) => {
+        document.body.innerHTML = '<div id="list"></div><div id="empty"></div>';
+        const tunnelsList = document.getElementById('list');
+        const save = vi.fn().mockResolvedValueOnce('unconfirmed').mockResolvedValue(true);
+        let generation = 1;
+        const api = initTunnelSettings({ addTunnelBtn: null, tunnelsList,
+            tunnelsEmpty: document.getElementById('empty'), initialTunnels: [], initialKnown: false,
+            saveConfigToCore: save, coreGeneration: () => generation });
+        api.setTunnels([tunnelA, tunnelB], undefined, 'a.yaml');
+        await deleteButtons(tunnelsList)[0].onclick();
+        // Observing the pending list before restart must not replace its original baseline.
+        api.setTunnels([tunnelB], api.readMark(), 'a.yaml');
+        generation = 2;
+        api.setTunnels(state === 'list-changed' ? [tunnelA] : [tunnelA, tunnelB], api.readMark(), state === 'profile-changed' ? 'b.yaml' : 'a.yaml');
+        expect(save).toHaveBeenCalledOnce();
+        if (state === 'same') {
+            expect(deleteButtons(tunnelsList)).toHaveLength(1);
+            expect(tunnelsList.textContent).toContain(tunnelB.target);
+            const retry = unsavedRow(tunnelsList);
+            expect(retry).not.toBeNull();
+            await retry.querySelector('button').onclick();
+            expect(save).toHaveBeenLastCalledWith({ tunnels: [tunnelB] }, 'a.yaml');
+            expect(unsavedRow(tunnelsList)).toBeNull();
+        } else expect(unsavedRow(tunnelsList)).toBeNull();
+    });
+
+    it('restores the last pending list when a subsequent edit fails', async () => {
+        const save = vi.fn().mockResolvedValueOnce('unconfirmed').mockResolvedValueOnce(false).mockResolvedValue(true);
+        const { tunnelsList } = mount(save);
+        await deleteButtons(tunnelsList)[0].onclick();
+        expect(deleteButtons(tunnelsList)).toHaveLength(1);
+        await deleteButtons(tunnelsList)[0].onclick();
+        expect(deleteButtons(tunnelsList)).toHaveLength(1);
+        expect(tunnelsList.textContent).toContain(tunnelB.address);
+        await unsavedRow(tunnelsList).querySelector('button').onclick();
+        expect(save).toHaveBeenLastCalledWith({ tunnels: [tunnelB] }, 'a.yaml');
         expect(unsavedRow(tunnelsList)).toBeNull();
     });
 
