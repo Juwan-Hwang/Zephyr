@@ -11,7 +11,9 @@ use zephyr_core::config::subscription::{
 };
 
 use super::core_process::ensure_app_storage;
-use super::crypto::{load_metadata, lock_metadata, save_metadata, write_profile_file};
+use super::crypto::{
+    load_metadata, lock_metadata, require_persistent_machine_key, save_metadata, write_profile_file,
+};
 use super::{MihomoState, MAX_RESPONSE_SIZE};
 #[allow(unused_imports)]
 use crate::emit_warn;
@@ -592,6 +594,27 @@ pub(crate) async fn check_mihomo_dns_is_private(
 /// 全局互斥锁，确保并发的订阅下载任务在尝试临时切换 Mihomo global 模式时不发生竞态。
 static GLOBAL_MODE_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
+
+/// Keep a full runtime overlay ordered with user and temporary mode changes.
+pub(crate) async fn lock_mode_for_overlay(
+    app: &AppHandle,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    let guard = tokio::time::timeout(
+        Duration::from_millis(1500),
+        GLOBAL_MODE_LOCK.clone().lock_owned(),
+    )
+    .await
+    .map_err(|_elapsed| "Proxy mode is changing; retry the runtime update".to_owned())?;
+    // Temporary downloads release the mode lock while streaming. A full
+    // reload would reset their selected route, so wait for their restore.
+    if GLOBAL_FALLBACK_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("Subscription fallback is active; retry the runtime update".to_owned());
+    }
+    if read_global_mode_restore_marker(app).is_some() {
+        return Err("Subscription mode restoration is pending; retry the runtime update".to_owned());
+    }
+    Ok(guard)
+}
 
 /// Set while a global-mode fallback is in progress (switches done, download
 /// running, restore pending).
@@ -2489,6 +2512,8 @@ pub(crate) async fn download_sub_inner_with_budget(
     // We set a cumulative internal budget across reconciliation, all tiers, and DNS resolution
     // to guarantee completion, cleanup, YAML parsing, and transactional file saving before caller timeout.
     let total_deadline = std::time::Instant::now() + budget;
+    // Reject a download that cannot be saved before recovery queries or mode writes.
+    require_persistent_machine_key()?;
     // Cap reconciliation work to 2500ms (or at most half of budget) so lock contention cannot consume
     // the shared budget needed by downstream download tiers.
     let max_reconcile = Duration::from_millis(2500).min(budget / 2);
@@ -2880,7 +2905,8 @@ pub(crate) fn read_dropped_profile(path: &std::path::Path) -> Option<String> {
 /// An entry spelled another way counts too when it now resolves to the
 /// written file (a file system that ignores case or Unicode normalization);
 /// an entry that is a symlink is a separate profile and stays. When the
-/// metadata cannot be saved, the written file is removed again.
+/// metadata cannot be saved, the written file is removed again. With a
+/// session-only key, plaintext imports choose an unreserved name instead.
 pub(crate) fn save_dropped_profile(
     paths: &super::AppPaths,
     target: &std::path::Path,
@@ -2888,9 +2914,32 @@ pub(crate) fn save_dropped_profile(
     content: &str,
     encrypt: bool,
 ) -> Result<(), String> {
+    save_dropped_profile_with_key_status(
+        paths,
+        target,
+        name,
+        content,
+        encrypt,
+        super::crypto::is_machine_key_persisted,
+    )
+}
+
+fn save_dropped_profile_with_key_status(
+    paths: &super::AppPaths,
+    target: &std::path::Path,
+    name: &str,
+    content: &str,
+    encrypt: bool,
+    key_persisted: impl FnOnce() -> bool,
+) -> Result<(), String> {
     let _metadata_guard = lock_metadata();
-    write_profile_file(target, content, encrypt)?;
     let mut metadata = load_metadata(paths);
+    if !key_persisted() {
+        let free_name = dropped_profile_name_without_metadata(&paths.profiles_dir, name, &metadata);
+        let free_target = paths.profiles_dir.join(free_name);
+        return write_profile_file(&free_target, content, false);
+    }
+    write_profile_file(target, content, encrypt)?;
     let written = target.canonicalize().ok();
     let before = metadata.configs.len();
     metadata.configs.retain(|key, _| {
@@ -2915,6 +2964,33 @@ pub(crate) fn save_dropped_profile(
         }
     }
     Ok(())
+}
+
+fn dropped_profile_name_without_metadata(
+    profiles_dir: &std::path::Path,
+    name: &str,
+    metadata: &super::crypto::ProfilesMetadata,
+) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+
+    // Missing entries cannot be canonicalized. Conservatively reserve their
+    // Unicode/case aliases so importing never attaches stale subscription data.
+    #[allow(clippy::iter_over_hash_type)]
+    let reserved: std::collections::HashSet<String> = metadata
+        .configs
+        .keys()
+        .map(|key| key.nfc().collect::<String>().to_lowercase())
+        .collect();
+    let allowed =
+        |candidate: &str| !reserved.contains(&candidate.nfc().collect::<String>().to_lowercase());
+    if allowed(name)
+        && !name.eq_ignore_ascii_case(RUN_CONFIG_FILE_NAME)
+        && !profile_entry_exists(&profiles_dir.join(name))
+    {
+        name.to_owned()
+    } else {
+        next_free_profile_name_where(profiles_dir, name, allowed)
+    }
 }
 
 /// The name and text a profile file dropped on the window is saved under,
@@ -3073,6 +3149,14 @@ fn profile_entry_exists(path: &std::path::Path) -> bool {
 /// boundary) to leave room for the widest suffix; the cut is the same for
 /// every call, so the suffix search stays consistent.
 fn next_free_profile_name(profiles_dir: &std::path::Path, clean_name: &str) -> String {
+    next_free_profile_name_where(profiles_dir, clean_name, |_| true)
+}
+
+fn next_free_profile_name_where(
+    profiles_dir: &std::path::Path,
+    clean_name: &str,
+    allowed: impl Fn(&str) -> bool,
+) -> String {
     // Strip the YAML extension case-insensitively so the collision
     // suffix lands before it (`Foo.YAML` → `Foo-1.YAML`): appending
     // after it would make `Foo.YAML-1`, whose extension is not YAML
@@ -3118,7 +3202,7 @@ fn next_free_profile_name(profiles_dir: &std::path::Path, clean_name: &str) -> S
     // and otherwise take the next free suffix, wrapping to the low gaps.
     let free_name = |n: u32| {
         let name = format!("{stem}-{n}{ext}");
-        (!profile_entry_exists(&profiles_dir.join(&name))).then_some(name)
+        (allowed(&name) && !profile_entry_exists(&profiles_dir.join(&name))).then_some(name)
     };
     (max_suffix..=u32::MAX)
         .chain(1..max_suffix)
@@ -3333,6 +3417,10 @@ async fn download_sub_inner_raw(
     let safe_name = validate_subscription_name(&name).map_err(|e| e.to_string())?;
 
     let (host, port, user_entered_private) = validate_subscription_url_basic(&url)?;
+    // Every subscription saves an encrypted URL in metadata, even when its
+    // profile itself is plaintext. Fail before network work or mode changes.
+    require_persistent_machine_key()?;
+
     let trusted_private_literal = is_literal_private_host(&host);
     let private_suffix_host = user_entered_private && !trusted_private_literal;
     let user_entered_private_literal = trusted_private_literal;
@@ -3936,6 +4024,7 @@ async fn download_sub_inner_raw(
         } else {
             clean_name.clone()
         };
+        let restore_path = paths.profiles_dir.join(&stored_name);
         let backup_path = if target_path.exists() {
             if !overwrite {
                 // Still taken after picking a free suffix: refuse to clobber it.
@@ -3959,7 +4048,7 @@ async fn download_sub_inner_raw(
             let _ = std::fs::remove_file(&temp_path);
             if let Some(bp) = backup_path.as_ref() {
                 if bp.exists() {
-                    let _ = std::fs::rename(bp, &target_path);
+                    let _ = std::fs::rename(bp, &restore_path);
                 }
             }
             return Err(format!("Failed to apply config file: {e}"));
@@ -4081,29 +4170,14 @@ async fn download_sub_inner_raw(
                 Ok(())
             }
             Err(e) => {
-                // Rollback under lock to prevent cleanup_metadata_cache
-                // from removing the metadata entry while the file is
-                // temporarily absent during rollback.
-                if let Err(rm_err) = std::fs::remove_file(&target_path) {
-                    emit_warn!(
-                        Subscription,
-                        SUB_UPDATE_FAILED,
-                        "Rollback: failed to remove {clean_name}: {rm_err}"
-                    );
-                }
-                if let Some(bp) = backup_path.as_ref() {
-                    if bp.exists() {
-                        if let Err(rn_err) = std::fs::rename(bp, &target_path) {
-                            emit_warn!(
-                                Subscription,
-                                SUB_UPDATE_FAILED,
-                                "Rollback: failed to restore {clean_name} from {:?}: {rn_err}",
-                                bp
-                            );
-                        }
-                    }
-                }
-                Err(e)
+                // Keep metadata cleanup excluded while restoring the old
+                // profile or removing a newly created one.
+                Err(rollback_profile_after_metadata_failure(
+                    &target_path,
+                    backup_path.as_deref(),
+                    &restore_path,
+                    &e,
+                ))
             }
         }
     };
@@ -4113,9 +4187,7 @@ async fn download_sub_inner_raw(
     // needs to be kept out.
     drop(transform_guard);
 
-    if let Err(e) = metadata_result {
-        return Err(format!("Metadata save failed (config rolled back): {e}"));
-    }
+    metadata_result?;
 
     // Success — clean up backup
     // (backup_path is derived from unique_id, so we can reconstruct it)
@@ -4128,6 +4200,64 @@ async fn download_sub_inner_raw(
         message: format!("Config saved as {clean_name}"),
         name: clean_name,
     })
+}
+
+fn rollback_profile_after_metadata_failure(
+    target: &std::path::Path,
+    backup: Option<&std::path::Path>,
+    restore_target: &std::path::Path,
+    error: &str,
+) -> String {
+    if let Some(backup_path) = backup {
+        // Replacement rename leaves the published profile intact if the
+        // backup is missing or cannot be restored. APFS may keep the replaced
+        // entry's spelling, so repair that only after restoring the old bytes.
+        return match std::fs::rename(backup_path, restore_target) {
+            Ok(()) => match restore_profile_filename_spelling(restore_target) {
+                Ok(()) => format!("Metadata save failed (config rolled back): {error}"),
+                Err(spelling) => format!(
+                    "Metadata save failed: {error}; previous profile contents were restored at {}, but its original filename could not be restored: {spelling}. Metadata may refer to a different spelling.",
+                    restore_target.display()
+                ),
+            },
+            Err(restore) => format!(
+                "Metadata save failed: {error}; rollback failed: {restore}; the replacement profile was not removed at {} and its metadata may still describe the previous profile. Previous-profile backup path for recovery: {}",
+                target.display(),
+                backup_path.display()
+            ),
+        };
+    }
+    match std::fs::remove_file(target) {
+        Ok(()) => format!("Metadata save failed (config rolled back): {error}"),
+        Err(remove) if remove.kind() == std::io::ErrorKind::NotFound => {
+            format!("Metadata save failed (config rolled back): {error}")
+        }
+        Err(remove) => format!(
+            "Metadata save failed: {error}; rollback failed to remove the new profile at {}: {remove}",
+            target.display()
+        ),
+    }
+}
+
+fn restore_profile_filename_spelling(path: &std::path::Path) -> Result<(), String> {
+    let directory = path.parent().ok_or("Profile has no parent directory")?;
+    let desired = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or("Profile filename is not valid UTF-8")?;
+    let stored = super::config_manager::actual_entry_name(directory, desired);
+    if stored != desired {
+        // Rename the restored entry itself. Moving a separate backup onto it
+        // can preserve the destination's old spelling on case-insensitive APFS.
+        std::fs::rename(directory.join(stored), path).map_err(|error| error.to_string())?;
+    }
+    for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
+        let stored_entry = entry.map_err(|error| error.to_string())?;
+        if stored_entry.file_name() == std::ffi::OsStr::new(desired) {
+            return Ok(());
+        }
+    }
+    Err(format!("The directory entry is not named '{desired}'"))
 }
 
 fn log_sub_update_failure(name: &str, err: &str) {
@@ -4273,6 +4403,93 @@ pub async fn fetch_text(app: AppHandle, url: String) -> Result<String, String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn metadata_failure_reports_successful_profile_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("profile.yaml");
+        let backup = dir.path().join(".sub-test.bak");
+        std::fs::write(&target, "new profile").unwrap();
+        std::fs::write(&backup, "previous profile").unwrap();
+        let error = super::rollback_profile_after_metadata_failure(
+            &target,
+            Some(&backup),
+            &target,
+            "metadata unavailable",
+        );
+        assert!(error.contains("config rolled back"));
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "previous profile"
+        );
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn metadata_failure_preserves_replacement_when_backup_restore_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("profile.yaml");
+        let backup = dir.path().join(".sub-missing.bak");
+        std::fs::write(&target, "new profile").unwrap();
+        let error = super::rollback_profile_after_metadata_failure(
+            &target,
+            Some(&backup),
+            &target,
+            "metadata unavailable",
+        );
+        assert!(!error.contains("config rolled back"));
+        assert!(error.contains("replacement profile was not removed"));
+        assert!(error.contains("metadata may still describe the previous profile"));
+        assert!(error.contains(&backup.display().to_string()));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new profile");
+    }
+
+    #[test]
+    fn metadata_failure_restores_original_filename_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("Work.yaml");
+        let replacement = dir.path().join("WORK.yaml");
+        let backup = dir.path().join(".sub-test.bak");
+        std::fs::write(&original, "previous profile").unwrap();
+        if !replacement.exists() {
+            return; // These spellings are different profiles on this volume.
+        }
+        std::fs::rename(&original, &backup).unwrap();
+        std::fs::write(&replacement, "new profile").unwrap();
+        let error = super::rollback_profile_after_metadata_failure(
+            &replacement,
+            Some(&backup),
+            &original,
+            "metadata unavailable",
+        );
+        assert!(error.contains("config rolled back"));
+        assert_eq!(
+            std::fs::read_to_string(&original).unwrap(),
+            "previous profile"
+        );
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("Work.yaml")]);
+    }
+
+    #[test]
+    fn metadata_failure_reports_a_new_profile_that_cannot_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("profile.yaml");
+        std::fs::create_dir(&target).unwrap();
+        let error = super::rollback_profile_after_metadata_failure(
+            &target,
+            None,
+            &target,
+            "metadata unavailable",
+        );
+        assert!(!error.contains("config rolled back"));
+        assert!(error.contains("failed to remove the new profile"));
+        assert!(error.contains(&target.display().to_string()));
+        assert!(target.exists());
+    }
+
     #[test]
     fn group_switch_status_maps_answers() {
         use super::{group_switch_status_outcome, GroupSwitchFailure};
@@ -4834,7 +5051,7 @@ mod tests {
         use super::super::crypto::{
             load_metadata, save_metadata, ConfigMetadata, ProfilesMetadata,
         };
-        use super::save_dropped_profile;
+        use super::save_dropped_profile_with_key_status;
 
         let dir = tempfile::tempdir().unwrap();
         let paths = super::super::AppPaths {
@@ -4847,10 +5064,11 @@ mod tests {
         // and one for another profile.
         let mut metadata = ProfilesMetadata::default();
         for name in ["foo.yaml", "other.yaml"] {
+            // Entry ownership is independent of encrypted URL contents.
             metadata.configs.insert(
                 name.to_owned(),
                 ConfigMetadata {
-                    url: Some(format!("https://sub.example.com/{name}")),
+                    last_updated: Some(1),
                     ..Default::default()
                 },
             );
@@ -4858,11 +5076,96 @@ mod tests {
         save_metadata(&paths, &metadata).unwrap();
 
         let target = paths.profiles_dir.join("foo.yaml");
-        save_dropped_profile(&paths, &target, "foo.yaml", "proxies: []\n", false).unwrap();
+        save_dropped_profile_with_key_status(
+            &paths,
+            &target,
+            "foo.yaml",
+            "proxies: []\n",
+            false,
+            || true,
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "proxies: []\n");
         let metadata = load_metadata(&paths);
         assert!(!metadata.configs.contains_key("foo.yaml"));
         assert!(metadata.configs.contains_key("other.yaml"));
+    }
+
+    #[test]
+    fn plaintext_drop_with_session_key_preserves_legacy_metadata() {
+        assert_drop_with_session_key_preserves_legacy_metadata(false);
+    }
+
+    #[test]
+    fn encrypted_preference_with_session_key_preserves_legacy_metadata() {
+        assert_drop_with_session_key_preserves_legacy_metadata(true);
+    }
+
+    fn assert_drop_with_session_key_preserves_legacy_metadata(encrypt: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::super::AppPaths {
+            app_data_dir: dir.path().to_path_buf(),
+            core_dir: dir.path().join("core"),
+            profiles_dir: dir.path().join("profiles"),
+        };
+        std::fs::create_dir_all(&paths.profiles_dir).unwrap();
+        let metadata_path = paths.profiles_dir.join("metadata.json");
+        let legacy = serde_json::json!({"configs": {
+            "foo.yaml": {"url": "https://example.com/stale"},
+            "other.yaml": {"url": "https://example.com/legacy-subscription"}
+        }})
+        .to_string();
+        std::fs::write(&metadata_path, &legacy).unwrap();
+        let target = paths.profiles_dir.join("foo.yaml");
+        super::save_dropped_profile_with_key_status(
+            &paths,
+            &target,
+            "foo.yaml",
+            "proxies: []\n",
+            encrypt,
+            || false,
+        )
+        .unwrap();
+        assert!(!target.exists());
+        assert_eq!(
+            std::fs::read_to_string(paths.profiles_dir.join("foo-1.yaml")).unwrap(),
+            "proxies: []\n"
+        );
+        assert_eq!(std::fs::read_to_string(metadata_path).unwrap(), legacy);
+    }
+
+    #[test]
+    fn plaintext_import_name_avoids_stale_metadata_without_rewriting_it() {
+        use super::super::crypto::{ConfigMetadata, ProfilesMetadata};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut metadata = ProfilesMetadata::default();
+        for name in ["foo.yaml", "FOO-1.yaml", "other.yaml"] {
+            metadata.configs.insert(
+                name.to_owned(),
+                ConfigMetadata {
+                    url: Some("https://example.com/legacy-subscription".to_owned()),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            super::dropped_profile_name_without_metadata(dir.path(), "foo.yaml", &metadata),
+            "foo-2.yaml"
+        );
+        std::fs::write(dir.path().join("foo-2.yaml"), "existing profile").unwrap();
+        let picked =
+            super::dropped_profile_name_without_metadata(dir.path(), "foo.yaml", &metadata);
+        assert_eq!(picked, "foo-3.yaml");
+        assert_eq!(metadata.configs.len(), 3);
+        assert_eq!(
+            metadata.configs.get("other.yaml").unwrap().url.as_deref(),
+            Some("https://example.com/legacy-subscription")
+        );
+        assert_eq!(
+            super::dropped_profile_name_without_metadata(dir.path(), "plain.yaml", &metadata),
+            "plain.yaml"
+        );
     }
 
     #[test]
