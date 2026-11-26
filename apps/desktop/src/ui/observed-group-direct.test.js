@@ -5,17 +5,54 @@ vi.mock('../api.js', () => ({
     isCoreReachable: vi.fn(() => true),
     SPECIAL_PROXY_NAMES: Object.freeze(new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE'])),
 }));
-vi.mock('./cache.js', () => ({ getProxiesCached: vi.fn() }));
+vi.mock('./cache.js', () => ({ getProxiesCached: vi.fn(), invalidateProxiesCache: vi.fn() }));
 
 const { computeObservedGroup } = await import('./observed-group.js');
 
 const proxies = {
+    'HK 01': { type: 'Shadowsocks' },
     Manual: { type: 'Selector', now: 'HK 01', all: ['HK 01'] },
     Apple: { type: 'Selector', now: 'DirectGroup', all: ['DirectGroup', 'Manual'] },
     DirectGroup: { type: 'Selector', now: 'DIRECT', all: ['DIRECT'] },
 };
 
 describe('computeObservedGroup', () => {
+    it('requires uninterrupted qualifying polls after a rejected proxy read', async () => {
+        vi.useFakeTimers();
+        const { getConnections } = await import('../api.js');
+        const { getProxiesCached } = await import('./cache.js');
+        const { appStore } = await import('./state.js');
+        const { startObservedGroupWatcher, stopObservedGroupWatcher, resetObservedGroup } = await import('./observed-group.js');
+        const map = { Proxy: { type: 'Selector', all: ['A'], now: 'A' } };
+        vi.mocked(getConnections).mockResolvedValue({ connections: Array.from({ length: 4 }, () => ({ chains: ['A', 'Proxy'] })) });
+        vi.mocked(getProxiesCached).mockReset().mockResolvedValue({ proxies: map })
+            .mockResolvedValueOnce({ proxies: map }).mockRejectedValueOnce(new Error('temporary'))
+            .mockResolvedValueOnce({ proxies: map }).mockRejectedValueOnce(new Error('temporary'));
+        resetObservedGroup();
+        startObservedGroupWatcher();
+        try {
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(appStore.get('observedGroupName')).toBeNull();
+            await vi.advanceTimersByTimeAsync(4000);
+            expect(appStore.get('observedGroupName')).toBe('Proxy');
+        } finally { stopObservedGroupWatcher(); resetObservedGroup(); vi.clearAllTimers(); vi.useRealTimers(); }
+    });
+    it('does not re-observe old flows after a selector chooses DIRECT or another node', () => {
+        const connections = Array.from({ length: 6 }, () => ({ chains: ['HK 01', 'Manual'] }));
+        const map = { ...proxies, JP: { type: 'Shadowsocks' }, DIRECT: { type: 'Direct' },
+            Manual: { type: 'Selector', all: ['HK 01', 'JP', 'DIRECT'], now: 'HK 01' } };
+        expect(computeObservedGroup(connections, map).node).toBe('HK 01');
+        map.Manual.now = 'DIRECT';
+        expect(computeObservedGroup(connections, map).name).toBeNull();
+        map.Manual.now = 'JP';
+        expect(computeObservedGroup(connections, map).name).toBeNull();
+    });
+
+    it('retains a selected provider leaf whose details are absent from /proxies', () => {
+        const map = { Proxy: { type: 'Selector', all: ['provider-node'], now: 'provider-node' } };
+        const connections = Array.from({ length: 4 }, () => ({ chains: ['provider-node', 'Proxy'] }));
+        expect(computeObservedGroup(connections, map).node).toBe('provider-node');
+    });
     it('never credits a group with connections that leave DIRECT or are rejected', () => {
         const conns = [
             ...Array.from({ length: 6 }, () => ({ chains: ['DIRECT', 'DirectGroup', 'Apple'] })),

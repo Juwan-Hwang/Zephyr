@@ -193,13 +193,18 @@ let _extLogCb = null;
 
 // ── Public API ─────────────────────────────────────────────────────────────
 
+let logPageEntry = 0;
 /**
  * Initialize the logs page. Called once when user navigates to logs.
  * Resets all state, builds DOM, kicks off polling.
  */
 export async function initLogsPage() {
+    const entry = ++logPageEntry;
     _container = document.querySelector('[data-page="logs"]');
     if (!_container) return;
+    _cleanupUnregister?.();
+    _cleanupUnregister = registerCleanup(destroyLogsPage);
+    if (entry !== logPageEntry) return;
 
     // If already initialized, just reset and restart — keeping the tab, level and search
     // the user had chosen, so leaving the page and coming back does not lose the filter.
@@ -212,6 +217,7 @@ export async function initLogsPage() {
         restoreFilterUI();
         createVirtualScrollInstance();
         await fetchLogs();
+        if (entry !== logPageEntry) return;
         startPolling();
         return;
     }
@@ -224,10 +230,8 @@ export async function initLogsPage() {
     bindEvents();
     createVirtualScrollInstance();
     await fetchLogs();
+    if (entry !== logPageEntry) return;
     startPolling();
-
-    // Register global cleanup — ensures polling stops on app shutdown
-    _cleanupUnregister = registerCleanup(() => stopPolling());
 }
 
 /**
@@ -235,6 +239,8 @@ export async function initLogsPage() {
  * Stops polling and cleans up virtual scroll, but keeps event history.
  */
 export function destroyLogsPage() {
+    logPageEntry++;
+    _fetchGen++;
     stopPolling();
     if (_debounceTimer) {
         clearTimeout(_debounceTimer);

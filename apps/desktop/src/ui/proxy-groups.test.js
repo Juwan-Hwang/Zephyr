@@ -13,7 +13,7 @@ vi.mock('./run-config-cache.js', () => ({
 
 import { getProxies, getConfig } from '../api.js';
 import { getRunConfigCached } from './run-config-cache.js';
-import { buildIncludeAllSet, fetchProxyGroups, isNonProxyExit, isRealOutboundNode, waitsForProviderNodes, providerPageState } from './proxy-groups.js';
+import { buildIncludeAllSet, templateGroupOf, fetchProxyGroups, isNonProxyExit, isRealOutboundNode, waitsForProviderNodes, providerPageState } from './proxy-groups.js';
 
 // ─── buildIncludeAllSet ─────────────────────────────────────────────────────
 
@@ -370,5 +370,19 @@ describe('providerPageState', () => {
             .toEqual({ loading: false, showMembersAfterPoll: false });
         expect(providerPageState({ resolverLoading: false, usesProviders: false, members: ['DIRECT'], proxyMap, pollExhausted: true }))
             .toEqual({ loading: false, showMembersAfterPoll: false });
+    });
+});
+
+describe('templateGroupOf', () => {
+    it('picks the first group a rule file template stands for', () => {
+        const runConfig = { 'proxy-groups': [{ name: 'GLOBAL' }, { name: 'ZEPHYR-SPEED-TEST' }, { name: 'Proxy' }, { name: 'Hong Kong' }] };
+        // Zephyr's own test group is left out of the proxies list.
+        expect(templateGroupOf(runConfig, { Proxy: {}, 'Hong Kong': {} })).toBe('Proxy');
+        // A profile's own group of that name counts.
+        expect(templateGroupOf(runConfig, { 'ZEPHYR-SPEED-TEST': {}, Proxy: {} })).toBe('ZEPHYR-SPEED-TEST');
+        // A hidden group still counts, as in the backend.
+        expect(templateGroupOf({ 'proxy-groups': [{ name: 'Auto', hidden: true }, { name: 'Proxy' }] }, {})).toBe('Auto');
+        expect(templateGroupOf({ 'proxy-groups': [{ name: 'DIRECT' }] }, {})).toBeNull();
+        expect(templateGroupOf(null, {})).toBeNull();
     });
 });
