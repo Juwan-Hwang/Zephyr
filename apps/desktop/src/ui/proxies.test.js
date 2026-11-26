@@ -24,6 +24,8 @@ vi.mock('../api.js', () => ({
     proxySwitchedSince: vi.fn(() => false),
     isLatestSwitch: vi.fn(() => true),
     coreReplacements: vi.fn(() => 0),
+    providerGeneration: vi.fn(() => 0),
+    canProbeProxyName: vi.fn(() => true),
     // Like api.js: the switch counts as started, then waits for its turn,
     // where canSend may drop it; switchProxy stands for the core's answer.
     ...(() => {
@@ -67,8 +69,15 @@ vi.mock('./cache.js', () => ({
     getProxiesCached: vi.fn(),
     getSettingsCached: vi.fn(),
     invalidateProxiesCache: vi.fn(),
+    proxiesCacheRevision: vi.fn(() => 0),
 }));
-vi.mock('./state.js', () => ({ appStore: { get: vi.fn(), set: vi.fn(), subscribe: vi.fn() } }));
+vi.mock('./state.js', () => {
+    const watchers = new Map();
+    return { appStore: { get: vi.fn(), set: vi.fn(), subscribe: vi.fn(),
+        watchEach: (key, callback) => { watchers.set(key, callback); return () => watchers.delete(key); },
+        emitEach: (key, value) => watchers.get(key)?.(value),
+    } };
+});
 vi.mock('./prism.js', () => ({
     smartScore: vi.fn(), smartNextInterval: vi.fn(), smartSelectBest: vi.fn(),
     smartRank: vi.fn(), smartConfig: vi.fn(), failoverReport: vi.fn(),
@@ -93,6 +102,8 @@ vi.mock('./observed-group.js', () => ({
     resetObservedGroup: vi.fn(),
 }));
 vi.mock('./navigation.js', () => ({ switchPage: vi.fn() }));
+vi.mock('./tun.js', () => ({ syncTunMirrors: vi.fn() }));
+vi.mock('./tray.js', () => ({ updateTrayStatus: vi.fn(async () => {}) }));
 vi.mock('./known-selection.js', () => {
     const knownSelectionRevision = vi.fn(() => 0);
     return {
@@ -104,14 +115,135 @@ vi.mock('./known-selection.js', () => {
 });
 
 // Import after mocks are set up
-import { switchProxy, invoke, getProxies, proxySwitchedSince } from '../api.js';
+import { switchProxy, invoke, getProxies, getConfig, proxySwitchedSince, providerGeneration } from '../api.js';
 import { proxyLogger } from '../utils/logger.js';
 import { getConfigCached, getProxiesCached, invalidateProxiesCache } from './cache.js';
 import { fetchProxyGroups } from './proxy-groups.js';
 import { saveProxySelection } from './proxy-memory.js';
 import { appStore } from './state.js';
 import { knownSelectionRevision } from './known-selection.js';
-import { startProviderPoll, stopProviderPoll, handleFailoverAction } from './proxies.js';
+import { startProviderPoll, stopProviderPoll, handleFailoverAction, syncCoreConfig, renderProxies, updateSysProxyUI } from './proxies.js';
+
+describe('proxy configuration readiness', () => {
+    it('shows core stopped even when the OS proxy query fails', async () => {
+        document.body.innerHTML = '<main id="app-main-container" class="core-down"><span id="proxy-status-text">On</span><input id="sys-proxy-toggle" type="checkbox" checked></main>';
+        invoke.mockRejectedValueOnce(new Error('OS query failed'));
+        await updateSysProxyUI();
+        expect(document.getElementById('proxy-status-text').dataset.i18n).toBe('coreNotRunning');
+        expect(document.getElementById('sys-proxy-toggle').checked).toBe(true);
+        document.body.innerHTML = '';
+    });
+    it.each([false, true])('waits and retries without a restart action while configuration is pending (existing=%s)', async (existing) => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<section data-page="proxies"><div id="proxies-list"></div></section>';
+        const list = document.getElementById('proxies-list');
+        if (existing) list.innerHTML = '<div data-name="old-node">Existing node</div>';
+        const card = list.firstElementChild;
+        getProxiesCached.mockReset().mockRejectedValue(Object.assign(new Error('pending'), { name: 'ProxyConfigurationPending' }));
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'rule' });
+        const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+        try {
+            await renderProxies();
+            if (existing) expect(list.firstElementChild).toBe(card);
+            else expect(document.getElementById('proxies-loading-state')).not.toBeNull();
+            expect(list.getAttribute('aria-busy')).toBe('true');
+            if (existing) expect(card.getAttribute('aria-disabled')).toBe('true');
+            expect(list.querySelector('button')).toBeNull();
+            await vi.advanceTimersByTimeAsync(1500);
+            expect(getProxiesCached).toHaveBeenCalledTimes(2);
+            expect(list.querySelector('button')).toBeNull();
+            stopProviderPoll();
+            await vi.advanceTimersByTimeAsync(9000);
+            expect(getProxiesCached).toHaveBeenCalledTimes(2);
+            expect(document.getElementById('restart-core-btn')).toBeNull();
+        } finally {
+            stopProviderPoll(); visibility.mockRestore(); vi.clearAllTimers(); vi.useRealTimers();
+            getProxiesCached.mockReset(); getConfigCached.mockReset(); document.body.innerHTML = '';
+        }
+    });
+});
+
+describe('core selection reconciliation', () => {
+    it('does not replay a mode read across an away-and-back mode change', async () => {
+        const values = new Map([['currentOutboundMode', 'global']]);
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        let finish;
+        getConfig.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+        document.body.innerHTML = '';
+        const reading = syncCoreConfig();
+        try {
+            await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+            appStore.emitEach('isNetworkUpdating', true);
+            values.set('currentOutboundMode', 'rule');
+            appStore.emitEach('isNetworkUpdating', false);
+            appStore.emitEach('isNetworkUpdating', true);
+            values.set('currentOutboundMode', 'global');
+            appStore.emitEach('isNetworkUpdating', false);
+            finish({ mode: 'rule' });
+            await reading;
+            expect(values.get('currentOutboundMode')).toBe('global');
+        } finally { finish?.({}); await reading; appStore.get.mockReset(); appStore.set.mockReset(); }
+    });
+    it.each([false, true])('publishes observed TUN only without an unanswered PATCH (unconfirmed=%s)', async (unconfirmed) => {
+        const values = new Map([['isNetworkUpdating', true], ['isTunEnabled', false], ['currentOutboundMode', 'rule']]);
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        getConfig.mockResolvedValueOnce({ tun: { enable: true } });
+        document.body.innerHTML = '<input id="tun-proxy-toggle" type="checkbox"><span id="tun-status-text"></span>';
+        if (unconfirmed) document.getElementById('tun-proxy-toggle').dataset.tunUnconfirmedGeneration = '0';
+        try {
+            await syncCoreConfig(undefined, { owningNetworkChange: true });
+            expect(values.get('isTunEnabled')).toBe(!unconfirmed);
+            expect(document.getElementById('tun-proxy-toggle').checked).toBe(!unconfirmed);
+        } finally { appStore.get.mockReset(); appStore.set.mockReset(); }
+    });
+    it('does not overwrite TUN from a read started while a network change was running', async () => {
+        const values = new Map([['isNetworkUpdating', true], ['isTunEnabled', false], ['currentOutboundMode', 'rule']]);
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        let answer = (/** @type {any} */ _value) => {};
+        getConfig.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+        document.body.innerHTML = '<input id="tun-proxy-toggle" type="checkbox"><span id="tun-status-text"></span>';
+        const toggle = document.getElementById('tun-proxy-toggle');
+        const syncing = syncCoreConfig();
+        try {
+            values.set('isTunEnabled', true);
+            values.set('isNetworkUpdating', false);
+            toggle.checked = true;
+            answer({ tun: { enable: false } });
+            await syncing;
+            expect(values.get('isTunEnabled')).toBe(true);
+            expect(toggle.checked).toBe(true);
+        } finally { answer({}); appStore.get.mockReset(); appStore.set.mockReset(); }
+    });
+    it.each(['none', 'group', 'reload', 'mode', 'pending'])('does not replace a newer selection (change=%s)', async (change) => {
+        const values = new Map([['currentOutboundMode', 'rule'], ['uiGroupName', 'Old']]);
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        /** @type {(value: any) => void} */
+        let answer = () => {};
+        fetchProxyGroups.mockClear();
+        fetchProxyGroups.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+        document.body.innerHTML = '<span id="current-node-name" data-home-switch-pending="1">new node</span>';
+        try {
+            const syncing = change === 'pending' ? syncCoreConfig() : syncCoreConfig(() => true);
+            await vi.waitFor(() => expect(fetchProxyGroups).toHaveBeenCalled());
+            if (change === 'group') values.set('uiGroupName', 'New');
+            if (change === 'reload') providerGeneration.mockReturnValue(1);
+            if (change === 'mode') values.set('currentOutboundMode', 'global');
+            answer({ uiGroupName: 'Old', current: 'old node', data: { proxies: { Old: { now: 'old node' } } } });
+            await syncing;
+            expect(document.getElementById('current-node-name').textContent).toBe(change === 'none' ? 'old node' : 'new node');
+            expect(document.getElementById('current-node-name').hasAttribute('data-home-switch-pending')).toBe(change !== 'none');
+        } finally {
+            appStore.get.mockReset();
+            appStore.set.mockReset();
+            fetchProxyGroups.mockClear();
+            providerGeneration.mockReturnValue(0);
+        }
+    });
+});
 
 describe('Provider poller state machine', () => {
     beforeEach(() => {

@@ -30,7 +30,7 @@ use zephyr_core::config::merge::{
 // ── ConfigIo trait implementation for Tauri ────────────────────────────
 
 /// Real filesystem implementation of `ConfigIo` for the desktop app.
-pub(crate) struct RealConfigIo;
+pub(crate) struct RealConfigIo(Option<u16>);
 
 impl ConfigIo for RealConfigIo {
     fn read_to_string(&self, path: &Path) -> Result<String, String> {
@@ -38,6 +38,9 @@ impl ConfigIo for RealConfigIo {
     }
 
     fn write_file(&self, path: &Path, content: &str) -> Result<(), String> {
+        // Check the fully merged candidate before any runtime/profile write.
+        // A settings port edit bypasses the startup injector's collision check.
+        crate::speed_test::validate_diagnostic_ports_with_held(content, self.0)?;
         crate::core_manager::write_file_secure(path, content)
     }
 
@@ -46,12 +49,26 @@ impl ConfigIo for RealConfigIo {
     }
 }
 
+fn update_runtime_config(
+    path: &Path,
+    patch: &JsonValue,
+    held_port: Option<u16>,
+) -> Result<(YamlValue, String), String> {
+    let saved = update_config_core(&RealConfigIo(held_port), path, patch)?;
+    // Insertion republishes the dependency's whole compiled configuration,
+    // which no longer contains the just-saved settings.
+    crate::prism::host::invalidate_rule_insert_cache();
+    Ok(saved)
+}
+
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub fn read_config(app: AppHandle) -> Result<JsonValue, String> {
     let paths = ensure_app_storage(&app)?;
     let run_config_path = paths.core_dir.join("run_config.yaml");
-    read_config_with_io(&RealConfigIo, &run_config_path)
+    let mut config = read_config_with_io(&RealConfigIo(None), &run_config_path)?;
+    crate::speed_test::remove_private_listeners_from_response(&mut config);
+    Ok(config)
 }
 
 /// What happened to the original profile when a patch was saved.
@@ -75,10 +92,14 @@ pub enum ProfileSave {
 /// Result of config update operation with detailed status
 #[derive(Debug, serde::Serialize)]
 pub struct ConfigUpdateResult {
-    /// Whether every file that should take the patch was written: the run
-    /// config and, when one is active, the original profile.
+    /// Orders update replies after their asynchronous follow-up work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reload_revision: Option<u64>,
+    /// Whether every destination still required took the patch. A stopped
+    /// core only needs the durable profile; consult `run_config_saved` to tell
+    /// whether the runtime file was also updated.
     pub files_saved: bool,
-    /// Whether the run config was written (always true on `Ok`).
+    /// Whether the run config was written; false when the core retired first.
     pub run_config_saved: bool,
     /// Whether the original profile took the patch (true when none needed it).
     pub profile_saved: bool,
@@ -117,6 +138,28 @@ pub const PROFILE_FILE_MISSING: &str = "its file no longer exists";
 /// another profile than the one the caller checked the patch against.
 pub const PROFILE_CHANGED_MEANWHILE: &str =
     "the running profile changed before the save; nothing was saved";
+
+/// A whole-list rule replacement whose checked file baseline no longer matches.
+pub const PROFILE_RULES_CHANGED: &str =
+    "PROFILE_RULES_CHANGED: the profile rules changed before the save; nothing was saved";
+
+fn ensure_profile_rules_match(profile_content: &str, expected: &JsonValue) -> Result<(), String> {
+    let profile: YamlValue = serde_yaml::from_str(profile_content)
+        .map_err(|error| format!("Could not read profile rules before saving: {error}"))?;
+    let map = profile
+        .as_mapping()
+        .ok_or("Could not read profile rules before saving: profile must be a mapping")?;
+    let empty = YamlValue::Sequence(Vec::new());
+    let current = zephyr_core::config::sanitizer::merged_mapping_get(map, "rules", 0)
+        .filter(|rules| !rules.is_null())
+        .unwrap_or(&empty);
+    let expected_yaml = serde_yaml::to_value(expected)
+        .map_err(|error| format!("Could not read the expected profile rules: {error}"))?;
+    if *current != expected_yaml {
+        return Err(PROFILE_RULES_CHANGED.to_owned());
+    }
+    Ok(())
+}
 
 /// Whether an update checked against profile `expected` must be refused
 /// because the core no longer runs that profile (`last_config_path`). An
@@ -168,6 +211,7 @@ fn save_patch_to_profile(
     profile_name: String,
     profile_path: std::path::PathBuf,
     patch: &JsonValue,
+    transform_guard: Option<std::sync::MutexGuard<'static, ()>>,
 ) -> Result<ProfileSave, String> {
     let patch_yaml: YamlValue = serde_yaml::to_value(patch)
         .map_err(|e| format!("Failed to convert JSON patch to YAML: {e}"))?;
@@ -181,12 +225,20 @@ fn save_patch_to_profile(
     // as a failed save.
     let resolve_app = app.clone();
     let owned_profiles_dir = profiles_dir.to_path_buf();
-    let edited = crate::core_manager::update_profile_file_resolved_within(
-        app,
-        PROFILE_EDIT_WAIT,
-        move || renamed_profile_path(&resolve_app, &owned_profiles_dir, profile_path),
-        |profile_content| merge_patch_into_profile(profile_content, &patch_yaml),
-    );
+    let resolve = move || renamed_profile_path(&resolve_app, &owned_profiles_dir, profile_path);
+    let edit = |profile_content: &str| merge_patch_into_profile(profile_content, &patch_yaml);
+    let edited = if let Some(guard) = transform_guard {
+        resolve().and_then(|path| {
+            crate::core_manager::core::crypto::edit_profile_file_locked(app, &path, edit, guard)
+        })
+    } else {
+        crate::core_manager::update_profile_file_resolved_within(
+            app,
+            PROFILE_EDIT_WAIT,
+            resolve,
+            edit,
+        )
+    };
     Ok(match edited {
         Ok(true) => ProfileSave::Saved,
         Ok(false) => {
@@ -253,6 +305,7 @@ fn renamed_profile_path(
 pub fn config_update_result(
     profile: &ProfileSave,
     hot_reload_success: bool,
+    reload_unconfirmed: bool,
     hot_reload_message: &str,
 ) -> ConfigUpdateResult {
     let reload_failure = if hot_reload_message.is_empty() {
@@ -262,10 +315,12 @@ pub fn config_update_result(
     };
     // Starts a sentence when no reload message comes before it. After a
     // reload that may still apply, the message before it says so already.
-    let core_did_not_reload = if hot_reload_message.is_empty() {
-        "The core did not reload it"
-    } else if hot_reload_message == reload_error_message(true) {
+    let core_did_not_reload = if reload_unconfirmed && hot_reload_message.is_empty() {
+        "The core may not have reloaded it"
+    } else if reload_unconfirmed {
         "the core may not have reloaded it"
+    } else if hot_reload_message.is_empty() {
+        "The core did not reload it"
     } else {
         "the core did not reload it"
     };
@@ -298,14 +353,66 @@ pub fn config_update_result(
         }
     };
     ConfigUpdateResult {
+        reload_revision: None,
         files_saved: profile_saved,
         run_config_saved: true,
         profile_saved,
         profile_error,
         hot_reload_success,
-        reload_unconfirmed: false,
+        reload_unconfirmed,
         message,
     }
+}
+
+fn stopped_config_update_result(profile_save: &ProfileSave) -> ConfigUpdateResult {
+    let mut result = config_update_result(
+        profile_save,
+        false,
+        false,
+        "Core stopped before publication",
+    );
+    result.run_config_saved = false;
+    result.message = match profile_save {
+        ProfileSave::Saved => {
+            "Profile saved; the core stopped before runtime publication. Start the core to apply it."
+                .to_owned()
+        }
+        ProfileSave::NotNeeded => {
+            result.files_saved = false;
+            result.profile_saved = false;
+            "The core stopped before runtime publication; no active profile could retain the edit."
+                .to_owned()
+        }
+        ProfileSave::Failed { .. } => format!(
+            "The core stopped before runtime publication; profile save failed: {}",
+            result.profile_error.as_deref().unwrap_or("unknown error")
+        ),
+    };
+    result
+}
+
+fn retired_config_update_result(profile_save: &ProfileSave, applied: bool) -> ConfigUpdateResult {
+    let mut result = stopped_config_update_result(profile_save);
+    // This records the completed write, not the lifetime of its file after
+    // Stop. files_saved still says whether a durable destination retained it.
+    result.run_config_saved = true;
+    let completed = if applied {
+        "The runtime file was written and its core accepted the reload, but that core has since stopped or been replaced."
+    } else {
+        "The runtime file was written, but its core stopped or was replaced before this update finished."
+    };
+    let retained = match profile_save {
+        ProfileSave::Saved => {
+            " The profile retains the edit; current runtime application is not confirmed."
+                .to_owned()
+        }
+        ProfileSave::NotNeeded => " No active profile retained the edit.".to_owned(),
+        ProfileSave::Failed { reason, .. } => {
+            format!(" The profile did not retain the edit: {reason}")
+        }
+    };
+    result.message = format!("{completed}{retained}");
+    result
 }
 
 /// YAML merge key: mihomo folds a `<<` source into the mapping holding it.
@@ -502,6 +609,7 @@ pub const RUN_CONFIG_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// stayed locked for [`RUN_CONFIG_WAIT`].
 pub const RUN_CONFIG_BUSY: &str =
     "the running config is being updated by another change; nothing was saved, try again";
+pub(crate) const RUN_CONFIG_POISONED: &str = "RUN_CONFIG_POISONED";
 
 // A config save holds the start lock through its wait for the run config,
 // its profile write and its reload; a start waiting for it must not give up
@@ -513,7 +621,7 @@ const _: () = assert!(
 
 /// Take the run-config lock, waiting at most `wait` ([`RUN_CONFIG_BUSY`]
 /// after that). Blocking: call it on the blocking pool.
-fn lock_run_config_within(
+pub(crate) fn lock_run_config_within(
     wait: std::time::Duration,
 ) -> Result<std::sync::MutexGuard<'static, ()>, String> {
     let deadline = std::time::Instant::now() + wait;
@@ -521,7 +629,9 @@ fn lock_run_config_within(
         match crate::prism::pipeline::RUN_CONFIG_LOCK.try_lock() {
             Ok(guard) => return Ok(guard),
             Err(std::sync::TryLockError::Poisoned(e)) => {
-                return Err(format!("Run config lock poisoned: {e}"))
+                return Err(format!(
+                    "{RUN_CONFIG_POISONED}: Run config lock poisoned: {e}"
+                ))
             }
             Err(std::sync::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
@@ -639,7 +749,11 @@ pub async fn update_config(
     state: State<'_, MihomoState>,
     patch: JsonValue,
     expect_profile: Option<String>,
+    expect_rules: Option<JsonValue>,
 ) -> Result<ConfigUpdateResult, String> {
+    if !patch.is_object() {
+        return Err("Config patch must be an object of config keys".to_owned());
+    }
     let paths = ensure_app_storage(&app)?;
     let run_config_path = paths.core_dir.join("run_config.yaml");
     // Built before anything is written: once the run config changed, an
@@ -666,12 +780,10 @@ pub async fn update_config(
     // so no start can land between this check and the writes.
     // Recovered when poisoned, as in step 5: a panic elsewhere does not
     // block every later save.
-    let recorded_profile = state
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .last_config_path()
-        .map(String::from);
+    let (recorded_profile, checked_instance) = {
+        let core = crate::backend_event::lock_best_effort(&state.0);
+        (core.last_config_path().map(String::from), core.started_at())
+    };
     if profile_changed_meanwhile(expect_profile.as_deref(), recorded_profile.as_deref()) {
         return Err(PROFILE_CHANGED_MEANWHILE.to_owned());
     }
@@ -692,12 +804,65 @@ pub async fn update_config(
     let blocking_patch = patch.clone();
     let profiles_dir = paths.profiles_dir.clone();
     let profile_at_check = recorded_profile.clone();
-    let (current_yaml, profile_save, port, secret) = tokio::task::spawn_blocking(move || {
+    let saved = tokio::task::spawn_blocking(move || {
         let _run_config = lock_run_config_within(RUN_CONFIG_WAIT)?;
+        // Block other runtime writers until this exact candidate has finished
+        // reloading and its diagnostic listener has been reconciled.
+        let config_guard = crate::prism::pipeline::CoreStartGuard::acquire();
 
+        // A whole-list rules save checks its baseline before either file is
+        // written. Keep this exact transform guard through the profile write,
+        // so a subscription update or another editor cannot replace the rules
+        // between this comparison and that write.
+        let profile_guard = if let Some(expected) = expect_rules.as_ref() {
+            let guard = crate::lock_profile_transform_within(PROFILE_EDIT_WAIT)
+                .ok_or_else(|| crate::core_manager::core::crypto::PROFILE_BUSY.to_owned())?;
+            let profile_name = profile_at_check
+                .as_deref()
+                .filter(|name| !name.is_empty() && *name != "run_config.yaml")
+                .ok_or(PROFILE_RULES_CHANGED)?;
+            let path = renamed_profile_path(
+                &blocking_app,
+                &profiles_dir,
+                profiles_dir.join(profile_name),
+            )?;
+            let content = crate::core_manager::read_profile_file(&path)?;
+            ensure_profile_rules_match(&content, expected)?;
+            Some(guard)
+        } else {
+            None
+        };
+        let cleanup = crate::core_manager::core::core_process::RUN_CONFIG_CLEANUP_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let core_state = tauri::Manager::state::<MihomoState>(&blocking_app);
+        let current_instance = crate::backend_event::lock_best_effort(&core_state.0).started_at();
+        let previous_rules = fs::read_to_string(&blocking_run_config_path)
+            .ok()
+            .and_then(|content| serde_yaml::from_str(&content).ok())
+            .and_then(|yaml| crate::prism::host::effective_runtime_rules(&yaml).ok());
         // Steps 1-4: Read, merge, secure, write (testable core)
-        let (current_yaml, _port_from_core) =
-            update_config_core(&RealConfigIo, &blocking_run_config_path, &blocking_patch)?;
+        let current_yaml = if same_core_instance(checked_instance, current_instance) {
+            Some(
+                update_runtime_config(
+                    &blocking_run_config_path,
+                    &blocking_patch,
+                    crate::speed_test::held_port(&blocking_app),
+                )?
+                .0,
+            )
+        } else {
+            None
+        };
+        drop(cleanup);
+        // Settings can change rules without recompiling Prism. Invalidate the
+        // old source snapshot before this candidate can reach the live core.
+        if let Some(candidate) = current_yaml.as_ref() {
+            let current_rules = crate::prism::host::effective_runtime_rules(candidate).ok();
+            if previous_rules.is_none() || previous_rules != current_rules {
+                crate::prism::host::set_rule_annotations_confirmed(false);
+            }
+        }
 
         // 5. Update the original profile too
         let (last_config_path, port, secret) = {
@@ -735,6 +900,7 @@ pub async fn update_config(
                     profile_name,
                     profile_path,
                     &blocking_patch,
+                    profile_guard,
                 )?
             }
             ProfileTarget::Present {
@@ -746,12 +912,21 @@ pub async fn update_config(
                 profile_name,
                 profile_path,
                 &blocking_patch,
+                profile_guard,
             )?,
         };
-        Ok::<_, String>((current_yaml, profile_save, port, secret))
+        Ok::<_, String>((current_yaml, profile_save, port, secret, config_guard))
     })
     .await
     .map_err(|e| format!("Config update task failed: {e}"))??;
+    let (saved_yaml, profile_save, port, secret, config_guard) = saved;
+    let Some(current_yaml) = saved_yaml else {
+        drop(config_guard);
+        drop(start_guard);
+        let mut result = stopped_config_update_result(&profile_save);
+        result.reload_revision = Some(reload_revision);
+        return Ok(result);
+    };
 
     // 6. Request Core Reload
     let actual_port = if let Some(ext_ctrl) = current_yaml
@@ -806,6 +981,36 @@ pub async fn update_config(
     };
 
     let sent = req.send().await;
+    let reloaded = sent
+        .as_ref()
+        .is_ok_and(|response| response.status().is_success());
+    if reloaded {
+        let candidate = crate::speed_test::injected_route(&current_yaml);
+        let app_for_confirmation = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::speed_test::confirm_listener(&app_for_confirmation, candidate);
+        })
+        .await;
+    }
+    let unknown = sent.as_ref().is_err_and(reload_may_still_land);
+    if unknown {
+        let candidate = crate::speed_test::injected_route(&current_yaml);
+        let app_for_confirmation = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::speed_test::reconcile_unknown_listener(
+                &app_for_confirmation,
+                candidate.group_owned,
+            );
+        })
+        .await;
+    }
+    drop(config_guard);
+    if reloaded || unknown {
+        crate::speed_test::notify_reloaded(&app);
+    }
+    if reloaded {
+        crate::prism::spawn_runtime_dns_restore(&app);
+    }
     // The core has answered the reload (or the request ended): a start may
     // go ahead. The lock is held through the reload, bounded by
     // CONFIG_RELOAD_TIMEOUT, so no start replaces the core while it loads
@@ -819,14 +1024,11 @@ pub async fn update_config(
             if status.is_success() {
                 hot_reload_success = true;
                 // The listener the core reports after the reload: the run
-                // config may have changed again since this update wrote it
-                // (a Prism write once the run-config lock was let go), and
-                // the reload loaded that newer file. A core busy right after
-                // the reload is asked again: only its answer says what it
-                // loaded. When it never answers, the file this update wrote
-                // is the fallback. The file on disk is not: a Prism write
-                // that saves without a reload may have changed it after the
-                // core loaded it, and nothing tells the two apart.
+                // config can change after the transition guard is released
+                // above. A core busy right after the reload is asked again:
+                // only its answer says what it loaded. When it never answers,
+                // this update's candidate is the fallback, since a later
+                // save-only Prism write may already have changed the disk.
                 let endpoint = if let Some(endpoint) =
                     core_reported_endpoint_retrying(actual_port, &secret).await
                 {
@@ -869,8 +1071,28 @@ pub async fn update_config(
         }
     }
 
-    let mut result = config_update_result(&profile_save, hot_reload_success, &hot_reload_message);
-    result.reload_unconfirmed = reload_unconfirmed;
+    let (settled_instance, runtime_unconfirmed) = {
+        let core = crate::backend_event::lock_best_effort(&state.0);
+        (core.started_at(), core.runtime_reload_unconfirmed())
+    };
+    if !same_core_instance(checked_instance, settled_instance) {
+        let mut result = retired_config_update_result(&profile_save, hot_reload_success);
+        result.reload_revision = Some(reload_revision);
+        return Ok(result);
+    }
+    if runtime_unconfirmed {
+        hot_reload_success = false;
+        reload_unconfirmed = true;
+        "An earlier reload may still apply; restart the core before trusting runtime state"
+            .clone_into(&mut hot_reload_message);
+    }
+    let mut result = config_update_result(
+        &profile_save,
+        hot_reload_success,
+        reload_unconfirmed,
+        &hot_reload_message,
+    );
+    result.reload_revision = Some(reload_revision);
     Ok(result)
 }
 
@@ -882,6 +1104,67 @@ pub async fn update_config(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_save_reports_profile_persistence_without_runtime_publication() {
+        let saved = stopped_config_update_result(&ProfileSave::Saved);
+        assert!(saved.files_saved && saved.profile_saved);
+        assert!(!saved.run_config_saved && !saved.hot_reload_success && !saved.reload_unconfirmed);
+        let absent = stopped_config_update_result(&ProfileSave::NotNeeded);
+        assert!(!absent.files_saved && !absent.profile_saved && !absent.run_config_saved);
+        let failed = stopped_config_update_result(&ProfileSave::Failed {
+            profile: "profile.yaml".to_owned(),
+            reason: "write failed".to_owned(),
+        });
+        assert!(!failed.files_saved && !failed.profile_saved && !failed.run_config_saved);
+        assert_eq!(failed.profile_error.as_deref(), Some("write failed"));
+    }
+
+    #[test]
+    fn late_stop_reports_completed_work_without_claiming_current_runtime_success() {
+        let result = retired_config_update_result(&ProfileSave::Saved, true);
+        assert!(result.files_saved && result.profile_saved);
+        assert!(result.run_config_saved && !result.hot_reload_success);
+        assert!(result.message.contains("accepted the reload"));
+        assert!(!result.message.contains("before runtime publication"));
+        let lost = retired_config_update_result(&ProfileSave::NotNeeded, false);
+        assert!(!lost.files_saved);
+        assert!(lost.message.contains("No active profile retained"));
+    }
+
+    #[test]
+    fn a_settings_save_blocks_insertion_from_the_previous_compilation() {
+        let _guard = crate::prism::pipeline::RUN_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("run_config.yaml");
+        let mut config: YamlValue = serde_yaml::from_str("mixed-port: 7890\n").unwrap();
+        crate::speed_test::inject(&mut config, 4567).unwrap();
+        let original = serde_yaml::to_string(&config).unwrap();
+        fs::write(&path, &original).unwrap();
+        crate::prism::host::mark_rule_insert_cache_current();
+        crate::prism::host::set_rule_annotations_confirmed(true);
+        assert!(crate::prism::host::require_current_rule_insert_cache().is_ok());
+        assert!(update_runtime_config(&path, &serde_json::json!([]), None).is_err());
+        assert!(crate::prism::host::require_current_rule_insert_cache().is_ok());
+        let rejected = update_runtime_config(&path, &serde_json::json!({"mixed-port": 4567}), None);
+        assert!(rejected.unwrap_err().contains("diagnostic listener port"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(crate::prism::host::require_current_rule_insert_cache().is_ok());
+        update_runtime_config(&path, &serde_json::json!({"mixed-port": 7891}), None).unwrap();
+        let error = crate::prism::host::require_current_rule_insert_cache().unwrap_err();
+        assert!(error.contains("Reapply rules or edit the rule file instead"));
+        let current = read_config_with_io(&RealConfigIo(None), &path).unwrap();
+        assert_eq!(current["mixed-port"], 7891);
+        crate::prism::host::mark_rule_insert_cache_current();
+        assert!(crate::prism::host::require_current_rule_insert_cache().is_ok());
+        crate::prism::host::set_rule_annotations_confirmed(false);
+        let unconfirmed = crate::prism::host::require_current_rule_insert_cache().unwrap_err();
+        assert!(unconfirmed.contains("confirmed compilation with source attribution"));
+        assert!(!unconfirmed.contains("cache is stale"));
+        crate::prism::host::set_rule_annotations_confirmed(true);
+    }
 
     #[test]
     fn a_stop_during_a_config_update_does_not_skip_the_profile_save() {
@@ -1007,7 +1290,7 @@ mod tests {
         )
         .unwrap();
 
-        let io = RealConfigIo;
+        let io = RealConfigIo(None);
         let original = read_config_with_io(&io, &path).unwrap();
         assert_eq!(original["port"], 7890);
         assert!(original.get("secret").is_none());
@@ -1035,7 +1318,7 @@ mod tests {
         )
         .unwrap();
 
-        let io = RealConfigIo;
+        let io = RealConfigIo(None);
         for _ in 0..5 {
             let patch = serde_json::json!({
                 "external-controller": "0.0.0.0:0",
@@ -1065,7 +1348,7 @@ mod tests {
         )
         .unwrap();
 
-        let io = RealConfigIo;
+        let io = RealConfigIo(None);
         let patch = serde_json::json!({"tun": {"enable": true}});
         let (yaml, _) = update_config_core(&io, &path, &patch).unwrap();
         assert!(!yaml["tun"]["enable"].as_bool().unwrap());
@@ -1073,7 +1356,7 @@ mod tests {
 
     #[test]
     fn update_result_reports_full_success() {
-        let result = config_update_result(&ProfileSave::Saved, true, "");
+        let result = config_update_result(&ProfileSave::Saved, true, false, "");
         assert!(result.files_saved && result.profile_saved && result.run_config_saved);
         assert!(result.hot_reload_success);
         assert!(result.profile_error.is_none());
@@ -1082,7 +1365,7 @@ mod tests {
             "Configuration saved and applied successfully"
         );
 
-        let none_needed = config_update_result(&ProfileSave::NotNeeded, true, "");
+        let none_needed = config_update_result(&ProfileSave::NotNeeded, true, false, "");
         assert!(none_needed.files_saved && none_needed.profile_saved);
     }
 
@@ -1092,7 +1375,7 @@ mod tests {
             profile: "sample.yaml".to_owned(),
             reason: "it could not be parsed or merged".to_owned(),
         };
-        let result = config_update_result(&failed, true, "");
+        let result = config_update_result(&failed, true, false, "");
         assert!(!result.files_saved);
         assert!(!result.profile_saved);
         assert!(result.run_config_saved);
@@ -1111,12 +1394,23 @@ mod tests {
     }
 
     #[test]
+    fn update_result_serializes_only_an_assigned_reload_revision() {
+        let mut result = config_update_result(&ProfileSave::Saved, true, false, "");
+        let without_revision = serde_json::to_value(&result).unwrap();
+        assert!(without_revision.get("reload_revision").is_none());
+        result.reload_revision = Some(42);
+        let with_revision = serde_json::to_value(&result).unwrap();
+        assert_eq!(with_revision["reload_revision"], 42);
+    }
+
+    #[test]
     fn update_result_reports_both_a_failed_profile_and_a_failed_reload() {
         let failed = ProfileSave::Failed {
             profile: "sample.yaml".to_owned(),
             reason: "disk full".to_owned(),
         };
-        let result = config_update_result(&failed, false, "Core API unavailable for hot reload");
+        let result =
+            config_update_result(&failed, false, false, "Core API unavailable for hot reload");
         assert!(!result.files_saved && !result.hot_reload_success);
         assert!(result.message.contains("disk full"));
         assert!(result
@@ -1129,10 +1423,12 @@ mod tests {
         assert!(result
             .message
             .contains("fix the profile, then save the change again"));
-        let unconfirmed = config_update_result(&failed, false, reload_error_message(true));
+        let unconfirmed =
+            config_update_result(&failed, false, true, "An earlier reload may still apply");
+        assert!(unconfirmed.reload_unconfirmed);
         assert!(unconfirmed.message.contains("may not have reloaded it"));
         assert!(!unconfirmed.message.contains("did not reload it"));
-        let bare = config_update_result(&failed, false, "");
+        let bare = config_update_result(&failed, false, false, "");
         assert!(bare.message.contains("). The core did not reload it"));
         assert!(!bare.message.contains("Restart core to apply"));
     }
@@ -1537,6 +1833,24 @@ mod tests {
     }
 
     #[test]
+    fn profile_rule_baseline_rejects_newer_rules_and_accepts_unrelated_edits() {
+        let expected = serde_json::json!(["DOMAIN,old.example,DIRECT", "MATCH,REJECT"]);
+        let current = "mode: global\nrules: ['DOMAIN,new.example,DIRECT', 'MATCH,REJECT']\n";
+        assert_eq!(
+            ensure_profile_rules_match(current, &expected).unwrap_err(),
+            PROFILE_RULES_CHANGED
+        );
+        let same = "mode: global\nrules: ['DOMAIN,old.example,DIRECT', 'MATCH,REJECT']\n";
+        assert!(ensure_profile_rules_match(same, &expected).is_ok());
+        let inherited =
+            "base: &base\n  rules: ['DOMAIN,old.example,DIRECT', 'MATCH,REJECT']\n<<: *base\n";
+        assert!(ensure_profile_rules_match(inherited, &expected).is_ok());
+        assert!(ensure_profile_rules_match("rules: null\n", &serde_json::json!([])).is_ok());
+        assert!(ensure_profile_rules_match("mode: rule\n", &serde_json::json!([])).is_ok());
+        assert!(ensure_profile_rules_match("rules: [", &expected).is_err());
+    }
+
+    #[test]
     fn update_is_refused_once_another_profile_runs() {
         // Checked against a.yaml, b.yaml runs now: refused.
         assert!(profile_changed_meanwhile(Some("a.yaml"), Some("b.yaml")));
@@ -1699,7 +2013,7 @@ mod tests {
             profile: "deleted.yaml".to_owned(),
             reason: PROFILE_FILE_MISSING.to_owned(),
         };
-        let result = config_update_result(&missing, true, "");
+        let result = config_update_result(&missing, true, false, "");
         assert!(!result.files_saved && !result.profile_saved);
         assert_eq!(result.profile_error.as_deref(), Some(PROFILE_FILE_MISSING));
         assert!(result.message.contains("deleted.yaml"));
@@ -1707,14 +2021,18 @@ mod tests {
 
     #[test]
     fn update_result_reports_a_failed_reload_with_saved_files() {
-        let result =
-            config_update_result(&ProfileSave::Saved, false, "Hot reload returned status 500");
+        let result = config_update_result(
+            &ProfileSave::Saved,
+            false,
+            false,
+            "Hot reload returned status 500",
+        );
         assert!(result.files_saved && !result.hot_reload_success);
         assert_eq!(
             result.message,
             "Configuration saved. Hot reload returned status 500 - restart core to apply changes."
         );
-        let bare = config_update_result(&ProfileSave::NotNeeded, false, "");
+        let bare = config_update_result(&ProfileSave::NotNeeded, false, false, "");
         assert_eq!(
             bare.message,
             "Configuration saved. Restart core to apply changes."
