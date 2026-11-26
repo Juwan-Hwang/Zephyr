@@ -706,6 +706,47 @@ fn normalized_lower(name: &str) -> String {
     name.nfc().collect::<String>().to_lowercase()
 }
 
+/// Read the compatible raw document without changing stored fields or secrets.
+/// Callers hold the metadata lock; deletion also preflights this before unlinking.
+fn read_deletion_metadata(
+    paths: &super::AppPaths,
+) -> Result<Option<(serde_json::Value, bool)>, String> {
+    let metadata_path = paths.profiles_dir.join("metadata.json");
+    let content = match fs::read(&metadata_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Failed to read metadata: {error}")),
+    };
+    // Deletion changes ownership only. Retain every unrelated stored field
+    // and ciphertext verbatim as JSON values, without requiring a new key.
+    let parse = |bytes: &[u8]| -> Result<serde_json::Value, String> {
+        // Choose the same primary/backup document as load_metadata. A raw
+        // configs object alone can still hold incompatible known fields.
+        serde_json::from_slice::<super::crypto::ProfilesMetadata>(bytes)
+            .map_err(|error| format!("Failed to read typed metadata: {error}"))?;
+        let value: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|error| format!("Failed to parse metadata: {error}"))?;
+        if !value
+            .get("configs")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            return Err("Metadata configs must be an object".to_owned());
+        }
+        Ok(value)
+    };
+    let backup_path = paths.profiles_dir.join("metadata.json.bak");
+    // Preserve load_metadata's legacy recovery only for a malformed primary.
+    let result = match parse(&content) {
+        Ok(value) => (value, false),
+        Err(primary) => {
+            let backup = fs::read(&backup_path)
+                .map_err(|error| format!("{primary}; metadata backup unavailable: {error}"))?;
+            (parse(&backup)?, true)
+        }
+    };
+    Ok(Some(result))
+}
+
 /// Remove every metadata entry that names a deleted profile file.
 ///
 /// Keys may be stored under any case spelling of the name, so an
@@ -718,10 +759,17 @@ fn normalized_lower(name: &str) -> String {
 /// deleted file's when its own file is gone.
 fn remove_deleted_metadata(paths: &super::AppPaths, names: &[String]) -> Result<(), String> {
     let _guard = lock_metadata();
-    let mut metadata = load_metadata(paths);
+    let Some((mut metadata, recovered_backup)) = read_deletion_metadata(paths)? else {
+        return Ok(());
+    };
+    let configs = metadata
+        .get_mut("configs")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("Metadata configs must be an object")?;
+    let before = configs.len();
     let lowers: Vec<String> = names.iter().map(|n| normalized_lower(n)).collect();
     let dir = &paths.profiles_dir;
-    metadata.configs.retain(|key, _| {
+    configs.retain(|key, _| {
         if !lowers.iter().any(|lower| normalized_lower(key) == *lower) {
             return true;
         }
@@ -736,7 +784,22 @@ fn remove_deleted_metadata(paths: &super::AppPaths, names: &[String]) -> Result<
         }
         !path_is_absent(&dir.join(key))
     });
-    save_metadata(paths, &metadata)
+    if configs.len() == before {
+        return Ok(());
+    }
+    let serialized = serde_json::to_string_pretty(&metadata)
+        .map_err(|error| format!("Failed to serialize metadata: {error}"))?;
+    let metadata_path = paths.profiles_dir.join("metadata.json");
+    super::secure_io::write_file_secure_atomic(&metadata_path, &serialized)?;
+    if recovered_backup {
+        let backup_path = paths.profiles_dir.join("metadata.json.bak");
+        fs::remove_file(&backup_path).map_err(|error| {
+            format!(
+                "Metadata was saved, but its stale recovery backup could not be removed: {error}"
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Drop the node choice and primary group kept for a deleted profile: a
@@ -820,9 +883,17 @@ async fn delete_profile_file_transaction(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _transform_guard = crate::lock_profile_transform();
+        {
+            let _metadata_guard = lock_metadata();
+            // A known malformed primary and unusable backup must fail while
+            // the profile still exists. Later I/O failures remain explicit.
+            read_deletion_metadata(&paths)?;
+        }
         let remove_result = remove_profile_file_verified_inner(&target_path);
         let metadata_result = match &remove_result {
-            Ok(()) => remove_deleted_metadata(&paths, &metadata_names),
+            Ok(()) => remove_deleted_metadata(&paths, &metadata_names).map_err(|error| {
+                format!("Profile file was deleted, but its metadata cleanup failed: {error}")
+            }),
             // If the file could not be removed, metadata stays intact.
             Err(_) => Ok(()),
         };
@@ -1786,6 +1857,91 @@ port: 7890
         assert!(is_same_config_name(&dir, "foo.yml", "foo.yml"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deletion_metadata_preflight_requires_a_compatible_primary_or_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::core_manager::AppPaths {
+            app_data_dir: dir.path().to_path_buf(),
+            core_dir: dir.path().to_path_buf(),
+            profiles_dir: dir.path().to_path_buf(),
+        };
+        let _guard = lock_metadata();
+        assert!(read_deletion_metadata(&paths).unwrap().is_none());
+        let incompatible = serde_json::json!({"configs": {"keep.yaml": {"url": 42}}});
+        std::fs::write(dir.path().join("metadata.json"), incompatible.to_string()).unwrap();
+        assert!(read_deletion_metadata(&paths).is_err());
+        std::fs::write(dir.path().join("metadata.json.bak"), "broken backup").unwrap();
+        assert!(read_deletion_metadata(&paths).is_err());
+        let valid = serde_json::json!({"configs": {"keep.yaml": {"future": 42}}});
+        std::fs::write(dir.path().join("metadata.json.bak"), valid.to_string()).unwrap();
+        let (document, recovered_backup) = read_deletion_metadata(&paths).unwrap().unwrap();
+        assert!(recovered_backup);
+        assert_eq!(document, valid);
+        // Preflight does not rewrite the primary or consume its recovery copy.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("metadata.json")).unwrap(),
+            incompatible.to_string()
+        );
+        assert!(dir.path().join("metadata.json.bak").exists());
+        std::fs::write(dir.path().join("metadata.json"), [0xff, 0xfe]).unwrap();
+        let (recovered_document, recovered_invalid_utf8) =
+            read_deletion_metadata(&paths).unwrap().unwrap();
+        assert!(recovered_invalid_utf8);
+        assert_eq!(recovered_document, valid);
+    }
+
+    #[test]
+    fn deletion_preserves_unrelated_raw_metadata_and_legacy_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::core_manager::AppPaths {
+            app_data_dir: dir.path().to_path_buf(),
+            core_dir: dir.path().to_path_buf(),
+            profiles_dir: dir.path().to_path_buf(),
+        };
+        let metadata_path = dir.path().join("metadata.json");
+        let original = serde_json::json!({
+            "future": {"version": 3},
+            "configs": {
+                "local.yaml": {"future": true},
+                "legacy.yaml": {"url": "https://example.com/legacy", "future": [1, 2]},
+                "opaque.yaml": {"url": "djI6opaque-ciphertext", "sub_info": "legacy-opaque"}
+            }
+        });
+        std::fs::write(&metadata_path, original.to_string()).unwrap();
+        remove_deleted_metadata(&paths, &["local.yaml".to_owned()]).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+        assert!(saved["configs"].get("local.yaml").is_none());
+        assert_eq!(saved["future"], original["future"]);
+        assert_eq!(
+            saved["configs"]["legacy.yaml"],
+            original["configs"]["legacy.yaml"]
+        );
+        assert_eq!(
+            saved["configs"]["opaque.yaml"],
+            original["configs"]["opaque.yaml"]
+        );
+        std::fs::write(&metadata_path, "broken metadata").unwrap();
+        let backup_path = dir.path().join("metadata.json.bak");
+        std::fs::write(&backup_path, original.to_string()).unwrap();
+        remove_deleted_metadata(&paths, &["local.yaml".to_owned()]).unwrap();
+        let recovered: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+        assert_eq!(recovered, saved);
+        assert!(!backup_path.exists());
+        let incompatible = serde_json::json!({"configs": {
+            "local.yaml": {}, "keep.yaml": {"url": 42}
+        }});
+        std::fs::write(&metadata_path, incompatible.to_string()).unwrap();
+        std::fs::write(&backup_path, original.to_string()).unwrap();
+        remove_deleted_metadata(&paths, &["local.yaml".to_owned()]).unwrap();
+        let compatible: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+        assert_eq!(compatible, saved);
+        assert!(!load_metadata(&paths).configs.contains_key("local.yaml"));
+        assert!(!backup_path.exists());
     }
 
     #[test]

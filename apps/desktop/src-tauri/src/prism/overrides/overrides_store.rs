@@ -54,6 +54,30 @@ pub fn save_meta(state: &PrismState, meta: &OverrideMeta) -> Result<(), String> 
     save_meta_inner(state, meta)
 }
 
+/// Update removal tracking without overwriting concurrent metadata fields.
+pub(crate) fn set_pending_removals(
+    state: &PrismState,
+    ids: &[String],
+    pending: bool,
+) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let _guard = acquire_meta_lock()?;
+    let mut meta = load_meta_inner(state)?;
+    let mut changed = false;
+    for item in &mut meta.items {
+        if ids.contains(&item.id) && item.pending_removal != pending {
+            item.pending_removal = pending;
+            changed = true;
+        }
+    }
+    if changed {
+        save_meta_inner(state, &meta)?;
+    }
+    Ok(())
+}
+
 /// Load a single override item by ID.
 pub fn load_item(state: &PrismState, id: &str) -> Result<OverrideItem, String> {
     validate_override_id(id)?;
@@ -129,6 +153,12 @@ pub fn delete_item(state: &PrismState, id: &str) -> Result<(), String> {
         .iter()
         .position(|i| i.id == id)
         .ok_or_else(|| format!("Override item not found: {id}"))?;
+    if meta.items.get(pos).is_some_and(|item| item.pending_removal) {
+        return Err(
+            "Override removal is still pending; retry Apply All before deleting this item"
+                .to_owned(),
+        );
+    }
     let item = meta.items.remove(pos);
 
     // Persist updated metadata first — if this fails, files stay intact for retry
@@ -369,9 +399,11 @@ fn load_meta_inner(state: &PrismState) -> Result<OverrideMeta, String> {
     }
     let content =
         fs::read_to_string(&path).map_err(|e| format!("Failed to read meta.json: {e}"))?;
-    // Handle empty file gracefully (return default instead of error)
     if content.trim().is_empty() {
-        return Ok(OverrideMeta::default());
+        return Err(format!(
+            "Override metadata is empty at {}. Restore this file from a backup before retrying; its ownership records cannot be safely reconstructed from an empty file. If no backup exists, follow the empty-metadata recovery procedure in override-system-guide.md before resetting anything.",
+            path.display()
+        ));
     }
     serde_json::from_str(&content).map_err(|e| format!("Failed to parse meta.json: {e}"))
 }
