@@ -1,0 +1,37 @@
+// @ts-check
+
+const customTaggedValues = new WeakSet();
+/** @param {unknown} value @returns {boolean} */
+export function isCustomYamlTag(value) {
+    return !!value && typeof value === 'object' && customTaggedValues.has(value);
+}
+
+/** Parse Prism metadata without coercing date-like identifiers to Date objects.
+ * Merge keys and the remaining default YAML types keep their existing behavior.
+ * @param {string} content @param {boolean} [allowCustomTags] source-preserving binding reads only
+ */
+export function loadPrismYaml(content, allowCustomTags = false) {
+    const tagged = { multi: true, resolve: () => true,
+        construct: (/** @type {unknown} */ value, /** @type {string|undefined} */ tag) => {
+            const result = { __prismCustomTag: tag, value };
+            customTaggedValues.add(result);
+            return result;
+        } };
+    const explicit = allowCustomTags ? [
+        new jsyaml.Type('', { ...tagged, kind: 'scalar' }),
+        new jsyaml.Type('', { ...tagged, kind: 'sequence' }),
+        new jsyaml.Type('', { ...tagged, kind: 'mapping' }),
+    ] : [];
+    const schema = jsyaml.DEFAULT_SCHEMA.extend({ explicit, implicit: [new jsyaml.Type('tag:yaml.org,2002:timestamp', {
+        kind: 'scalar', resolve: jsyaml.types.timestamp.resolve, construct: (/** @type {string | null} */ value) => value,
+    })] });
+    return jsyaml.load(content, { schema });
+}
+
+/** @param {unknown} value @param {Set<object>} [seen] @returns {boolean} */
+export function containsCustomYamlTag(value, seen = new Set()) {
+    if (!value || typeof value !== 'object' || seen.has(value)) return false;
+    seen.add(value);
+    return isCustomYamlTag(value)
+        || Object.values(value).some((child) => containsCustomYamlTag(child, seen));
+}

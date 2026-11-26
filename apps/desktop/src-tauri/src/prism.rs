@@ -96,6 +96,7 @@ pub(crate) struct PrismInner {
     /// Cached trace from the last `apply()` call.
     /// Used by `prism_get_last_trace` to avoid re-compilation.
     last_trace: Vec<serde_json::Value>,
+    last_trace_revision: Option<u64>,
     /// Per-command rate limiter.
     rate_limiter: rate_limiter::RateLimiter,
 }
@@ -154,6 +155,7 @@ impl PrismState {
                 sandbox_config: SandboxConfig::strict(),
                 script_limits: ScriptLimits::default(),
                 last_trace: Vec::new(),
+                last_trace_revision: None,
                 rate_limiter: {
                     let mut rl = rate_limiter::RateLimiter::new();
                     // script_execute: max 10 calls per 10 seconds
@@ -192,6 +194,7 @@ impl PrismState {
     pub async fn apply_internal(
         &self,
         options: Option<clash_prism_extension::ApplyOptions>,
+        restore_runtime_dns: bool,
     ) -> Result<
         (
             crate::network_coordinator::CoreApplyResult,
@@ -201,6 +204,7 @@ impl PrismState {
     > {
         let opts = options.unwrap_or_default();
         let inner = Arc::clone(&self.inner);
+        let app = self.app.clone();
         tokio::task::spawn_blocking(move || {
             // RAII Scope Guard: Guarantees TLS is cleared before execution and on early exit/Drop
             let guard = host::HttpStatusGuard::enter();
@@ -215,18 +219,22 @@ impl PrismState {
             // `apply_config` — that runs under the inner lock, and the
             // mutex is not re-entrant, so taking it there would deadlock
             // on the callers that already hold it.
-            let _run_config = crate::prism::pipeline::RUN_CONFIG_LOCK
+            let run_config_guard = crate::prism::pipeline::RUN_CONFIG_LOCK
                 .lock()
                 .map_err(|e| format!("Run config lock poisoned: {e}"))?;
+            let runtime_epoch = crate::prism::pipeline::RuntimeWriteEpoch::enter();
 
             let mut lock = lock_critical(&inner, BackendModule::Prism, codes::PRISM_LOCK_FAILED)?;
             let ext = lock
                 .extension
                 .as_ref()
                 .ok_or_else(|| "Prism not initialized".to_owned())?;
+            guard.capture_rule_sources(&app)?;
             let result = ext.apply(opts)?;
+            host::mark_rule_insert_cache_current();
             if let Ok(val) = serde_json::to_value(&result.trace) {
                 lock.last_trace = val.as_array().cloned().unwrap_or_default();
+                lock.last_trace_revision = Some(host::rule_annotations_revision());
             }
             drop(lock);
 
@@ -235,7 +243,15 @@ impl PrismState {
             // derives hot_reload_success from the HTTP status code.  We use that
             // directly because ApplyResult (returned by ext.apply) does not contain
             // the ApplyStatus struct — only output_config, stats, trace, and annotations.
-            let (http_status, hot_reload_success) = reload_outcome(guard.take());
+            let recorded_status = guard.take();
+            let hot_reload_uncertain =
+                recorded_status == Some(0) || runtime_reload_unconfirmed(&app);
+            let (http_status, recorded_success) = reload_outcome(recorded_status);
+            let hot_reload_success = if hot_reload_uncertain {
+                Some(false)
+            } else {
+                recorded_success
+            };
 
             let core_result = crate::network_coordinator::CoreApplyResult {
                 http_status,
@@ -246,7 +262,12 @@ impl PrismState {
             // consumers (e.g. prism_apply command response) can access them.
             let mut val =
                 serde_json::to_value(result).map_err(|e| format!("Serialize failed: {e}"))?;
+            remove_native_output_from_response(&mut val);
             if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "hot_reload_uncertain".to_owned(),
+                    serde_json::json!(hot_reload_uncertain),
+                );
                 let mut status_obj = serde_json::Map::new();
                 status_obj.insert(
                     "hot_reload_success".to_owned(),
@@ -262,6 +283,20 @@ impl PrismState {
                     PRISM_APPLY_FAILED,
                     "ApplyResult serialized to non-object JSON, status fields omitted"
                 );
+            }
+            let background_restore = if restore_runtime_dns {
+                publish_runtime_dns_restore(
+                    &app,
+                    hot_reload_success == Some(true),
+                    hot_reload_uncertain,
+                )
+            } else {
+                false
+            };
+            drop(runtime_epoch);
+            drop(run_config_guard);
+            if background_restore {
+                spawn_runtime_dns_restore(&app);
             }
             Ok((core_result, val))
         })
@@ -308,6 +343,60 @@ impl PrismState {
             .check(key)
             .map_err(|d| format!("Rate limited: retry after {:.1}s", d.as_secs_f64()))
     }
+}
+
+pub(crate) fn remove_native_output_from_response(value: &mut serde_json::Value) {
+    if let Some(object) = value.as_object_mut() {
+        object.remove("output_config");
+    }
+}
+
+pub(crate) fn runtime_reload_unconfirmed(app: &AppHandle) -> bool {
+    let state = tauri::Manager::state::<crate::core_manager::MihomoState>(app);
+    let unconfirmed = crate::backend_event::lock_best_effort(&state.0).runtime_reload_unconfirmed();
+    unconfirmed
+}
+
+/// Publish in runtime-lock order. Returns whether saved intent needs background
+/// restoration, which the caller starts after releasing the writer lock.
+pub(crate) fn publish_runtime_dns_restore(
+    app: &AppHandle,
+    confirmed: bool,
+    uncertain: bool,
+) -> bool {
+    use tauri::Emitter as _;
+    if uncertain || runtime_reload_unconfirmed(app) {
+        let _ = app.emit(
+            "diagnostics-invalidated",
+            serde_json::json!({ "reloadUnconfirmed": true }),
+        );
+        false
+    } else if confirmed {
+        if tauri::Manager::get_webview_window(app, "main").is_some() {
+            let _ = app.emit(
+                "diagnostics-invalidated",
+                serde_json::json!({ "restoreRuntime": true }),
+            );
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+}
+
+pub(crate) fn spawn_runtime_dns_restore(app: &AppHandle) {
+    let restore_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = crate::runtime_dns::restore_saved_dns(restore_app).await {
+            crate::emit_warn!(
+                Config,
+                CONFIG_WRITE_FAILED,
+                "Background DNS restoration failed: {error}"
+            );
+        }
+    });
 }
 
 /// Split the status `ZephyrPrismHost::apply_config` recorded into the HTTP

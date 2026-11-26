@@ -1416,6 +1416,10 @@ pub fn prepare_runtime_config(
         }
     }
 
+    // The hidden group and loopback listener the download speed test goes
+    // through (see `speed_test`).
+    crate::speed_test::inject_for_runtime(&mut yaml_val);
+
     // Parse proxy_port AFTER all overrides are applied so it reflects
     // any user-overridden values (mixed_port, socks_port, http_port).
     let proxy_endpoint = parse_proxy_endpoint(&yaml_val);
@@ -1435,7 +1439,7 @@ fn build_minimal_runtime_config_with_prefs(
     prepare_runtime_config(&base.0, secret, prefs).unwrap_or(base)
 }
 
-fn build_minimal_runtime_config(secret: &str) -> (String, u16, Option<ProxyEndpoint>) {
+pub(crate) fn build_minimal_runtime_config(secret: &str) -> (String, u16, Option<ProxyEndpoint>) {
     (
         format!(
             "mixed-port: {DEFAULT_MIXED_PORT}\nmode: rule\nlog-level: info\nunified-delay: true\ntcp-concurrent: true\nkeep-alive-interval: 30\nkeep-alive-idle: 600\nfind-process-mode: always\nprofile:\n  store-fake-ip: true\nexternal-controller: 127.0.0.1:9090\nsecret: {secret}\nproxies: []\nproxy-groups:\n  - name: GLOBAL\n    type: select\n    proxies:\n      - DIRECT\nrules:\n  - MATCH,DIRECT\n"
@@ -1941,6 +1945,33 @@ async fn authenticated_health_check(port: u16, secret: &str) -> Result<(), Strin
     )
 }
 
+async fn confirm_started_listener(app: &AppHandle, listener: crate::speed_test::DiagnosticRoute) {
+    let app_for_listener = app.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::speed_test::confirm_listener(&app_for_listener, listener);
+    })
+    .await;
+}
+
+#[cfg(target_os = "macos")]
+async fn confirm_started_root_listener(
+    app: &AppHandle,
+    mut listener: crate::speed_test::DiagnosticRoute,
+    run_config_path: PathBuf,
+) {
+    let app_for_listener = app.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        // The start guard still excludes runtime writers. The root helper
+        // rewrote TUN defaults in this launch file after the route was built.
+        // Keep its listener, but never publish the earlier text as a baseline.
+        listener.confirmed_config = std::fs::read_to_string(run_config_path)
+            .ok()
+            .and_then(|text| crate::speed_test::route_from_config(&text).confirmed_config);
+        crate::speed_test::confirm_listener(&app_for_listener, listener);
+    })
+    .await;
+}
+
 /// Notify the network coordinator that a fresh core instance was started.
 /// The new process has no rules applied, so the coordinator's `applied_state`
 /// is now stale and must be re-evaluated.
@@ -2312,6 +2343,8 @@ async fn start_core_locked(
     force: Option<bool>,
     user_stopped: impl Fn() -> bool + Send + Sync,
 ) -> Result<CoreStartResult, String> {
+    #[cfg(target_os = "macos")]
+    let startup_stop_epoch = user_stop_count();
     // Reuse checks compare against the profile this start would actually run: a missing
     // request falls back to another profile. With no profile at all the core runs the
     // built-in minimal config (`last_config_path` stays None), and a repeated start must
@@ -2331,15 +2364,17 @@ async fn start_core_locked(
         run_config_path: PathBuf,
         prev_content: Option<Vec<u8>>,
         active: bool,
+        stop_epoch: u64,
     }
 
     #[cfg(target_os = "macos")]
     impl RunConfigRestoreGuard {
-        fn new(run_config_path: PathBuf, prev_content: Option<Vec<u8>>) -> Self {
+        fn new(run_config_path: PathBuf, prev_content: Option<Vec<u8>>, stop_epoch: u64) -> Self {
             Self {
                 run_config_path,
                 prev_content,
                 active: true,
+                stop_epoch,
             }
         }
 
@@ -2364,6 +2399,12 @@ async fn start_core_locked(
     impl Drop for RunConfigRestoreGuard {
         fn drop(&mut self) {
             if self.active {
+                let _cleanup = RUN_CONFIG_CLEANUP_LOCK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if user_stopped_since(self.stop_epoch) {
+                    return;
+                }
                 if let Some(prev) = &self.prev_content {
                     if let Err(write_err) =
                         write_file_secure(&self.run_config_path, &String::from_utf8_lossy(prev))
@@ -2488,6 +2529,9 @@ async fn start_core_locked(
         }
     };
 
+    // Same-core reuse has already returned. Cancel diagnostics before draining
+    // their connections, while retaining the old route if authorization aborts.
+    let replacement_diagnostics = crate::speed_test::ReloadGuard::acquire();
     // Drain existing connections before killing to help mihomo exit faster
     if let Some((port, secret)) = drain_info {
         drain_connections_if_alive(port, &secret).await;
@@ -2577,6 +2621,17 @@ async fn start_core_locked(
 
     if !tun_active {
         // Kill any existing mihomo processes before starting a new one.
+        // Clear the diagnostic record before termination: every early return
+        // after this point must leave the killed core's route unavailable.
+        {
+            let mut core = state
+                .0
+                .lock()
+                .map_err(|error| format!("Failed to lock state: {error}"))?;
+            core.set_speed_test_listener(None);
+            core.set_speed_test_group_owned(None);
+            core.set_confirmed_runtime_config(None);
+        }
         // On Windows that is the cores in the Job, then any other core
         // running from this installation's core directory (one an earlier
         // instance left behind); cores of other programs keep running.
@@ -2692,6 +2747,8 @@ async fn start_core_locked(
     })
     .await
     .map_err(|e| format!("Start guard task failed: {e}"))??;
+    // The start guard now keeps diagnostics blocked through publication.
+    drop(replacement_diagnostics);
 
     let (active_config_name, final_config, config_port, proxy_port) = select_runtime_config(
         &paths,
@@ -2700,6 +2757,7 @@ async fn start_core_locked(
         &resolved_secret,
         global_prefs.as_ref(),
     )?;
+    let speed_test_listener = crate::speed_test::route_from_config(&final_config);
 
     // A fresh running config is about to replace the previous core: a
     // live TUN override described that core, while this start derives
@@ -2727,7 +2785,8 @@ async fn start_core_locked(
         }
     };
     #[cfg(target_os = "macos")]
-    let mut run_config_guard = RunConfigRestoreGuard::new(run_config_path.clone(), prev_run_config);
+    let mut run_config_guard =
+        RunConfigRestoreGuard::new(run_config_path.clone(), prev_run_config, startup_stop_epoch);
     // Replace the file under the reload-and-reconcile lock, off the
     // Tokio worker like the guard acquisition above: detached reload
     // threads hold that lock from their target re-check through the
@@ -2737,11 +2796,23 @@ async fn start_core_locked(
     // old core) before the file is replaced, and a reload that starts
     // after sees the guard and refuses. The lock is held only for the
     // synchronous write itself, never across awaits.
+    #[cfg(target_os = "macos")]
+    let preserve_rule_attribution = tun_active;
+    #[cfg(not(target_os = "macos"))]
+    let preserve_rule_attribution = false;
     tokio::task::spawn_blocking({
         let run_config_path_for_write = run_config_path.clone();
         move || {
+            let _config = crate::prism::pipeline::RUN_CONFIG_LOCK
+                .lock()
+                .map_err(|error| format!("Run config lock poisoned: {error}"))?;
             let _sequence = crate::prism::pipeline::acquire_reload_reconcile_lock();
-            write_file_secure(&run_config_path_for_write, &final_config)
+            write_file_secure(&run_config_path_for_write, &final_config)?;
+            if !preserve_rule_attribution {
+                crate::prism::host::invalidate_rule_insert_cache();
+                crate::prism::host::set_rule_annotations_confirmed(false);
+            }
+            Ok::<(), String>(())
         }
     })
     .await
@@ -2888,7 +2959,10 @@ async fn start_core_locked(
         active_config_name: Option<String>,
         port: u16,
         proxy_endpoint: Option<ProxyEndpoint>,
+        replacement_confirmed: bool,
     ) {
+        let previous_started_at = lock.started_at();
+        let preserve_unknown = !replacement_confirmed && lock.runtime_reload_unconfirmed();
         lock.set_process(None);
         lock.set_last_secret(secret);
         lock.set_last_config_path(active_config_name);
@@ -2896,7 +2970,15 @@ async fn start_core_locked(
         lock.set_last_port(Some(port));
         lock.set_last_proxy_endpoint(proxy_endpoint);
         lock.set_last_log_path(Some(get_tun_log_path()));
-        lock.set_started_at(Some(std::time::Instant::now()));
+        let started_at = if replacement_confirmed {
+            Some(std::time::Instant::now())
+        } else {
+            previous_started_at.or_else(|| Some(std::time::Instant::now()))
+        };
+        lock.set_started_at(started_at);
+        if preserve_unknown {
+            lock.mark_runtime_reload_unconfirmed();
+        }
     }
 
     /// Adopt a surviving root mihomo as this app's TUN core after a privileged
@@ -2925,6 +3007,7 @@ async fn start_core_locked(
         active_config_name: &Option<String>,
         config_port: u16,
         proxy_endpoint: Option<ProxyEndpoint>,
+        mut listener: crate::speed_test::DiagnosticRoute,
     ) {
         record_running_root_core_exe(app);
         set_tun_mode(true);
@@ -2943,8 +3026,13 @@ async fn start_core_locked(
                 active_config_name.clone(),
                 config_port,
                 proxy_endpoint,
+                false,
             );
         }
+        // Cleanup could not stop this survivor, but startup did not confirm its
+        // full configuration. Do not use the candidate as a DNS reload baseline.
+        listener.confirmed_config = None;
+        confirm_started_listener(app, listener).await;
         // The recorded state changed to a running TUN core, but the icon
         // still shows whatever the failed start painted last (the stop
         // inside it paints idle), and both callers return an error right
@@ -3068,8 +3156,14 @@ async fn start_core_locked(
         if user_stopped() {
             return Err(CORE_STOPPED_BEFORE_START.to_owned());
         }
+        let previous_root_pids =
+            super::tun_manager::get_managed_root_pids_async(exe_path.clone()).await;
         let secret = match restart_core_as_root(&app, true).await {
-            Ok(s) => s,
+            Ok(s) => {
+                crate::prism::host::invalidate_rule_insert_cache();
+                crate::prism::host::set_rule_annotations_confirmed(false);
+                s
+            }
             Err(e) => {
                 if !e.script_ran() {
                     // Authorization never reached the privileged script, so
@@ -3099,6 +3193,8 @@ async fn start_core_locked(
                     }
                     return Err(tun_start_error(&e));
                 }
+                crate::prism::host::invalidate_rule_insert_cache();
+                crate::prism::host::set_rule_annotations_confirmed(false);
                 // The script ran and the root core writes to the TUN log, so that is the
                 // log of this failed start.
                 remember_failed_log(&state, Some(std::path::Path::new(&get_tun_log_path())));
@@ -3124,6 +3220,15 @@ async fn start_core_locked(
                     surviving_core_verified = true;
                 }
                 if surviving_core_verified {
+                    // New credentials alone are insufficient: a delayed reload
+                    // may read the newly staged file in the old process.
+                    let current_root_pids =
+                        super::tun_manager::get_managed_root_pids_async(exe_path.clone()).await;
+                    let replacement_confirmed = !previous_root_pids.is_empty()
+                        && !current_root_pids.is_empty()
+                        && current_root_pids
+                            .iter()
+                            .all(|pid| !previous_root_pids.contains(pid));
                     // Newly started root core is actually running and responding; disarm guard and sync state.
                     // The script already terminated any tracked child; reap it before
                     // replacing the tracked state.
@@ -3149,13 +3254,16 @@ async fn start_core_locked(
                             active_config_name.clone(),
                             config_port,
                             proxy_port,
+                            replacement_confirmed,
                         );
-                        // Published: the health check already passed, so
-                        // release the start guard here (as on the normal
-                        // path) instead of letting the notify and tray
-                        // refresh below keep Prism writes refused.
-                        drop(core_start_guard);
                     }
+                    confirm_started_root_listener(
+                        &app,
+                        speed_test_listener,
+                        run_config_path.clone(),
+                    )
+                    .await;
+                    drop(core_start_guard);
                     notify_core_started(&app).await;
                     refresh_tray_icon_after_start(&app).await;
                     // Clearing the override above changed the state the
@@ -3201,6 +3309,7 @@ async fn start_core_locked(
                         &active_config_name,
                         config_port,
                         proxy_port,
+                        speed_test_listener,
                     )
                     .await;
                     emit_warn!(
@@ -3254,6 +3363,7 @@ async fn start_core_locked(
                         &active_config_name,
                         config_port,
                         proxy_port,
+                        speed_test_listener,
                     )
                     .await;
                 }
@@ -3288,8 +3398,11 @@ async fn start_core_locked(
                 active_config_name.clone(),
                 config_port,
                 proxy_port,
+                true,
             );
         }
+        confirm_started_root_listener(&app, speed_test_listener, run_config_path.clone()).await;
+        drop(core_start_guard);
         notify_core_started(&app).await;
         refresh_tray_icon_after_start(&app).await;
         // Clearing the override above changed the state the tray's TUN
@@ -3370,12 +3483,29 @@ async fn start_core_locked(
         return Err(e);
     }
 
+    #[cfg(target_os = "macos")]
+    run_config_guard.disarm();
+
+    // A stop during the health check could not see this child yet. Settle
+    // that stop while diagnostics are still blocked by the start guard.
+    let settled_start = stop_if_stopped_meanwhile(
+        app.clone(),
+        Ok(CoreStartResult {
+            secret: resolved_secret,
+            port,
+            active_config: active_config_name,
+        }),
+        &user_stopped,
+    )
+    .await?;
+
     // The child is published and the health check already passed, so
     // the guard's job is done: the published state now carries the new
     // credentials, and a Prism write landing from here on re-injects
     // those instead of the previous run's. Release the guard here
     // instead of at the end of the function, so the notify and tray
     // refresh below do not keep Prism writes refused.
+    confirm_started_listener(&app, speed_test_listener).await;
     drop(core_start_guard);
 
     notify_core_started(&app).await;
@@ -3385,14 +3515,7 @@ async fn start_core_locked(
         let _ = super::subscription::reconcile_global_mode_restore(&app_reconcile).await;
     });
 
-    #[cfg(target_os = "macos")]
-    run_config_guard.disarm();
-
-    Ok(CoreStartResult {
-        secret: resolved_secret,
-        port,
-        active_config: active_config_name,
-    })
+    Ok(settled_start)
 }
 
 /// Run a core start, turning a panic inside it into an error instead of
@@ -3762,6 +3885,7 @@ pub(super) fn terminate_child_process(mut child_process: std::process::Child) {
 
 /// Internal: stop the core process (no rate limiter reset).
 pub fn stop_core_inner(app: &AppHandle, state: &MihomoState) -> Result<(), String> {
+    let _diagnostics = crate::speed_test::ReloadGuard::acquire();
     #[cfg(target_os = "macos")]
     let root_kill_err = {
         let mut err = None;
@@ -3857,7 +3981,13 @@ pub fn stop_core_inner(app: &AppHandle, state: &MihomoState) -> Result<(), Strin
     Ok(())
 }
 
+// Stop and prepared-build rollback must not recreate each other's retired file.
+pub(crate) static RUN_CONFIG_CLEANUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn cleanup_run_config(app: &AppHandle) {
+    let _cleanup = RUN_CONFIG_CLEANUP_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Ok(paths) = resolve_app_paths(app) {
         let run_config_path = paths.core_dir.join("run_config.yaml");
         if run_config_path.exists() {
@@ -5330,6 +5460,10 @@ mod tests {
         core_data.set_started_at(Some(std::time::Instant::now()));
         core_data.set_last_port(Some(9090));
         core_data.set_last_proxy_endpoint(Some(ProxyEndpoint::http(7890)));
+        core_data.set_speed_test_listener(Some(crate::speed_test::Listener {
+            port: 7891,
+            auth: Some(("u".to_owned(), "p".to_owned())),
+        }));
 
         assert!(core_data.started_at().is_some());
         assert_eq!(core_data.last_port(), Some(9090));
@@ -5340,5 +5474,6 @@ mod tests {
         assert!(core_data.process().is_none());
         assert!(core_data.last_port().is_none());
         assert!(core_data.last_proxy_endpoint().is_none());
+        assert!(core_data.speed_test_listener().is_none());
     }
 }

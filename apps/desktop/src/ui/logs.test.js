@@ -13,6 +13,33 @@ vi.mock('../modules/backend-events.js', () => ({
 }));
 
 describe('logs page', () => {
+    it.each(['leave', 'shutdown'])('does not restart polling after a pending entry ends (%s)', async (reason) => {
+        vi.resetModules();
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="logs"></div>';
+        const { readCoreLog } = await import('../api.js');
+        let finish;
+        vi.mocked(readCoreLog).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+        const { initLogsPage, destroyLogsPage } = await import('./logs.js');
+        const { runCleanup, _resetCleanupStateForTests } = await import('../utils/cleanup-registry.js');
+        const starting = initLogsPage();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(finish).toBeTypeOf('function');
+            if (reason === 'shutdown') await runCleanup();
+            else destroyLogsPage();
+            finish({ lines: [], next_offset: 0 });
+            await starting;
+            vi.mocked(readCoreLog).mockClear();
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(readCoreLog).not.toHaveBeenCalled();
+        } finally {
+            finish?.({ lines: [], next_offset: 0 });
+            try { await starting; }
+            finally { destroyLogsPage(); _resetCleanupStateForTests(); vi.useRealTimers(); }
+        }
+    });
+
     // Fixtures are cleared even when a test fails part-way.
     afterEach(() => {
         coreLines = [];
