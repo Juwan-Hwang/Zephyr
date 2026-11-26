@@ -55,4 +55,48 @@ describe('rule-form helpers', () => {
         expect(parsed).toMatchObject({ type: 'AND', value: '((DOMAIN,a),(NETWORK,UDP))', policy: 'REJECT' });
         expect(buildRuleLine(parsed.type, parsed.value, 'DIRECT', parsed.extra)).toBe('AND,((DOMAIN,a),(NETWORK,UDP)),DIRECT');
     });
+
+    it('keeps SUB-RULE conditions intact when changing the destination', () => {
+        const parsed = parseRuleLine('SUB-RULE,(NETWORK,tcp),work');
+        expect(parsed).toEqual({ type: 'SUB-RULE', value: '(NETWORK,tcp)', policy: 'work', extra: [] });
+        expect(buildRuleLine(parsed.type, parsed.value, 'other')).toBe('SUB-RULE,(NETWORK,tcp),other');
+    });
+
+    it.each([
+        String.raw`^(?: foo\()$`,
+        String.raw`^(?: foo\))$`,
+        '^(?: foo[(])$',
+        '^(?: foo[()])$',
+        '^(?: foo[(,])$',
+        String.raw`^(?: foo[\](])$`,
+    ])('preserves regex delimiters while locating the policy: %s', (value) => {
+        const raw = `DOMAIN-REGEX,${value},DIRECT`;
+        const parsed = parseRuleLine(raw);
+        expect(parsed).toEqual({ type: 'DOMAIN-REGEX', value, policy: 'DIRECT', extra: [] });
+        expect(buildRuleLine(parsed.type, parsed.value, parsed.policy, parsed.extra)).toBe(raw);
+        const condition = `((DOMAIN-REGEX,${value}),(NETWORK,UDP))`;
+        expect(parseRuleLine(`AND,${condition},REJECT`))
+            .toEqual({ type: 'AND', value: condition, policy: 'REJECT', extra: [] });
+    });
+
+    it('does not interpret ordinary process names as regex character classes', () => {
+        expect(parseRuleLine('PROCESS-NAME,[app,DIRECT'))
+            .toEqual({ type: 'PROCESS-NAME', value: '[app', policy: 'DIRECT', extra: [] });
+        const condition = String.raw`((PROCESS-NAME,[app),(DOMAIN-REGEX,^(?: foo\()$))`;
+        expect(parseRuleLine(`AND,${condition},REJECT`))
+            .toEqual({ type: 'AND', value: condition, policy: 'REJECT', extra: [] });
+        const literal = parseRuleLine('PROCESS-NAME,agent(.exe,OldProxy');
+        expect(literal).toEqual({ type: 'PROCESS-NAME', value: 'agent(.exe', policy: 'OldProxy', extra: [] });
+        expect(buildRuleLine(literal.type, literal.value, 'NewProxy')).toBe('PROCESS-NAME,agent(.exe,NewProxy');
+    });
+
+    it('does not enter regex mode for a provider or policy field', () => {
+        const raw = 'RULE-SET,work-REGEX,Team[,no-resolve';
+        const parsed = parseRuleLine(raw);
+        expect(parsed).toEqual({ type: 'RULE-SET', value: 'work-REGEX', policy: 'Team[', extra: ['no-resolve'] });
+        expect(buildRuleLine(parsed.type, parsed.value, 'DIRECT', parsed.extra)).toBe('RULE-SET,work-REGEX,DIRECT,no-resolve');
+        const condition = '((RULE-SET,work-REGEX),(PROCESS-NAME,[app))';
+        expect(parseRuleLine(`AND,${condition},Team[,no-resolve`))
+            .toEqual({ type: 'AND', value: condition, policy: 'Team[', extra: ['no-resolve'] });
+    });
 });

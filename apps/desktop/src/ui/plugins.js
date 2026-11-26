@@ -1000,6 +1000,7 @@ async function bulkToggle(enabled) {
         await loadOverrides();
     } catch (err) {
         showNotification(String(err), 'error');
+        await loadOverrides();
     }
 }
 
@@ -1581,7 +1582,6 @@ async function toggleOverride(id, enabled) {
     const item = overrideItems.find(i => i.id === id);
     if (!item) return;
 
-    const oldEnabled = item.enabled;
     item.enabled = enabled;
 
     // Update UI immediately
@@ -1591,10 +1591,9 @@ async function toggleOverride(id, enabled) {
     try {
         await overrideToggle(id, enabled);
     } catch (err) {
-        // Revert on error
-        item.enabled = oldEnabled;
-        if (pluginList) renderOverrideCards(pluginList, overrideItems, searchFilter);
         showNotification(String(err), 'error');
+        // A reload failure can follow a saved disable and pending removal.
+        await loadOverrides();
     }
 }
 
