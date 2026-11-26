@@ -1,5 +1,140 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Bus, Events } from './events.js';
+import { Bus, Events, currentRulesVersion } from './events.js';
+
+it('starts a recreated view with a conservative attribution boundary before any reload event', async () => {
+    const date = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    const monotonic = vi.spyOn(performance, 'now').mockReturnValue(50);
+    try {
+        vi.resetModules();
+        const recreated = await import('./events.js');
+        const version = recreated.currentRulesVersion();
+        expect(version.revision).toBe(0);
+        expect(version.clockUncertain).toBe(false);
+        expect(version.changedAt).toBeGreaterThanOrEqual(10_000);
+        expect(9_000 <= version.changedAt).toBe(true);
+        expect(11_000 > version.changedAt).toBe(true);
+    } finally {
+        date.mockRestore();
+        monotonic.mockRestore();
+        vi.resetModules();
+    }
+});
+
+it.each([{ rulesChanged: false }, { rulesChanged: false, selectionsPreserved: true }])('preserves rule attribution for diagnostics without rule changes: %j', (payload) => {
+    const before = currentRulesVersion();
+    Bus.emit(Events.DIAGNOSTICS_INVALIDATED, payload);
+    expect(currentRulesVersion().revision).toBe(before.revision);
+    Bus.emit(Events.DIAGNOSTICS_INVALIDATED);
+    expect(currentRulesVersion().revision).toBe(before.revision + 1);
+});
+
+it.each([-300_000, 300_000])('leaves rule attribution unknown after a clock discontinuity (%s)', (jump) => {
+    let wall = 1_000_000;
+    let monotonic = 10_000;
+    const date = vi.spyOn(Date, 'now').mockImplementation(() => wall);
+    const performanceClock = vi.spyOn(performance, 'now').mockImplementation(() => monotonic);
+    try {
+        Bus.emit(Events.CORE_RESTARTED);
+        expect(currentRulesVersion().clockUncertain).toBe(false);
+        wall += 10 + jump;
+        monotonic += 10;
+        Bus.emit(Events.CONFIG_UPDATED, { reloaded: true });
+        expect(currentRulesVersion().clockUncertain).toBe(true);
+        wall -= jump;
+        expect(currentRulesVersion().clockUncertain).toBe(true);
+        Bus.emit(Events.CORE_RESTARTED);
+        expect(currentRulesVersion().clockUncertain).toBe(false);
+    } finally {
+        date.mockRestore();
+        performanceClock.mockRestore();
+        Bus.emit(Events.CORE_RESTARTED);
+    }
+});
+
+it('covers the full tolerated offset swing and scheduling uncertainty in the reload cutoff', () => {
+    let wall = 1000;
+    let monotonic = 0;
+    const date = vi.spyOn(Date, 'now').mockImplementation(() => wall);
+    const performanceClock = vi.spyOn(performance, 'now').mockImplementation(() => monotonic);
+    try {
+        Bus.emit(Events.CORE_RESTARTED);
+        wall = 1105;
+        monotonic = 100;
+        expect(currentRulesVersion().clockUncertain).toBe(false);
+        const oldConnectionStart = wall;
+        wall = 1096;
+        monotonic = 101;
+        Bus.emit(Events.CONFIG_UPDATED, { reloaded: true });
+        const version = currentRulesVersion();
+        expect(version.clockUncertain).toBe(false);
+        expect(version.changedAt).toBeGreaterThanOrEqual(oldConnectionStart);
+        expect(version.changedAt).toBeLessThan(1200);
+
+        wall = 1205;
+        performanceClock.mockReturnValueOnce(180).mockReturnValueOnce(205);
+        Bus.emit(Events.CONFIG_UPDATED, { reloaded: true });
+        monotonic = 205;
+        const scheduled = currentRulesVersion();
+        expect(scheduled.clockUncertain).toBe(false);
+        expect(scheduled.changedAt).toBeGreaterThanOrEqual(1230);
+    } finally {
+        date.mockRestore();
+        performanceClock.mockRestore();
+        Bus.emit(Events.CORE_RESTARTED);
+    }
+});
+
+it('does not widen a reload cutoff when a later attribution read is paused', () => {
+    let wall = 1000;
+    let monotonic = 0;
+    const date = vi.spyOn(Date, 'now').mockImplementation(() => wall);
+    const performanceClock = vi.spyOn(performance, 'now').mockImplementation(() => monotonic);
+    try {
+        Bus.emit(Events.CORE_RESTARTED);
+        wall = 1100;
+        monotonic = 100;
+        Bus.emit(Events.CONFIG_UPDATED, { reloaded: true });
+        const version = currentRulesVersion();
+        wall = 6200;
+        performanceClock.mockReturnValueOnce(200).mockReturnValueOnce(5200);
+        expect(currentRulesVersion()).toEqual(version);
+        monotonic = 5200;
+        expect(currentRulesVersion()).toEqual(version);
+        expect(1200 > currentRulesVersion().changedAt).toBe(true);
+    } finally {
+        date.mockRestore(); performanceClock.mockRestore();
+        Bus.emit(Events.CORE_RESTARTED);
+    }
+});
+
+it('does not carry a paused sample into a later uninterrupted reload', () => {
+    let wall = 1000;
+    let monotonic = 0;
+    const date = vi.spyOn(Date, 'now').mockImplementation(() => wall);
+    const performanceClock = vi.spyOn(performance, 'now').mockImplementation(() => monotonic);
+    try {
+        Bus.emit(Events.CORE_RESTARTED);
+        wall = 6100;
+        performanceClock.mockReturnValueOnce(100).mockReturnValueOnce(5100);
+        Bus.emit(Events.CONFIG_UPDATED, { reloaded: true });
+        monotonic = 5100;
+        const delayed = currentRulesVersion();
+        expect(delayed.clockUncertain).toBe(false);
+        expect(delayed.changedAt).toBeGreaterThanOrEqual(6100);
+        expect(delayed.changedAt).toBeGreaterThan(10_000);
+        wall = 6200;
+        monotonic = 5200;
+        Bus.emit(Events.CONFIG_UPDATED, { reloaded: true });
+        const later = currentRulesVersion();
+        expect(later.clockUncertain).toBe(false);
+        expect(later.changedAt).toBeGreaterThanOrEqual(wall);
+        expect(later.changedAt).toBeLessThan(wall + 10);
+        expect(later.changedAt).toBeGreaterThan(6100);
+    } finally {
+        date.mockRestore(); performanceClock.mockRestore();
+        Bus.emit(Events.CORE_RESTARTED);
+    }
+});
 
 describe('Events constants', () => {
     it('is frozen', () => expect(Object.isFrozen(Events)).toBe(true));

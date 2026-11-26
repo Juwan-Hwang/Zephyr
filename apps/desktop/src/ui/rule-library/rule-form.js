@@ -42,22 +42,101 @@ export function ruleTypeLabel(value, t) {
 /**
  * Split on commas outside parentheses, so a logical rule
  * ("AND,((DOMAIN,a),(NETWORK,UDP)),REJECT") keeps its condition in one field.
+ * Within regex payloads, escaped delimiters and character classes are text.
  * @param {string} line
  * @returns {string[]}
  */
 function splitTopLevel(line) {
+    const type = line.slice(0, line.indexOf(',') < 0 ? line.length : line.indexOf(',')).trim().toUpperCase();
+    if (type.endsWith('-REGEX') && line.lastIndexOf(',') > line.indexOf(',')) {
+        const first = line.indexOf(',');
+        let end = line.length;
+        const extras = [];
+        for (;;) {
+            const last = regexPolicySeparator(line.slice(0, end), first);
+            const value = line.slice(last + 1, end).trim();
+            if (last > first && ['no-resolve', 'src'].includes(value.toLowerCase())
+                && regexPolicySeparator(line.slice(0, last), first) > first) {
+                extras.unshift(line.slice(last + 1, end));
+                end = last;
+            } else return [line.slice(0, first), line.slice(first + 1, last), line.slice(last + 1, end), ...extras];
+        }
+    }
+    if (!['AND', 'OR', 'NOT', 'SUB-RULE'].includes(type) && !type.endsWith('-REGEX')) return line.split(',');
     /** @type {string[]} */
     const parts = [];
     let depth = 0;
     let start = 0;
+    let fieldStart = 0;
+    let typeField = true;
+    /** @type {number|null} Parenthesis depth at a regex payload's start. */
+    let regexDepth = null;
+    let characterClass = false;
     for (let i = 0; i < line.length; i++) {
         const ch = line[i];
-        if (ch === '(') depth += 1;
-        else if (ch === ')') depth = Math.max(0, depth - 1);
-        else if (ch === ',' && depth === 0) { parts.push(line.slice(start, i)); start = i + 1; }
+        const inRegex = regexDepth !== null;
+        if (inRegex) {
+            if (ch === '\\') { i++; continue; }
+            if (characterClass) {
+                const named = ch === '[' ? /^\[:\^?[a-z]+:\]/i.exec(line.slice(i)) : null;
+                if (named) i += named[0].length - 1;
+                else if (ch === ']') characterClass = false;
+                continue;
+            }
+            if (ch === '[') { characterClass = true; continue; }
+            if ((ch === ',' || ch === ')') && depth === regexDepth) regexDepth = null;
+        }
+        if (ch === '(') {
+            depth += 1;
+            if (regexDepth === null) { fieldStart = i + 1; typeField = true; }
+        } else if (ch === ')') {
+            depth = Math.max(0, depth - 1);
+            if (regexDepth === null) { fieldStart = i + 1; typeField = false; }
+        }
+        else if (ch === ',') {
+            if (typeField && !inRegex && /^[A-Z][A-Z0-9-]*-REGEX$/i.test(line.slice(fieldStart, i).trim())) regexDepth = depth;
+            typeField = false;
+            fieldStart = i + 1;
+            if (depth === 0) { parts.push(line.slice(start, i)); start = i + 1; }
+        }
     }
     parts.push(line.slice(start));
     return parts;
+}
+
+/** Locate a standalone regex's policy. Saved strings contain no comments.
+ * @param {string} line @param {number} first @param {boolean} [rawComment] @returns {number}
+ */
+function regexPolicySeparator(line, first, rawComment = false) {
+    let separator = first;
+    let depth = 0;
+    let braces = 0;
+    let characterClass = false;
+    for (let index = first + 1; index < line.length; index++) {
+        const ch = line[index];
+        if (ch === '\\') { index++; continue; }
+        if (characterClass) {
+            const named = ch === '[' ? /^\[:\^?[a-z]+:\]/i.exec(line.slice(index)) : null;
+            if (named) index += named[0].length - 1;
+            else if (ch === ']') characterClass = false;
+            continue;
+        }
+        if (ch === '[') characterClass = true;
+        else if (ch === '(') depth++;
+        else if (ch === ')') depth = Math.max(0, depth - 1);
+        else if (ch === '{') braces++;
+        else if (ch === '}') braces = Math.max(0, braces - 1);
+        else if (depth === 0 && braces === 0) {
+            if (rawComment && ch === '#' && /\s/.test(line[index - 1]) && separator > first && line.slice(separator + 1, index).trim()) {
+                if (line.slice(index).includes(',') && !BUILTIN_POLICIES.includes(line.slice(separator + 1, index).trim())) {
+                    throw new Error('This regex rule has an ambiguous inline comment. Use an explicit quoted YAML rules list item.');
+                }
+                return separator;
+            }
+            if (ch === ',') separator = index;
+        }
+    }
+    return separator;
 }
 
 /**
@@ -68,6 +147,25 @@ function splitTopLevel(line) {
 export function isPolicyOnlyType(type) {
     const ty = String(type || '').toUpperCase();
     return ty === 'MATCH' || ty === 'FINAL';
+}
+
+/** Strip an inline rule comment only after the top-level policy begins.
+ * Regex payloads may themselves contain whitespace followed by #.
+ * @param {string} line @returns {string}
+ */
+export function stripRuleComment(line) {
+    const first = line.indexOf(',');
+    if (first >= 0 && line.slice(0, first).trim().toUpperCase().endsWith('-REGEX')) {
+        const separator = regexPolicySeparator(line, first, true);
+        const comment = /\s#/.exec(line.slice(separator + 1));
+        return comment ? line.slice(0, separator + 1 + comment.index).trimEnd() : line;
+    }
+    const parts = splitTopLevel(line);
+    const policyIndex = isPolicyOnlyType((parts[0] || '').trim()) ? 1 : 2;
+    if (parts.length <= policyIndex) return line;
+    const policyStart = parts.slice(0, policyIndex).reduce((offset, field) => offset + field.length + 1, 0);
+    const comment = /\s#/.exec(line.slice(policyStart));
+    return comment ? line.slice(0, policyStart + comment.index).trimEnd() : line;
 }
 
 /**
