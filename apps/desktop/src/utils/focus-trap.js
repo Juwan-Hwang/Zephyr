@@ -296,7 +296,7 @@ export function createFocusTrap(container, options = {}) {
     function focusFallback() {
         const open = Array.from(document.querySelectorAll('[aria-modal="true"]')).filter((d) =>
             !container.contains(d) && !d.contains(container) && shown(d));
-        const top = open.at(-1);
+        const top = open[open.length - 1];
         if (!top) return null;
         const primary = Array.from(top.querySelectorAll('.btn-primary'))
             .find((el) => el.matches(FOCUSABLE) && usable(el));
