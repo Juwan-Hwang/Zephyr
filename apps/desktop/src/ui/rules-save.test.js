@@ -77,6 +77,7 @@ describe('saving rules', () => {
     beforeEach(async () => {
         vi.clearAllMocks();
         await freshModules();
+        vi.mocked(getActiveConfigContent).mockReset().mockResolvedValue({ configName: 'a.yaml', content: 'rules' });
         vi.mocked(validateConfig).mockImplementation(async () => true);
         runningConfig = { rules: ['DOMAIN,a.example.com,DIRECT'] };
         globalThis.jsyaml = {
@@ -183,11 +184,14 @@ describe('saving rules', () => {
         expect(save.classList.contains('hidden')).toBe(false);
     });
 
-    it('shows the live rules as unsaved when the page is read again after a partial save', async () => {
+    it.each([false, true])('keeps the draft available for retry after an incomplete save (unconfirmed=%s)', async (unconfirmed) => {
         await addRuleAndSave({
             files_saved: false, run_config_saved: true, profile_saved: false,
-            hot_reload_success: true, message: 'Rules are live but the profile was not saved',
+            hot_reload_success: !unconfirmed, reload_unconfirmed: unconfirmed,
+            message: 'The profile was not saved',
         });
+        expect(showNotification).toHaveBeenCalledWith('The profile was not saved', 'warning');
+        if (unconfirmed) expect(api.closeAllConnections).not.toHaveBeenCalled();
         // Read again: the profile file still has only the old rule.
         await initRulesPage();
         const save = /** @type {HTMLElement} */ (document.getElementById('save-rules-btn'));
@@ -207,6 +211,460 @@ describe('saving rules', () => {
         expect(save.classList.contains('hidden')).toBe(true);
     });
 
+    it.each([false, true])('keeps edits made before reopening an unchanged incomplete save (profileSaved=%s)', async (profileSaved) => {
+        let profile = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        globalThis.jsyaml = { load: JSON.parse, dump: JSON.stringify };
+        await saveWith(async (command, args) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'update_config') {
+                if (profileSaved) profile = { rules: args.patch.rules };
+                return { files_saved: profileSaved, profile_saved: profileSaved, run_config_saved: true,
+                    hot_reload_success: false, reload_unconfirmed: true };
+            }
+            return JSON.stringify(profile);
+        });
+        document.getElementById('new-rule-value').value = 'c.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        await initRulesPage();
+        await vi.waitFor(() => expect(document.getElementById('rules-list').textContent).toContain('c.example.com'));
+        expect(document.getElementById('rules-list').textContent).toContain('b.example.com');
+        expect(document.getElementById('save-rules-btn').classList.contains('hidden')).toBe(false);
+    });
+
+    it.each([false, true])('does not restore or retry an obsolete unconfirmed snapshot after another profile edit (reread=%s)', async (reread) => {
+        let profile = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        let writes = 0;
+        globalThis.jsyaml = { load: (text) => JSON.parse(text), dump: (value) => JSON.stringify(value) };
+        const save = await saveWith(async (command, args) => {
+            if (command === 'update_config') {
+                writes++;
+                profile = { rules: args.patch.rules };
+                return { files_saved: true, profile_saved: true, hot_reload_success: false, reload_unconfirmed: true, message: 'Not confirmed' };
+            }
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            return JSON.stringify(profile);
+        });
+        profile = { rules: ['DOMAIN,newer.example.com,DIRECT'] };
+        if (reread) await initRulesPage();
+        else {
+            vi.mocked(showNotification).mockClear();
+            save.click();
+            await vi.waitFor(() => expect(showNotification).toHaveBeenCalledWith(expect.stringContaining('profile rules changed'), 'warning'));
+        }
+        await vi.waitFor(() => expect(document.getElementById('rules-list').textContent).toContain('newer.example.com'));
+        expect(document.getElementById('rules-list').textContent).not.toContain('b.example.com');
+        expect(writes).toBe(1);
+    });
+
+    it.each([false, true])('keeps a detected retry conflict blocked when replacement load fails (laterEdit=%s)', async (laterEdit) => {
+        const save = await addRuleAndSave({ files_saved: false, profile_saved: false, hot_reload_success: false, reload_unconfirmed: true, message: 'Not confirmed' });
+        let profile = { rules: ['DOMAIN,newer.example.com,DIRECT'] };
+        globalThis.jsyaml = { load: (text) => text === 'rules' ? profile : JSON.parse(text), dump: (value) => JSON.stringify(value) };
+        const previous = api.invoke.getMockImplementation();
+        let profileReads = 0;
+        api.invoke.mockImplementation(async (command, args) => {
+            if (command !== 'read_config_file') return previous(command, args);
+            // The save sees a conflict; its subsequent reconciliation read
+            // fails both directly and through the fallback below.
+            if (++profileReads === 2) throw new Error('Direct profile read failed');
+            return JSON.stringify(profile);
+        });
+        getActiveConfigContent.mockRejectedValueOnce(new Error('Read failed'));
+        showNotification.mockClear();
+        save.click();
+        await vi.waitFor(() => expect(showNotification).toHaveBeenCalledWith(expect.stringContaining('profile rules changed'), 'warning'));
+        await vi.waitFor(() => expect(save.disabled).toBe(false));
+        expect(profileReads).toBe(2);
+        expect(getActiveConfigContent).toHaveBeenCalledOnce();
+        expect(document.getElementById('rules-list').textContent).toContain('b.example.com');
+        const writes = api.invoke.mock.calls.filter(([command]) => command === 'update_config').length;
+        // Even a later return to the old baseline cannot clear the known
+        // conflict through the write path: the draft must be replaced by a read.
+        profile = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        if (laterEdit) {
+            document.getElementById('new-rule-value').value = 'c.example.com';
+            document.getElementById('confirm-add-rule-btn').click();
+        }
+        save.click();
+        await vi.waitFor(() => expect(profileReads).toBe(3));
+        await vi.waitFor(() => expect(save.disabled).toBe(false));
+        expect(save.classList.contains('hidden')).toBe(!laterEdit);
+        expect(api.invoke.mock.calls.filter(([command]) => command === 'update_config')).toHaveLength(writes);
+        if (laterEdit) {
+            expect(document.getElementById('rules-list').textContent).toContain('c.example.com');
+            expect(document.getElementById('rules-list').textContent).toContain('b.example.com');
+        } else expect(document.getElementById('rules-list').textContent).not.toContain('b.example.com');
+    });
+
+    it.each([false, true])('keeps concurrent edits only while the pending file baseline still matches (changed=%s)', async (changed) => {
+        await addRuleAndSave({ files_saved: false, profile_saved: false, hot_reload_success: false, reload_unconfirmed: true, message: 'Not confirmed' });
+        const previous = api.invoke.getMockImplementation();
+        let finish;
+        api.invoke.mockImplementation(async (command, args) => command === 'read_config_file'
+            ? new Promise((resolve) => { finish = resolve; }) : previous(command, args));
+        globalThis.jsyaml = { load: (text) => JSON.parse(text), dump: (value) => JSON.stringify(value) };
+        const load = initRulesPage();
+        await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+        document.getElementById('new-rule-value').value = 'concurrent.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        finish(JSON.stringify({ rules: [`DOMAIN,${changed ? 'newer' : 'a'}.example.com,DIRECT`] }));
+        await load;
+        await vi.waitFor(() => expect(document.getElementById('rules-list').textContent.includes('concurrent.example.com')).toBe(!changed));
+        expect(document.getElementById('rules-list').textContent.includes('b.example.com')).toBe(!changed);
+        expect(document.getElementById('save-rules-btn').classList.contains('hidden')).toBe(changed);
+    });
+
+    it.each([false, true])('distinguishes an active retry write from an external file while preserving concurrent edits (external=%s)', async (external) => {
+        let profile = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        let writes = 0;
+        let finishSave;
+        let finishRead;
+        let holdRead = false;
+        globalThis.jsyaml = { load: JSON.parse, dump: JSON.stringify };
+        const save = await saveWith(async (command, args) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'read_config_file' && holdRead) return new Promise((resolve) => { finishRead = resolve; });
+            if (command === 'update_config') {
+                if (++writes === 1) return { files_saved: false, profile_saved: false, hot_reload_success: true };
+                profile = { rules: args.patch.rules };
+                return new Promise((resolve) => { finishSave = resolve; });
+            }
+            return JSON.stringify(profile);
+        });
+        save.click();
+        await vi.waitFor(() => expect(finishSave).toBeTypeOf('function'));
+        holdRead = true;
+        const read = initRulesPage();
+        await vi.waitFor(() => expect(finishRead).toBeTypeOf('function'));
+        document.getElementById('new-rule-value').value = 'c.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        if (external) profile = { rules: ['DOMAIN,external.example.com,DIRECT'] };
+        finishRead(JSON.stringify(profile));
+        await read;
+        const visible = document.getElementById('rules-list');
+        await vi.waitFor(() => expect(visible.textContent.includes('c.example.com')).toBe(!external));
+        if (!external) expect(visible.textContent).toContain('b.example.com');
+        else expect(visible.textContent).toContain('external.example.com');
+        finishSave({ files_saved: true, profile_saved: true, hot_reload_success: false, reload_unconfirmed: true });
+        await vi.waitFor(() => expect(save.disabled).toBe(false));
+        expect(visible.textContent.includes('c.example.com')).toBe(!external);
+        expect(writes).toBe(2);
+    });
+
+    it.each([false, true])('retains edits after a save dispatched to a replacement core (unconfirmed=%s)', async (unconfirmed) => {
+        vi.mocked(validateConfig).mockImplementationOnce(async () => {
+            api.coreReplacements.mockReturnValue(1);
+            return true;
+        });
+        let finish;
+        try {
+            await addRuleAndSave({
+                files_saved: false, run_config_saved: true, profile_saved: false,
+                hot_reload_success: !unconfirmed, reload_unconfirmed: unconfirmed,
+                message: 'The profile was not saved',
+            });
+            const previous = api.invoke.getMockImplementation();
+            api.invoke.mockImplementation(async (command, args) => command === 'read_config_file'
+                ? new Promise((resolve) => { finish = resolve; }) : previous(command, args));
+            const load = initRulesPage();
+            await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+            document.getElementById('new-rule-value').value = 'concurrent.example.com';
+            document.getElementById('confirm-add-rule-btn').click();
+            finish('rules');
+            await load;
+            await vi.waitFor(() => {
+                expect(document.getElementById('rules-list').textContent).toContain('concurrent.example.com');
+                expect(document.getElementById('rules-list').textContent).toContain('b.example.com');
+            });
+            expect(document.getElementById('save-rules-btn').classList.contains('hidden')).toBe(false);
+        } finally {
+            finish?.('rules');
+            api.coreReplacements.mockReturnValue(0);
+        }
+    });
+
+    it('does not retain an old pending snapshot after the core is replaced during a reread', async () => {
+        await addRuleAndSave({ files_saved: false, profile_saved: false, hot_reload_success: false, reload_unconfirmed: true, message: 'Not confirmed' });
+        const previous = api.invoke.getMockImplementation();
+        let finish;
+        api.invoke.mockImplementation(async (command, args) => command === 'read_config_file' && !finish
+            ? new Promise((resolve) => { finish = resolve; }) : previous(command, args));
+        const load = initRulesPage();
+        await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+        document.getElementById('new-rule-value').value = 'concurrent.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        api.coreReplacements.mockReturnValue(1);
+        try {
+            finish('rules');
+            await load;
+            expect(document.getElementById('rules-list').textContent).not.toContain('b.example.com');
+            expect(document.getElementById('rules-list').textContent).not.toContain('concurrent.example.com');
+            expect(document.getElementById('save-rules-btn').classList.contains('hidden')).toBe(true);
+        } finally { api.coreReplacements.mockReturnValue(0); }
+    });
+
+    it.each(['profile', 'core'])('reloads a rules read whose %s changed while its file was pending', async (change) => {
+        let running = 'a.yaml';
+        let finish;
+        let held = false;
+        globalThis.jsyaml = { load: (text) => JSON.parse(text), dump: (value) => JSON.stringify(value) };
+        api.invoke.mockImplementation(async (command, args) => {
+            if (command === 'get_settings') return { last_config: running };
+            if (command === 'read_config_file' && held && !finish) return new Promise((resolve) => { finish = resolve; });
+            const source = args?.configPath === 'b.yaml' ? 'profile-b' : held ? 'core-a' : 'initial-a';
+            return JSON.stringify({ rules: [`DOMAIN,${source}.example.com,DIRECT`] });
+        });
+        try {
+            await initRulesPage();
+            held = true;
+            const load = initRulesPage();
+            await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+            if (change === 'profile') running = 'b.yaml';
+            else api.coreReplacements.mockReturnValue(1);
+            finish(JSON.stringify({ rules: ['DOMAIN,stale.example.com,DIRECT'] }));
+            await load;
+            const expected = change === 'profile' ? 'profile-b' : 'core-a';
+            await vi.waitFor(() => expect(document.getElementById('rules-list').textContent).toContain(`${expected}.example.com`));
+            expect(api.invoke).toHaveBeenCalledWith('read_config_file', { configPath: change === 'profile' ? 'b.yaml' : 'a.yaml' });
+            expect(document.getElementById('rules-list').textContent).not.toContain('stale.example.com');
+        } finally {
+            finish?.(JSON.stringify({ rules: [] }));
+            api.coreReplacements.mockReturnValue(0);
+        }
+    });
+
+    it('retains the draft through failed identity revalidation and failed fallback identity reads', async () => {
+        let unavailable = false;
+        let held = false;
+        let finish;
+        api.invoke.mockImplementation(async (command) => {
+            if (command === 'get_settings') {
+                if (unavailable) throw new Error('Identity unavailable');
+                return { last_config: 'a.yaml' };
+            }
+            if (command === 'read_config_file' && held) return new Promise((resolve) => { finish = resolve; });
+            return 'rules';
+        });
+        await initRulesPage();
+        held = true;
+        const read = initRulesPage();
+        await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+        document.getElementById('new-rule-value').value = 'draft.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        unavailable = true;
+        finish('rules');
+        await read;
+        // Both profile identity lookups fail; fallback file data still exists.
+        await initRulesPage();
+        await vi.waitFor(() => expect(document.getElementById('rules-list').textContent).toContain('draft.example.com'));
+        expect(document.getElementById('save-rules-btn').classList.contains('hidden')).toBe(false);
+        showNotification.mockClear();
+        document.getElementById('save-rules-btn').click();
+        await vi.waitFor(() => expect(showNotification).toHaveBeenCalledWith(expect.any(String), 'warning'));
+        expect(api.invoke.mock.calls.some(([command]) => command === 'update_config')).toBe(false);
+    });
+
+    it('retains the original save baseline for edits preserved during a newer-file reread without a pending save', async () => {
+        let profile = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        let finish;
+        let held = false;
+        globalThis.jsyaml = { load: (text) => JSON.parse(text), dump: (value) => JSON.stringify(value) };
+        api.invoke.mockImplementation(async (command) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'read_config_file' && held) return new Promise((resolve) => { finish = resolve; });
+            if (command === 'update_config') return SAVED;
+            return JSON.stringify(profile);
+        });
+        await initRulesPage();
+        held = true;
+        const load = initRulesPage();
+        await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+        document.getElementById('new-rule-value').value = 'concurrent.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        profile = { rules: ['DOMAIN,newer.example.com,DIRECT'] };
+        held = false;
+        finish(JSON.stringify(profile));
+        await load;
+        expect(document.getElementById('rules-list').textContent).toContain('concurrent.example.com');
+        document.getElementById('save-rules-btn').click();
+        await vi.waitFor(() => expect(showNotification).toHaveBeenCalledWith(expect.stringContaining('profile rules changed'), 'warning'));
+        expect(api.invoke.mock.calls.some(([command]) => command === 'update_config')).toBe(false);
+    });
+
+    it('does not adopt a newer profile baseline for an older unsaved draft', async () => {
+        let profile = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        globalThis.jsyaml = { load: (text) => text === 'rules' ? profile : JSON.parse(text), dump: (value) => JSON.stringify(value) };
+        api.invoke.mockImplementation(async (command) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'update_config') return { files_saved: false, profile_saved: false, hot_reload_success: true };
+            return JSON.stringify(profile);
+        });
+        await initRulesPage();
+        document.getElementById('new-rule-value').value = 'draft.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        profile = { rules: ['DOMAIN,newer.example.com,DIRECT'] };
+        document.getElementById('save-rules-btn').click();
+        await vi.waitFor(() => expect(showNotification).toHaveBeenCalledWith(expect.stringContaining('profile rules changed'), 'warning'));
+        await vi.waitFor(() => expect(document.getElementById('rules-list').textContent).toContain('newer.example.com'));
+        expect(api.invoke.mock.calls.some(([command]) => command === 'update_config')).toBe(false);
+        expect(document.getElementById('rules-list').textContent).not.toContain('draft.example.com');
+        expect(document.querySelector('#rules-conflict-draft textarea').value).toContain('draft.example.com');
+        document.querySelector('[data-dismiss-conflict-draft]').click();
+        expect(document.getElementById('rules-conflict-draft')).toBeNull();
+        await initRulesPage();
+        expect(document.getElementById('rules-conflict-draft')).toBeNull();
+    });
+
+    it('retains later edits separately when a partial-save baseline is replaced', async () => {
+        let profile = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        globalThis.jsyaml = { load: JSON.parse, dump: JSON.stringify };
+        api.invoke.mockImplementation(async (command) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'read_config_file') return JSON.stringify(profile);
+            if (command === 'update_config') return { files_saved: false, profile_saved: false, hot_reload_success: true };
+            return null;
+        });
+        await initRulesPage();
+        const add = (value) => {
+            document.getElementById('new-rule-value').value = value;
+            document.getElementById('confirm-add-rule-btn').click();
+        };
+        add('submitted.example.com');
+        document.getElementById('save-rules-btn').click();
+        await vi.waitFor(() => expect(showNotification).toHaveBeenCalled());
+        add('later.example.com');
+        profile = { rules: ['DOMAIN,newer.example.com,DIRECT'] };
+        await initRulesPage();
+        expect(document.getElementById('rules-list').textContent).toContain('newer.example.com');
+        expect(document.getElementById('rules-list').textContent).not.toContain('later.example.com');
+        expect(document.querySelector('#rules-conflict-draft textarea').value).toContain('later.example.com');
+    });
+
+    it('keeps the pending rules when a retry cannot read its profile', async () => {
+        const save = await addRuleAndSave({ files_saved: false, profile_saved: false, hot_reload_success: false, reload_unconfirmed: true, message: 'Not confirmed' });
+        const originalInvoke = api.invoke.getMockImplementation();
+        api.invoke.mockImplementation((command, args) => command === 'read_config_file' ? Promise.reject(new Error('temporarily unreadable')) : originalInvoke(command, args));
+        vi.mocked(showNotification).mockClear();
+        const writes = api.invoke.mock.calls.filter(([command]) => command === 'update_config').length;
+        save.click();
+        await vi.waitFor(() => expect(showNotification).toHaveBeenCalledWith(expect.stringContaining('pending rules are retained'), 'warning'));
+        expect(save.classList.contains('hidden')).toBe(false);
+        expect(document.getElementById('rules-list').textContent).toContain('b.example.com');
+        expect(api.invoke.mock.calls.filter(([command]) => command === 'update_config').length).toBe(writes);
+    });
+
+    it.each([false, true])('keeps an ordinary draft unwritten until its profile baseline is readable (changed=%s)', async (changed) => {
+        let unreadable = true;
+        let profileReads = 0;
+        let writes = 0;
+        let profile = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        globalThis.jsyaml = { load: (text) => text === 'rules' ? profile : JSON.parse(text), dump: (value) => JSON.stringify(value) };
+        const save = await saveWith(async (command) => {
+            if (command === 'read_config_file') {
+                // Load the baseline successfully, then fail the save-time read.
+                if (++profileReads > 1 && unreadable) throw new Error('Profile unavailable');
+                return JSON.stringify(profile);
+            }
+            if (command === 'update_config') {
+                writes++;
+                return SAVED;
+            }
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            return 'rules';
+        });
+        expect(writes).toBe(0);
+        expect(showNotification).toHaveBeenCalledWith(expect.stringContaining('pending rules are retained'), 'warning');
+        unreadable = false;
+        expect(save.classList.contains('hidden')).toBe(false);
+        expect(document.getElementById('rules-list').textContent).toContain('b.example.com');
+        if (changed) profile = { rules: ['DOMAIN,newer.example.com,DIRECT'] };
+        showNotification.mockClear();
+        save.click();
+        await vi.waitFor(() => expect(showNotification).toHaveBeenCalled());
+        expect(writes).toBe(changed ? 0 : 1);
+        if (changed) expect(showNotification).toHaveBeenCalledWith(expect.stringContaining('profile rules changed'), 'warning');
+    });
+
+    it.each([false, true])('reconciles a reread started before saving without dropping edits made after it (edited=%s)', async (edited) => {
+        let profile = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        let holdRead = false;
+        let finishRead;
+        let finishSave;
+        let writes = 0;
+        const sent = [];
+        globalThis.jsyaml = { load: JSON.parse, dump: JSON.stringify };
+        api.invoke.mockImplementation(async (command, args) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'read_config_file') {
+                if (holdRead && !finishRead) return new Promise((resolve) => { finishRead = resolve; });
+                return JSON.stringify(profile);
+            }
+            if (command === 'update_config') {
+                sent.push([...args.patch.rules]);
+                if (++writes === 1) return new Promise((resolve) => { finishSave = resolve; });
+                return SAVED;
+            }
+            return null;
+        });
+        await initRulesPage();
+        const input = document.getElementById('new-rule-value');
+        input.value = 'b.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        holdRead = true;
+        const reread = initRulesPage();
+        await vi.waitFor(() => expect(finishRead).toBeTypeOf('function'));
+        const save = document.getElementById('save-rules-btn');
+        save.click();
+        await vi.waitFor(() => expect(finishSave).toBeTypeOf('function'));
+        finishRead(JSON.stringify(profile));
+        await reread;
+        if (edited) {
+            input.value = 'c.example.com';
+            document.getElementById('confirm-add-rule-btn').click();
+        }
+        profile = { rules: sent[0] };
+        finishSave({ files_saved: true, profile_saved: true, hot_reload_success: false, reload_unconfirmed: true });
+        await vi.waitFor(() => expect(save.disabled).toBe(false));
+        const retained = edited ? 'c.example.com' : 'b.example.com';
+        await vi.waitFor(() => expect(document.getElementById('rules-list').textContent).toContain(retained));
+        expect(save.classList.contains('hidden')).toBe(false);
+        save.click();
+        await vi.waitFor(() => expect(sent).toHaveLength(2));
+        expect(sent[1]).toEqual(edited
+            ? ['DOMAIN,c.example.com,DIRECT', 'DOMAIN,b.example.com,DIRECT', 'DOMAIN,a.example.com,DIRECT']
+            : ['DOMAIN,b.example.com,DIRECT', 'DOMAIN,a.example.com,DIRECT']);
+        await vi.waitFor(() => expect(save.disabled).toBe(false));
+    });
+
+    it.each(['confirmed', 'uncertain', 'rejected', 'replaced'])('signals runtime DNS restoration only for the current rules-save reload: %s', async (outcome) => {
+        const { Bus, Events } = await import('./events.js');
+        const restored = vi.fn();
+        const stop = Bus.on(Events.CONFIG_UPDATED, restored);
+        try {
+            const result = { files_saved: true, profile_saved: true, hot_reload_success: outcome === 'confirmed' || outcome === 'replaced', reload_unconfirmed: outcome === 'uncertain' };
+            if (outcome === 'replaced') {
+                await saveWith(async (command) => {
+                    if (command === 'get_settings') return { last_config: 'a.yaml' };
+                    if (command === 'read_config') return runningConfig;
+                    if (command === 'update_config') { api.coreReplacements.mockReturnValue(1); return result; }
+                    return 'rules';
+                });
+            } else await addRuleAndSave(result);
+            if (outcome === 'confirmed' || outcome === 'uncertain') expect(restored).toHaveBeenCalledWith({
+                reloaded: outcome === 'confirmed', restoreRuntime: outcome === 'uncertain',
+            });
+            else expect(restored).not.toHaveBeenCalled();
+        } finally { stop(); api.coreReplacements.mockReturnValue(0); }
+    });
+
     it('shows the saved rules when a read of the same profile finished while the save ran', async () => {
         /** @type {(v: any) => void} */
         let answerSave = () => {};
@@ -222,16 +680,96 @@ describe('saving rules', () => {
         document.getElementById('confirm-add-rule-btn')?.click();
         save.click();
         await vi.waitFor(() => expect(api.invoke).toHaveBeenCalledWith('update_config', expect.anything()));
-        // The page is read again while the save runs: the file has the old rule.
+        // The unchanged file cannot displace the draft currently being saved.
         await initRulesPage();
-        expect(document.getElementById('rules-list')?.textContent).not.toContain('b.example.com');
+        expect(document.getElementById('rules-list')?.textContent).toContain('b.example.com');
         answerSave(SAVED);
         await vi.waitFor(() => expect(showNotification).toHaveBeenCalled());
         expect(document.getElementById('rules-list')?.textContent).toContain('b.example.com');
         expect(save.classList.contains('hidden')).toBe(true);
     });
 
-    it('shows the saved rules when a read during the save brought back rules a partial save left live', async () => {
+    it('keeps a late deletion that returns to the loaded list while a save and reread finish', async () => {
+        let answerSave;
+        const file = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        globalThis.jsyaml.load = (text) => text === 'rules' ? file : JSON.parse(text);
+        api.invoke.mockImplementation(async (command, args) => {
+            if (command === 'update_config') return new Promise((resolve) => { answerSave = () => { file.rules = [...args.patch.rules]; resolve(SAVED); }; });
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            return 'rules';
+        });
+        await initRulesPage();
+        const save = document.getElementById('save-rules-btn');
+        document.getElementById('new-rule-value').value = 'b.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        save.click();
+        try {
+            await vi.waitFor(() => expect(answerSave).toBeTypeOf('function'));
+            document.querySelector('#rules-list .btn-delete-rule').click();
+            await vi.waitFor(() => expect(document.getElementById('rules-list').textContent).not.toContain('b.example.com'));
+            await initRulesPage();
+            answerSave();
+            await vi.waitFor(() => expect(save.disabled).toBe(false));
+            expect(document.getElementById('rules-list').textContent).not.toContain('b.example.com');
+            expect(save.classList.contains('hidden')).toBe(false);
+            // The next write is checked against what the first save actually stored.
+            api.invoke.mockClear();
+            save.click();
+            await vi.waitFor(() => expect(api.invoke).toHaveBeenCalledWith('update_config', {
+                patch: { rules: ['DOMAIN,a.example.com,DIRECT'] }, expectProfile: 'a.yaml',
+                expectRules: ['DOMAIN,b.example.com,DIRECT', 'DOMAIN,a.example.com,DIRECT'],
+            }));
+            answerSave();
+            await vi.waitFor(() => expect(save.disabled).toBe(false));
+            expect(save.classList.contains('hidden')).toBe(true);
+        } finally { answerSave?.(); }
+    });
+
+    it.each([[false, false], [true, false], [true, true]])('keeps a newer same-profile read visible after an incomplete save (unconfirmed=%s, editedBeforeRecovery=%s)', async (unconfirmed, editedBeforeRecovery) => {
+        let profile = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        let complete;
+        globalThis.jsyaml = { load: (text) => text === 'rules' ? profile : JSON.parse(text), dump: (value) => JSON.stringify(value) };
+        api.invoke.mockImplementation(async (command) => {
+            if (command === 'update_config') return new Promise((resolve) => { complete = resolve; });
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            return JSON.stringify(profile);
+        });
+        await initRulesPage();
+        const save = document.getElementById('save-rules-btn');
+        document.getElementById('new-rule-value').value = 'b.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        save.click();
+        await vi.waitFor(() => expect(complete).toBeTypeOf('function'));
+        profile = { rules: ['DOMAIN,newer.example.com,DIRECT'] };
+        await initRulesPage();
+        complete({ files_saved: false, profile_saved: false, run_config_saved: true, hot_reload_success: !unconfirmed, reload_unconfirmed: unconfirmed, message: 'Not fully saved' });
+        await vi.waitFor(() => expect(showNotification).toHaveBeenCalled());
+        expect(document.getElementById('rules-list').textContent).toContain('newer.example.com');
+        expect(document.getElementById('rules-list').textContent).not.toContain('b.example.com');
+        expect(save.classList.contains('hidden')).toBe(false);
+        let finishRecovery;
+        const previous = api.invoke.getMockImplementation();
+        api.invoke.mockImplementation(async (command, args) => command === 'read_config_file'
+            ? new Promise((resolve) => { finishRecovery = resolve; }) : previous(command, args));
+        if (editedBeforeRecovery) {
+            document.getElementById('new-rule-value').value = 'fresh-edit.example.com';
+            document.getElementById('confirm-add-rule-btn').click();
+        }
+        save.click();
+        await vi.waitFor(() => expect(finishRecovery).toBeTypeOf('function'));
+        if (!editedBeforeRecovery) {
+            document.getElementById('new-rule-value').value = 'fresh-edit.example.com';
+            document.getElementById('confirm-add-rule-btn').click();
+        }
+        finishRecovery(JSON.stringify(profile));
+        await vi.waitFor(() => expect(save.disabled).toBe(false));
+        expect(document.getElementById('rules-list').textContent).toContain('fresh-edit.example.com');
+        expect(document.getElementById('rules-list').textContent).toContain('newer.example.com');
+    });
+
+    it.each([false, true])('preserves the newer draft through a reread during a partial-save retry (saveFails=%s)', async (saveFails) => {
         // A partial save leaves b live but not in the file.
         const save = await addRuleAndSave({
             files_saved: false, run_config_saved: true, profile_saved: false,
@@ -251,15 +789,26 @@ describe('saving rules', () => {
         /** @type {HTMLInputElement} */ (document.getElementById('new-rule-value')).value = 'c.example.com';
         document.getElementById('confirm-add-rule-btn')?.click();
         save.click();
-        await vi.waitFor(() => expect(api.invoke).toHaveBeenCalledWith('update_config', expect.anything()));
-        // Read again while it runs: the page shows b, still unsaved, without c.
+        await vi.waitFor(() => expect(api.invoke).toHaveBeenCalledWith('update_config', {
+            patch: { rules: ['DOMAIN,c.example.com,DIRECT', 'DOMAIN,b.example.com,DIRECT', 'DOMAIN,a.example.com,DIRECT'] },
+            expectProfile: 'a.yaml',
+            expectRules: ['DOMAIN,a.example.com,DIRECT'],
+        }));
+        // The unchanged file and pending snapshot still own this draft. Reading
+        // them while the retry runs must not remove the newer c edit.
         await initRulesPage();
-        expect(document.getElementById('rules-list')?.textContent).not.toContain('c.example.com');
-        answerSave(SAVED);
+        await vi.waitFor(() => {
+            expect(document.getElementById('rules-list')?.textContent).toContain('c.example.com');
+            expect(document.getElementById('rules-list')?.textContent).toContain('b.example.com');
+        });
+        expect(save.classList.contains('hidden')).toBe(false);
+        answerSave(saveFails ? { files_saved: false, profile_saved: false, hot_reload_success: false, message: 'Retry refused' } : SAVED);
         await vi.waitFor(() => expect(showNotification).toHaveBeenCalled());
-        // The page shows what was saved, as saved: a later Save cannot put b back over it.
+        // Only a successful retry marks the draft saved. Refusal retains c for
+        // another retry instead of silently returning to the previous live list.
         expect(document.getElementById('rules-list')?.textContent).toContain('c.example.com');
-        expect(save.classList.contains('hidden')).toBe(true);
+        expect(save.classList.contains('hidden')).toBe(!saveFails);
+        if (saveFails) expect(showNotification).toHaveBeenCalledWith('Retry refused', 'error');
     });
 
     it('keeps Save after a partial save when the page was edited after a read during it', async () => {
@@ -278,7 +827,7 @@ describe('saving rules', () => {
         document.getElementById('confirm-add-rule-btn')?.click();
         save.click();
         await vi.waitFor(() => expect(api.invoke).toHaveBeenCalledWith('update_config', expect.anything()));
-        // Read again while the save runs (the file has a only), then c is added.
+        // Read again while the save runs; b stays visible, then c is added.
         await initRulesPage();
         input.value = 'c.example.com';
         document.getElementById('confirm-add-rule-btn')?.click();
@@ -287,7 +836,7 @@ describe('saving rules', () => {
             hot_reload_success: true, message: 'Rules are live but the profile was not saved',
         });
         await vi.waitFor(() => expect(showNotification).toHaveBeenCalled());
-        // c removed again: the page matches the file, but the core runs b.
+        // c removed again: b remains pending because the profile was not saved.
         /** @type {HTMLElement} */ (document.querySelector('#rules-list .btn-delete-rule')).click();
         await vi.waitFor(() => expect(document.getElementById('rules-list')?.textContent).not.toContain('c.example.com'));
         expect(save.classList.contains('hidden')).toBe(false);
@@ -479,17 +1028,17 @@ describe('saving rules', () => {
         let reads = 0;
         const save = await saveWith(async (cmd) => {
             if (cmd === 'update_config') return SAVED;
-            // The page's first read and the read before the check succeed;
+            // The page's initial/revalidation reads and the read before the check succeed;
             // the read after the check fails: where the rules land is unknown.
             if (cmd === 'get_settings') {
-                if (reads++ >= 2) throw new Error('settings unavailable');
+                if (reads++ >= 3) throw new Error('settings unavailable');
                 return { last_config: 'a.yaml' };
             }
             return 'rules';
         });
         await vi.waitFor(() => expect(showNotification).toHaveBeenCalledWith(expect.anything(), 'warning'));
         // The save reached the read after the check.
-        expect(reads).toBe(3);
+        expect(reads).toBe(4);
         expect(api.invoke.mock.calls.some(([cmd]) => cmd === 'update_config')).toBe(false);
         expect(save.classList.contains('hidden')).toBe(false);
     });
@@ -507,9 +1056,264 @@ describe('saving rules', () => {
         expect(save.classList.contains('hidden')).toBe(false);
     });
 
+    it.each([false, true])('handles a write-time rules conflict and retries only after a fresh read (recoveryFails=%s)', async (recoveryFails) => {
+        let profile = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        let writes = 0;
+        let refuseRecovery = false;
+        globalThis.jsyaml.load = JSON.parse;
+        getActiveConfigContent.mockImplementation(async () => {
+            if (refuseRecovery) throw new Error('profile unavailable');
+            return { configName: 'a.yaml', content: JSON.stringify(profile) };
+        });
+        validateConfig.mockImplementation(async () => {
+            profile = { rules: ['DOMAIN,newer.example.com,DIRECT'] };
+            return true;
+        });
+        const save = await saveWith(async (command) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'read_config_file') {
+                if (refuseRecovery) throw new Error('profile unavailable');
+                return JSON.stringify(profile);
+            }
+            if (command === 'update_config') {
+                writes++;
+                refuseRecovery = recoveryFails;
+                throw new Error('PROFILE_RULES_CHANGED: The profile rules changed before the save');
+            }
+            return undefined;
+        });
+        await vi.waitFor(() => expect(save.disabled).toBe(false));
+        expect(writes).toBe(1);
+        expect(api.invoke).toHaveBeenCalledWith('update_config', expect.objectContaining({ expectRules: ['DOMAIN,a.example.com,DIRECT'] }));
+        expect(showNotification).toHaveBeenCalledWith(expect.stringContaining('profile rules changed'), 'warning');
+        expect(api.closeAllConnections).not.toHaveBeenCalled();
+        if (recoveryFails) {
+            save.click();
+            await vi.waitFor(() => expect(save.disabled).toBe(false));
+            expect(writes).toBe(1);
+            refuseRecovery = false;
+            save.click();
+            await vi.waitFor(() => expect(save.disabled).toBe(false));
+        }
+        await vi.waitFor(() => expect(document.getElementById('rules-list').textContent).toContain('newer.example.com'));
+        expect(document.getElementById('rules-list').textContent).not.toContain('b.example.com');
+        expect(save.classList.contains('hidden')).toBe(true);
+        expect(writes).toBe(1);
+    });
+
+    it('recovers edits made during validation before the write has dispatched', async () => {
+        let file = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        let releaseValidation;
+        globalThis.jsyaml = { load: JSON.parse, dump: JSON.stringify };
+        api.invoke.mockImplementation(async (command) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'read_config_file') return JSON.stringify(file);
+            if (command === 'update_config') throw new Error('PROFILE_RULES_CHANGED');
+            return null;
+        });
+        validateConfig.mockImplementationOnce(() => new Promise((resolve) => { releaseValidation = resolve; }));
+        await initRulesPage();
+        document.getElementById('new-rule-value').value = 'submitted.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        const save = document.getElementById('save-rules-btn');
+        save.click();
+        try {
+            await vi.waitFor(() => expect(releaseValidation).toBeTypeOf('function'));
+            document.getElementById('new-rule-value').value = 'late.example.com';
+            document.getElementById('confirm-add-rule-btn').click();
+            file = { rules: ['DOMAIN,external.example.com,DIRECT'] };
+            await initRulesPage();
+            expect(document.getElementById('rules-list').textContent).toContain('external.example.com');
+            releaseValidation(true);
+            await vi.waitFor(() => expect(save.disabled).toBe(false));
+            expect(document.querySelector('#rules-conflict-draft textarea').value).toContain('late.example.com');
+            expect(document.querySelector('#rules-conflict-draft textarea').value).not.toContain('external.example.com');
+        } finally { releaseValidation?.(true); await vi.waitFor(() => expect(save.disabled).toBe(false)); }
+    });
+
+    it('does not accept the saved baseline over a newer committed read that kept local edits', async () => {
+        let file = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        let releaseSave;
+        let releaseRead;
+        let holdRead = false;
+        globalThis.jsyaml = { load: JSON.parse, dump: JSON.stringify };
+        api.invoke.mockImplementation(async (command) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'read_config_file') return holdRead ? new Promise((resolve) => { releaseRead = resolve; }) : JSON.stringify(file);
+            if (command === 'update_config') return new Promise((resolve) => { releaseSave = resolve; });
+            return null;
+        });
+        await initRulesPage();
+        document.getElementById('new-rule-value').value = 'submitted.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        const save = document.getElementById('save-rules-btn');
+        save.click();
+        let reading;
+        try {
+            await vi.waitFor(() => expect(releaseSave).toBeTypeOf('function'));
+            holdRead = true;
+            reading = initRulesPage();
+            await vi.waitFor(() => expect(releaseRead).toBeTypeOf('function'));
+            document.getElementById('new-rule-value').value = 'late.example.com';
+            document.getElementById('confirm-add-rule-btn').click();
+            file = { rules: ['DOMAIN,external.example.com,DIRECT'] };
+            holdRead = false; releaseRead(JSON.stringify(file)); await reading;
+            releaseSave(SAVED);
+            await vi.waitFor(() => expect(save.disabled).toBe(false));
+            document.querySelector('#rules-list .btn-delete-rule').click();
+            await vi.waitFor(() => expect(document.getElementById('rules-list').textContent).not.toContain('late.example.com'));
+            expect(document.getElementById('rules-list').textContent).toContain('submitted.example.com');
+            expect(save.classList.contains('hidden')).toBe(false);
+        } finally {
+            holdRead = false; releaseRead?.(JSON.stringify(file)); releaseSave?.(SAVED);
+            await reading; await vi.waitFor(() => expect(save.disabled).toBe(false));
+        }
+    });
+
     it('matches the backend refusal message', () => {
         const rust = fs.readFileSync(path.resolve(here, '../../src-tauri/src/config_manager.rs'), 'utf8');
         expect(rust.replace(/\s+/g, ' ')).toContain(`"${PROFILE_CHANGED_MEANWHILE}"`);
+    });
+
+    it.each([false, true])('emits only a rules reload at the current shared revision (stale=%s)', async (stale) => {
+        const { recordConfigUpdate, configUpdateIsCurrent } = await import('./config-update.js');
+        const { Bus, Events } = await import('./events.js');
+        recordConfigUpdate({ hot_reload_success: true, reload_revision: 20 });
+        const emitted = vi.fn();
+        const stop = Bus.on(Events.CONFIG_UPDATED, emitted);
+        try {
+            await addRuleAndSave({ ...SAVED, reload_revision: stale ? 19 : 21 });
+            expect(emitted).toHaveBeenCalledTimes(stale ? 0 : 1);
+            expect(configUpdateIsCurrent({ reload_revision: 20 })).toBe(stale);
+        } finally { stop(); }
+    });
+
+    it('retains independent conflict drafts when switching between profiles', async () => {
+        let running = 'a.yaml';
+        const files = { 'a.yaml': { rules: ['DOMAIN,a.example,DIRECT'] }, 'b.yaml': { rules: ['DOMAIN,b.example,DIRECT'] } };
+        globalThis.jsyaml = { load: JSON.parse, dump: JSON.stringify };
+        api.invoke.mockImplementation(async (command, args) => {
+            if (command === 'get_settings') return { last_config: running };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'read_config_file') return JSON.stringify(files[args.configPath]);
+            return null;
+        });
+        for (const profile of ['a.yaml', 'b.yaml']) {
+            running = profile;
+            await initRulesPage();
+            document.getElementById('new-rule-value').value = `draft-${profile}.example`;
+            document.getElementById('confirm-add-rule-btn').click();
+            files[profile] = { rules: ['DOMAIN,external.example,DIRECT'] };
+            document.getElementById('save-rules-btn').click();
+            await vi.waitFor(() => expect(document.querySelector('#rules-conflict-draft textarea')?.value).toContain(`draft-${profile}.example`));
+        }
+        running = 'a.yaml';
+        await initRulesPage();
+        expect(document.querySelector('#rules-conflict-draft textarea').value).toContain('draft-a.yaml.example');
+        document.querySelector('[data-dismiss-conflict-draft]').click();
+        running = 'b.yaml';
+        await initRulesPage();
+        expect(document.querySelector('#rules-conflict-draft textarea').value).toContain('draft-b.yaml.example');
+    });
+
+    it('accepts an external return to the old file while acknowledged-save cleanup is pending', async () => {
+        const original = ['DOMAIN,a.example.com,DIRECT'];
+        let file = { rules: original };
+        let release;
+        api.closeAllConnections.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+        globalThis.jsyaml = { load: JSON.parse, dump: JSON.stringify };
+        api.invoke.mockImplementation(async (command, args) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'read_config_file') return JSON.stringify(file);
+            if (command === 'update_config') { file = { rules: args.patch.rules }; return SAVED; }
+            return null;
+        });
+        await initRulesPage();
+        document.getElementById('new-rule-value').value = 'b.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        document.getElementById('save-rules-btn').click();
+        try {
+            await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+            file = { rules: original };
+            await initRulesPage();
+            expect(document.getElementById('rules-list').textContent).not.toContain('b.example.com');
+        } finally { release?.(); await vi.waitFor(() => expect(document.getElementById('save-rules-btn').disabled).toBe(false)); }
+    });
+
+    it('keeps a newer file baseline visible when an earlier successful save acknowledges', async () => {
+        let file = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        let complete;
+        globalThis.jsyaml.load = JSON.parse;
+        api.invoke.mockImplementation(async (command) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'read_config_file') return JSON.stringify(file);
+            if (command === 'update_config') return new Promise((resolve) => { complete = resolve; });
+            return null;
+        });
+        await initRulesPage();
+        document.getElementById('new-rule-value').value = 'b.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        const save = document.getElementById('save-rules-btn');
+        save.click();
+        try {
+            await vi.waitFor(() => expect(complete).toBeTypeOf('function'));
+            file = { rules: ['DOMAIN,c.example.com,DIRECT'] };
+            await initRulesPage();
+            complete(SAVED);
+            await vi.waitFor(() => expect(save.disabled).toBe(false));
+            expect(document.getElementById('rules-list').textContent).toContain('c.example.com');
+            expect(document.getElementById('rules-list').textContent).not.toContain('b.example.com');
+            expect(save.classList.contains('hidden')).toBe(true);
+        } finally { complete?.(SAVED); }
+    });
+
+    it('retains a post-dispatch draft separately when a conflict adopts newer file rules', async () => {
+        let file = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        let rejectSave;
+        globalThis.jsyaml.load = JSON.parse;
+        api.invoke.mockImplementation(async (command) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'read_config_file') return JSON.stringify(file);
+            if (command === 'update_config') return new Promise((_resolve, reject) => { rejectSave = reject; });
+            return null;
+        });
+        await initRulesPage();
+        document.getElementById('new-rule-value').value = 'b.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        const save = document.getElementById('save-rules-btn');
+        save.click();
+        try {
+            await vi.waitFor(() => expect(rejectSave).toBeTypeOf('function'));
+            document.getElementById('new-rule-value').value = 'd.example.com';
+            document.getElementById('confirm-add-rule-btn').click();
+            file = { rules: ['DOMAIN,c.example.com,DIRECT'] };
+            await initRulesPage();
+            await initRulesPage(); // A repeated read must not replace the archived later draft.
+            rejectSave(new Error('PROFILE_RULES_CHANGED'));
+            await vi.waitFor(() => expect(save.disabled).toBe(false));
+            expect(document.getElementById('rules-list').textContent).toContain('c.example.com');
+            expect(document.getElementById('rules-list').textContent).not.toContain('d.example.com');
+            expect(document.querySelector('#rules-conflict-draft textarea').value).toContain('d.example.com');
+            expect(document.querySelector('#rules-conflict-draft textarea').readOnly).toBe(true);
+            expect(save.classList.contains('hidden')).toBe(true);
+            expect(api.invoke.mock.calls.filter(([command]) => command === 'update_config')).toHaveLength(1);
+        } finally { rejectSave?.(new Error('cleanup')); }
+    });
+
+    it('uses merged rules as the expected profile baseline', async () => {
+        const merged = { '<<': { rules: ['DOMAIN,a.example.com,DIRECT'] } };
+        globalThis.jsyaml.load = (text) => text === 'rules' ? merged : JSON.parse(text);
+        await addRuleAndSave(SAVED);
+        expect(api.invoke).toHaveBeenCalledWith('update_config', expect.objectContaining({
+            expectRules: ['DOMAIN,a.example.com,DIRECT'],
+            patch: { rules: ['DOMAIN,b.example.com,DIRECT', 'DOMAIN,a.example.com,DIRECT'] },
+        }));
     });
 
     it('keeps Save available for a rule added while the save was in flight', async () => {
@@ -540,6 +1344,55 @@ describe('saving rules', () => {
         expect(sent).toEqual(['DOMAIN,b.example.com,DIRECT', 'DOMAIN,a.example.com,DIRECT']);
         expect(save.classList.contains('hidden')).toBe(false);
     });
+    it.each([[false, false], [true, false], [false, true]])('advances the saved baseline before a read during connection cleanup (readFails=%s, editedBeforeRead=%s)', async (readFails, editedBeforeRead) => {
+        let profile = { rules: ['DOMAIN,a.example.com,DIRECT'] };
+        let finishClose;
+        let finishRead;
+        let held = false;
+        const sent = [];
+        globalThis.jsyaml = { load: JSON.parse, dump: JSON.stringify };
+        api.closeAllConnections.mockImplementationOnce(() => new Promise((resolve) => { finishClose = resolve; }));
+        api.invoke.mockImplementation(async (command, args) => {
+            if (command === 'get_settings') return { last_config: 'a.yaml' };
+            if (command === 'read_config') return runningConfig;
+            if (command === 'read_config_file' && held) return new Promise((resolve, reject) => {
+                finishRead = () => readFails ? reject(new Error('File unreadable')) : resolve(JSON.stringify(profile));
+            });
+            if (command === 'update_config') { sent.push([...args.patch.rules]); profile = { rules: args.patch.rules }; return SAVED; }
+            return JSON.stringify(profile);
+        });
+        if (readFails) getActiveConfigContent.mockRejectedValueOnce(new Error('Fallback unreadable'));
+        await initRulesPage();
+        const input = document.getElementById('new-rule-value');
+        input.value = 'b.example.com';
+        document.getElementById('confirm-add-rule-btn').click();
+        const save = document.getElementById('save-rules-btn');
+        save.click();
+        await vi.waitFor(() => expect(finishClose).toBeTypeOf('function'));
+        if (editedBeforeRead) {
+            input.value = 'c.example.com';
+            document.getElementById('confirm-add-rule-btn').click();
+        }
+        held = true;
+        const read = initRulesPage();
+        await vi.waitFor(() => expect(finishRead).toBeTypeOf('function'));
+        if (!editedBeforeRead) {
+            input.value = 'c.example.com';
+            document.getElementById('confirm-add-rule-btn').click();
+        }
+        held = false;
+        finishRead();
+        await read;
+        finishClose();
+        await vi.waitFor(() => expect(save.disabled).toBe(false));
+        showNotification.mockClear();
+        save.click();
+        await vi.waitFor(() => expect(sent).toHaveLength(2));
+        expect(sent[1]).toEqual(['DOMAIN,c.example.com,DIRECT', 'DOMAIN,b.example.com,DIRECT', 'DOMAIN,a.example.com,DIRECT']);
+        expect(showNotification.mock.calls.some(([message]) => String(message).includes('profile rules changed'))).toBe(false);
+        await vi.waitFor(() => expect(save.disabled).toBe(false));
+    });
+
     it('shows the backend reason, not a parse error, when the save is refused', async () => {
         api.invoke.mockImplementation(async (cmd) => {
             if (cmd === 'update_config') throw new Error('core is already starting; please wait and try again');
@@ -556,24 +1409,27 @@ describe('saving rules', () => {
         expect(save.classList.contains('hidden')).toBe(false);
     });
 
-    it('still saves when the browser YAML parser rejects the profile', async () => {
+    it.each(['dns: !custom {enable: true}\nrules: []\n', '!profile {rules: []}\n'])('explains blocked saves without discarding drafts when the profile cannot be parsed: %s', async (profileYaml) => {
+        let profileText = 'rules';
         api.invoke.mockImplementation(async (cmd) => {
             if (cmd === 'update_config') {
                 return { files_saved: true, run_config_saved: true, profile_saved: true, hot_reload_success: true, message: 'ok' };
             }
             if (cmd === 'get_settings') return { last_config: 'a.yaml' };
-            return 'rules';
+            return profileText;
         });
         await initRulesPage();
-        globalThis.jsyaml.load = () => { throw new Error('unknown tag !profile'); };
+        globalThis.jsyaml = await import('../js-yaml.min.js');
+        profileText = profileYaml;
         const save = /** @type {HTMLElement} */ (document.getElementById('save-rules-btn'));
         /** @type {HTMLInputElement} */ (document.getElementById('new-rule-value')).value = 'b.example.com';
         document.getElementById('confirm-add-rule-btn')?.click();
         save.click();
         await vi.waitFor(() => expect(showNotification).toHaveBeenCalled());
-        expect(api.invoke.mock.calls.some(([cmd]) => cmd === 'update_config')).toBe(true);
-        expect(showNotification).toHaveBeenCalledWith(expect.anything(), 'success');
-        expect(save.classList.contains('hidden')).toBe(true);
+        expect(api.invoke.mock.calls.some(([cmd]) => cmd === 'update_config')).toBe(false);
+        expect(showNotification).toHaveBeenCalledWith(expect.stringContaining('Saving rules is blocked'), 'warning');
+        expect(save.classList.contains('hidden')).toBe(false);
+        expect(document.getElementById('rules-list').textContent).toContain('b.example.com');
     });
 
     it('a failed close of old connections after the save is not a failed save', async () => {
