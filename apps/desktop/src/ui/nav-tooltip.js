@@ -14,7 +14,7 @@
  *   clipped by the sidebar or covered by the main content area.
  * - Shows on pointer hover (after a short intent delay) and immediately on
  *   `:focus-visible` (keyboard focus on webviews without it); hides on
- *   leave, blur, click, Escape, sidebar scroll and resize.
+ *   leave, blur, click, Escape and sidebar scroll; refreshes after resize.
  * - Motion is CSS-only and disabled under `prefers-reduced-motion`.
  *
  * @module ui/nav-tooltip
@@ -99,6 +99,15 @@ export function initNavTooltips(nav = document.getElementById('sidebar-nav')) {
         clearShowTimer();
         const label = getNavLabel(btn);
         if (!label) return;
+        // An expanded sidebar already shows each label beside its icon; only
+        // a label cut off by the sidebar width still gets the tooltip.
+        if (document.documentElement.classList.contains('sidebar-expanded')) {
+            const text = btn.querySelector('.nav-label');
+            if (!(text instanceof HTMLElement) || text.scrollWidth <= text.clientWidth) {
+                hide();
+                return;
+            }
+        }
         tip.textContent = label;
         position(btn);
         current = btn;
@@ -132,6 +141,8 @@ export function initNavTooltips(nav = document.getElementById('sidebar-nav')) {
      * @type {HTMLElement | null}
      */
     let suppressed = null;
+    /** @type {HTMLElement | null} */
+    let keyboardDismissed = null;
 
     /** Whether the last focus-moving input was a pointer press. */
     let pointerFocus = false;
@@ -182,7 +193,7 @@ export function initNavTooltips(nav = document.getElementById('sidebar-nav')) {
         hovered = null;
         // Hand the label back to the keyboard-focused button, if there is one.
         const focused = focusedNavBtn();
-        if (focused) {
+        if (focused && focused !== keyboardDismissed) {
             if (focused !== current) show(focused);
             return;
         }
@@ -193,11 +204,13 @@ export function initNavTooltips(nav = document.getElementById('sidebar-nav')) {
     const onFocusIn = (e) => {
         const btn = navBtnFrom(e.target);
         if (!btn) return;
+        if (keyboardDismissed !== btn) keyboardDismissed = null;
         if (isFocusVisible(btn)) show(btn);
     };
 
     /** @param {FocusEvent} e */
     const onFocusOut = (e) => {
+        if (navBtnFrom(e.relatedTarget) !== keyboardDismissed) keyboardDismissed = null;
         if (navBtnFrom(e.relatedTarget)) return;
         // Focus left the sidebar, but the pointer may still rest on a button.
         if (hovered && hovered.isConnected && hovered !== suppressed) {
@@ -213,6 +226,7 @@ export function initNavTooltips(nav = document.getElementById('sidebar-nav')) {
      */
     const dismiss = () => {
         suppressed = hovered;
+        keyboardDismissed = focusedNavBtn();
         hide();
     };
 
@@ -237,18 +251,49 @@ export function initNavTooltips(nav = document.getElementById('sidebar-nav')) {
         pointerFocus = false;
         // Also cancels a hover that is still waiting out its delay.
         if (e.key === 'Escape' && (tip.classList.contains('is-visible') || pending)) {
+            keyboardDismissed = focusedNavBtn();
             suppressed = hovered || pending;
             hide();
         }
     };
 
-    // Also cancels a hover that is still waiting out its delay.
-    const onViewportChange = () => hide();
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let resizeTimer = null;
+    // Blur and scroll also cancel a pending resize refresh.
+    const onViewportChange = () => {
+        if (resizeTimer !== null) clearTimeout(resizeTimer);
+        resizeTimer = null;
+        hide();
+    };
 
     // A label left up while the language changes (pointer resting on the
     // sidebar, keyboard on the language picker) re-reads its text and side.
     const onLanguageApplied = () => {
         if (current && current.isConnected) show(current);
+    };
+
+    const onSidebarChange = () => {
+        hide();
+        const focused = focusedNavBtn();
+        const candidates = [hovered !== suppressed ? hovered : null, focused !== keyboardDismissed ? focused : null];
+        const btn = candidates.find((candidate) => {
+            if (!candidate?.isConnected || !getNavLabel(candidate)) return false;
+            if (!document.documentElement.classList.contains('sidebar-expanded')) return true;
+            const text = candidate.querySelector('.nav-label');
+            return text instanceof HTMLElement && text.scrollWidth > text.clientWidth;
+        });
+        if (btn) show(btn);
+    };
+    const onSidebarTransitionEnd = (/** @type {TransitionEvent} */ event) => {
+        if (event.target === nav && event.propertyName === 'width') onSidebarChange();
+    };
+    const onResize = () => {
+        onViewportChange();
+        // The sidebar can collapse instantly in another resize listener.
+        resizeTimer = setTimeout(() => {
+            resizeTimer = null;
+            onSidebarChange();
+        }, 0);
     };
 
     nav.addEventListener('pointerover', onPointerOver);
@@ -258,13 +303,16 @@ export function initNavTooltips(nav = document.getElementById('sidebar-nav')) {
     nav.addEventListener('pointerdown', onPointerDown);
     nav.addEventListener('click', onClick);
     document.addEventListener('keydown', onKeyDown);
-    window.addEventListener('resize', onViewportChange);
+    // Expanding or collapsing the sidebar changes which labels need a tooltip.
+    document.addEventListener('zephyr:sidebar-change', onSidebarChange);
+    nav.addEventListener('transitionend', onSidebarTransitionEnd);
+    window.addEventListener('resize', onResize);
     window.addEventListener('blur', onViewportChange);
     nav.addEventListener('scroll', onViewportChange, { capture: true, passive: true });
     const offLanguageApplied = Bus.on(Events.I18N_APPLIED, onLanguageApplied);
 
     return () => {
-        hide();
+        onViewportChange();
         nav.removeEventListener('pointerover', onPointerOver);
         nav.removeEventListener('pointerout', onPointerOut);
         nav.removeEventListener('focusin', onFocusIn);
@@ -272,7 +320,9 @@ export function initNavTooltips(nav = document.getElementById('sidebar-nav')) {
         nav.removeEventListener('pointerdown', onPointerDown);
         nav.removeEventListener('click', onClick);
         document.removeEventListener('keydown', onKeyDown);
-        window.removeEventListener('resize', onViewportChange);
+        document.removeEventListener('zephyr:sidebar-change', onSidebarChange);
+        nav.removeEventListener('transitionend', onSidebarTransitionEnd);
+        window.removeEventListener('resize', onResize);
         window.removeEventListener('blur', onViewportChange);
         nav.removeEventListener('scroll', onViewportChange, { capture: true });
         offLanguageApplied();

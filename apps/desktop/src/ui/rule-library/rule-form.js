@@ -42,19 +42,45 @@ export function ruleTypeLabel(value, t) {
 /**
  * Split on commas outside parentheses, so a logical rule
  * ("AND,((DOMAIN,a),(NETWORK,UDP)),REJECT") keeps its condition in one field.
+ * Within regex payloads, escaped delimiters and character classes are text.
  * @param {string} line
  * @returns {string[]}
  */
 function splitTopLevel(line) {
+    const type = line.slice(0, line.indexOf(',') < 0 ? line.length : line.indexOf(',')).trim().toUpperCase();
+    if (!['AND', 'OR', 'NOT', 'SUB-RULE'].includes(type) && !type.endsWith('-REGEX')) return line.split(',');
     /** @type {string[]} */
     const parts = [];
     let depth = 0;
     let start = 0;
+    let fieldStart = 0;
+    let typeField = true;
+    /** @type {number|null} Parenthesis depth at a regex payload's start. */
+    let regexDepth = null;
+    let characterClass = false;
     for (let i = 0; i < line.length; i++) {
         const ch = line[i];
-        if (ch === '(') depth += 1;
-        else if (ch === ')') depth = Math.max(0, depth - 1);
-        else if (ch === ',' && depth === 0) { parts.push(line.slice(start, i)); start = i + 1; }
+        const inRegex = regexDepth !== null;
+        if (inRegex) {
+            if (ch === '\\') { i++; continue; }
+            if (ch === '[') { characterClass = true; continue; }
+            if (ch === ']') { characterClass = false; continue; }
+            if (characterClass) continue;
+            if ((ch === ',' || ch === ')') && depth === regexDepth) regexDepth = null;
+        }
+        if (ch === '(') {
+            depth += 1;
+            if (regexDepth === null) { fieldStart = i + 1; typeField = true; }
+        } else if (ch === ')') {
+            depth = Math.max(0, depth - 1);
+            if (regexDepth === null) { fieldStart = i + 1; typeField = false; }
+        }
+        else if (ch === ',') {
+            if (typeField && !inRegex && /^[A-Z][A-Z0-9-]*-REGEX$/i.test(line.slice(fieldStart, i).trim())) regexDepth = depth;
+            typeField = false;
+            fieldStart = i + 1;
+            if (depth === 0) { parts.push(line.slice(start, i)); start = i + 1; }
+        }
     }
     parts.push(line.slice(start));
     return parts;
@@ -68,6 +94,19 @@ function splitTopLevel(line) {
 export function isPolicyOnlyType(type) {
     const ty = String(type || '').toUpperCase();
     return ty === 'MATCH' || ty === 'FINAL';
+}
+
+/** Strip an inline rule comment only after the top-level policy begins.
+ * Regex payloads may themselves contain whitespace followed by #.
+ * @param {string} line @returns {string}
+ */
+export function stripRuleComment(line) {
+    const parts = splitTopLevel(line);
+    const policyIndex = isPolicyOnlyType((parts[0] || '').trim()) ? 1 : 2;
+    if (parts.length <= policyIndex) return line;
+    const policyStart = parts.slice(0, policyIndex).reduce((offset, field) => offset + field.length + 1, 0);
+    const comment = /\s#/.exec(line.slice(policyStart));
+    return comment ? line.slice(0, policyStart + comment.index).trimEnd() : line;
 }
 
 /**

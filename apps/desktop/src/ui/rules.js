@@ -19,6 +19,8 @@ import { validateConfig, isPrismRule } from './prism.js';
 import { configUpdateOutcome } from './config-update.js';
 import { toError } from '../types/guards.js';
 import { readRunningProfile } from './running-profile.js';
+import { Bus, Events } from './events.js';
+import { mergedValue } from './rule-library/yaml-utils.js';
 
 // --- State ---
 
@@ -33,9 +35,17 @@ let originalConfigRules = [];
  * @type {string|null}
  */
 let rulesProfile = null;
+/** @type {number|null} Core generation owning the page's current draft. */
+let rulesCore = null;
 
 /** Bumped on each read of the rules: a save started before it owns no baseline. */
 let rulesLoads = 0;
+/** Reads that committed page state, including reads started before a save. */
+let rulesReadCommits = 0;
+/** A dispatched save protects its same-baseline draft from concurrent reads.
+ * @type {{profile: string|null, core: number, fileRules: string, submittedRules: string}|null}
+ */
+let activeRulesSave = null;
 /** Rules saves that changed the profile or the core: a read that began
  * before one finished may hold the rules from before it. */
 let rulesSaves = 0;
@@ -50,7 +60,7 @@ let profileBehindCore = false;
  * Rules a partial save made live that their profile file did not take,
  * with that profile: the page shows them (still unsaved) when it is read
  * again while that profile runs, not the file's older rules.
- * @type {{ profile: string, rules: any[], core: number } | null}
+ * @type {{ profile: string, rules: any[], fileRules: string, core: number, conflicted?: boolean } | null}
  */
 let unsavedLiveRules = null;
 /**
@@ -62,6 +72,45 @@ let loadedRules = [];
 /** Bumped on each edit of the page's list: a read that began before one
  * does not replace the edited list of the same profile. */
 let rulesEdits = 0;
+/** Drafts preserved for manual review, never an automatic retry. @type {{profile: string, rules: string[]}|null} */
+let conflictDraft = null;
+
+function renderConflictDraft() {
+    document.getElementById('rules-conflict-draft')?.remove();
+    if (!conflictDraft || conflictDraft.profile !== rulesProfile) return;
+    const list = document.getElementById('rules-list');
+    if (!list) return;
+    const panel = document.createElement('div');
+    panel.id = 'rules-conflict-draft';
+    panel.className = 'space-y-2';
+    const label = document.createElement('p');
+    const t = /** @type {any} */ (translations)[currentLang];
+    label.textContent = `${t.unsavedChanges}: ${t.rulesChangedBeforeRetry}`;
+    const text = document.createElement('textarea');
+    text.readOnly = true;
+    text.className = 'form-control w-full font-mono';
+    text.value = conflictDraft.rules.join('\n');
+    text.rows = Math.min(8, Math.max(3, conflictDraft.rules.length));
+    text.setAttribute('aria-label', label.textContent);
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.textContent = t.copy || 'Copy';
+    copy.addEventListener('click', async () => {
+        try { await (await import('./tray.js')).copyToClipboard(text.value); }
+        catch { text.focus(); text.select(); }
+    });
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.textContent = t.close || 'Close';
+    dismiss.dataset.dismissConflictDraft = 'true';
+    dismiss.addEventListener('click', () => {
+        conflictDraft = null;
+        renderConflictDraft();
+        updateSaveRulesBtnVisibility();
+    });
+    panel.append(label, text, copy, dismiss);
+    list.insertAdjacentElement('beforebegin', panel);
+}
 
 // --- Public API ---
 
@@ -160,6 +209,7 @@ async function loadRules(editsAtStart = rulesEdits) {
     // never puts another profile's rules under the newer owner.
     const load = rulesLoads;
     const savesAtLoad = rulesSaves;
+    const coreAtLoad = coreReplacements();
     // profileBehindCore is set once the read succeeds: a read that fails
     // leaves the retry of a partial save on offer.
     try {
@@ -174,6 +224,19 @@ async function loadRules(editsAtStart = rulesEdits) {
                 .catch(() => getActiveConfigContent())
             : await getActiveConfigContent();
         if (load !== rulesLoads) return;
+        const runningAfterRead = await readRunningProfile();
+        if (load !== rulesLoads) return;
+        if ((running === null || runningAfterRead === null)
+            && (profileBehindCore || JSON.stringify(currentConfigRules) !== JSON.stringify(originalConfigRules))) {
+            // Failed identity reads are not evidence of a profile switch.
+            // Keep the draft and its owner until a confirmed read can replace it.
+            notifyProfileUnknown();
+            return;
+        }
+        if (runningAfterRead !== running || coreReplacements() !== coreAtLoad) {
+            await loadRules(editsAtStart);
+            return;
+        }
         // A save finished while this read ran: what it read may predate the
         // saved rules, so it reads again.
         if (savesAtLoad !== rulesSaves) {
@@ -181,11 +244,14 @@ async function loadRules(editsAtStart = rulesEdits) {
             return;
         }
         if (!activeConfig) {
+            rulesReadCommits += 1;
             profileBehindCore = false;
             currentConfigRules = [];
             originalConfigRules = [];
             loadedRules = [];
             rulesProfile = null;
+            rulesCore = null;
+            renderConflictDraft();
             void renderRulesList();
             // Nothing to save: a Save left from the page's earlier rules goes.
             updateSaveRulesBtnVisibility();
@@ -199,10 +265,11 @@ async function loadRules(editsAtStart = rulesEdits) {
             return;
         }
         const _loadedConfig = jsyaml.load(content);
-        const fileRules = (/** @type {any} */ (_loadedConfig)).rules || [];
+        const fileRules = mergedValue(_loadedConfig, 'rules') || [];
         // Checked before the list changes owner: a failed read keeps both the
         // rules shown and the profile they belong to.
         if (!Array.isArray(fileRules)) throw new Error('The profile\'s rules are not a list');
+        rulesReadCommits += 1;
         const ownerBefore = rulesProfile;
         if (running && configName === running) rulesProfile = running;
         else rulesProfile = running === '' ? '' : null;
@@ -210,9 +277,23 @@ async function loadRules(editsAtStart = rulesEdits) {
         // its file: those are shown, with Save kept for the retry.
         /** @type {any[]} */
         let readRules = fileRules;
+        const readsActiveWrite = activeRulesSave !== null && activeRulesSave.profile === rulesProfile
+            && activeRulesSave.core === coreReplacements() && activeRulesSave.submittedRules === JSON.stringify(fileRules);
+        const fileBaselineChanged = unsavedLiveRules?.profile === configName
+            && unsavedLiveRules.fileRules !== JSON.stringify(fileRules) && !readsActiveWrite;
+        const replacingConflict = unsavedLiveRules?.conflicted === true || fileBaselineChanged;
+        const replacingSubmittedDraft = unsavedLiveRules?.conflicted === true
+            && JSON.stringify(currentConfigRules) === JSON.stringify(unsavedLiveRules.rules);
+        if (replacingConflict && unsavedLiveRules && ownerBefore === configName && rulesProfile === configName
+            && JSON.stringify(currentConfigRules) !== JSON.stringify(originalConfigRules)) {
+            conflictDraft = { profile: configName, rules: [...currentConfigRules] };
+        }
+        const pageUsesFileBaseline = JSON.stringify(loadedRules) === JSON.stringify(fileRules)
+            && JSON.stringify(originalConfigRules) === JSON.stringify(fileRules);
         // Only while the core that took them still runs: a restart (another
         // profile, the minimal config, or the same one again) loads the file.
-        if (unsavedLiveRules && unsavedLiveRules.core !== coreReplacements()) unsavedLiveRules = null;
+        if (unsavedLiveRules && (unsavedLiveRules.conflicted || unsavedLiveRules.core !== coreReplacements()
+            || fileBaselineChanged)) unsavedLiveRules = null;
         profileBehindCore = false;
         if (unsavedLiveRules && rulesProfile && unsavedLiveRules.profile === rulesProfile) {
             readRules = unsavedLiveRules.rules;
@@ -220,15 +301,27 @@ async function loadRules(editsAtStart = rulesEdits) {
         } else if (rulesProfile !== null) {
             unsavedLiveRules = null;
         }
-        originalConfigRules = [...fileRules];
-        loadedRules = [...readRules];
         // Edited while this read ran (a read again after a save, say): the
         // edits to the same profile's list stay on the page, unsaved, rather
         // than the list read in their place. Another profile's rules replace
         // them: the edits could not be saved there.
-        const keepEdits = rulesEdits !== editsAtStart && rulesProfile !== null && ownerBefore === rulesProfile;
-        if (!keepEdits) currentConfigRules = [...readRules];
+        const editedPendingDraft = unsavedLiveRules !== null && unsavedLiveRules.profile === rulesProfile
+            && JSON.stringify(currentConfigRules) !== JSON.stringify(unsavedLiveRules.rules);
+        const savingSameFile = activeRulesSave !== null && activeRulesSave.profile === rulesProfile && activeRulesSave.core === coreReplacements()
+            && (activeRulesSave.fileRules === JSON.stringify(fileRules) || readsActiveWrite);
+        const editedSameBaseline = !replacingSubmittedDraft && JSON.stringify(originalConfigRules) === JSON.stringify(fileRules)
+            && JSON.stringify(currentConfigRules) !== JSON.stringify(originalConfigRules);
+        const keepEdits = rulesCore === coreReplacements() && (!replacingConflict || pageUsesFileBaseline)
+            && (rulesEdits !== editsAtStart || editedPendingDraft || savingSameFile || editedSameBaseline)
+            && rulesProfile !== null && ownerBefore === rulesProfile;
+        if (!keepEdits) {
+            currentConfigRules = [...readRules];
+            originalConfigRules = [...fileRules];
+            loadedRules = [...readRules];
+            rulesCore = coreReplacements();
+        }
         void renderRulesList();
+        renderConflictDraft();
         updateSaveRulesBtnVisibility();
     } catch (err) {
         if (load !== rulesLoads) return;
@@ -490,8 +583,15 @@ async function saveRules() {
         // Edits made while the save is in flight are not in it, so they stay
         // unsaved (Save stays visible) when it ends.
         const savingRules = [...currentConfigRules];
+        const editsAtSave = rulesEdits;
         const ownerAtSave = rulesProfile;
-        const loadAtSave = rulesLoads;
+        const fileRulesAtSave = JSON.stringify(originalConfigRules);
+        const retryAtSave = unsavedLiveRules?.profile === ownerAtSave ? unsavedLiveRules : null;
+        if (retryAtSave?.conflicted) {
+            await loadRules();
+            return;
+        }
+        const commitsAtSave = rulesReadCommits;
         // The profile these rules are checked against; a switch while the
         // check runs would otherwise save them into a profile never checked.
         // Unreadable: which profile they would land in cannot be told.
@@ -512,14 +612,46 @@ async function saveRules() {
             return;
         }
         // The profile as the next start checks it: without the overrides,
-        // which apply only after that check. Unreadable: that check is skipped.
+        // which apply only after that check. An unreadable baseline cannot be
+        // replaced safely by this whole-list save.
+        let profileParseBlocked = false;
         /** @type {unknown} */
         const profileConfig = await invoke(COMMANDS.READ_CONFIG_FILE, { configPath: profileBefore })
-            .then((content) => jsyaml.load(String(content)))
+            .then((content) => {
+                try { return jsyaml.load(String(content)); }
+                catch (error) { profileParseBlocked = true; throw error; }
+            })
             .catch((readErr) => {
                 rulesLogger.warn('Reading the profile for the rules check failed:', readErr);
                 return null;
             });
+
+        if (!profileConfig) {
+            const text = /** @type {any} */ (translations)[currentLang];
+            showNotification(profileParseBlocked
+                ? text.rulesProfileParseBlocked || 'Saving rules is blocked because this profile cannot be parsed here. Your draft is retained; edit the profile YAML to continue.'
+                : text.rulesProfileUnreadableRetry || 'Could not read the profile. Your pending rules are retained; try saving again.', 'warning');
+            return;
+        }
+        const expectedFileRules = retryAtSave?.fileRules ?? fileRulesAtSave;
+        const reportRulesConflict = async () => {
+            if (rulesProfile === ownerAtSave && ownerAtSave) {
+                conflictDraft = { profile: ownerAtSave, rules: [...(rulesEdits !== editsAtSave ? currentConfigRules : savingRules)] };
+            }
+            activeRulesSave = null;
+            unsavedLiveRules = { profile: /** @type {string} */ (profileBefore), rules: savingRules,
+                fileRules: expectedFileRules, core: coreReplacements(), conflicted: true };
+            showNotification(/** @type {any} */ (translations)[currentLang].rulesChangedBeforeRetry
+                || 'The profile rules changed. Review the current rules before saving again.', 'warning');
+            await loadRules();
+            renderConflictDraft();
+        };
+        if (profileConfig && expectedFileRules !== JSON.stringify(mergedValue(profileConfig, 'rules') || [])) {
+            // Another editor changed the profile since this pending snapshot.
+            // Do not retry the old whole-list write over that newer version.
+            await reportRulesConflict();
+            return;
+        }
 
         // Validate before applying: the whole running config with the new
         // rules, since rules name its groups and providers (rules alone
@@ -548,6 +680,7 @@ async function saveRules() {
         const coreAtSave = coreReplacements();
         /** @type {any} */
         let result;
+        activeRulesSave = { profile: ownerAtSave, core: coreAtSave, fileRules: expectedFileRules, submittedRules: JSON.stringify(savingRules) };
         try {
             // The backend refuses the save, under the start lock, once
             // another profile runs: a switch can still land after the read
@@ -556,6 +689,7 @@ async function saveRules() {
             result = await invoke(COMMANDS.UPDATE_CONFIG, {
                 patch: { rules: savingRules },
                 expectProfile: profileBefore,
+                expectRules: JSON.parse(expectedFileRules),
             });
         } catch (saveErr) {
             // Not a parse failure: the backend could not save them (the core
@@ -565,16 +699,26 @@ async function saveRules() {
                 notifyProfileChanged();
                 return;
             }
+            if (String(saveErr).includes('PROFILE_RULES_CHANGED')) {
+                await reportRulesConflict();
+                return;
+            }
             showNotification(toError(saveErr).message || /** @type {any} */ (translations)[currentLang].notifRulesParseFailed, 'error');
             return;
         }
         const outcome = configUpdateOutcome(/** @type {any} */ (result));
+        const needsRetry = outcome === 'partial' || outcome === 'unconfirmed';
         if (outcome !== 'failed') rulesSaves += 1;
         // Kept across page reads too: the core runs these rules, the
         // profile file still has the older ones. Recorded before any await,
         // so a read of the page while connections close shows them.
-        if (outcome === 'partial' && ownerAtSave) {
-            unsavedLiveRules = { profile: ownerAtSave, rules: savingRules, core: coreAtSave };
+        const profileSaved = result?.profile_saved === true || result?.files_saved === true;
+        if (needsRetry && ownerAtSave) {
+            // If this read failed, retain the last file baseline shown on the
+            // page. A later read must still match it before Retry can overwrite.
+            const fileRules = profileSaved ? JSON.stringify(savingRules)
+                : expectedFileRules;
+            unsavedLiveRules = { profile: ownerAtSave, rules: savingRules, fileRules, core: coreAtSave };
         } else if (outcome !== 'failed' && unsavedLiveRules?.profile === ownerAtSave) {
             unsavedLiveRules = null;
         }
@@ -589,20 +733,50 @@ async function saveRules() {
         // Edited since, the edits stay on the page, but the baseline is still
         // this save's: after a partial one the core runs rules the file does
         // not hold, whatever the page shows now.
-        if (outcome !== 'failed' && loadAtSave !== rulesLoads && ownerAtSave
+        let newerFileObserved = false;
+        if (outcome !== 'failed' && commitsAtSave !== rulesReadCommits && ownerAtSave
             && rulesProfile === ownerAtSave && coreReplacements() === coreAtSave) {
-            if (JSON.stringify(currentConfigRules) === JSON.stringify(loadedRules)) {
+            // A distinct committed file version must not be covered by this
+            // acknowledgement, including when the earlier write succeeded.
+            const readNewerFile = JSON.stringify(originalConfigRules) !== expectedFileRules
+                && JSON.stringify(originalConfigRules) !== JSON.stringify(savingRules);
+            newerFileObserved = readNewerFile;
+            if (readNewerFile && unsavedLiveRules?.profile === ownerAtSave) unsavedLiveRules.conflicted = true;
+            if (!readNewerFile) rulesCore = coreAtSave;
+            if (!readNewerFile && rulesEdits === editsAtSave) {
                 currentConfigRules = [...savingRules];
                 loadedRules = [...savingRules];
                 void renderRulesList();
             }
-            if (outcome === 'partial') {
+            if (needsRetry) {
+                // A newer file remains the baseline, but the incomplete
+                // runtime save still needs a recovery read before another save.
                 profileBehindCore = true;
-            } else {
+            } else if (!readNewerFile) {
                 originalConfigRules = [...savingRules];
                 profileBehindCore = false;
             }
             updateSaveRulesBtnVisibility();
+        }
+
+        // Adopt the acknowledged file baseline before any connection cleanup
+        // awaits. A read during cleanup can then preserve edits without keeping
+        // the pre-save baseline, and a failed read cannot undo this save.
+        if (outcome !== 'failed' && !newerFileObserved && rulesProfile === ownerAtSave && coreReplacements() === coreAtSave
+            && !(unsavedLiveRules?.profile === ownerAtSave && unsavedLiveRules.conflicted)) {
+            if (profileSaved || !needsRetry) originalConfigRules = [...savingRules];
+            rulesCore = coreAtSave;
+            profileBehindCore = needsRetry;
+            updateSaveRulesBtnVisibility();
+        }
+
+        if (coreReplacements() === coreAtSave && (result?.hot_reload_success || result?.reload_unconfirmed)) {
+            // A full reload replaces runtime DNS. Use the same restoration
+            // signal as settings, including the recovery gate for uncertainty.
+            Bus.emit(Events.CONFIG_UPDATED, {
+                reloaded: result.hot_reload_success === true,
+                restoreRuntime: result.reload_unconfirmed === true,
+            });
         }
 
         // Connections that keep the old routing are closed once the core
@@ -614,27 +788,13 @@ async function saveRules() {
             await closeAllConnections().catch((closeErr) => rulesLogger.warn('Failed to close connections after saving rules', closeErr));
         }
 
-        // The page was read again meanwhile (reopened for another profile):
-        // its baseline is that read's, not this save's.
-        if (loadAtSave === rulesLoads) {
-            // A partial save left the active profile without the rules: keep
-            // them marked unsaved so Save stays available for a retry.
-            if (outcome === 'partial') {
-                profileBehindCore = true;
-            } else if (outcome !== 'failed') {
-                originalConfigRules = savingRules;
-                profileBehindCore = false;
-            }
-            updateSaveRulesBtnVisibility();
-        }
-
         if (outcome === 'applied') {
             showNotification(/** @type {any} */ (translations)[currentLang].notifRulesSaved, 'success');
         } else if (outcome === 'failed') {
             // Neither the core nor the active profile took the rules.
             showNotification((/** @type {any} */ (result))?.message || /** @type {any} */ (translations)[currentLang].notifRulesParseFailed, 'error');
-        } else if (outcome === 'partial') {
-            // Live now, but the active profile did not take the rules.
+        } else if (needsRetry) {
+            // The profile did not take the rules; the core may need recovery too.
             showNotification((/** @type {any} */ (result))?.message || /** @type {any} */ (translations)[currentLang].notifRulesSaved, 'warning');
         } else {
             showNotification((/** @type {any} */ (result))?.message || /** @type {any} */ (translations)[currentLang].notifRulesSaved, 'info');
@@ -643,6 +803,7 @@ async function saveRules() {
         showNotification(/** @type {any} */ (translations)[currentLang].notifRulesParseFailed, 'error');
         rulesLogger.error('Save failed', err);
     } finally {
+        activeRulesSave = null;
         // eslint-disable-next-line no-unsanitized/property -- restoring saved innerHTML (same DOM element)
         btn.innerHTML = originalContent; // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
         btn.disabled = false;

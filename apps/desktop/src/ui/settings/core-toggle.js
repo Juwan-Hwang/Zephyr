@@ -24,7 +24,7 @@ const pendingOf = new WeakMap();
  * switch shows the new value. Once the core was replaced it starts with the
  * values settings.json holds, which the switch shows, so the record no
  * longer says what it runs.
- * @type {WeakMap<object, { value: boolean, generation: number }>}
+ * @type {WeakMap<object, { value: boolean|undefined, generation: number }>}
  */
 const applied = new WeakMap();
 
@@ -33,7 +33,19 @@ const applied = new WeakMap();
  * @param {boolean} value
  */
 function recordApplied(toggle, value, generation = coreReplacements()) {
+    if (generation !== coreReplacements()) return;
     applied.set(toggle, { value, generation });
+    if ('indeterminate' in toggle) toggle.indeterminate = false;
+}
+
+/** Keep a generation-tagged unknown record so the next click cannot infer
+ * the old running value from the checkbox after an unconfirmed reload.
+ * @param {object} toggle @param {number} generation
+ */
+function recordUnconfirmed(toggle, generation) {
+    if (generation !== coreReplacements()) return;
+    applied.set(toggle, { value: undefined, generation });
+    if ('indeterminate' in toggle) toggle.indeterminate = true;
 }
 
 /**
@@ -71,11 +83,12 @@ const persistedValue = new WeakMap();
 
 /**
  * @typedef {Object} CoreToggleDeps
- * @property {(patch: Record<string, any>) => Promise<boolean|'restart'|'partial'>} saveCore
+ * @property {(patch: Record<string, any>) => Promise<boolean|'restart'|'partial'|'unconfirmed'>} saveCore
  *   apply a patch to the core (shows its own notice for 'restart' / 'partial' / false)
  * @property {(value: boolean) => Promise<void>} persist write the choice to settings.json; rejects on failure
  * @property {(message: string, kind: 'error'|'info'|'success'|'warning') => void} notify
  * @property {() => Record<string, string>} texts the current translations
+ * @property {() => boolean} [runtimeCurrent] whether this save still owns the runtime status
  */
 
 /**
@@ -91,7 +104,7 @@ const persistedValue = new WeakMap();
  * @param {{ checked: boolean }} toggle
  * @param {string} coreKey the core config key (`ipv6`)
  * @param {CoreToggleDeps} deps
- * @returns {Promise<boolean|'restart'|'partial'|'unsaved'>} the outcome of this click
+ * @returns {Promise<boolean|'restart'|'partial'|'unconfirmed'|'unsaved'>} the outcome of this click
  */
 export function applyCoreToggle(toggle, coreKey, deps) {
     const wanted = toggle.checked;
@@ -106,11 +119,13 @@ export function applyCoreToggle(toggle, coreKey, deps) {
     // settings.json: it runs the value saved there, which the switch may not
     // show (a save that the core took and settings.json did not).
     const recorded = applied.get(toggle);
+    const noKnownBaseline = recorded?.value === undefined && recorded !== undefined;
     if (!pendingOf.get(toggle) && paused === null && recorded?.generation !== coreReplacements()) {
-        recordApplied(toggle, recorded && persistedValue.has(toggle) ? Boolean(persistedValue.get(toggle)) : !wanted);
+        if (noKnownBaseline) recordUnconfirmed(toggle, coreReplacements());
+        else recordApplied(toggle, recorded && persistedValue.has(toggle) ? Boolean(persistedValue.get(toggle)) : !wanted);
     }
     // Before its first click the switch shows the saved value.
-    if (!pendingOf.get(toggle) && paused === null && !persistedValue.has(toggle)) persistedValue.set(toggle, !wanted);
+    if (!pendingOf.get(toggle) && paused === null && !persistedValue.has(toggle) && !noKnownBaseline) persistedValue.set(toggle, !wanted);
     pendingOf.set(toggle, (pendingOf.get(toggle) ?? 0) + 1);
     const click = (clicks.get(toggle) ?? 0) + 1;
     clicks.set(toggle, click);
@@ -184,6 +199,11 @@ export function coreToggleChangedSince(toggle, mark) {
  */
 export function noteCoreToggleApplied(toggle, value) {
     recordApplied(toggle, value);
+}
+
+/** A reset may have changed this running value without confirming it. @param {{ checked: boolean }} toggle */
+export function noteCoreToggleUnconfirmed(toggle, generation = coreReplacements()) {
+    recordUnconfirmed(toggle, generation);
 }
 
 /**
@@ -270,24 +290,39 @@ export async function pauseCoreToggles() {
  * @param {boolean} wanted
  * @param {CoreToggleDeps} deps
  * @param {() => boolean} isLatest whether no click came after this one
- * @returns {Promise<boolean|'restart'|'partial'|'unsaved'>}
+ * @returns {Promise<boolean|'restart'|'partial'|'unconfirmed'|'unsaved'>}
  */
 async function saveCoreToggle(toggle, coreKey, wanted, deps, isLatest) {
     // The core the save goes to: what it takes is recorded for it, not for
     // a core that replaced it while the save ran.
     const generationAtSave = coreReplacements();
+    const appliedAtSave = applied.get(toggle);
     const ok = await deps.saveCore({ [coreKey]: wanted });
     const t = deps.texts() || {};
     if (!ok) {
         // saveCore has told the user why already: no second error toast.
         // With no record for the core running now (it restarted during the
         // saves), it runs the value last saved, not this click's opposite.
-        if (isLatest()) toggle.checked = appliedValue(toggle) ?? persistedValue.get(toggle) ?? !wanted;
+        const recorded = applied.get(toggle);
+        const unknown = recorded?.generation === coreReplacements() && recorded.value === undefined;
+        if (isLatest() && !unknown) {
+            const known = appliedValue(toggle) ?? persistedValue.get(toggle);
+            toggle.checked = known ?? !wanted;
+            if (known !== undefined && 'indeterminate' in toggle) toggle.indeterminate = false;
+        }
+        if (isLatest() && unknown && 'indeterminate' in toggle) toggle.indeterminate = true;
         return false;
     }
     // 'restart': the files hold the value, the core runs the old one until
     // it restarts, so the record of what it runs stays as it was.
-    if (ok !== 'restart') recordApplied(toggle, wanted, generationAtSave);
+    if ((ok === true || ok === 'partial') && deps.runtimeCurrent?.() !== false) recordApplied(toggle, wanted, generationAtSave);
+    else if (ok === 'unconfirmed' && (deps.runtimeCurrent?.() !== false || applied.get(toggle) === appliedAtSave)) recordUnconfirmed(toggle, generationAtSave);
+    else if (ok === 'restart' && isLatest()) {
+        const recorded = applied.get(toggle);
+        if (recorded?.generation === coreReplacements() && recorded.value === undefined) {
+            recordUnconfirmed(toggle, recorded.generation);
+        }
+    }
     try {
         await deps.persist(wanted);
         persistedValue.set(toggle, wanted);
@@ -306,18 +341,22 @@ async function saveCoreToggle(toggle, coreKey, wanted, deps, isLatest) {
     // Also when a newer click is queued: its save may fail, and the switch
     // then goes back to the value recorded here, which the core must run.
     let outcome = ok;
+    let outcomeGeneration = generationAtSave;
     if (ok !== 'restart' && coreReplacements() !== generationAtSave) {
         const generationAgain = coreReplacements();
+        const appliedBeforeRetry = applied.get(toggle);
         const again = await deps.saveCore({ [coreKey]: wanted });
         // Not taken: settings.json holds the value for the next start, and
         // saveCore has told the user why.
         if (!again) return 'partial';
-        if (again !== 'restart') recordApplied(toggle, wanted, generationAgain);
+        if ((again === true || again === 'partial') && deps.runtimeCurrent?.() !== false) recordApplied(toggle, wanted, generationAgain);
+        else if (again === 'unconfirmed' && (deps.runtimeCurrent?.() !== false || applied.get(toggle) === appliedBeforeRetry)) recordUnconfirmed(toggle, generationAgain);
         // The replacement core decides what this click achieved: 'restart'
         // there means it does not run the value yet.
         outcome = again;
+        outcomeGeneration = generationAgain;
     }
     // 'restart' / 'partial': kept, with the notice saveCore already showed.
-    if (outcome === true) deps.notify(t.settingApplied || 'Applied', 'success');
+    if (outcome === true && outcomeGeneration === coreReplacements() && deps.runtimeCurrent?.() !== false) deps.notify(t.settingApplied || 'Applied', 'success');
     return outcome;
 }

@@ -26,6 +26,8 @@ pub mod network_coordinator;
 pub mod os_notification;
 pub mod prism;
 pub mod process_icon;
+pub mod runtime_dns;
+pub mod speed_test;
 pub mod sys_proxy;
 pub mod tray;
 pub mod updater;
@@ -181,6 +183,20 @@ pub(crate) struct Settings {
     /// Hide proxy nodes that are unavailable (timeout) in the proxy list.
     #[serde(default)]
     hide_timeout_nodes: bool,
+    /// Address the latency test asks for through each node; `None` uses the
+    /// built-in default.
+    #[serde(default)]
+    latency_test_url: Option<String>,
+    /// File the download speed test fetches; `None` uses the built-in default.
+    #[serde(default)]
+    speed_test_url: Option<String>,
+    /// Longest a download speed test runs for one node, in seconds.
+    #[serde(default)]
+    speed_test_max_secs: Option<u32>,
+    /// Show the address sites see (looked up through the proxy) beside the
+    /// current node.
+    #[serde(default)]
+    show_exit_ip: bool,
     // --- Global user preferences (applied to all profiles) ---
     /// Proxy mode: rule, global, or direct.
     #[serde(default)]
@@ -729,6 +745,8 @@ pub(crate) fn show_or_recreate_main_window(app: &tauri::AppHandle) {
             SYS_HEARTBEAT_STALE,
             "Webview heartbeat stale — recreating window"
         );
+        speed_test::speed_test_cancel(None);
+        speed_test::lookup_exit_ip_cancel();
         let _ = window.destroy();
     }
 
@@ -815,6 +833,17 @@ fn save_settings(
     // flip the flag with no transform, leaving the flag and the profile files
     // disagreeing.
     next.encrypt_configs = guard.encrypt_configs;
+    // Diagnostic preferences are changed/reset through patch_settings. A DNS
+    // or card-order snapshot must not restore older values over those writes.
+    next.latency_test_url.clone_from(&guard.latency_test_url);
+    next.speed_test_url.clone_from(&guard.speed_test_url);
+    next.speed_test_max_secs = guard.speed_test_max_secs;
+    next.show_exit_ip = guard.show_exit_ip;
+    // DNS choices and server edits also use patch_settings. An unrelated
+    // full snapshot must not restore the values from before those edits.
+    next.dns_rewrite_enabled = guard.dns_rewrite_enabled;
+    next.dns_nameservers.clone_from(&guard.dns_nameservers);
+    next.dns_fallbacks.clone_from(&guard.dns_fallbacks);
     keep_backend_owned(&mut next, &guard);
     let snapshot = next.clone();
     // Persist before publishing the snapshot in memory, so a failed write cannot
@@ -923,6 +952,18 @@ fn patch_settings_blocking(
     app: &tauri::AppHandle,
     patch: &serde_json::Value,
 ) -> Result<(), String> {
+    // DNS intent cannot commit behind a background overlay that sampled the
+    // old setting. Take the runtime writer lock before acquiring settings.
+    let dns_config_guard = if ["dns_rewrite_enabled", "dns_nameservers", "dns_fallbacks"]
+        .iter()
+        .any(|field| patch.get(*field).is_some())
+    {
+        Some(config_manager::lock_run_config_within(
+            std::time::Duration::from_secs(5),
+        )?)
+    } else {
+        None
+    };
     let state = app.state::<SettingsState>();
     // Poison is recoverable for the same reason as in `save_settings`.
     let mut lock_guard = state
@@ -935,6 +976,31 @@ fn patch_settings_blocking(
     let mut guard = lock_guard.clone();
     let mut modified = false;
     if let serde_json::Value::Object(map) = patch {
+        for field in ["dns_nameservers", "dns_fallbacks"] {
+            if let Some(value) = map.get(field) {
+                let _: Option<Vec<String>> =
+                    serde_json::from_value(value.clone()).map_err(|_error| {
+                        format!("Invalid {field}: expected an array of strings or null")
+                    })?;
+            }
+        }
+        for field in ["latency_test_url", "speed_test_url"] {
+            if let Some(value) = map.get(field) {
+                if !value.is_string() && !value.is_null() {
+                    return Err(format!("Invalid {field}: expected a string or null"));
+                }
+            }
+        }
+        if let Some(value) = map.get("speed_test_max_secs") {
+            let _: Option<u32> = serde_json::from_value(value.clone()).map_err(|_error| {
+                "Invalid speed_test_max_secs: expected a nonnegative integer or null".to_owned()
+            })?;
+        }
+        if let Some(value) = map.get("show_exit_ip") {
+            if !value.is_boolean() && !value.is_null() {
+                return Err("Invalid show_exit_ip: expected a boolean or null".to_owned());
+            }
+        }
         // Validate encrypt_configs before mutating state to prevent inconsistent in-memory state
         if let Some(v) = map.get("encrypt_configs") {
             if matches!(serde_json::from_value::<bool>(v.clone()), Ok(true))
@@ -977,9 +1043,9 @@ fn patch_settings_blocking(
                         emit_warn!(
                             Core,
                             CORE_START_FAILED,
-                            "failed to deserialize field '{}': {:?}",
+                            "failed to deserialize field '{}' as {}",
                             stringify!($field),
-                            v
+                            std::any::type_name_of_val(&guard.$field)
                         );
                     }
                 }
@@ -995,6 +1061,13 @@ fn patch_settings_blocking(
         patch_field!(auto_update_client);
         patch_field!(autostart);
         patch_field!(hide_timeout_nodes);
+        patch_field!(latency_test_url);
+        patch_field!(speed_test_url);
+        patch_field!(speed_test_max_secs);
+        if let Some(value) = map.get("show_exit_ip") {
+            guard.show_exit_ip = value.as_bool().unwrap_or(false);
+            modified = true;
+        }
         patch_field!(custom_args);
         // A non-null mode was already rejected during validation, so only an
         // explicit null (Restore Defaults) reaches here: it is an intentional
@@ -1034,6 +1107,16 @@ fn patch_settings_blocking(
         patch_field!(allow_lan);
         patch_field!(unified_delay);
         patch_field!(dns_rewrite_enabled);
+        patch_field!(dns_nameservers);
+        patch_field!(dns_fallbacks);
+        if let Some(value) = map.get("ui_scale") {
+            let scale = value
+                .as_f64()
+                .filter(|scale| (0.5..=2.0).contains(scale))
+                .ok_or_else(|| "Scale must be between 0.5 and 2.0".to_owned())?;
+            guard.ui_scale = scale;
+            modified = true;
+        }
         patch_field!(theme_mode);
         patch_field!(app_opacity);
         patch_field!(node_scroll);
@@ -1122,6 +1205,7 @@ fn patch_settings_blocking(
     persist_settings(app, &snapshot)?;
     *lock_guard = snapshot.clone();
     drop(lock_guard);
+    drop(dns_config_guard);
 
     // An explicit `tun_enabled: null` reset is durably stored now: the
     // live TUN override an override script recorded described the
@@ -1595,8 +1679,14 @@ fn get_app_version() -> String {
 /// user-change generation bump, so an in-flight fallback restore cannot
 /// overwrite the user's choice.
 #[tauri::command]
-async fn switch_global_node(app: tauri::AppHandle, name: String) -> Result<(), String> {
+async fn switch_global_node(app: tauri::AppHandle, name: String) -> Result<bool, String> {
     core_manager::core::subscription::user_switch_global_node(&app, &name).await
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
+fn get_core_instance_revision(state: tauri::State<'_, MihomoState>) -> u64 {
+    backend_event::lock_best_effort(&state.0).instance_revision()
 }
 
 /// Switch the proxy mode on behalf of the user.
@@ -2044,6 +2134,10 @@ pub fn run() {
                             // Lightweight mode: destroy the WebView to free memory.
                             // The app stays alive in the tray because we prevent
                             // exit on ExitRequested. Tray click recreates the window.
+                            if window.label() == "main" {
+                                speed_test::speed_test_cancel(None);
+                                speed_test::lookup_exit_ip_cancel();
+                            }
                             let _ = window.destroy();
                         } else {
                             let _ = window.hide();
@@ -2067,8 +2161,13 @@ pub fn run() {
                     // actually gone.  This prevents an asynchronous destroy
                     // event from the old window from invalidating the
                     // heartbeat of a newly recreated window.
-                    if window.app_handle().get_webview_window("main").is_none() {
+                    if window.label() == "main"
+                        && window.app_handle().get_webview_window("main").is_none()
+                    {
+                        speed_test::speed_test_cancel(None);
+                        speed_test::lookup_exit_ip_cancel();
                         invalidate_heartbeat(window.app_handle());
+                        crate::prism::spawn_runtime_dns_restore(window.app_handle());
                     }
                 }
                 // Only Windows picks the idle tray glyph by colour mode
@@ -2260,6 +2359,19 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_third_party_licenses,
+            runtime_dns::apply_runtime_dns,
+            runtime_dns::runtime_dns_ready,
+            runtime_dns::read_confirmed_tunnels,
+            runtime_dns::switch_proxy_node,
+            speed_test::speed_test_port,
+            speed_test::speed_test_generation,
+            speed_test::speed_test_ready_generation,
+            speed_test::speed_test_group_owned,
+            speed_test::speed_test_select_node,
+            speed_test::speed_test_cancel,
+            speed_test::speed_test_download,
+            speed_test::lookup_exit_ip,
+            speed_test::lookup_exit_ip_cancel,
             get_portable_mode,
             set_ui_scale,
             start_core,
@@ -2290,6 +2402,7 @@ pub fn run() {
             update_last_config,
             get_core_version,
             get_core_uptime,
+            get_core_instance_revision,
             exempt_uwp_apps,
             process_icon::get_process_icon,
             read_config_file,
@@ -2310,6 +2423,7 @@ pub fn run() {
             fetch_text,
             restart_core_as_root_cmd,
             set_tun_enabled,
+            core_manager::core::tun_manager::apply_runtime_tun,
             record_tun_enabled,
             kill_all_mihomo_as_root_cmd,
             disable_tun_cmd,
@@ -2354,6 +2468,7 @@ pub fn run() {
             prism::prism_get_last_trace,
             prism::prism_is_prism_rule,
             prism::prism_insert_rule,
+            prism::prism_insert_rule_available,
             prism::prism_insert_rule_str,
             prism::prism_toggle_group,
             prism::prism_trace_report,

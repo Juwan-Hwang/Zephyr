@@ -46,6 +46,9 @@ pub struct OverrideItem {
     pub r#type: OverrideType,
     pub ext: OverrideExt,
     pub enabled: bool,
+    /// A removed patch may still be live until a reload is confirmed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_removal: bool,
     /// If true, applies to all subscriptions. `profile_ids` is ignored.
     pub global: bool,
     /// Subscription IDs this override applies to. Empty means global-only.
@@ -78,6 +81,7 @@ impl OverrideItem {
             r#type,
             ext,
             enabled: true,
+            pending_removal: false,
             global: true,
             profile_ids: Vec::new(),
             url: None,
@@ -127,6 +131,13 @@ pub struct OverrideLog {
     pub duration_us: u64,
     pub success: bool,
     pub config_modified: bool,
+    /// Whether this run actually reloaded the core, including batch entries.
+    /// None means no outcome was recorded; a stopped-core save explicitly says false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reloaded: Option<bool>,
+    /// A sent reload had no trustworthy response and may already be live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_uncertain: Option<bool>,
     pub error: Option<String>,
     pub logs: Vec<LogEntry>,
 }

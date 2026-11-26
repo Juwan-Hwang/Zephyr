@@ -1,5 +1,36 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Bus, Events } from './events.js';
+import { Bus, Events, currentRulesVersion } from './events.js';
+
+it.each([{ rulesChanged: false }, { rulesChanged: false, selectionsPreserved: true }])('preserves rule attribution for diagnostics without rule changes: %j', (payload) => {
+    const before = currentRulesVersion();
+    Bus.emit(Events.DIAGNOSTICS_INVALIDATED, payload);
+    expect(currentRulesVersion()).toEqual(before);
+    Bus.emit(Events.DIAGNOSTICS_INVALIDATED);
+    expect(currentRulesVersion().revision).toBe(before.revision + 1);
+});
+
+it.each([-300_000, 300_000])('leaves rule attribution unknown after a clock discontinuity (%s)', (jump) => {
+    let wall = 1_000_000;
+    let monotonic = 10_000;
+    const date = vi.spyOn(Date, 'now').mockImplementation(() => wall);
+    const performanceClock = vi.spyOn(performance, 'now').mockImplementation(() => monotonic);
+    try {
+        Bus.emit(Events.CORE_RESTARTED);
+        expect(currentRulesVersion().clockUncertain).toBe(false);
+        wall += 10 + jump;
+        monotonic += 10;
+        Bus.emit(Events.CONFIG_UPDATED, { reloaded: true });
+        expect(currentRulesVersion().clockUncertain).toBe(true);
+        wall -= jump;
+        expect(currentRulesVersion().clockUncertain).toBe(true);
+        Bus.emit(Events.CORE_RESTARTED);
+        expect(currentRulesVersion().clockUncertain).toBe(false);
+    } finally {
+        date.mockRestore();
+        performanceClock.mockRestore();
+        Bus.emit(Events.CORE_RESTARTED);
+    }
+});
 
 describe('Events constants', () => {
     it('is frozen', () => expect(Object.isFrozen(Events)).toBe(true));
