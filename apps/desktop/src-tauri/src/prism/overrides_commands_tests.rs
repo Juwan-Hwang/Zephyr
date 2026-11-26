@@ -204,5 +204,104 @@ rules:
         assert!(refused.contains("next reload"));
         let unanswered = single_apply_reload_error(Some(0)).unwrap();
         assert!(unanswered.contains("did not answer the reload"));
+        assert!(unanswered.contains("may already be live"));
+        assert!(!unanswered.contains("next reload"));
+    }
+
+    #[test]
+    fn inactive_scope_changes_only_rebuild_active_or_pending_removals() {
+        use super::super::{inactive_update_needs_rebuild, OverrideItem, OverrideType};
+        let mut item = OverrideItem::new(
+            "Scoped".to_owned(),
+            OverrideExt::PrismYaml,
+            OverrideType::Local,
+        );
+        item.global = false;
+        item.profile_ids = vec!["B.yaml".to_owned()];
+        assert!(!inactive_update_needs_rebuild(&item, Some("A.yaml"), false));
+        assert!(inactive_update_needs_rebuild(&item, Some("B.yaml"), false));
+        assert!(inactive_update_needs_rebuild(&item, Some("A.yaml"), true));
+        item.enabled = false;
+        assert!(inactive_update_needs_rebuild(&item, Some("B.yaml"), true));
+        assert!(!inactive_update_needs_rebuild(&item, Some("B.yaml"), false));
+    }
+
+    #[test]
+    fn removing_the_last_inactive_patch_reports_a_rebuild_subject() {
+        use super::super::{remove_inactive_patch_files, OverrideItem, OverrideType};
+        use clash_prism_extension::{
+            ApplyOptions, ApplyStatus, PrismEvent, PrismExtension, PrismHost,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct TestHost {
+            directory: std::path::PathBuf,
+            candidate: Arc<Mutex<String>>,
+            live: Arc<Mutex<String>>,
+        }
+        impl PrismHost for TestHost {
+            fn read_running_config(&self) -> Result<String, String> {
+                Ok(self.candidate.lock().unwrap().clone())
+            }
+            fn apply_config(&self, config: &str) -> Result<ApplyStatus, String> {
+                *self.candidate.lock().unwrap() = config.to_owned();
+                *self.live.lock().unwrap() = config.to_owned();
+                Ok(ApplyStatus {
+                    files_saved: true,
+                    hot_reload_success: true,
+                    message: String::new(),
+                    restarted: false,
+                })
+            }
+            fn get_prism_workspace(&self) -> Result<std::path::PathBuf, String> {
+                Ok(self.directory.clone())
+            }
+            fn notify(&self, _event: PrismEvent) {}
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let base = "rules: ['MATCH,DIRECT']\n";
+        let candidate = Arc::new(Mutex::new(base.to_owned()));
+        let live = Arc::new(Mutex::new(base.to_owned()));
+        let extension = PrismExtension::new(TestHost {
+            directory: directory.path().to_path_buf(),
+            candidate: Arc::clone(&candidate),
+            live: Arc::clone(&live),
+        });
+        let mut inactive = OverrideItem::new(
+            "Old rules".to_owned(),
+            OverrideExt::PrismYaml,
+            OverrideType::Local,
+        );
+        inactive.enabled = false;
+        let path = directory.path().join(inactive.patch_filename());
+        std::fs::write(&path, "rules: {$append: ['MATCH,REJECT']}").unwrap();
+        extension.apply(ApplyOptions::default()).unwrap();
+        assert!(live.lock().unwrap().contains("MATCH,REJECT"));
+        let items = vec![inactive];
+        let removed = remove_inactive_patch_files(directory.path(), &items, None).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id, items[0].id);
+        assert!(!path.exists());
+        // Apply All publishes its clean profile base before compiling removal.
+        // With no files left, apply must still reach the host and reload it.
+        *candidate.lock().unwrap() = base.to_owned();
+        let rebuilt = extension.apply(ApplyOptions::default()).unwrap();
+        assert_eq!(rebuilt.stats.total_patches, 0);
+        let active: serde_yaml::Value = serde_yaml::from_str(&live.lock().unwrap()).unwrap();
+        assert_eq!(active["rules"].as_sequence().unwrap().len(), 1);
+        assert_eq!(active["rules"][0], "MATCH,DIRECT");
+        assert!(remove_inactive_patch_files(directory.path(), &items, None)
+            .unwrap()
+            .is_empty());
+        let mut enabled = items[0].clone();
+        enabled.enabled = true;
+        std::fs::write(&path, "rules: []").unwrap();
+        assert!(
+            remove_inactive_patch_files(directory.path(), &[enabled], None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(path.exists());
     }
 }
