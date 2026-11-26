@@ -7,7 +7,7 @@ vi.mock('./settings-helpers.js', () => ({
 }));
 
 import { getSetting, saveSettingChecked } from './settings-helpers.js';
-import { persistDnsChoice, dnsRewriteWanted, forgetUnsavedDnsChoice } from './dns-shared.js';
+import { persistDnsChoice, dnsRewriteWanted, forgetUnsavedDnsChoice, rememberUnsavedDnsChoice } from './dns-shared.js';
 
 describe('DNS rewrite choice that could not be saved', () => {
     beforeEach(() => {
@@ -28,6 +28,23 @@ describe('DNS rewrite choice that could not be saved', () => {
         vi.mocked(saveSettingChecked).mockResolvedValueOnce(undefined);
         await expect(persistDnsChoice(true)).resolves.toBe(true);
         await expect(dnsRewriteWanted()).resolves.toBe(true);
+    });
+
+    it.each([false, true])('keeps newer intent after an older save settles (rejected=%s)', async (rejected) => {
+        let finish = () => {};
+        vi.mocked(getSetting).mockResolvedValue(false);
+        vi.mocked(saveSettingChecked).mockImplementationOnce(() => new Promise((resolve, reject) => {
+            finish = () => rejected ? reject(new Error('disk full')) : resolve(undefined);
+        }));
+        rememberUnsavedDnsChoice(false);
+        const pending = persistDnsChoice(false);
+        try {
+            await vi.waitFor(() => expect(saveSettingChecked).toHaveBeenCalledOnce());
+            rememberUnsavedDnsChoice(true);
+            finish();
+            await expect(pending).resolves.toBe(!rejected);
+            await expect(dnsRewriteWanted()).resolves.toBe(true);
+        } finally { finish(); await pending; }
     });
 
     it('reads the setting again after another save wrote the choice', async () => {
