@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use zephyr_core::config::sanitizer::{
-    sanitize_base_filename, url_decode_complete, RESERVED_DEVICE_NAMES,
+    merged_mapping_get, sanitize_base_filename, url_decode_complete, RESERVED_DEVICE_NAMES,
 };
 
 /// Maximum allowed size for user-supplied text inputs (10 MB).
@@ -13,6 +13,7 @@ pub const MAX_INPUT_SIZE: usize = 10 * 1024 * 1024;
 /// override names). The 10 MB text limit is sized for whole scripts and
 /// configs; identifiers stored on every write need a far smaller cap.
 pub const MAX_NAME_SIZE: usize = 1024;
+pub(super) const BUILTIN_POLICIES: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS"];
 
 // ===========================================================================
 // Serializable types
@@ -26,15 +27,20 @@ pub struct RuleFileInfo {
     /// `false` when the file is parked as `<name>.prism.yaml.disabled`
     /// (see `prism_toggle_group`); `filename` is still the base name.
     pub enabled: bool,
+    /// Generated workspace file owned by an override, edited through that override only.
+    pub read_only: bool,
+    /// Ownership could not be resolved, so mutations remain unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_reason: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RuleGroup {
     pub name: String,
     pub files: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RuleGroups {
     pub groups: Vec<RuleGroup>,
 }
@@ -179,10 +185,58 @@ pub fn ensure_prism_ext(name: &str) -> String {
 }
 
 #[must_use]
-/// Count rule lines in a .prism.yaml content string.
-/// Rules are top-level sequence items under `rules:` that start with `- ` and
-/// contain a comma (the standard Clash/Surge rule format).
+/// Count rule entries in block or flow YAML, including structured rows.
+/// Match the editor's sequence and prepend/append/override counting contract.
+/// This is an entry count, not validation of individual rule values.
 pub fn count_rules(content: &str) -> usize {
+    if let Some(count) = complete_raw_rule_count(content) {
+        return count;
+    }
+    if let Ok(document) = serde_yaml::from_str::<serde_yaml::Value>(content) {
+        if document.is_sequence() {
+            return 0;
+        }
+        if document.as_str().is_some() {
+            return content
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    serde_yaml::from_str::<serde_yaml::Value>(line).map_or_else(
+                        // A complete quoted scalar can span lines that are
+                        // not valid standalone YAML. Keep their raw count.
+                        |_| line.contains(','),
+                        |value| {
+                            value.as_str().is_some_and(|text| text.contains(','))
+                                || value.as_sequence().is_some_and(|rows| {
+                                    rows.iter().any(|row| {
+                                        row.as_str().is_some_and(|text| text.contains(','))
+                                    })
+                                })
+                        },
+                    )
+                })
+                .count();
+        }
+        if let Some(map) = document.as_mapping() {
+            let Some(rules) = merged_mapping_get(map, "rules", 0) else {
+                return 0;
+            };
+            if let Some(sequence) = rules.as_sequence() {
+                return sequence.len();
+            }
+            if let Some(operations) = rules.as_mapping() {
+                return ["$prepend", "$append", "$override"]
+                    .iter()
+                    .filter_map(|key| {
+                        merged_mapping_get(operations, key, 0)
+                            .and_then(serde_yaml::Value::as_sequence)
+                    })
+                    .map(Vec::len)
+                    .sum();
+            }
+        }
+        return 0;
+    }
     let mut in_rules = false;
     let mut count = 0usize;
     for line in content.lines() {
@@ -205,6 +259,246 @@ pub fn count_rules(content: &str) -> usize {
         }
     }
     count
+}
+
+fn complete_raw_rule_count(content: &str) -> Option<usize> {
+    let mut count = 0;
+    for line in content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let row = strip_raw_rule_comment(line);
+        let (raw_type, rest) = row.split_once(',')?;
+        let rule_type = raw_type.trim_end_matches([' ', '\t']);
+        if !rule_type.starts_with(|c: char| c.is_ascii_alphabetic())
+            || !rule_type
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            || rest.trim().is_empty()
+        {
+            return None;
+        }
+        let fields = raw_rule_fields(row)?;
+        let policy_index =
+            if rule_type.eq_ignore_ascii_case("MATCH") || rule_type.eq_ignore_ascii_case("FINAL") {
+                1
+            } else {
+                2
+            };
+        let policy_fields = fields.get(policy_index..)?;
+        if policy_fields
+            .first()
+            .is_none_or(|policy| policy.trim().is_empty())
+            || policy_fields.iter().any(|field| {
+                field.char_indices().any(|(index, character)| {
+                    character == ':'
+                        && field
+                            .get(index + 1..)
+                            .is_none_or(|rest| rest.chars().next().is_none_or(char::is_whitespace))
+                })
+            })
+        {
+            return None;
+        }
+        count += 1;
+    }
+    (count > 0).then_some(count)
+}
+
+fn raw_rule_fields(line: &str) -> Option<Vec<&str>> {
+    let rule_type = line.split_once(',')?.0.trim();
+    if is_regex_rule_type(rule_type) {
+        let first = line.find(',')?;
+        let last = line.rfind(',')?;
+        if first == last {
+            return None;
+        }
+        return Some(vec![
+            line.get(..first)?,
+            line.get(first + 1..last)?,
+            line.get(last + 1..)?,
+        ]);
+    }
+    if !["AND", "OR", "NOT", "SUB-RULE"]
+        .iter()
+        .any(|kind| rule_type.eq_ignore_ascii_case(kind))
+    {
+        return Some(line.split(',').collect());
+    }
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut field_start = 0usize;
+    let mut type_field = true;
+    let mut regex_depth = None;
+    let mut fields = Vec::new();
+    let mut escaped = false;
+    let mut character_class = false;
+    let mut named_class = false;
+    for (index, character) in line.char_indices() {
+        let in_regex = regex_depth.is_some();
+        if in_regex && escaped {
+            escaped = false;
+            continue;
+        }
+        if in_regex && character == '\\' {
+            escaped = true;
+            continue;
+        }
+        if in_regex && character == '[' {
+            if character_class
+                && line
+                    .get(index + 1..)
+                    .is_some_and(|tail| tail.starts_with(':'))
+            {
+                named_class = true;
+            }
+            character_class = true;
+            continue;
+        }
+        if in_regex && character == ']' {
+            if named_class {
+                named_class = false;
+                continue;
+            }
+            character_class = false;
+            continue;
+        }
+        if in_regex && character_class {
+            continue;
+        }
+        if matches!(character, ',' | ')') && regex_depth == Some(depth) {
+            regex_depth = None;
+        }
+        match character {
+            '(' => {
+                depth += 1;
+                if regex_depth.is_none() {
+                    field_start = index + 1;
+                    type_field = true;
+                }
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if regex_depth.is_none() {
+                    field_start = index + 1;
+                    type_field = false;
+                }
+            }
+            ',' => {
+                if type_field
+                    && !in_regex
+                    && is_regex_rule_type(line.get(field_start..index)?.trim())
+                {
+                    regex_depth = Some(depth);
+                }
+                field_start = index + 1;
+                type_field = false;
+                if depth == 0 {
+                    fields.push(line.get(start..index)?);
+                    start = index + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    fields.push(line.get(start..)?);
+    Some(fields)
+}
+
+fn strip_raw_rule_comment(rule: &str) -> &str {
+    if rule
+        .split_once(',')
+        .is_some_and(|(kind, _)| is_regex_rule_type(kind.trim()))
+    {
+        return strip_regex_rule_comment(rule);
+    }
+    let Some(fields) = raw_rule_fields(rule) else {
+        return rule;
+    };
+    let rule_type = fields.first().map_or("", |field| field.trim());
+    let policy_index = usize::from(
+        !rule_type.eq_ignore_ascii_case("MATCH") && !rule_type.eq_ignore_ascii_case("FINAL"),
+    ) + 1;
+    if fields.get(policy_index).is_none() {
+        return rule;
+    }
+    let policy_start: usize = fields
+        .iter()
+        .take(policy_index)
+        .map(|field| field.len() + 1)
+        .sum();
+    let comment = rule.char_indices().find(|&(index, character)| {
+        character == '#'
+            && index >= policy_start
+            && rule
+                .get(..index)
+                .and_then(|prefix| prefix.chars().next_back())
+                .is_some_and(char::is_whitespace)
+    });
+    comment
+        .and_then(|(index, _)| rule.get(..index))
+        .unwrap_or(rule)
+        .trim_end()
+}
+
+fn strip_regex_rule_comment(rule: &str) -> &str {
+    let Some(first) = rule.find(',') else {
+        return rule;
+    };
+    let mut nesting = Vec::new();
+    let mut escaped = false;
+    let mut character_class = false;
+    let mut named_class = false;
+    let mut policy_start = None;
+    for (index, character) in rule.char_indices().filter(|(index, _)| *index > first) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            '[' if character_class
+                && rule
+                    .get(index + 1..)
+                    .is_some_and(|tail| tail.starts_with(':')) =>
+            {
+                named_class = true;
+            }
+            '[' => character_class = true,
+            ']' if named_class => named_class = false,
+            ']' => character_class = false,
+            _ if character_class => {}
+            '(' | '{' => nesting.push(character),
+            ')' | '}' => {
+                let _ = nesting.pop();
+            }
+            ',' if nesting.is_empty() => policy_start = Some(index + 1),
+            '#' if nesting.is_empty()
+                && rule
+                    .get(..index)
+                    .and_then(|prefix| prefix.chars().next_back())
+                    .is_some_and(char::is_whitespace)
+                && policy_start
+                    .and_then(|start| rule.get(start..index))
+                    .is_some_and(|policy| !policy.trim().is_empty()) =>
+            {
+                return rule.get(..index).unwrap_or(rule).trim_end();
+            }
+            _ => {}
+        }
+    }
+    rule.trim_end()
+}
+
+fn is_regex_rule_type(field: &str) -> bool {
+    field
+        .get(field.len().saturating_sub(6)..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("-REGEX"))
+        && field.starts_with(|character: char| character.is_ascii_alphabetic())
+        && field
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 /// Sanitize a rule filename and resolve its full path within the prism directory.
@@ -263,49 +557,52 @@ pub fn normalize_to_prism_yaml(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let source = detect_source(trimmed);
-
-    const BUILTIN_POLICIES: &[&str] = &["DIRECT", "REJECT", "PASS"];
-
-    // Performance optimization: Format normalized rule lines directly into a single
-    // pre-allocated String buffer to eliminate intermediate Vec<String> allocations and .join("\n").
-    let mut output = String::with_capacity(trimmed.len() + 32);
-    output.push_str("rules:\n  $append:\n");
-    let header_len = output.len();
-
-    if source == "surge" {
-        for line in trimmed.lines() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') {
-                continue;
-            }
-            output.push_str("  - ");
-            let processed = replace_policy_with_template(t, BUILTIN_POLICIES);
-            output.push_str(&processed);
-            output.push('\n');
-        }
-    } else {
-        for line in trimmed.lines() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') {
-                continue;
-            }
-            let processed = replace_policy_with_template(t, BUILTIN_POLICIES);
-            if processed.starts_with("- ") {
-                output.push_str("  ");
+    // Do not turn an incomplete physical quoted line into a different raw
+    // rule. Multiline quoted YAML rules need a separate import contract.
+    if trimmed.lines().any(|line| {
+        let trimmed_line = line.trim();
+        let item = clash_rule_item(trimmed_line);
+        item.starts_with(['\'', '"']) && serde_yaml::from_str::<String>(item).is_err()
+    }) {
+        return String::new();
+    }
+    // Decode complete Clash sequences before the line-oriented fallback so
+    // aliases and anchors carry their rule text into policy replacement.
+    if let Ok(serde_yaml::Value::Sequence(items)) = serde_yaml::from_str(trimmed) {
+        let Some(rows) = items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(|rule| replace_policy_with_template(rule, BUILTIN_POLICIES))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return String::new();
+        };
+        return serde_yaml::to_string(&serde_json::json!({"rules": {"$append": rows}}))
+            .unwrap_or_default();
+    }
+    let rows: Vec<String> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let item = clash_rule_item(line);
+            let quoted = item.starts_with(['\'', '"']);
+            let decoded = if quoted {
+                serde_yaml::from_str::<String>(item).unwrap_or_else(|_| item.to_owned())
             } else {
-                output.push_str("  - ");
-            }
-            output.push_str(&processed);
-            output.push('\n');
-        }
+                strip_raw_rule_comment(item).to_owned()
+            };
+            replace_policy_with_template(&decoded, BUILTIN_POLICIES)
+        })
+        .collect();
+    if rows.is_empty() {
+        return String::new();
     }
-
-    if output.len() == header_len {
-        output.push('\n');
-    }
-
-    output
+    // Rule text is data: YAML syntax such as ': ' and '#' inside a pattern
+    // must not turn an imported row into a mapping or truncate its value.
+    serde_yaml::to_string(&serde_json::json!({"rules": {"$append": rows}})).unwrap_or_default()
 }
 
 /// Replace the policy field in a rule line with {{proxy}} if it's not a built-in policy.
@@ -314,64 +611,45 @@ pub fn normalize_to_prism_yaml(raw: &str) -> String {
 /// Standard rules: "DOMAIN-SUFFIX,example.com,Proxy" → "DOMAIN-SUFFIX,example.com,{{proxy}}"
 /// MATCH/FINAL:   "MATCH,Proxy" → "MATCH,{{proxy}}"
 ///
-/// Performance optimization: Uses zero-allocation iterator slicing from splitn(4, ',')
-/// and direct String building instead of Vec<&str> heap allocations and array joining.
-fn replace_policy_with_template(rule: &str, builtin: &[&str]) -> String {
-    let mut iter = rule.splitn(4, ',');
-    let p0 = match iter.next() {
-        Some(p) => p,
-        None => return rule.to_owned(),
+/// Top-level fields keep logical conditions and regex payloads intact.
+pub(super) fn replace_policy_with_template(rule: &str, builtin: &[&str]) -> String {
+    let Some(fields) = raw_rule_fields(rule) else {
+        return rule.to_owned();
     };
-
-    let p0_trimmed = p0.trim();
-    let is_match_final =
-        p0_trimmed.eq_ignore_ascii_case("MATCH") || p0_trimmed.eq_ignore_ascii_case("FINAL");
-
-    let p1 = match iter.next() {
-        Some(p) => p,
-        None => return rule.to_owned(),
-    };
-
-    if is_match_final {
-        let policy = p1.trim();
-        if builtin.iter().any(|b| b.eq_ignore_ascii_case(policy)) {
-            return rule.to_owned();
-        }
-        let p2 = iter.next();
-        let p3 = iter.next();
-        let mut res = String::with_capacity(rule.len() + 8);
-        res.push_str(p0);
-        res.push_str(",{{proxy}}");
-        if let Some(rest2) = p2 {
-            res.push(',');
-            res.push_str(rest2);
-            if let Some(rest3) = p3 {
-                res.push(',');
-                res.push_str(rest3);
-            }
-        }
-        res
-    } else {
-        let p2 = match iter.next() {
-            Some(p) => p,
-            None => return rule.to_owned(),
-        };
-        let policy = p2.trim();
-        if builtin.iter().any(|b| b.eq_ignore_ascii_case(policy)) {
-            return rule.to_owned();
-        }
-        let p3 = iter.next();
-        let mut res = String::with_capacity(rule.len() + 8);
-        res.push_str(p0);
-        res.push(',');
-        res.push_str(p1);
-        res.push_str(",{{proxy}}");
-        if let Some(rest3) = p3 {
-            res.push(',');
-            res.push_str(rest3);
-        }
-        res
+    let rule_type = fields.first().map_or("", |field| field.trim());
+    if rule_type.eq_ignore_ascii_case("SUB-RULE") {
+        return rule.to_owned();
     }
+    let policy_index = usize::from(
+        !rule_type.eq_ignore_ascii_case("MATCH") && !rule_type.eq_ignore_ascii_case("FINAL"),
+    ) + 1;
+    let Some(policy) = fields.get(policy_index) else {
+        return rule.to_owned();
+    };
+    if builtin
+        .iter()
+        .any(|value| value.eq_ignore_ascii_case(policy.trim()))
+    {
+        return rule.to_owned();
+    }
+    fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            if index == policy_index {
+                "{{proxy}}"
+            } else {
+                *field
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn clash_rule_item(line: &str) -> &str {
+    line.strip_prefix('-')
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map_or(line, str::trim_start)
 }
 
 /// Read and parse a JSON file from the prism directory.
@@ -432,6 +710,158 @@ pub fn write_prism_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchored_clash_rows_are_resolved_before_policy_replacement() {
+        let normalized = normalize_to_prism_yaml(
+            "- &direct 'DOMAIN,example.com,DIRECT'\n- *direct\n- &proxy MATCH,Proxy\n- *proxy",
+        );
+        let document: serde_yaml::Value = serde_yaml::from_str(&normalized).unwrap();
+        let rows = document["rules"]["$append"].as_sequence().unwrap();
+        assert_eq!(rows[0], "DOMAIN,example.com,DIRECT");
+        assert_eq!(rows[1], rows[0]);
+        assert_eq!(rows[2], "MATCH,{{proxy}}");
+        assert_eq!(rows[3], rows[2]);
+        assert!(normalize_to_prism_yaml("- {rule: MATCH,DIRECT}").is_empty());
+    }
+
+    #[test]
+    fn quoted_clash_rows_are_decoded_before_policy_replacement() {
+        let normalized = normalize_to_prism_yaml(
+            "- 'DOMAIN,example.com,DIRECT'\n- \"MATCH,Proxy\"\nDOMAIN,raw.example,REJECT",
+        );
+        let document: serde_yaml::Value = serde_yaml::from_str(&normalized).unwrap();
+        assert_eq!(document["rules"]["$append"][0], "DOMAIN,example.com,DIRECT");
+        assert_eq!(document["rules"]["$append"][1], "MATCH,{{proxy}}");
+        assert_eq!(document["rules"]["$append"][2], "DOMAIN,raw.example,REJECT");
+        let spaced = normalize_to_prism_yaml("-  'MATCH,DIRECT'\n-\t\"MATCH,Proxy\"");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&spaced).unwrap();
+        assert_eq!(parsed["rules"]["$append"][0], "MATCH,DIRECT");
+        assert_eq!(parsed["rules"]["$append"][1], "MATCH,{{proxy}}");
+        let drop_and_proxy =
+            normalize_to_prism_yaml("- \"MATCH,REJECT-DROP\"\n- \"MATCH,NamedProxy\"");
+        let preserved: serde_yaml::Value = serde_yaml::from_str(&drop_and_proxy).unwrap();
+        assert_eq!(preserved["rules"]["$append"][0], "MATCH,REJECT-DROP");
+        assert_eq!(preserved["rules"]["$append"][1], "MATCH,{{proxy}}");
+    }
+
+    #[test]
+    fn multiline_quoted_imports_are_rejected_instead_of_publishing_quote_fragments() {
+        assert!(normalize_to_prism_yaml("'DOMAIN,a,DIRECT\nDOMAIN,b,REJECT'").is_empty());
+        assert!(normalize_to_prism_yaml("- \"DOMAIN,a,DIRECT\n  continued\"").is_empty());
+    }
+
+    #[test]
+    fn imported_raw_comments_do_not_become_rule_options() {
+        let normalized = normalize_to_prism_yaml(concat!(
+            "IP-CIDR,192.0.2.0/24,DIRECT,no-resolve # local route\n",
+            "DOMAIN,foo#bar,DIRECT\n",
+            "'DOMAIN,foo # literal,DIRECT'\n",
+            "DOMAIN-REGEX,^(?: [ab])?example[.]com$,DIRECT # regex\n",
+            "DOMAIN-REGEX,^(?:[ #])?example[.]com$,DIRECT\n",
+            "DOMAIN-REGEX,^a{1,3}$,DIRECT # match a, then stop\n",
+        ));
+        let document: serde_yaml::Value = serde_yaml::from_str(&normalized).unwrap();
+        let rows = &document["rules"]["$append"];
+        assert_eq!(rows[0], "IP-CIDR,192.0.2.0/24,DIRECT,no-resolve");
+        assert_eq!(rows[1], "DOMAIN,foo#bar,DIRECT");
+        assert_eq!(rows[2], "DOMAIN,foo # literal,DIRECT");
+        assert_eq!(rows[3], "DOMAIN-REGEX,^(?: [ab])?example[.]com$,DIRECT");
+        assert_eq!(rows[4], "DOMAIN-REGEX,^(?:[ #])?example[.]com$,DIRECT");
+        assert_eq!(rows[5], "DOMAIN-REGEX,^a{1,3}$,DIRECT");
+    }
+
+    #[test]
+    fn compound_imports_replace_only_the_outer_policy() {
+        let raw = concat!(
+            "AND,((DOMAIN,baidu.com),(NETWORK,UDP)),DIRECT # outer: comment\n",
+            "AND,((DOMAIN-REGEX,^(?:[ #])?a$),(NETWORK,UDP)),Proxy,no-resolve\n",
+            "RULE-SET,work-REGEX,Team[,no-resolve\n",
+            "PROCESS-NAME,agent(.exe,OldProxy\n",
+            "SUB-RULE,(NETWORK,tcp),rule1\n",
+            "DOMAIN-REGEX,^a{1,3}$,DIRECT\n",
+            "DOMAIN-REGEX,^a{1,3}$,Proxy\n",
+        );
+        let document: serde_yaml::Value =
+            serde_yaml::from_str(&normalize_to_prism_yaml(raw)).unwrap();
+        let rows = &document["rules"]["$append"];
+        assert_eq!(rows[0], "AND,((DOMAIN,baidu.com),(NETWORK,UDP)),DIRECT");
+        assert_eq!(
+            rows[1],
+            "AND,((DOMAIN-REGEX,^(?:[ #])?a$),(NETWORK,UDP)),{{proxy}},no-resolve"
+        );
+        assert_eq!(rows[2], "RULE-SET,work-REGEX,{{proxy}},no-resolve");
+        assert_eq!(rows[3], "PROCESS-NAME,agent(.exe,{{proxy}}");
+        assert_eq!(rows[4], "SUB-RULE,(NETWORK,tcp),rule1");
+        assert_eq!(rows[5], "DOMAIN-REGEX,^a{1,3}$,DIRECT");
+        assert_eq!(rows[6], "DOMAIN-REGEX,^a{1,3}$,{{proxy}}");
+        assert_eq!(
+            replace_policy_with_template(
+                "AND,((DOMAIN-REGEX,[[:^alpha:]()#]),(NETWORK,tcp)),Proxy",
+                BUILTIN_POLICIES,
+            ),
+            "AND,((DOMAIN-REGEX,[[:^alpha:]()#]),(NETWORK,tcp)),{{proxy}}"
+        );
+    }
+
+    #[test]
+    fn raw_rule_count_ignores_inline_comments_and_preserves_lines() {
+        assert_eq!(
+            count_rules("MATCH,DIRECT # reason: local\nDOMAIN,b.example,DIRECT"),
+            2
+        );
+        assert_eq!(count_rules("DOMAIN ,example.com,DIRECT"), 1);
+        assert_eq!(
+            raw_rule_fields("RULE-SET,work-REGEX,Team[,no-resolve").unwrap(),
+            ["RULE-SET", "work-REGEX", "Team[", "no-resolve"]
+        );
+        assert_eq!(
+            count_rules("DOMAIN-REGEX,^(?: [ab])?example[.]com$,DIRECT"),
+            1
+        );
+        assert_eq!(count_rules(r"DOMAIN-REGEX,^(?: foo\()$,DIRECT"), 1);
+        assert_eq!(count_rules("DOMAIN-REGEX,^(?: foo[(])$,DIRECT"), 1);
+        assert_eq!(
+            count_rules(r"AND,((DOMAIN-REGEX,^(?: foo\()$),(NETWORK,UDP)),REJECT"),
+            1
+        );
+        assert_eq!(count_rules("PROCESS-NAME,[app,DIRECT"), 1);
+        assert_eq!(count_rules("DOMAIN,a,DIRECT: value"), 0);
+        assert_eq!(
+            count_rules("rules: ['MATCH,DIRECT']\nDOMAIN,a,DIRECT: value"),
+            1
+        );
+        assert_eq!(count_rules("|\n  - MATCH,DIRECT\n"), 1);
+        assert_eq!(count_rules("notes # one,two"), 0);
+        assert_eq!(count_rules("# one,two"), 0);
+        assert_eq!(count_rules("MATCH,DIRECT # one,two"), 1);
+        assert_eq!(count_rules("'DOMAIN,foo#bar,DIRECT'"), 1);
+        assert_eq!(count_rules("'DOMAIN,a,DIRECT\nDOMAIN,b,REJECT'"), 2);
+        assert_eq!(count_rules("DOMAIN,a.com,DIRECT\nDOMAIN,b.com,REJECT\n"), 2);
+    }
+
+    #[test]
+    fn rule_count_matches_flow_and_structured_editor_counts() {
+        assert_eq!(count_rules("- MATCH,DIRECT\n- 'DOMAIN,a.com,Proxy'"), 0);
+        assert_eq!(count_rules("match,DIRECT # note: local"), 1);
+        assert_eq!(count_rules("- match,DIRECT"), 0);
+        assert_eq!(count_rules("- metadata: ['MATCH,DIRECT']"), 0);
+        assert_eq!(
+            count_rules("rules: {$prepend: ['DOMAIN,a.com,DIRECT'], $append: []}"),
+            1
+        );
+        assert_eq!(
+            count_rules(concat!(
+                "rules:\n",
+                "  $prepend: ['DOMAIN,a.com,DIRECT']\n",
+                "  $append: [{type: DOMAIN, value: b.com, policy: DIRECT}]\n",
+                "  $override: ['MATCH,REJECT']\n",
+            )),
+            3
+        );
+        assert_eq!(count_rules("rules: [{type: MATCH, policy: DIRECT}]"), 1);
+        assert_eq!(count_rules("metadata: ['not,a,rule']"), 0);
+    }
 
     #[test]
     fn test_validate_plugin_id_ok() {
