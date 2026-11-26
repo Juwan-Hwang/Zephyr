@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect } from 'vitest';
 import {
-    parseRuleLine, buildRuleLine, looksLikeFullRule, normalizeFullRule, loadPolicyNames, ruleTypeLabel, dropdownHtml,
+    parseRuleLine, buildRuleLine, looksLikeFullRule, normalizeFullRule, loadPolicyNames, ruleTypeLabel, dropdownHtml, stripRuleComment,
 } from './rule-form.js';
 
 describe('rule-form helpers', () => {
@@ -54,5 +54,70 @@ describe('rule-form helpers', () => {
         const parsed = parseRuleLine('AND,((DOMAIN,a),(NETWORK,UDP)),REJECT');
         expect(parsed).toMatchObject({ type: 'AND', value: '((DOMAIN,a),(NETWORK,UDP))', policy: 'REJECT' });
         expect(buildRuleLine(parsed.type, parsed.value, 'DIRECT', parsed.extra)).toBe('AND,((DOMAIN,a),(NETWORK,UDP)),DIRECT');
+    });
+
+    it('keeps SUB-RULE conditions intact when changing the destination', () => {
+        const parsed = parseRuleLine('SUB-RULE,(NETWORK,tcp),work');
+        expect(parsed).toEqual({ type: 'SUB-RULE', value: '(NETWORK,tcp)', policy: 'work', extra: [] });
+        expect(buildRuleLine(parsed.type, parsed.value, 'other')).toBe('SUB-RULE,(NETWORK,tcp),other');
+    });
+
+    it.each([
+        String.raw`^(?: foo\()$`,
+        String.raw`^(?: foo\))$`,
+        '^(?: foo[(])$',
+        '^(?: foo[()])$',
+        '^(?: foo[(,])$',
+        '^[[:alpha:](]+$',
+        '^[[:^alpha:](,]+$',
+        String.raw`^(?: foo[\](])$`,
+    ])('preserves regex delimiters while locating the policy: %s', (value) => {
+        const raw = `DOMAIN-REGEX,${value},DIRECT`;
+        const parsed = parseRuleLine(raw);
+        expect(parsed).toEqual({ type: 'DOMAIN-REGEX', value, policy: 'DIRECT', extra: [] });
+        expect(buildRuleLine(parsed.type, parsed.value, parsed.policy, parsed.extra)).toBe(raw);
+        const condition = `((DOMAIN-REGEX,${value}),(NETWORK,UDP))`;
+        expect(parseRuleLine(`AND,${condition},REJECT`))
+            .toEqual({ type: 'AND', value: condition, policy: 'REJECT', extra: [] });
+    });
+
+    it('does not interpret ordinary process names as regex character classes', () => {
+        expect(parseRuleLine('PROCESS-NAME,[app,DIRECT'))
+            .toEqual({ type: 'PROCESS-NAME', value: '[app', policy: 'DIRECT', extra: [] });
+        const condition = String.raw`((PROCESS-NAME,[app),(DOMAIN-REGEX,^(?: foo\()$))`;
+        expect(parseRuleLine(`AND,${condition},REJECT`))
+            .toEqual({ type: 'AND', value: condition, policy: 'REJECT', extra: [] });
+        const literal = parseRuleLine('PROCESS-NAME,agent(.exe,OldProxy');
+        expect(literal).toEqual({ type: 'PROCESS-NAME', value: 'agent(.exe', policy: 'OldProxy', extra: [] });
+        expect(buildRuleLine(literal.type, literal.value, 'NewProxy')).toBe('PROCESS-NAME,agent(.exe,NewProxy');
+    });
+
+    it.each(['DIRECT', 'Work'])('keeps quantifier commas in standalone regex payloads with %s policy', (policy) => {
+        const raw = `DOMAIN-REGEX,^a{1,3}$,${policy}`;
+        expect(parseRuleLine(raw)).toEqual({ type: 'DOMAIN-REGEX', value: '^a{1,3}$', policy, extra: [] });
+    });
+
+    it.each(['^curl$', '^a{1,3}$', '^curl #local$', '^(?:curl #local)$', '^[ #]{1,3}$'])('strips an unambiguous comment after a standalone regex policy: %s', (value) => {
+        const rule = `PROCESS-NAME-REGEX,${value},DIRECT`;
+        expect(stripRuleComment(`${rule} # note`)).toBe(rule);
+        expect(parseRuleLine(stripRuleComment(`${rule} # note`)))
+            .toEqual({ type: 'PROCESS-NAME-REGEX', value, policy: 'DIRECT', extra: [] });
+    });
+
+    it('preserves saved regex payloads with a comma and literal hash', () => {
+        const rule = 'PROCESS-NAME-REGEX,^curl,work #tag$,DIRECT';
+        expect(parseRuleLine(rule)).toEqual({ type: 'PROCESS-NAME-REGEX', value: '^curl,work #tag$', policy: 'DIRECT', extra: [] });
+        expect(() => stripRuleComment(rule)).toThrow('explicit quoted YAML');
+        expect(() => stripRuleComment('PROCESS-NAME-REGEX,^curl$,DIRECT # note, more')).toThrow('explicit quoted YAML');
+    });
+
+    it('does not enter regex mode for a provider or policy field', () => {
+        const raw = 'RULE-SET,work-REGEX,Team[,no-resolve';
+        const parsed = parseRuleLine(raw);
+        expect(parsed).toEqual({ type: 'RULE-SET', value: 'work-REGEX', policy: 'Team[', extra: ['no-resolve'] });
+        expect(buildRuleLine(parsed.type, parsed.value, 'DIRECT', parsed.extra)).toBe('RULE-SET,work-REGEX,DIRECT,no-resolve');
+        const condition = '((RULE-SET,work-REGEX),(PROCESS-NAME,[app))';
+        expect(parseRuleLine(`AND,${condition},Team[,no-resolve`))
+            .toEqual({ type: 'AND', value: condition, policy: 'Team[', extra: ['no-resolve'] });
     });
 });

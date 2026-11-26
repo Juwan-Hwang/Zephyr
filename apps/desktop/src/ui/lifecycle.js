@@ -18,6 +18,35 @@ import { t } from '../i18n.js';
 import { activeProfile, noteActiveProfile } from './active-profile.js';
 import { knownSelection, hasKnownSelections, knownSelectionRevision, knownSelectionChangedSince } from './known-selection.js';
 
+let recoverySequence = 0;
+/** @type {{ sequence: number, instance: number, core: number, rules: number }|null} */
+let pendingDnsAutoTestRecovery = null;
+
+/** A later confirmed DNS write may finish a previously failed restoration. */
+export async function retryPendingAutoTestAfterDnsRecovery() {
+  const pending = pendingDnsAutoTestRecovery;
+  if (!pending) return;
+  const [{ currentRulesVersion }, { startSmartAutoTest }] = await Promise.all([
+    import('./events.js'), import('./proxies.js'),
+  ]);
+  const current = () => pendingDnsAutoTestRecovery === pending && recoverySequence === pending.sequence
+    && coreReplacements() === pending.core && currentRulesVersion().revision === pending.rules;
+  if (!current()) {
+    if (pendingDnsAutoTestRecovery === pending) pendingDnsAutoTestRecovery = null;
+    return;
+  }
+  const before = await invoke(COMMANDS.SPEED_TEST_READY_GENERATION).catch(() => null);
+  if (!Number.isSafeInteger(before) || !current()) return;
+  const [ready, instance] = await Promise.all([
+    invoke(COMMANDS.RUNTIME_DNS_READY).catch(() => false),
+    invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => null),
+  ]);
+  const after = await invoke(COMMANDS.SPEED_TEST_READY_GENERATION).catch(() => null);
+  if (!current() || before !== after || ready !== true || instance !== pending.instance) return;
+  pendingDnsAutoTestRecovery = null;
+  startSmartAutoTest({ confirmedRuntime: true });
+}
+
 /**
  * Save the active profile. Resolves to the error instead of throwing it.
  * @param {string} configName
@@ -252,47 +281,32 @@ export async function switchToConfig(configName, customArgs = []) {
 /**
  * Recovery step 1. Each step logs its own failure and returns how many
  * failures to count; none throws.
- * @returns {Promise<number>}
+ * @returns {Promise<{ failed: number, confirmed: boolean, uncertain: boolean, rejected: boolean }>}
  */
 async function rebuildPrismStep() {
   try {
     const { rebuild } = await import('./prism.js');
-    const result = await rebuild();
-    // Rewritten config the core refused: the patches are saved but not running.
-    if (result?.hot_reload_success === false) {
-      apiLogger.warn('[postRestartRecovery] prism.rebuild: the core rejected the reload');
-      return 1;
+    const result = await rebuild(undefined, { withOverrides: true });
+    // Rules may depend on groups created by scripts. Validate and reload the
+    // complete candidate once, then restore the selection only if accepted.
+    const confirmed = (result?.status?.hot_reload_success ?? result?.hot_reload_success) === true;
+    if (!confirmed) {
+      apiLogger.warn('[postRestartRecovery] combined rebuild was not confirmed');
     }
-    return 0;
+    const uncertain = result?.hot_reload_uncertain === true;
+    // Explicit refusal leaves the restarted base running. Its live groups
+    // can still accept the saved selection; a stopped or unknown result cannot.
+    const rejected = result?.hot_reload_success === false && result?.hot_reload_uncertain === false
+      && typeof result?.hot_reload_error === 'string';
+    return { failed: confirmed ? 0 : 1, confirmed, uncertain, rejected };
   } catch (e) {
     apiLogger.warn('[postRestartRecovery] prism.rebuild failed:', e);
-    return 1;
+    return { failed: 1, confirmed: false, uncertain: false, rejected: /^(?:Error: )?BASE_RUNTIME_CONFIRMED:/.test(String(e)) };
   }
 }
 
 /**
- * Recovery step 2: counts each override script that failed.
- * @returns {Promise<number>}
- */
-async function reapplyOverridesStep() {
-  try {
-    const { overrideApplyAll } = await import('./prism.js');
-    const logs = await overrideApplyAll();
-    const overrideLogs = Array.isArray(logs) ? logs : [];
-    const successCount = overrideLogs.filter(l => l?.success).length;
-    const failCount = overrideLogs.filter(l => !l?.success).length;
-    if (overrideLogs.length > 0) {
-      apiLogger.info(`[postRestartRecovery] override_apply_all: ${successCount} succeeded, ${failCount} failed`);
-    }
-    return failCount;
-  } catch (e) {
-    apiLogger.warn('[postRestartRecovery] override_apply_all failed:', e);
-    return 1;
-  }
-}
-
-/**
- * Recovery step 3. The core is waited for once: one that is not ready
+ * Recovery step 2. The core is waited for once: one that is not ready
  * counts as one failure, and the selection restore (which needs it) is
  * skipped rather than waiting all over again.
  * @param {string} configName
@@ -349,47 +363,46 @@ export function restartedProfile(coreResult, requested) {
 }
 
 /**
- * Post-restart recovery: rebuild prism patches, reapply all override scripts,
+ * Post-restart recovery: rebuild prism patches with all override scripts,
  * restore the last proxy selection, and refresh the proxy UI.
  *
  * Must be called after every `restartCore()` invocation — `restartCore`
  * rewrites `run_config.yaml` from the raw profile, so all previously-applied
  * overrides (JS proxy-groups, Prism YAML patches, etc.) are lost.
  *
- * Each step's failure is logged and the remaining steps still run.
+ * An unknown or thrown rebuild skips selection restoration; frontend refresh still runs.
  *
  * @param {string} configName - The active profile name (used for restoreProxySelection).
- * @returns {Promise<{ failed: number }>} How many steps did not complete,
- *   counting each override script that failed to apply.
+ * @returns {Promise<{ failed: number }>} How many recovery steps did not complete.
  */
 export async function postRestartRecovery(configName) {
+  const sequence = ++recoverySequence;
+  pendingDnsAutoTestRecovery = null;
+  const coreAtRecovery = coreReplacements();
+  const recoveryInstance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => null);
   let failed = 0;
   invalidateRunConfigCache();
 
-  // 1. Rebuild prism patches (__when__.profile conditions need re-evaluation)
-  failed += await rebuildPrismStep();
+  // 1. Rebuild profile-dependent rules and their enabled scripts together.
+  const rebuilt = await rebuildPrismStep();
+  failed += rebuilt.failed;
 
-  // 2. Re-apply all enabled override scripts
-  //    JS overrides may modify proxy-groups; without re-execution, rules
-  //    referencing those groups will fail.
-  failed += await reapplyOverridesStep();
-
-  // 3. Restore last proxy selection for this profile
+  // 2. Restore last proxy selection for this profile
   //    Re-invalidate run_config cache — the concurrent CORE_RESTARTED
   //    → renderProxies() handler may have repopulated it with pre-override
   //    data (GH#603 race condition).
   invalidateRunConfigCache();
-  failed += await restoreSelectionStep(configName);
+  if (rebuilt.confirmed || rebuilt.rejected) failed += await restoreSelectionStep(configName);
 
-  // 4. Refresh frontend proxy display (overrides may have modified proxy-groups)
+  // 3. Refresh frontend proxy display (overrides may have modified proxy-groups)
   //    Cache invalidations happen AFTER overrides are applied and BEFORE rendering.
   //    The earlier invalidation at the top of this function may have been
   //    repopulated by the CORE_RESTARTED → renderProxies() handler, which runs
   //    concurrently and can re-fill run_config/proxies caches with pre-override
   //    data (race condition — see GH#603).
   try {
-    const { Bus, Events } = await import('./events.js');
-    const { startSmartAutoTest, syncCoreConfig } = await import('./proxies.js');
+    const { Bus, Events, currentRulesVersion } = await import('./events.js');
+    const { startSmartAutoTest, stopSmartAutoTest, syncCoreConfig } = await import('./proxies.js');
     // Re-invalidate all caches after overrides applied, before rendering.
     // This clears any stale data repopulated by the CORE_RESTARTED render cycle.
     // Rendering is handled by the CONFIG_UPDATED event below — no need for
@@ -398,26 +411,50 @@ export async function postRestartRecovery(configName) {
     invalidateConfigCache();
     invalidateRunConfigCache();
     try {
-      await syncCoreConfig();
+      await syncCoreConfig(undefined, { owningNetworkChange: true });
     } catch (e) {
       apiLogger.warn('[postRestartRecovery] syncing the core config failed:', e);
       failed += 1;
     }
-    // reloaded: the running config was replaced (DNS rewrite re-applies).
-    // Emitted even when the sync above failed: the reload happened anyway.
+    // The restart replaced the running config even if a combined candidate
+    // was refused. An unanswered reload is unknown and must not start a DNS write.
     // Handlers hand back the work that restores the config (the DNS
     // rewrite); recovery, and the page hold around it, wait for it. Work
     // that resolves to false, or rejects, could not be restored.
     /** @type {Promise<unknown>[]} */
     const restoring = [];
-    Bus.emit(Events.CONFIG_UPDATED, { reloaded: true, waitFor: (/** @type {Promise<unknown>} */ p) => { restoring.push(p); } });
+    Bus.emit(Events.CONFIG_UPDATED, {
+      reloaded: rebuilt.confirmed || rebuilt.rejected,
+      ...(rebuilt.uncertain ? { restoreRuntime: true } : {}),
+      deferAutoTest: true,
+      waitFor: (/** @type {Promise<unknown>} */ p) => { restoring.push(p); },
+    });
+    const recoveryRules = currentRulesVersion().revision;
+    let runtimeRestored = rebuilt.confirmed || rebuilt.rejected;
     for (const r of await Promise.allSettled(restoring)) {
       if (r.status === 'rejected' || r.value === false) {
         apiLogger.warn('[postRestartRecovery] restoring the config after the reload failed', r.status === 'rejected' ? r.reason : '');
         failed += 1;
+        runtimeRestored = false;
       }
     }
-    startSmartAutoTest();
+    const stillOwnsRecovery = () => sequence === recoverySequence
+      && coreReplacements() === coreAtRecovery && currentRulesVersion().revision === recoveryRules;
+    if (!stillOwnsRecovery() || !Number.isSafeInteger(recoveryInstance)) return { failed };
+    const candidate = !runtimeRestored && (rebuilt.confirmed || rebuilt.rejected)
+      ? { sequence, instance: Number(recoveryInstance), core: coreAtRecovery, rules: recoveryRules } : null;
+    // A successful DNS retry can arrive during the final identity read.
+    // Expose its proof now; the retry independently checks native readiness.
+    if (candidate) pendingDnsAutoTestRecovery = candidate;
+    const instance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => null);
+    if (!stillOwnsRecovery() || instance !== recoveryInstance) {
+      if (candidate && pendingDnsAutoTestRecovery === candidate
+        && (!stillOwnsRecovery() || Number.isSafeInteger(instance))) pendingDnsAutoTestRecovery = null;
+      return { failed };
+    }
+    if (candidate && pendingDnsAutoTestRecovery !== candidate) return { failed };
+    if (runtimeRestored) startSmartAutoTest({ confirmedRuntime: true });
+    else stopSmartAutoTest();
   } catch (e) {
     apiLogger.warn('[postRestartRecovery] refresh proxies failed:', e);
     failed += 1;

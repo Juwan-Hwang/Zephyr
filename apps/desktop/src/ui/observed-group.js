@@ -11,8 +11,8 @@
  */
 
 import { getConnections, isCoreReachable } from '../api.js';
-import { getProxiesCached } from './cache.js';
-import { isWritableGroupType, isNonProxyExit } from './proxy-groups.js';
+import { getProxiesCached, invalidateProxiesCache } from './cache.js';
+import { isWritableGroupType, isNonProxyExit, observationMatchesSelection } from './proxy-groups.js';
 import { appStore } from './state.js';
 import { observedGroupLogger } from '../utils/logger.js';
 import { Bus, Events } from './events.js';
@@ -36,14 +36,19 @@ let _timer = null;
 let _polling = false;
 let _active = false;
 let _consecutiveCount = 0;
+let _observationGeneration = 0;
 /** @type {string|null} */
 let _lastCandidate = null;
-/** @type {Record<string, any> | null} Module-level cache for static proxy group structures */
-let _staticProxiesCache = null;
 
 // Invalidate cache on config/core changes
-Bus.on(Events.CONFIG_UPDATED, () => { _staticProxiesCache = null; });
-Bus.on(Events.CORE_RESTARTED, () => { _staticProxiesCache = null; });
+Bus.on(Events.CONFIG_UPDATED, (/** @type {any} */ data) => {
+    if (data?.reloaded || data?.restoreRuntime) invalidateProxiesCache();
+    resetObservedGroup();
+});
+Bus.on(Events.CORE_RESTARTED, resetObservedGroup);
+Bus.on(Events.DIAGNOSTICS_INVALIDATED, resetObservedGroup);
+Bus.on(Events.PROXY_SELECTED, resetObservedGroup);
+appStore.subscribe('uiGroupName', resetObservedGroup);
 
 /**
  * The first visible writable group on a connection's chain (exit first), skipping DIRECT-style
@@ -123,7 +128,7 @@ export function computeObservedGroup(connections, proxiesData) {
         }
         proxied++;
 
-        if (chainName) {
+        if (chainName && observationMatchesSelection(proxiesData, chainName, exit)) {
             freq[chainName] = (freq[chainName] || 0) + 1;
 
             // Track node frequency per group
@@ -180,6 +185,7 @@ export function stopObservedGroupWatcher() {
  * Reset consecutive counter (e.g., on profile/config change).
  */
 export function resetObservedGroup() {
+    _observationGeneration++;
     _consecutiveCount = 0;
     _lastCandidate = null;
     if (appStore.get('observedGroupName')) {
@@ -204,11 +210,15 @@ function _scheduleNext() {
 async function _poll() {
     if (_polling) return;
     _polling = true;
+    const generation = _observationGeneration;
     try {
         const [connData, proxiesData] = await Promise.all([
             getConnections(),
-            _getProxiesData(),
+            // Group membership is stable, but selector `now` is not. Reuse
+            // only the ordinary short-lived cache when filtering old flows.
+            getProxiesCached(),
         ]);
+        if (generation !== _observationGeneration) return;
 
         const connections = connData?.connections || connData || [];
         /** @type {Record<string, any>} */
@@ -252,6 +262,7 @@ async function _poll() {
             }
         }
     } catch (err) {
+        if (generation !== _observationGeneration) return;
         observedGroupLogger.debug('Observed group poll failed:', err);
         if (appStore.get('observedGroupName')) {
             appStore.set('observedGroupName', null);
@@ -264,14 +275,3 @@ async function _poll() {
     }
 }
 
-async function _getProxiesData() {
-    if (_staticProxiesCache) return _staticProxiesCache;
-    try {
-        // Cache proxy data at module level to avoid redundant API calls during 2s polling
-        // Proxy group structures are static and only change on config/core updates
-        _staticProxiesCache = await getProxiesCached();
-        return _staticProxiesCache;
-    } catch {
-        return null;
-    }
-}

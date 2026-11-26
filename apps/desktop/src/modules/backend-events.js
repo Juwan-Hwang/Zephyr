@@ -7,7 +7,8 @@
 //  Fatal/Error events trigger immediate Toast notifications.
 // ═══════════════════════════════════════════════════════════════════════════════
 
-import { listen } from '../api.js';
+import { listen, clearProviderCache, isIpcAvailable, runtimeDnsReady, speedTestReadyGeneration } from '../api.js';
+import { Bus, Events } from '../ui/events.js';
 import { showNotification } from '../ui/notifications.js';
 import { createLogger } from '../utils/logger.js';
 
@@ -26,6 +27,192 @@ let _prismEventUnlisten = null;
 
 /** @type {(() => Promise<void>) | null} */
 let _backendEventUnlisten = null;
+/** @type {(() => Promise<void>) | null} */
+let _diagnosticsUnlisten = null;
+let _diagnosticsEpoch = 0;
+let _diagnosticsEvents = 0;
+let _diagnosticsNotifications = 0;
+let _diagnosticsRegistrationFailed = false;
+/** @type {ReturnType<typeof setTimeout> | null} */
+let _diagnosticsRetry = null;
+/** @type {Promise<void> | null} */
+let _diagnosticsRegistration = null;
+const DIAGNOSTICS_REGISTRATION_TIMEOUT_MS = 5000;
+/** @type {ReturnType<typeof setTimeout> | null} */
+let _dnsReadinessRetry = null;
+/** @type {(() => void)|null} */
+let _stopDiagnosticsFallback = null;
+
+/** Poll only while the one bridge registration remains unresolved.
+ * @param {number} epoch @returns {() => void}
+ */
+function startDiagnosticsFallback(epoch) {
+    let stopped = false;
+    /** @type {ReturnType<typeof setTimeout>|null} */
+    let timer = null;
+    /** @type {number|null|undefined} */
+    let previousGeneration;
+    /** @type {boolean|null|undefined} */
+    let previousReady;
+    const current = () => !stopped && epoch === _diagnosticsEpoch;
+    const poll = async () => {
+        if (!current()) return;
+        const notifications = _diagnosticsNotifications;
+        const before = await speedTestReadyGeneration().catch(() => null);
+        if (!current()) return;
+        const ready = await runtimeDnsReady().catch(() => null);
+        if (!current()) return;
+        const after = await speedTestReadyGeneration().catch(() => null);
+        if (!current()) return;
+        if (previousGeneration !== after) {
+            previousGeneration = after;
+            clearProviderCache();
+            Bus.emit(Events.DIAGNOSTICS_INVALIDATED);
+        }
+        const stable = Number.isSafeInteger(before) && before === after && notifications === _diagnosticsNotifications;
+        const observedReady = stable && typeof ready === 'boolean' ? ready : null;
+        // A generation change alone cannot distinguish a reload from our DNS
+        // overlay write. Do not turn a stable-ready poll into a write loop.
+        if (typeof observedReady === 'boolean' && previousReady !== observedReady) Bus.emit(Events.DNS_RECONCILE, { ready: observedReady });
+        previousReady = observedReady;
+        if (current()) timer = setTimeout(() => { timer = null; void poll(); }, 3000);
+    };
+    void poll();
+    return () => { stopped = true; if (timer !== null) clearTimeout(timer); timer = null; };
+}
+
+/** Keep one catch-up pending until the bridge can report runtime readiness.
+ * @param {number} epoch @param {number} events
+ */
+function scheduleDnsReadinessRetry(epoch, events) {
+    if (_dnsReadinessRetry !== null || epoch !== _diagnosticsEpoch || events !== _diagnosticsEvents) return;
+    _dnsReadinessRetry = setTimeout(async () => {
+        _dnsReadinessRetry = null;
+        if (epoch !== _diagnosticsEpoch || events !== _diagnosticsEvents) return;
+        const notifications = _diagnosticsNotifications;
+        const ready = await runtimeDnsReady().catch(() => null);
+        if (epoch !== _diagnosticsEpoch || events !== _diagnosticsEvents) return;
+        if (notifications !== _diagnosticsNotifications || typeof ready !== 'boolean') {
+            scheduleDnsReadinessRetry(epoch, events);
+            return;
+        }
+        Bus.emit(Events.DNS_RECONCILE, { ready });
+    }, 3000);
+}
+
+function ensureDiagnosticsListener() {
+    if (!isIpcAvailable()) return null;
+    if (_diagnosticsUnlisten !== null || _diagnosticsRegistration !== null) return _diagnosticsRegistration;
+    if (_diagnosticsRetry !== null) clearTimeout(_diagnosticsRetry);
+    _diagnosticsRetry = null;
+    const epoch = _diagnosticsEpoch;
+    const notificationsAtRegistration = _diagnosticsNotifications;
+    /** @type {Map<number, number>} Proven selection-preserving transition ranges observed during registration. */
+    const preservedTransitions = new Map();
+    let catchingUp = true;
+    const generationBeforeRegistration = speedTestReadyGeneration().catch(() => null);
+    const attempt = (async () => {
+        const registration = listen('diagnostics-invalidated', (event) => {
+            if (epoch !== _diagnosticsEpoch) return;
+            _diagnosticsNotifications++;
+            if (event?.payload?.restoreRuntime === true || event?.payload?.reloadUnconfirmed === true) _diagnosticsEvents++;
+            if (event?.payload?.selectionsPreserved === true
+                && event?.payload?.restoreRuntime !== true && event?.payload?.reloadUnconfirmed !== true) {
+                const previous = event.payload.previousGeneration;
+                const generation = event.payload.generation;
+                if (catchingUp && Number.isSafeInteger(previous) && Number.isSafeInteger(generation) && generation > previous) {
+                    preservedTransitions.set(previous, generation);
+                }
+                clearProviderCache({ selectionsPreserved: true });
+            } else { preservedTransitions.clear(); clearProviderCache(); }
+            Bus.emit(Events.DIAGNOSTICS_INVALIDATED, event?.payload);
+            // Only confirmed background config replacement requests DNS
+            // restoration. The DNS overlay's own invalidation must not loop.
+            if (event?.payload?.restoreRuntime === true) Bus.emit(Events.CONFIG_UPDATED, { reloaded: true });
+            else if (event?.payload?.reloadUnconfirmed === true) Bus.emit(Events.CONFIG_UPDATED, { reloaded: false, restoreRuntime: true });
+        });
+        /** @type {ReturnType<typeof setTimeout> | undefined} */
+        let timer;
+        let registrationSettled = false;
+        const stopFallback = () => {
+            registrationSettled = true;
+            _stopDiagnosticsFallback?.();
+            _stopDiagnosticsFallback = null;
+        };
+        try {
+            // The bridge cannot cancel a pending registration. Warn once but
+            // keep its slot until it settles, rather than leaking callbacks on retries.
+            timer = setTimeout(() => {
+                if (epoch !== _diagnosticsEpoch || registrationSettled) return;
+                logger.warn('Diagnostic listener registration is still pending');
+                _stopDiagnosticsFallback = startDiagnosticsFallback(epoch);
+            }, DIAGNOSTICS_REGISTRATION_TIMEOUT_MS);
+            const unlisten = await registration;
+            clearTimeout(timer);
+            if (epoch === _diagnosticsEpoch) stopFallback();
+            if (epoch !== _diagnosticsEpoch) { await unlisten?.(); return; }
+            _diagnosticsUnlisten = unlisten;
+            // Reload notifications may have been emitted before registration
+            // completed, including a successful first attempt.
+            const [before, after] = await Promise.all([generationBeforeRegistration, speedTestReadyGeneration().catch(() => null)]);
+            if (epoch !== _diagnosticsEpoch) return;
+            let covered = before;
+            while (covered !== null && preservedTransitions.has(covered)) covered = preservedTransitions.get(covered) ?? null;
+            catchingUp = false;
+            preservedTransitions.clear();
+            const unchanged = !_diagnosticsRegistrationFailed && before !== null && before === after
+                && notificationsAtRegistration === _diagnosticsNotifications;
+            if (unchanged) {
+                // No missed transition: preserve an active latency/download pass.
+            } else if (!_diagnosticsRegistrationFailed && before !== null && covered === after) {
+                clearProviderCache({ selectionsPreserved: true });
+                Bus.emit(Events.DIAGNOSTICS_INVALIDATED, { rulesChanged: false, selectionsPreserved: true });
+            } else {
+                clearProviderCache();
+                Bus.emit(Events.DIAGNOSTICS_INVALIDATED);
+            }
+            const eventsBeforeRead = _diagnosticsEvents;
+            let notificationsBeforeRead = _diagnosticsNotifications;
+            let ready = await runtimeDnsReady().catch(() => null);
+            if (epoch === _diagnosticsEpoch && eventsBeforeRead === _diagnosticsEvents
+                && notificationsBeforeRead !== _diagnosticsNotifications) {
+                notificationsBeforeRead = _diagnosticsNotifications;
+                ready = await runtimeDnsReady().catch(() => null);
+                if (notificationsBeforeRead !== _diagnosticsNotifications) ready = null;
+            }
+            for (let retry = 0; ready === null && retry < 3
+                && epoch === _diagnosticsEpoch && eventsBeforeRead === _diagnosticsEvents; retry++) {
+                await new Promise((resolve) => setTimeout(resolve, 250 * (retry + 1)));
+                if (epoch !== _diagnosticsEpoch || eventsBeforeRead !== _diagnosticsEvents) break;
+                notificationsBeforeRead = _diagnosticsNotifications;
+                ready = await runtimeDnsReady().catch(() => null);
+                if (notificationsBeforeRead !== _diagnosticsNotifications) ready = null;
+            }
+            if (epoch === _diagnosticsEpoch && eventsBeforeRead === _diagnosticsEvents
+                && notificationsBeforeRead === _diagnosticsNotifications && typeof ready === 'boolean') {
+                Bus.emit(Events.DNS_RECONCILE, { ready });
+            } else scheduleDnsReadinessRetry(epoch, eventsBeforeRead);
+        } catch (error) {
+            if (epoch === _diagnosticsEpoch) stopFallback();
+            logger.warn('Diagnostic reload listener could not be registered', error);
+            if (epoch === _diagnosticsEpoch) {
+                // A reload could have been missed before this retry began.
+                _diagnosticsRegistrationFailed = true;
+                _diagnosticsRetry = setTimeout(() => {
+                    _diagnosticsRetry = null;
+                    if (epoch === _diagnosticsEpoch) void ensureDiagnosticsListener();
+                }, 3000);
+            }
+        } finally {
+            clearTimeout(timer);
+        }
+    })();
+    _diagnosticsRegistration = attempt;
+    void attempt.finally(() => {
+        if (_diagnosticsRegistration === attempt) _diagnosticsRegistration = null;
+    });
+    return attempt;
+}
 
 /** @type {Set<(entry: { type: string, message: string, timestamp: string, source?: string, data?: any }) => void>} */
 const _eventSubscribers = new Set();
@@ -286,9 +473,11 @@ export function clearExtLogEvents() {
  */
 export async function initBackendEventListeners() {
     // Already initialized
-    if (_backendEventUnlisten && _prismEventUnlisten) return;
+    if (_backendEventUnlisten && _prismEventUnlisten && _diagnosticsUnlisten) return;
+    // Diagnostic recovery must not depend on logging listener availability.
+    void ensureDiagnosticsListener();
 
-    // backend-event listener — registered FIRST and awaited directly.
+    // backend-event listener — awaited directly so failures reach the caller.
     //
     // This is the critical path: without it, all frontend logs forwarded
     // via forwardToBackend() are permanently lost (emit_to_main() dispatches
@@ -318,11 +507,21 @@ export async function initBackendEventListeners() {
  * @returns {void}
  */
 export function cleanupBackendEventListeners() {
-    for (const unlisten of [_prismEventUnlisten, _backendEventUnlisten]) {
+    _diagnosticsEpoch++;
+    _stopDiagnosticsFallback?.();
+    _stopDiagnosticsFallback = null;
+    _diagnosticsRegistrationFailed = false;
+    if (_diagnosticsRetry !== null) clearTimeout(_diagnosticsRetry);
+    _diagnosticsRetry = null;
+    if (_dnsReadinessRetry !== null) clearTimeout(_dnsReadinessRetry);
+    _dnsReadinessRetry = null;
+    _diagnosticsRegistration = null;
+    for (const unlisten of [_prismEventUnlisten, _backendEventUnlisten, _diagnosticsUnlisten]) {
         unlisten?.().catch((/** @type {unknown} */ err) => {
             logger.warn('unlisten failed:', err);
         });
     }
     _prismEventUnlisten = null;
     _backendEventUnlisten = null;
+    _diagnosticsUnlisten = null;
 }

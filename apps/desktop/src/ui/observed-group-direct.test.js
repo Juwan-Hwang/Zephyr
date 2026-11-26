@@ -5,17 +5,34 @@ vi.mock('../api.js', () => ({
     isCoreReachable: vi.fn(() => true),
     SPECIAL_PROXY_NAMES: Object.freeze(new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE'])),
 }));
-vi.mock('./cache.js', () => ({ getProxiesCached: vi.fn() }));
+vi.mock('./cache.js', () => ({ getProxiesCached: vi.fn(), invalidateProxiesCache: vi.fn() }));
 
 const { computeObservedGroup } = await import('./observed-group.js');
 
 const proxies = {
+    'HK 01': { type: 'Shadowsocks' },
     Manual: { type: 'Selector', now: 'HK 01', all: ['HK 01'] },
     Apple: { type: 'Selector', now: 'DirectGroup', all: ['DirectGroup', 'Manual'] },
     DirectGroup: { type: 'Selector', now: 'DIRECT', all: ['DIRECT'] },
 };
 
 describe('computeObservedGroup', () => {
+    it('does not re-observe old flows after a selector chooses DIRECT or another node', () => {
+        const connections = Array.from({ length: 6 }, () => ({ chains: ['HK 01', 'Manual'] }));
+        const map = { ...proxies, JP: { type: 'Shadowsocks' }, DIRECT: { type: 'Direct' },
+            Manual: { type: 'Selector', all: ['HK 01', 'JP', 'DIRECT'], now: 'HK 01' } };
+        expect(computeObservedGroup(connections, map).node).toBe('HK 01');
+        map.Manual.now = 'DIRECT';
+        expect(computeObservedGroup(connections, map).name).toBeNull();
+        map.Manual.now = 'JP';
+        expect(computeObservedGroup(connections, map).name).toBeNull();
+    });
+
+    it('retains a selected provider leaf whose details are absent from /proxies', () => {
+        const map = { Proxy: { type: 'Selector', all: ['provider-node'], now: 'provider-node' } };
+        const connections = Array.from({ length: 4 }, () => ({ chains: ['provider-node', 'Proxy'] }));
+        expect(computeObservedGroup(connections, map).node).toBe('provider-node');
+    });
     it('never credits a group with connections that leave DIRECT or are rejected', () => {
         const conns = [
             ...Array.from({ length: 6 }, () => ({ chains: ['DIRECT', 'DirectGroup', 'Apple'] })),

@@ -39,7 +39,16 @@ static DERIVED_KEY: OnceLock<Vec<u8>> = OnceLock::new();
 /// Uses multiple hardware fingerprints for enhanced security against VM cloning.
 /// Falls back to a randomly generated key persisted to disk if system IDs unavailable.
 /// Returns Ok(key) on success, or Err if the key could not be persisted (session-only key).
+// A published fallback key can be read after a normal restart. This flag does
+// not promise crash durability: its writer syncs file data, but parent-directory
+// synchronization is best-effort, including when profiles are on another volume.
 static MACHINE_KEY_PERSISTED: AtomicBool = AtomicBool::new(false);
+
+const PERSISTENT_KEY_UNAVAILABLE: &str = concat!(
+    "Cannot save encrypted subscription data with a session-only machine key. ",
+    "Repair the Zephyr key storage path or its write permissions, ",
+    "then restart Zephyr before retrying."
+);
 
 pub(super) fn get_machine_key() -> Vec<u8> {
     DERIVED_KEY.get_or_init(compute_machine_key).clone()
@@ -269,16 +278,32 @@ pub fn is_machine_key_persisted() -> bool {
     MACHINE_KEY_PERSISTED.load(Ordering::SeqCst)
 }
 
+/// Refuse persistent subscription writes before a profile is replaced.
+pub(super) fn require_persistent_machine_key() -> Result<(), String> {
+    if is_machine_key_persisted() {
+        Ok(())
+    } else {
+        Err(PERSISTENT_KEY_UNAVAILABLE.to_owned())
+    }
+}
+
 /// Encrypt a string using AES-256-GCM with the machine key.
 /// Returns base64-encoded ciphertext with version prefix and nonce prepended.
 /// Format: "v2:" + nonce (12 bytes) + ciphertext + auth tag (16 bytes)
 pub(super) fn obfuscate_string(s: &str) -> Result<String, String> {
+    let key_bytes = get_machine_key();
+    encrypt_persistent_string(s, &key_bytes, MACHINE_KEY_PERSISTED.load(Ordering::SeqCst))
+}
+
+fn encrypt_persistent_string(s: &str, key_bytes: &[u8], persisted: bool) -> Result<String, String> {
     use aes_gcm::{
         aead::{Aead as _, KeyInit as _},
         Aes256Gcm, Nonce,
     };
 
-    let key_bytes = get_machine_key();
+    if !persisted {
+        return Err(PERSISTENT_KEY_UNAVAILABLE.to_owned());
+    }
 
     if key_bytes.len() != 32 {
         return Err(format!(
@@ -287,7 +312,7 @@ pub(super) fn obfuscate_string(s: &str) -> Result<String, String> {
         ));
     }
 
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+    let cipher = Aes256Gcm::new_from_slice(key_bytes)
         .map_err(|e| format!("Failed to initialize AES cipher: {e}"))?;
 
     let nonce_bytes: [u8; 12] = rand::rng().random();
@@ -306,6 +331,13 @@ pub(super) fn obfuscate_string(s: &str) -> Result<String, String> {
 /// Decrypt a string encrypted with AES-256-GCM.
 /// Expects base64-encoded ciphertext with "v2:" prefix.
 pub(super) fn deobfuscate_string(s: &str) -> Result<String, String> {
+    decrypt_string_with_key(s, get_machine_key)
+}
+
+fn decrypt_string_with_key<K: AsRef<[u8]>>(
+    s: &str,
+    key: impl FnOnce() -> K,
+) -> Result<String, String> {
     use aes_gcm::{
         aead::{Aead as _, KeyInit as _},
         Aes256Gcm, Nonce,
@@ -330,8 +362,8 @@ pub(super) fn deobfuscate_string(s: &str) -> Result<String, String> {
         .get(15..)
         .ok_or("Invalid ciphertext: missing data")?;
 
-    let key_bytes = get_machine_key();
-
+    let resolved_key = key();
+    let key_bytes = resolved_key.as_ref();
     if key_bytes.len() != 32 {
         return Err(format!(
             "Invalid key length {}, expected 32",
@@ -339,7 +371,7 @@ pub(super) fn deobfuscate_string(s: &str) -> Result<String, String> {
         ));
     }
 
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+    let cipher = Aes256Gcm::new_from_slice(key_bytes)
         .map_err(|e| format!("Failed to initialize AES cipher: {e}"))?;
 
     let nonce: Nonce<_> = nonce_bytes
@@ -449,7 +481,7 @@ pub fn update_profile_file_resolved_within(
 pub const PROFILE_BUSY: &str =
     "the profiles are busy (being encrypted, decrypted, renamed or saved), try again shortly";
 
-fn edit_profile_file_locked(
+pub(crate) fn edit_profile_file_locked(
     app: &tauri::AppHandle,
     path: &Path,
     edit: impl FnOnce(&str) -> Option<String>,
@@ -576,6 +608,14 @@ pub fn decrypt_all_profiles(
     profiles_dir: &Path,
     sanitize: Option<&std::collections::HashSet<PathBuf>>,
 ) -> (Result<(), String>, Vec<PathBuf>) {
+    decrypt_all_profiles_with(profiles_dir, sanitize, deobfuscate_string)
+}
+
+fn decrypt_all_profiles_with(
+    profiles_dir: &Path,
+    sanitize: Option<&std::collections::HashSet<PathBuf>>,
+    decrypt: impl Fn(&str) -> Result<String, String>,
+) -> (Result<(), String>, Vec<PathBuf>) {
     let entries = match fs::read_dir(profiles_dir) {
         Ok(entries) => entries,
         Err(e) => return (Err(format!("Failed to read profiles dir: {e}")), Vec::new()),
@@ -618,7 +658,7 @@ pub fn decrypt_all_profiles(
         if !is_encrypted_content(&content) {
             continue; // already plaintext
         }
-        match deobfuscate_string(&content) {
+        match decrypt(&content) {
             Ok(decrypted) => {
                 // The import staging sanitizer skips encrypted profiles
                 // (they arrive as an opaque base64 scalar), so without
@@ -856,71 +896,98 @@ pub(crate) fn lock_metadata() -> std::sync::MutexGuard<'static, ()> {
 /// Safe to call without [`lock_metadata`] for read-only access (atomic
 /// write ensures no torn reads). Must hold [`lock_metadata`] if the loaded
 /// data will be modified and saved back via [`save_metadata`].
-pub(super) fn load_metadata(paths: &AppPaths) -> ProfilesMetadata {
+pub(super) fn read_metadata_raw(
+    paths: &AppPaths,
+) -> Result<Option<(serde_json::Value, bool)>, String> {
     let meta_path = paths.profiles_dir.join("metadata.json");
-    match fs::read_to_string(&meta_path) {
-        Ok(data) => match serde_json::from_str::<ProfilesMetadata>(&data) {
-            Ok(mut meta) => {
-                #[allow(clippy::iter_over_hash_type)]
-                for config in meta.configs.values_mut() {
-                    if let Some(url) = &config.url {
-                        if !url.starts_with("http") {
-                            config.url = deobfuscate_string(url).ok();
-                        }
-                    }
-                    if let Some(info) = &config.sub_info {
-                        if !info.contains(';') {
-                            config.sub_info = deobfuscate_string(info).ok();
-                        }
-                    }
+    let (content, recovered_missing, primary_read_error) = match fs::read(&meta_path) {
+        Ok(content) => (content, false, None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match fs::read(paths.profiles_dir.join("metadata.json.bak")) {
+                Ok(backup) => (backup, true, None),
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(backup_error) => {
+                    return Err(format!("Failed to read metadata backup: {backup_error}"));
                 }
-                meta
             }
-            Err(e) => {
-                // Try recovering from backup if the primary file is corrupted
-                let bak_path = paths.profiles_dir.join("metadata.json.bak");
-                if let Ok(bak_data) = fs::read_to_string(&bak_path) {
-                    if let Ok(mut meta) = serde_json::from_str::<ProfilesMetadata>(&bak_data) {
-                        emit_warn!(
-                            Core,
-                            CORE_CRASHED,
-                            "metadata.json was corrupt, restored from backup: {e}"
-                        );
-                        #[allow(clippy::iter_over_hash_type)]
-                        for config in meta.configs.values_mut() {
-                            if let Some(url) = &config.url {
-                                if !url.starts_with("http") {
-                                    config.url = deobfuscate_string(url).ok();
-                                }
-                            }
-                            if let Some(info) = &config.sub_info {
-                                if !info.contains(';') {
-                                    config.sub_info = deobfuscate_string(info).ok();
-                                }
-                            }
-                        }
-                        return meta;
-                    }
-                }
-                emit_warn!(
-                    Core,
-                    CORE_CRASHED,
-                    "Failed to parse metadata.json: {e}. Using default."
-                );
-                ProfilesMetadata::default()
+        }
+        Err(error) => {
+            let primary = format!("Failed to read metadata: {error}");
+            let backup = fs::read(paths.profiles_dir.join("metadata.json.bak"))
+                .map_err(|_backup_error| primary.clone())?;
+            (backup, true, Some(primary))
+        }
+    };
+    let parse = |bytes: &[u8]| -> Result<serde_json::Value, String> {
+        serde_json::from_slice::<ProfilesMetadata>(bytes)
+            .map_err(|error| format!("Failed to read typed metadata: {error}"))?;
+        let mut value: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|error| format!("Failed to parse metadata: {error}"))?;
+        if let Some(fields) = value.as_array_mut() {
+            let configs = fields
+                .first_mut()
+                .ok_or("Metadata has no configs field")?
+                .take();
+            value = serde_json::json!({ "configs": configs });
+        }
+        if !value
+            .get("configs")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            return Err("Metadata configs must be an object".to_owned());
+        }
+        Ok(value)
+    };
+    let selected = match parse(&content) {
+        Ok(value) => (value, recovered_missing),
+        Err(error) if recovered_missing => return Err(primary_read_error.unwrap_or(error)),
+        Err(primary) => {
+            let backup = fs::read(paths.profiles_dir.join("metadata.json.bak"))
+                .map_err(|error| format!("{primary}; metadata backup unavailable: {error}"))?;
+            (parse(&backup)?, true)
+        }
+    };
+    Ok(Some(selected))
+}
+
+/// Select the same recoverable document as raw mutations, then decode secrets
+/// for callers that use subscription URLs and usage data.
+pub(super) fn load_metadata(paths: &AppPaths) -> ProfilesMetadata {
+    let selected = read_metadata_raw(paths).and_then(|document| {
+        let Some((raw, recovered)) = document else {
+            return Ok(ProfilesMetadata::default());
+        };
+        if recovered {
+            emit_warn!(
+                Core,
+                CORE_CRASHED,
+                "Primary metadata was missing or invalid; read from backup"
+            );
+        }
+        serde_json::from_value::<ProfilesMetadata>(raw)
+            .map_err(|error| format!("Failed to decode metadata: {error}"))
+    });
+    let mut meta = match selected {
+        Ok(meta) => meta,
+        Err(error) => {
+            emit_warn!(Core, CORE_CRASHED, "{error}. Using default metadata.");
+            return ProfilesMetadata::default();
+        }
+    };
+    #[allow(clippy::iter_over_hash_type)]
+    for config in meta.configs.values_mut() {
+        if let Some(url) = &config.url {
+            if !url.starts_with("http") {
+                config.url = deobfuscate_string(url).ok();
             }
-        },
-        Err(e) => {
-            if meta_path.exists() {
-                emit_warn!(
-                    Core,
-                    CORE_CRASHED,
-                    "Failed to read metadata.json: {e}. Using default."
-                );
+        }
+        if let Some(info) = &config.sub_info {
+            if !info.contains(';') {
+                config.sub_info = deobfuscate_string(info).ok();
             }
-            ProfilesMetadata::default()
         }
     }
+    meta
 }
 
 /// # Concurrency
@@ -934,8 +1001,8 @@ pub(super) fn save_metadata(paths: &AppPaths, meta: &ProfilesMetadata) -> Result
         obf_meta.configs.insert(
             k.clone(),
             ConfigMetadata {
-                url: v.url.as_ref().and_then(|s| obfuscate_string(s).ok()),
-                sub_info: v.sub_info.as_ref().and_then(|s| obfuscate_string(s).ok()),
+                url: v.url.as_deref().map(obfuscate_string).transpose()?,
+                sub_info: v.sub_info.as_deref().map(obfuscate_string).transpose()?,
                 last_updated: v.last_updated,
                 auto_update_interval: v.auto_update_interval,
                 // user_agent is not sensitive — store as-is (no obfuscation)
@@ -948,48 +1015,24 @@ pub(super) fn save_metadata(paths: &AppPaths, meta: &ProfilesMetadata) -> Result
     let data = serde_json::to_string_pretty(&obf_meta)
         .map_err(|e| format!("Failed to serialize metadata: {e}"))?;
 
-    // Durable atomic replace (temp file fsync, rename, directory fsync):
-    // readers see either the old or the new file, and a power loss cannot
-    // leave an empty metadata.json that load_metadata would read as "no
-    // subscriptions". A transient handle that outlives the rename retries
-    // falls back to a non-atomic direct write below.
-    if let Err(e) = write_file_secure_atomic(&meta_path, &data) {
-        // Keep a recoverable copy: an interrupted direct write truncates
-        // metadata.json, and load_metadata would then silently degrade to
-        // an empty default that the next save persists. Refuse the
-        // destructive write when no backup could be made.
-        let bak_path = paths.profiles_dir.join("metadata.json.bak");
-        if meta_path.exists() && std::fs::copy(&meta_path, &bak_path).is_err() {
-            return Err(format!(
-                "Failed to persist metadata: atomic rename failed ({e}) and no backup could be created"
-            ));
-        }
-        if let Err(write_err) = write_file_secure(&meta_path, &data) {
-            // Restore from backup if the direct write failed
-            if let Err(restore_err) = std::fs::rename(&bak_path, &meta_path) {
-                emit_warn!(
-                    Core,
-                    CORE_CRASHED,
-                    "metadata.json may be truncated: restore from {} failed: {restore_err}",
-                    bak_path.display()
-                );
-                return Err(format!(
-                    "Failed to persist metadata: atomic rename failed ({e}), direct write failed ({write_err}), restore failed ({restore_err}) — recover manually from {}",
-                    bak_path.display()
-                ));
-            }
-            return Err(format!("Failed to persist metadata: atomic rename failed ({e}), direct write also failed: {write_err}"));
-        }
-        // Direct write succeeded — clean up backup
-        let _ = std::fs::remove_file(&bak_path);
-        emit_warn!(
-            Core,
-            CORE_CRASHED,
-            "Atomic rename of metadata.json failed, used direct write: {e}"
-        );
-    }
-
+    // The atomic writer already retries replacement. An error leaves the
+    // previous file intact; no in-place write or backup restoration is needed.
+    write_file_secure_atomic(&meta_path, &data)
+        .map_err(|error| format!("Failed to persist metadata: {error}"))?;
+    retire_metadata_backup(paths);
     Ok(())
+}
+
+pub(super) fn retire_metadata_backup(paths: &AppPaths) {
+    if let Err(error) = fs::remove_file(paths.profiles_dir.join("metadata.json.bak")) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            emit_warn!(
+                Core,
+                CORE_CRASHED,
+                "Metadata saved, but its stale recovery backup could not be removed: {error}"
+            );
+        }
+    }
 }
 
 /// Whether a metadata key still names a profile file on disk.
@@ -1170,8 +1213,20 @@ pub(super) fn metadata_key_for_config<'a>(
 /// erroneously removed.
 pub(super) fn cleanup_metadata_cache(paths: &AppPaths) {
     let _guard = lock_metadata();
-    let mut metadata = load_metadata(paths);
-    let mut changed = false;
+    if let Err(error) = cleanup_metadata_cache_locked(paths) {
+        emit_warn!(Core, CORE_CRASHED, "Failed to clean metadata: {error}");
+    }
+}
+
+fn cleanup_metadata_cache_locked(paths: &AppPaths) -> Result<(), String> {
+    let Some((mut metadata, _recovered)) = read_metadata_raw(paths)? else {
+        return Ok(());
+    };
+    let configs = metadata
+        .get_mut("configs")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("Metadata configs must be an object")?;
+    let before = configs.len();
 
     // Remove metadata entries for deleted configs. A key names a file
     // the way the filesystem does: ask the filesystem, not the
@@ -1184,27 +1239,13 @@ pub(super) fn cleanup_metadata_cache(paths: &AppPaths) {
     // runs under the lock, so a concurrent writer cannot create a
     // file between the check and the metadata save. Directories are
     // not profiles.
-    let keys_to_remove: Vec<String> = metadata
-        .configs
-        .keys()
-        .filter(|key| !key_names_existing_profile(&paths.profiles_dir, key))
-        .cloned()
-        .collect();
-
-    for key in keys_to_remove {
-        metadata.configs.remove(&key);
-        changed = true;
+    configs.retain(|name, _| key_names_existing_profile(&paths.profiles_dir, name));
+    if configs.len() != before {
+        let content = serde_json::to_string_pretty(&metadata).map_err(|error| error.to_string())?;
+        write_file_secure_atomic(&paths.profiles_dir.join("metadata.json"), &content)?;
+        retire_metadata_backup(paths);
     }
-
-    if changed {
-        if let Err(e) = save_metadata(paths, &metadata) {
-            emit_warn!(
-                Core,
-                CORE_CRASHED,
-                "Failed to save metadata during cleanup: {e}"
-            );
-        }
-    }
+    Ok(())
 }
 
 // ── Test-only wrappers ─────────────────────────────────────────────────────
@@ -1253,38 +1294,12 @@ pub mod test_helpers {
     /// Decrypt a string encrypted with AES-256-GCM using an explicit key (test-only).
     #[must_use]
     pub fn deobfuscate_with_key(ciphertext: &str, key: &[u8]) -> String {
-        use aes_gcm::{
-            aead::{Aead as _, KeyInit as _},
-            Aes256Gcm,
-        };
+        try_deobfuscate_with_key(ciphertext, key).unwrap_or_default()
+    }
 
-        let Ok(decoded) = base64_standard.decode(ciphertext) else {
-            return String::new();
-        };
-
-        if !decoded.starts_with(b"v2:") || decoded.len() < 31 {
-            return String::new();
-        }
-
-        if key.len() != 32 {
-            return String::new();
-        }
-
-        let nonce_bytes = &decoded[3..15];
-        let ct = &decoded[15..];
-
-        let Ok(cipher) = Aes256Gcm::new_from_slice(key) else {
-            return String::new();
-        };
-
-        let Ok(nonce) = nonce_bytes.try_into() else {
-            return String::new();
-        };
-
-        match cipher.decrypt(&nonce, ct) {
-            Ok(pt) => String::from_utf8_lossy(&pt).into_owned(),
-            Err(_) => String::new(),
-        }
+    /// Keep decryption failures distinct from valid empty fixture content.
+    pub fn try_deobfuscate_with_key(ciphertext: &str, key: &[u8]) -> Result<String, String> {
+        super::decrypt_string_with_key(ciphertext, || key)
     }
 
     /// Derive a deterministic 32-byte key from a machine-id string using PBKDF2 (test-only).
@@ -1310,6 +1325,16 @@ mod tests {
 
     fn random_test_key() -> [u8; 32] {
         rand::rng().random()
+    }
+
+    #[test]
+    fn persistent_encryption_rejects_a_session_only_key() {
+        let key = random_test_key();
+        let error = super::encrypt_persistent_string("subscription", &key, false).unwrap_err();
+        assert!(error.contains("session-only machine key"));
+        assert!(error.contains("restart Zephyr"));
+        let encrypted = super::encrypt_persistent_string("subscription", &key, true).unwrap();
+        assert_eq!(deobfuscate_with_key(&encrypted, &key), "subscription");
     }
 
     /// Whether `dir` tells apart filenames that differ only by case.
@@ -1482,17 +1507,19 @@ mod tests {
         };
         std::fs::write(dir.join("FOO.yaml"), "port: 7890\n").unwrap();
         let mut metadata = super::ProfilesMetadata::default();
+        // This test exercises file identity, so use metadata that does not
+        // require the host's persistent encryption key.
         metadata.configs.insert(
             "foo.yaml".to_owned(),
             super::ConfigMetadata {
-                url: Some("https://example.com/a".to_owned()),
+                last_updated: Some(1),
                 ..Default::default()
             },
         );
         metadata.configs.insert(
             "FOO.yaml".to_owned(),
             super::ConfigMetadata {
-                url: Some("https://example.com/b".to_owned()),
+                last_updated: Some(2),
                 ..Default::default()
             },
         );
@@ -1518,6 +1545,93 @@ mod tests {
         assert!(!kept.configs.contains_key("foo.yaml"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_primary_uses_only_a_valid_recovery_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths {
+            app_data_dir: directory.path().to_path_buf(),
+            core_dir: directory.path().to_path_buf(),
+            profiles_dir: directory.path().to_path_buf(),
+        };
+        std::fs::create_dir(directory.path().join("metadata.json")).unwrap();
+        let backup = directory.path().join("metadata.json.bak");
+        let primary_error = super::read_metadata_raw(&paths).unwrap_err();
+        std::fs::write(&backup, "invalid").unwrap();
+        assert_eq!(super::read_metadata_raw(&paths).unwrap_err(), primary_error);
+        std::fs::write(&backup, r#"{"configs":{"saved.yaml":{"url":"opaque"}}}"#)
+            .unwrap();
+        let (raw, recovered) = super::read_metadata_raw(&paths).unwrap().unwrap();
+        assert!(recovered);
+        assert_eq!(raw["configs"]["saved.yaml"]["url"], "opaque");
+    }
+
+    #[test]
+    fn raw_metadata_accepts_a_positional_root_without_losing_record_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths {
+            app_data_dir: directory.path().to_path_buf(),
+            core_dir: directory.path().to_path_buf(),
+            profiles_dir: directory.path().to_path_buf(),
+        };
+        let original = serde_json::json!([{
+            "sub.yaml": {"url": "opaque", "future": [1, 2]}
+        }]);
+        std::fs::write(directory.path().join("metadata.json"), original.to_string()).unwrap();
+        let (raw, recovered) = super::read_metadata_raw(&paths).unwrap().unwrap();
+        assert!(!recovered);
+        assert_eq!(raw["configs"], original[0]);
+    }
+
+    #[test]
+    fn backup_cleanup_preserves_surviving_raw_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths {
+            app_data_dir: directory.path().to_path_buf(),
+            core_dir: directory.path().to_path_buf(),
+            profiles_dir: directory.path().to_path_buf(),
+        };
+        std::fs::write(directory.path().join("keep.yaml"), "rules: []").unwrap();
+        let backup = directory.path().join("metadata.json.bak");
+        let original = serde_json::json!({
+            "future": 7,
+            "configs": {
+                "gone.yaml": {},
+                "keep.yaml": {"url": "opaque-unreadable", "future": [1, 2]}
+            }
+        });
+        std::fs::write(&backup, original.to_string()).unwrap();
+        super::cleanup_metadata_cache(&paths);
+        let (saved, recovered) = super::read_metadata_raw(&paths).unwrap().unwrap();
+        assert!(!recovered);
+        assert_eq!(saved["future"], original["future"]);
+        assert_eq!(
+            saved["configs"]["keep.yaml"],
+            original["configs"]["keep.yaml"]
+        );
+        assert!(saved["configs"].get("gone.yaml").is_none());
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn metadata_save_retires_backup_only_after_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = super::AppPaths {
+            app_data_dir: directory.path().to_path_buf(),
+            core_dir: directory.path().to_path_buf(),
+            profiles_dir: directory.path().to_path_buf(),
+        };
+        let primary = directory.path().join("metadata.json");
+        let backup = directory.path().join("metadata.json.bak");
+        std::fs::write(&backup, "old backup").unwrap();
+        std::fs::create_dir(&primary).unwrap();
+        let metadata = super::ProfilesMetadata::default();
+        assert!(super::save_metadata(&paths, &metadata).is_err());
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "old backup");
+        std::fs::remove_dir(&primary).unwrap();
+        super::save_metadata(&paths, &metadata).unwrap();
+        assert!(!backup.exists());
     }
 
     #[test]
@@ -1641,7 +1755,8 @@ mod tests {
         std::fs::write(&bad_decrypt, "djI6").unwrap();
         // A valid encrypted profile: decrypts and is written plaintext.
         let good = dir.join("imported-good.yaml");
-        let encrypted = super::obfuscate_string("port: 7890\n").unwrap();
+        let key = random_test_key();
+        let encrypted = obfuscate_with_key("port: 7890\n", &key);
         std::fs::write(&good, &encrypted).unwrap();
         // The same undecryptable content, but pre-existing: it stays
         // encrypted and must never be refused.
@@ -1651,7 +1766,9 @@ mod tests {
         let imported: HashSet<PathBuf> = [bad_read.clone(), bad_decrypt.clone(), good.clone()]
             .into_iter()
             .collect();
-        let (result, refused) = super::decrypt_all_profiles(&dir, Some(&imported));
+        let (result, refused) = super::decrypt_all_profiles_with(&dir, Some(&imported), |value| {
+            try_deobfuscate_with_key(value, &key)
+        });
         assert!(result.is_err());
         let refused_set: HashSet<PathBuf> = refused.into_iter().collect();
         assert_eq!(refused_set.len(), 2);
@@ -1677,7 +1794,8 @@ mod tests {
         let dir = std::env::temp_dir().join(&unique);
         std::fs::create_dir_all(&dir).unwrap();
         let good = dir.join("imported-good.yaml");
-        let encrypted = super::obfuscate_string("port: 7890\n").unwrap();
+        let key = random_test_key();
+        let encrypted = obfuscate_with_key("port: 7890\n", &key);
         std::fs::write(&good, &encrypted).unwrap();
         // A read-only profiles dir blocks the atomic write (its temp
         // file cannot be created): the encrypted original stays on
@@ -1696,7 +1814,9 @@ mod tests {
         }
         let imported: std::collections::HashSet<std::path::PathBuf> =
             std::iter::once(good.clone()).collect();
-        let (result, refused) = super::decrypt_all_profiles(&dir, Some(&imported));
+        let (result, refused) = super::decrypt_all_profiles_with(&dir, Some(&imported), |value| {
+            try_deobfuscate_with_key(value, &key)
+        });
         assert!(result.is_err());
         assert_eq!(refused, vec![good.clone()]);
         assert!(super::is_encrypted_content(
