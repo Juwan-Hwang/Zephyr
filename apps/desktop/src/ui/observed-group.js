@@ -274,4 +274,3 @@ async function _poll() {
         _polling = false;
     }
 }
-
