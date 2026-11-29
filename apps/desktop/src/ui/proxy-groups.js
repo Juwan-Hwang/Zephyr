@@ -55,6 +55,36 @@ export function isNonProxyExit(name, node) {
     return NON_PROXY_EXIT_TYPES.has(String(node?.type || '').toUpperCase().replace(/[-_]/g, ''));
 }
 
+/** Whether an observed exit is reachable through the current selector choices.
+ * Automatic groups may use several members; manual selectors only use `now`.
+ * @param {Record<string, any>} proxies @param {string} group @param {string} node
+ */
+export function observationMatchesSelection(proxies, group, node) {
+    const seen = new Set();
+    const pending = [group];
+    while (pending.length) {
+        const name = /** @type {string} */ (pending.pop());
+        if (seen.has(name)) continue;
+        seen.add(name);
+        const entry = proxies?.[name];
+        if (isNonProxyExit(name, entry)) continue;
+        // Provider leaves may be absent from /proxies even though a group's
+        // current membership proves this route reaches the observed name.
+        if (!entry) {
+            if (name === node && name !== group) return true;
+            continue;
+        }
+        if (!Array.isArray(entry.all)) {
+            if (name === node) return true;
+            continue;
+        }
+        if (isWritableGroupType(entry.type)) {
+            if (typeof entry.now === 'string' && entry.all.includes(entry.now)) pending.push(entry.now);
+        } else pending.push(...entry.all);
+    }
+    return false;
+}
+
 /**
  * A node that can win "fastest": not DIRECT/REJECT-like (by name or type) and not a group,
  * even an empty one (a group's delay is only one of its members').
@@ -403,6 +433,7 @@ function determineUiPrimaryGroup(ctx) {
  * @property {boolean} providerLoading - True when uiGroup uses include-all or include-all-providers and all[] has no real proxy nodes (empty or special-only)
  * @property {boolean} hasProxyProviders - True when the config defines proxy-providers (regardless of loading state)
  * @property {boolean} uiGroupUsesProviders - True when the uiGroup itself pulls nodes from a provider (`use:` or include-all)
+ * @property {string|null} templateGroupName - The group a rule file's `{{proxy}}` stands for in this profile
  */
 
 /**
@@ -573,7 +604,31 @@ export async function fetchProxyGroups(options = {}) {
         // The open group itself is fed by a provider, so an empty-looking member list
         // may still fill once the provider downloads.
         uiGroupUsesProviders,
+
+        templateGroupName: templateGroupOf(runConfig, proxyMap),
     };
+}
+
+/**
+ * The group a rule file's `{{proxy}}` resolves to: the first proxy group in
+ * the running config other than GLOBAL and the built-in policies, as the
+ * backend's rule compiler picks it (prism/host.rs get_variables). Zephyr's own
+ * hidden download-test group (api.js SPEED_TEST_GROUP) is skipped, as there;
+ * it is already removed from the proxies list.
+ * @param {any} runConfig
+ * @param {Record<string, unknown>} proxyMap
+ * @returns {string|null}
+ */
+export function templateGroupOf(runConfig, proxyMap) {
+    if (!runConfig || !Array.isArray(runConfig['proxy-groups'])) return null;
+    for (const pg of runConfig['proxy-groups']) {
+        const name = pg?.name;
+        if (typeof name !== 'string' || !name) continue;
+        if (['GLOBAL', 'DIRECT', 'REJECT', 'PASS'].includes(name)) continue;
+        if (name === 'ZEPHYR-SPEED-TEST' && !Object.prototype.hasOwnProperty.call(proxyMap || {}, name)) continue; // NOSONAR — WebView compatibility
+        return name;
+    }
+    return null;
 }
 
 /**

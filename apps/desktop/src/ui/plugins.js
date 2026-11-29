@@ -23,7 +23,6 @@ import {
     overrideTest,
     // eslint-disable-next-line no-unused-vars -- reserved for future use
     overrideRefreshRemote,
-    // eslint-disable-next-line no-unused-vars -- reserved for future use
     overrideApplyAll,
     overrideExport,
     overrideImport,
@@ -250,6 +249,12 @@ let activeOverrideName = '';
  * @type {import('./prism.js').OverrideItem[]}
  */
 let overrideItems = [];
+let overrideReadGeneration = 0;
+
+/** @param {unknown} error */
+function removalPending(error) {
+    return /^(?:Error:\s*)?OVERRIDE_REMOVAL_PENDING:/.test(String(error));
+}
 
 /** Drag state for mouse-based reorder (HTML5 DnD unreliable in Tauri WebView). @type {null|{el: HTMLElement, id: string, startY: number, moved: boolean, elHeight?: number, offsetY?: number, clone?: HTMLElement, currentIndex?: number, cardMids?: number[], cards?: HTMLElement[], targetIndex?: number}} */
 let _dragState = null;
@@ -951,6 +956,7 @@ function openScopeEditor(overrideId, currentGlobal, currentProfileIds) {
         const selectedProfiles = allCbs.filter(cb => cb.checked).map(cb => cb.dataset.profileName ?? '');
         const isGlobal = globalCheck.checked || selectedProfiles.length === allCbs.length;
 
+        overrideReadGeneration++;
         try {
             await overrideUpdate(overrideId, {
                 global: isGlobal,
@@ -960,7 +966,10 @@ function openScopeEditor(overrideId, currentGlobal, currentProfileIds) {
             void loadOverrides();
             scopeTrap.deactivate();
         } catch (err) {
-            showNotification(String(err), 'error');
+            await loadOverrides();
+            if (removalPending(err)) {
+                showNotification(String(err).replace(/^(?:Error:\s*)?OVERRIDE_REMOVAL_PENDING:\s*/, ''), 'warning');
+            } else showNotification(String(err), 'error');
             closeScope();
         }
     });
@@ -991,15 +1000,27 @@ function openScopeEditor(overrideId, currentGlobal, currentProfileIds) {
  * @param {boolean} enabled
  */
 async function bulkToggle(enabled) {
+    if (document.getElementById('plugin-list')?.dataset.unverified === 'true') {
+        await loadOverrides();
+        if (document.getElementById('plugin-list')?.dataset.unverified === 'true') return;
+    }
+    overrideReadGeneration++;
+    const pending = new Set();
     try {
         for (const item of overrideItems) {
-            if (item.enabled !== enabled) {
-                await overrideToggle(item.id, enabled);
+            if (item.enabled !== enabled || (!enabled && item.pendingRemoval)) {
+                try { await overrideToggle(item.id, enabled); }
+                catch (error) {
+                    if (!removalPending(error)) throw error;
+                    pending.add(String(error).replace(/^(?:Error:\s*)?OVERRIDE_REMOVAL_PENDING:\s*/, ''));
+                }
             }
         }
         await loadOverrides();
+        if (pending.size) showNotification([...pending].join('\n'), 'warning');
     } catch (err) {
         showNotification(String(err), 'error');
+        await loadOverrides();
     }
 }
 
@@ -1010,6 +1031,7 @@ async function bulkToggle(enabled) {
 async function loadOverrides() {
     const pluginList = document.getElementById('plugin-list');
     if (!pluginList) return;
+    const generation = ++overrideReadGeneration;
 
     // Mouse-based drag reorder (HTML5 DnD unreliable in Tauri WebView)
     // Bind document-level listeners only once
@@ -1046,6 +1068,7 @@ async function loadOverrides() {
 
             // First move — create floating clone & cache card positions
             if (!_dragState.moved) {
+                overrideReadGeneration++;
                 _dragState.moved = true;
                 const uiScale = getUiScale();
                 const rect = _dragState.el.getBoundingClientRect();
@@ -1208,6 +1231,7 @@ async function loadOverrides() {
                         // The order is applied inside the queue: an earlier move whose save fails
                         // re-renders the old order, so this one re-applies (and re-renders) its own.
                         _reorderChain = _reorderChain.then(async () => {
+                            overrideReadGeneration++;
                             const newItems = [];
                             for (const id of newIds) {
                                 const item = overrideItems.find(i => i.id === id);
@@ -1220,10 +1244,10 @@ async function loadOverrides() {
                             }
                             try {
                                 await overrideReorder(newIds);
-                                // No need to reload — DOM already matches
                             } catch (err) {
                                 showNotification(String(err), 'error');
-                                // Revert: reload from backend
+                            } finally {
+                                overrideReadGeneration++;
                                 await loadOverrides();
                             }
                         }).catch((e) => { rulesLogger.warn('Override move failed', e); });
@@ -1243,15 +1267,55 @@ async function loadOverrides() {
         });
     }
 
-    pluginList.replaceChildren();
-
     try {
-        overrideItems = (await overrideList()) ?? [];
-    } catch {
-        overrideItems = [];
+        const stored = await overrideList();
+        if (generation !== overrideReadGeneration) return;
+        if (!Array.isArray(stored)) throw new Error('Could not read overrides');
+        overrideItems = stored;
+    } catch (error) {
+        if (generation !== overrideReadGeneration) return;
+        pluginList.dataset.unverified = 'true';
+        pluginList.setAttribute('aria-busy', 'true');
+        pluginList.inert = true;
+        pluginList.querySelectorAll('.override-toggle-input').forEach((control) => {
+            if (control instanceof HTMLInputElement) control.indeterminate = true;
+        });
+        let retry = document.getElementById('plugin-list-retry');
+        if (!retry) {
+            retry = document.createElement('button');
+            retry.id = 'plugin-list-retry';
+            retry.className = 'btn-ghost';
+            retry.textContent = t('retry') ?? 'Retry';
+            retry.addEventListener('click', () => { void loadOverrides(); });
+            pluginList.insertAdjacentElement('beforebegin', retry);
+        }
+        showNotification(`${t('unknown') ?? 'Unknown'}: ${String(error)}`, 'warning');
+        return;
     }
-
+    const retry = document.getElementById('plugin-list-retry');
+    const restoreFocus = retry === document.activeElement;
+    const focused = document.activeElement;
+    const focusedCard = focused instanceof HTMLElement && pluginList.contains(focused)
+        ? getOverrideCards(pluginList).find((card) => card === focused || card.contains(focused)) : undefined;
+    const focusedIndex = focusedCard && focused !== focusedCard
+        ? [...focusedCard.querySelectorAll('button, input, select, textarea, a')].indexOf(/** @type {Element} */ (focused)) : -1;
+    retry?.remove();
+    delete pluginList.dataset.unverified;
+    pluginList.removeAttribute('aria-busy');
+    pluginList.inert = false;
+    // A fresh native snapshot also replaces handlers that captured old scope,
+    // name or script type. Failed reads above retain the existing cards.
+    pluginList.replaceChildren();
     renderOverrideCards(pluginList, overrideItems, searchFilter);
+    if (restoreFocus) {
+        const target = getOverrideCards(pluginList)[0] || document.getElementById('plugin-new-btn') || document.getElementById('close-plugins-btn') || pluginList;
+        if (target === pluginList) pluginList.tabIndex = -1;
+        target.focus({ preventScroll: true });
+    } else if (focusedCard) {
+        const card = getOverrideCards(pluginList).find((item) => item.dataset.id === focusedCard.dataset.id);
+        const target = focusedIndex < 0 ? card : card?.querySelectorAll('button, input, select, textarea, a')[focusedIndex];
+        if (target instanceof HTMLElement) target.focus({ preventScroll: true });
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1305,10 +1369,11 @@ function renderOverrideCards(container, items, filter) {
             updateOverrideCardContent(card, item);
         });
 
-        // Re-append in new order
-        filtered.forEach(item => {
+        // Moving an attached card can drop focus, even when the order did not
+        // change. Only move cards whose position actually differs.
+        filtered.forEach((item, index) => {
             const card = cardMap.get(item.id);
-            if (card) container.appendChild(card);
+            if (card && container.children[index] !== card) container.insertBefore(card, container.children[index] ?? null);
         });
     } else {
         // Full rebuild (first render or items added/removed)
@@ -1318,6 +1383,9 @@ function renderOverrideCards(container, items, filter) {
             container.appendChild(card);
         }
     }
+    if (container.dataset.unverified === 'true') container.querySelectorAll('.override-toggle-input').forEach((control) => {
+        if (control instanceof HTMLInputElement) control.indeterminate = true;
+    });
 }
 
 /**
@@ -1342,6 +1410,7 @@ function updateOverrideCardContent(card, item) {
         status.textContent = text;
         status.classList.toggle('hidden', !text);
     }
+    card.querySelector('[data-override-retry-removal]')?.classList.toggle('hidden', !item.pendingRemoval);
 
     // Update enable switch
     const toggleInput = card.querySelector('.override-toggle-input');
@@ -1382,6 +1451,7 @@ export function overrideScopeInfo(item) {
  * @returns {string}
  */
 export function overrideFailureText(item) {
+    if (item.pendingRemoval) return `${t('pluginDisable') || 'Disable'}: ${t('unknown') || 'Unknown'}`;
     if (!item.enabled || item.lastSuccess !== false) return '';
     const head = t('overrideLastFailed') || 'Last run failed';
     const detail = (formatScriptError(item.lastError ?? null) || '').split('\n')[0].trim();
@@ -1426,6 +1496,7 @@ function buildOverrideCard(item) {
                         <svg class="w-3 h-3 text-[var(--text-tertiary)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
                     </button>
                     <span class="override-status truncate ${failure ? '' : 'hidden'}" data-override-status>${escapeHtml(failure)}</span>
+                    <button type="button" class="btn-ghost text-xs ${item.pendingRemoval ? '' : 'hidden'}" data-override-retry-removal>${escapeHtml(t('retry') || 'Retry')}</button>
                 </div>
             </div>
         </div>
@@ -1455,6 +1526,19 @@ function buildOverrideCard(item) {
     card.querySelector('[data-action="delete"]')?.addEventListener('click', (e) => {
         e.stopPropagation();
         void showDeleteConfirm(item.id, item.name ?? '');
+    });
+    card.querySelector('[data-override-retry-removal]')?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const button = /** @type {HTMLButtonElement} */ (e.currentTarget);
+        if (button.disabled) return;
+        button.disabled = true;
+        overrideReadGeneration++;
+        try {
+            const logs = await overrideApplyAll();
+            const failed = logs.filter((log) => !log.success);
+            if (failed.length) showNotification(failed.map((log) => log.error || log.scriptName).join('\n'), 'warning');
+        } catch (error) { showNotification(String(error), 'error'); }
+        finally { await loadOverrides(); button.disabled = false; }
     });
 
     // ── Keyboard: Enter opens, Alt+↑/↓ moves (same as the arrow buttons) ──
@@ -1580,8 +1664,9 @@ async function toggleOverride(id, enabled) {
     // Update in memory first for instant UI feedback
     const item = overrideItems.find(i => i.id === id);
     if (!item) return;
+    if (document.getElementById('plugin-list')?.dataset.unverified === 'true') { await loadOverrides(); return; }
+    overrideReadGeneration++;
 
-    const oldEnabled = item.enabled;
     item.enabled = enabled;
 
     // Update UI immediately
@@ -1591,10 +1676,10 @@ async function toggleOverride(id, enabled) {
     try {
         await overrideToggle(id, enabled);
     } catch (err) {
-        // Revert on error
-        item.enabled = oldEnabled;
-        if (pluginList) renderOverrideCards(pluginList, overrideItems, searchFilter);
-        showNotification(String(err), 'error');
+        showNotification(String(err).replace(/^(?:Error:\s*)?OVERRIDE_REMOVAL_PENDING:\s*/, ''), removalPending(err) ? 'warning' : 'error');
+    } finally {
+        // The saved flag and pending removal can differ from optimistic state.
+        await loadOverrides();
     }
 }
 
@@ -1630,6 +1715,7 @@ let _reorderChain = Promise.resolve();
 async function moveOverrideTo(id, toIdx) {
     const idx = overrideItems.findIndex(i => i.id === id);
     if (idx < 0 || toIdx < 0 || toIdx >= overrideItems.length || toIdx === idx) return;
+    overrideReadGeneration++;
 
     const before = overrideItems;
     const newItems = [...overrideItems];
@@ -1652,6 +1738,9 @@ async function moveOverrideTo(id, toIdx) {
         overrideItems = before;
         if (pluginList) renderOverrideCards(pluginList, overrideItems, searchFilter);
         showNotification(String(err), 'error');
+    } finally {
+        overrideReadGeneration++;
+        await loadOverrides();
     }
 }
 
@@ -1682,6 +1771,7 @@ function bindOverrideDrag(container) {
     document.addEventListener('mousemove', (e) => {
         if (!drag) return;
         if (!drag.moved && Math.abs(e.clientY - drag.startY) < 5) return;
+        if (!drag.moved) overrideReadGeneration++;
         drag.moved = true;
         const cards = getOverrideCards(container);
         const from = cards.indexOf(drag.card);

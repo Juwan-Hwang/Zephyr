@@ -93,7 +93,7 @@ export function initSettingsNav() {
             const line = page.scrollTop + page.clientHeight * 0.3;
             let current = shown[0];
             for (const s of shown) if (topInPage(page, s) <= line) current = s;
-            if (page.scrollTop + page.clientHeight >= page.scrollHeight - 4) current = shown.at(-1) ?? current;
+            if (page.scrollTop + page.clientHeight >= page.scrollHeight - 4) current = shown[shown.length - 1] ?? current;
             setActive(current.id);
         });
     };

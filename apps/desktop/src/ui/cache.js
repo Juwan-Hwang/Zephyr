@@ -200,6 +200,8 @@ export let trayMenuCache = {
 export const TRAY_CACHE_TTL = 2000; // 2 seconds cache
 
 // --- Invalidation ---
+let proxiesRevision = 0;
+export function proxiesCacheRevision() { return proxiesRevision; }
 
 function resetTrayMenuCache() {
     trayMenuCache = { config: null, configs: null, proxyGroups: null, lastUpdate: 0 };
@@ -212,6 +214,7 @@ export function invalidateConfigCache() {
 }
 
 export function invalidateProxiesCache() {
+    proxiesRevision++;
     apiCache.set('proxies', { data: null, time: 0 });
     clearInFlight();
     resetTrayMenuCache();
@@ -229,6 +232,7 @@ export function invalidateConfigsCache() {
 }
 
 export function invalidateAllCaches() {
+    proxiesRevision++;
     for (const key of apiCache.keys()) {
         apiCache.set(key, { data: null, time: 0 });
     }

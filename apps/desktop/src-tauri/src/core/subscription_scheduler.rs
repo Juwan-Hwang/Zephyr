@@ -6,16 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager as _};
-use tokio::time::{interval, timeout, MissedTickBehavior};
+use tokio::time::{interval, MissedTickBehavior};
 
 use super::core_process::ensure_app_storage;
 use super::crypto::load_metadata;
 use super::subscription::download_sub_inner;
 #[allow(unused_imports)]
 use crate::{emit_error, emit_info, emit_warn};
-
-/// Download timeout per subscription (15 seconds).
-const DOWNLOAD_TIMEOUT_SECS: u64 = 15;
 
 /// Consecutive update passes to defer while a global-mode restore marker stays
 /// unreconciled.
@@ -467,27 +464,24 @@ async fn check_and_update_subscriptions(
             break;
         }
 
-        // Use timeout to prevent hanging on slow servers
-        let result = timeout(
-            Duration::from_secs(DOWNLOAD_TIMEOUT_SECS),
-            download_sub_inner(app, url, name.clone(), per_sub_ua, true),
-        )
-        .await;
+        // The download owns its deadline and refuses a late save. Once the
+        // transaction is admitted, observe its commit/rollback before proceeding.
+        let result = download_sub_inner(app, url, name.clone(), per_sub_ua, true).await;
 
         match result {
-            Ok(Ok(_)) => {
+            Ok(_) => {
                 emit_info!(Subscription, SUB_UPDATE_SUCCESS, "Updated {name}");
                 updated += 1;
             }
-            Ok(Err(e)) => {
+            Err(e) if e == super::subscription::SUBSCRIPTION_SAVE_TIMEOUT => {
+                emit_warn!(Subscription, SUB_UPDATE_TIMEOUT, "Timeout updating {name}");
+            }
+            Err(e) => {
                 emit_error!(
                     Subscription,
                     SUB_UPDATE_FAILED,
                     "Failed to update {name}: {e}"
                 );
-            }
-            Err(_) => {
-                emit_warn!(Subscription, SUB_UPDATE_TIMEOUT, "Timeout updating {name}");
             }
         }
     }
