@@ -35,6 +35,9 @@ OS_NAME="$(uname -s)"
 LIB_EXT="so"
 [ "$OS_NAME" = "Darwin" ] && LIB_EXT="dylib"
 
+# uniffi-bindgen must come from the same UniFFI version as the `uniffi`
+# dependency in crates/core-ffi/Cargo.toml (0.33); an older generator cannot
+# read the library metadata.
 uniffi-bindgen generate \
     --library "$TARGET_DIR/release/libzephyr_core_ffi.${LIB_EXT}" \
     --language swift \

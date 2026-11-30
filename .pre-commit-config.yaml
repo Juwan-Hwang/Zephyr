@@ -15,7 +15,10 @@ repos:
         exclude: '\.(snap|md)$|THIRD-PARTY-LICENSES\.txt$'
       - id: end-of-file-fixer
         exclude: '\.snap$|THIRD-PARTY-LICENSES\.txt$'
+      # pnpm 11+ writes pnpm-lock.yaml as two YAML documents (the
+      # package-manager lock, then the dependency lock).
       - id: check-yaml
+        args: [--allow-multiple-documents]
       - id: check-toml
       - id: check-json
       # The generated license file is ~670 KB of verbatim upstream

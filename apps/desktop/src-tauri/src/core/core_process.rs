@@ -49,6 +49,7 @@ use super::CREATE_NO_WINDOW;
 )]
 mod win_job {
     use std::sync::OnceLock;
+    use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::System::JobObjects::*;
 

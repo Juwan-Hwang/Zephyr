@@ -1873,34 +1873,28 @@ fn extract_top_level_scalar_fast<'a>(content: &'a str, key: &str) -> Option<&'a 
 
                 let val_trimmed = if let Some(rest_q) = val_raw.strip_prefix('"') {
                     // Double-quoted string
-                    if let Some(close_idx) = rest_q.find('"') {
-                        let inner = &rest_q[..close_idx];
-                        if inner.contains('\\') {
-                            return None;
-                        }
-                        let trailing = rest_q[close_idx + 1..].trim();
-                        if !trailing.is_empty() && !trailing.starts_with('#') {
-                            return None;
-                        }
-                        inner
-                    } else {
+                    let close_idx = rest_q.find('"')?;
+                    let inner = &rest_q[..close_idx];
+                    if inner.contains('\\') {
                         return None;
                     }
+                    let trailing = rest_q[close_idx + 1..].trim();
+                    if !trailing.is_empty() && !trailing.starts_with('#') {
+                        return None;
+                    }
+                    inner
                 } else if let Some(rest_q) = val_raw.strip_prefix('\'') {
                     // Single-quoted string
-                    if let Some(close_idx) = rest_q.find('\'') {
-                        let inner = &rest_q[..close_idx];
-                        if inner.contains('\'') {
-                            return None;
-                        }
-                        let trailing = rest_q[close_idx + 1..].trim();
-                        if !trailing.is_empty() && !trailing.starts_with('#') {
-                            return None;
-                        }
-                        inner
-                    } else {
+                    let close_idx = rest_q.find('\'')?;
+                    let inner = &rest_q[..close_idx];
+                    if inner.contains('\'') {
                         return None;
                     }
+                    let trailing = rest_q[close_idx + 1..].trim();
+                    if !trailing.is_empty() && !trailing.starts_with('#') {
+                        return None;
+                    }
+                    inner
                 } else {
                     // Unquoted scalar
                     let mut val = val_raw;
@@ -2296,13 +2290,9 @@ fn extract_tun_enabled_fast(content: &str) -> Option<bool> {
                 return None;
             }
             saw_tun_block = true;
-            match scan_tun_block_enable_fast(&mut lines) {
-                None => return None,
-                Some(block_found) => {
-                    if block_found.is_some() {
-                        found = block_found;
-                    }
-                }
+            let block_found = scan_tun_block_enable_fast(&mut lines)?;
+            if block_found.is_some() {
+                found = block_found;
             }
         }
     }
