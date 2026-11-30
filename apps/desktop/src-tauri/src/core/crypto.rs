@@ -344,7 +344,7 @@ fn decrypt_string_with_key<K: AsRef<[u8]>>(
     };
 
     let decoded = base64_standard
-        .decode(s)
+        .decode(s.trim_end())
         .map_err(|e| format!("Invalid base64 encoding: {e}"))?;
 
     if !decoded.starts_with(b"v2:") {
@@ -387,9 +387,18 @@ fn decrypt_string_with_key<K: AsRef<[u8]>>(
 
 /// Check whether file content is encrypted (starts with base64-encoded "v2:" prefix).
 /// The base64 of the 3-byte prefix `v2:` is `djI6`.
+///
+/// Ciphertext is one standard-base64 line, so content holding anything else
+/// (a plaintext YAML profile whose first key happens to start with `djI6`
+/// has at least a `:`) is plaintext. Trailing whitespace is tolerated so a
+/// ciphertext an editor added a final newline to still counts as encrypted.
 #[must_use]
 pub fn is_encrypted_content(content: &str) -> bool {
     content.starts_with("djI6")
+        && content
+            .trim_end()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
 /// Read a profile file, automatically decrypting if encrypted.
@@ -650,7 +659,7 @@ fn decrypt_all_profiles_with(
                 );
                 failures += 1;
                 if sanitize_this {
-                    refused.push(path.clone());
+                    refused.push(path);
                 }
                 continue;
             }
@@ -683,7 +692,7 @@ fn decrypt_all_profiles_with(
                             path.display()
                         );
                         failures += 1;
-                        refused.push(path.clone());
+                        refused.push(path);
                         continue;
                     }
                 } else {
@@ -714,7 +723,7 @@ fn decrypt_all_profiles_with(
                 );
                 failures += 1;
                 if sanitize_this {
-                    refused.push(path.clone());
+                    refused.push(path);
                 }
             }
         }
@@ -1838,6 +1847,15 @@ mod tests {
         ));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_starting_with_ciphertext_prefix_is_not_encrypted() {
+        assert!(super::is_encrypted_content("djI6AAAA+/=="));
+        assert!(super::is_encrypted_content("djI6AAAA\n"));
+        assert!(!super::is_encrypted_content("djI6: value\nport: 7890\n"));
+        assert!(!super::is_encrypted_content("djI6abc:\n  - x\n"));
+        assert!(!super::is_encrypted_content("port: 7890\n"));
     }
 
     #[test]
