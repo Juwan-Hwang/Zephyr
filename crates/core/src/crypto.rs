@@ -1,6 +1,6 @@
 use crate::error::AppError;
 use base64::Engine as _;
-use rand::Rng as _;
+use rand::RngExt as _;
 
 /// Encrypt a string using AES-256-GCM with the provided key.
 /// Returns base64-encoded ciphertext with "v2:" prefix and nonce prepended.
@@ -39,10 +39,10 @@ pub fn obfuscate_string(key: &[u8], plaintext: &str) -> Result<String, AppError>
         .map_err(|e| AppError::CryptoError(format!("Failed to initialize AES cipher: {e}")))?;
 
     let nonce_bytes: [u8; 12] = rand::rng().random();
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let nonce: Nonce<_> = nonce_bytes.into();
 
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+        .encrypt(&nonce, plaintext.as_bytes())
         .map_err(|e| AppError::CryptoError(format!("AES encryption failed: {e}")))?;
 
     let mut result = b"v2:".to_vec();
@@ -91,10 +91,12 @@ pub fn deobfuscate_string(key: &[u8], ciphertext: &str) -> Result<String, AppErr
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| AppError::CryptoError(format!("Failed to initialize AES cipher: {e}")))?;
 
-    let nonce = Nonce::from_slice(nonce_bytes);
+    let nonce: Nonce<_> = nonce_bytes
+        .try_into()
+        .map_err(|e| AppError::CryptoError(format!("Invalid nonce length: {e}")))?;
 
     let plaintext = cipher
-        .decrypt(nonce, ct)
+        .decrypt(&nonce, ct)
         .map_err(|e| AppError::CryptoError(format!("AES decryption failed: {e}")))?;
 
     String::from_utf8(plaintext)

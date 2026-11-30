@@ -112,7 +112,7 @@ pub fn parse_version_output(stdout: String) -> String {
 /// Generate a random 32-character hex secret.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn generate_secret() -> Result<String, AppError> {
-    use rand::Rng as _;
+    use rand::RngExt as _;
     let mut rng = rand::rng();
     let bytes: [u8; 32] = rng.random();
     let mut secret = String::with_capacity(64);

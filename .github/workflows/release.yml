@@ -717,7 +717,7 @@ jobs:
 
           # Generate NPM SBOM via cdxgen — use locked version from devDependencies.
           pnpm install --frozen-lockfile --ignore-scripts
-          npx --yes --ignore-scripts --package=@cyclonedx/cdxgen@12.8.0 cdxgen -t pnpm --spec-version 1.5 -o sbom/npm/bom.npm.cdx.json
+          npx --yes --ignore-scripts --package=@cyclonedx/cdxgen@12.9.3 cdxgen -t pnpm --spec-version 1.5 -o sbom/npm/bom.npm.cdx.json
 
           # Verify NPM SBOM was created
           if [ ! -f sbom/npm/bom.npm.cdx.json ]; then
