@@ -40,8 +40,16 @@ pub fn mask_url(url: &str) -> String {
 
 #[tauri::command]
 pub async fn list_configs(app: AppHandle) -> Result<Vec<ConfigInfo>, String> {
+    // The directory scan, the metadata lock and file reads all block: keep
+    // them off the async workers.
+    tokio::task::spawn_blocking(move || list_configs_blocking(&app))
+        .await
+        .map_err(|e| format!("Failed to list configs: {e}"))?
+}
+
+fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
     let mut configs = Vec::new();
-    let paths = ensure_app_storage(&app)?;
+    let paths = ensure_app_storage(app)?;
 
     // Clean up stale metadata entries
     cleanup_metadata_cache(&paths);
@@ -51,79 +59,86 @@ pub async fn list_configs(app: AppHandle) -> Result<Vec<ConfigInfo>, String> {
         load_metadata(&paths)
     };
 
-    if let Ok(entries) = fs::read_dir(&paths.profiles_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // Directories are not profiles, even when they carry a
-            // YAML extension. A symlink counts even when its target
-            // is missing: the delete path treats a dangling link as a
-            // config, and hiding it here would leave a profile the
-            // user can neither see nor delete. A link to a directory
-            // still does not count (same rule as the metadata cleanup).
-            let is_profile_entry = path.is_file()
-                || path.symlink_metadata().is_ok_and(|m| {
-                    m.file_type().is_symlink() && path.metadata().map_or(true, |t| t.is_file())
-                });
-            if is_profile_entry
-                && path
-                    .extension()
-                    .and_then(std::ffi::OsStr::to_str)
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")
-                    })
-            {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name != "run_config.yaml" {
-                        let (url, sub_info, last_updated, auto_update_interval, user_agent) =
-                            if let Some(meta) =
-                                metadata_for_config(&metadata, &paths.profiles_dir, name)
-                            {
-                                (
-                                    meta.url.clone(),
-                                    meta.sub_info.clone(),
-                                    meta.last_updated,
-                                    meta.auto_update_interval,
-                                    meta.user_agent.clone(),
-                                )
-                            } else {
-                                // Fallback to reading old comments
-                                let mut url = None;
-                                let mut sub_info = None;
-                                if let Ok(file) = std::fs::File::open(&path) {
-                                    use std::io::{BufRead as _, BufReader};
-                                    let reader = BufReader::new(file);
-                                    for line in reader.lines().take(50).map_while(Result::ok) {
-                                        if line.starts_with("# URL: ") {
-                                            url =
-                                                Some(line.replace("# URL: ", "").trim().to_owned());
-                                        } else if line.starts_with("# SUB_INFO: ") {
-                                            sub_info = Some(
-                                                line.replace("# SUB_INFO: ", "").trim().to_owned(),
-                                            );
-                                        }
-                                    }
-                                }
-                                (url, sub_info, None, None, None)
-                            };
-
-                        let url_display = url.as_ref().map(|u| mask_url(u));
-
-                        configs.push(ConfigInfo {
-                            name: name.to_owned(),
-                            url,
-                            url_display,
-                            sub_info,
-                            last_updated,
-                            auto_update_interval,
-                            user_agent,
-                        });
-                    }
-                }
-            }
+    let Ok(entries) = fs::read_dir(&paths.profiles_dir) else {
+        return Ok(configs);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_profile_entry(&path) {
+            continue;
         }
+        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+            continue;
+        };
+        if name == "run_config.yaml" {
+            continue;
+        }
+        let (url, sub_info, last_updated, auto_update_interval, user_agent) =
+            if let Some(meta) = metadata_for_config(&metadata, &paths.profiles_dir, name) {
+                (
+                    meta.url.clone(),
+                    meta.sub_info.clone(),
+                    meta.last_updated,
+                    meta.auto_update_interval,
+                    meta.user_agent.clone(),
+                )
+            } else {
+                // Fallback to reading old comments
+                let (url, sub_info) = legacy_header_info(&path);
+                (url, sub_info, None, None, None)
+            };
+
+        let url_display = url.as_ref().map(|u| mask_url(u));
+
+        configs.push(ConfigInfo {
+            name: name.to_owned(),
+            url,
+            url_display,
+            sub_info,
+            last_updated,
+            auto_update_interval,
+            user_agent,
+        });
     }
     configs.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(configs)
+}
+
+/// Whether a `profiles` directory entry is a YAML profile.
+///
+/// Directories are not profiles, even when they carry a YAML extension. A
+/// symlink counts even when its target is missing: the delete path treats a
+/// dangling link as a config, and hiding it here would leave a profile the
+/// user can neither see nor delete. A link to a directory still does not count
+/// (same rule as the metadata cleanup).
+fn is_profile_entry(path: &std::path::Path) -> bool {
+    let is_file_like = path.is_file()
+        || path.symlink_metadata().is_ok_and(|m| {
+            m.file_type().is_symlink() && path.metadata().map_or(true, |t| t.is_file())
+        });
+    is_file_like
+        && path
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
+}
+
+/// The subscription URL and info from the `# URL:` / `# SUB_INFO:` comments
+/// older versions wrote into the first lines of a profile.
+fn legacy_header_info(path: &std::path::Path) -> (Option<String>, Option<String>) {
+    use std::io::{BufRead as _, BufReader};
+    let mut url = None;
+    let mut sub_info = None;
+    if let Ok(file) = File::open(path) {
+        for line in BufReader::new(file).lines().take(50).map_while(Result::ok) {
+            if line.starts_with("# URL: ") {
+                url = Some(line.replace("# URL: ", "").trim().to_owned());
+            } else if line.starts_with("# SUB_INFO: ") {
+                sub_info = Some(line.replace("# SUB_INFO: ", "").trim().to_owned());
+            }
+        }
+    }
+    (url, sub_info)
 }
 
 /// Get the full (unmasked) subscription URL for a given config name.

@@ -1669,6 +1669,59 @@ fn assign_core_to_job(child: &std::process::Child) {
     }
 }
 
+/// The log file for one start attempt: the dated (and size-rotated) file under
+/// `logs/core` when core logging is on, otherwise a unique temp file. Blocking
+/// file calls; keep it off the async workers.
+fn core_log_path(app_data_dir: &Path, log_suffix: &str) -> PathBuf {
+    if super::LOG_CORE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        // Write to app data directory for persistence
+        let logs_dir = app_data_dir.join("logs").join("core");
+        let _ = std::fs::create_dir_all(&logs_dir);
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let base_path = logs_dir.join(format!("{date}.log"));
+        let max_bytes =
+            super::LOG_MAX_FILE_MB.load(std::sync::atomic::Ordering::Relaxed) as u64 * 1024 * 1024;
+        match std::fs::metadata(&base_path) {
+            Ok(meta) if meta.len() >= max_bytes => {
+                #[allow(clippy::redundant_clone)]
+                let mut seq_path = base_path.clone();
+                for seq in 2..100 {
+                    seq_path = logs_dir.join(format!("{date}-{seq}.log"));
+                    match std::fs::metadata(&seq_path) {
+                        Ok(m) => {
+                            if m.len() < max_bytes {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            break;
+                        }
+                        Err(e) => {
+                            emit_warn!(
+                                Core,
+                                CORE_LOG_ROTATION_FAILED,
+                                "Failed to read metadata for {seq_path:?}: {e}"
+                            );
+                        }
+                    }
+                }
+                seq_path
+            }
+            _ => base_path,
+        }
+    } else {
+        std::env::temp_dir().join(format!(
+            "zephyr-mihomo-{}-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            log_suffix,
+        ))
+    }
+}
+
 /// Spawn mihomo, detect immediate exit, and retry on cache lock issues.
 ///
 /// Returns the successfully spawned `Child` process and the log file path, or an error string.
@@ -1681,7 +1734,7 @@ async fn spawn_with_cache_retry(
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
 ) -> Result<(std::process::Child, PathBuf), String> {
-    let spawn_cmd = |log_suffix: &str| -> (Command, PathBuf) {
+    let spawn_cmd = || -> Command {
         let mut cmd = Command::new(exe_path);
         #[cfg(target_os = "windows")]
         {
@@ -1736,60 +1789,24 @@ async fn spawn_with_cache_retry(
         }
         cmd.current_dir(core_dir);
 
-        let log_path = if super::LOG_CORE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-            // Write to app data directory for persistence
-            let logs_dir = app_data_dir.join("logs").join("core");
-            let _ = std::fs::create_dir_all(&logs_dir);
-            let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-            let base_path = logs_dir.join(format!("{date}.log"));
-            let max_bytes = super::LOG_MAX_FILE_MB.load(std::sync::atomic::Ordering::Relaxed)
-                as u64
-                * 1024
-                * 1024;
-            match std::fs::metadata(&base_path) {
-                Ok(meta) if meta.len() >= max_bytes => {
-                    #[allow(clippy::redundant_clone)]
-                    let mut seq_path = base_path.clone();
-                    for seq in 2..100 {
-                        seq_path = logs_dir.join(format!("{date}-{seq}.log"));
-                        match std::fs::metadata(&seq_path) {
-                            Ok(m) => {
-                                if m.len() < max_bytes {
-                                    break;
-                                }
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                break;
-                            }
-                            Err(e) => {
-                                emit_warn!(
-                                    Core,
-                                    CORE_LOG_ROTATION_FAILED,
-                                    "Failed to read metadata for {seq_path:?}: {e}"
-                                );
-                            }
-                        }
-                    }
-                    seq_path
-                }
-                _ => base_path,
-            }
-        } else {
-            std::env::temp_dir().join(format!(
-                "zephyr-mihomo-{}-{}-{}.log",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0),
-                log_suffix,
-            ))
-        };
-        (cmd, log_path)
+        cmd
+    };
+    // Picking the log file stats and creates files: do it, and open the file
+    // for the command's output, on the blocking pool.
+    let attach_log = |mut cmd: Command, log_suffix: &'static str| {
+        let data_dir = app_data_dir.to_path_buf();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let log_path = core_log_path(&data_dir, log_suffix);
+                attach_log_file(&mut cmd, &log_path);
+                (cmd, log_path)
+            })
+            .await
+            .map_err(|e| format!("Failed to prepare mihomo log: {e}"))
+        }
     };
 
-    let (mut cmd, log_path) = spawn_cmd("run");
-    attach_log_file(&mut cmd, &log_path);
+    let (mut cmd, log_path) = attach_log(spawn_cmd(), "run").await?;
     *attempted_log = Some(log_path.clone());
 
     let mut child = cmd
@@ -1805,7 +1822,9 @@ async fn spawn_with_cache_retry(
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     match child.try_wait() {
         Ok(Some(status)) => {
-            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let log = tokio::fs::read_to_string(&log_path)
+                .await
+                .unwrap_or_default();
 
             if detect_cache_lock_issue(&log) {
                 emit_warn!(
@@ -1814,10 +1833,9 @@ async fn spawn_with_cache_retry(
                     "Detected cache.db lock issue, removing and retrying..."
                 );
                 let cache_path = core_dir.join("cache.db");
-                let _ = std::fs::remove_file(&cache_path);
+                let _ = tokio::fs::remove_file(&cache_path).await;
 
-                let (mut retry_cmd, retry_log_path) = spawn_cmd("retry");
-                attach_log_file(&mut retry_cmd, &retry_log_path);
+                let (mut retry_cmd, retry_log_path) = attach_log(spawn_cmd(), "retry").await?;
 
                 match retry_cmd.spawn() {
                     Ok(mut retry_child) => {
@@ -1833,8 +1851,9 @@ async fn spawn_with_cache_retry(
                                 actual_log_path = retry_log_path;
                             }
                             Ok(Some(retry_status)) => {
-                                let retry_log =
-                                    std::fs::read_to_string(&retry_log_path).unwrap_or_default();
+                                let retry_log = tokio::fs::read_to_string(&retry_log_path)
+                                    .await
+                                    .unwrap_or_default();
                                 return Err(format!(
                                     "mihomo retry also failed: {retry_status:?}, log: {retry_log}"
                                 ));
@@ -2844,7 +2863,7 @@ async fn start_core_locked(
 
     let run_config_path = paths.core_dir.join("run_config.yaml");
     #[cfg(target_os = "macos")]
-    let prev_run_config = match std::fs::read(&run_config_path) {
+    let prev_run_config = match tokio::fs::read(&run_config_path).await {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
