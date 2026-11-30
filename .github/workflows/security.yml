@@ -558,7 +558,7 @@ jobs:
         # pnpm's node_modules layout.  cdxgen natively supports pnpm.
         # --ignore-scripts prevents lifecycle script execution (SonarCloud S6724).
         run: |
-          npx --yes --ignore-scripts --package=@cyclonedx/cdxgen@12.8.0 cdxgen -t pnpm --spec-version 1.5 -o sbom/npm/npm.cdx.json
+          npx --yes --ignore-scripts --package=@cyclonedx/cdxgen@12.9.3 cdxgen -t pnpm --spec-version 1.5 -o sbom/npm/npm.cdx.json
       - name: Verify NPM SBOM
         run: |
           if [ ! -f sbom/npm/npm.cdx.json ]; then

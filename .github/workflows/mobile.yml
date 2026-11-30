@@ -27,10 +27,12 @@ jobs:
       - name: Install cargo-ndk & uniffi-bindgen
         run: |
           cargo install cargo-ndk
-          # Install uniffi-bindgen from source (0.28.x has no standalone binary on crates.io)
-          git clone --depth 1 --branch v0.28.3 https://github.com/mozilla/uniffi-rs.git /tmp/uniffi-src
+          # Install uniffi-bindgen from source (0.33.x has no standalone binary on crates.io)
+          git clone --depth 1 --branch v0.33.0 https://github.com/mozilla/uniffi-rs.git /tmp/uniffi-src
           rm -f /tmp/uniffi-src/rust-toolchain.toml
           cargo install --path /tmp/uniffi-src/examples/app/uniffi-bindgen-cli
+          # the example crate names its binary uniffi-bindgen-cli; callers expect uniffi-bindgen
+          ln -sf "$HOME/.cargo/bin/uniffi-bindgen-cli" "$HOME/.cargo/bin/uniffi-bindgen"
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
@@ -102,9 +104,11 @@ jobs:
 
       - name: Install uniffi-bindgen
         run: |
-          git clone --depth 1 --branch v0.28.3 https://github.com/mozilla/uniffi-rs.git /tmp/uniffi-src
+          git clone --depth 1 --branch v0.33.0 https://github.com/mozilla/uniffi-rs.git /tmp/uniffi-src
           rm -f /tmp/uniffi-src/rust-toolchain.toml
           cargo install --path /tmp/uniffi-src/examples/app/uniffi-bindgen-cli
+          # the example crate names its binary uniffi-bindgen-cli; callers expect uniffi-bindgen
+          ln -sf "$HOME/.cargo/bin/uniffi-bindgen-cli" "$HOME/.cargo/bin/uniffi-bindgen"
 
       - name: Install pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1

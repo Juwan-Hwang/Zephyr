@@ -20,7 +20,7 @@
 [![Rust Tests](https://img.shields.io/badge/dynamic/json?url=https://gist.githubusercontent.com/Juwan-Hwang/6f7cfd1b6927a9a224ffe8cb21f5e9d4/raw/rust-tests.json&query=$.message&label=Rust%20Tests&color=3C1&style=flat&labelColor=555)](https://github.com/Juwan-Hwang/Zephyr/actions)
 [![JS Tests](https://img.shields.io/badge/dynamic/json?url=https://gist.githubusercontent.com/Juwan-Hwang/6f7cfd1b6927a9a224ffe8cb21f5e9d4/raw/js-tests.json&query=$.message&label=JS%20Tests&color=3C1&style=flat&labelColor=555)](https://github.com/Juwan-Hwang/Zephyr/actions)
 [![Tauri](https://badgen.net/badge/Tauri/v2/24c8db)](https://tauri.app)
-[![Rust](https://badgen.net/badge/Rust/1.92+/dea584)](https://www.rust-lang.org/)
+[![Rust](https://badgen.net/badge/Rust/1.95+/dea584)](https://www.rust-lang.org/)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/13752/badge)](https://www.bestpractices.dev/projects/13752)
 
 [简体中文](README.md) | [English](README_en.md)
@@ -162,7 +162,7 @@ Zephyr 采用纵深防御策略：
 | 层级 | 技术 | 说明 |
 |:---:|:---:|:---|
 | 桌面框架 | Tauri v2 | 轻量桌面应用框架 |
-| 后端 | Rust 1.92+ | IPC、系统集成、核心管理、安全边界 |
+| 后端 | Rust 1.95+ | IPC、系统集成、核心管理、安全边界 |
 | 前端 | 原生 JavaScript | 无前端框架依赖 |
 | 样式 | UnoCSS presetWind4 | 即时原子化 CSS 引擎 |
 | 编辑器 | CodeMirror 6 | Prism DSL 编辑体验 |
@@ -209,9 +209,9 @@ Zephyr 采用纵深防御策略：
 
 ### 前置要求
 
-- Rust 1.92 或更高版本
-- Node.js 20.18.1 或更高版本
-- pnpm 10 或更高版本
+- Rust 1.95 或更高版本（仓库固定工具链 1.100.1）
+- Node.js 22.13+、24.x 或 26+
+- pnpm 12（仓库通过 packageManager 固定；需 Corepack 0.34.5+，Node 26+ 不再自带 Corepack，需先 `npm i -g corepack` 并 `corepack enable`，或直接安装 pnpm 12.23.0）
 - 对应平台的 Tauri 系统依赖
 
 ### 开发模式

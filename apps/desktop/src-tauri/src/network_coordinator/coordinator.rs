@@ -600,7 +600,7 @@ fn trigger_single_flight_apply(
                 }
                 ApplyOutcome::Failed => {
                     consecutive_failures_clone
-                        .fetch_update(SeqCst, SeqCst, |v| Some(v.saturating_add(1)))
+                        .try_update(SeqCst, SeqCst, |v| Some(v.saturating_add(1)))
                         .ok();
                     consecutive_deferred_clone.store(0, Ordering::SeqCst);
                     if let Ok(mut m) = metrics_clone.lock() {
@@ -611,7 +611,7 @@ fn trigger_single_flight_apply(
                     // Core not running — increment deferred counter for backoff.
                     // Do NOT increment consecutive_failures.
                     consecutive_deferred_clone
-                        .fetch_update(SeqCst, SeqCst, |v| Some(v.saturating_add(1)))
+                        .try_update(SeqCst, SeqCst, |v| Some(v.saturating_add(1)))
                         .ok();
                     if let Ok(mut m) = metrics_clone.lock() {
                         m.apply_deferred += 1;
@@ -676,7 +676,7 @@ fn trigger_single_flight_apply(
         if worker_handle.await.is_err() {
             supervisor_is_applying.store(false, Ordering::SeqCst);
             supervisor_failures
-                .fetch_update(SeqCst, SeqCst, |v| Some(v.saturating_add(1)))
+                .try_update(SeqCst, SeqCst, |v| Some(v.saturating_add(1)))
                 .ok();
         }
     });

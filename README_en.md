@@ -20,7 +20,7 @@
 [![Rust Tests](https://img.shields.io/badge/dynamic/json?url=https://gist.githubusercontent.com/Juwan-Hwang/6f7cfd1b6927a9a224ffe8cb21f5e9d4/raw/rust-tests.json&query=$.message&label=Rust%20Tests&color=3C1&style=flat&labelColor=555)](https://github.com/Juwan-Hwang/Zephyr/actions)
 [![JS Tests](https://img.shields.io/badge/dynamic/json?url=https://gist.githubusercontent.com/Juwan-Hwang/6f7cfd1b6927a9a224ffe8cb21f5e9d4/raw/js-tests.json&query=$.message&label=JS%20Tests&color=3C1&style=flat&labelColor=555)](https://github.com/Juwan-Hwang/Zephyr/actions)
 [![Tauri](https://badgen.net/badge/Tauri/v2/24c8db)](https://tauri.app)
-[![Rust](https://badgen.net/badge/Rust/1.92+/dea584)](https://www.rust-lang.org/)
+[![Rust](https://badgen.net/badge/Rust/1.95+/dea584)](https://www.rust-lang.org/)
 
 [English](README_en.md) | [简体中文](README.md)
 
@@ -161,7 +161,7 @@ Zephyr implements defense-in-depth security measures:
 | Layer | Technology | Description |
 |:---:|:---:|:---|
 | Desktop Framework | Tauri v2 | Lightweight desktop application framework |
-| Backend | Rust 1.92+ | IPC, system integration, core management, security boundaries |
+| Backend | Rust 1.95+ | IPC, system integration, core management, security boundaries |
 | Frontend | Native JavaScript | No frontend framework dependencies |
 | Styling | UnoCSS presetWind4 | Instant atomic CSS engine |
 | Editor | CodeMirror 6 | Prism DSL editing experience |
@@ -208,9 +208,9 @@ Get the appropriate package from [GitHub Releases](https://github.com/Juwan-Hwan
 
 ### Prerequisites
 
-- Rust 1.92 or higher
-- Node.js 20.18.1 or higher
-- pnpm 10 or higher
+- Rust 1.95 or higher (the repository pins toolchain 1.100.1)
+- Node.js 22.13+, 24.x, or 26+
+- pnpm 12 (pinned via packageManager; needs Corepack 0.34.5+ — Node 26+ no longer bundles it, so run `npm i -g corepack` then `corepack enable`, or install pnpm 12.23.0 directly)
 - Platform-specific Tauri system dependencies
 
 ### Development Mode
