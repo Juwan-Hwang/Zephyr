@@ -566,8 +566,9 @@ async fn restart_core_as_root_with_config(
         ));
     }
 
-    let content =
-        std::fs::read_to_string(&config_file).map_err(|e| format!("Failed to read config: {e}"))?;
+    let content = tokio::fs::read_to_string(&config_file)
+        .await
+        .map_err(|e| format!("Failed to read config: {e}"))?;
 
     let api_port = zephyr_core::process::parse_external_controller_port(content.clone());
 
@@ -603,9 +604,9 @@ async fn restart_core_as_root_with_config(
     let log_path = get_tun_log_path();
 
     // Security: Unlink if log_path is a pre-existing symlink to prevent privilege escalation via root redirection.
-    if let Ok(meta) = std::fs::symlink_metadata(&log_path) {
+    if let Ok(meta) = tokio::fs::symlink_metadata(&log_path).await {
         if meta.file_type().is_symlink() {
-            let _ = std::fs::remove_file(&log_path);
+            let _ = tokio::fs::remove_file(&log_path).await;
         }
     }
 
@@ -2864,8 +2865,40 @@ pub async fn grant_linux_tun_permission(app: tauri::AppHandle) -> Result<(), Str
         "Granting CAP_NET_ADMIN and installing polkit rule for: {core_path_str}"
     );
 
-    let username = whoami().map_err(|e| format!("Failed to get username: {e}"))?;
+    // `whoami` may spawn a process and pkexec waits for the user to
+    // authenticate: run both on the blocking pool, not an async worker.
+    let core_path_owned = core_path_str.to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        let username = whoami().map_err(|e| format!("Failed to get username: {e}"))?;
+        run_pkexec_grant(&core_path_owned, &username)
+    })
+    .await
+    .map_err(|e| format!("Failed to execute pkexec: {e}"))??;
 
+    if output.status.success() {
+        emit_info!(
+            System,
+            SYS_TUN_FAILED,
+            "CAP_NET_ADMIN granted and polkit rule installed successfully"
+        );
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("Request dismissed")
+            || stderr.contains("canceled")
+            || stderr.contains("cancelled")
+        {
+            Err("canceled".to_owned())
+        } else {
+            Err(format!("permission grant failed: {stderr}"))
+        }
+    }
+}
+
+/// Run the pkexec script that grants the capabilities and installs the
+/// polkit rule for `username`. Blocks until the user answers the prompt.
+#[cfg(target_os = "linux")]
+fn run_pkexec_grant(core_path_str: &str, username: &str) -> Result<std::process::Output, String> {
     let polkit_rule = format!(
         r#"polkit.addRule(function(action, subject) {{
     if ((action.id == "org.freedesktop.resolve1.set-domains" ||
@@ -2893,29 +2926,10 @@ mkdir -p /etc/polkit-1/rules.d
 printf '%s' "$2" > /etc/polkit-1/rules.d/50-zephyr-tun.rules
 chmod 644 /etc/polkit-1/rules.d/50-zephyr-tun.rules"#;
 
-    let output = std::process::Command::new("pkexec")
+    std::process::Command::new("pkexec")
         .args(["bash", "-c", script, "bash", core_path_str, &polkit_rule])
         .output()
-        .map_err(|e| format!("Failed to execute pkexec: {e}"))?;
-
-    if output.status.success() {
-        emit_info!(
-            System,
-            SYS_TUN_FAILED,
-            "CAP_NET_ADMIN granted and polkit rule installed successfully"
-        );
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("Request dismissed")
-            || stderr.contains("canceled")
-            || stderr.contains("cancelled")
-        {
-            Err("canceled".to_owned())
-        } else {
-            Err(format!("permission grant failed: {stderr}"))
-        }
-    }
+        .map_err(|e| format!("Failed to execute pkexec: {e}"))
 }
 
 #[cfg(target_os = "linux")]

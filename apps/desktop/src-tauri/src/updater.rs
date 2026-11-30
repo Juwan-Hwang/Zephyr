@@ -334,8 +334,6 @@ async fn stream_asset_to_file(
     create_error: &str,
     mut on_chunk: impl FnMut(u64, u64, u8),
 ) -> Result<u64, String> {
-    use std::io::Write as _;
-
     let mut response = clients
         .get(url)
         .await
@@ -355,16 +353,19 @@ async fn stream_asset_to_file(
         // carries its own length, which must pass the same ceiling.
         let total_size = response.content_length().unwrap_or(0);
         if total_size > max_size {
-            let _ = std::fs::remove_file(dest_path);
+            let _ = tokio::fs::remove_file(dest_path).await;
             return Err(format!("Update package too large: {total_size} bytes"));
         }
         let mut downloaded = 0_u64;
         let mut stream = response.bytes_stream();
         // On a retry the first attempt's partial file is still on disk.
-        let mut file = std::fs::File::create(dest_path).map_err(|e| {
-            let _ = std::fs::remove_file(dest_path);
-            format!("{create_error}: {e}")
-        })?;
+        let mut file = match tokio::fs::File::create(dest_path).await {
+            Ok(file) => file,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(dest_path).await;
+                return Err(format!("{create_error}: {e}"));
+            }
+        };
         let mut stream_error: Option<String> = None;
 
         while let Some(item) = stream.next().await {
@@ -377,14 +378,11 @@ async fn stream_asset_to_file(
             };
             downloaded += chunk.len() as u64;
             if downloaded > max_size {
-                // Close the handle first: Windows refuses to delete an open file.
-                drop(file);
-                let _ = std::fs::remove_file(dest_path);
+                discard_partial_download(file, dest_path).await;
                 return Err("Update package exceeded size limit".to_owned());
             }
-            if let Err(e) = file.write_all(&chunk) {
-                drop(file);
-                let _ = std::fs::remove_file(dest_path);
+            if let Err(e) = write_download_chunk(&mut file, &chunk).await {
+                discard_partial_download(file, dest_path).await;
                 return Err(format!("Failed to write chunk: {e}"));
             }
             let progress = if total_size > 0 {
@@ -408,9 +406,8 @@ async fn stream_asset_to_file(
                 // fsync through this write handle: Windows' FlushFileBuffers
                 // rejects a read-only handle, so callers must not reopen the
                 // file just to sync it.
-                if let Err(e) = file.sync_all() {
-                    drop(file);
-                    let _ = std::fs::remove_file(dest_path);
+                if let Err(e) = file.sync_all().await {
+                    discard_partial_download(file, dest_path).await;
                     return Err(format!("Failed to sync downloaded file: {e}"));
                 }
                 return Ok(downloaded);
@@ -420,7 +417,7 @@ async fn stream_asset_to_file(
                 // cannot delete one that is still open.
                 drop(file);
                 if attempt > 0 {
-                    let _ = std::fs::remove_file(dest_path);
+                    let _ = tokio::fs::remove_file(dest_path).await;
                     return Err(err);
                 }
                 // One retry through the managed core; `File::create` above
@@ -430,7 +427,7 @@ async fn stream_asset_to_file(
                     Ok(retried) => {
                         let status = retried.status();
                         if !status.is_success() {
-                            let _ = std::fs::remove_file(dest_path);
+                            let _ = tokio::fs::remove_file(dest_path).await;
                             // Both halves: what triggered the fallback and what
                             // the fallback returned. Reporting only the status
                             // loses the reset or stall that caused this at all.
@@ -439,13 +436,64 @@ async fn stream_asset_to_file(
                         response = retried;
                     }
                     Err(retry_err) => {
-                        let _ = std::fs::remove_file(dest_path);
+                        let _ = tokio::fs::remove_file(dest_path).await;
                         return Err(format!("{err}; {retry_err}"));
                     }
                 }
             }
         }
     }
+}
+
+/// Write one downloaded chunk and wait until it reached the file.
+///
+/// `tokio::fs::File` hands each write to a background thread and reports its
+/// error on the next operation. The flush waits for that write, so a failure
+/// belongs to this chunk, and no write still holds the handle when a caller
+/// drops it to delete the file (Windows cannot delete an open file).
+async fn write_download_chunk(file: &mut tokio::fs::File, chunk: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    file.write_all(chunk).await?;
+    file.flush().await
+}
+
+/// Close a partial download and delete it. The handle is closed first:
+/// Windows refuses to delete an open file.
+async fn discard_partial_download(file: tokio::fs::File, path: &std::path::Path) {
+    drop(file);
+    let _ = tokio::fs::remove_file(path).await;
+}
+
+/// Run blocking file work (hashing, extracting, renaming) on the blocking
+/// pool instead of an async worker. `what` names the step if the task dies.
+async fn run_blocking<T: Send + 'static>(
+    what: &str,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|e| Err(format!("{what} failed: {e}")))
+}
+
+/// Pass `result` on, deleting the unverified download at `path` first when it
+/// failed.
+async fn remove_on_err<T>(result: Result<T, String>, path: &std::path::Path) -> Result<T, String> {
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    result
+}
+
+/// SHA256 check of a downloaded file, off the async workers.
+async fn verify_sha256_blocking(
+    file_path: &std::path::Path,
+    expected_hash: &str,
+) -> Result<(), String> {
+    let (path, expected) = (file_path.to_path_buf(), expected_hash.to_owned());
+    run_blocking("SHA256 verification", move || {
+        verify_sha256(&path, &expected)
+    })
+    .await
 }
 
 /// The managed core's configured proxy endpoint (port + scheme), if the core is
@@ -1396,6 +1444,68 @@ async fn swap_in_new_binary(
     Ok(())
 }
 
+/// Download a core release, check its SHA256 and extract the binary to a
+/// temp file in `core_dir`, returning that file. The archive is deleted on
+/// every path, and so is the extracted binary when extraction fails.
+async fn fetch_core_binary(
+    window: &Window,
+    url: &str,
+    version: &str,
+    asset_name: &str,
+    core_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    // Use unpredictable temp file names to prevent TOCTOU attacks
+    let temp_suffix = uuid::Uuid::new_v4();
+    let archive_path = core_dir.join(format!("core_update_{temp_suffix}.tmp"));
+
+    remove_on_err(
+        download_release_asset(window, url, &archive_path, UpdateComponent::Core).await,
+        &archive_path,
+    )
+    .await?;
+
+    emit_download_status_ext(
+        window,
+        Some(UpdateComponent::Core),
+        "Verifying file integrity...",
+        82,
+    );
+    let expected_hash = remove_on_err(
+        get_expected_sha256(Some(window.app_handle()), version, asset_name).await,
+        &archive_path,
+    )
+    .await?;
+    remove_on_err(
+        verify_sha256_blocking(&archive_path, &expected_hash).await,
+        &archive_path,
+    )
+    .await?;
+
+    emit_download_status_ext(
+        window,
+        Some(UpdateComponent::Core),
+        "Download complete, extracting core...",
+        84,
+    );
+    let temp_exe_path = core_dir.join(format!(
+        "{}_{}.tmp",
+        core_manager::core_binary_name(),
+        temp_suffix
+    ));
+    let extracted = run_blocking("Core extraction", {
+        let (archive, exe, asset_url) =
+            (archive_path.clone(), temp_exe_path.clone(), url.to_owned());
+        move || extract_core_binary(&archive, &exe, &asset_url)
+    })
+    .await;
+    let _ = tokio::fs::remove_file(&archive_path).await;
+    if let Err(e) = extracted {
+        let _ = tokio::fs::remove_file(&temp_exe_path).await;
+        return Err(e);
+    }
+    Ok(temp_exe_path)
+}
+
 async fn update_core_inner(
     window: Window,
     state: State<'_, MihomoState>,
@@ -1420,52 +1530,8 @@ async fn update_core_inner(
 
     let paths = core_manager::ensure_app_storage(app)?;
 
-    // Use unpredictable temp file names to prevent TOCTOU attacks
-    let temp_suffix = uuid::Uuid::new_v4();
-    let archive_path = paths
-        .core_dir
-        .join(format!("core_update_{temp_suffix}.tmp"));
-
-    if let Err(e) =
-        download_release_asset(&window, &url, &archive_path, UpdateComponent::Core).await
-    {
-        let _ = std::fs::remove_file(&archive_path);
-        return Err(e);
-    }
-
-    emit_download_status_ext(
-        &window,
-        Some(UpdateComponent::Core),
-        "Verifying file integrity...",
-        82,
-    );
-    let expected_hash = get_expected_sha256(Some(app), &version, &asset_name)
-        .await
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&archive_path);
-        })?;
-    verify_sha256(&archive_path, &expected_hash).inspect_err(|e| {
-        let _ = std::fs::remove_file(&archive_path);
-        let _ = e;
-    })?;
-
-    emit_download_status_ext(
-        &window,
-        Some(UpdateComponent::Core),
-        "Download complete, extracting core...",
-        84,
-    );
-    let temp_exe_path = paths.core_dir.join(format!(
-        "{}_{}.tmp",
-        core_manager::core_binary_name(),
-        temp_suffix
-    ));
-    if let Err(e) = extract_core_binary(&archive_path, &temp_exe_path, &url) {
-        let _ = std::fs::remove_file(&archive_path);
-        let _ = std::fs::remove_file(&temp_exe_path);
-        return Err(e);
-    }
-    let _ = std::fs::remove_file(&archive_path);
+    let temp_exe_path =
+        fetch_core_binary(&window, &url, &version, &asset_name, &paths.core_dir).await?;
 
     emit_download_status_ext(
         &window,
@@ -2064,7 +2130,7 @@ pub async fn update_geo_data(window: Window) -> Result<String, String> {
         "Verifying GeoIP...",
         45,
     );
-    verify_sha256(&geoip_path, &geoip_expected_hash)?;
+    verify_sha256_blocking(&geoip_path, &geoip_expected_hash).await?;
 
     // Download GeoSite
     emit_download_status_ext(
@@ -2089,7 +2155,7 @@ pub async fn update_geo_data(window: Window) -> Result<String, String> {
         "Verifying GeoSite...",
         90,
     );
-    verify_sha256(&geosite_path, &geosite_expected_hash)?;
+    verify_sha256_blocking(&geosite_path, &geosite_expected_hash).await?;
 
     // Apply updates — atomic swap pattern with rollback on failure.
     // Both geo files must succeed or neither is applied.
@@ -2099,16 +2165,44 @@ pub async fn update_geo_data(window: Window) -> Result<String, String> {
         "Applying updates...",
         95,
     );
-    let final_geoip = paths.core_dir.join("geoip.dat");
-    let final_geosite = paths.core_dir.join("geosite.dat");
+    run_blocking("Applying geo databases", {
+        let (core_dir, geoip, geosite) = (
+            paths.core_dir.clone(),
+            geoip_path.clone(),
+            geosite_path.clone(),
+        );
+        move || swap_in_geo_files(&core_dir, &geoip, &geosite)
+    })
+    .await?;
+
+    emit_download_status_ext(
+        &window,
+        Some(UpdateComponent::GeoData),
+        "Geo database update complete",
+        100,
+    );
+    Ok("Geo databases updated successfully".to_owned())
+}
+
+/// Move verified `geoip.dat` / `geosite.dat` downloads into `core_dir`
+/// atomically: the current files are renamed aside first, and any failed step
+/// puts both back, so either both new files apply or neither does. Blocking
+/// renames; run it through [`run_blocking`].
+fn swap_in_geo_files(
+    core_dir: &std::path::Path,
+    geoip_path: &std::path::Path,
+    geosite_path: &std::path::Path,
+) -> Result<(), String> {
+    let final_geoip = core_dir.join("geoip.dat");
+    let final_geosite = core_dir.join("geosite.dat");
 
     // Use timestamped backup names to avoid stale backup conflicts
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let old_geoip = paths.core_dir.join(format!("geoip.dat.bak.{ts}"));
-    let old_geosite = paths.core_dir.join(format!("geosite.dat.bak.{ts}"));
+    let old_geoip = core_dir.join(format!("geoip.dat.bak.{ts}"));
+    let old_geosite = core_dir.join(format!("geosite.dat.bak.{ts}"));
 
     // Move current files out of the way via rename (not copy).
     // This ensures the target path is free for the new file's rename.
@@ -2128,7 +2222,7 @@ pub async fn update_geo_data(window: Window) -> Result<String, String> {
     }
 
     // Apply geoip (target path is now free)
-    if let Err(e) = std::fs::rename(&geoip_path, &final_geoip) {
+    if let Err(e) = std::fs::rename(geoip_path, &final_geoip) {
         // Restore both backups: geosite.dat was already moved aside, and
         // deleting that backup here would lose the user's working file.
         if old_geoip.exists() {
@@ -2141,7 +2235,7 @@ pub async fn update_geo_data(window: Window) -> Result<String, String> {
     }
 
     // Apply geosite (target path is now free)
-    if let Err(e) = std::fs::rename(&geosite_path, &final_geosite) {
+    if let Err(e) = std::fs::rename(geosite_path, &final_geosite) {
         // geosite failed — rollback geoip too (both must succeed together)
         // Remove new geoip first so rename back won't hit "target exists"
         let _ = std::fs::remove_file(&final_geoip);
@@ -2161,14 +2255,7 @@ pub async fn update_geo_data(window: Window) -> Result<String, String> {
     // Clean up backups
     let _ = std::fs::remove_file(&old_geoip);
     let _ = std::fs::remove_file(&old_geosite);
-
-    emit_download_status_ext(
-        &window,
-        Some(UpdateComponent::GeoData),
-        "Geo database update complete",
-        100,
-    );
-    Ok("Geo databases updated successfully".to_owned())
+    Ok(())
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -2454,7 +2541,9 @@ async fn update_client_inner(
 
     // Create temp directory for the installer
     let temp_dir = std::env::temp_dir().join(format!("zephyr_update_{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&temp_dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
+    tokio::fs::create_dir_all(&temp_dir)
+        .await
+        .map_err(|e| format!("Failed to create temp dir: {e}"))?;
 
     // Determine file extension from download URL
     let asset_name = info
@@ -2480,7 +2569,7 @@ async fn update_client_inner(
             .strip_prefix("sha256:")
             .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
     }) else {
-        let _ = std::fs::remove_file(&dest_path);
+        let _ = tokio::fs::remove_file(&dest_path).await;
         return Err(
             "No valid integrity digest available for this release. Installer was deleted for security."
                 .to_owned(),
@@ -2492,10 +2581,13 @@ async fn update_client_inner(
         "Verifying installer integrity...",
         93,
     );
-    verify_sha256(&dest_path, hash).map_err(|e| {
-        let _ = std::fs::remove_file(&dest_path);
-        format!("SHA256 verification failed: {e}. Installer deleted for security.")
-    })?;
+    remove_on_err(
+        verify_sha256_blocking(&dest_path, hash).await.map_err(|e| {
+            format!("SHA256 verification failed: {e}. Installer deleted for security.")
+        }),
+        &dest_path,
+    )
+    .await?;
 
     // Verify Minisign Ed25519 signature
     let minisig_url = format!("{}.minisig", info.download_url);
@@ -2508,24 +2600,32 @@ async fn update_client_inner(
 
     // A signature is metadata: the short metadata budget, not the 30-minute
     // asset window, so a trickling server cannot stall the update here.
-    let sig_client = build_metadata_client(Some(window.app_handle()))
-        .await
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&dest_path);
-            format!("Failed to prepare signature download: {e}. Installer deleted for security.")
-        })?;
+    let sig_client = remove_on_err(
+        build_metadata_client(Some(window.app_handle()))
+            .await
+            .map_err(|e| {
+                format!(
+                    "Failed to prepare signature download: {e}. Installer deleted for security."
+                )
+            }),
+        &dest_path,
+    )
+    .await?;
     // 4 KB is more than enough for a Minisign signature. The cap is enforced
     // while reading, so an oversized body stops at 4 KB instead of buffering
     // the full metadata budget first. `get_text_capped` retries once through
     // the managed core when the body fails after the headers arrived.
     const MAX_SIG_SIZE: usize = 4096;
-    let signature_content = sig_client
-        .get_text_capped(&minisig_url, MAX_SIG_SIZE)
-        .await
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&dest_path);
-            format!("Failed to download signature: {e}. Installer deleted for security.")
-        })?;
+    let signature_content = remove_on_err(
+        sig_client
+            .get_text_capped(&minisig_url, MAX_SIG_SIZE)
+            .await
+            .map_err(|e| {
+                format!("Failed to download signature: {e}. Installer deleted for security.")
+            }),
+        &dest_path,
+    )
+    .await?;
 
     emit_download_status_ext(
         window,
@@ -2533,12 +2633,16 @@ async fn update_client_inner(
         "Verifying signature...",
         95,
     );
-    crate::minisign_verify::verify_minisign_signature(&dest_path, &signature_content).map_err(
-        |e| {
-            let _ = std::fs::remove_file(&dest_path);
-            format!("{e}. Installer deleted for security.")
-        },
-    )?;
+    let signature_check = run_blocking("Signature verification", {
+        let installer = dest_path.clone();
+        move || crate::minisign_verify::verify_minisign_signature(&installer, &signature_content)
+    })
+    .await;
+    remove_on_err(
+        signature_check.map_err(|e| format!("{e}. Installer deleted for security.")),
+        &dest_path,
+    )
+    .await?;
 
     // An AppImage is launched as a program, and a freshly written download
     // carries no executable bit — set it, or opening the file would fail.
@@ -2577,6 +2681,73 @@ async fn update_client_inner(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn geo_backups(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.contains(".bak."))
+            .collect()
+    }
+
+    #[test]
+    fn geo_swap_applies_both_files_and_drops_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let (geoip_tmp, geosite_tmp) = (dir.path().join("ip.tmp"), dir.path().join("site.tmp"));
+        std::fs::write(dir.path().join("geoip.dat"), b"old ip").unwrap();
+        std::fs::write(dir.path().join("geosite.dat"), b"old site").unwrap();
+        std::fs::write(&geoip_tmp, b"new ip").unwrap();
+        std::fs::write(&geosite_tmp, b"new site").unwrap();
+
+        swap_in_geo_files(dir.path(), &geoip_tmp, &geosite_tmp).unwrap();
+
+        assert_eq!(
+            std::fs::read(dir.path().join("geoip.dat")).unwrap(),
+            b"new ip"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("geosite.dat")).unwrap(),
+            b"new site"
+        );
+        assert!(!geoip_tmp.exists() && !geosite_tmp.exists());
+        assert!(geo_backups(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn geo_swap_failure_restores_both_previous_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let geoip_tmp = dir.path().join("ip.tmp");
+        std::fs::write(dir.path().join("geoip.dat"), b"old ip").unwrap();
+        std::fs::write(dir.path().join("geosite.dat"), b"old site").unwrap();
+        std::fs::write(&geoip_tmp, b"new ip").unwrap();
+
+        // The geosite download is missing, so its rename fails after geoip applied.
+        let err =
+            swap_in_geo_files(dir.path(), &geoip_tmp, &dir.path().join("missing.tmp")).unwrap_err();
+
+        assert!(err.contains("Both geo files rolled back"), "{err}");
+        assert_eq!(
+            std::fs::read(dir.path().join("geoip.dat")).unwrap(),
+            b"old ip"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("geosite.dat")).unwrap(),
+            b"old site"
+        );
+        assert!(geo_backups(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn discarded_partial_download_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.tmp");
+        let mut file = tokio::fs::File::create(&path).await.unwrap();
+        write_download_chunk(&mut file, b"chunk").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"chunk");
+
+        discard_partial_download(file, &path).await;
+        assert!(!path.exists());
+    }
 
     #[tokio::test]
     async fn rollback_puts_the_backup_binary_back() {
