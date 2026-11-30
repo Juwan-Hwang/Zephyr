@@ -27,8 +27,8 @@ jobs:
       - name: Install cargo-ndk & uniffi-bindgen
         run: |
           cargo install cargo-ndk
-          # Install uniffi-bindgen from source (0.28.x has no standalone binary on crates.io)
-          git clone --depth 1 --branch v0.28.3 https://github.com/mozilla/uniffi-rs.git /tmp/uniffi-src
+          # Install uniffi-bindgen from source (0.33.x has no standalone binary on crates.io)
+          git clone --depth 1 --branch v0.33.0 https://github.com/mozilla/uniffi-rs.git /tmp/uniffi-src
           rm -f /tmp/uniffi-src/rust-toolchain.toml
           cargo install --path /tmp/uniffi-src/examples/app/uniffi-bindgen-cli
 
@@ -102,7 +102,7 @@ jobs:
 
       - name: Install uniffi-bindgen
         run: |
-          git clone --depth 1 --branch v0.28.3 https://github.com/mozilla/uniffi-rs.git /tmp/uniffi-src
+          git clone --depth 1 --branch v0.33.0 https://github.com/mozilla/uniffi-rs.git /tmp/uniffi-src
           rm -f /tmp/uniffi-src/rust-toolchain.toml
           cargo install --path /tmp/uniffi-src/examples/app/uniffi-bindgen-cli
 

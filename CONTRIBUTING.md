@@ -103,8 +103,8 @@ PRs will not be merged if any CI check fails.
 
 ### Prerequisites
 
-- **Rust** 1.96.0+ (see `rust-toolchain.toml`)
-- **Node.js** 20.18.1+ (see `package.json` `engines.node`)
+- **Rust** 1.100.1+ (see `rust-toolchain.toml`)
+- **Node.js** 22.13+ / 24 / 26+ (see `package.json` `engines.node`)
 - **pnpm** 9+
 
 ### Build Commands
