@@ -409,11 +409,111 @@ fn enable_gnome_proxy(host: &str, port: &str, bypass: Option<&str>) -> bool {
     false
 }
 
+/// Local network addresses each platform skips when "ignore local network
+/// addresses" is on, in that platform's own syntax. Mirrors `LOCAL_BYPASS`
+/// in `src/ui/sysproxy-bypass.js`; keep the two in step.
+#[cfg(target_os = "windows")]
+const LOCAL_BYPASS: &[&str] = &[
+    "<local>",
+    "localhost",
+    "127.*",
+    "10.*",
+    "172.16.*",
+    "172.17.*",
+    "172.18.*",
+    "172.19.*",
+    "172.20.*",
+    "172.21.*",
+    "172.22.*",
+    "172.23.*",
+    "172.24.*",
+    "172.25.*",
+    "172.26.*",
+    "172.27.*",
+    "172.28.*",
+    "172.29.*",
+    "172.30.*",
+    "172.31.*",
+    "192.168.*",
+];
+#[cfg(target_os = "macos")]
+const LOCAL_BYPASS: &[&str] = &[
+    "localhost",
+    "127.0.0.1",
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "*.local",
+    "169.254/16",
+];
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const LOCAL_BYPASS: &[&str] = &[
+    "localhost",
+    "127.0.0.0/8",
+    "::1",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+];
+
+#[cfg(target_os = "windows")]
+const BYPASS_SEPARATOR: &str = ";";
+#[cfg(not(target_os = "windows"))]
+const BYPASS_SEPARATOR: &str = ",";
+
+/// The bypass string [`enable_sysproxy`] takes, built from the saved
+/// settings (`sys_proxy_bypass`, `sys_proxy_bypass_local`) the same way the
+/// frontend's `buildBypassString` builds it: local addresses first when on
+/// (absent means on), then the user's entries, repeats (any letter case)
+/// dropped. Used where the backend enables the proxy on its own (the tray),
+/// so a custom list is not reset to the default there.
+pub(crate) fn bypass_from_settings(custom: &[String], include_local: Option<bool>) -> String {
+    join_bypass(
+        LOCAL_BYPASS,
+        custom,
+        include_local.unwrap_or(true),
+        BYPASS_SEPARATOR,
+    )
+}
+
+fn join_bypass(local: &[&str], custom: &[String], include_local: bool, sep: &str) -> String {
+    let locals = local.iter().copied().filter(|_| include_local);
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<&str> = Vec::new();
+    for entry in locals.chain(custom.iter().map(String::as_str)) {
+        let entry = entry.trim();
+        if entry.is_empty() || !seen.insert(entry.to_ascii_lowercase()) {
+            continue;
+        }
+        out.push(entry);
+    }
+    out.join(sep)
+}
+
 /// Enable system proxy on KDE desktop environment.
 /// Returns true if all settings were applied successfully.
 #[cfg(target_os = "linux")]
-fn enable_kde_proxy(kwrite_cmd: &str, host: &str, port: &str) -> bool {
+fn enable_kde_proxy(kwrite_cmd: &str, host: &str, port: &str, bypass: Option<&str>) -> bool {
     let mut ok = true;
+
+    // KDE keeps the hosts the proxy skips in `NoProxyFor` (comma-separated).
+    // `None` leaves what is there, as on GNOME and macOS.
+    if let Some(list) = bypass {
+        ok &= Command::new(kwrite_cmd)
+            .args([
+                "--file",
+                "kioslaverc",
+                "--group",
+                "Proxy Settings",
+                "--key",
+                "NoProxyFor",
+                list,
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
 
     ok &= Command::new(kwrite_cmd)
         .args([
@@ -674,7 +774,8 @@ pub fn enable_sysproxy(
         validate_proxy_server(&server)?;
 
         let gnome_ok = has_gnome() && enable_gnome_proxy(&host, &port, bypass.as_deref());
-        let kde_ok = get_kde_cmd().is_some_and(|(cmd, _)| enable_kde_proxy(cmd, &host, &port));
+        let kde_ok = get_kde_cmd()
+            .is_some_and(|(cmd, _)| enable_kde_proxy(cmd, &host, &port, bypass.as_deref()));
         let xfce_ok = has_xfce() && enable_xfce_proxy(&host, &port);
         let success = gnome_ok || kde_ok || xfce_ok;
 
@@ -1427,5 +1528,30 @@ mod tests {
             &Err("read failed".to_owned()),
             Some(Z)
         ));
+    }
+}
+
+#[cfg(test)]
+mod bypass_from_settings_tests {
+    use super::join_bypass;
+
+    #[test]
+    fn local_first_then_custom_without_repeats() {
+        let custom = vec![
+            "Example.com".to_owned(),
+            " localhost ".to_owned(),
+            String::new(),
+        ];
+        assert_eq!(
+            join_bypass(&["localhost", "10.*"], &custom, true, ";"),
+            "localhost;10.*;Example.com"
+        );
+    }
+
+    #[test]
+    fn local_off_keeps_only_custom() {
+        let custom = vec!["a.test".to_owned(), "A.TEST".to_owned()];
+        assert_eq!(join_bypass(&["localhost"], &custom, false, ","), "a.test");
+        assert_eq!(join_bypass(&["localhost"], &[], false, ","), "");
     }
 }
