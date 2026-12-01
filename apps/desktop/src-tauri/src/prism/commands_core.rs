@@ -482,9 +482,6 @@ pub async fn prism_rebuild(
 
     tokio::task::spawn_blocking(move || {
         let _mode = mode_guard;
-        let compiled_network = external_apply
-            .as_ref()
-            .map(|_| crate::network_coordinator::coordinator::external_apply_network());
         // Held across the clean-base write and the compile, as every other
         // run_config.yaml writer does: an override apply in between would
         // otherwise be overwritten by this base, or be compiled over.
@@ -580,6 +577,14 @@ pub async fn prism_rebuild(
             Ok(scripts) => scripts,
             Err(error) => return Err(preparation_failure(&mut rollback, error)),
         };
+        // Sample right before taking the Prism lock and compiling so
+        // `note_external_apply` records the network state `ext.apply` actually
+        // compiles rules for (not a stale state from before waiting on the
+        // run-config lock), without holding the Prism mutex across blocking OS
+        // network detection.
+        let compiled_network = external_apply
+            .as_ref()
+            .map(|_| crate::network_coordinator::coordinator::external_apply_network());
         // Step 2: Apply all patches on the clean base
         let lock = lock_critical(&inner, BackendModule::Prism, codes::PRISM_LOCK_FAILED)?;
         let ext = lock

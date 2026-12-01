@@ -30,17 +30,29 @@ export function initSysProxyBypassSetting() {
 
     /** Entries shown on the row; null until the first read. @type {number|null} */
     let count = null;
+    /** Monotonic counters preventing stale reads/saves from clobbering newer UI state. */
+    let refreshSeq = 0;
+    let openSeq = 0;
+    let dialogSession = 0;
+    let destroyed = false;
     /** @type {ReturnType<typeof createFocusTrap> | null} */
     let trap = null;
+    /** Settles when the latest save write settles; open() waits before reading. @type {Promise<void>} */
+    let pendingSave = Promise.resolve();
 
     const renderCount = () => {
         if (display) display.textContent = count === null ? '' : t('sysProxyBypassCount', count);
     };
 
     const refresh = async () => {
+        if (destroyed) return;
+        const seq = ++refreshSeq;
         try {
-            count = (await loadBypassSettings()).custom.length;
+            const nextCount = (await loadBypassSettings()).custom.length;
+            if (destroyed || seq !== refreshSeq) return;
+            count = nextCount;
         } catch (err) {
+            if (destroyed || seq !== refreshSeq) return;
             settingsLogger.warn('Failed to read the system proxy bypass list', err);
         }
         renderCount();
@@ -48,23 +60,32 @@ export function initSysProxyBypassSetting() {
 
     const close = () => {
         if (!modal) return;
+        dialogSession++;
+        openSeq++;
         trap?.deactivate();
         modal.classList.add('hidden');
         modal.classList.remove('flex');
     };
 
     const open = async () => {
-        if (!modal) return;
+        if (!modal || destroyed) return;
+        const seq = ++openSeq;
+        let prefs;
         try {
-            const prefs = await loadBypassSettings();
-            if (input) input.value = prefs.custom.join('\n');
-            if (localToggle) localToggle.checked = prefs.includeLocal;
+            await pendingSave;
+            if (destroyed || seq !== openSeq) return;
+            prefs = await loadBypassSettings();
         } catch (err) {
+            if (destroyed || seq !== openSeq) return;
             // Not opened on a failed read: saving blank fields would erase the list.
             settingsLogger.warn('Failed to read the system proxy bypass list', err);
             showNotification(t('failedSaveSettings'), 'error');
             return;
         }
+        if (destroyed || seq !== openSeq) return;
+        dialogSession++;
+        if (input) input.value = prefs.custom.join('\n');
+        if (localToggle) localToggle.checked = prefs.includeLocal;
         modal.classList.remove('hidden');
         modal.classList.add('flex');
         trap?.destroy();
@@ -74,24 +95,33 @@ export function initSysProxyBypassSetting() {
     };
 
     const save = async () => {
-        if (!saveBtn || saveBtn.disabled) return;
+        if (destroyed || !saveBtn || saveBtn.disabled) return;
+        const sessionAtSave = dialogSession;
         saveBtn.disabled = true;
         saveBtn.setAttribute('aria-busy', 'true');
+        if (input) input.disabled = true;
+        if (localToggle) localToggle.disabled = true;
         try {
             let saved;
             try {
-                saved = await saveBypassSettings({
+                const write = saveBypassSettings({
                     custom: parseBypassEntries(input?.value ?? ''),
                     includeLocal: localToggle?.checked ?? true,
                 });
+                pendingSave = write.then(() => {}, () => {});
+                saved = await write;
             } catch (err) {
                 settingsLogger.error('Failed to save the system proxy bypass list', err);
                 showNotification(`${t('failedSaveSettings')}: ${err}`, 'error');
                 return;
             }
-            count = saved.custom.length;
-            renderCount();
-            close();
+            if (!destroyed) {
+                // Invalidate any earlier in-flight refresh() so it cannot overwrite the new count.
+                refreshSeq++;
+                count = saved.custom.length;
+                renderCount();
+                if (dialogSession === sessionAtSave) close();
+            }
             try {
                 await reapplySysProxyBypass();
             } catch (err) {
@@ -101,6 +131,8 @@ export function initSysProxyBypassSetting() {
         } finally {
             saveBtn.disabled = false;
             saveBtn.removeAttribute('aria-busy');
+            if (input) input.disabled = false;
+            if (localToggle) localToggle.disabled = false;
         }
     };
 
@@ -122,12 +154,16 @@ export function initSysProxyBypassSetting() {
     return {
         refresh,
         destroy: () => {
+            destroyed = true;
+            refreshSeq++;
+            close();
             openBtn?.removeEventListener('click', onOpen);
             cancelBtn?.removeEventListener('click', close);
             saveBtn?.removeEventListener('click', onSave);
             modal?.removeEventListener('click', onBackdrop);
             if (typeof offLang === 'function') offLang();
             trap?.destroy();
+            trap = null;
         },
     };
 }

@@ -287,9 +287,10 @@ export function createDnsReapply({ isSaved, apply, persist, setChecked, confirme
             // reload nobody asked for (the network coordinator's) cancelling
             // the restart recovery's restore was reported as a failed recovery.
             /** @type {Promise<boolean>} */
-            const outcome = own.then((ok) => {
+            const outcome = own.then(async (ok) => {
                 if (ok !== false || gen !== generation || restoreGen === restoreGeneration) return ok;
-                return started < restoresStarted && newestRestore ? newestRestore : false;
+                if (started < restoresStarted && newestRestore !== null) return await newestRestore;
+                return false;
             });
             newestRestore = outcome;
             return outcome;
@@ -857,19 +858,32 @@ export async function initDnsRewriteToggle() {
         confirmedReload();
         const restart = ++restartSeq;
         const revision = dnsConfirmationRevision;
-        if (!startupSynced) void reapply.initial(syncFromCore);
         // A restart inside a network change (a profile switch, TUN, a core
         // update) is followed by its recovery, whose rebuild replaces the
         // config again and re-applies the rewrite after it. Writing the
-        // rewrite onto the bare profile first only added a reload. Wait for
-        // the change to end and restore only if nothing restored or replaced
-        // the config since (a recovery that ended before its reload).
-        if (!appStore.get('isNetworkUpdating')) { void reapply.run(); return; }
+        // rewrite onto the bare profile first (including via a pending startup
+        // sync) only added an early reload. Wait for the change to end and
+        // restore only if nothing restored or replaced the config since.
+        const runAfterRestart = () => {
+            if (!startupSynced) {
+                void reapply.initial(async () => {
+                    if (restart !== restartSeq || revision !== dnsConfirmationRevision) return;
+                    if (!startupSynced) await syncFromCore();
+                    else void reapply.run();
+                });
+            } else {
+                void reapply.run();
+            }
+        };
+        if (!appStore.get('isNetworkUpdating')) { runAfterRestart(); return; }
         const off = appStore.subscribe('isNetworkUpdating', (/** @type {boolean} */ busy) => {
             if (busy) return;
             off?.();
-            if (restart !== restartSeq || revision !== dnsConfirmationRevision) return;
-            void reapply.run();
+            if (restart !== restartSeq || revision !== dnsConfirmationRevision) {
+                if (!startupSynced) void reapply.initial(syncFromCore);
+                return;
+            }
+            runAfterRestart();
         });
     });
     Bus.on(Events.DNS_RECONCILE, (/** @type {{ready: boolean}} */ data) => {
@@ -1022,7 +1036,16 @@ export async function initDnsRewriteToggle() {
         if (startupRetries >= STARTUP_SYNC_RETRIES) return false;
         startupRetries += 1;
         setTimeout(() => {
-            if (!startupSynced) void reapply.initial(syncFromCore);
+            if (startupSynced) return;
+            if (!appStore.get('isNetworkUpdating')) {
+                void reapply.initial(syncFromCore);
+                return;
+            }
+            const off = appStore.subscribe('isNetworkUpdating', (/** @type {boolean} */ busy) => {
+                if (busy) return;
+                off?.();
+                if (!startupSynced) void reapply.initial(syncFromCore);
+            });
         }, 1000 * startupRetries);
         return true;
     }
