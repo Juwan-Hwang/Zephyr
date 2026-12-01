@@ -891,6 +891,25 @@
 
                             <div class="h-px bg-[var(--zephyr-bg-muted)]"></div>
 
+                            <!-- System proxy bypass list (值行) -->
+                            <div class="flex items-center justify-between gap-4">
+                                <div class="flex items-center gap-4 min-w-0">
+                                    <div class="text-[var(--text-secondary)]">
+                                        <svg aria-hidden="true" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+                                    </div>
+                                    <div class="min-w-0">
+                                        <p id="setting-bypass-title" class="text-sm font-semibold text-[var(--text-primary)]" data-i18n="sysProxyBypass">Ignored Hosts &amp; Domains</p>
+                                        <p id="setting-bypass-desc" class="text-2xs text-[var(--text-muted)]" data-i18n="sysProxyBypassDesc">Don’t use the proxy for these addresses.</p>
+                                    </div>
+                                </div>
+                                <button type="button" id="bypass-config-btn" class="text-sm text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors flex items-center gap-1 shrink-0" aria-labelledby="setting-bypass-title current-bypass-display" aria-describedby="setting-bypass-desc">
+                                    <span id="current-bypass-display"></span>
+                                    <svg aria-hidden="true" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg>
+                                </button>
+                            </div>
+
+                            <div class="h-px bg-[var(--zephyr-bg-muted)]"></div>
+
                             <!-- Allow LAN -->
                             <div class="flex items-center justify-between">
                                 <div class="flex items-center gap-4">
@@ -1519,6 +1538,37 @@
             <div class="flex gap-3 justify-end mt-6">
                 <button id="port-config-cancel" class="btn-ghost" data-i18n="cancel">Cancel</button>
                 <button id="port-config-save" class="btn-primary" data-i18n="save">Save</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- System Proxy Bypass Modal -->
+    <div id="bypass-config-modal" role="dialog" aria-modal="true" aria-labelledby="bypass-config-title" aria-describedby="bypass-config-desc" class="fixed inset-0 z-[var(--z-modal)] hidden items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md">
+        <div class="glass-card w-[440px] p-6 border-accent/20 shadow-2xl shadow-accent/10">
+            <h3 id="bypass-config-title" class="dialog-title mb-1" data-i18n="sysProxyBypass">Ignored Hosts &amp; Domains</h3>
+            <p id="bypass-config-desc" class="text-xs text-[var(--text-secondary)] mb-6" data-i18n="sysProxyBypassHint">Enter one host or domain per line.</p>
+
+            <div class="space-y-4">
+                <div>
+                    <label for="bypass-custom-input" class="block text-xs font-medium text-[var(--text-muted)] mb-2" data-i18n="sysProxyBypassCustom">Custom</label>
+                    <textarea id="bypass-custom-input" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" class="form-control form-control-md form-control-mono resize-none w-full" placeholder="*.corp.example.com&#10;10.20.0.0/16"></textarea>
+                </div>
+
+                <div class="flex items-center justify-between gap-4">
+                    <div class="min-w-0">
+                        <p id="bypass-local-title" class="text-xs font-semibold text-[var(--text-primary)]" data-i18n="sysProxyBypassLocal">Ignore local network addresses</p>
+                        <p id="bypass-local-desc" class="text-2xs text-[var(--text-muted)] mt-0.5 truncate" data-i18n="sysProxyBypassLocalDesc">localhost, 127.*, 10.*, 172.16.*, 192.168.*, &lt;local&gt;</p>
+                    </div>
+                    <label class="ios-switch shrink-0">
+                        <input type="checkbox" id="bypass-local-toggle" checked aria-labelledby="bypass-local-title" aria-describedby="bypass-local-desc">
+                        <span class="switch-slider"></span>
+                    </label>
+                </div>
+            </div>
+
+            <div class="flex gap-3 justify-end mt-6">
+                <button id="bypass-config-cancel" class="btn-ghost" data-i18n="cancel">Cancel</button>
+                <button id="bypass-config-save" class="btn-primary" data-i18n="save">Save</button>
             </div>
         </div>
     </div>

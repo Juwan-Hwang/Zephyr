@@ -1,0 +1,133 @@
+// @ts-check
+/**
+ * Settings row "Ignored Hosts & Domains" and its dialog (#1477): edits the
+ * system proxy bypass list, saves it to settings.json and, when Zephyr's
+ * system proxy is on, applies it right away.
+ *
+ * @module ui/settings/sys-proxy-bypass
+ */
+
+import { t } from '../../i18n.js';
+import { settingsLogger } from '../../utils/logger.js';
+import { createFocusTrap } from '../../utils/focus-trap.js';
+import { showNotification } from '../notifications.js';
+import { Bus, Events } from '../events.js';
+import { loadBypassSettings, parseBypassEntries, saveBypassSettings } from '../sysproxy-bypass.js';
+import { reapplySysProxyBypass } from '../sysproxy.js';
+
+/**
+ * Wire the row and its dialog. Safe to call when the elements are missing.
+ * @returns {{ refresh: () => Promise<void>, destroy: () => void }}
+ */
+export function initSysProxyBypassSetting() {
+    const openBtn = /** @type {HTMLButtonElement|null} */ (document.getElementById('bypass-config-btn'));
+    const display = document.getElementById('current-bypass-display');
+    const modal = document.getElementById('bypass-config-modal');
+    const input = /** @type {HTMLTextAreaElement|null} */ (document.getElementById('bypass-custom-input'));
+    const localToggle = /** @type {HTMLInputElement|null} */ (document.getElementById('bypass-local-toggle'));
+    const cancelBtn = /** @type {HTMLButtonElement|null} */ (document.getElementById('bypass-config-cancel'));
+    const saveBtn = /** @type {HTMLButtonElement|null} */ (document.getElementById('bypass-config-save'));
+
+    /** Entries shown on the row; null until the first read. @type {number|null} */
+    let count = null;
+    /** @type {ReturnType<typeof createFocusTrap> | null} */
+    let trap = null;
+
+    const renderCount = () => {
+        if (display) display.textContent = count === null ? '' : t('sysProxyBypassCount', count);
+    };
+
+    const refresh = async () => {
+        try {
+            count = (await loadBypassSettings()).custom.length;
+        } catch (err) {
+            settingsLogger.warn('Failed to read the system proxy bypass list', err);
+        }
+        renderCount();
+    };
+
+    const close = () => {
+        if (!modal) return;
+        trap?.deactivate();
+        modal.classList.add('hidden');
+        modal.classList.remove('flex');
+    };
+
+    const open = async () => {
+        if (!modal) return;
+        try {
+            const prefs = await loadBypassSettings();
+            if (input) input.value = prefs.custom.join('\n');
+            if (localToggle) localToggle.checked = prefs.includeLocal;
+        } catch (err) {
+            // Not opened on a failed read: saving blank fields would erase the list.
+            settingsLogger.warn('Failed to read the system proxy bypass list', err);
+            showNotification(t('failedSaveSettings'), 'error');
+            return;
+        }
+        modal.classList.remove('hidden');
+        modal.classList.add('flex');
+        trap?.destroy();
+        trap = createFocusTrap(modal, { onEscape: close });
+        trap.activate();
+        input?.focus();
+    };
+
+    const save = async () => {
+        if (!saveBtn || saveBtn.disabled) return;
+        saveBtn.disabled = true;
+        saveBtn.setAttribute('aria-busy', 'true');
+        try {
+            let saved;
+            try {
+                saved = await saveBypassSettings({
+                    custom: parseBypassEntries(input?.value ?? ''),
+                    includeLocal: localToggle?.checked ?? true,
+                });
+            } catch (err) {
+                settingsLogger.error('Failed to save the system proxy bypass list', err);
+                showNotification(`${t('failedSaveSettings')}: ${err}`, 'error');
+                return;
+            }
+            count = saved.custom.length;
+            renderCount();
+            close();
+            try {
+                await reapplySysProxyBypass();
+            } catch (err) {
+                settingsLogger.error('Failed to apply the system proxy bypass list', err);
+                showNotification(`${t('sysProxyBypassApplyFailed')}: ${err}`, 'error');
+            }
+        } finally {
+            saveBtn.disabled = false;
+            saveBtn.removeAttribute('aria-busy');
+        }
+    };
+
+    /** @param {MouseEvent} e */
+    const onBackdrop = (e) => {
+        if (e.target === modal) close();
+    };
+    const onOpen = () => { void open(); };
+    const onSave = () => { void save(); };
+
+    openBtn?.addEventListener('click', onOpen);
+    cancelBtn?.addEventListener('click', close);
+    saveBtn?.addEventListener('click', onSave);
+    modal?.addEventListener('click', onBackdrop);
+    const offLang = Bus.on(Events.LANGUAGE_CHANGED, renderCount);
+
+    void refresh();
+
+    return {
+        refresh,
+        destroy: () => {
+            openBtn?.removeEventListener('click', onOpen);
+            cancelBtn?.removeEventListener('click', close);
+            saveBtn?.removeEventListener('click', onSave);
+            modal?.removeEventListener('click', onBackdrop);
+            if (typeof offLang === 'function') offLang();
+            trap?.destroy();
+        },
+    };
+}

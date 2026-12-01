@@ -88,9 +88,16 @@ pub fn has_ownership(app: &AppHandle) -> bool {
 /// before an administrator relaunch or a restart), and restoring the old
 /// address would send other applications to a closed port. Without it the
 /// marker's address is used.
+///
+/// `bypass` is the list of hosts the proxy skips, joined as
+/// [`enable_sysproxy`] takes it; `None` keeps that command's default.
 #[command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn restore_sys_proxy(app: AppHandle, server: Option<String>) -> Result<(), String> {
+pub fn restore_sys_proxy(
+    app: AppHandle,
+    server: Option<String>,
+    bypass: Option<String>,
+) -> Result<(), String> {
     // Held through the exit check and the enable, and by the relaunch's
     // suspend: a restore that passed the check finishes before the suspend
     // turns the proxy off, so the suspend is the last change before the core
@@ -107,7 +114,7 @@ pub fn restore_sys_proxy(app: AppHandle, server: Option<String>) -> Result<(), S
     }
     let owned = read_ownership(&app).ok_or("No proxy ownership marker found")?;
     let target = restore_target(&owned, server.as_deref());
-    enable_sysproxy(app, target, None)?;
+    enable_sysproxy(app, target, bypass)?;
     Ok(())
 }
 
@@ -374,10 +381,9 @@ fn enable_gnome_proxy(host: &str, port: &str, bypass: Option<&str>) -> bool {
                 .map(|h| format!("'{h}'"))
                 .collect();
 
-            if !hosts.is_empty() {
-                let formatted_bp = format!("[{}]", hosts.join(", "));
-                ok &= gsettings_set("org.gnome.system.proxy", "ignore-hosts", &formatted_bp);
-            }
+            // An empty list is the user's choice to skip nothing.
+            let formatted_bp = format!("[{}]", hosts.join(", "));
+            ok &= gsettings_set("org.gnome.system.proxy", "ignore-hosts", &formatted_bp);
         }
     }
 
@@ -626,7 +632,20 @@ pub fn enable_sysproxy(
     {
         let (host, port) = parse_host_port(&server)?;
         validate_proxy_server(&server)?;
-        let bypass_clone = bypass.clone();
+        // `-setproxybypassdomains` takes each domain as its own argument, and
+        // the word `Empty` to clear the list.
+        let bypass_domains: Option<Vec<String>> = bypass.as_deref().map(|bp| {
+            let domains: Vec<String> = bp
+                .split(',')
+                .map(|h| h.trim().to_owned())
+                .filter(|h| !h.is_empty())
+                .collect();
+            if domains.is_empty() {
+                vec!["Empty".to_owned()]
+            } else {
+                domains
+            }
+        });
         apply_networksetup_for_services(|service| {
             // HTTP 代理
             run_networksetup(&["-setwebproxy", service, &host, &port])?;
@@ -638,8 +657,10 @@ pub fn enable_sysproxy(
             run_networksetup(&["-setsocksfirewallproxy", service, &host, &port])?;
             run_networksetup(&["-setsocksfirewallproxystate", service, "on"])?;
             // 代理绕过列表
-            if let Some(ref bp) = bypass_clone {
-                run_networksetup(&["-setproxybypassdomains", service, bp])?;
+            if let Some(ref domains) = bypass_domains {
+                let mut args: Vec<&str> = vec!["-setproxybypassdomains", service];
+                args.extend(domains.iter().map(String::as_str));
+                run_networksetup(&args)?;
             }
             Ok(())
         })?;

@@ -13,10 +13,17 @@ vi.mock('../utils/logger.js', () => ({
     sysproxyLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 vi.mock('@zephyr/shared', () => ({
-    COMMANDS: { RESTORE_SYS_PROXY: 'restore_sys_proxy', GET_SYS_PROXY: 'get_sys_proxy' },
+    COMMANDS: {
+        RESTORE_SYS_PROXY: 'restore_sys_proxy',
+        GET_SYS_PROXY: 'get_sys_proxy',
+        ENABLE_SYSPROXY: 'enable_sysproxy',
+        HAS_SYSPROXY_OWNERSHIP: 'has_sysproxy_ownership',
+    },
 }));
+const bypass = { currentBypassString: vi.fn(async () => 'localhost,10.0.0.0/8') };
+vi.mock('./sysproxy-bypass.js', () => bypass);
 
-const { restoreSysProxy } = await import('./sysproxy.js');
+const { restoreSysProxy, setSysProxyEnabled, reapplySysProxyBypass } = await import('./sysproxy.js');
 
 const restoreCalls = () => api.invoke.mock.calls.filter(([cmd]) => cmd === 'restore_sys_proxy');
 
@@ -29,14 +36,14 @@ describe('restoreSysProxy', () => {
     it('restores toward the port the running core listens on', async () => {
         api.getConfig.mockResolvedValue({ 'mixed-port': 7897 });
         await restoreSysProxy();
-        expect(restoreCalls()).toEqual([['restore_sys_proxy', { server: '127.0.0.1:7897' }]]);
+        expect(restoreCalls()).toEqual([['restore_sys_proxy', { server: '127.0.0.1:7897', bypass: 'localhost,10.0.0.0/8' }]]);
         expect(store.set).toHaveBeenCalledWith('isSysProxyEnabled', true);
     });
 
     it('falls back to the legacy http port', async () => {
         api.getConfig.mockResolvedValue({ port: 8080 });
         await restoreSysProxy();
-        expect(restoreCalls()).toEqual([['restore_sys_proxy', { server: '127.0.0.1:8080' }]]);
+        expect(restoreCalls()).toEqual([['restore_sys_proxy', { server: '127.0.0.1:8080', bypass: 'localhost,10.0.0.0/8' }]]);
     });
 
     it('leaves the proxy off when the core has no http listener', async () => {
@@ -44,5 +51,45 @@ describe('restoreSysProxy', () => {
         await restoreSysProxy();
         expect(restoreCalls()).toEqual([]);
         expect(store.set).not.toHaveBeenCalledWith('isSysProxyEnabled', true);
+    });
+});
+
+const enableCalls = () => api.invoke.mock.calls.filter(([cmd]) => cmd === 'enable_sysproxy');
+
+describe('system proxy bypass list', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        api.invoke.mockImplementation(async () => false);
+        api.getConfig.mockResolvedValue({ 'mixed-port': 7890 });
+        bypass.currentBypassString.mockResolvedValue('localhost,10.0.0.0/8');
+    });
+
+    it('enabling passes the saved bypass list', async () => {
+        await setSysProxyEnabled(true);
+        expect(enableCalls()).toEqual([['enable_sysproxy', { server: '127.0.0.1:7890', bypass: 'localhost,10.0.0.0/8' }]]);
+    });
+
+    it('passes null when the settings cannot be read (backend default)', async () => {
+        bypass.currentBypassString.mockResolvedValue(null);
+        await setSysProxyEnabled(true);
+        expect(enableCalls()).toEqual([['enable_sysproxy', { server: '127.0.0.1:7890', bypass: null }]]);
+    });
+
+    it('re-applies a proxy Zephyr has on', async () => {
+        api.invoke.mockImplementation(async (cmd) => cmd === 'get_sys_proxy' || cmd === 'has_sysproxy_ownership');
+        await expect(reapplySysProxyBypass()).resolves.toBe(true);
+        expect(enableCalls()).toEqual([['enable_sysproxy', { server: '127.0.0.1:7890', bypass: 'localhost,10.0.0.0/8' }]]);
+    });
+
+    it('leaves a proxy that is off alone', async () => {
+        api.invoke.mockImplementation(async (cmd) => cmd === 'has_sysproxy_ownership');
+        await expect(reapplySysProxyBypass()).resolves.toBe(false);
+        expect(enableCalls()).toEqual([]);
+    });
+
+    it("leaves another program's proxy alone", async () => {
+        api.invoke.mockImplementation(async (cmd) => cmd === 'get_sys_proxy');
+        await expect(reapplySysProxyBypass()).resolves.toBe(false);
+        expect(enableCalls()).toEqual([]);
     });
 });

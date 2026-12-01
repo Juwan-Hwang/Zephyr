@@ -11,6 +11,7 @@ import { translations, currentLang, t } from '../i18n.js';
 import { updateTrayStatus } from './tray.js';
 import { appStore } from './state.js';
 import { COMMANDS } from '@zephyr/shared';
+import { currentBypassString } from './sysproxy-bypass.js';
 
 export async function updateSysProxyUI() {
     const statusText = document.getElementById('proxy-status-text');
@@ -129,7 +130,9 @@ async function _doSetSysProxyEnabled(enabled) {
         }
         await invoke(COMMANDS.ENABLE_SYSPROXY, {
             server: `127.0.0.1:${currentPort}`,
-            bypass: null,
+            // The hosts the user chose to skip (null: settings unreadable,
+            // the backend's default list applies).
+            bypass: await currentBypassString(),
         });
     } else {
         await invoke(COMMANDS.DISABLE_SYSPROXY);
@@ -176,9 +179,34 @@ export function restoreSysProxy() {
             sysproxyLogger.warn('System proxy not restored: the core exposes no HTTP proxy port');
             return;
         }
-        await invoke(COMMANDS.RESTORE_SYS_PROXY, { server: `127.0.0.1:${currentPort}` });
+        await invoke(COMMANDS.RESTORE_SYS_PROXY, {
+            server: `127.0.0.1:${currentPort}`,
+            bypass: await currentBypassString(),
+        });
         appStore.set('isSysProxyEnabled', true);
         await updateSysProxyUI();
+    });
+}
+
+/**
+ * Apply a changed bypass list: when Zephyr's system proxy is on, enable it again
+ * so the OS picks up the new list. Serialized with every other transition,
+ * and the state is read inside the chain, so a proxy turned off meanwhile
+ * stays off.
+ * @returns {Promise<boolean>} whether the proxy was on and was re-applied
+ * @throws {unknown} the backend error of the re-apply
+ */
+export function reapplySysProxyBypass() {
+    return _enqueueSysProxy(async () => {
+        // Only a proxy Zephyr turned on: re-enabling another program's
+        // would point it at Zephyr's port.
+        const [active, owned] = await Promise.all([
+            invoke(COMMANDS.GET_SYS_PROXY),
+            invoke(COMMANDS.HAS_SYSPROXY_OWNERSHIP),
+        ]);
+        if (!active || !owned) return false;
+        await _doSetSysProxyEnabled(true);
+        return true;
     });
 }
 

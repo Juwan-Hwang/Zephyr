@@ -77,6 +77,8 @@ function dropOpenModal(id) {
     el.remove();
 }
 import { initSettingsNav } from './settings-nav.js';
+import { initSysProxyBypassSetting } from './settings/sys-proxy-bypass.js';
+import { reapplySysProxyBypass } from './sysproxy.js';
 import { createStatusRing } from './status-ring.js';
 import * as prism from './prism.js';
 
@@ -2866,6 +2868,9 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     resetTo('speed_test_max_secs', null);
                     resetTo('show_exit_ip', false);
                     resetTo('speed_test_enabled', false);
+                    // System proxy bypass list: no custom entries, local addresses skipped.
+                    resetTo('sys_proxy_bypass', []);
+                    resetTo('sys_proxy_bypass_local', null);
                     // Owned by the auto-switch switch: if it was turned on while the
                     // reset ran, this snapshot must not save it back off.
                     if (failoverToggle) resetTo('failover_enabled', !!appStore.get('failoverEnabled'));
@@ -2898,6 +2903,12 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                         afterSpeedSettingsReset(speedResetToken);
                     });
                     appSettingsSaved = true;
+                    // The bypass list went back to the default: show it, and
+                    // hand it to a system proxy Zephyr has on.
+                    void bypassSetting.refresh();
+                    reapplySysProxyBypass().catch((e) =>
+                        settingsLogger.warn('Failed to apply the reset system proxy bypass list', e)
+                    );
                     // The switches' preferences are cleared: a core started from
                     // now on runs what the profile holds, the defaults once the
                     // reset wrote them there, else a value not known here.
@@ -3457,6 +3468,10 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     if (portConfigBtn) {
         portConfigBtn.addEventListener('click', openPortModal);
     }
+
+    // ---- System proxy bypass list (row below the ports) ----
+    const bypassSetting = initSysProxyBypassSetting();
+    registerCleanup(bypassSetting.destroy);
     if (portCancelBtn) {
         portCancelBtn.addEventListener('click', closePortModal);
     }

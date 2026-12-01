@@ -202,6 +202,16 @@ pub(crate) struct Settings {
     /// current node.
     #[serde(default)]
     show_exit_ip: bool,
+    /// Hosts and domains the system proxy skips, one entry each, as the user
+    /// typed them in the settings page. The frontend joins them with the
+    /// platform's separator when it turns the system proxy on.
+    #[serde(default)]
+    sys_proxy_bypass: Vec<String>,
+    /// Whether the system proxy also skips local network addresses
+    /// (localhost, 127.*, 10.*, 172.16-31.*, 192.168.*, `<local>`); `None`
+    /// means the default, on.
+    #[serde(default)]
+    sys_proxy_bypass_local: Option<bool>,
     // --- Global user preferences (applied to all profiles) ---
     /// Proxy mode: rule, global, or direct.
     #[serde(default)]
@@ -845,6 +855,9 @@ fn save_settings(
     next.speed_test_max_secs = guard.speed_test_max_secs;
     next.speed_test_enabled = guard.speed_test_enabled;
     next.show_exit_ip = guard.show_exit_ip;
+    // The system proxy bypass list is saved by its own dialog as a patch.
+    next.sys_proxy_bypass.clone_from(&guard.sys_proxy_bypass);
+    next.sys_proxy_bypass_local = guard.sys_proxy_bypass_local;
     // DNS choices and server edits also use patch_settings. An unrelated
     // full snapshot must not restore the values from before those edits.
     next.dns_rewrite_enabled = guard.dns_rewrite_enabled;
@@ -1094,6 +1107,8 @@ fn patch_settings_blocking(
             modified = true;
         }
         patch_field!(custom_args);
+        patch_field!(sys_proxy_bypass);
+        patch_field!(sys_proxy_bypass_local);
         // A non-null mode was already rejected during validation, so only an
         // explicit null (Restore Defaults) reaches here: it is an intentional
         // preference reset, not a live mode change. Live mode changes go
