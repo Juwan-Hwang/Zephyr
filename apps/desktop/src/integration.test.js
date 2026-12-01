@@ -881,6 +881,7 @@ describe('Rust Settings struct ↔ Frontend settings.xxx field contract', () => 
         'speed_test_url',
         'speed_test_max_secs',
         'show_exit_ip',
+        'speed_test_enabled',
     ];
 
     // All settings.xxx property accesses in frontend JS code
@@ -915,6 +916,7 @@ describe('Rust Settings struct ↔ Frontend settings.xxx field contract', () => 
         'speed_test_url',     // speed-test.js
         'speed_test_max_secs', // speed-test.js
         'show_exit_ip',       // home-stats.js, settings/speed-settings.js
+        'speed_test_enabled', // settings/speed-settings.js
     ];
 
     it('every listed Rust field is still declared in lib.rs', () => {

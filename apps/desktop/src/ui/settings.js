@@ -2853,11 +2853,12 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     resetTo('copy_env_format', '');
                     resetTo('log_retention_days', 3);
                     resetTo('log_max_file_mb', 50);
-                    // Latency test address, download test and the IP line (null: the default).
+                    // Latency test address, download test (off, its file and time) and the IP line (null: the default).
                     resetTo('latency_test_url', null);
                     resetTo('speed_test_url', null);
                     resetTo('speed_test_max_secs', null);
                     resetTo('show_exit_ip', false);
+                    resetTo('speed_test_enabled', false);
                     // Owned by the auto-switch switch: if it was turned on while the
                     // reset ran, this snapshot must not save it back off.
                     if (failoverToggle) resetTo('failover_enabled', !!appStore.get('failoverEnabled'));

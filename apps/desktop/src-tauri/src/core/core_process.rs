@@ -2025,6 +2025,9 @@ async fn confirm_started_root_listener(
     .await;
 }
 
+/// How long after a core start the page's recovery rebuild may take to begin.
+const EXTERNAL_REBUILD_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Notify the network coordinator that a fresh core instance was started.
 /// The new process has no rules applied, so the coordinator's `applied_state`
 /// is now stale and must be re-evaluated.
@@ -2036,6 +2039,13 @@ async fn notify_core_started(app: &AppHandle) {
     if let Some(coordinator) =
         app.try_state::<crate::network_coordinator::NetworkCoordinatorHandle>()
     {
+        // With the window open, the page's restart recovery rebuilds Prism and
+        // reloads the core right after this start. The coordinator waits for
+        // that rebuild instead of reloading the same rules again on its own
+        // (which also replaced the config under the recovery's DNS restore).
+        if app.get_webview_window("main").is_some() {
+            crate::network_coordinator::coordinator::expect_external_apply(EXTERNAL_REBUILD_GRACE);
+        }
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             coordinator.notify(crate::network_coordinator::NetworkChangeReason::Manual),

@@ -1,6 +1,6 @@
 //! Network change coordinator: debounce state machine and single-flight rule application.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager as _};
@@ -22,6 +22,86 @@ const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 const MAX_DEBOUNCE_WAIT: Duration = Duration::from_secs(10);
 
 use super::detector::{detect_network_state, invalidate_ssid_cache};
+/// How long a debounced apply waits at most for a frontend rebuild that was
+/// announced (core start with a window open) or is running. Past this the
+/// coordinator applies on its own, as it always did.
+const MAX_EXTERNAL_APPLY_WAIT: Duration = Duration::from_secs(30);
+
+/// How often a debounced apply re-checks a frontend rebuild it waits for.
+const EXTERNAL_APPLY_POLL: Duration = Duration::from_millis(250);
+
+/// Frontend Prism rebuilds (`prism_rebuild`) in progress.
+static EXTERNAL_APPLIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Until when a rebuild announced by a core start may still begin.
+static EXTERNAL_APPLY_EXPECTED_UNTIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// A core start with the window open is followed by the page's restart
+/// recovery, which rebuilds Prism (rules, patches and overrides) and reloads
+/// the core once. Announce it, so the coordinator's own apply for that start
+/// waits for the rebuild instead of reloading the same rules a second time.
+pub(crate) fn expect_external_apply(within: Duration) {
+    let until = std::time::Instant::now() + within;
+    if let Ok(mut guard) = EXTERNAL_APPLY_EXPECTED_UNTIL.lock() {
+        *guard = Some(guard.map_or(until, |current| current.max(until)));
+    }
+}
+
+/// Marks a frontend Prism rebuild in progress for its whole run.
+#[must_use]
+pub(crate) struct ExternalApplyGuard;
+
+impl ExternalApplyGuard {
+    pub(crate) fn acquire() -> Self {
+        EXTERNAL_APPLIES.fetch_add(1, SeqCst);
+        // The announced rebuild has begun: the running count covers it now.
+        if let Ok(mut guard) = EXTERNAL_APPLY_EXPECTED_UNTIL.lock() {
+            *guard = None;
+        }
+        Self
+    }
+}
+
+impl Drop for ExternalApplyGuard {
+    fn drop(&mut self) {
+        EXTERNAL_APPLIES.fetch_sub(1, SeqCst);
+    }
+}
+
+/// Whether a frontend rebuild runs or was announced and may still begin.
+pub(crate) fn external_apply_pending() -> bool {
+    if EXTERNAL_APPLIES.load(SeqCst) > 0 {
+        return true;
+    }
+    EXTERNAL_APPLY_EXPECTED_UNTIL
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .is_some_and(|until| std::time::Instant::now() < until)
+}
+
+/// Whether a debounced apply should wait (again) for a frontend rebuild:
+/// one is pending and the wait has not reached its ceiling.
+#[must_use]
+pub fn should_wait_for_external_apply(pending: bool, waited: Duration) -> bool {
+    pending && waited < MAX_EXTERNAL_APPLY_WAIT
+}
+
+/// The network a frontend rebuild compiles its rules for, read before it
+/// compiles them.
+pub(crate) fn external_apply_network() -> NetworkState {
+    detect_network_state()
+}
+
+/// A frontend rebuild reloaded the complete rules for `network`: record them
+/// as applied, so the coordinator does not reload them again. A network that
+/// changed meanwhile still differs and is applied as before.
+pub(crate) fn note_external_apply(app: &AppHandle, network: NetworkState) {
+    if let Some(handle) = app.try_state::<NetworkCoordinatorHandle>() {
+        handle.mark_applied(network);
+    }
+}
+
 use super::types::{CoordinatorMetrics, CoreApplyResult, NetworkChangeReason, NetworkState};
 
 /// Shared coordinator state passed to the actor loop and helper functions.
@@ -216,6 +296,7 @@ async fn coordinator_actor_loop(
     let mut debounce_anchor: Option<Instant> = None;
     let mut last_reason: Option<NetworkChangeReason> = None;
     let mut last_deferred_deadline: Option<Instant> = None;
+    let mut external_wait_started: Option<Instant> = None;
     // 5-second polling interval for robust fallback without excessive CPU overhead
     let mut polling_interval = tokio::time::interval(Duration::from_secs(5));
     polling_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -366,6 +447,14 @@ async fn coordinator_actor_loop(
                     None => std::future::pending().await,
                 }
             }, if debounce_deadline.is_some() => {
+                // A page rebuild after a core start reloads these rules
+                // itself: wait for it, then re-check (usually a no-op).
+                let waited_since = *external_wait_started.get_or_insert_with(Instant::now);
+                if should_wait_for_external_apply(external_apply_pending(), waited_since.elapsed()) {
+                    debounce_deadline = Some(Instant::now() + EXTERNAL_APPLY_POLL);
+                    continue;
+                }
+                external_wait_started = None;
                 debounce_deadline = None;
                 debounce_anchor = None;
                 if let Ok(mut m) = shared.metrics.lock() {

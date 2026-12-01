@@ -423,6 +423,8 @@ export const appStore = createStore('zephyr.app', {
     // Network state
     isNetworkUpdating: false,
     isTestingLatency: false,
+    /** When the running latency test began (ms epoch), for the stale-lock check. */
+    latencyTestStartTime: null,
     /** The core is running on the built-in minimal config: no subscription added yet. */
     noSubscription: false,
 
@@ -457,6 +459,10 @@ export const appStore = createStore('zephyr.app', {
     // Failover
     failoverEnabled: false, // Actual value synced from settings.json in initSettings()
 
+    // Download speed test (off by default). Actual value synced from settings.json
+    // by the switch in settings/speed-settings.js.
+    speedTestEnabled: false,
+
     // Network Optimization
     networkOptimAutoApply: false,
 
@@ -481,7 +487,7 @@ export const appStore = createStore('zephyr.app', {
         // and restored as true on the next init, permanently locking out
         // every operation that checks it (switchConfig, TUN toggle, mode
         // selector, etc.).
-        'isNetworkUpdating', 'isTestingLatency', 'noSubscription',
+        'isNetworkUpdating', 'isTestingLatency', 'latencyTestStartTime', 'noSubscription',
     ],
 });
 

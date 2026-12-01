@@ -465,6 +465,11 @@ pub async fn prism_rebuild(
     options: Option<ApplyOptions>,
     with_overrides: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    // A rebuild of every patch (no options) stands in for the network
+    // coordinator's own apply: it waits for this one and skips its reload.
+    let external_apply = options
+        .is_none()
+        .then(crate::network_coordinator::coordinator::ExternalApplyGuard::acquire);
     let opts = options.unwrap_or_default();
     let combined = with_overrides.unwrap_or(false);
     let inner = std::sync::Arc::clone(&state.inner);
@@ -477,6 +482,9 @@ pub async fn prism_rebuild(
 
     tokio::task::spawn_blocking(move || {
         let _mode = mode_guard;
+        let compiled_network = external_apply
+            .as_ref()
+            .map(|_| crate::network_coordinator::coordinator::external_apply_network());
         // Held across the clean-base write and the compile, as every other
         // run_config.yaml writer does: an override apply in between would
         // otherwise be overwritten by this base, or be compiled over.
@@ -763,6 +771,12 @@ pub async fn prism_rebuild(
             hot_reload_uncertain,
             hot_reload_error,
         );
+        if let Some(network) = compiled_network {
+            if hot_reload_success == Some(true) && !hot_reload_uncertain {
+                crate::network_coordinator::coordinator::note_external_apply(&app, network);
+            }
+        }
+        drop(external_apply);
         if hot_reload_success == Some(true) && super::host::rule_annotations_confirmed() {
             let mut lock = lock_critical(&inner, BackendModule::Prism, codes::PRISM_LOCK_FAILED)?;
             lock.last_trace = value

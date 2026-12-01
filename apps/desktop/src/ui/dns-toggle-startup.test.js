@@ -387,6 +387,64 @@ describe('DNS rewrite switch at startup', () => {
         expect(toggle.checked).toBe(false);
     });
 
+    it('a restart inside a network change waits for its recovery instead of re-applying DNS onto the bare profile', async () => {
+        vi.resetModules();
+        document.body.innerHTML = '<input type="checkbox" id="dns-rewrite-toggle">';
+        const { initDnsRewriteToggle } = await import('./dns-shared.js');
+        const { Bus, Events } = await import('./events.js');
+        const { appStore } = await import('./state.js');
+        getConfig.mockReset().mockResolvedValue({ dns: { enable: true } });
+        getSetting.mockImplementation(async (key, fallback) => key === 'dns_rewrite_enabled' ? true : fallback);
+        patchConfig.mockReset().mockResolvedValue(undefined);
+        try {
+            await initDnsRewriteToggle();
+            await vi.waitFor(() => expect(patchConfig).toHaveBeenCalledOnce());
+            patchConfig.mockClear();
+            // A profile switch: the restart lands while the switch holds the lock.
+            appStore.set('isNetworkUpdating', true);
+            Bus.emit(Events.CORE_RESTARTED, {});
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(patchConfig).not.toHaveBeenCalled();
+            // Its recovery rebuilds and reloads: the rewrite is restored once, after it.
+            /** @type {Promise<unknown>[]} */
+            const restoring = [];
+            Bus.emit(Events.CONFIG_UPDATED, { reloaded: true, waitFor: (/** @type {Promise<unknown>} */ p) => { restoring.push(p); } });
+            await expect(Promise.all(restoring)).resolves.toEqual([true]);
+            expect(patchConfig).toHaveBeenCalledOnce();
+            appStore.set('isNetworkUpdating', false);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(patchConfig).toHaveBeenCalledOnce();
+        } finally {
+            appStore.set('isNetworkUpdating', false);
+            getSetting.mockImplementation(async () => false);
+        }
+    });
+
+    it('a restart inside a network change still restores DNS when no recovery reload follows', async () => {
+        vi.resetModules();
+        document.body.innerHTML = '<input type="checkbox" id="dns-rewrite-toggle">';
+        const { initDnsRewriteToggle } = await import('./dns-shared.js');
+        const { Bus, Events } = await import('./events.js');
+        const { appStore } = await import('./state.js');
+        getConfig.mockReset().mockResolvedValue({ dns: { enable: true } });
+        getSetting.mockImplementation(async (key, fallback) => key === 'dns_rewrite_enabled' ? true : fallback);
+        patchConfig.mockReset().mockResolvedValue(undefined);
+        try {
+            await initDnsRewriteToggle();
+            await vi.waitFor(() => expect(patchConfig).toHaveBeenCalledOnce());
+            patchConfig.mockClear();
+            appStore.set('isNetworkUpdating', true);
+            Bus.emit(Events.CORE_RESTARTED, {});
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            expect(patchConfig).not.toHaveBeenCalled();
+            appStore.set('isNetworkUpdating', false);
+            await vi.waitFor(() => expect(patchConfig).toHaveBeenCalledOnce());
+        } finally {
+            appStore.set('isNetworkUpdating', false);
+            getSetting.mockImplementation(async () => false);
+        }
+    });
+
     it('a failed startup read is retried on its own when no restart comes', async () => {
         vi.resetModules();
         vi.useFakeTimers();

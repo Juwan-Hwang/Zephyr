@@ -110,7 +110,7 @@
                     <div class="home-strip-sep" aria-hidden="true"></div>
                     <div class="home-strip-cell is-mode">
                         <div id="mode-selector-container" role="group" aria-label="Proxy Mode" data-i18n-aria-label="mode" class="relative grid grid-cols-3 items-stretch p-1 bg-[var(--zephyr-bg-muted)] rounded-full border border-[var(--zephyr-border-subtle)] h-10 w-full transition-all duration-[var(--zephyr-time-standard)]">
-                            <div id="mode-slider" class="absolute top-1 bottom-1 start-1 w-[calc((100%-8px)/3)] bg-[var(--zephyr-bg-muted)] rounded-full shadow-sm border border-[var(--zephyr-border-default)] transition-all duration-[var(--zephyr-time-standard)] ease-out will-change-transform"></div>
+                            <div id="mode-slider" class="absolute top-1 bottom-1 start-1 w-[calc((100%-8px)/3)] bg-[var(--zephyr-bg-muted)] rounded-full shadow-sm border border-[var(--zephyr-border-default)] transition-all duration-[var(--zephyr-time-standard)] ease-out"></div>
                             <button data-mode="rule" aria-pressed="true" class="relative z-10 h-full flex items-center justify-center text-center leading-none text-xs font-semibold px-1.5 min-w-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"><span class="truncate" data-i18n="rule">Rule</span></button>
                             <button data-mode="global" aria-pressed="false" class="relative z-10 h-full flex items-center justify-center text-center leading-none text-xs font-semibold px-1.5 min-w-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"><span class="truncate" data-i18n="global">Global</span></button>
                             <button data-mode="direct" aria-pressed="false" class="relative z-10 h-full flex items-center justify-center text-center leading-none text-xs font-semibold px-1.5 min-w-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"><span class="truncate" data-i18n="direct">Direct</span></button>
@@ -349,16 +349,16 @@
                                 <svg class="w-3 h-3 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
                             </button>
                         </div>
-                        <!-- Latency Test Button -->
-                        <button id="test-all-btn" class="btn-accent fit-keep-label" data-i18n-title="testLatency" title="Test Latency">
-                            <svg aria-hidden="true" id="test-icon" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
-                            <span data-i18n="testLatency">Test Latency</span>
-                        </button>
-                        <!-- Download speed test: after Test Latency, and the first to fold to an icon -->
+                        <!-- Download speed test: before Test Latency, and the first to fold to an icon -->
                         <button id="speed-test-btn" type="button" class="btn-ghost" data-i18n-title="speedTestAll" title="Test Download Speed">
                             <svg aria-hidden="true" class="w-3.5 h-3.5 speed-test-icon-run" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></svg>
                             <svg aria-hidden="true" class="w-3.5 h-3.5 speed-test-icon-stop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
                             <span id="speed-test-label" data-i18n="speedTestAll">Test Download Speed</span>
+                        </button>
+                        <!-- Latency Test Button -->
+                        <button id="test-all-btn" class="btn-accent fit-keep-label" data-i18n-title="testLatency" title="Test Latency">
+                            <svg aria-hidden="true" id="test-icon" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+                            <span data-i18n="testLatency">Test Latency</span>
                         </button>
                     </div>
                 </header>
@@ -814,18 +814,37 @@
 
                             <div class="h-px bg-[var(--zephyr-bg-muted)]"></div>
 
-                            <!-- Download Speed Test -->
-                            <div id="row-speed-test" class="flex items-center justify-between gap-4">
+                            <!-- Download Speed Test: off by default; the test buttons, the sort option and the row below follow it -->
+                            <div id="row-speed-test-enabled" class="flex items-center justify-between gap-4">
                                 <div class="flex items-center gap-4 min-w-0">
                                     <div class="text-[var(--text-secondary)]">
                                         <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></svg>
                                     </div>
                                     <div class="min-w-0">
-                                        <p id="row-speed-test-title" class="text-sm font-semibold text-[var(--text-primary)]" data-i18n="speedTestSetting">Download Speed Test</p>
+                                        <p id="setting-speed-test-enabled-title" class="text-sm font-semibold text-[var(--text-primary)]" data-i18n="speedTestSetting">Download Speed Test</p>
+                                        <p id="setting-speed-test-enabled-desc" class="text-2xs text-[var(--text-muted)]" data-i18n="speedTestEnableDesc">When on, the Proxies page can test each node’s download speed and sort by it. Each test downloads a file through the node and uses traffic.</p>
+                                    </div>
+                                </div>
+                                <label class="ios-switch shrink-0">
+                                    <input type="checkbox" id="setting-speed-test-enabled" aria-labelledby="setting-speed-test-enabled-title" aria-describedby="setting-speed-test-enabled-desc">
+                                    <span class="switch-slider"></span>
+                                </label>
+                            </div>
+
+                            <div class="h-px bg-[var(--zephyr-bg-muted)]"></div>
+
+                            <!-- Download Speed Test: file and time limit (unavailable while the test is off) -->
+                            <div id="row-speed-test" class="flex items-center justify-between gap-4 transition-opacity duration-[var(--zephyr-time-standard)] opacity-50">
+                                <div class="flex items-center gap-4 min-w-0">
+                                    <div class="text-[var(--text-secondary)]">
+                                        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></svg>
+                                    </div>
+                                    <div class="min-w-0">
+                                        <p id="row-speed-test-title" class="text-sm font-semibold text-[var(--text-primary)]" data-i18n="speedTestOptions">Test File &amp; Time Limit</p>
                                         <p id="row-speed-test-desc" class="text-2xs text-[var(--text-muted)]" data-i18n="speedTestSettingDesc">The file used to test download speed.</p>
                                     </div>
                                 </div>
-                                <button type="button" id="btn-speed-test-setting" class="settings-value-btn" aria-labelledby="row-speed-test-title btn-speed-test-setting-value" aria-describedby="row-speed-test-desc"><span id="btn-speed-test-setting-value" class="truncate"></span><svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
+                                <button type="button" id="btn-speed-test-setting" class="settings-value-btn" disabled aria-labelledby="row-speed-test-title btn-speed-test-setting-value" aria-describedby="row-speed-test-desc"><span id="btn-speed-test-setting-value" class="truncate"></span><svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
                             </div>
 
                             <div class="h-px bg-[var(--zephyr-bg-muted)]"></div>

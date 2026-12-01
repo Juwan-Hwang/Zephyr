@@ -193,6 +193,11 @@ pub(crate) struct Settings {
     /// Longest a download speed test runs for one node, in seconds.
     #[serde(default)]
     speed_test_max_secs: Option<u32>,
+    /// Offer the download speed test on the proxies page (off by default).
+    /// Only the frontend reads it: the hidden speed-test listener stays, since
+    /// the exit-address lookup uses it too.
+    #[serde(default)]
+    speed_test_enabled: bool,
     /// Show the address sites see (looked up through the proxy) beside the
     /// current node.
     #[serde(default)]
@@ -838,6 +843,7 @@ fn save_settings(
     next.latency_test_url.clone_from(&guard.latency_test_url);
     next.speed_test_url.clone_from(&guard.speed_test_url);
     next.speed_test_max_secs = guard.speed_test_max_secs;
+    next.speed_test_enabled = guard.speed_test_enabled;
     next.show_exit_ip = guard.show_exit_ip;
     // DNS choices and server edits also use patch_settings. An unrelated
     // full snapshot must not restore the values from before those edits.
@@ -1009,9 +1015,11 @@ fn patch_settings_blocking(
                 ));
             }
         }
-        if let Some(value) = map.get("show_exit_ip") {
-            if !value.is_boolean() && !value.is_null() {
-                return Err("Invalid show_exit_ip: expected a boolean or null".to_owned());
+        for field in ["show_exit_ip", "speed_test_enabled"] {
+            if let Some(value) = map.get(field) {
+                if !value.is_boolean() && !value.is_null() {
+                    return Err(format!("Invalid {field}: expected a boolean or null"));
+                }
             }
         }
         // Validate encrypt_configs before mutating state to prevent inconsistent in-memory state
@@ -1079,6 +1087,10 @@ fn patch_settings_blocking(
         patch_field!(speed_test_max_secs);
         if let Some(value) = map.get("show_exit_ip") {
             guard.show_exit_ip = value.as_bool().unwrap_or(false);
+            modified = true;
+        }
+        if let Some(value) = map.get("speed_test_enabled") {
+            guard.speed_test_enabled = value.as_bool().unwrap_or(false);
             modified = true;
         }
         patch_field!(custom_args);
@@ -1865,9 +1877,13 @@ pub fn run() {
                 .build(),
         );
 
-    // Single instance detection: only enabled in release builds.
-    // In debug builds (pnpm run dev), multiple instances are allowed for testing.
-    #[cfg(all(desktop, not(debug_assertions)))]
+    // Single instance detection.
+    // Debug builds take the guard too: `tauri dev` shares the installed app's
+    // identifier, so a dev launch next to a running Zephyr would share its
+    // settings, profiles, `core/run_config.yaml` and log file, and each start
+    // ends the other's core (kill_owned_cores). The two then reload each
+    // other's profile into their cores. Quit the installed app to run dev.
+    #[cfg(desktop)]
     {
         // An elevated relaunch whose predecessor would not exit skips it: the
         // plugin would hand this launch back to that instance.
@@ -2027,9 +2043,9 @@ pub fn run() {
             // The relaunch wait ran before logging existed: log what it did now.
             #[cfg(target_os = "windows")]
             crate::elevation::log_forced_replacement();
-            // The single-instance plugin's window exists by now (release builds,
-            // unless it was left out because the replaced instance survived).
-            #[cfg(all(target_os = "windows", not(debug_assertions)))]
+            // The single-instance plugin's window exists by now (unless it was
+            // left out because the replaced instance survived).
+            #[cfg(target_os = "windows")]
             if !crate::elevation::predecessor_survived() {
                 crate::elevation::allow_forwarding_from_unelevated();
             }
@@ -2917,6 +2933,26 @@ mod tests {
             Some("Main")
         );
         assert!((next.ui_scale - 1.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn speed_test_is_off_unless_saved_on() {
+        let old: Settings = serde_json::from_str(
+            r#"{"close_to_tray":true,"auto_update":false,"autostart":false,"theme":null,"last_config":null}"#,
+        )
+        .expect("settings from before the switch still load");
+        assert!(!old.speed_test_enabled);
+        assert!(!Settings::default().speed_test_enabled);
+        let on: Settings = serde_json::from_str(
+            r#"{"close_to_tray":true,"auto_update":false,"autostart":false,"theme":null,"last_config":null,"speed_test_enabled":true}"#,
+        )
+        .expect("saved switch loads");
+        assert!(on.speed_test_enabled);
+        let saved = serde_json::to_value(&on).expect("settings serialize");
+        assert_eq!(
+            saved.get("speed_test_enabled"),
+            Some(&serde_json::Value::Bool(true))
+        );
     }
 
     #[test]

@@ -102,3 +102,50 @@ describe('page enter transition', () => {
         expect(read('index.html')).toMatch(/id="plugin-panel" class="hidden fixed /);
     });
 });
+
+describe('node card latency slot', () => {
+    it('never leaves a hidden per-node button fading out on top of the latency value', () => {
+        const css = read('styles.css');
+        // Taken out of the flow, the hidden re-test / download buttons sit at the
+        // start of the latency slot: they must be invisible at once, not after a fade.
+        const rule = css.match(/\.glass-card:not\(:hover\):not\(:focus-within\) \.node-retest-btn:not\(\.is-spinning\):not\(:focus-visible\) \{([^}]*)\}/);
+        expect(rule).toBeTruthy();
+        expect(rule?.[1]).toMatch(/position: absolute;/);
+        expect(rule?.[1]).toMatch(/visibility: hidden;/);
+        expect(rule?.[1]).toMatch(/transition: none;/);
+    });
+
+    it('centres dot, protocol, both buttons and latency on one fixed line', () => {
+        const src = read('ui/proxies.js');
+        const css = read('styles.css');
+        expect(src).toMatch(/bottom\.className = 'node-card-foot flex items-center /);
+        expect(src).toMatch(/right\.className = 'node-card-actions flex items-center /);
+        expect(src).not.toMatch(/(bottom|right)\.className = '[^']*items-end/);
+        // A fixed line height: the row does not grow when the buttons enter the flow.
+        expect(css).toMatch(/\.node-card-foot \{ height: 20px; margin-bottom: -2px; \}/);
+        expect(css).toMatch(/\.node-card-actions > \[id\^="latency-"\] \{ display: inline-flex; align-items: center; height: 100%; \}/);
+    });
+
+    it('labels the download test switch like its neighbours', () => {
+        expect(read('index.html')).toMatch(/id="setting-speed-test-enabled" aria-labelledby="setting-speed-test-enabled-title" aria-describedby="setting-speed-test-enabled-desc"/);
+    });
+});
+
+describe('dark glass cards', () => {
+    const css = () => read('styles.css');
+
+    it('draws in-page glass cards without backdrop-filter in the dark theme, overlays keep it', () => {
+        const m = css().match(/html\.dark \.glass-card:not\(([^)]*)\)\s*\{([^}]*)\}/);
+        expect(m).not.toBeNull();
+        const [, excluded, body] = /** @type {RegExpMatchArray} */ (m);
+        expect(body).toMatch(/(^|[^-])backdrop-filter:\s*none/);
+        expect(body).toMatch(/-webkit-backdrop-filter:\s*none/);
+        for (const overlay of ['.fixed', '.fixed .glass-card', '[role="dialog"]', '.toast', '.core-error-card.is-floating']) {
+            expect(excluded).toContain(overlay);
+        }
+    });
+
+    it('keeps the traffic card figures: the stats row under the chart does not shrink', () => {
+        expect(css()).toMatch(/\.dz-chart-meta \{[^}]*flex-shrink:\s*0/);
+    });
+});

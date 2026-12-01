@@ -16,6 +16,7 @@ import { translations, currentLang } from '../i18n.js';
 import { COMMANDS } from '@zephyr/shared';
 import { createFocusTrap } from '../utils/focus-trap.js';
 import { Bus, Events } from './events.js';
+import { appStore } from './state.js';
 import { getSetting, saveSettingChecked, saveSettingsChecked } from './settings-helpers.js';
 import { pasteWithFeedback } from '../utils/clipboard.js';
 import { queueSmartConfigWrite } from './settings/auto-switch.js';
@@ -107,6 +108,10 @@ export function createDnsReapply({ isSaved, apply, persist, setChecked, confirme
     /** @type {AbortController | null} */
     let activeRestore = null;
     let restoreWriting = false;
+    /** Restores started so far, and the newest one's outcome. */
+    let restoresStarted = 0;
+    /** @type {Promise<boolean> | null} */
+    let newestRestore = null;
     return {
         /**
          * Run a user toggle: cancels pending re-applies, then waits its turn.
@@ -161,7 +166,8 @@ export function createDnsReapply({ isSaved, apply, persist, setChecked, confirme
         run() {
             const gen = generation;
             const restoreGen = restoreGeneration;
-            return /** @type {Promise<boolean>} */ (queue.run(async () => {
+            const started = ++restoresStarted;
+            const own = /** @type {Promise<boolean>} */ (queue.run(async () => {
                 const controller = new AbortController();
                 activeRestore = controller;
                 let deadlineExpired = false;
@@ -275,6 +281,18 @@ export function createDnsReapply({ isSaved, apply, persist, setChecked, confirme
                     }
                 }
             }).catch((/** @type {unknown} */ err) => { onError(err); return false; }));
+            // A newer reload cancels this restore and queues its own: that one
+            // now restores the rewrite, so its outcome is this one's. Waiting
+            // on it here, outside the queue, cannot block it. Without this, a
+            // reload nobody asked for (the network coordinator's) cancelling
+            // the restart recovery's restore was reported as a failed recovery.
+            /** @type {Promise<boolean>} */
+            const outcome = own.then((ok) => {
+                if (ok !== false || gen !== generation || restoreGen === restoreGeneration) return ok;
+                return started < restoresStarted && newestRestore ? newestRestore : false;
+            });
+            newestRestore = outcome;
+            return outcome;
         },
     };
 }
@@ -834,10 +852,25 @@ export async function initDnsRewriteToggle() {
         toggle.indeterminate = false;
         if (startupSynced) toggle.disabled = false;
     };
+    let restartSeq = 0;
     Bus.on(Events.CORE_RESTARTED, () => {
         confirmedReload();
-        void reapply.run();
+        const restart = ++restartSeq;
+        const revision = dnsConfirmationRevision;
         if (!startupSynced) void reapply.initial(syncFromCore);
+        // A restart inside a network change (a profile switch, TUN, a core
+        // update) is followed by its recovery, whose rebuild replaces the
+        // config again and re-applies the rewrite after it. Writing the
+        // rewrite onto the bare profile first only added a reload. Wait for
+        // the change to end and restore only if nothing restored or replaced
+        // the config since (a recovery that ended before its reload).
+        if (!appStore.get('isNetworkUpdating')) { void reapply.run(); return; }
+        const off = appStore.subscribe('isNetworkUpdating', (/** @type {boolean} */ busy) => {
+            if (busy) return;
+            off?.();
+            if (restart !== restartSeq || revision !== dnsConfirmationRevision) return;
+            void reapply.run();
+        });
     });
     Bus.on(Events.DNS_RECONCILE, (/** @type {{ready: boolean}} */ data) => {
         const revision = dnsConfirmationRevision;

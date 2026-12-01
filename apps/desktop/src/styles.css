@@ -513,7 +513,11 @@ input[type=number] {
   border: 1px solid var(--border-primary);
   border-radius: var(--radius-card);
   box-shadow: var(--zephyr-shadow-sm);
-  transition-property: background-color, border-color, box-shadow, backdrop-filter, -webkit-backdrop-filter;
+  /* backdrop-filter is left out on purpose: interpolating it re-renders the
+     blurred backdrop on every frame, and on WebView2 (dark theme, the only
+     theme that keeps the blur) that left a light band along the card edge.
+     The hover blur change below snaps; colour and shadow still ease. */
+  transition-property: background-color, border-color, box-shadow;
   transition-duration: var(--zephyr-time-standard);
   transition-timing-function: var(--zephyr-easing-ease-out);
 }
@@ -650,6 +654,25 @@ html.dark .glass-card {
 
 html.dark .glass-card:is(.cursor-pointer, [role="button"], [role="option"], button, a):hover {
   background: rgba(255, 255, 255, 0.09);
+}
+
+/* Dark theme: glass cards that sit in the page are drawn without backdrop-filter.
+   WebView2 does not always redraw the blurred backdrop of a card inside the
+   page in step with the card (the page is scaled by --ui-scale, clipped by a
+   rounded clip-path and scrolls), which shows as a lighter band along the
+   card's edge - the home KPI cards' bottom 8-10 px, the strip's top edge, the
+   halo round the settings segmented controls, and the same on node, profile,
+   rule, connection and log cards. Behind these cards there is only the flat
+   page fill and the page glow (already blurred by 100-120px), so the extra
+   16px blur was never visible; dropping it removes the band everywhere at once.
+   The light theme already runs every card this way (html:not(.dark) .glass-card).
+   Surfaces that float over other content keep the blur: dialogs (inside a fixed
+   overlay or role="dialog"), the context menu (.glass-card.fixed), toasts and
+   the floating core-error card. The :not() list also outranks the hover rule
+   above, so pointer cards do not bring the blur back on hover. */
+html.dark .glass-card:not(.fixed, .fixed .glass-card, [role="dialog"], [role="dialog"] .glass-card, .toast, .core-error-card.is-floating) {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 /* Left-top title icon: keep original colors (we swap src in JS) */
@@ -1623,8 +1646,9 @@ button:focus-visible:not(:disabled, [disabled]),
 .dropdown-item,
 [id$="-menu"] button,
 .dropdown-panel,
+/* .glass-card gets the same list minus backdrop-filter (see the glass card rule). */
 .glass-card {
-  transition-property: color, background-color, border-color, box-shadow, opacity, backdrop-filter, -webkit-backdrop-filter;
+  transition-property: color, background-color, border-color, box-shadow, opacity;
   transition-duration: var(--zephyr-time-standard);
   transition-timing-function: var(--zephyr-easing-ease-out);
 }
@@ -1906,7 +1930,12 @@ html.dark #fullscreen-editor-output {
 /* grows with its card so a taller side column never leaves a blank band under the meta row */
 .dz-chart-wrap { flex: 1 1 216px; min-height: 216px; position: relative; overflow: hidden; }
 .dz-chart-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
-.dz-chart-meta { display: flex; flex-wrap: wrap; gap: 16px 24px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--zephyr-border-subtle); overflow: hidden; }
+.dz-chart-meta { display: flex; flex-wrap: wrap; gap: 16px 24px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--zephyr-border-subtle); overflow: hidden; flex-shrink: 0; }
+/* flex-shrink: 0 - the traffic card is a flex column with a capped height in wide
+   windows (.dz-wide .dz-grid-main, 280-560px). overflow: hidden makes this row's
+   automatic min-height 0, so it used to shrink with the chart and cut off its
+   figures under the labels; now only the chart gives up height (down to its
+   own min-height). */
 .dz-chart-meta div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .dz-chart-meta span, .dz-chart-meta b { white-space: nowrap; }
 .dz-chart-meta span { font-size: 11px; color: var(--zephyr-text-tertiary); text-transform: uppercase; letter-spacing: .06em; font-weight: 600; }
@@ -2269,8 +2298,11 @@ html:not(.dark) .home-hero-chart { opacity: .6; }
   border: 1px solid var(--zephyr-border-default);
   border-radius: var(--radius-lg);
   box-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
+  /* No will-change: a permanent compositor layer inside a backdrop-filter card
+     made WebView2 redraw the card's blur around the control on every hover
+     repaint (a white halo in the dark theme). The transform transition still
+     promotes the thumb for the length of the slide. */
   transition: transform var(--zephyr-time-standard) ease-out, opacity var(--zephyr-time-standard) ease-out;
-  will-change: transform;
 }
 .seg-thumb.is-hidden { opacity: 0; }
 .seg-btn {
@@ -3492,10 +3524,25 @@ html:not(.dark) .ctx-menu-root.glass-card { background: rgb(252, 252, 253); }
 /* No hover on touch / pen: keep the button visible. */
 @media (hover: none) { .node-retest-btn { opacity: 1; } }
 /* While hidden it takes no room, so the card's subtitle is not cut short by
-   an invisible 20px button. */
+   an invisible 20px button. Taken out of the flow, it sits at the start of the
+   latency slot, on top of the value: it must be gone at once, not fade out
+   there (pointer leaving, a card switch dropping :hover, a re-test ending). */
 @media (hover: hover) {
-  .glass-card:not(:hover):not(:focus-within) .node-retest-btn:not(.is-spinning):not(:focus-visible) { position: absolute; pointer-events: none; }
+  .glass-card:not(:hover):not(:focus-within) .node-retest-btn:not(.is-spinning):not(:focus-visible) {
+    position: absolute; pointer-events: none; visibility: hidden; transition: none;
+  }
 }
+/* Node card bottom line: dot, protocol, [re-test][speed] and latency share one
+   fixed 20px line and are all centred on it, whether or not the buttons are in
+   the flow, so nothing moves when they appear. The latency slot is a flex box
+   too, so its loading spinner centres like the text instead of sitting on the
+   text baseline. The protocol takes the line's full height, so its glyphs
+   snap to the same pixel row as the dot instead of half a pixel off. The
+   negative margin keeps the text exactly where the old 16px line had it. */
+.node-card-foot { height: 20px; margin-bottom: -2px; }
+.node-card-foot .proxy-meta { line-height: 20px; }
+.node-card-actions { height: 100%; }
+.node-card-actions > [id^="latency-"] { display: inline-flex; align-items: center; height: 100%; }
 .node-retest-btn:hover { color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 12%, transparent); }
 .node-retest-btn.is-spinning svg { animation: spin 0.9s linear infinite; }
 @media (prefers-reduced-motion: reduce) { .node-retest-btn.is-spinning svg { animation: none; } }
@@ -3817,7 +3864,8 @@ header.fit-search .proxy-search { width: 96px; }
   font-size: 14px; color: var(--text-muted); border-radius: var(--radius-button, 8px);
   padding: 2px 2px 2px 6px; transition: color var(--zephyr-time-standard);
 }
-.settings-value-btn:hover { color: var(--text-primary); }
+.settings-value-btn:hover:not(:disabled) { color: var(--text-primary); }
+.settings-value-btn:disabled { cursor: default; }
 .settings-value-btn:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--zephyr-focus-ring); }
 @media (forced-colors: active) { .settings-value-btn:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; } }
 [dir="rtl"] .settings-value-btn svg { transform: scaleX(-1); }
