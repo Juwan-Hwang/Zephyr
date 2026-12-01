@@ -29,7 +29,7 @@ describe('Flatpak build: About section update controls (#1449)', () => {
 
     it('swaps "Check for Updates" for the Flathub pill', () => {
         applyFlatpakUpdateUi();
-        expect($('check-update-btn').hidden).toBe(true);
+        expect($('check-update-btn').hidden).toBe(false);
         expect($('flatpak-update-pill').hidden).toBe(false);
     });
 

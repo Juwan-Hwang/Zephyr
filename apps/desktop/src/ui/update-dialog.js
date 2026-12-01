@@ -187,17 +187,22 @@ async function runCheck() {
     // invoke() throws synchronously without IPC: an async wrapper turns that
     // into a failed lookup instead of leaving "checking" up.
     const call = async (/** @type {string} */ cmd) => invoke(cmd);
-    const [coreRes, clientRes, appRes, localCoreRes, portableRes] = await Promise.allSettled([
+    const [coreRes, clientRes, appRes, localCoreRes, portableRes, flatpakRes] = await Promise.allSettled([
         call(COMMANDS.GET_LATEST_VERSION),
         call(COMMANDS.GET_LATEST_CLIENT_VERSION),
         call(COMMANDS.GET_APP_VERSION),
         call(COMMANDS.GET_CORE_VERSION),
         call(COMMANDS.GET_PORTABLE_MODE),
+        call(COMMANDS.GET_FLATPAK_MODE),
     ]);
+    // A Flatpak build is updated by Flatpak (#1449): the backend refuses the
+    // client lookup there, so only the core counts and this dialog stays the
+    // way to update the core by hand.
+    const flatpak = settledValue(flatpakRes) === true;
     /** @type {any} */
     const core = settledValue(coreRes);
     /** @type {any} */
-    const client = settledValue(clientRes);
+    const client = flatpak ? null : settledValue(clientRes);
     state.app = String(settledValue(appRes) || '');
     state.core = String(settledValue(localCoreRes) || '');
     // Unknown portable mode is treated as portable: the releases page always
@@ -213,7 +218,7 @@ async function runCheck() {
     // A source that could not be read is not "up to date". With an update
     // found the problem is still shown, so the other row isn't taken as current.
     // Portable mode only matters for installing an app update.
-    const lookups = [coreRes, clientRes, appRes, localCoreRes];
+    const lookups = flatpak ? [coreRes, appRes, localCoreRes] : [coreRes, clientRes, appRes, localCoreRes];
     if (state.clientLatest) lookups.push(portableRes);
     state.error = checkProblem(lookups, core, client);
     state.checkError = state.error;

@@ -6,7 +6,8 @@
  * never updates itself there: the backend refuses the client update commands,
  * and this page says where updates come from instead of offering its own.
  *
- * - "Check for Updates" gives way to a quiet "Updated by Flathub" pill.
+ * - An "Updated by Flathub" pill sits beside "Check for Updates", which
+ *   stays: in a Flatpak build it checks and updates the core only.
  * - "Auto-check client updates" stays in place, off and disabled, its line
  *   pointing to the software centre. The stored preference is left alone.
  *
@@ -23,9 +24,7 @@ import { t } from '../../i18n.js';
  * @param {Document} [doc]
  */
 export function applyFlatpakUpdateUi(doc = document) {
-    const checkBtn = doc.getElementById('check-update-btn');
     const pill = doc.getElementById('flatpak-update-pill');
-    if (checkBtn) checkBtn.hidden = true;
     if (pill) pill.hidden = false;
 
     const toggle = /** @type {HTMLInputElement|null} */ (doc.getElementById('setting-auto-update-client'));
