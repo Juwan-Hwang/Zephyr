@@ -990,7 +990,10 @@ async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferr
     // A provider's nodes are not in raw /proxies: without their entry the card
     // has no history (a later failed full test would never show) and no type.
     const pickerMembers = proxyMap[uiGroupName]?.all || [];
-    if (earlyLeaf && (!proxyMap[earlyLeaf] || pickerMembers.some((/** @type {string} */ name) => !proxyMap[name]))) {
+    const altGroupName = altsGroup(proxyMap, uiGroupName);
+    const altMembers = altGroupName && altGroupName !== uiGroupName ? (proxyMap[altGroupName]?.all || []) : [];
+    const hasMissingMember = (/** @type {string[]} */ list) => list.some((/** @type {string} */ name) => !proxyMap[name]);
+    if (earlyLeaf && (!proxyMap[earlyLeaf] || hasMissingMember(pickerMembers) || hasMissingMember(altMembers))) {
         const merged = await getProxiesMerged(proxyGroupsResult.data).catch(() => null);
         if (selectionRevision !== nodeSelectionRevision || (appStore.get('uiGroupName') || null) !== resolvedGroup) return null;
         if (merged?.proxies) {
@@ -1596,16 +1599,29 @@ async function switchNestedAlt(group, name) {
     }
     const networkUnchanged = noNetworkChangeSince();
     const generation = latencyGeneration;
+    const selectedGroupAtClick = appStore.get('uiGroupName') || null;
     try {
-        const { ok, reason, maybeApplied, prepared: profileAtClick = '' } = await switchProxyResult(group, name, {
+        const { ok, reason, maybeApplied, unchanged, selectionUnchanged, prepared: profileAtClick = '', seq: switchSeq } = await switchProxyResult(group, name, {
             prepare: profileForSwitch,
             skipIfCurrent: true,
-            canSend: () => networkUnchanged() && generation === latencyGeneration,
+            canSend: () => networkUnchanged() && generation === latencyGeneration
+                && (appStore.get('uiGroupName') || null) === selectedGroupAtClick,
         });
         invalidateProxiesCache();
-        if (ok) {
+        if (unchanged) {
+            void refreshNodeData();
+            return;
+        }
+        if (ok && isLatestSwitch(group, switchSeq)) {
             Bus.emit(Events.PROXY_SELECTED, { node: name, group });
-            if (profileAtClick) await saveProxySelection(profileAtClick, { node: name, group }).catch((e) => consoleLogger.debug('save selection failed', e));
+            if (!selectionUnchanged) {
+                await closeAllConnections().catch((e) => consoleLogger.warn('Failed to close connections after node switch', e));
+            }
+            if (profileAtClick && isLatestSwitch(group, switchSeq)) {
+                await saveProxySelection(profileAtClick, { node: name, group }).catch((e) => consoleLogger.debug('save selection failed', e));
+            }
+        } else if (ok) {
+            // A later switch in another group was accepted; leave its selection intact.
         } else if (reason === SWITCH_BUSY) {
             showNotification(t('consoleSubUpdateBusy'), 'info');
         } else {

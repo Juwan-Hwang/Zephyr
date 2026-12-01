@@ -74,6 +74,24 @@ export function exitIpSummary(info, lang = currentLang) {
 }
 
 /**
+ * Abbreviate a long compressed IPv6 address (containing `::`) while preserving
+ * the position of `::` in the prefix.
+ * @param {string} ip
+ * @param {string} tail
+ * @returns {string}
+ */
+function shortCompressedIpv6(ip, tail) {
+    const [left, right] = ip.split('::');
+    const leftGroups = left ? left.split(':').filter(Boolean) : [];
+    const rightGroups = right ? right.split(':').filter(Boolean) : [];
+    if (leftGroups.length + rightGroups.length < 4) return ip;
+    if (leftGroups.length >= 2) return `${leftGroups[0]}:${leftGroups[1]}:…:${tail}`;
+    if (rightGroups.length < 2) return ip;
+    const prefix = leftGroups.length === 1 ? `${leftGroups[0]}::${rightGroups[0]}` : `::${rightGroups[0]}`;
+    return `${prefix}:…:${tail}`;
+}
+
+/**
  * An IPv6 address short enough for the node line ("2602:feda:…:2a7"); the
  * full one would push the location out. IPv4 and short IPv6 stay as they are.
  * @param {string} ip
@@ -81,9 +99,12 @@ export function exitIpSummary(info, lang = currentLang) {
  */
 export function shortIp(ip) {
     if (!ip.includes(':') || ip.length <= 19) return ip;
-    const parts = ip.split(':').filter(Boolean);
-    if (parts.length < 4) return ip;
-    return `${parts[0]}:${parts[1]}:…:${parts[parts.length - 1]}`;
+    const rawParts = ip.split(':');
+    const tail = rawParts.at(-1);
+    if (!tail) return ip;
+    if (ip.includes('::')) return shortCompressedIpv6(ip, tail);
+    if (rawParts.length < 4) return ip;
+    return `${rawParts[0]}:${rawParts[1]}:…:${tail}`;
 }
 
 /** @param {ExitIpInfo} info @param {string} lang */

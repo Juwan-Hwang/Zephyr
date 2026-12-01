@@ -8,7 +8,7 @@ use tauri_plugin_dialog::DialogExt as _;
 use super::core_process::ensure_app_storage;
 use super::crypto::{
     cleanup_metadata_cache, load_metadata, lock_metadata, metadata_for_config, read_profile_file,
-    save_metadata, save_profile_file, ConfigMetadata,
+    save_metadata, save_profile_file,
 };
 use super::secure_io::write_file_secure;
 use super::ConfigInfo;
@@ -241,11 +241,13 @@ pub async fn update_subscription_interval(
     .map_err(|error| format!("Subscription interval save task failed: {error}"))?
 }
 
-fn save_subscription_interval_raw(
+fn save_subscription_metadata_field_raw(
     paths: &super::AppPaths,
     name: &str,
-    interval: u64,
+    field: &str,
+    field_value: serde_json::Value,
     fallback_url: Option<&str>,
+    backup_warn_subject: &str,
 ) -> Result<(), String> {
     let (mut raw, _recovered_backup) = read_deletion_metadata(paths)?
         .unwrap_or_else(|| (serde_json::json!({ "configs": {} }), false));
@@ -275,10 +277,7 @@ fn save_subscription_interval_raw(
     let entry = value
         .as_object_mut()
         .ok_or("Subscription metadata must be an object")?;
-    entry.insert(
-        "auto_update_interval".to_owned(),
-        serde_json::json!((interval > 0).then_some(interval)),
-    );
+    entry.insert(field.to_owned(), field_value);
     let content = serde_json::to_string_pretty(&raw).map_err(|error| error.to_string())?;
     super::secure_io::write_file_secure_atomic(
         &paths.profiles_dir.join("metadata.json"),
@@ -291,11 +290,27 @@ fn save_subscription_interval_raw(
             emit_warn!(
                 Config,
                 CONFIG_PERSIST_FAILED,
-                "Interval was saved, but its stale recovery backup could not be removed: {error}"
+                "{backup_warn_subject} was saved, but its stale recovery backup could not be removed: {error}"
             );
         }
     }
     Ok(())
+}
+
+fn save_subscription_interval_raw(
+    paths: &super::AppPaths,
+    name: &str,
+    interval: u64,
+    fallback_url: Option<&str>,
+) -> Result<(), String> {
+    save_subscription_metadata_field_raw(
+        paths,
+        name,
+        "auto_update_interval",
+        serde_json::json!((interval > 0).then_some(interval)),
+        fallback_url,
+        "Interval",
+    )
 }
 
 /// Update the per-subscription User-Agent override.
@@ -307,8 +322,6 @@ pub async fn update_subscription_ua(
     name: String,
     user_agent: Option<String>,
 ) -> Result<(), String> {
-    let (paths, safe_name) = validate_config_for_update(&app, &name)?;
-
     let normalized = user_agent
         .as_deref()
         .map(str::trim)
@@ -324,65 +337,50 @@ pub async fn update_subscription_ua(
         }
     }
 
-    let fallback_url = get_config_url(&app, &safe_name).ok();
-
-    let _guard = lock_metadata();
-    let mut metadata = load_metadata(&paths);
-    // Update the entry the file is already stored under, if any: on a
-    // case-insensitive volume it may sit under a different spelling
-    // (`work.yaml` for `Work.yaml`), and inserting under the request
-    // spelling would leave a second record beside it — the listing
-    // would then prefer the new, empty record and hide the saved
-    // URL, interval, and subscription info.
-    let entry_key =
-        super::crypto::metadata_key_for_config(&metadata, &paths.profiles_dir, &safe_name)
-            .map(str::to_owned)
-            .unwrap_or_else(|| safe_name.clone());
-    let entry = metadata
-        .configs
-        .entry(entry_key)
-        .or_insert_with(|| ConfigMetadata {
-            url: fallback_url,
-            ..Default::default()
-        });
-    entry.user_agent.clone_from(&normalized);
-    save_metadata(&paths, &metadata)?;
-
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        let (paths, safe_name) = validate_config_for_update(&app, &name)?;
+        let _transform = crate::lock_profile_transform();
+        let _guard = lock_metadata();
+        let fallback_url = config_url_from_paths(&paths, &safe_name).ok();
+        save_subscription_metadata_field_raw(
+            &paths,
+            &safe_name,
+            "user_agent",
+            serde_json::json!(normalized),
+            fallback_url.as_deref(),
+            "User-Agent",
+        )
+    })
+    .await
+    .map_err(|error| format!("Subscription User-Agent save task failed: {error}"))?
 }
 
-/// Turn the per-subscription "allow local network addresses" switch (#284) on
-/// or off. When on, this subscription's own host may resolve to a private/LAN
-/// address on download and update; every other host (redirect targets
-/// included) keeps the full SSRF checks.
+/// Turn the per-subscription "allow local network addresses" switch on or off.
+/// When on, this subscription's own host may resolve to a private/LAN address
+/// on download and update; every other host (redirect targets included) keeps
+/// the full SSRF checks.
 #[tauri::command]
 pub async fn update_subscription_private_network(
     app: AppHandle,
     name: String,
     allow: bool,
 ) -> Result<(), String> {
-    let (paths, safe_name) = validate_config_for_update(&app, &name)?;
-    let fallback_url = get_config_url(&app, &safe_name).ok();
-
-    let _guard = lock_metadata();
-    let mut metadata = load_metadata(&paths);
-    // Same entry lookup as `update_subscription_ua`: update the record the
-    // file is already stored under rather than adding a second spelling.
-    let entry_key =
-        super::crypto::metadata_key_for_config(&metadata, &paths.profiles_dir, &safe_name)
-            .map(str::to_owned)
-            .unwrap_or_else(|| safe_name.clone());
-    let entry = metadata
-        .configs
-        .entry(entry_key)
-        .or_insert_with(|| ConfigMetadata {
-            url: fallback_url,
-            ..Default::default()
-        });
-    entry.allow_private_network = allow;
-    save_metadata(&paths, &metadata)?;
-
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        let (paths, safe_name) = validate_config_for_update(&app, &name)?;
+        let _transform = crate::lock_profile_transform();
+        let _guard = lock_metadata();
+        let fallback_url = config_url_from_paths(&paths, &safe_name).ok();
+        save_subscription_metadata_field_raw(
+            &paths,
+            &safe_name,
+            "allow_private_network",
+            serde_json::json!(allow),
+            fallback_url.as_deref(),
+            "Private-network setting",
+        )
+    })
+    .await
+    .map_err(|error| format!("Subscription private-network save task failed: {error}"))?
 }
 
 /// Strip `.yaml`/`.yml` 扩展名（大小写不敏感），返回剩余部分；无扩展名则原样返回。
@@ -2091,6 +2089,58 @@ port: 7890
         assert_eq!(saved["configs"]["other.yaml"]["url"], "opaque-ciphertext");
         assert_eq!(saved["configs"]["first.yaml"]["auto_update_interval"], 120);
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn raw_metadata_field_update_preserves_other_ciphertext_and_rejects_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::core_manager::AppPaths {
+            app_data_dir: dir.path().to_path_buf(),
+            core_dir: dir.path().to_path_buf(),
+            profiles_dir: dir.path().to_path_buf(),
+        };
+        let meta_path = dir.path().join("metadata.json");
+        let original = r#"{"configs":{"target.yaml":{"url":"target-ciphertext","user_agent":"ua/1"},"other.yaml":{"url":"unreadable-ciphertext","future":true}}}"#;
+        std::fs::write(&meta_path, original).unwrap();
+
+        save_subscription_metadata_field_raw(
+            &paths,
+            "target.yaml",
+            "allow_private_network",
+            serde_json::json!(true),
+            None,
+            "Private-network setting",
+        )
+        .unwrap();
+
+        let (saved, _) = read_deletion_metadata(&paths).unwrap().unwrap();
+        assert_eq!(
+            saved["configs"]["target.yaml"]["allow_private_network"],
+            true
+        );
+        assert_eq!(saved["configs"]["target.yaml"]["url"], "target-ciphertext");
+        assert_eq!(saved["configs"]["target.yaml"]["user_agent"], "ua/1");
+        assert_eq!(
+            saved["configs"]["other.yaml"]["url"],
+            "unreadable-ciphertext"
+        );
+        assert_eq!(saved["configs"]["other.yaml"]["future"], true);
+
+        // Unreadable metadata must fail rather than overwrite with defaults.
+        std::fs::write(&meta_path, "{corrupt json").unwrap();
+        let err = save_subscription_metadata_field_raw(
+            &paths,
+            "target.yaml",
+            "allow_private_network",
+            serde_json::json!(false),
+            None,
+            "Private-network setting",
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&meta_path).unwrap(),
+            "{corrupt json"
+        );
     }
 
     #[test]

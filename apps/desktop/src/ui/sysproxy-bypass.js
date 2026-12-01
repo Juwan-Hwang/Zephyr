@@ -57,19 +57,20 @@ export function bypassPlatform(ua = typeof navigator === 'undefined' ? '' : navi
 }
 
 /**
- * Entries from text the user typed: one per line (commas, semicolons and
- * spaces also separate, so a pasted list works), trimmed, blanks dropped,
- * duplicates (any letter case) dropped keeping the first. Quotes are dropped:
- * GNOME's list cannot hold them.
+ * Split raw bypass input into trimmed, quote-free entries with case-insensitive
+ * deduplication. When `maxEntries` is finite, stops once that many entries are kept.
  * @param {string | readonly unknown[] | null | undefined} input
+ * @param {number} [maxEntries]
  * @returns {string[]}
  */
-export function parseBypassEntries(input) {
-    const parts = typeof input === 'string'
-        ? input.split(/[\s,;]+/)
-        : Array.isArray(input)
-            ? input.flatMap((v) => (typeof v === 'string' ? v.split(/[\s,;]+/) : []))
-            : [];
+function normalizeBypassEntries(input, maxEntries = BYPASS_MAX_ENTRIES) {
+    /** @type {string[]} */
+    let parts = [];
+    if (typeof input === 'string') {
+        parts = input.split(/[\s,;]+/);
+    } else if (Array.isArray(input)) {
+        parts = input.flatMap((v) => (typeof v === 'string' ? v.split(/[\s,;]+/) : []));
+    }
     const seen = new Set();
     /** @type {string[]} */
     const out = [];
@@ -80,9 +81,21 @@ export function parseBypassEntries(input) {
         if (seen.has(key)) continue;
         seen.add(key);
         out.push(entry);
-        if (out.length >= BYPASS_MAX_ENTRIES) break;
+        if (out.length >= maxEntries) break;
     }
     return out;
+}
+
+/**
+ * Entries from text the user typed: one per line (commas, semicolons and
+ * spaces also separate, so a pasted list works), trimmed, blanks dropped,
+ * duplicates (any letter case) dropped keeping the first. Quotes are dropped:
+ * GNOME's list cannot hold them.
+ * @param {string | readonly unknown[] | null | undefined} input
+ * @returns {string[]}
+ */
+export function parseBypassEntries(input) {
+    return normalizeBypassEntries(input, BYPASS_MAX_ENTRIES);
 }
 
 /**
@@ -110,7 +123,8 @@ export function readBypassSettings(settings) {
  */
 export function buildBypassString(prefs, platform = bypassPlatform()) {
     const local = prefs.includeLocal ? LOCAL_BYPASS[platform] : [];
-    const entries = parseBypassEntries([...local, ...prefs.custom]);
+    const custom = parseBypassEntries(prefs.custom);
+    const entries = normalizeBypassEntries([...local, ...custom], Number.POSITIVE_INFINITY);
     return entries.join(SEPARATOR[platform]);
 }
 

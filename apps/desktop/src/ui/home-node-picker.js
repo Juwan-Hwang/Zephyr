@@ -232,7 +232,9 @@ async function handlePickerSwitch(trigger, mainGroup, name, skipIfCurrent, selec
             syncCoreConfig(() => _pendingSessions.size === 0).catch(() => {});
             return;
         }
-        await afterPickerSwitch(targetGroup, name, currentSession, profileAtClick, switchSeq, coreAtClick, networkUnchanged, selectionUnchanged);
+        await afterPickerSwitch(targetGroup, name, currentSession, profileAtClick, {
+            switchSeq, coreAtClick, networkUnchanged, selectionUnchanged, nested,
+        });
         return;
     }
     // A GLOBAL selection is routed through the backend and reported as a
@@ -266,12 +268,21 @@ async function handlePickerSwitch(trigger, mainGroup, name, skipIfCurrent, selec
  * @param {string} name
  * @param {number} currentSession
  * @param {string} profileAtClick the profile the switch was clicked under
- * @param {number} [switchSeq] the switch's number, for isLatestSwitch
- * @param {number} [coreAtClick]
- * @param {() => boolean} [networkUnchanged]
- * @param {boolean} [selectionUnchanged]
+ * @param {{
+ *   switchSeq?: number,
+ *   coreAtClick?: number,
+ *   networkUnchanged?: () => boolean,
+ *   selectionUnchanged?: boolean,
+ *   nested?: boolean,
+ * }} [options]
  */
-async function afterPickerSwitch(targetGroup, name, currentSession, profileAtClick, switchSeq, coreAtClick = coreReplacements(), networkUnchanged = () => true, selectionUnchanged = false) {
+async function afterPickerSwitch(targetGroup, name, currentSession, profileAtClick, {
+    switchSeq,
+    coreAtClick = coreReplacements(),
+    networkUnchanged = () => true,
+    selectionUnchanged = false,
+    nested = false,
+} = {}) {
     invalidateProxiesCache();
     // A later switch the core took (any group, any surface) already closed
     // the connections: closing them again would cut the ones opened on its
@@ -367,11 +378,15 @@ async function afterPickerSwitch(targetGroup, name, currentSession, profileAtCli
             }
             if (!stillAccepted() || !ownsDisplay(currentSession) || !samePill() || !visible() || performance.now() >= confirmationDeadline) continue;
             if (observed !== name) { await sleep(1000); continue; }
-            try { await readBeforeDeadline(syncCoreConfig(() => stillAccepted() && ownsDisplay(currentSession) && samePill() && visible() && performance.now() < confirmationDeadline, { expectedNode: name }), confirmationDeadline); }
+            const syncExpectation = nested ? { expectedLeaf: name } : { expectedNode: name };
+            try { await readBeforeDeadline(syncCoreConfig(() => stillAccepted() && ownsDisplay(currentSession) && samePill() && visible() && performance.now() < confirmationDeadline, syncExpectation), confirmationDeadline); }
             catch (error) { homeNodePickerLogger.debug('Node display sync is not ready', error); }
             if (!stillAccepted() || !ownsDisplay(currentSession) || !samePill() || !visible() || performance.now() >= confirmationDeadline) continue;
             const shown = document.getElementById('current-node-name')?.textContent || '';
-            if (shown && !isPendingLabel(shown) && acceptedPill?.dataset.group === name) {
+            const confirmedDisplay = nested
+                ? acceptedPill?.dataset.leaf === name || acceptedPill?.dataset.group === name
+                : acceptedPill?.dataset.group === name;
+            if (shown && !isPendingLabel(shown) && confirmedDisplay) {
                 _lastSettledName = shown;
                 await renderVisibleProxyPage();
                 return;

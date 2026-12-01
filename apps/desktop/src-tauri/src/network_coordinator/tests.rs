@@ -725,20 +725,24 @@ fn debounced_apply_waits_for_a_pending_frontend_rebuild_up_to_its_ceiling() {
 
 #[test]
 fn announced_frontend_rebuild_is_pending_until_it_runs_and_finishes() {
-    use super::coordinator::{expect_external_apply, external_apply_pending, ExternalApplyGuard};
+    use super::coordinator::{
+        expect_external_apply_at, external_apply_pending_at, ExternalApplyGuard,
+    };
+    let start = std::time::Instant::now();
     // Announced by a core start with the window open.
-    expect_external_apply(Duration::from_secs(5));
-    assert!(external_apply_pending());
+    expect_external_apply_at(start, Duration::from_secs(5));
+    assert!(external_apply_pending_at(start));
     {
         // The rebuild begins: the running count covers it, the announcement is consumed.
         let _rebuild = ExternalApplyGuard::acquire();
-        assert!(external_apply_pending());
+        assert!(external_apply_pending_at(start));
     }
     // Finished: the coordinator re-checks (and finds the rules applied).
-    assert!(!external_apply_pending());
+    assert!(!external_apply_pending_at(start));
     // An announcement that no rebuild follows expires on its own.
-    expect_external_apply(Duration::from_millis(20));
-    assert!(external_apply_pending());
-    std::thread::sleep(Duration::from_millis(40));
-    assert!(!external_apply_pending());
+    expect_external_apply_at(start, Duration::from_millis(20));
+    assert!(external_apply_pending_at(start + Duration::from_millis(10)));
+    assert!(!external_apply_pending_at(
+        start + Duration::from_millis(20)
+    ));
 }

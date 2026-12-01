@@ -482,11 +482,11 @@ fn join_bypass(local: &[&str], custom: &[String], include_local: bool, sep: &str
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<&str> = Vec::new();
     for entry in locals.chain(custom.iter().map(String::as_str)) {
-        let entry = entry.trim();
-        if entry.is_empty() || !seen.insert(entry.to_ascii_lowercase()) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_ascii_lowercase()) {
             continue;
         }
-        out.push(entry);
+        out.push(trimmed);
     }
     out.join(sep)
 }
@@ -1137,12 +1137,71 @@ fn keep_ownership_if_active(app: &AppHandle, server: &str) {
     }
 }
 
-/// Check whether Zephyr currently owns the system proxy (for frontend guard).
+/// Check whether Zephyr currently owns the system proxy (marker exists).
 #[command]
 #[must_use]
 #[allow(clippy::needless_pass_by_value)]
 pub fn has_sysproxy_ownership(app: AppHandle) -> bool {
     has_ownership(&app)
+}
+
+/// Normalize a proxy endpoint (`http://127.0.0.1:7890`, `[::1]:7890`,
+/// `http://::1:7890`, etc.) into a canonical lowercase `(host, port)` token so
+/// bracketed and unbracketed IPv6 endpoints compare equal.
+fn normalize_proxy_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if let Ok((host, port)) = parse_host_port(without_scheme) {
+        return format!("{}:{}", host.to_ascii_lowercase(), port);
+    }
+    without_scheme.to_ascii_lowercase()
+}
+
+/// Whether the OS's currently active proxy configuration is completely owned by
+/// Zephyr (every configured endpoint matches Zephyr's recorded endpoint).
+fn proxy_endpoints_match(active: &str, owned: &str) -> bool {
+    let norm_owned = normalize_proxy_endpoint(owned);
+    if norm_owned.is_empty() {
+        return false;
+    }
+    let norm_active = normalize_proxy_endpoint(active);
+    if norm_active == norm_owned {
+        return true;
+    }
+    // Windows ProxyServer may store per-protocol entries such as
+    // `http=127.0.0.1:7890;https=127.0.0.1:7890`. Require EVERY configured
+    // entry to match so a mixed configuration owned partly by another program
+    // is never overwritten.
+    let parts: Vec<&str> = active
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            part.split_once('=')
+                .is_some_and(|(_, addr)| normalize_proxy_endpoint(addr) == norm_owned)
+        })
+}
+
+/// Whether the system proxy is currently enabled AND points at Zephyr's own
+/// recorded proxy endpoint. Prevents reapplying bypass preferences onto
+/// another program's active proxy when a stale ownership marker remains.
+#[command]
+#[must_use]
+#[allow(clippy::needless_pass_by_value)]
+pub fn is_sysproxy_owned_active(app: AppHandle) -> bool {
+    let Some(owned) = read_ownership(&app) else {
+        return false;
+    };
+    let Some(active) = get_sys_proxy_address() else {
+        return false;
+    };
+    proxy_endpoints_match(&active, &owned)
 }
 
 #[must_use]
@@ -1183,10 +1242,10 @@ pub fn get_sys_proxy_address() -> Option<String> {
                     let trimmed = line.trim();
                     if trimmed.starts_with("Enabled:") {
                         enabled = trimmed.contains("Yes");
-                    } else if trimmed.starts_with("Server:") {
-                        host = trimmed.split(':').nth(1).unwrap_or("").trim().to_owned();
-                    } else if trimmed.starts_with("Port:") {
-                        port = trimmed.split(':').nth(1).unwrap_or("").trim().to_owned();
+                    } else if let Some(val) = trimmed.strip_prefix("Server:") {
+                        host = val.trim().to_owned();
+                    } else if let Some(val) = trimmed.strip_prefix("Port:") {
+                        port = val.trim().to_owned();
                     }
                 }
 
@@ -1267,6 +1326,23 @@ pub fn get_sys_proxy_address() -> Option<String> {
                             }
                             return Some(format!("http://{proxy}"));
                         }
+                    }
+                }
+            }
+        }
+
+        if has_xfce() {
+            if let Ok(output) = Command::new("xfconf-query")
+                .args(["-c", "xfce4-session", "-p", "/proxies/HTTP"])
+                .output()
+            {
+                if output.status.success() {
+                    let proxy = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    if !proxy.is_empty() {
+                        if proxy.starts_with("http://") || proxy.starts_with("https://") {
+                            return Some(proxy);
+                        }
+                        return Some(format!("http://{proxy}"));
                     }
                 }
             }
@@ -1553,5 +1629,40 @@ mod bypass_from_settings_tests {
         let custom = vec!["a.test".to_owned(), "A.TEST".to_owned()];
         assert_eq!(join_bypass(&["localhost"], &custom, false, ","), "a.test");
         assert_eq!(join_bypass(&["localhost"], &[], false, ","), "");
+    }
+
+    #[test]
+    fn proxy_endpoint_matching_distinguishes_zephyr_from_other_apps() {
+        assert!(super::proxy_endpoints_match(
+            "http://127.0.0.1:7890",
+            "127.0.0.1:7890"
+        ));
+        assert!(super::proxy_endpoints_match(
+            "127.0.0.1:7890",
+            "127.0.0.1:7890\n"
+        ));
+        assert!(super::proxy_endpoints_match(
+            "http=127.0.0.1:7890;https=127.0.0.1:7890",
+            "127.0.0.1:7890"
+        ));
+        // Mixed per-protocol configuration partly owned by another app must be rejected.
+        assert!(!super::proxy_endpoints_match(
+            "http=127.0.0.1:1080;https=127.0.0.1:7890",
+            "127.0.0.1:7890"
+        ));
+        // Bracketed and unbracketed IPv6 endpoints must match when host & port agree.
+        assert!(super::proxy_endpoints_match(
+            "http://::1:7890",
+            "[::1]:7890"
+        ));
+        assert!(!super::proxy_endpoints_match(
+            "http://::1:1080",
+            "[::1]:7890"
+        ));
+        assert!(!super::proxy_endpoints_match(
+            "http://127.0.0.1:1080",
+            "127.0.0.1:7890"
+        ));
+        assert!(!super::proxy_endpoints_match("", "127.0.0.1:7890"));
     }
 }

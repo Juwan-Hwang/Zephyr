@@ -432,10 +432,10 @@ export async function getProxies() {
   // so the read waits for it to settle instead of failing after two
   // back-to-back attempts: those used to fail every latency test started
   // while one ran.
-  const deadline = Date.now() + _proxyReadSettle.budgetMs;
-  for (let attempt = 0; attempt < 2 || Date.now() < deadline; attempt++) {
+  const deadline = performance.now() + _proxyReadSettle.budgetMs;
+  for (let attempt = 0; attempt === 0 || performance.now() < deadline; attempt++) {
     if (attempt >= 2) {
-      await new Promise((resolve) => setTimeout(resolve, Math.min(_proxyReadSettle.stepMs, Math.max(0, deadline - Date.now()))));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(_proxyReadSettle.stepMs, Math.max(0, deadline - performance.now()))));
     }
     const generation = _providerGen;
     const nativeBefore = desktop ? await speedTestReadyGeneration().catch(() => null) : null;
@@ -448,7 +448,7 @@ export async function getProxies() {
       const changed = generation !== _providerGen
         || (desktop && nativeAfter === null)
         || (nativeBefore !== null && nativeAfter !== null && nativeBefore !== nativeAfter);
-      if (changed && (attempt === 0 || Date.now() < deadline)) continue;
+      if (changed && performance.now() < deadline) continue;
       if (changed) throw new ProxyConfigurationPending();
       throw error;
     }

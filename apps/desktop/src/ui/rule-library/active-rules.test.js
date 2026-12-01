@@ -42,9 +42,11 @@ describe('active rules from the core', () => {
         expect(buildActiveRuleGroups(null, 'Profile')).toEqual([]);
     });
 
-    it('tells a stopped core from a reload and other failures', () => {
+    it('tells a stopped core from a reload, restart-required, and other failures', () => {
         expect(activeRulesErrorKind('Core is stopped')).toBe('stopped');
+        expect(activeRulesErrorKind('Confirmed rule details are unavailable')).toBe('error');
         expect(activeRulesErrorKind('Rule details unavailable during a core start or configuration reload')).toBe('busy');
+        expect(activeRulesErrorKind('Runtime state is unconfirmed until the core is restarted')).toBe('restart');
         expect(activeRulesErrorKind('Active rule details unavailable: timeout')).toBe('error');
     });
 });

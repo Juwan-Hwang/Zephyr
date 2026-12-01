@@ -18,6 +18,7 @@ vi.mock('@zephyr/shared', () => ({
         GET_SYS_PROXY: 'get_sys_proxy',
         ENABLE_SYSPROXY: 'enable_sysproxy',
         HAS_SYSPROXY_OWNERSHIP: 'has_sysproxy_ownership',
+        IS_SYSPROXY_OWNED_ACTIVE: 'is_sysproxy_owned_active',
     },
 }));
 const bypass = { currentBypassString: vi.fn(async () => 'localhost,10.0.0.0/8') };
@@ -76,7 +77,7 @@ describe('system proxy bypass list', () => {
     });
 
     it('re-applies a proxy Zephyr has on', async () => {
-        api.invoke.mockImplementation(async (cmd) => cmd === 'get_sys_proxy' || cmd === 'has_sysproxy_ownership');
+        api.invoke.mockImplementation(async (cmd) => cmd === 'is_sysproxy_owned_active');
         await expect(reapplySysProxyBypass()).resolves.toBe(true);
         expect(enableCalls()).toEqual([['enable_sysproxy', { server: '127.0.0.1:7890', bypass: 'localhost,10.0.0.0/8' }]]);
     });
@@ -87,8 +88,8 @@ describe('system proxy bypass list', () => {
         expect(enableCalls()).toEqual([]);
     });
 
-    it("leaves another program's proxy alone", async () => {
-        api.invoke.mockImplementation(async (cmd) => cmd === 'get_sys_proxy');
+    it("leaves another program's proxy alone even when a stale ownership marker remains", async () => {
+        api.invoke.mockImplementation(async (cmd) => cmd === 'get_sys_proxy' || cmd === 'has_sysproxy_ownership');
         await expect(reapplySysProxyBypass()).resolves.toBe(false);
         expect(enableCalls()).toEqual([]);
     });
