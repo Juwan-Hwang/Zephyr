@@ -10,7 +10,7 @@
 
 import { getConnections, getProxiesMerged } from '../api.js';
 import { getProxiesCached, proxiesCacheRevision } from './cache.js';
-import { isRealOutboundNode, isNonProxyExit, observationMatchesSelection } from './proxy-groups.js';
+import { isRealOutboundNode, isNonProxyExit, isWritableGroupType, observationMatchesSelection } from './proxy-groups.js';
 import { exitIpFor, exitIpLookupGeneration, invalidateExitIpNode, onExitIpRefreshed, retryFailedExitIp } from './exit-ip.js';
 import { isSpeedTestBusy, onSpeedTestChange } from './speed-test.js';
 import { exitIpSummary, openNodeDetails, closeNodeDetails, adoptNodeDetails, dropOrphanedNodeDetails } from './node-details.js';
@@ -153,15 +153,14 @@ export function altsGroup(proxies, group) {
         const next = proxies?.[name]?.now;
         const p = next ? proxies?.[next] : null;
         if (!p || !Array.isArray(p.all) || seen.has(next)) return name;
-        if (String(p.type || '').toLowerCase() !== 'selector') return name;
+        if (!isWritableGroupType(p.type)) return name;
         seen.add(next);
         name = next;
     }
 }
 
 /**
- * The nodes of `group` with a lower measured delay than `current` (any
- * measured one while `current` has none), fastest first.
+ * The fastest measured nodes of `group` other than `current`, fastest first.
  * Only direct members that are real nodes (not groups, DIRECT or REJECT).
  * @param {Record<string, any>} proxies @param {string} group @param {string} current
  * @param {number} [max]
@@ -510,9 +509,10 @@ function paintAlts(stopped, state) {
         btn.type = 'button';
         btn.className = 'home-alt';
         btn.dataset.node = alt.name;
-        // The group these came from: a click switches that one, even if
-        // another group was picked since they were drawn.
+        // The group these came from (and the outer top group they were drawn
+        // under): a nested click is accepted only while that outer group is still active.
         if (altGroup) btn.dataset.group = altGroup;
+        if (nodeState?.group) btn.dataset.outerGroup = nodeState.group;
         btn.disabled = stopped;
         btn.title = t('homeSwitchTo', { name: alt.name });
         btn.setAttribute('aria-label', `${alt.name}, ${alt.delay} ms`);
@@ -688,7 +688,7 @@ function observeHomeChart() {
 
 /**
  * Start polling. Returns a cleanup function.
- * @param {{ switchNode?: (name: string, group?: string) => void, openConnections?: () => void }} [actions]
+ * @param {{ switchNode?: (name: string, group?: string, outerGroup?: string) => void, openConnections?: () => void }} [actions]
  * @returns {() => void}
  */
 export function initHomeStats(actions = {}) {
@@ -707,7 +707,7 @@ export function initHomeStats(actions = {}) {
     const onAlt = (e) => {
         const btn = /** @type {HTMLElement | null} */ ((/** @type {HTMLElement} */ (e.target)).closest?.('.home-alt'));
         if (!btn || /** @type {HTMLButtonElement} */ (btn).disabled || !btn.dataset.node) return;
-        actions.switchNode?.(btn.dataset.node, btn.dataset.group);
+        actions.switchNode?.(btn.dataset.node, btn.dataset.group, btn.dataset.outerGroup);
         nodeCountdown = 0;
     };
     list?.addEventListener('click', onAlt);

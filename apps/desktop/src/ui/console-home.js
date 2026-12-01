@@ -990,7 +990,10 @@ async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferr
     // A provider's nodes are not in raw /proxies: without their entry the card
     // has no history (a later failed full test would never show) and no type.
     const pickerMembers = proxyMap[uiGroupName]?.all || [];
-    if (earlyLeaf && (!proxyMap[earlyLeaf] || pickerMembers.some((/** @type {string} */ name) => !proxyMap[name]))) {
+    const altGroupName = altsGroup(proxyMap, uiGroupName);
+    const altMembers = altGroupName && altGroupName !== uiGroupName ? (proxyMap[altGroupName]?.all || []) : [];
+    const hasMissingMember = (/** @type {string[]} */ list) => list.some((/** @type {string} */ name) => !proxyMap[name]);
+    if (earlyLeaf && (!proxyMap[earlyLeaf] || hasMissingMember(pickerMembers) || hasMissingMember(altMembers))) {
         const merged = await getProxiesMerged(proxyGroupsResult.data).catch(() => null);
         if (selectionRevision !== nodeSelectionRevision || (appStore.get('uiGroupName') || null) !== resolvedGroup) return null;
         if (merged?.proxies) {
@@ -1214,6 +1217,8 @@ function renderNodeAlts(proxies, leaf) {
         btn.className = 'dz-alt';
         btn.dataset.node = alt.name;
         btn.dataset.group = altGroup;
+        btn.dataset.outerGroup = group;
+        btn.dataset.gen = String(pickerGeneration);
         btn.title = t('homeSwitchTo', { name: alt.name });
         btn.setAttribute('aria-label', `${alt.name}, ${alt.delay} ms`);
         if (flag) {
@@ -1587,25 +1592,44 @@ function renderPicker() {
 /**
  * Switch a nested Selector (the group the current node sits in, under the
  * selected top group) to one of the lower-latency nodes the card offered.
- * @param {string} group @param {string} name
+ * @param {string} group
+ * @param {string} name
+ * @param {string} drawnOuterGroup top group the button was drawn under
+ * @param {number} drawnGeneration latency/runtime generation when drawn
  */
-async function switchNestedAlt(group, name) {
+async function switchNestedAlt(group, name, drawnOuterGroup, drawnGeneration) {
     if (appStore.get('isNetworkUpdating')) {
         showNotification(t('consoleSubUpdateBusy'), 'info');
         return;
     }
+    if (!drawnOuterGroup || !Number.isFinite(drawnGeneration)
+        || drawnGeneration !== latencyGeneration
+        || (appStore.get('uiGroupName') || '') !== drawnOuterGroup) {
+        return;
+    }
     const networkUnchanged = noNetworkChangeSince();
-    const generation = latencyGeneration;
     try {
-        const { ok, reason, maybeApplied, prepared: profileAtClick = '' } = await switchProxyResult(group, name, {
+        const { ok, reason, maybeApplied, unchanged, selectionUnchanged, prepared: profileAtClick = '', seq: switchSeq } = await switchProxyResult(group, name, {
             prepare: profileForSwitch,
             skipIfCurrent: true,
-            canSend: () => networkUnchanged() && generation === latencyGeneration,
+            canSend: () => networkUnchanged() && drawnGeneration === latencyGeneration
+                && (appStore.get('uiGroupName') || '') === drawnOuterGroup,
         });
         invalidateProxiesCache();
-        if (ok) {
+        if (unchanged) {
+            void refreshNodeData();
+            return;
+        }
+        if (ok && networkUnchanged() && drawnGeneration === latencyGeneration && isLatestSwitch(group, switchSeq)) {
             Bus.emit(Events.PROXY_SELECTED, { node: name, group });
-            if (profileAtClick) await saveProxySelection(profileAtClick, { node: name, group }).catch((e) => consoleLogger.debug('save selection failed', e));
+            if (!selectionUnchanged) {
+                await closeAllConnections().catch((e) => consoleLogger.warn('Failed to close connections after node switch', e));
+            }
+            if (profileAtClick && networkUnchanged() && drawnGeneration === latencyGeneration && isLatestSwitch(group, switchSeq)) {
+                await saveProxySelection(profileAtClick, { node: name, group }).catch((e) => consoleLogger.debug('save selection failed', e));
+            }
+        } else if (ok) {
+            // A later switch or network/profile change superseded this one.
         } else if (reason === SWITCH_BUSY) {
             showNotification(t('consoleSubUpdateBusy'), 'info');
         } else {
@@ -2871,8 +2895,10 @@ function _buildConsoleHome(container) {
         const btn = /** @type {HTMLElement | null} */ ((/** @type {HTMLElement} */ (e.target)).closest?.('.dz-alt'));
         if (!btn?.dataset.node) return;
         // A node of a nested Selector is not a row of the picker: switch that group.
-        if (btn.dataset.group && btn.dataset.group !== pickerGroupName) {
-            void switchNestedAlt(btn.dataset.group, btn.dataset.node);
+        const outerGroup = btn.dataset.outerGroup || '';
+        const drawnGen = Number(btn.dataset.gen);
+        if (btn.dataset.group && btn.dataset.group !== outerGroup) {
+            void switchNestedAlt(btn.dataset.group, btn.dataset.node, outerGroup, drawnGen);
             return;
         }
         const idx = pickerNodes.findIndex((n) => n.name === btn.dataset.node);

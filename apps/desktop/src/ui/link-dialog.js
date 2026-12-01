@@ -27,6 +27,7 @@ const LIVE_CHECK_DELAY_MS = 350;
  * @property {boolean} [withName] - show the optional name field
  * @property {string} [nameLabel]
  * @property {(url: string) => string | null} [suggestName] - name shown as placeholder for a valid link
+ * @property {boolean} [withPrivateNetwork] - show the "allow local network addresses" switch (#284), off by default
  */
 
 /** Closes the dialog currently open (resolving its promise and releasing its focus trap). @type {((val: null) => void) | null} */
@@ -34,7 +35,7 @@ let _closeOpen = null;
 
 /**
  * @param {LinkDialogOptions} opts
- * @returns {Promise<{ url: string, name: string } | null>}
+ * @returns {Promise<{ url: string, name: string, allowPrivateNetwork: boolean } | null>}
  */
 export function showLinkDialog(opts) {
     /** @type {Record<string, string>} */
@@ -59,6 +60,18 @@ export function showLinkDialog(opts) {
                     <input id="link-dialog-name" type="text" autocomplete="off" spellcheck="false" class="form-control form-control-lg">
                 </div>` : '';
 
+        const privateNetworkBlock = opts.withPrivateNetwork ? `
+                <div class="edit-switch-row">
+                    <div class="flex items-center justify-between gap-4">
+                        <div class="min-w-0">
+                            <p id="link-dialog-private-network-label" class="text-xs font-semibold text-[var(--text-primary)]">${escapeHtml(t.editAllowPrivateNetwork || 'Allow local network addresses')}</p>
+                            <p id="link-dialog-private-network-hint" class="edit-field-hint mt-0.5">${escapeHtml(t.addAllowPrivateNetworkHint || 'Try turning this on if adding this subscription fails.')}</p>
+                        </div>
+                        <label class="ios-switch shrink-0"><input type="checkbox" id="link-dialog-private-network" aria-labelledby="link-dialog-private-network-label" aria-describedby="link-dialog-private-network-hint link-dialog-private-network-warning"><span class="switch-slider"></span></label>
+                    </div>
+                    <p id="link-dialog-private-network-warning" class="private-network-warning" role="note" hidden>${escapeHtml(t.allowPrivateNetworkWarning || 'Only turn this on for subscriptions you trust: it lets this subscription\'s address point to devices on your local network.')}</p>
+                </div>` : '';
+
         // eslint-disable-next-line no-unsanitized/property -- values escaped via escapeHtml()/escapeAttr() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
         modal.innerHTML = `
         <div class="glass-card w-[440px] p-6 space-y-5" style="opacity:0;transform:scale(0.95);transition:opacity ${ANIMATION_MS}ms cubic-bezier(0.16,1,0.3,1),transform ${ANIMATION_MS}ms cubic-bezier(0.16,1,0.3,1)">
@@ -76,7 +89,7 @@ export function showLinkDialog(opts) {
                         ${renderPasteButtonHtml('link-dialog-paste', t.paste || 'Paste')}
                     </div>
                     <p id="link-dialog-url-error" class="link-dialog-error" aria-live="polite"></p>
-                </div>${nameBlock}
+                </div>${nameBlock}${privateNetworkBlock}
             </div>
             <div class="flex justify-end gap-2 pt-1">
                 <button id="link-dialog-cancel" type="button" class="btn-ghost">${escapeHtml(t.cancel || 'Cancel')}</button>
@@ -88,6 +101,12 @@ export function showLinkDialog(opts) {
         const panel = /** @type {HTMLElement} */ (modal.querySelector('.glass-card'));
         const urlInput = /** @type {HTMLInputElement} */ (modal.querySelector('#link-dialog-url'));
         const nameInput = /** @type {HTMLInputElement | null} */ (modal.querySelector('#link-dialog-name'));
+        const privateNetworkInput = /** @type {HTMLInputElement | null} */ (modal.querySelector('#link-dialog-private-network'));
+        const privateNetworkWarning = /** @type {HTMLElement | null} */ (modal.querySelector('#link-dialog-private-network-warning'));
+        // The risk is shown while the switch is on, so it is read before adding.
+        privateNetworkInput?.addEventListener('change', () => {
+            if (privateNetworkWarning) privateNetworkWarning.hidden = !privateNetworkInput.checked;
+        });
         const errorEl = /** @type {HTMLElement} */ (modal.querySelector('#link-dialog-url-error'));
         const confirmBtn = /** @type {HTMLButtonElement} */ (modal.querySelector('#link-dialog-confirm'));
 
@@ -126,7 +145,7 @@ export function showLinkDialog(opts) {
         });
         urlInput.addEventListener('blur', () => { if (urlInput.value.trim()) check(true); });
 
-        /** @param {{ url: string, name: string } | null} val */
+        /** @param {{ url: string, name: string, allowPrivateNetwork: boolean } | null} val */
         const close = (val) => {
             if (closing) return;
             closing = true;
@@ -142,7 +161,7 @@ export function showLinkDialog(opts) {
 
         const submit = () => {
             if (check(true) !== '') { urlInput.focus(); return; }
-            close({ url: urlInput.value.trim(), name: (nameInput?.value || '').trim() });
+            close({ url: urlInput.value.trim(), name: (nameInput?.value || '').trim(), allowPrivateNetwork: privateNetworkInput?.checked === true });
         };
 
         _closeOpen = close;
@@ -151,7 +170,7 @@ export function showLinkDialog(opts) {
         requestAnimationFrame(() => { if (!closing) trap.activate(); });
 
         modal.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' && e.target instanceof HTMLInputElement && !e.isComposing) {
+            if (e.key === 'Enter' && e.target instanceof HTMLInputElement && e.target.type !== 'checkbox' && !e.isComposing) {
                 e.preventDefault();
                 submit();
             }

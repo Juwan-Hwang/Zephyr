@@ -482,11 +482,11 @@ fn join_bypass(local: &[&str], custom: &[String], include_local: bool, sep: &str
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<&str> = Vec::new();
     for entry in locals.chain(custom.iter().map(String::as_str)) {
-        let entry = entry.trim();
-        if entry.is_empty() || !seen.insert(entry.to_ascii_lowercase()) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_ascii_lowercase()) {
             continue;
         }
-        out.push(entry);
+        out.push(trimmed);
     }
     out.join(sep)
 }
@@ -1137,12 +1137,266 @@ fn keep_ownership_if_active(app: &AppHandle, server: &str) {
     }
 }
 
-/// Check whether Zephyr currently owns the system proxy (for frontend guard).
+/// Check whether Zephyr currently owns the system proxy (marker exists).
 #[command]
 #[must_use]
 #[allow(clippy::needless_pass_by_value)]
 pub fn has_sysproxy_ownership(app: AppHandle) -> bool {
     has_ownership(&app)
+}
+
+/// Normalize a proxy endpoint (`http://127.0.0.1:7890`, `socks://127.0.0.1:7890`,
+/// `[::1]:7890`, `http://::1:7890`, etc.) into a canonical lowercase `host:port`
+/// token so bracketed and unbracketed IPv6 endpoints compare equal.
+fn normalize_proxy_endpoint(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let without_scheme = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .or_else(|| lower.strip_prefix("socks5://"))
+        .or_else(|| lower.strip_prefix("socks4://"))
+        .or_else(|| lower.strip_prefix("socks://"))
+        .unwrap_or(&lower)
+        .trim_end_matches('/');
+    if let Ok((host, port)) = parse_host_port(without_scheme) {
+        return format!("{}:{}", host.to_ascii_lowercase(), port);
+    }
+    without_scheme.to_owned()
+}
+
+/// Whether the OS's currently active proxy configuration is completely owned by
+/// Zephyr (every configured endpoint matches Zephyr's recorded endpoint).
+fn proxy_endpoints_match(active: &str, owned: &str) -> bool {
+    let norm_owned = normalize_proxy_endpoint(owned);
+    if norm_owned.is_empty() {
+        return false;
+    }
+    let norm_active = normalize_proxy_endpoint(active);
+    if norm_active == norm_owned {
+        return true;
+    }
+    // Windows ProxyServer may store per-protocol entries such as
+    // `http=127.0.0.1:7890;https=127.0.0.1:7890`. Require EVERY configured
+    // entry to match so a mixed configuration owned partly by another program
+    // is never overwritten.
+    let parts: Vec<&str> = active
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            part.split_once('=')
+                .is_some_and(|(_, addr)| normalize_proxy_endpoint(addr) == norm_owned)
+        })
+}
+
+/// Require at least one active endpoint and require every active endpoint across
+/// protocols / network services to belong to Zephyr before claiming ownership.
+fn all_active_endpoints_owned(endpoints: &[String], owned: &str) -> bool {
+    !endpoints.is_empty()
+        && endpoints
+            .iter()
+            .all(|endpoint| proxy_endpoints_match(endpoint, owned))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_proxy_endpoint(text: &str) -> Option<String> {
+    let mut enabled = false;
+    let mut host = "";
+    let mut port = "";
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Enabled:") {
+            enabled = trimmed.contains("Yes");
+        } else if let Some(val) = trimmed.strip_prefix("Server:") {
+            host = val.trim();
+        } else if let Some(val) = trimmed.strip_prefix("Port:") {
+            port = val.trim();
+        }
+    }
+
+    if enabled {
+        if host.is_empty() || port.is_empty() || port == "0" {
+            // Enabled with an unrecognized/empty target: record an empty entry
+            // so ownership checks reject instead of silently skipping it.
+            Some(String::new())
+        } else {
+            Some(format!("{host}:{port}"))
+        }
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_gnome_endpoints(endpoints: &mut Vec<String>) {
+    if !has_gnome() {
+        return;
+    }
+    let Ok(output) = Command::new("gsettings")
+        .args(["get", "org.gnome.system.proxy", "mode"])
+        .output()
+    else {
+        return;
+    };
+    if String::from_utf8_lossy(&output.stdout).trim() != "'manual'" {
+        return;
+    }
+    for proto in ["http", "https", "socks"] {
+        let schema = format!("org.gnome.system.proxy.{proto}");
+        let host = Command::new("gsettings")
+            .args(["get", &schema, "host"])
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .trim_matches('\'')
+                    .to_owned()
+            })
+            .unwrap_or_default();
+        let port = Command::new("gsettings")
+            .args(["get", &schema, "port"])
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .trim_matches('\'')
+                    .to_owned()
+            })
+            .unwrap_or_default();
+        if !host.is_empty() && !port.is_empty() && port != "0" {
+            endpoints.push(format!("{host}:{port}"));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_kde_endpoints(endpoints: &mut Vec<String>) {
+    let Some((_, kread_cmd)) = get_kde_cmd() else {
+        return;
+    };
+    let Ok(output) = Command::new(kread_cmd)
+        .args([
+            "--file",
+            "kioslaverc",
+            "--group",
+            "Proxy Settings",
+            "--key",
+            "ProxyType",
+        ])
+        .output()
+    else {
+        return;
+    };
+    if String::from_utf8_lossy(&output.stdout).trim() != "1" {
+        return;
+    }
+    for key in ["httpProxy", "httpsProxy", "socksProxy"] {
+        let Ok(proxy_output) = Command::new(kread_cmd)
+            .args([
+                "--file",
+                "kioslaverc",
+                "--group",
+                "Proxy Settings",
+                "--key",
+                key,
+            ])
+            .output()
+        else {
+            continue;
+        };
+        let proxy = String::from_utf8_lossy(&proxy_output.stdout)
+            .trim()
+            .to_owned();
+        if !proxy.is_empty() {
+            endpoints.push(proxy);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_xfce_endpoints(endpoints: &mut Vec<String>) {
+    if !has_xfce() {
+        return;
+    }
+    for proxy_type in ["HTTP", "HTTPS", "SOCKS"] {
+        let Ok(output) = Command::new("xfconf-query")
+            .args([
+                "-c",
+                "xfce4-session",
+                "-p",
+                &format!("/proxies/{proxy_type}"),
+            ])
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let proxy = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !proxy.is_empty() {
+            endpoints.push(proxy);
+        }
+    }
+}
+
+/// Collect every active system proxy endpoint that `enable_sysproxy` would
+/// overwrite on this OS so `is_sysproxy_owned_active` rejects mixed ownership.
+fn collect_active_sys_proxy_endpoints() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_active_proxy()
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut endpoints = Vec::new();
+        for service in get_network_services() {
+            for flag in [
+                "-getwebproxy",
+                "-getsecurewebproxy",
+                "-getsocksfirewallproxy",
+            ] {
+                if let Ok(output) = Command::new("networksetup").args([flag, &service]).output() {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    if let Some(ep) = parse_macos_proxy_endpoint(&text) {
+                        endpoints.push(ep);
+                    }
+                }
+            }
+        }
+        endpoints
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut endpoints = Vec::new();
+        collect_gnome_endpoints(&mut endpoints);
+        collect_kde_endpoints(&mut endpoints);
+        collect_xfce_endpoints(&mut endpoints);
+        endpoints
+    }
+}
+
+/// Whether the system proxy is currently enabled AND every active endpoint
+/// points at Zephyr's own recorded proxy endpoint. Prevents reapplying bypass
+/// preferences onto another program's active proxy when a stale ownership
+/// marker remains or when another program modified HTTPS/SOCKS/another service.
+#[command]
+#[must_use]
+#[allow(clippy::needless_pass_by_value)]
+pub fn is_sysproxy_owned_active(app: AppHandle) -> bool {
+    let Some(owned) = read_ownership(&app) else {
+        return false;
+    };
+    let endpoints = collect_active_sys_proxy_endpoints();
+    all_active_endpoints_owned(&endpoints, &owned)
 }
 
 #[must_use]
@@ -1183,10 +1437,10 @@ pub fn get_sys_proxy_address() -> Option<String> {
                     let trimmed = line.trim();
                     if trimmed.starts_with("Enabled:") {
                         enabled = trimmed.contains("Yes");
-                    } else if trimmed.starts_with("Server:") {
-                        host = trimmed.split(':').nth(1).unwrap_or("").trim().to_owned();
-                    } else if trimmed.starts_with("Port:") {
-                        port = trimmed.split(':').nth(1).unwrap_or("").trim().to_owned();
+                    } else if let Some(val) = trimmed.strip_prefix("Server:") {
+                        host = val.trim().to_owned();
+                    } else if let Some(val) = trimmed.strip_prefix("Port:") {
+                        port = val.trim().to_owned();
                     }
                 }
 
@@ -1267,6 +1521,23 @@ pub fn get_sys_proxy_address() -> Option<String> {
                             }
                             return Some(format!("http://{proxy}"));
                         }
+                    }
+                }
+            }
+        }
+
+        if has_xfce() {
+            if let Ok(output) = Command::new("xfconf-query")
+                .args(["-c", "xfce4-session", "-p", "/proxies/HTTP"])
+                .output()
+            {
+                if output.status.success() {
+                    let proxy = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    if !proxy.is_empty() {
+                        if proxy.starts_with("http://") || proxy.starts_with("https://") {
+                            return Some(proxy);
+                        }
+                        return Some(format!("http://{proxy}"));
                     }
                 }
             }
@@ -1553,5 +1824,90 @@ mod bypass_from_settings_tests {
         let custom = vec!["a.test".to_owned(), "A.TEST".to_owned()];
         assert_eq!(join_bypass(&["localhost"], &custom, false, ","), "a.test");
         assert_eq!(join_bypass(&["localhost"], &[], false, ","), "");
+    }
+
+    #[test]
+    fn proxy_endpoint_matching_distinguishes_zephyr_from_other_apps() {
+        assert!(super::proxy_endpoints_match(
+            "http://127.0.0.1:7890",
+            "127.0.0.1:7890"
+        ));
+        assert!(super::proxy_endpoints_match(
+            "127.0.0.1:7890",
+            "127.0.0.1:7890\n"
+        ));
+        assert!(super::proxy_endpoints_match(
+            "http=127.0.0.1:7890;https=127.0.0.1:7890",
+            "127.0.0.1:7890"
+        ));
+        // Mixed per-protocol configuration partly owned by another app must be rejected.
+        assert!(!super::proxy_endpoints_match(
+            "http=127.0.0.1:1080;https=127.0.0.1:7890",
+            "127.0.0.1:7890"
+        ));
+        // Bracketed and unbracketed IPv6 endpoints must match when host & port agree.
+        assert!(super::proxy_endpoints_match(
+            "http://::1:7890",
+            "[::1]:7890"
+        ));
+        assert!(!super::proxy_endpoints_match(
+            "http://::1:1080",
+            "[::1]:7890"
+        ));
+        assert!(!super::proxy_endpoints_match(
+            "http://127.0.0.1:1080",
+            "127.0.0.1:7890"
+        ));
+        assert!(!super::proxy_endpoints_match("", "127.0.0.1:7890"));
+        assert!(super::proxy_endpoints_match(
+            "socks://127.0.0.1:7890",
+            "127.0.0.1:7890"
+        ));
+        assert!(super::proxy_endpoints_match(
+            "socks5://[::1]:7890",
+            "[::1]:7890"
+        ));
+    }
+
+    #[test]
+    fn all_active_endpoints_owned_rejects_mixed_or_empty_endpoints() {
+        assert!(!super::all_active_endpoints_owned(&[], "127.0.0.1:7890"));
+        assert!(super::all_active_endpoints_owned(
+            &[
+                "http://127.0.0.1:7890".to_owned(),
+                "https://127.0.0.1:7890".to_owned(),
+                "socks://127.0.0.1:7890".to_owned(),
+            ],
+            "127.0.0.1:7890"
+        ));
+        // HTTP is Zephyr's, but HTTPS/SOCKS or another service belongs to another app.
+        assert!(!super::all_active_endpoints_owned(
+            &[
+                "http://127.0.0.1:7890".to_owned(),
+                "https://127.0.0.1:1080".to_owned(),
+            ],
+            "127.0.0.1:7890"
+        ));
+        // An enabled service with an empty endpoint must also fail ownership.
+        assert!(!super::all_active_endpoints_owned(
+            &["http://127.0.0.1:7890".to_owned(), String::new()],
+            "127.0.0.1:7890"
+        ));
+    }
+
+    #[test]
+    fn parse_macos_proxy_endpoint_handles_ipv6_and_disabled() {
+        let ipv6 = "Enabled: Yes\nServer: ::1\nPort: 7890\nAuthenticated Proxy Enabled: 0\n";
+        assert_eq!(
+            super::parse_macos_proxy_endpoint(ipv6).as_deref(),
+            Some("::1:7890")
+        );
+        let disabled = "Enabled: No\nServer: 127.0.0.1\nPort: 7890\n";
+        assert_eq!(super::parse_macos_proxy_endpoint(disabled), None);
+        let malformed = "Enabled: Yes\nServer: \nPort: 0\n";
+        assert_eq!(
+            super::parse_macos_proxy_endpoint(malformed).as_deref(),
+            Some("")
+        );
     }
 }

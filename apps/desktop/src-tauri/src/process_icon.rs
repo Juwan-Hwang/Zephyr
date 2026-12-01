@@ -875,10 +875,9 @@ mod platform {
             return None;
         }
         let color_bits = dib_bits(dc, color, width, height);
-        let has_alpha = color_bits.as_ref().is_some_and(|px| {
-            px.chunks_exact(4)
-                .any(|p| p.get(3).is_some_and(|&a| a != 0))
-        });
+        let has_alpha = color_bits
+            .as_ref()
+            .is_some_and(|px| px.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a != 0));
         let and_mask = if has_alpha || mask.is_null() {
             None
         } else {
@@ -889,30 +888,30 @@ mod platform {
         let bgra = color_bits?;
 
         let mut rgba = vec![0_u8; bgra.len()];
-        for (i, (dst, src)) in rgba
-            .chunks_exact_mut(4)
-            .zip(bgra.chunks_exact(4))
+        for (i, ([r, g, b, a], [sb, sg, sr, sa])) in rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(bgra.as_chunks::<4>().0.iter())
             .enumerate()
         {
-            if let ([r, g, b, a], [sb, sg, sr, sa]) = (dst, src) {
-                *r = *sr;
-                *g = *sg;
-                *b = *sb;
-                *a = if has_alpha {
-                    *sa
+            *r = *sr;
+            *g = *sg;
+            *b = *sb;
+            *a = if has_alpha {
+                *sa
+            } else {
+                // AND mask: white (set) pixels are transparent.
+                let transparent = and_mask
+                    .as_ref()
+                    .and_then(|m| m.get(i.checked_mul(4)?))
+                    .is_some_and(|&v| v != 0);
+                if transparent {
+                    0
                 } else {
-                    // AND mask: white (set) pixels are transparent.
-                    let transparent = and_mask
-                        .as_ref()
-                        .and_then(|m| m.get(i.checked_mul(4)?))
-                        .is_some_and(|&v| v != 0);
-                    if transparent {
-                        0
-                    } else {
-                        255
-                    }
-                };
-            }
+                    255
+                }
+            };
         }
         Some((width, height, rgba))
     }

@@ -41,7 +41,11 @@ static EXTERNAL_APPLY_EXPECTED_UNTIL: Mutex<Option<std::time::Instant>> = Mutex:
 /// the core once. Announce it, so the coordinator's own apply for that start
 /// waits for the rebuild instead of reloading the same rules a second time.
 pub(crate) fn expect_external_apply(within: Duration) {
-    let until = std::time::Instant::now() + within;
+    expect_external_apply_at(std::time::Instant::now(), within);
+}
+
+pub(crate) fn expect_external_apply_at(now: std::time::Instant, within: Duration) {
+    let until = now + within;
     if let Ok(mut guard) = EXTERNAL_APPLY_EXPECTED_UNTIL.lock() {
         *guard = Some(guard.map_or(until, |current| current.max(until)));
     }
@@ -70,14 +74,20 @@ impl Drop for ExternalApplyGuard {
 
 /// Whether a frontend rebuild runs or was announced and may still begin.
 pub(crate) fn external_apply_pending() -> bool {
-    if EXTERNAL_APPLIES.load(SeqCst) > 0 {
-        return true;
-    }
-    EXTERNAL_APPLY_EXPECTED_UNTIL
+    external_apply_pending_at(std::time::Instant::now())
+}
+
+pub(crate) fn external_apply_pending_at(now: std::time::Instant) -> bool {
+    // Check the announcement BEFORE the running counter: `acquire()` increments
+    // `EXTERNAL_APPLIES` first and then clears `EXTERNAL_APPLY_EXPECTED_UNTIL`,
+    // so if the announcement was already cleared by `acquire()`, the subsequent
+    // SeqCst load is guaranteed to observe the nonzero counter.
+    let announced = EXTERNAL_APPLY_EXPECTED_UNTIL
         .lock()
         .ok()
         .and_then(|guard| *guard)
-        .is_some_and(|until| std::time::Instant::now() < until)
+        .is_some_and(|until| now < until);
+    announced || EXTERNAL_APPLIES.load(SeqCst) > 0
 }
 
 /// Whether a debounced apply should wait (again) for a frontend rebuild:
@@ -88,9 +98,10 @@ pub fn should_wait_for_external_apply(pending: bool, waited: Duration) -> bool {
 }
 
 /// The network a frontend rebuild compiles its rules for, read before it
-/// compiles them.
+/// compiles them. Uses the uncached detector so a recent network change is not
+/// masked by the 4-second `STATE_CACHE` window.
 pub(crate) fn external_apply_network() -> NetworkState {
-    detect_network_state()
+    super::detector::detect_network_state_uncached()
 }
 
 /// A frontend rebuild reloaded the complete rules for `network`: record them
@@ -454,14 +465,20 @@ async fn coordinator_actor_loop(
                     debounce_deadline = Some(Instant::now() + EXTERNAL_APPLY_POLL);
                     continue;
                 }
-                external_wait_started = None;
                 debounce_deadline = None;
                 debounce_anchor = None;
                 if let Ok(mut m) = shared.metrics.lock() {
                     m.debounce_expirations += 1;
                 }
                 let reason = last_reason.take().unwrap_or(NetworkChangeReason::Polling);
-                handle_stable_network_check(&app, &shared, reason).await;
+                if let Some(deferred) =
+                    handle_stable_network_check(&app, &shared, reason, waited_since).await
+                {
+                    last_reason = Some(deferred);
+                    debounce_deadline = Some(Instant::now() + EXTERNAL_APPLY_POLL);
+                } else {
+                    external_wait_started = None;
+                }
             }
         }
     }
@@ -518,11 +535,12 @@ async fn handle_stable_network_check(
     app: &AppHandle,
     shared: &CoordinatorShared,
     reason: NetworkChangeReason,
-) {
+    waited_since: Instant,
+) -> Option<NetworkChangeReason> {
     let fresh_state =
         match detect_via_spawn_blocking(super::detector::detect_network_state_uncached).await {
             Some(s) => s,
-            None => return,
+            None => return None,
         };
 
     // Mark that the coordinator has completed at least one detection,
@@ -542,7 +560,7 @@ async fn handle_stable_network_check(
                 SYS_NETWORK_COORDINATOR_ERROR,
                 "observed_state mutex poisoned — skipping stable network check"
             );
-            return;
+            return None;
         };
         let changed = *guard != fresh_state;
         let old = guard.clone();
@@ -591,7 +609,7 @@ async fn handle_stable_network_check(
                 SYS_NETWORK_COORDINATOR_ERROR,
                 "applied_state mutex poisoned — skipping reconciliation check"
             );
-            return;
+            return None;
         };
         needs_reconciliation(&applied_guard, &fresh_state)
     };
@@ -603,7 +621,14 @@ async fn handle_stable_network_check(
             "[NetworkCoordinator] Debounce complete ({reason}) | Desired state matches applied state ({}) -> No-Op.",
             fresh_state.masked()
         );
-        return;
+        return None;
+    }
+
+    // Re-check after blocking network detection: if a frontend recovery rebuild
+    // was announced or started while detection ran, defer instead of launching
+    // a competing reload.
+    if should_wait_for_external_apply(external_apply_pending(), waited_since.elapsed()) {
+        return Some(reason);
     }
 
     emit_info!(
@@ -615,6 +640,7 @@ async fn handle_stable_network_check(
 
     // Trigger single-flight rule apply
     trigger_single_flight_apply(app, shared, reason, fresh_state);
+    None
 }
 
 /// Schedules `prism_apply` ensuring at most one execution is active at any time.
