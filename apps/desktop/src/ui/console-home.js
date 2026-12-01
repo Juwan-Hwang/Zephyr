@@ -915,11 +915,6 @@ async function loadSubConfigs() {
 }
 
 /**
- * Build a server/port lookup from run_config.yaml's `proxies:` array.
- * @param {any} runConfig
- * @returns {Record<string, {server?: string, port?: number|string}>}
- */
-/**
  * "server:port", or the server alone when the node names no port.
  * @param {{server?: string, port?: number|string}|undefined} host
  * @returns {string}
@@ -933,6 +928,11 @@ export function hostLabel(host) {
     return port ? `${shown}:${port}` : server;
 }
 
+/**
+ * Build a server/port lookup from run_config.yaml's `proxies:` array.
+ * @param {any} runConfig
+ * @returns {Record<string, {server?: string, port?: number|string}>}
+ */
 function buildHostMap(runConfig) {
     /** @type {Record<string, {server?: string, port?: number|string}>} */
     const hostMap = {};
@@ -1618,6 +1618,10 @@ async function switchNestedAlt(group, name) {
     void refreshNodeData();
 }
 
+/**
+ * @param {number} i
+ * @param {string} [drawnGroup]
+ */
 async function selectPickerNode(i, drawnGroup = pickerGroupName) {
     const opening = pickerOpening;
     const closeOwnPicker = () => { if (opening === pickerOpening) setPicker(false); };

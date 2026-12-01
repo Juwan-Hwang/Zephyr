@@ -53,6 +53,7 @@ export function buildActiveRuleGroups(snapshot, runtimeLabel) {
     const groups = [];
     /** @type {ActiveRuleGroup | null} */
     let current = null;
+    /** @type {string | null} */
     let currentKey = null;
     live.forEach((/** @type {any} */ rule, /** @type {number} */ index) => {
         const lib = owner.get(index);
