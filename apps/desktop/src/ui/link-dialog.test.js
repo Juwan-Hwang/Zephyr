@@ -43,7 +43,7 @@ describe('showLinkDialog', () => {
         expect(name.placeholder).toBe('auto');
         name.value = ' My sub ';
         document.getElementById('link-dialog-confirm')?.click();
-        await expect(p).resolves.toEqual({ url: 'https://sub.example.com/a', name: 'My sub' });
+        await expect(p).resolves.toEqual({ url: 'https://sub.example.com/a', name: 'My sub', allowPrivateNetwork: false });
     });
 
     it('Enter with a bad link does not submit; Cancel resolves null', async () => {
@@ -55,5 +55,23 @@ describe('showLinkDialog', () => {
         expect(document.getElementById('link-dialog-url-error')?.textContent).not.toBe('');
         document.getElementById('link-dialog-cancel')?.click();
         await expect(p).resolves.toBeNull();
+    });
+
+    it('offers the local network switch only when asked, warns while on, and returns the choice', async () => {
+        showLinkDialog({ title: 'Import' });
+        expect(document.getElementById('link-dialog-private-network')).toBeNull();
+        const p = showLinkDialog({ title: 'Add', withPrivateNetwork: true });
+        const sw = /** @type {HTMLInputElement} */ (document.getElementById('link-dialog-private-network'));
+        const warn = /** @type {HTMLElement} */ (document.getElementById('link-dialog-private-network-warning'));
+        expect(sw.checked).toBe(false);
+        expect(warn.hidden).toBe(true);
+        sw.click();
+        expect(warn.hidden).toBe(false);
+        // Enter on the switch must not submit the dialog.
+        type(/** @type {HTMLInputElement} */ (document.getElementById('link-dialog-url')), 'https://sub.example.com/a');
+        sw.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        expect(document.getElementById('link-dialog')?.classList.contains('pointer-events-none')).toBe(false);
+        document.getElementById('link-dialog-confirm')?.click();
+        await expect(p).resolves.toEqual({ url: 'https://sub.example.com/a', name: '', allowPrivateNetwork: true });
     });
 });

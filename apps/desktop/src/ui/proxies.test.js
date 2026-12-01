@@ -153,7 +153,7 @@ describe('proxy configuration readiness', () => {
     it('waits for search rendering during settings or confirmation and rejects changed membership', async () => {
         const { showConfirmModal, showNotification } = await import('./notifications.js');
         const { startSpeedTest, readSpeedTestSettings } = await import('./speed-test.js');
-        const values = new Map([['uiGroupName', 'Main'], ['currentOutboundMode', 'rule'], ['currentSortMode', 'default']]);
+        const values = new Map([['uiGroupName', 'Main'], ['currentOutboundMode', 'rule'], ['currentSortMode', 'default'], ['speedTestEnabled', true]]);
         appStore.get.mockImplementation((key) => values.get(key));
         appStore.set.mockImplementation((key, value) => values.set(key, value));
         const data = { proxies: {
@@ -218,6 +218,53 @@ describe('proxy configuration readiness', () => {
             finishSettings?.({ maxSecs: 5, file: null }); confirm?.(false); finishRead?.(data); await rendering;
             await new Promise((resolve) => setTimeout(resolve, 0));
             confirm?.(false);
+            stopProviderPoll();
+            appStore.get.mockReset(); appStore.set.mockReset(); getProxiesCached.mockReset();
+            getConfigCached.mockReset(); getSettingsCached.mockReset(); document.body.innerHTML = '';
+        }
+    });
+
+    it('shows nothing of the download speed test while it is off, and all of it once on', async () => {
+        const { sortBySpeed, speedOf } = await import('./speed-test.js');
+        const values = new Map([['uiGroupName', 'Main'], ['currentOutboundMode', 'rule'], ['currentSortMode', 'speed'], ['speedTestEnabled', false]]);
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        providerGeneration.mockReturnValue(0);
+        const data = { proxies: {
+            Main: { type: 'Selector', all: ['Z', 'A'], now: 'A' },
+            Z: { type: 'Shadowsocks', history: [{ delay: 40 }] },
+            A: { type: 'Shadowsocks', history: [{ delay: 20 }] },
+        } };
+        getProxiesCached.mockReset().mockResolvedValue(data);
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'rule' });
+        getSettingsCached.mockReset().mockResolvedValue({});
+        fetchProxyGroups.mockReset().mockResolvedValue({ uiGroupName: 'Main', mainGroup: 'Main', current: 'A', proxies: ['Z', 'A'], groups: [] });
+        sortBySpeed.mockClear();
+        // A result left from before: never drawn while the test is off.
+        speedOf.mockImplementation(() => ({ state: 'done', mbps: 12.3 }));
+        document.body.innerHTML = '<section data-page="proxies"><input id="proxy-search"><button id="test-all-btn"></button><button id="speed-test-btn"><span id="speed-test-label"></span></button><div id="proxies-list"></div></section>';
+        try {
+            initProxyControls();
+            await renderProxies();
+            expect(document.getElementById('speed-test-btn').classList.contains('hidden')).toBe(true);
+            expect(document.querySelector('#proxies-list .node-speed-btn')).toBeNull();
+            expect(document.querySelector('#proxies-list .proxy-speed, #proxies-list .proxy-speed-progress')).toBeNull();
+            expect(document.querySelector('#proxies-list .node-retest-btn')).not.toBeNull();
+            // The saved "By Download Speed" sorts as the default order, and is kept.
+            expect(sortBySpeed).not.toHaveBeenCalled();
+            expect([...document.querySelectorAll('#proxies-list [data-name]')].map((el) => el.dataset.name)).toEqual(['Z', 'A']);
+            expect(values.get('currentSortMode')).toBe('speed');
+
+            values.set('speedTestEnabled', true);
+            sortBySpeed.mockImplementationOnce((names) => names.reverse());
+            await renderProxies();
+            expect(document.getElementById('speed-test-btn').classList.contains('hidden')).toBe(false);
+            expect(document.querySelectorAll('#proxies-list .node-speed-btn')).toHaveLength(2);
+            expect(document.querySelector('#proxies-list .proxy-speed')).not.toBeNull();
+            expect(sortBySpeed).toHaveBeenCalled();
+            expect([...document.querySelectorAll('#proxies-list [data-name]')].map((el) => el.dataset.name)).toEqual(['A', 'Z']);
+        } finally {
+            speedOf.mockImplementation(() => null);
             stopProviderPoll();
             appStore.get.mockReset(); appStore.set.mockReset(); getProxiesCached.mockReset();
             getConfigCached.mockReset(); getSettingsCached.mockReset(); document.body.innerHTML = '';

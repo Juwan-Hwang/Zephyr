@@ -32,7 +32,7 @@ const RELEASES_URL = 'https://github.com/Juwan-Hwang/Zephyr/releases/latest';
  * @typedef {'idle'|'checking'|'latest'|'available'|'installing'|'done'|'check-failed'|'install-failed'} UpdatePhase
  * @typedef {{
  *   phase: UpdatePhase,
- *   app: string, core: string, portable: boolean,
+ *   app: string, core: string, portable: boolean, flatpak: boolean,
  *   coreLatest: { version: string, url: string } | null,
  *   clientLatest: { version: string, notes: string } | null,
  *   target: 'core'|'client'|null, coreDone: boolean, clientCurrent: boolean,
@@ -45,7 +45,7 @@ const RELEASES_URL = 'https://github.com/Juwan-Hwang/Zephyr/releases/latest';
 /** @returns {UpdateState} */
 function freshState() {
     return {
-        phase: 'idle', app: '', core: '', portable: false,
+        phase: 'idle', app: '', core: '', portable: false, flatpak: false,
         coreLatest: null, clientLatest: null, target: null, coreDone: false, clientCurrent: false,
         clientVariant: null,
         progress: 0, stage: '', error: '', warning: '', checkError: '',
@@ -187,17 +187,23 @@ async function runCheck() {
     // invoke() throws synchronously without IPC: an async wrapper turns that
     // into a failed lookup instead of leaving "checking" up.
     const call = async (/** @type {string} */ cmd) => invoke(cmd);
-    const [coreRes, clientRes, appRes, localCoreRes, portableRes] = await Promise.allSettled([
+    const [coreRes, clientRes, appRes, localCoreRes, portableRes, flatpakRes] = await Promise.allSettled([
         call(COMMANDS.GET_LATEST_VERSION),
         call(COMMANDS.GET_LATEST_CLIENT_VERSION),
         call(COMMANDS.GET_APP_VERSION),
         call(COMMANDS.GET_CORE_VERSION),
         call(COMMANDS.GET_PORTABLE_MODE),
+        call(COMMANDS.GET_FLATPAK_MODE),
     ]);
+    // A Flatpak build is updated by Flatpak (#1449): the backend refuses the
+    // client lookup there, so only the core counts and this dialog stays the
+    // way to update the core by hand.
+    const flatpak = settledValue(flatpakRes) === true;
+    state.flatpak = flatpak;
     /** @type {any} */
     const core = settledValue(coreRes);
     /** @type {any} */
-    const client = settledValue(clientRes);
+    const client = flatpak ? null : settledValue(clientRes);
     state.app = String(settledValue(appRes) || '');
     state.core = String(settledValue(localCoreRes) || '');
     // Unknown portable mode is treated as portable: the releases page always
@@ -213,7 +219,7 @@ async function runCheck() {
     // A source that could not be read is not "up to date". With an update
     // found the problem is still shown, so the other row isn't taken as current.
     // Portable mode only matters for installing an app update.
-    const lookups = [coreRes, clientRes, appRes, localCoreRes];
+    const lookups = flatpak ? [coreRes, appRes, localCoreRes] : [coreRes, clientRes, appRes, localCoreRes];
     if (state.clientLatest) lookups.push(portableRes);
     state.error = checkProblem(lookups, core, client);
     state.checkError = state.error;
@@ -652,7 +658,16 @@ function bodyHTML() {
         case 'checking':
             return statusHead('muted', ICONS.spinner, t('updChecking', 'Checking for updates…'));
         case 'latest':
-            return statusHead('success', ICONS.check, t('updUpToDate', 'You’re up to date'), t('updUpToDateDesc', 'Zephyr and its core are on the latest versions.'))
+            return statusHead(
+                'success',
+                ICONS.check,
+                state.flatpak
+                    ? t('updCoreUpToDate', 'Core is up to date')
+                    : t('updUpToDate', 'You’re up to date'),
+                state.flatpak
+                    ? t('updCoreUpToDateFlatpakDesc', 'The core is on the latest version. Update Zephyr itself through Flatpak.')
+                    : t('updUpToDateDesc', 'Zephyr and its core are on the latest versions.'),
+            )
                 + versionRows();
         case 'available':
             return availableBody();

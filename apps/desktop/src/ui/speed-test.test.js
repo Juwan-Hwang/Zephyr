@@ -723,6 +723,36 @@ describe('startSpeedTest', () => {
         Bus.emit(Events.CORE_RESTARTED, {});
         expect(st.speedOf('a')).toBeUndefined();
     });
+    it('turning the test off stops a run like Stop and clears every result', async () => {
+        const { Bus, Events } = await import('./events.js');
+        await st.startSpeedTest(['b']);
+        expect(st.speedOf('b')?.state).toBe('done');
+        /** @type {(v: any) => void} */
+        let finish = () => {};
+        api.speedTestDownload.mockImplementationOnce(() => new Promise((r) => { finish = r; }));
+        api.speedTestCancel.mockImplementation(async () => finish({ bytes: 0, elapsedMs: 0, peakBps: 0, cancelled: true }));
+        const run = st.startSpeedTest(['a']);
+        try {
+            await vi.waitFor(() => expect(api.speedTestDownload).toHaveBeenCalledTimes(2));
+            const heldRun = api.speedTestDownload.mock.calls[1][0].run;
+            Bus.emit(Events.SPEED_TEST_SETTING_CHANGED, false);
+            expect(await run).toBe('stopped');
+            expect(api.speedTestCancel).toHaveBeenCalledWith(heldRun);
+            expect(st.isSpeedTestRunning()).toBe(false);
+            expect(st.speedOf('a')).toBeUndefined();
+            expect(st.speedOf('b')).toBeUndefined();
+        } finally {
+            finish({ bytes: 0, elapsedMs: 0, peakBps: 0, cancelled: true });
+            await run;
+            await st.withSpeedTestGroup(async () => {});
+        }
+    });
+    it('keeps results when the test is turned on', async () => {
+        const { Bus, Events } = await import('./events.js');
+        await st.startSpeedTest(['a']);
+        Bus.emit(Events.SPEED_TEST_SETTING_CHANGED, true);
+        expect(st.speedOf('a')?.state).toBe('done');
+    });
     it('forgets results after a confirmed background reload', async () => {
         const { Bus, Events } = await import('./events.js');
         await st.startSpeedTest(['a']);

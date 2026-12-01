@@ -48,12 +48,34 @@ beforeEach(() => {
         get_app_version: '1.2.0',
         get_core_version: 'v1.19.0',
         get_portable_mode: false,
+        get_flatpak_mode: false,
         update_core: { port: 9090, secret: 's' },
         update_client: 'ok',
     });
 });
 
 describe('update dialog', () => {
+    it('checks only the core in a Flatpak build', async () => {
+        responses.get_flatpak_mode = true;
+        // Even if a client release existed, Flatpak mode ignores client updates.
+        responses.get_latest_client_version = { version: '1.3.0', release_notes: '## Client' };
+        responses.get_latest_version = { version: 'v1.20.0', download_url: 'https://x/core.gz' };
+        openUpdateDialog();
+        await flush();
+        expect(phase()).toBe('available');
+        expect(document.querySelector('.upd-new')?.textContent).toBe('v1.20.0');
+        expect(document.getElementById('update-dialog')?.textContent).not.toContain('1.3.0');
+    });
+
+    it('says up to date in a Flatpak build when only the client lookup is refused', async () => {
+        responses.get_flatpak_mode = true;
+        responses.get_latest_client_version = new Error('Flatpak builds are updated by Flatpak');
+        openUpdateDialog();
+        await flush();
+        expect(phase()).toBe('latest');
+        expect(document.querySelector('.upd-sub')?.textContent).toContain('Flatpak');
+    });
+
     it('says up to date when nothing is newer', async () => {
         openUpdateDialog();
         expect(phase()).toBe('checking');

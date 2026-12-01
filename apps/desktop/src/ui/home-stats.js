@@ -10,7 +10,7 @@
 
 import { getConnections, getProxiesMerged } from '../api.js';
 import { getProxiesCached, proxiesCacheRevision } from './cache.js';
-import { isRealOutboundNode, isNonProxyExit, observationMatchesSelection } from './proxy-groups.js';
+import { isRealOutboundNode, isNonProxyExit, isWritableGroupType, observationMatchesSelection } from './proxy-groups.js';
 import { exitIpFor, exitIpLookupGeneration, invalidateExitIpNode, onExitIpRefreshed, retryFailedExitIp } from './exit-ip.js';
 import { isSpeedTestBusy, onSpeedTestChange } from './speed-test.js';
 import { exitIpSummary, openNodeDetails, closeNodeDetails, adoptNodeDetails, dropOrphanedNodeDetails } from './node-details.js';
@@ -138,8 +138,29 @@ export function lastDelay(proxy) {
 }
 
 /**
- * The nodes of `group` with a lower measured delay than `current` (any
- * measured one while `current` has none), fastest first.
+ * The group whose members the lower-latency list should come from: follow the
+ * selection down through nested Selector groups (Proxy → 手动选择 → node), so a
+ * top group that only lists other groups still offers the nodes beside the
+ * current one. Stops at an automatic group (URLTest / Fallback / LoadBalance),
+ * whose choice cannot be switched by hand.
+ * @param {Record<string, any>} proxies @param {string} group
+ * @returns {string}
+ */
+export function altsGroup(proxies, group) {
+    let name = group;
+    const seen = new Set([name]);
+    for (;;) {
+        const next = proxies?.[name]?.now;
+        const p = next ? proxies?.[next] : null;
+        if (!p || !Array.isArray(p.all) || seen.has(next)) return name;
+        if (!isWritableGroupType(p.type)) return name;
+        seen.add(next);
+        name = next;
+    }
+}
+
+/**
+ * The fastest measured nodes of `group` other than `current`, fastest first.
  * Only direct members that are real nodes (not groups, DIRECT or REJECT).
  * @param {Record<string, any>} proxies @param {string} group @param {string} current
  * @param {number} [max]
@@ -150,15 +171,15 @@ export function lowerLatencyNodes(proxies, group, current, max = MAX_ALTS) {
     if (!Array.isArray(all)) return [];
     /** @type {Array<{ name: string, delay: number }>} */
     const out = [];
-    // Listed as "lower latency": with the current node measured, only faster
-    // ones; with no figure for it yet, the fastest measured ones.
-    const mine = lastDelay(proxies?.[current]);
+    // The fastest measured nodes other than the current one, whether or not
+    // they beat it: comparing against the current node's latest reading made
+    // the list come and go with every re-test (#home-alts flicker).
     for (const name of all) {
         const p = proxies[name];
         // Never DIRECT/REJECT/DNS-style outbounds or groups: only real nodes.
         if (!p || name === current || !isRealOutboundNode(name, p)) continue;
         const delay = lastDelay(p);
-        if (delay !== null && (mine === null || delay < mine)) out.push({ name, delay });
+        if (delay !== null) out.push({ name, delay });
     }
     out.sort((a, b) => a.delay - b.delay);
     return out.slice(0, max);
@@ -300,7 +321,7 @@ function forgetExitIp() {
     exitIpDisplayStale = false;
 }
 
-/** @type {{ key: string, group: string, leaf: string, nodeId?: string|null, delay: number | null, alts: Array<{ name: string, delay: number }> } | null} */
+/** @type {{ key: string, group: string, altGroup?: string, leaf: string, nodeId?: string|null, delay: number | null, alts: Array<{ name: string, delay: number }> } | null} */
 let nodeState = null;
 
 /** The group whose node the home bar shows. */
@@ -466,7 +487,9 @@ function paintAlts(stopped, state) {
     const alts = state?.alts || [];
     wrap.classList.toggle('hidden', alts.length === 0);
     wrap.classList.toggle('is-disabled', stopped);
-    const key = JSON.stringify([stopped, state?.group || '', alts.map((alt) => alt.name)]);
+    const altGroup = state?.altGroup || state?.group || '';
+    const outerGroup = state?.group || '';
+    const key = JSON.stringify([stopped, outerGroup, altGroup, alts.map((alt) => alt.name)]);
     if (list.dataset.key === key) {
         // Same buttons: only the language may have changed, so keep focus.
         list.querySelectorAll('button.home-alt').forEach((b, i) => {
@@ -487,9 +510,10 @@ function paintAlts(stopped, state) {
         btn.type = 'button';
         btn.className = 'home-alt';
         btn.dataset.node = alt.name;
-        // The group these came from: a click switches that one, even if
-        // another group was picked since they were drawn.
-        if (state?.group) btn.dataset.group = state.group;
+        // The group these came from (and the outer top group they were drawn
+        // under): a nested click is accepted only while that outer group is still active.
+        if (altGroup) btn.dataset.group = altGroup;
+        if (outerGroup) btn.dataset.outerGroup = outerGroup;
         btn.disabled = stopped;
         btn.title = t('homeSwitchTo', { name: alt.name });
         btn.setAttribute('aria-label', `${alt.name}, ${alt.delay} ms`);
@@ -611,13 +635,15 @@ async function pollNode(instance) {
         invalidateExitIpNode(leafName);
         forgetExitIp();
     }
+    const altGroup = group && proxies[group] ? altsGroup(proxies, group) : '';
     nodeState = {
         key: nodeKey,
         group: group && proxies[group] ? group : '',
+        altGroup,
         leaf: leafName,
         nodeId,
         delay: lastDelay(leaf),
-        alts: group ? lowerLatencyNodes(proxies, group, leaf.name || nodeName) : [],
+        alts: altGroup ? lowerLatencyNodes(proxies, altGroup, leaf.name || nodeName) : [],
     };
     paintNode();
     void refreshNodeExitIp(nodeState.leaf);
@@ -663,7 +689,7 @@ function observeHomeChart() {
 
 /**
  * Start polling. Returns a cleanup function.
- * @param {{ switchNode?: (name: string, group?: string) => void, openConnections?: () => void }} [actions]
+ * @param {{ switchNode?: (name: string, group?: string, outerGroup?: string) => void, openConnections?: () => void }} [actions]
  * @returns {() => void}
  */
 export function initHomeStats(actions = {}) {
@@ -682,7 +708,7 @@ export function initHomeStats(actions = {}) {
     const onAlt = (e) => {
         const btn = /** @type {HTMLElement | null} */ ((/** @type {HTMLElement} */ (e.target)).closest?.('.home-alt'));
         if (!btn || /** @type {HTMLButtonElement} */ (btn).disabled || !btn.dataset.node) return;
-        actions.switchNode?.(btn.dataset.node, btn.dataset.group);
+        actions.switchNode?.(btn.dataset.node, btn.dataset.group, btn.dataset.outerGroup);
         nodeCountdown = 0;
     };
     list?.addEventListener('click', onAlt);

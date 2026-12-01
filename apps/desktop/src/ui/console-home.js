@@ -50,7 +50,7 @@ import { setSysProxyEnabled, refreshSysProxyStatus } from './sysproxy.js';
 import { syncNoSubscriptionState } from './no-subscription.js';
 import { createProcessIcon } from './process-icon.js';
 import { mirrorTunToggle } from './tun.js';
-import { lowerLatencyNodes, splitFlag, exitIpButton, exitIpKey, setExitIpButtonInfo } from './home-stats.js';
+import { lowerLatencyNodes, altsGroup, splitFlag, exitIpButton, exitIpKey, setExitIpButtonInfo } from './home-stats.js';
 import { exitIpFor, onExitIpRefreshed, retryFailedExitIp } from './exit-ip.js';
 import { exitIpSummary, closeNodeDetails, adoptNodeDetails, dropOrphanedNodeDetails } from './node-details.js';
 import { initHomeProfile } from './home-profile.js';
@@ -866,6 +866,8 @@ function pickerIsCurrent() {
     return pickerGeneration === latencyGeneration && pickerGroupName === (appStore.get('uiGroupName') || '');
 }
 let pickerGeneration = -1;
+let altsVersion = 0;
+let pendingOuterSwitches = 0;
 let pickerReadFailed = false;
 let nodeSelectionRevision = 0;
 let paintedNodeSelectionRevision = -1;
@@ -915,6 +917,20 @@ async function loadSubConfigs() {
 }
 
 /**
+ * "server:port", or the server alone when the node names no port.
+ * @param {{server?: string, port?: number|string}|undefined} host
+ * @returns {string}
+ */
+export function hostLabel(host) {
+    if (!host?.server) return '';
+    const port = host.port == null ? '' : String(host.port).trim();
+    const server = String(host.server);
+    // A bare IPv6 address needs brackets before a port.
+    const shown = port && server.includes(':') && !server.startsWith('[') ? `[${server}]` : server;
+    return port ? `${shown}:${port}` : server;
+}
+
+/**
  * Build a server/port lookup from run_config.yaml's `proxies:` array.
  * @param {any} runConfig
  * @returns {Record<string, {server?: string, port?: number|string}>}
@@ -924,7 +940,8 @@ function buildHostMap(runConfig) {
     const hostMap = {};
     if (Array.isArray(runConfig?.proxies)) {
         for (const p of runConfig.proxies) {
-            if (p?.name) hostMap[p.name] = { server: p.server, port: p.port };
+            // Hysteria2 / TUIC with port hopping carry `ports` (a range) and no `port`.
+            if (p?.name) hostMap[p.name] = { server: p.server, port: p.port ?? p.ports };
         }
     }
     return hostMap;
@@ -975,7 +992,10 @@ async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferr
     // A provider's nodes are not in raw /proxies: without their entry the card
     // has no history (a later failed full test would never show) and no type.
     const pickerMembers = proxyMap[uiGroupName]?.all || [];
-    if (earlyLeaf && (!proxyMap[earlyLeaf] || pickerMembers.some((/** @type {string} */ name) => !proxyMap[name]))) {
+    const altGroupName = altsGroup(proxyMap, uiGroupName);
+    const altMembers = altGroupName && altGroupName !== uiGroupName ? (proxyMap[altGroupName]?.all || []) : [];
+    const hasMissingMember = (/** @type {string[]} */ list) => list.some((/** @type {string} */ name) => !proxyMap[name]);
+    if (earlyLeaf && (!proxyMap[earlyLeaf] || hasMissingMember(pickerMembers) || hasMissingMember(altMembers))) {
         const merged = await getProxiesMerged(proxyGroupsResult.data).catch(() => null);
         if (selectionRevision !== nodeSelectionRevision || (appStore.get('uiGroupName') || null) !== resolvedGroup) return null;
         if (merged?.proxies) {
@@ -1004,7 +1024,7 @@ async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferr
     pickerNodes = activeGroupAll.map((/** @type {string} */ name) => ({
         name,
         type: proxyMap[name]?.type || 'Unknown',
-        host: hostMap[name]?.server ? `${hostMap[name].server}:${hostMap[name].port || ''}` : '',
+        host: hostLabel(hostMap[name]),
         lat: 0,
     }));
     activeNodeIdx = pickerNodes.findIndex(n => n.name === currentNodeName);
@@ -1160,7 +1180,7 @@ function paintNodeIdentity(nodeName, leafName, node, host) {
         nameEl.textContent = (leafName && leafName !== nodeName) ? `${nodeName} - ${leafName}` : (leafName || nodeName || '—');
         nameEl.dataset.leaf = leafName || nodeName || '';
     }
-    if (hostEl) hostEl.textContent = host?.server ? `${host.server}:${host.port || ''}` : '';
+    if (hostEl) hostEl.textContent = hostLabel(host);
     if (typeEl) typeEl.textContent = node?.type || '—';
 
 }
@@ -1177,13 +1197,17 @@ const CONSOLE_ALTS = 3;
  * @param {string} leaf
  */
 function renderNodeAlts(proxies, leaf) {
+    if (pendingOuterSwitches > 0) return;
     const wrap = $('dz-node-alts');
     const list = $('dz-node-alts-list');
     if (!wrap || !list) return;
     const group = pickerIsCurrent() ? pickerGroupName : '';
     const effective = (latencyStatus === 'value' || latencyStatus === 'timeout') && $('dz-node-name')?.dataset.leaf === leaf
         ? { ...proxies, [leaf]: { ...proxies[leaf], history: [{ delay: latencyStatus === 'value' ? state.latency : 0 }] } } : proxies;
-    const alts = group ? lowerLatencyNodes(effective, group, leaf, CONSOLE_ALTS) : [];
+    // A top group that only lists other groups: offer the nodes of the
+    // Selector the current node actually sits in.
+    const altGroup = group ? altsGroup(effective, group) : '';
+    const alts = altGroup ? lowerLatencyNodes(effective, altGroup, leaf, CONSOLE_ALTS) : [];
     wrap.hidden = alts.length === 0;
     // A refresh must not take keyboard focus away from the row it rebuilds.
     const focused = /** @type {HTMLElement | null} */ (list.contains(document.activeElement) ? document.activeElement : null);
@@ -1195,7 +1219,10 @@ function renderNodeAlts(proxies, leaf) {
         btn.type = 'button';
         btn.className = 'dz-alt';
         btn.dataset.node = alt.name;
-        btn.dataset.group = group;
+        btn.dataset.group = altGroup;
+        btn.dataset.outerGroup = group;
+        btn.dataset.gen = String(pickerGeneration);
+        btn.dataset.altsVer = String(altsVersion);
         btn.title = t('homeSwitchTo', { name: alt.name });
         btn.setAttribute('aria-label', `${alt.name}, ${alt.delay} ms`);
         if (flag) {
@@ -1566,6 +1593,66 @@ function renderPicker() {
  * @param {number} i
  * @param {string} [drawnGroup] group whose rows supplied this click
  */
+/**
+ * Switch a nested Selector (the group the current node sits in, under the
+ * selected top group) to one of the lower-latency nodes the card offered.
+ * @param {string} group
+ * @param {string} name
+ * @param {string} drawnOuterGroup top group the button was drawn under
+ * @param {number} drawnGeneration latency/runtime generation when drawn
+ * @param {number} drawnAltsVersion outer-group selection version when drawn
+ */
+async function switchNestedAlt(group, name, drawnOuterGroup, drawnGeneration, drawnAltsVersion) {
+    if (appStore.get('isNetworkUpdating')) {
+        showNotification(t('consoleSubUpdateBusy'), 'info');
+        return;
+    }
+    if (!drawnOuterGroup || !Number.isFinite(drawnGeneration)
+        || drawnGeneration !== latencyGeneration
+        || drawnAltsVersion !== altsVersion
+        || (appStore.get('uiGroupName') || '') !== drawnOuterGroup) {
+        return;
+    }
+    const networkUnchanged = noNetworkChangeSince();
+    try {
+        const { ok, reason, maybeApplied, unchanged, selectionUnchanged, prepared: profileAtClick = '', seq: switchSeq } = await switchProxyResult(group, name, {
+            prepare: profileForSwitch,
+            skipIfCurrent: true,
+            canSend: () => networkUnchanged() && drawnGeneration === latencyGeneration
+                && drawnAltsVersion === altsVersion
+                && (appStore.get('uiGroupName') || '') === drawnOuterGroup,
+        });
+        invalidateProxiesCache();
+        if (unchanged) {
+            void refreshNodeData();
+            return;
+        }
+        if (ok && networkUnchanged() && drawnGeneration === latencyGeneration && drawnAltsVersion === altsVersion && isLatestSwitch(group, switchSeq)) {
+            Bus.emit(Events.PROXY_SELECTED, { node: name, group });
+            if (!selectionUnchanged) {
+                await closeAllConnections().catch((e) => consoleLogger.warn('Failed to close connections after node switch', e));
+            }
+            if (profileAtClick && networkUnchanged() && drawnGeneration === latencyGeneration && drawnAltsVersion === altsVersion && isLatestSwitch(group, switchSeq)) {
+                await saveProxySelection(profileAtClick, { node: name, group }).catch((e) => consoleLogger.debug('save selection failed', e));
+            }
+        } else if (ok) {
+            // A later switch or network/profile change superseded this one.
+        } else if (reason === SWITCH_BUSY) {
+            showNotification(t('consoleSubUpdateBusy'), 'info');
+        } else {
+            notifySwitchFailed(reason, !!maybeApplied);
+        }
+    } catch (error) {
+        invalidateProxiesCache();
+        notifySwitchFailed(error);
+    }
+    void refreshNodeData();
+}
+
+/**
+ * @param {number} i
+ * @param {string} [drawnGroup]
+ */
 async function selectPickerNode(i, drawnGroup = pickerGroupName) {
     const opening = pickerOpening;
     const closeOwnPicker = () => { if (opening === pickerOpening) setPicker(false); };
@@ -1578,6 +1665,18 @@ async function selectPickerNode(i, drawnGroup = pickerGroupName) {
         showNotification(t('consoleSubUpdateBusy'), 'info');
         return;
     }
+    // Switching the outer group can leave a previously shown nested Selector
+    // inactive while this switch settles: invalidate displayed alternatives now
+    // and suppress pre-switch redraws until this switch finishes.
+    altsVersion++;
+    pendingOuterSwitches++;
+    let outerSwitchHeld = true;
+    const releaseOuterSwitch = () => {
+        if (!outerSwitchHeld) return;
+        outerSwitchHeld = false;
+        pendingOuterSwitches = Math.max(0, pendingOuterSwitches - 1);
+    };
+    let restoreAltsAfterFailure = false;
     try {
         const targetGroup = drawnGroup;
         // The profile the click was made under, read in the switch's turn so
@@ -1592,14 +1691,16 @@ async function selectPickerNode(i, drawnGroup = pickerGroupName) {
             // this switch, or take it to the core that replaces this one.
             canSend: () => networkUnchanged() && drawnGeneration === latencyGeneration && pickerGroupName === targetGroup && appStore.get('uiGroupName') === targetGroup,
         });
-        if (unchanged) { closeOwnPicker(); void refreshNodeData(); return; }
+        if (unchanged) { closeOwnPicker(); restoreAltsAfterFailure = true; return; }
         if (reason === SWITCH_BUSY) {
             showNotification(t('consoleSubUpdateBusy'), 'info');
             closeOwnPicker();
+            restoreAltsAfterFailure = true;
             return;
         }
         if (!success) {
             notifySwitchFailed(reason, maybeApplied);
+            restoreAltsAfterFailure = true;
             return;
         }
         // Switch succeeded — post-switch steps are non-critical.
@@ -1609,6 +1710,7 @@ async function selectPickerNode(i, drawnGroup = pickerGroupName) {
         // the picker does not mark this click's node as its selection.
         if (coreReplacements() !== coreAtClick || !networkUnchanged()) {
             closeOwnPicker();
+            restoreAltsAfterFailure = true;
             return;
         }
         // A later switch the core took (any surface, any group) closed the
@@ -1618,6 +1720,7 @@ async function selectPickerNode(i, drawnGroup = pickerGroupName) {
         if (!isLatestSwitch(targetGroup, switchSeq)) {
             syncCoreConfig().catch(() => {});
             closeOwnPicker();
+            restoreAltsAfterFailure = true;
             return;
         }
         // The picker's list may now be another group's (the group changed
@@ -1648,6 +1751,7 @@ async function selectPickerNode(i, drawnGroup = pickerGroupName) {
         if (coreReplacements() !== coreAtClick || !networkUnchanged()) {
             unmark();
             closeOwnPicker();
+            restoreAltsAfterFailure = true;
             return;
         }
         try {
@@ -1663,11 +1767,13 @@ async function selectPickerNode(i, drawnGroup = pickerGroupName) {
             unmark();
             closeOwnPicker();
             void syncCoreConfig().catch(() => {});
+            restoreAltsAfterFailure = true;
             return;
         }
         // The list may have been redrawn while the switch ran: the node is
         // found again by name, not by its old position.
         activeNodeIdx = indexInPicker();
+        releaseOuterSwitch();
         Bus.emit(Events.PROXY_SELECTED, { node: n.name, group: targetGroup });
         try {
             await syncCoreConfig();
@@ -1677,6 +1783,12 @@ async function selectPickerNode(i, drawnGroup = pickerGroupName) {
     } catch (e) {
         consoleLogger.warn('Failed to switch node', e);
         notifySwitchFailed(e);
+        restoreAltsAfterFailure = true;
+    } finally {
+        releaseOuterSwitch();
+        if (restoreAltsAfterFailure && pendingOuterSwitches === 0) {
+            void refreshNodeData();
+        }
     }
     renderPicker();
     closeOwnPicker();
@@ -2587,26 +2699,29 @@ function _buildConsoleHome(container) {
     _cleanups.push(Bus.on(Events.THEME_MODE_CHANGED, () => _cssVars.invalidate()));
     _cleanups.push(Bus.on(Events.THEME_CHANGED, () => _cssVars.invalidate()));
 
-    // ── Log stream ──
+    // ── Log stream & proxy events ──
     loadInitialLogs();
     const _logCb = (/** @type {{ type: string, message: string, timestamp: string, source?: string }} */ entry) => { if (isActive) pushLog(entry); };
     const _unsubLog = subscribeToEvents(_logCb);
-    _cleanups.push(_unsubLog);
-
-    // ── Proxy events ──
-    _cleanups.push(Bus.on(Events.PROXY_SELECTED, () => {
-        nodeSelectionRevision++;
-        activeNodeIdx = -1;
-        renderPicker();
-        forgetNodeIp();
-        _lastNodeArgs = null;
-        const alternatives = $('dz-node-alts-list');
-        if (alternatives?.contains(document.activeElement)) $('dz-node-picker-btn')?.focus({ preventScroll: true });
-        alternatives?.replaceChildren();
-        const wrap = $('dz-node-alts');
-        if (wrap) wrap.hidden = true;
-        void refreshNodeData();
-    }));
+    _cleanups.push(
+        _unsubLog,
+        Bus.on(Events.PROXY_SELECTED, (/** @type {{ group?: string }} */ detail = {}) => {
+            nodeSelectionRevision++;
+            if (!detail?.group || detail.group === (appStore.get('uiGroupName') || '')) {
+                altsVersion++;
+            }
+            activeNodeIdx = -1;
+            renderPicker();
+            forgetNodeIp();
+            _lastNodeArgs = null;
+            const alternatives = $('dz-node-alts-list');
+            if (alternatives?.contains(document.activeElement)) $('dz-node-picker-btn')?.focus({ preventScroll: true });
+            alternatives?.replaceChildren();
+            const wrap = $('dz-node-alts');
+            if (wrap) wrap.hidden = true;
+            void refreshNodeData();
+        }),
+    );
 
     // ── Core restart: reset traffic counters ──
     // CORE_RESTARTED fires when mihomo just started. We reset counters here
@@ -2813,8 +2928,17 @@ function _buildConsoleHome(container) {
     const altsList = $('dz-node-alts-list');
     if (altsList) on(altsList, 'click', (/** @type {Event} */ e) => {
         const btn = /** @type {HTMLElement | null} */ ((/** @type {HTMLElement} */ (e.target)).closest?.('.dz-alt'));
-        const idx = btn ? pickerNodes.findIndex((n) => n.name === btn.dataset.node) : -1;
-        if (idx >= 0) void selectPickerNode(idx, btn?.dataset.group || '');
+        if (!btn?.dataset.node) return;
+        // A node of a nested Selector is not a row of the picker: switch that group.
+        const outerGroup = btn.dataset.outerGroup || '';
+        const drawnGen = Number(btn.dataset.gen);
+        const drawnAltsVer = Number(btn.dataset.altsVer);
+        if (btn.dataset.group && btn.dataset.group !== outerGroup) {
+            void switchNestedAlt(btn.dataset.group, btn.dataset.node, outerGroup, drawnGen, drawnAltsVer);
+            return;
+        }
+        const idx = pickerNodes.findIndex((n) => n.name === btn.dataset.node);
+        if (idx >= 0) void selectPickerNode(idx, btn.dataset.group || '');
     });
 
     // ── Profile menu in the subscription card ──

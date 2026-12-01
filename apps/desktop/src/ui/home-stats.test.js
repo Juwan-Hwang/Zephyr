@@ -7,7 +7,7 @@ vi.mock('./speed-test.js', () => ({ isSpeedTestBusy: vi.fn(() => false), onSpeed
 vi.mock('./node-details.js', () => ({ exitIpSummary: vi.fn(), openNodeDetails: vi.fn(), closeNodeDetails: vi.fn(), adoptNodeDetails: vi.fn(), dropOrphanedNodeDetails: vi.fn() }));
 vi.mock('./proxies.js', () => ({ syncCoreConfig: vi.fn(async () => {}) }));
 
-const { splitBytes, resolveLeaf, displayedLeaf, initHomeStats, splitFlag, lastDelay, lowerLatencyNodes } = await import('./home-stats.js');
+const { splitBytes, resolveLeaf, displayedLeaf, initHomeStats, splitFlag, lastDelay, lowerLatencyNodes, altsGroup } = await import('./home-stats.js');
 const api = await import('../api.js');
 const cache = await import('./cache.js');
 const ip = await import('./exit-ip.js');
@@ -615,9 +615,31 @@ describe('home stats helpers', () => {
             D: { history: [{ delay: 40 }] },
             Resolver: { type: 'Dns', history: [{ delay: 2 }] },
         };
-        expect(lowerLatencyNodes(proxies, 'Select', 'B')).toEqual([]);
+        // Shown even when the current node is already the fastest.
+        expect(lowerLatencyNodes(proxies, 'Select', 'B')).toEqual([{ name: 'D', delay: 40 }, { name: 'A', delay: 60 }]);
         expect(lowerLatencyNodes(proxies, 'Select', 'A')).toEqual([{ name: 'B', delay: 20 }, { name: 'D', delay: 40 }]);
         expect(lowerLatencyNodes(proxies, 'Select', 'X', 1)).toEqual([{ name: 'B', delay: 20 }]);
         expect(lowerLatencyNodes(proxies, 'missing', 'X')).toEqual([]);
+    });
+
+    it('takes the alternatives from the Selector the current node sits in', () => {
+        const proxies = {
+            GFW: { type: 'Selector', all: ['Manual', 'Auto', 'DIRECT'], now: 'Manual' },
+            Manual: { type: 'Selector', all: ['SG', 'TW', 'JP'], now: 'SG' },
+            Auto: { type: 'URLTest', all: ['SG', 'TW'], now: 'TW' },
+            Fallback: { type: 'Selector', all: ['Auto'], now: 'Auto' },
+            SG: { history: [{ delay: 80 }] },
+            TW: { history: [{ delay: 60 }] },
+            JP: { history: [{ delay: 120 }] },
+        };
+        expect(altsGroup(proxies, 'GFW')).toBe('Manual');
+        expect(lowerLatencyNodes(proxies, 'GFW', 'SG')).toEqual([]);
+        expect(lowerLatencyNodes(proxies, altsGroup(proxies, 'GFW'), 'SG')).toEqual([{ name: 'TW', delay: 60 }, { name: 'JP', delay: 120 }]);
+        // An automatic group's pick cannot be switched by hand: stay above it.
+        expect(altsGroup(proxies, 'Fallback')).toBe('Fallback');
+        expect(altsGroup(proxies, 'Manual')).toBe('Manual');
+        expect(altsGroup(proxies, 'missing')).toBe('missing');
+        // A selection cycle ends the walk.
+        expect(altsGroup({ A: { type: 'Selector', all: ['B'], now: 'B' }, B: { type: 'Selector', all: ['A'], now: 'A' } }, 'A')).toBe('B');
     });
 });

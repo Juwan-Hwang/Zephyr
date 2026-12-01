@@ -184,6 +184,9 @@ function forgetForNewConfig() {
 }
 Bus.on(Events.CORE_RESTARTED, forgetForNewConfig);
 Bus.on(Events.DIAGNOSTICS_INVALIDATED, forgetForNewConfig);
+// The test was turned off in Settings: a run stops the way Stop stops it and
+// every result goes (once that run has ended), so nothing is left to show.
+Bus.on(Events.SPEED_TEST_SETTING_CHANGED, (/** @type {unknown} */ on) => { if (!on) forgetForNewConfig(); });
 // A reload without a restart can re-point a node under the same name (an override).
 Bus.on(Events.CONFIG_UPDATED, (/** @type {any} */ data) => { if (data?.reloaded || data?.restoreRuntime) forgetForNewConfig(); });
 

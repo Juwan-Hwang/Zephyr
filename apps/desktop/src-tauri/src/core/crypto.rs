@@ -27,6 +27,15 @@ pub(super) struct ConfigMetadata {
     /// `subscription_user_agent` for downloading/updating this subscription.
     #[serde(default)]
     pub user_agent: Option<String>,
+    /// Per-subscription opt-in (#284): let this subscription's own host resolve
+    /// to a private/LAN address (split-horizon DNS, a hosts entry, a router
+    /// DDNS name). Only the subscription URL's host is exempted; redirects to
+    /// any other host keep the full SSRF checks. Absent in older metadata, so
+    /// it defaults to `false`. Always written (also when `false`): the
+    /// subscription commit merges the typed record over the preserved raw one,
+    /// and an omitted `false` would leave a stale `true` behind.
+    #[serde(default)]
+    pub allow_private_network: bool,
 }
 
 /// Machine key file name for persistent storage
@@ -1031,6 +1040,7 @@ pub(super) fn save_metadata(paths: &AppPaths, meta: &ProfilesMetadata) -> Result
                 auto_update_interval: v.auto_update_interval,
                 // user_agent is not sensitive — store as-is (no obfuscation)
                 user_agent: v.user_agent.clone(),
+                allow_private_network: v.allow_private_network,
             },
         );
     }
@@ -1588,6 +1598,32 @@ mod tests {
         let (raw, recovered) = super::read_metadata_raw(&paths).unwrap().unwrap();
         assert!(recovered);
         assert_eq!(raw["configs"]["saved.yaml"]["url"], "opaque");
+    }
+
+    #[test]
+    fn private_network_opt_in_defaults_off_for_older_metadata() {
+        // Records written before #284 have no field: they read as "off".
+        let keyed: super::ConfigMetadata = serde_json::from_value(serde_json::json!({
+            "url": "opaque", "sub_info": null, "user_agent": "ua"
+        }))
+        .unwrap();
+        assert!(!keyed.allow_private_network);
+        let positional: super::ConfigMetadata =
+            serde_json::from_value(serde_json::json!(["opaque", null, 1, 3600, "ua"])).unwrap();
+        assert!(!positional.allow_private_network);
+        assert_eq!(positional.user_agent.as_deref(), Some("ua"));
+
+        let on = super::ConfigMetadata {
+            allow_private_network: true,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&on).unwrap();
+        assert_eq!(value["allow_private_network"], serde_json::json!(true));
+        let back: super::ConfigMetadata = serde_json::from_value(value).unwrap();
+        assert!(back.allow_private_network);
+        // `false` is written too, so a merge over an older raw record clears it.
+        let off = serde_json::to_value(super::ConfigMetadata::default()).unwrap();
+        assert_eq!(off["allow_private_network"], serde_json::json!(false));
     }
 
     #[test]

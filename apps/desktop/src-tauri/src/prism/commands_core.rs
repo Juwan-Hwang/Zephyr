@@ -465,6 +465,11 @@ pub async fn prism_rebuild(
     options: Option<ApplyOptions>,
     with_overrides: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    // A rebuild of every patch (no options) stands in for the network
+    // coordinator's own apply: it waits for this one and skips its reload.
+    let external_apply = options
+        .is_none()
+        .then(crate::network_coordinator::coordinator::ExternalApplyGuard::acquire);
     let opts = options.unwrap_or_default();
     let combined = with_overrides.unwrap_or(false);
     let inner = std::sync::Arc::clone(&state.inner);
@@ -572,6 +577,14 @@ pub async fn prism_rebuild(
             Ok(scripts) => scripts,
             Err(error) => return Err(preparation_failure(&mut rollback, error)),
         };
+        // Sample right before taking the Prism lock and compiling so
+        // `note_external_apply` records the network state `ext.apply` actually
+        // compiles rules for (not a stale state from before waiting on the
+        // run-config lock), without holding the Prism mutex across blocking OS
+        // network detection.
+        let compiled_network = external_apply
+            .as_ref()
+            .map(|_| crate::network_coordinator::coordinator::external_apply_network());
         // Step 2: Apply all patches on the clean base
         let lock = lock_critical(&inner, BackendModule::Prism, codes::PRISM_LOCK_FAILED)?;
         let ext = lock
@@ -763,6 +776,12 @@ pub async fn prism_rebuild(
             hot_reload_uncertain,
             hot_reload_error,
         );
+        if let Some(network) = compiled_network {
+            if hot_reload_success == Some(true) && !hot_reload_uncertain {
+                crate::network_coordinator::coordinator::note_external_apply(&app, network);
+            }
+        }
+        drop(external_apply);
         if hot_reload_success == Some(true) && super::host::rule_annotations_confirmed() {
             let mut lock = lock_critical(&inner, BackendModule::Prism, codes::PRISM_LOCK_FAILED)?;
             lock.last_trace = value

@@ -36,6 +36,7 @@ export const CONFIG_FILES = Object.freeze({
     UPDATE_CONFIG_URL: "update_config_url",
     UPDATE_SUBSCRIPTION_INTERVAL: "update_subscription_interval",
     UPDATE_SUBSCRIPTION_UA: "update_subscription_ua",
+    UPDATE_SUBSCRIPTION_PRIVATE_NETWORK: "update_subscription_private_network",
     UPDATE_PROXY_SELECTION: "update_proxy_selection",
     UPDATE_PRIMARY_GROUP_PREFERENCE: "update_primary_group_preference",
     UPDATE_SUBSCRIPTION_USER_AGENT: "update_subscription_user_agent",
@@ -58,6 +59,7 @@ export const SYS_PROXY = Object.freeze({
     DISABLE_SYSPROXY: "disable_sysproxy",
     GET_SYS_PROXY: "get_sys_proxy",
     HAS_SYSPROXY_OWNERSHIP: "has_sysproxy_ownership",
+    IS_SYSPROXY_OWNED_ACTIVE: "is_sysproxy_owned_active",
     RESTORE_SYS_PROXY: "restore_sys_proxy",
 });
 
@@ -165,6 +167,7 @@ export const SETTINGS = Object.freeze({
 export const MISC = Object.freeze({
     GET_APP_VERSION: "get_app_version",
     GET_PORTABLE_MODE: "get_portable_mode",
+    GET_FLATPAK_MODE: "get_flatpak_mode",
     SHOW_MAIN_WINDOW: "show_main_window",
     SEND_NOTIFICATION: "rate_limited_send_notification",
     EXEMPT_UWP_APPS: "exempt_uwp_apps",

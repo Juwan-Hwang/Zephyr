@@ -700,11 +700,15 @@ fn dns_candidate(
         let requested = dns
             .filter(|value| value.is_object())
             .ok_or("DNS settings are required")?;
+        let profile_dns = merged_mapping_get(map, "dns", 0)
+            .and_then(YamlValue::as_mapping)
+            .cloned();
+        let mut overlay = serde_yaml::to_value(requested).map_err(|error| error.to_string())?;
+        if let Some(overlay_map) = overlay.as_mapping_mut() {
+            keep_profile_dns_routing(overlay_map, profile_dns.as_ref());
+        }
         remove_keys_resolved(map, &["dns"]);
-        map.insert(
-            YamlValue::String("dns".to_owned()),
-            serde_yaml::to_value(requested).map_err(|error| error.to_string())?,
-        );
+        map.insert(YamlValue::String("dns".to_owned()), overlay);
         let mut sniffer = zephyr_core::config::sanitizer::merged_mapping_get(map, "sniffer", 0)
             .and_then(YamlValue::as_mapping)
             .cloned()
@@ -721,6 +725,65 @@ fn dns_candidate(
         );
     }
     Ok(candidate)
+}
+
+/// DNS keys that route resolution rather than choose its servers. The
+/// overlay's `nameserver`/`fallback` replace the profile's, but these keep
+/// the profile's choice when the overlay itself does not set them.
+const PROFILE_DNS_ROUTING_KEYS: [&str; 8] = [
+    "proxy-server-nameserver",
+    "proxy-server-nameserver-policy",
+    "nameserver-policy",
+    "fallback-filter",
+    "direct-nameserver",
+    "direct-nameserver-follow-policy",
+    "respect-rules",
+    "use-hosts",
+];
+
+/// Complete the overlay's `dns` section from the profile's.
+///
+/// Mihomo resolves proxy server names with `proxy-server-nameserver`, and
+/// without one with the main resolver. The overlay always sets `fallback`
+/// (foreign `DoH`) and never `fallback-filter`, so mihomo's default filter
+/// (`GeoIP` CN) sends every name that resolves outside China — most node
+/// servers — to the fallback servers. Where those are unreachable, every
+/// node fails to resolve and every latency test times out. v2.5.0 sent the
+/// overlay through `PATCH /configs`, which ignores `dns`, so this never
+/// happened before the overlay became a full reload.
+///
+/// The profile's own routing keys are kept, and node servers resolve with
+/// the overlay's `nameserver` list when neither the overlay nor the profile
+/// names a `proxy-server-nameserver`.
+fn keep_profile_dns_routing(
+    overlay: &mut serde_yaml::Mapping,
+    profile: Option<&serde_yaml::Mapping>,
+) {
+    if let Some(profile_dns) = profile {
+        for name in PROFILE_DNS_ROUTING_KEYS {
+            if merged_mapping_get(overlay, name, 0).is_some() {
+                continue;
+            }
+            if let Some(value) = merged_mapping_get(profile_dns, name, 0) {
+                overlay.insert(YamlValue::String(name.to_owned()), value.clone());
+            }
+        }
+    }
+    let has_proxy_servers = merged_mapping_get(overlay, "proxy-server-nameserver", 0)
+        .and_then(YamlValue::as_sequence)
+        .is_some_and(|servers| !servers.is_empty());
+    if !has_proxy_servers {
+        if let Some(servers) = merged_mapping_get(overlay, "nameserver", 0)
+            .filter(|value| value.as_sequence().is_some_and(|list| !list.is_empty()))
+            .cloned()
+        {
+            remove_keys_resolved(overlay, &["proxy-server-nameserver"]);
+            overlay.insert(
+                YamlValue::String("proxy-server-nameserver".to_owned()),
+                servers,
+            );
+        }
+    }
 }
 
 #[tauri::command]
@@ -1341,6 +1404,46 @@ mod tests {
             .unwrap()
             .0
             .is_empty());
+    }
+
+    #[test]
+    fn dns_overlay_resolves_node_servers_without_the_fallback_filter() {
+        let source = "dns: {enable: true, nameserver: [192.0.2.1]}\nproxies: []\n";
+        let dns = serde_json::json!({
+            "enable": true,
+            "nameserver": ["https://doh.pub/dns-query"],
+            "fallback": ["https://dns.google/dns-query"],
+        });
+        let candidate = dns_candidate(source, &serde_json::json!({}), true, Some(&dns)).unwrap();
+        assert_eq!(
+            candidate["dns"]["proxy-server-nameserver"],
+            serde_yaml::from_str::<YamlValue>("[https://doh.pub/dns-query]").unwrap()
+        );
+    }
+
+    #[test]
+    fn dns_overlay_keeps_the_profile_dns_routing() {
+        let source = "dns:\n  enable: true\n  nameserver: [192.0.2.1]\n  proxy-server-nameserver: [192.0.2.53]\n  fallback-filter: {geoip: false}\n  nameserver-policy: {'+.lan': 192.0.2.9}\n";
+        let dns = serde_json::json!({
+            "enable": true,
+            "nameserver": ["https://doh.pub/dns-query"],
+            "fallback": ["https://dns.google/dns-query"],
+        });
+        let candidate = dns_candidate(source, &serde_json::json!({}), true, Some(&dns)).unwrap();
+        let out = &candidate["dns"];
+        assert_eq!(
+            out["proxy-server-nameserver"][0].as_str(),
+            Some("192.0.2.53")
+        );
+        assert_eq!(out["fallback-filter"]["geoip"].as_bool(), Some(false));
+        assert_eq!(
+            out["nameserver-policy"]["+.lan"].as_str(),
+            Some("192.0.2.9")
+        );
+        assert_eq!(
+            out["nameserver"][0].as_str(),
+            Some("https://doh.pub/dns-query")
+        );
     }
 
     #[test]

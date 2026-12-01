@@ -77,6 +77,8 @@ function dropOpenModal(id) {
     el.remove();
 }
 import { initSettingsNav } from './settings-nav.js';
+import { initSysProxyBypassSetting } from './settings/sys-proxy-bypass.js';
+import { reapplySysProxyBypass } from './sysproxy.js';
 import { createStatusRing } from './status-ring.js';
 import * as prism from './prism.js';
 
@@ -95,6 +97,7 @@ import { initSpeedSettings, afterSpeedSettingsReset, speedSettingsResetToken } f
 import { initTunnelSettings } from './settings/tunnels.js';
 import { applyFailover, applySmart, applyAutoTest, readSmartState, readAutoTestEnabled, shownFailover, queueSmartConfigWrite, smartEnabledOf } from './settings/auto-switch.js';
 import { initSubscriptionSettings, keepFallbackProfile } from './settings/subscriptions.js';
+import { applyFlatpakUpdateUi } from './settings/flatpak-updates.js';
 import { resetChangesPatch } from './settings/reset-merge.js';
 import { selectSegment } from './seg-control.js';
 import { openUpdateDialog, showPendingUpdateNote } from './update-dialog.js';
@@ -2072,6 +2075,10 @@ export async function initSettings() {
         const search = document.getElementById('settings-search');
         if (search instanceof HTMLInputElement && search.value) search.dispatchEvent(new Event('input'));
     }
+    // Flatpak: Flatpak updates the app, so the page offers no update of its
+    // own (#1449). Unknown is treated as not Flatpak: the backend refuses a
+    // client update in a Flatpak build either way.
+    const isFlatpak = await invoke(COMMANDS.GET_FLATPAK_MODE).then((v) => v === true, () => false);
 
     const langSelect = /** @type {HTMLSelectElement} */ (document.getElementById('setting-lang'));
     const closeTrayToggle = /** @type {HTMLInputElement} */ (document.getElementById('setting-close-tray'));
@@ -2352,6 +2359,8 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     if (silentStartToggle) silentStartToggle.checked = settings.silent_start || false;
     if (autoUpdateToggle) autoUpdateToggle.checked = settings.auto_update;
     if (autoUpdateClientToggle) autoUpdateClientToggle.checked = settings.auto_update_client || false;
+    // After the stored value is shown, so the Flatpak state wins over it.
+    if (isFlatpak) applyFlatpakUpdateUi();
     if (autostartToggle && !isPortable) autostartToggle.checked = await isAutoStartEnabled();
     if (hideTimeoutToggle) hideTimeoutToggle.checked = settings.hide_timeout_nodes || false;
     if (encryptConfigsToggle) encryptConfigsToggle.checked = settings.encrypt_configs || false;
@@ -2853,11 +2862,15 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     resetTo('copy_env_format', '');
                     resetTo('log_retention_days', 3);
                     resetTo('log_max_file_mb', 50);
-                    // Latency test address, download test and the IP line (null: the default).
+                    // Latency test address, download test (off, its file and time) and the IP line (null: the default).
                     resetTo('latency_test_url', null);
                     resetTo('speed_test_url', null);
                     resetTo('speed_test_max_secs', null);
                     resetTo('show_exit_ip', false);
+                    resetTo('speed_test_enabled', false);
+                    // System proxy bypass list: no custom entries, local addresses skipped.
+                    resetTo('sys_proxy_bypass', []);
+                    resetTo('sys_proxy_bypass_local', null);
                     // Owned by the auto-switch switch: if it was turned on while the
                     // reset ran, this snapshot must not save it back off.
                     if (failoverToggle) resetTo('failover_enabled', !!appStore.get('failoverEnabled'));
@@ -2910,6 +2923,16 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     // The atomic patch also updates the running log writers.
                 })));
                 invalidateSettingsCache();
+                if (appSettingsSaved) {
+                    // The bypass list went back to the default: show it, and
+                    // hand it to a system proxy Zephyr has on; surface any
+                    // re-apply failure in the reset summary without failing
+                    // the already-committed settings write.
+                    void bypassSetting.refresh();
+                    await trackResult('sysProxyBypass', async () => {
+                        await reapplySysProxyBypass();
+                    });
+                }
                 // Runs after the snapshot above is saved: a TUN-off restart
                 // rebuilds run_config.yaml from settings.json, so it must see
                 // the reset ports/IPv6/LAN preferences, not the old ones.
@@ -3086,7 +3109,9 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             if (lightweightModeToggle) patch.lightweight_mode = lightweightModeToggle.checked;
             if (silentStartToggle) patch.silent_start = silentStartToggle.checked;
             if (autoUpdateToggle) patch.auto_update = autoUpdateToggle.checked;
-            if (autoUpdateClientToggle) patch.auto_update_client = autoUpdateClientToggle.checked;
+            // Flatpak builds show the switch off and disabled: that says
+            // nothing about the stored preference either.
+            if (autoUpdateClientToggle && !isFlatpak) patch.auto_update_client = autoUpdateClientToggle.checked;
             // Portable builds never read or set autostart: the switch's
             // state there says nothing about the stored preference.
             if (autostartToggle && !isPortable) patch.autostart = autostartToggle.checked;
@@ -3447,6 +3472,10 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     if (portConfigBtn) {
         portConfigBtn.addEventListener('click', openPortModal);
     }
+
+    // ---- System proxy bypass list (row below the ports) ----
+    const bypassSetting = initSysProxyBypassSetting();
+    registerCleanup(bypassSetting.destroy);
     if (portCancelBtn) {
         portCancelBtn.addEventListener('click', closePortModal);
     }

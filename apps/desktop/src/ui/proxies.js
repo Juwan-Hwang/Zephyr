@@ -657,9 +657,9 @@ function setActiveNode(card, _container) {
  * Sync core config state to UI (mode, TUN, current node).
  * Re-exported for use by other modules.
  * @param {() => boolean} [canWriteNode] whether this caller still owns the node label
- * @param {{ owningNetworkChange?: boolean, expectedNode?: string }} [options] the active profile/restart operation owns this refresh
+ * @param {{ owningNetworkChange?: boolean, expectedNode?: string, expectedLeaf?: string }} [options] the active profile/restart operation owns this refresh
  */
-export async function syncCoreConfig(canWriteNode = () => document.getElementById('current-node-name')?.dataset.homeSwitchPending !== '1', { owningNetworkChange = false, expectedNode } = {}) {
+export async function syncCoreConfig(canWriteNode = () => document.getElementById('current-node-name')?.dataset.homeSwitchPending !== '1', { owningNetworkChange = false, expectedNode, expectedLeaf } = {}) {
     const coreAtRead = coreReplacements();
     const providersAtRead = providerGeneration();
     const networkUnchanged = noNetworkChangeSince();
@@ -750,17 +750,22 @@ export async function syncCoreConfig(canWriteNode = () => document.getElementByI
             // Resolve to leaf node and display with suffix if needed
             const leafNode = resolveLeafNode(currentNode, proxyMap);
             const currentNodeEl = document.getElementById('current-node-name');
-            if (currentNodeEl && (expectedNode === undefined || currentNode === expectedNode) && canWriteNode() && !proxySwitchedSince(switchMark, 0, { landedOnly: true })) {
-                // Store the group name in data attribute for robust observed node updates
+            const matchesExpected = (expectedNode === undefined || currentNode === expectedNode)
+                && (expectedLeaf === undefined || leafNode === expectedLeaf);
+            if (currentNodeEl && matchesExpected && canWriteNode() && !proxySwitchedSince(switchMark, 0, { landedOnly: true })) {
+                // Store the group name and resolved leaf in data attributes for robust observed/nested updates
                 currentNodeEl.dataset.group = currentNode;
+                if (leafNode) currentNodeEl.dataset.leaf = leafNode;
+                else delete currentNodeEl.dataset.leaf;
                 delete currentNodeEl.dataset.homeSwitchPending;
                 currentNodeEl.textContent = formatNodeDisplayName(currentNode, leafNode);
             }
         } else {
             // Fallback to Direct when no proxy groups available
             const currentNodeEl = document.getElementById('current-node-name');
-            if (currentNodeEl && expectedNode === undefined && canWriteNode() && !proxySwitchedSince(switchMark, 0, { landedOnly: true })) {
+            if (currentNodeEl && expectedNode === undefined && expectedLeaf === undefined && canWriteNode() && !proxySwitchedSince(switchMark, 0, { landedOnly: true })) {
                 delete currentNodeEl.dataset.group;
+                delete currentNodeEl.dataset.leaf;
                 delete currentNodeEl.dataset.homeSwitchPending;
                 currentNodeEl.textContent = 'Direct';
             }
@@ -893,7 +898,7 @@ export function initProxyControls() {
     if (sortLabel) {
         const t = /** @type {any} */ (translations)[currentLang];
         const labels = { default: t.sortDefault, name: t.sortName, latency: t.sortLatency, smart: t.sortSmart, speed: t.sortSpeed };
-        sortLabel.textContent = (/** @type {any} */ (labels))[appStore.get('currentSortMode')] || labels['default'];
+        sortLabel.textContent = (/** @type {any} */ (labels))[sortModeInUse()] || labels['default'];
     }
 
     if (testBtn) {
@@ -1709,6 +1714,27 @@ const RETEST_ICON = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none"
 /** Arrow into a tray: download speed. */
 const SPEED_ICON = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></svg>';
 
+/** Whether the download speed test is turned on in Settings (off by default). */
+function speedTestOn() {
+    return !!appStore.get('speedTestEnabled');
+}
+
+/**
+ * The sort in use: "By Download Speed" saved while the test is off sorts as
+ * the default order (the saved choice comes back when the test is turned on).
+ * @returns {string}
+ */
+function sortModeInUse() {
+    const mode = appStore.get('currentSortMode') || 'default';
+    return mode === 'speed' && !speedTestOn() ? 'default' : mode;
+}
+
+/** The header button, hidden with the other list tools or while the test is off. */
+function paintSpeedTestButtonVisibility() {
+    // A run still going keeps its Stop, unless the test was turned off (that stops it).
+    document.getElementById('speed-test-btn')?.classList.toggle('hidden', !speedTestOn() || (_proxyToolsHidden && !speedTestProgress()));
+}
+
 /**
  * Show a node's download speed (or its place in a running test) where the
  * card shows its protocol; put the protocol back when there is no result.
@@ -1723,7 +1749,8 @@ function paintCardSpeed(card, name) {
     if (action) action.disabled = pending || isSpeedTestRunning() || !!appStore.get('isTestingLatency') || _retestsInFlight.size > 0;
     const meta = /** @type {HTMLElement|null} */ (card.querySelector('.proxy-meta'));
     if (!meta || meta.dataset.groupNow === '1') return;
-    const e = speedOf(name);
+    // Turned off: no live state, bar or result on the card (results are being cleared).
+    const e = speedTestOn() ? speedOf(name) : undefined;
     const testing = e?.state === 'testing';
     card.classList.toggle('is-speed-testing', testing);
     let bar = /** @type {HTMLElement|null} */ (card.querySelector('.proxy-speed-progress'));
@@ -1790,7 +1817,7 @@ function paintSpeedTest(progressNode) {
     const p = speedTestProgress();
     if (btn && label) {
         btn.classList.toggle('is-running', !!p);
-        btn.classList.toggle('hidden', _proxyToolsHidden && !p);
+        paintSpeedTestButtonVisibility();
         if (p) {
             delete label.dataset.i18n;
             delete btn.dataset.i18nTitle;
@@ -1834,6 +1861,8 @@ async function runSpeedTest(names, confirmFirst) {
 
 /** @param {string[]} names @param {boolean} confirmFirst */
 async function runSpeedTestChecked(names, confirmFirst) {
+    // Turned off in Settings (a click that raced the change): nothing to run.
+    if (!speedTestOn()) return;
     if (!names.length) {
         showNotification(t('notifNoNodesForSelection'), 'info');
         return;
@@ -1892,9 +1921,11 @@ async function runSpeedTestChecked(names, confirmFirst) {
         }
         if (isSpeedTestRunning() || appStore.get('isTestingLatency') || _retestsInFlight.size > 0) return;
     }
+    // Turned off while the prompt was open.
+    if (!speedTestOn()) return;
     const out = await startSpeedTest(names, confirmed);
     if (out === 'unavailable') showNotification(t('speedTestUnavailable'), 'warning');
-    if (appStore.get('currentSortMode') === 'speed') await refreshProxies();
+    if (sortModeInUse() === 'speed') await refreshProxies();
 }
 
 /** @param {number} bytes */
@@ -1935,7 +1966,7 @@ function paintFocusedSpeedAction() {
             : document.getElementById('proxy-search') || document.querySelector('#proxies-list [tabindex="0"]');
         if (fallback instanceof HTMLElement) fallback.focus();
     }
-    button.hidden = !valid && !checking;
+    button.hidden = !speedTestOn() || (!valid && !checking);
     button.disabled = isSpeedTestRunning() || !!appStore.get('isTestingLatency') || !!appStore.get('isNetworkUpdating') || _retestsInFlight.size > 0;
     button.setAttribute('aria-disabled', String(!valid || button.disabled));
     const label = `${t('speedTestNode')}: ${_focusedSpeedNode}`;
@@ -1963,7 +1994,7 @@ function initFocusedSpeedAction() {
         paintFocusedSpeedAction();
     });
     button.addEventListener('click', () => {
-        if (button.disabled || _retestsInFlight.size || !focusedSpeedCardPresent() || !currentSpeedTestCandidates()?.names.includes(_focusedSpeedNode)) return;
+        if (!speedTestOn() || button.disabled || _retestsInFlight.size || !focusedSpeedCardPresent() || !currentSpeedTestCandidates()?.names.includes(_focusedSpeedNode)) return;
         void runSpeedTest([_focusedSpeedNode], false);
     });
 }
@@ -2006,6 +2037,14 @@ function initSpeedTestButton() {
     appStore.subscribe('isTestingLatency', () => paintSpeedTest());
     appStore.subscribe('isNetworkUpdating', paintFocusedSpeedAction);
     appStore.subscribe('uiGroupName', () => paintSpeedTest());
+    // Turned on or off in Settings, without a restart: the header button and the
+    // focused-node action follow now; the cards are drawn again with or without
+    // their download button (a run still going is stopped by speed-test.js).
+    Bus.on(Events.SPEED_TEST_SETTING_CHANGED, () => {
+        if (_sortMenu) closeSortMenu();
+        paintSpeedTest();
+        if (document.getElementById('proxies-list')?.dataset.proxyGroup !== undefined) renderProxies().catch(() => {});
+    });
     paintSpeedTest();
 }
 
@@ -2407,7 +2446,8 @@ function toggleSortMenu(sortBtn, sortLabel) {
     const tr = /** @type {any} */ (translations)[currentLang] || {};
     const smartEnabled = document.documentElement.style.getPropertyValue('--smart-enabled') === '1';
     if (!smartEnabled && appStore.get('currentSortMode') === 'smart') appStore.set('currentSortMode', 'default');
-    const modes = smartEnabled ? ['default', 'name', 'latency', 'speed', 'smart'] : ['default', 'name', 'latency', 'speed'];
+    // "By Download Speed" only while the download speed test is on.
+    const modes = ['default', 'name', 'latency', ...(speedTestOn() ? ['speed'] : []), ...(smartEnabled ? ['smart'] : [])];
     /** @type {Record<string, [string, string]>} */
     const text = {
         default: [tr.sortDefault, tr.sortDefaultDesc],
@@ -2419,7 +2459,7 @@ function toggleSortMenu(sortBtn, sortLabel) {
     const menu = document.createElement('div');
     menu.className = 'proxy-group-menu proxy-sort-menu rounded-lg shadow-2xl border border-[var(--zephyr-border-default)]';
     menu.setAttribute('role', 'menu');
-    const current = appStore.get('currentSortMode') || 'default';
+    const current = sortModeInUse();
     for (const mode of modes) {
         const item = document.createElement('button');
         item.type = 'button';
@@ -2555,8 +2595,7 @@ function setProxyToolsHidden(/** @type {boolean} */ hidden) {
     for (const id of ['sort-btn', 'test-all-btn']) {
         document.getElementById(id)?.classList.toggle('hidden', hidden);
     }
-    // A run still going keeps its Stop.
-    document.getElementById('speed-test-btn')?.classList.toggle('hidden', hidden && !speedTestProgress());
+    paintSpeedTestButtonVisibility();
     // Search means nothing without a node list (direct mode / no nodes).
     const search = /** @type {HTMLElement|null} */ (document.querySelector('label.proxy-search'));
     if (search) search.style.display = hidden ? 'none' : '';
@@ -3361,11 +3400,12 @@ async function updateProxiesInPlace(container, proxies, data, current) {
     const existingNames = new Set(existingWrappers.map(w => (/** @type {HTMLElement} */ (w)).dataset.name));
     const newNames = new Set(proxies);
     // A same-named entry that changed between node and group (or DIRECT-like)
-    // gains or loses its download button and speed line: draw it anew.
+    // gains or loses its download button and speed line: draw it anew. So does
+    // every card when the download speed test is turned on or off.
     const sameKinds = existingWrappers.every((w) => {
         const name = /** @type {string} */ ((/** @type {HTMLElement} */ (w)).dataset.name);
         const node = (/** @type {any} */ (data)).proxies?.[name];
-        return !!w.querySelector('.node-speed-btn') === (!!node?.type && isRealOutboundNode(name, node) && canProbeProxyName(name));
+        return !!w.querySelector('.node-speed-btn') === (speedTestOn() && !!node?.type && isRealOutboundNode(name, node) && canProbeProxyName(name));
     });
     const canUpdateInPlace = existingWrappers.length > 0 &&
         existingWrappers.length === proxies.length &&
@@ -3547,7 +3587,10 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
 
         // --- Bottom row: status dot + protocol (or group target) + latency ---
         const bottom = document.createElement('div');
-        bottom.className = 'flex items-end justify-between gap-2 mt-auto pointer-events-none min-w-0';
+        // One fixed 20px line (the re-test buttons' height), everything centred on it:
+        // bottom-aligning the 16px text against the 20px buttons left the icons 2px high,
+        // and a row that grew when the buttons appeared would move the text on hover.
+        bottom.className = 'node-card-foot flex items-center justify-between gap-2 mt-auto pointer-events-none min-w-0';
         const left = document.createElement('div');
         left.className = 'flex items-center gap-2 min-w-0';
         const dot = document.createElement('span');
@@ -3566,7 +3609,7 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
         left.appendChild(metaText);
 
         const right = document.createElement('div');
-        right.className = 'flex items-end shrink-0';
+        right.className = 'node-card-actions flex items-center shrink-0';
 
         const latVal = document.createElement('span');
         latVal.id = `latency-${CSS.escape(name)}`;
@@ -3594,8 +3637,9 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
             void retestSingleNode(name, latVal, retest);
         });
         right.appendChild(retest);
-        // Test this node's download speed (leaf nodes only: a group has no speed of its own).
-        if (proxy?.type && isRealOutboundNode(name, proxy) && canProbeProxyName(name)) {
+        // Test this node's download speed (leaf nodes only: a group has no speed of its
+        // own), while the test is turned on in Settings.
+        if (speedTestOn() && proxy?.type && isRealOutboundNode(name, proxy) && canProbeProxyName(name)) {
             const speedBtn = document.createElement('button');
             speedBtn.type = 'button';
             speedBtn.className = 'node-retest-btn node-speed-btn';
@@ -4169,6 +4213,13 @@ async function renderProxiesNow() {
         hidden: hiddenTimeoutCount,
         hideEnabled: !!settings?.hide_timeout_nodes,
     });
+    // Sync sort label with current mode (may be reset by applyTranslations or speed-test toggle)
+    const sortMode = sortModeInUse();
+    const sortLabelEl = document.getElementById('sort-label');
+    if (sortLabelEl) {
+        const sortLabels = { default: t.sortDefault, name: t.sortName, latency: t.sortLatency, smart: t.sortSmart, speed: t.sortSpeed };
+        sortLabelEl.textContent = (/** @type {any} */ (sortLabels))[sortMode] || sortLabels['default'];
+    }
     if (query && proxies.length === 0) {
         const restoreSearchFocus = container.contains(document.activeElement);
         container.replaceChildren();
@@ -4178,19 +4229,12 @@ async function renderProxiesNow() {
         return;
     }
 
-    if (appStore.get('currentSortMode') === 'name') {
+    if (sortMode === 'name') {
         proxies.sort((/** @type {string} */ a, /** @type {string} */ b) => a.localeCompare(b));
-    } else if (appStore.get('currentSortMode') === 'latency') {
+    } else if (sortMode === 'latency') {
         sortProxiesByLatency(proxies, data);
-    } else if (appStore.get('currentSortMode') === 'speed') {
+    } else if (sortMode === 'speed') {
         sortBySpeed(proxies);
-    }
-
-    // Sync sort label with current mode (may be reset by applyTranslations)
-    const sortLabelEl = document.getElementById('sort-label');
-    if (sortLabelEl) {
-        const sortLabels = { default: t.sortDefault, name: t.sortName, latency: t.sortLatency, smart: t.sortSmart, speed: t.sortSpeed };
-        sortLabelEl.textContent = (/** @type {any} */ (sortLabels))[appStore.get('currentSortMode')] || sortLabels['default'];
     }
 
     // Store virtual data for lazy card creation

@@ -2575,6 +2575,7 @@ pub(crate) async fn download_sub_inner(
         name,
         user_agent,
         overwrite,
+        false,
         Duration::from_millis(14000),
     )
     .await
@@ -2638,6 +2639,7 @@ pub(crate) async fn download_sub_inner_with_budget(
     name: String,
     user_agent: Option<String>,
     overwrite: bool,
+    new_allow_private_network: bool,
     budget: Duration,
 ) -> Result<DownloadSubResult, String> {
     // The budget bounds download/preparation and admission to the save. Once
@@ -2659,8 +2661,11 @@ pub(crate) async fn download_sub_inner_with_budget(
         app,
         url,
         name,
-        user_agent,
-        overwrite,
+        DownloadSubOptions {
+            user_agent,
+            overwrite,
+            new_allow_private_network,
+        },
         total_deadline,
         std::sync::Arc::clone(&admission),
     );
@@ -3580,6 +3585,62 @@ fn migrate_settings_keys_after_overwrite(
     // lock's temporary outlives `mihomo`, and rustc rejects it (E0597).
 }
 
+/// Whether the saved subscription `safe_name` has the per-subscription
+/// "allow local network addresses" switch (#284) on. The name is resolved to
+/// its profile file the same way the save step below does; any failure to read
+/// it counts as off, which keeps the default SSRF checks.
+fn subscription_allows_private_network(app: &AppHandle, safe_name: &str) -> bool {
+    let lower = safe_name.to_lowercase();
+    let requested = if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        safe_name.to_owned()
+    } else {
+        format!("{safe_name}.yaml")
+    };
+    let Ok(file_name) = zephyr_core::config::sanitizer::sanitize_config_file_name(requested) else {
+        return false;
+    };
+    let Ok(paths) = ensure_app_storage(app) else {
+        return false;
+    };
+    let metadata = load_metadata(&paths);
+    super::crypto::metadata_for_config(&metadata, &paths.profiles_dir, &file_name)
+        .is_some_and(|meta| meta.allow_private_network)
+}
+
+/// Address to pin for a subscription host that opted in to local network
+/// addresses and whose direct DNS answer included a private address.
+/// Synthetic fake-IP answers are skipped exactly as for a user-entered private
+/// name; when a public answer precedes a private answer in the same DNS reply,
+/// prefer the private answer so the direct-only pin hits the intended LAN
+/// endpoint rather than the public address.
+fn opted_in_private_pin(
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+    fake_ip_ranges: &zephyr_core::config::FakeIpRanges,
+) -> Result<std::net::SocketAddr, String> {
+    addrs
+        .iter()
+        .find(|addr| {
+            !fake_ip_ranges.contains(addr.ip())
+                && zephyr_core::config::subscription::is_private_ip(addr.ip())
+        })
+        .or_else(|| {
+            addrs
+                .iter()
+                .find(|addr| !fake_ip_ranges.contains(addr.ip()))
+        })
+        .copied()
+        .ok_or_else(|| {
+            format!("Private host '{host}' resolved only to synthetic fake-IP addresses")
+        })
+}
+
+struct DownloadSubOptions {
+    user_agent: Option<String>,
+    overwrite: bool,
+    new_allow_private_network: bool,
+}
+
 /// Download a subscription, validate and normalise its content, and save it
 /// as a profile. New subscriptions (`overwrite == false`) may take their
 /// file name from the server (see `pick_new_subscription_file_name`) and get
@@ -3589,11 +3650,15 @@ async fn download_sub_inner_raw(
     app: &AppHandle,
     mut url: String,
     name: String,
-    user_agent: Option<String>,
-    overwrite: bool,
+    options: DownloadSubOptions,
     total_deadline: std::time::Instant,
     save_admission: std::sync::Arc<SubscriptionSaveAdmission>,
 ) -> Result<DownloadSubResult, String> {
+    let DownloadSubOptions {
+        user_agent,
+        overwrite,
+        new_allow_private_network,
+    } = options;
     let trimmed = url.trim();
     if trimmed.len() != url.len() {
         url = trimmed.to_owned();
@@ -3604,6 +3669,18 @@ async fn download_sub_inner_raw(
     // Every subscription saves an encrypted URL in metadata, even when its
     // profile itself is plaintext. Fail before network work or mode changes.
     require_persistent_machine_key()?;
+    // Per-subscription opt-in (#284): an update reads the saved record; a new
+    // subscription takes the choice made in the add dialog (off by default),
+    // and that choice is saved with it below.
+    let allow_private_network = if overwrite {
+        subscription_allows_private_network(app, &safe_name)
+    } else {
+        new_allow_private_network
+    };
+    // Set when the opt-in above let this host's direct DNS answer through with
+    // a private address. The download then follows the same direct-only,
+    // pinned path as a user-entered private name.
+    let mut opted_in_private_host = false;
 
     let trusted_private_literal = is_literal_private_host(&host);
     let private_suffix_host = user_entered_private && !trusted_private_literal;
@@ -3723,6 +3800,20 @@ async fn download_sub_inner_raw(
                             }
                             Err(
                                 zephyr_core::config::subscription::PublicHostAddrError::SsrfBlocked(
+                                    _,
+                                ),
+                            ) if allow_private_network => {
+                                // The user allowed this subscription's own host to
+                                // resolve to a local network address: pin it like a
+                                // user-entered private name (fake-IPs skipped).
+                                opted_in_private_host = true;
+                                Some((
+                                    host.clone(),
+                                    opted_in_private_pin(&host, &addrs, &fake_ip_ranges)?,
+                                ))
+                            }
+                            Err(
+                                zephyr_core::config::subscription::PublicHostAddrError::SsrfBlocked(
                                     e,
                                 ),
                             ) => {
@@ -3757,6 +3848,12 @@ async fn download_sub_inner_raw(
         }
     };
 
+    // Direct-only, with this host allowed past the private-address checks: a
+    // user-entered private destination, or (#284) a host whose subscription
+    // opted in and whose direct DNS answer was private. Only this host is
+    // exempted; redirects elsewhere keep the full checks.
+    let direct_only_private = user_entered_private || opted_in_private_host;
+
     let get_tier_timeout = |max_total_ms: u64, max_conn_ms: u64| -> Option<(Duration, Duration)> {
         let remaining = total_deadline.saturating_duration_since(std::time::Instant::now());
         if remaining < Duration::from_millis(500) {
@@ -3783,7 +3880,7 @@ async fn download_sub_inner_raw(
     // managed proxy endpoint, resolved from the single active-configuration read
     // above and gated to public, non-single-label destinations.
     let managed_proxy_endpoint = runtime_cfg.as_ref().and_then(|(endpoint, _)| *endpoint);
-    let (direct_req_ms, direct_conn_ms) = if user_entered_private || !proxy_tier_possible {
+    let (direct_req_ms, direct_conn_ms) = if direct_only_private || !proxy_tier_possible {
         (10000, 4000)
     } else {
         (5500, 1500)
@@ -3794,7 +3891,7 @@ async fn download_sub_inner_raw(
     let direct_error = if let Some(dns_err) = direct_dns_error.as_deref() {
         Some(format!("Direct DNS: {dns_err}"))
     } else if let Some((conn_to, req_to)) = get_tier_timeout(direct_req_ms, direct_conn_ms) {
-        let allowed_host = user_entered_private.then_some(host.as_str());
+        let allowed_host = direct_only_private.then_some(host.as_str());
         let total_remaining = total_deadline.saturating_duration_since(std::time::Instant::now());
         match build_http_client_with_proxy(
             user_agent.as_deref(),
@@ -3810,7 +3907,7 @@ async fn download_sub_inner_raw(
                 // Direct-only downloads may spend the whole budget on the body. When a
                 // proxy tier can still run, keep its reserve: a direct body that stalls
                 // or is throttled after the headers must not starve the fallback.
-                let body_deadline = if user_entered_private || !proxy_tier_possible {
+                let body_deadline = if direct_only_private || !proxy_tier_possible {
                     total_deadline
                 } else {
                     total_deadline
@@ -3868,7 +3965,7 @@ async fn download_sub_inner_raw(
         // User-entered private/LAN destinations, private host suffixes (.local, .internal, etc.),
         // single-label hosts, and SSRF-blocked destinations are strictly direct-only to prevent internal SSRF via proxies.
         let mut proxy_destination_unverified = false;
-        if !user_entered_private && !is_ssrf_error && !direct_http_final && proxy_tier_possible {
+        if !direct_only_private && !is_ssrf_error && !direct_http_final && proxy_tier_possible {
             let deadline = tokio::time::Instant::from_std(total_deadline);
             if let Err(e) = super::fetch_util::verify_proxy_destination(
                 Some(app),
@@ -3904,7 +4001,7 @@ async fn download_sub_inner_raw(
             // compatibility, bounded by Mihomo's own routing rule engine and fail-closed public validation.
         }
 
-        if !user_entered_private
+        if !direct_only_private
             && !is_ssrf_error
             && !direct_http_final
             && !proxy_destination_unverified
@@ -4319,6 +4416,14 @@ async fn download_sub_inner_raw(
                         )
                     })
                     .unwrap_or_default();
+                // The per-subscription private-network opt-in (#284) survives
+                // updates like the interval and User-Agent; a new subscription
+                // keeps the choice made when it was added.
+                let preserved_allow_private_network = if overwrite {
+                    preserved.is_some_and(|m| m.allow_private_network)
+                } else {
+                    new_allow_private_network
+                };
                 metadata.configs.insert(
                     clean_name.clone(),
                     super::crypto::ConfigMetadata {
@@ -4341,6 +4446,7 @@ async fn download_sub_inner_raw(
                         ),
                         auto_update_interval: preserved_interval,
                         user_agent: preserved_ua,
+                        allow_private_network: preserved_allow_private_network,
                     },
                 );
                 // One record per profile: drop every other spelling that names
@@ -4564,6 +4670,7 @@ pub async fn download_sub(
     url: Option<String>,
     user_agent: Option<String>,
     overwrite: Option<bool>,
+    allow_private_network: Option<bool>,
     rate_limiter: State<'_, crate::RateLimiter>,
 ) -> Result<DownloadSubResult, String> {
     crate::rate_limit!(rate_limiter, "download_sub", 5000);
@@ -4580,6 +4687,9 @@ pub async fn download_sub(
         name.clone(),
         user_agent,
         overwrite.unwrap_or(false),
+        // Only a new subscription takes it from the caller; an update always
+        // reads the saved record.
+        allow_private_network.unwrap_or(false),
         Duration::from_millis(25000),
     )
     .await;
@@ -4641,6 +4751,7 @@ pub async fn download_sub_batch(
             name.clone(),
             ua_for_this,
             true,
+            false,
             Duration::from_millis(25000),
         )
         .await;
@@ -5583,6 +5694,60 @@ mod tests {
             moved_document["configs"]["UPDATED.yaml"]["future"],
             serde_json::json!([3, 4])
         );
+    }
+
+    #[test]
+    fn subscription_commit_overwrites_a_preserved_private_network_opt_in() {
+        // Turning the #284 switch off must not leave the preserved raw `true`
+        // behind: the typed record is merged over the raw one.
+        let mut raw = serde_json::json!({"configs": {
+            "sub.yaml": {"url": "opaque", "allow_private_network": true}
+        }});
+        let preserved = raw["configs"]["sub.yaml"].clone();
+        let mut metadata: super::super::crypto::ProfilesMetadata =
+            serde_json::from_value(raw.clone()).unwrap();
+        let record = metadata.configs.get_mut("sub.yaml").unwrap();
+        assert!(record.allow_private_network);
+        record.allow_private_network = false;
+        let saved = super::serialize_updated_subscription_metadata(
+            &mut raw,
+            &metadata,
+            "sub.yaml",
+            Some(preserved),
+        )
+        .unwrap();
+        let document: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            document["configs"]["sub.yaml"]["allow_private_network"],
+            serde_json::json!(false)
+        );
+        assert_eq!(document["configs"]["sub.yaml"]["url"], "opaque");
+    }
+
+    #[test]
+    fn opted_in_private_pin_skips_fake_ips_and_keeps_lan_answers() {
+        let ranges = zephyr_core::config::FakeIpRanges::default();
+        let lan: std::net::SocketAddr = "192.168.1.20:443".parse().unwrap();
+        let loopback: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let public: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let fake: std::net::SocketAddr = "198.18.0.7:443".parse().unwrap();
+        // The opted-in host is pinned to its real (private) answer, never to a
+        // synthetic fake-IP the core may have mapped to an unrelated domain.
+        assert_eq!(
+            super::opted_in_private_pin("sub.example.com", &[fake, lan], &ranges).unwrap(),
+            lan
+        );
+        assert_eq!(
+            super::opted_in_private_pin("sub.example.com", &[public, lan], &ranges).unwrap(),
+            lan
+        );
+        assert_eq!(
+            super::opted_in_private_pin("sub.example.com", &[loopback, lan], &ranges).unwrap(),
+            loopback
+        );
+        let only_fake = super::opted_in_private_pin("sub.example.com", &[fake], &ranges);
+        assert!(only_fake.unwrap_err().contains("synthetic fake-IP"));
+        assert!(super::opted_in_private_pin("sub.example.com", &[], &ranges).is_err());
     }
 
     #[test]

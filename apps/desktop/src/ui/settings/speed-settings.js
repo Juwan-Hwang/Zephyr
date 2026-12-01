@@ -2,6 +2,10 @@
 /**
  * Settings > Proxy: "Latency Test Address" and "Download Speed Test".
  *
+ * The download speed test is off until its switch is turned on; only then do
+ * the proxies page show its buttons and sort, and can its file and time limit
+ * be edited here.
+ *
  * Each row shows its current value; the value opens a small dialog. The four
  * common latency addresses and the three test files are choice cards (four or
  * more single-choice options with a line of detail each); the per-node time
@@ -20,6 +24,7 @@ import { saveSettingsChecked } from '../settings-helpers.js';
 import { showNotification } from '../notifications.js';
 import { resetExitIp } from '../exit-ip.js';
 import { Bus, Events } from '../events.js';
+import { appStore } from '../state.js';
 import {
     SPEED_TEST_FILES, SPEED_TEST_SECS, DEFAULT_SPEED_TEST_URL,
     speedTestSettingsOf, saveSpeedTestSettings, isValidSpeedTestUrl,
@@ -260,6 +265,8 @@ export async function openSpeedTestDialog() {
     const readAt = ++dialogReadEpoch;
     const read = await readSettingsOrWarn(() => openedAt === settingsResetEpoch && readAt === dialogReadEpoch && settingsVisible());
     if (!read || openedAt !== settingsResetEpoch || readAt !== dialogReadEpoch || !settingsVisible()) return;
+    // Turned off while the settings were read: the row is unavailable now.
+    if (/** @type {HTMLButtonElement | null} */ (document.getElementById('btn-speed-test-setting'))?.disabled) return;
     const { url, maxSecs, file } = speedTestSettingsOf(read.s);
     const id = 'speed-test-modal';
     const custom = file ? '' : url;
@@ -319,19 +326,24 @@ export async function openSpeedTestDialog() {
 }
 
 /**
+ * @typedef {{ exitIp: number, speedTest: number }} SpeedSettingsResetToken
+ */
+
+/**
  * Taken when Restore Defaults queues its settings write: a move of the IP
- * switch after this lands after that write, so the reset must not undo it.
- * @returns {number}
+ * switch or the speed-test switch after this lands after that write, so the
+ * reset must not undo it.
+ * @returns {SpeedSettingsResetToken}
  */
 export function speedSettingsResetToken() {
-    return exitIpToggleEpoch;
+    return { exitIp: exitIpToggleEpoch, speedTest: speedTestToggleEpoch };
 }
 
 /**
  * Restore Defaults saved the defaults of these settings: use them now.
- * @param {number} [token] from speedSettingsResetToken() when the write was queued
+ * @param {SpeedSettingsResetToken} [token] from speedSettingsResetToken() when the write was queued
  */
-export function afterSpeedSettingsReset(token = exitIpToggleEpoch) {
+export function afterSpeedSettingsReset(token = speedSettingsResetToken()) {
     settingsResetEpoch += 1;
     for (const close of [...openDialogs.values()]) close();
     setLatencyTestUrl('');
@@ -343,7 +355,7 @@ export function afterSpeedSettingsReset(token = exitIpToggleEpoch) {
     resetExitIp();
     // The switch moved after the reset's write was queued: that save lands
     // after the reset's and reports itself, so the switch is left as it is.
-    if (exitIpToggleEpoch === token) {
+    if (exitIpToggleEpoch === token.exitIp) {
         const toggle = /** @type {HTMLInputElement | null} */ (document.getElementById('setting-show-exit-ip'));
         exitIpResetEpoch = ++exitIpToggleEpoch;
         exitIpUnpublished = false;
@@ -359,6 +371,22 @@ export function afterSpeedSettingsReset(token = exitIpToggleEpoch) {
         Bus.emit(Events.EXIT_IP_SETTING_CHANGED, false);
         exitIpUnpublished = true;
     }
+    // The download speed test, the same way: stored off, a newer move keeps its switch.
+    speedTestSaved = false;
+    if (speedTestToggleEpoch === token.speedTest) {
+        const toggle = /** @type {HTMLInputElement | null} */ (document.getElementById('setting-speed-test-enabled'));
+        speedTestResetEpoch = ++speedTestToggleEpoch;
+        speedTestUnpublished = false;
+        if (toggle) {
+            toggle.checked = false;
+            toggle.disabled = false;
+        }
+        syncSpeedTestRow(false);
+        publishSpeedTest(false);
+    } else {
+        publishSpeedTest(false);
+        speedTestUnpublished = true;
+    }
     void renderSpeedSettingRows();
 }
 
@@ -370,6 +398,34 @@ let exitIpResetEpoch = 0;
 let exitIpSaved = false;
 /** A save succeeded but left telling the pages to a newer move, which has not told them yet. */
 let exitIpUnpublished = false;
+
+/** The download speed test switch, kept the way the IP switch is (see above). */
+let speedTestToggleEpoch = 0;
+let speedTestResetEpoch = 0;
+let speedTestSaved = false;
+let speedTestUnpublished = false;
+
+/**
+ * The file and time-limit row needs the test: unavailable while the switch
+ * is off (as the scheduled test is while scoring is off), its editor closed.
+ * @param {boolean} on
+ */
+function syncSpeedTestRow(on) {
+    const btn = /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-speed-test-setting'));
+    if (btn) btn.disabled = !on;
+    document.getElementById('row-speed-test')?.classList.toggle('opacity-50', !on);
+    if (!on) openDialogs.get('speed-test-modal')?.();
+}
+
+/**
+ * Tell the app the saved value: the store for synchronous reads, the bus for
+ * the pages that follow it live (the proxies page, the running test).
+ * @param {boolean} on
+ */
+function publishSpeedTest(on) {
+    appStore.set('speedTestEnabled', on);
+    Bus.emit(Events.SPEED_TEST_SETTING_CHANGED, on);
+}
 
 /** Wire the two rows. Returns a cleanup function. */
 export function initSpeedSettings() {
@@ -383,6 +439,7 @@ export function initSpeedSettings() {
     // The values are written here, not by the translation pass: redraw them in the new language.
     const offLang = Bus.on(Events.I18N_APPLIED, () => { void renderSpeedSettingRows(); });
     const stopIp = initExitIpToggle();
+    const stopSpeedTestToggle = initSpeedTestToggle();
     const page = document.querySelector('[data-page="settings"]');
     const visibility = new MutationObserver(() => {
         if (settingsVisible()) return;
@@ -397,6 +454,7 @@ export function initSpeedSettings() {
         spd?.removeEventListener('click', onSpd);
         if (typeof offLang === 'function') offLang();
         stopIp();
+        stopSpeedTestToggle();
         // A dialog still open goes with the page (its focus trap too).
         for (const close of [...openDialogs.values()]) close();
     };
@@ -471,6 +529,83 @@ export function initExitIpToggle() {
                     exitIpUnpublished = false;
                     resetExitIp();
                     Bus.emit(Events.EXIT_IP_SETTING_CHANGED, exitIpSaved);
+                }
+            }
+            showNotification(t('saveFailed'), 'error');
+        }
+    };
+    toggle.addEventListener('change', onChange);
+    return () => {
+        stopped = true;
+        toggle.removeEventListener('change', onChange);
+    };
+}
+
+/**
+ * "Download Speed Test": off by default. Works as "Show IP address" does: the
+ * switch is not clickable until the saved value is known, a failed save puts
+ * the saved value back, and the pages follow the saved value, not the click.
+ * @returns {() => void}
+ */
+export function initSpeedTestToggle() {
+    const toggle = /** @type {HTMLInputElement | null} */ (document.getElementById('setting-speed-test-enabled'));
+    if (!toggle) return () => {};
+    const readAt = speedTestToggleEpoch;
+    toggle.disabled = true;
+    let stopped = false;
+    void (async () => {
+        let attempt = 0;
+        while (!stopped && speedTestToggleEpoch === readAt) {
+            if (attempt) await new Promise((r) => setTimeout(r, attempt < 3 ? 2000 : 10_000));
+            if (stopped || speedTestToggleEpoch !== readAt) return;
+            try {
+                const s = await getSettingsCached();
+                if (stopped) return;
+                if (speedTestToggleEpoch === readAt) { // a reset or a move meanwhile is newer
+                    const on = !!(/** @type {any} */ (s)?.speed_test_enabled);
+                    speedTestSaved = on;
+                    toggle.checked = on;
+                    syncSpeedTestRow(on);
+                    // The store may hold an older guess (localStorage): the saved value wins.
+                    publishSpeedTest(on);
+                }
+                toggle.disabled = false;
+                return;
+            } catch { /* tried again below */ }
+            attempt++;
+        }
+    })();
+    const onChange = async () => {
+        const on = toggle.checked;
+        const mine = ++speedTestToggleEpoch;
+        syncSpeedTestRow(on);
+        try {
+            await saveSettingsChecked({ speed_test_enabled: on });
+            // Queued before the reset's write: the reset's "off" is what is stored and shown.
+            if (speedTestResetEpoch > mine) return;
+            speedTestSaved = on;
+            if (!on) {
+                // Off is durable: stop a running test and hide it now, even if
+                // a newer "on" is still waiting to save. Its checkbox stays.
+                speedTestUnpublished = false;
+                publishSpeedTest(false);
+                return;
+            }
+            // A newer move is on screen: its own save reports.
+            if (mine !== speedTestToggleEpoch) {
+                speedTestUnpublished = true;
+                return;
+            }
+            speedTestUnpublished = false;
+            publishSpeedTest(true);
+        } catch {
+            // Put back what is saved, unless the switch has been moved again since.
+            if (mine === speedTestToggleEpoch) {
+                toggle.checked = speedTestSaved;
+                syncSpeedTestRow(speedTestSaved);
+                if (speedTestUnpublished) {
+                    speedTestUnpublished = false;
+                    publishSpeedTest(speedTestSaved);
                 }
             }
             showNotification(t('saveFailed'), 'error');

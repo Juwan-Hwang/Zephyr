@@ -636,6 +636,24 @@ pub(crate) fn is_portable_mode() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the two signals Flatpak leaves in every sandbox describe one:
+/// the `FLATPAK_ID` variable it sets for the app (an empty value does not
+/// count), or the `/.flatpak-info` file it mounts at the sandbox root.
+fn flatpak_signals(flatpak_id: Option<&std::ffi::OsStr>, info_file_exists: bool) -> bool {
+    flatpak_id.is_some_and(|id| !id.is_empty()) || info_file_exists
+}
+
+/// Detect a Flatpak build. Flatpak (Flathub / the software centre) updates
+/// it, so the app must not check for, download or install its own updates
+/// (#1449). The core and geo data still update themselves. Flatpak is
+/// Linux-only; elsewhere neither signal is ever present, so no platform gate.
+pub(crate) fn is_flatpak() -> bool {
+    flatpak_signals(
+        std::env::var_os("FLATPAK_ID").as_deref(),
+        Path::new("/.flatpak-info").exists(),
+    )
+}
+
 /// Get the portable data directory (exe or `AppImage` location)
 fn portable_data_dir() -> Result<std::path::PathBuf, String> {
     #[cfg(target_os = "linux")]
@@ -2025,6 +2043,9 @@ async fn confirm_started_root_listener(
     .await;
 }
 
+/// How long after a core start the page's recovery rebuild may take to begin.
+const EXTERNAL_REBUILD_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Notify the network coordinator that a fresh core instance was started.
 /// The new process has no rules applied, so the coordinator's `applied_state`
 /// is now stale and must be re-evaluated.
@@ -2036,6 +2057,13 @@ async fn notify_core_started(app: &AppHandle) {
     if let Some(coordinator) =
         app.try_state::<crate::network_coordinator::NetworkCoordinatorHandle>()
     {
+        // With the window open, the page's restart recovery rebuilds Prism and
+        // reloads the core right after this start. The coordinator waits for
+        // that rebuild instead of reloading the same rules again on its own
+        // (which also replaced the config under the recovery's DNS restore).
+        if app.get_webview_window("main").is_some() {
+            crate::network_coordinator::coordinator::expect_external_apply(EXTERNAL_REBUILD_GRACE);
+        }
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             coordinator.notify(crate::network_coordinator::NetworkChangeReason::Manual),
@@ -4330,6 +4358,18 @@ mod windows_kill_tests {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flatpak_is_detected_from_either_signal() {
+        let id = std::ffi::OsStr::new("io.github.Juwan_Hwang.Zephyr");
+        assert!(flatpak_signals(Some(id), false));
+        assert!(flatpak_signals(None, true));
+        assert!(flatpak_signals(Some(id), true));
+        assert!(!flatpak_signals(None, false));
+        // An empty FLATPAK_ID is not a sandbox on its own.
+        assert!(!flatpak_signals(Some(std::ffi::OsStr::new("")), false));
+        assert!(flatpak_signals(Some(std::ffi::OsStr::new("")), true));
+    }
 
     #[test]
     fn a_failed_start_stopped_afterwards_is_still_a_failure_with_no_core_running() {

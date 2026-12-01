@@ -118,6 +118,79 @@ describe('createDnsReapply', () => {
         expect(persist).toHaveBeenCalledTimes(1);
     });
 
+    it('a restore cancelled by a newer reload reports the newer restore\'s outcome', async () => {
+        const savedRead = deferred();
+        const apply = vi.fn(async () => {});
+        const r = createDnsReapply({ isSaved: () => savedRead.promise, apply, persist: async () => {}, setChecked: vi.fn() });
+        // The restart recovery's restore, still reading the saved choice.
+        const recovery = r.run();
+        // A reload nobody asked for replaces the config: cancel, then restore again.
+        r.cancelRestores();
+        const newer = r.run();
+        savedRead.resolve(true);
+        await expect(recovery).resolves.toBe(true);
+        await expect(newer).resolves.toBe(true);
+        expect(apply).toHaveBeenCalledTimes(1);
+    });
+
+    it('cancelling an active saved-choice read aborts its signal and follows the replacement restore', async () => {
+        const firstRead = deferred();
+        const firstStarted = deferred();
+        /** @type {AbortSignal | null} */
+        let firstSignal = null;
+        let calls = 0;
+        const apply = vi.fn(async () => {});
+        const r = createDnsReapply({
+            isSaved: (signal) => {
+                if (++calls === 1) {
+                    firstSignal = signal;
+                    firstStarted.resolve(undefined);
+                    return firstRead.promise;
+                }
+                return Promise.resolve(true);
+            },
+            apply,
+            persist: async () => {},
+            setChecked: vi.fn(),
+        });
+        const recovery = r.run();
+        await firstStarted.promise;
+        expect(firstSignal?.aborted).toBe(false);
+        r.cancelRestores();
+        expect(firstSignal?.aborted).toBe(true);
+        const newer = r.run();
+        firstRead.resolve(true);
+        await expect(recovery).resolves.toBe(true);
+        await expect(newer).resolves.toBe(true);
+        expect(apply).toHaveBeenCalledTimes(1);
+    });
+
+    it('a restore cancelled with no newer restore still reports failure', async () => {
+        const savedRead = deferred();
+        const r = createDnsReapply({ isSaved: () => savedRead.promise, apply: vi.fn(async () => {}), persist: async () => {}, setChecked: vi.fn() });
+        const restore = r.run();
+        // An unconfirmed reload cancels restoration without queueing another.
+        r.cancelRestores();
+        savedRead.resolve(true);
+        await expect(restore).resolves.toBe(false);
+    });
+
+    it('a cancelled restore follows a newer one that fails', async () => {
+        const savedRead = deferred();
+        const r = createDnsReapply({
+            isSaved: () => savedRead.promise,
+            apply: async () => { throw new Error('DNS update outcome is unconfirmed; restart the core, then retry'); },
+            persist: async () => {},
+            setChecked: vi.fn(),
+        });
+        const restore = r.run();
+        r.cancelRestores();
+        const newer = r.run();
+        savedRead.resolve(true);
+        await expect(newer).resolves.toBe(false);
+        await expect(restore).resolves.toBe(false);
+    });
+
     it('reports a saved rewrite it could not apply', async () => {
         const onError = vi.fn();
         const setChecked = vi.fn();

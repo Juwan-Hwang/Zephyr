@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ read: vi.fn(), save: vi.fn(), notify: vi.fn() }));
+const mocks = vi.hoisted(() => ({ read: vi.fn(), save: vi.fn(), notify: vi.fn(), store: new Map() }));
 vi.mock('../../api.js', () => ({ setLatencyTestUrl: vi.fn() }));
 vi.mock('../../i18n.js', () => ({ t: (key) => key }));
 vi.mock('../../utils/focus-trap.js', () => ({ createFocusTrap: () => ({ activate() {}, deactivate() {} }) }));
@@ -8,6 +8,7 @@ vi.mock('../cache.js', () => ({ getSettingsCached: mocks.read }));
 vi.mock('../settings-helpers.js', () => ({ saveSettingsChecked: mocks.save }));
 vi.mock('../notifications.js', () => ({ showNotification: mocks.notify }));
 vi.mock('../exit-ip.js', () => ({ resetExitIp: vi.fn() }));
+vi.mock('../state.js', () => ({ appStore: { get: (k) => mocks.store.get(k), set: (k, v) => mocks.store.set(k, v) } }));
 vi.mock('../speed-test.js', () => ({
     SPEED_TEST_FILES: [], SPEED_TEST_SECS: [10, 20], DEFAULT_SPEED_TEST_URL: 'https://download.example/file',
     speedTestSettingsOf: vi.fn(() => ({ url: 'https://download.example/file', maxSecs: 10, file: null })),
@@ -23,6 +24,7 @@ beforeEach(() => {
     vi.clearAllMocks();
     mocks.read.mockReset().mockResolvedValue({ latency_test_url: 'https://old.example/' });
     mocks.save.mockReset().mockResolvedValue(undefined);
+    mocks.store.clear();
     speed.speedTestSettingsOf.mockReset().mockReturnValue({ url: 'https://download.example/file', maxSecs: 10, file: null });
     speed.saveSpeedTestSettings.mockReset().mockResolvedValue(undefined);
     speed.isValidSpeedTestUrl.mockReset().mockReturnValue(true);
@@ -210,5 +212,97 @@ describe('speed settings editor lifecycle', () => {
             await reopening;
             document.querySelector('[data-act="cancel"]')?.click();
         }
+    });
+});
+
+describe('download speed test switch', () => {
+    // A literal, so no-unsanitized sees static markup.
+    const setPage = () => {
+        document.body.innerHTML = '<div data-page="settings"><input id="setting-speed-test-enabled" type="checkbox"><div id="row-speed-test"><button id="btn-speed-test-setting" disabled><span></span></button></div></div>';
+    };
+    /** @param {boolean} saved */
+    async function start(saved) {
+        setPage();
+        mocks.read.mockResolvedValue({ speed_test_enabled: saved });
+        cleanup = settings.initSpeedTestToggle();
+        const toggle = /** @type {HTMLInputElement} */ (document.getElementById('setting-speed-test-enabled'));
+        await vi.waitFor(() => expect(toggle.disabled).toBe(false));
+        return toggle;
+    }
+    const row = () => document.getElementById('row-speed-test');
+    const editBtn = () => /** @type {HTMLButtonElement} */ (document.getElementById('btn-speed-test-setting'));
+
+    it('is off by default: the file and time row stays unavailable', async () => {
+        const { Bus, Events } = await import('../events.js');
+        const reported = vi.fn();
+        const off = Bus.on(Events.SPEED_TEST_SETTING_CHANGED, reported);
+        try {
+            mocks.store.set('speedTestEnabled', true); // an older guess from localStorage
+            const toggle = await start(undefined);
+            expect(toggle.checked).toBe(false);
+            expect(editBtn().disabled).toBe(true);
+            expect(row().classList.contains('opacity-50')).toBe(true);
+            expect(mocks.store.get('speedTestEnabled')).toBe(false);
+            expect(reported).toHaveBeenLastCalledWith(false);
+        } finally { off(); }
+    });
+
+    it('turns on and off live, publishing only what was saved', async () => {
+        const { Bus, Events } = await import('../events.js');
+        const toggle = await start(false);
+        const reported = vi.fn();
+        const off = Bus.on(Events.SPEED_TEST_SETTING_CHANGED, reported);
+        try {
+            toggle.checked = true;
+            toggle.dispatchEvent(new Event('change'));
+            expect(editBtn().disabled).toBe(false);
+            expect(row().classList.contains('opacity-50')).toBe(false);
+            await vi.waitFor(() => expect(reported).toHaveBeenLastCalledWith(true));
+            expect(mocks.save).toHaveBeenCalledWith({ speed_test_enabled: true });
+            expect(mocks.store.get('speedTestEnabled')).toBe(true);
+            toggle.checked = false;
+            toggle.dispatchEvent(new Event('change'));
+            expect(editBtn().disabled).toBe(true);
+            await vi.waitFor(() => expect(reported).toHaveBeenLastCalledWith(false));
+            expect(mocks.save).toHaveBeenLastCalledWith({ speed_test_enabled: false });
+            expect(mocks.store.get('speedTestEnabled')).toBe(false);
+        } finally { off(); }
+    });
+
+    it('puts the saved value back when the save fails', async () => {
+        const toggle = await start(false);
+        mocks.save.mockRejectedValueOnce(new Error('disk full'));
+        toggle.checked = true;
+        toggle.dispatchEvent(new Event('change'));
+        await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalledWith('saveFailed', 'error'));
+        expect(toggle.checked).toBe(false);
+        expect(editBtn().disabled).toBe(true);
+        expect(mocks.store.get('speedTestEnabled')).toBe(false);
+    });
+
+    it('closes the file and time editor when turned off', async () => {
+        const toggle = await start(true);
+        await settings.openSpeedTestDialog();
+        expect(document.getElementById('speed-test-modal')).not.toBeNull();
+        toggle.checked = false;
+        toggle.dispatchEvent(new Event('change'));
+        expect(document.getElementById('speed-test-modal')).toBeNull();
+        await settings.openSpeedTestDialog();
+        expect(document.getElementById('speed-test-modal')).toBeNull();
+    });
+
+    it('Restore Defaults turns it off', async () => {
+        const { Bus, Events } = await import('../events.js');
+        const toggle = await start(true);
+        expect(toggle.checked).toBe(true);
+        const reported = vi.fn();
+        const off = Bus.on(Events.SPEED_TEST_SETTING_CHANGED, reported);
+        try {
+            settings.afterSpeedSettingsReset(settings.speedSettingsResetToken());
+            expect(toggle.checked).toBe(false);
+            expect(editBtn().disabled).toBe(true);
+            expect(mocks.store.get('speedTestEnabled')).toBe(false);
+            expect(reported).toHaveBeenLastCalledWith(false);
+        } finally { off(); }
     });
 });

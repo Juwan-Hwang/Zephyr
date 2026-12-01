@@ -315,6 +315,11 @@ function getCurrentWindow() {
     /** @returns {Promise<boolean>} */
     isVisible:    () => invoke('plugin:window|is_visible',      { label }),
     setFocus:     () => invoke('plugin:window|set_focus',        { label }),
+    /**
+     * Start an OS-driven resize from one edge or corner (undecorated window).
+     * @param {'North'|'South'|'East'|'West'|'NorthEast'|'NorthWest'|'SouthEast'|'SouthWest'} direction
+     */
+    startResizeDragging: (direction) => invoke('plugin:window|start_resize_dragging', { label, value: direction }),
   };
 }
 
@@ -422,8 +427,17 @@ function isMissingAutostartEntryError(err) {
 export async function getProxies() {
   const desktop = isIpcAvailable();
   // Ready-generation reads reject active transitions, including a reload
-  // whose start and finish both surround this HTTP snapshot.
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // whose start and finish both surround this HTTP snapshot. A reload (a
+  // Prism rebuild, the DNS overlay, a network-change re-apply) takes seconds,
+  // so the read waits for it to settle instead of failing after two
+  // back-to-back attempts: those used to fail every latency test started
+  // while one ran.
+  const deadline = performance.now() + _proxyReadSettle.budgetMs;
+  for (let attempt = 0; attempt === 0 || performance.now() < deadline; attempt++) {
+    if (attempt >= 2) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(_proxyReadSettle.stepMs, Math.max(0, deadline - performance.now()))));
+      if (performance.now() >= deadline) break;
+    }
     const generation = _providerGen;
     const nativeBefore = desktop ? await speedTestReadyGeneration().catch(() => null) : null;
     if (desktop && nativeBefore === null) continue;
@@ -435,7 +449,7 @@ export async function getProxies() {
       const changed = generation !== _providerGen
         || (desktop && nativeAfter === null)
         || (nativeBefore !== null && nativeAfter !== null && nativeBefore !== nativeAfter);
-      if (attempt === 0 && changed) continue;
+      if (changed && performance.now() < deadline) continue;
       if (changed) throw new ProxyConfigurationPending();
       throw error;
     }
@@ -450,6 +464,12 @@ export async function getProxies() {
   }
   throw new ProxyConfigurationPending();
 }
+
+/**
+ * How long getProxies waits for a configuration transition to settle, and
+ * the pause between its readiness checks. Tests shorten it.
+ */
+export const _proxyReadSettle = { budgetMs: 4000, stepMs: 250 };
 
 /** The core is reachable only after its current configuration is confirmed. */
 export class ProxyConfigurationPending extends ApiError {

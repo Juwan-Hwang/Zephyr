@@ -245,7 +245,6 @@ pub fn predecessor_survived() -> bool {
 /// keeps the default filter. Call after the plugin created that window
 /// (in `setup`).
 #[cfg(target_os = "windows")]
-#[cfg_attr(debug_assertions, allow(dead_code))] // the plugin is release-only
 pub fn allow_forwarding_from_unelevated() {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{

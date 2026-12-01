@@ -316,8 +316,33 @@ describe('getProxies', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            api._proxyReadSettle.budgetMs = 300;
+            api._proxyReadSettle.stepMs = 50;
             await expect(api.getProxies()).rejects.toMatchObject({ name: 'ProxyConfigurationPending' });
             expect(request).not.toHaveBeenCalled();
+        } finally { vi.unstubAllGlobals(); vi.resetModules(); }
+    });
+
+    it('waits for a transition to settle instead of failing the read', async () => {
+        let reads = 0;
+        // Readiness is refused for the first few checks (a reload running),
+        // then settles on one generation.
+        const invokeSpy = vi.fn(async (command) => {
+            if (command === 'speed_test_group_owned') return false;
+            reads += 1;
+            if (reads <= 4) throw new Error('Core configuration is changing');
+            return 9;
+        });
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke: invokeSpy, transformCallback: vi.fn() });
+        const request = vi.fn(async () => new Response('{"proxies":{}}'));
+        vi.stubGlobal('fetch', request);
+        vi.resetModules();
+        try {
+            const api = await import('./api.js');
+            api._proxyReadSettle.budgetMs = 2000;
+            api._proxyReadSettle.stepMs = 20;
+            await expect(api.getProxies()).resolves.toEqual({ proxies: {} });
+            expect(request).toHaveBeenCalledTimes(1);
         } finally { vi.unstubAllGlobals(); vi.resetModules(); }
     });
 
@@ -1759,11 +1784,27 @@ describe('getCurrentWindow', () => {
         expect(typeof win.setTitle).toBe('function');
         expect(typeof win.isVisible).toBe('function');
         expect(typeof win.setFocus).toBe('function');
+        expect(typeof win.startResizeDragging).toBe('function');
     });
 
     it('has default label "main" when no Tauri internals', () => {
         const win = getCurrentWindow();
         expect(win.label).toBe('main');
+    });
+
+    it('startResizeDragging sends the direction to the window plugin', async () => {
+        const invokeSpy = vi.fn(async () => undefined);
+        vi.stubGlobal('__TAURI_INTERNALS__', {
+            invoke: invokeSpy,
+            transformCallback: vi.fn(),
+            metadata: { currentWindow: { label: 'main' } },
+        });
+        vi.resetModules();
+        try {
+            const api = await import('./api.js');
+            await api.getCurrentWindow().startResizeDragging('SouthEast');
+            expect(invokeSpy).toHaveBeenCalledWith('plugin:window|start_resize_dragging', { label: 'main', value: 'SouthEast' });
+        } finally { vi.unstubAllGlobals(); vi.resetModules(); }
     });
 });
 

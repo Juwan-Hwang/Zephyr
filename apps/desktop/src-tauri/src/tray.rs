@@ -888,7 +888,18 @@ fn toggle_sys_proxy(app: &AppHandle) {
             rebuild_tray_menu_from_state_if_lightweight(app);
             return;
         }
-        sys_proxy::enable_sysproxy(app.clone(), proxy_endpoint.host_port(), None)
+        // The saved bypass list, so a tray toggle applies the same list the
+        // settings dialog does (Windows would otherwise reset ProxyOverride
+        // to the built-in default).
+        let bypass = {
+            let settings_state = app.state::<crate::SettingsState>();
+            let guard = settings_state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sys_proxy::bypass_from_settings(&guard.sys_proxy_bypass, guard.sys_proxy_bypass_local)
+        };
+        sys_proxy::enable_sysproxy(app.clone(), proxy_endpoint.host_port(), Some(bypass))
     };
 
     if let Err(e) = result {

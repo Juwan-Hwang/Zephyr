@@ -508,7 +508,7 @@ async function downloadSubscription(name, userAgent = '') {
 
 /**
  * Show the edit panel for a subscription.
- * @param {{name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null}} configInfo
+ * @param {{name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null, allow_private_network?: boolean | null}} configInfo
  */
 async function showEditPanel(configInfo) {
     const t = (/** @type {Record<string, any>} */ (translations))[appStore.get('currentLang')] || {};
@@ -516,10 +516,14 @@ async function showEditPanel(configInfo) {
     const currentStem = configInfo.name.replace(/\.(yaml|yml)$/i, '');
 
     // Get current auto-update interval for this subscription (stored in metadata)
-    const currentInterval = configInfo.auto_update_interval || 0;
+    let currentInterval = configInfo.auto_update_interval || 0;
 
     // Per-subscription UA (stored in metadata). Match by prefix to handle versioned values.
-    const currentUA = configInfo.user_agent || '';
+    let savedResolvedUA = configInfo.user_agent || '';
+    const currentUA = savedResolvedUA;
+
+    // Per-subscription "allow local network addresses" (stored in metadata).
+    let currentAllowPrivate = configInfo.allow_private_network === true;
 
     // Auto-update options
     const autoUpdateOptions = [
@@ -546,7 +550,7 @@ async function showEditPanel(configInfo) {
         return currentUA.startsWith(o.value);
     });
     const currentUALabel = matchedUAOpt ? uaLabel(matchedUAOpt, t) : (t.uaUseGlobal || 'Use Global');
-    const currentUAValue = matchedUAOpt?.value ?? '';
+    let currentUAValue = matchedUAOpt?.value ?? '';
 
     // Build UA dropdown menu items
     const uaMenuItems = UA_OPTIONS.map(opt => {
@@ -625,6 +629,16 @@ async function showEditPanel(configInfo) {
                     </div>
                     <p id="edit-next-update" class="edit-field-hint"></p>
                 </div>
+                <div class="edit-switch-row">
+                    <div class="flex items-center justify-between gap-4">
+                        <div class="min-w-0">
+                            <p id="edit-private-network-label" class="text-xs font-semibold text-[var(--text-primary)]">${escapeHtml(t.editAllowPrivateNetwork || 'Allow local network addresses')}</p>
+                            <p id="edit-private-network-hint" class="edit-field-hint mt-0.5">${escapeHtml(t.editAllowPrivateNetworkHint || 'Try turning this on if this subscription keeps failing to update.')}</p>
+                        </div>
+                        <label class="ios-switch shrink-0"><input type="checkbox" id="edit-private-network" aria-labelledby="edit-private-network-label" aria-describedby="edit-private-network-hint edit-private-network-warning"><span class="switch-slider"></span></label>
+                    </div>
+                    <p id="edit-private-network-warning" class="private-network-warning" role="note" hidden>${escapeHtml(t.allowPrivateNetworkWarning || 'Only turn this on for subscriptions you trust: it lets this subscription\'s address point to devices on your local network.')}</p>
+                </div>
             </div>
             <div class="flex justify-end gap-2 pt-1">
                 <button id="edit-modal-cancel" type="button" class="btn-ghost">${escapeHtml(t.cancel || 'Cancel')}</button>
@@ -653,6 +667,15 @@ async function showEditPanel(configInfo) {
     // Set input value via DOM property (safe from XSS — no innerHTML interpolation)
     const editNameInput = /** @type {HTMLInputElement} */ (modal.querySelector('#edit-name'));
     if (editNameInput) editNameInput.value = currentStem;
+    const privateNetworkInput = /** @type {HTMLInputElement | null} */ (modal.querySelector('#edit-private-network'));
+    const privateNetworkWarning = /** @type {HTMLElement | null} */ (modal.querySelector('#edit-private-network-warning'));
+    if (privateNetworkInput) {
+        privateNetworkInput.checked = currentAllowPrivate;
+        // The risk is shown while the switch is on, so it is read before saving.
+        const syncWarning = () => { if (privateNetworkWarning) privateNetworkWarning.hidden = !privateNetworkInput.checked; };
+        syncWarning();
+        privateNetworkInput.addEventListener('change', syncWarning);
+    }
 
     // Current link, read-only until "Change" (it used to be an empty box, as if the link were lost).
     const urlDisplayEl = modal.querySelector('#edit-url-display');
@@ -728,7 +751,7 @@ async function showEditPanel(configInfo) {
     requestAnimationFrame(() => { if (!isClosing) trap.activate(); });
     modal.addEventListener('keydown', (e) => {
         const target = /** @type {HTMLElement} */ (e.target);
-        if (e.key === 'Enter' && target instanceof HTMLInputElement && !e.isComposing) {
+        if (e.key === 'Enter' && target instanceof HTMLInputElement && target.type !== 'checkbox' && !e.isComposing) {
             e.preventDefault();
             document.getElementById('edit-modal-save')?.click();
         }
@@ -786,25 +809,39 @@ async function showEditPanel(configInfo) {
         if (saveBtn) saveBtn.classList.add('opacity-50', 'pointer-events-none');
         if (cancelBtn) cancelBtn.classList.add('opacity-50', 'pointer-events-none');
 
+        let anyWriteCommitted = false;
         try {
             // Update URL, interval, and UA on the current name first.
             // This ensures that if an update fails, the state remains consistent
             // under the original name (more recoverable than a failed rename).
             if (newUrl) {
                 await invoke(COMMANDS.UPDATE_CONFIG_URL, { name: configInfo.name, newUrl });
+                anyWriteCommitted = true;
             }
             if (newInterval !== currentInterval) {
                 await invoke(COMMANDS.UPDATE_SUBSCRIPTION_INTERVAL, { name: configInfo.name, interval: newInterval });
+                currentInterval = newInterval;
+                anyWriteCommitted = true;
+            }
+            // Saved before the link download below, which reads it from metadata.
+            const newAllowPrivate = privateNetworkInput ? privateNetworkInput.checked : currentAllowPrivate;
+            if (newAllowPrivate !== currentAllowPrivate) {
+                await invoke(COMMANDS.UPDATE_SUBSCRIPTION_PRIVATE_NETWORK, { name: configInfo.name, allow: newAllowPrivate });
+                currentAllowPrivate = newAllowPrivate;
+                anyWriteCommitted = true;
             }
             // Save per-subscription UA only if the selection actually changed
             const editUAEl = document.getElementById('edit-ua-select');
             const newUAPrefix = (editUAEl instanceof HTMLSelectElement ? editUAEl.value : '');
-            // The UA the download below must use: the one saved now, when it changed.
-            let effectiveUA = configInfo.user_agent || '';
+            // The UA the download below must use: the last successfully saved agent.
+            let effectiveUA = savedResolvedUA;
             if (newUAPrefix !== currentUAValue) {
                 const resolvedUA = await resolvePerSubUA(newUAPrefix);
                 await invoke(COMMANDS.UPDATE_SUBSCRIPTION_UA, { name: configInfo.name, userAgent: resolvedUA });
-                effectiveUA = resolvedUA || '';
+                currentUAValue = newUAPrefix;
+                savedResolvedUA = resolvedUA || '';
+                effectiveUA = savedResolvedUA;
+                anyWriteCommitted = true;
                 // A link download still queued from an earlier edit uses the agent saved now.
                 if (_subFollowUp.has(configInfo.name)) _subFollowUp.set(configInfo.name, effectiveUA);
                 // So does a download still waiting for its slot.
@@ -870,6 +907,12 @@ async function showEditPanel(configInfo) {
             isSaving = false;
             if (saveBtn) saveBtn.classList.remove('opacity-50', 'pointer-events-none');
             if (cancelBtn) cancelBtn.classList.remove('opacity-50', 'pointer-events-none');
+            if (anyWriteCommitted) {
+                // Earlier writes in this save already committed: refresh the cached
+                // config list so reopening Edit reflects the persisted values.
+                invalidateConfigsCache();
+                moduleRenderConfigs?.(true);
+            }
             showNotification(String(err), 'error');
         }
     });
@@ -977,6 +1020,7 @@ export function initSubscriptionSettings({
                 withName: true,
                 nameLabel: t.subscriptionName || 'Name',
                 suggestName: extractNameFromUrl,
+                withPrivateNetwork: true,
             });
             if (!picked) return;
             const url = picked.url;
@@ -999,6 +1043,9 @@ export function initSubscriptionSettings({
                 const name = picked.name || extractNameFromUrl(url) || 'subscription';
                 /** @type {any} */
                 const invokeArgs = { url, name, overwrite: false };
+                if (picked.allowPrivateNetwork) {
+                    invokeArgs.allowPrivateNetwork = true;
+                }
                 if (userAgent) {
                     invokeArgs.userAgent = userAgent;
                 }
@@ -1169,7 +1216,7 @@ export function initSubscriptionSettings({
      * Show a context menu anchored at (x, y) for the given subscription card.
      *
      * @param {MouseEvent} e
-     * @param {{ name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null }} configInfo
+     * @param {{ name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null, allow_private_network?: boolean | null }} configInfo
      * @param {HTMLElement|null} [keyboardSource]
      */
     const showSubscriptionContextMenu = async (e, configInfo, keyboardSource = null) => {
@@ -1240,7 +1287,7 @@ export function initSubscriptionSettings({
             if (!current) return;
             removeContextMenu();
             resolveFocusTarget()?.focus({ preventScroll: true });
-            void showEditPanel({ name, url_display: current.url_display, last_updated: current.last_updated, auto_update_interval: current.auto_update_interval, user_agent: current.user_agent });
+            void showEditPanel({ name, url_display: current.url_display, last_updated: current.last_updated, auto_update_interval: current.auto_update_interval, user_agent: current.user_agent, allow_private_network: current.allow_private_network });
         });
         menuScroll.appendChild(editItem);
 
@@ -1985,7 +2032,7 @@ export function initSubscriptionSettings({
             editBtn.setAttribute('aria-label', `${t.editSubscription || 'Edit'}: ${displayName}`);
             editBtn.onclick = (e) => {
                 e.stopPropagation();
-                void showEditPanel({ name, url_display: configInfo.url_display, last_updated: configInfo.last_updated, auto_update_interval: configInfo.auto_update_interval, user_agent: configInfo.user_agent });
+                void showEditPanel({ name, url_display: configInfo.url_display, last_updated: configInfo.last_updated, auto_update_interval: configInfo.auto_update_interval, user_agent: configInfo.user_agent, allow_private_network: configInfo.allow_private_network });
             };
             // Local files get the pencil too (rename, or attach a link); the context menu already offered it.
             actions.appendChild(editBtn);

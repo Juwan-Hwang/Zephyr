@@ -72,6 +72,15 @@ describe('node details rows', () => {
 
     it('summarises as IP · city, country with the ISP as tooltip', () => {
         expect(exitIpSummary(FULL, 'en')).toEqual({ ip: 'IP 3.5.140.2', place: 'Seattle, United States', title: 'Amazon.com, Inc.' });
+        expect(exitIpSummary({ ip: '2602:feda:30:cafe:ec49:3578:0:2a7', country: 'US', source: 'cloudflare', isp: 'ISP' }, 'en'))
+            .toEqual({ ip: 'IP 2602:feda:…:2a7', place: 'United States', title: 'ISP\n2602:feda:30:cafe:ec49:3578:0:2a7' });
+        expect(exitIpSummary({ ip: '2602::30:cafe:ec49:3578:2a7', country: 'US', source: 'cloudflare', isp: 'ISP' }, 'en'))
+            .toEqual({ ip: 'IP 2602::30:…:2a7', place: 'United States', title: 'ISP\n2602::30:cafe:ec49:3578:2a7' });
+        expect(exitIpSummary({ ip: '2001:db8:85a3:0:1234::', country: 'US', source: 'cloudflare', isp: 'ISP' }, 'en'))
+            .toEqual({ ip: 'IP 2001:db8:…::', place: 'United States', title: 'ISP\n2001:db8:85a3:0:1234::' });
+        expect(exitIpSummary({ ip: 'ffff::ffff:255.255.255.255', country: 'US', source: 'cloudflare', isp: 'ISP' }, 'en'))
+            .toEqual({ ip: 'IP ffff::…:255.255.255.255', place: 'United States', title: 'ISP\nffff::ffff:255.255.255.255' });
+        expect(exitIpSummary({ ip: '2001:db8::1', country: 'US', source: 'cloudflare' }, 'en').ip).toBe('IP 2001:db8::1');
         expect(exitIpSummary({ ip: '1.1.1.1', country: 'AU', source: 'cloudflare' }, 'en')).toEqual({ ip: 'IP 1.1.1.1', place: 'Australia', title: '' });
         expect(exitIpSummary({ ip: '1.1.1.1', country: 'SG', source: 'ip-info.com', city: 'Singapore', country_name: 'Singapore' }, 'en').place).toBe('Singapore');
         // No country_name: the city still is the country.

@@ -44,7 +44,8 @@ use core_manager::{
     is_machine_key_persisted, kill_all_mihomo_as_root_cmd, list_configs, open_config_folder,
     open_log_folder, read_config_file, record_tun_enabled, rename_config, restart_core_as_root_cmd,
     set_tun_enabled, start_core, stop_core, update_config_url, update_subscription_interval,
-    update_subscription_ua, write_config_file, CoreData, MihomoState,
+    update_subscription_private_network, update_subscription_ua, write_config_file, CoreData,
+    MihomoState,
 };
 use global_shortcut::ShortcutRegistry;
 use serde::{Deserialize, Serialize};
@@ -56,7 +57,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sys_proxy::{
     clear_sys_proxy, disable_sysproxy, enable_sysproxy, get_sys_proxy, has_sysproxy_ownership,
-    restore_sys_proxy,
+    is_sysproxy_owned_active, restore_sys_proxy,
 };
 use tauri::Manager as _;
 #[cfg(desktop)]
@@ -193,10 +194,25 @@ pub(crate) struct Settings {
     /// Longest a download speed test runs for one node, in seconds.
     #[serde(default)]
     speed_test_max_secs: Option<u32>,
+    /// Offer the download speed test on the proxies page (off by default).
+    /// Only the frontend reads it: the hidden speed-test listener stays, since
+    /// the exit-address lookup uses it too.
+    #[serde(default)]
+    speed_test_enabled: bool,
     /// Show the address sites see (looked up through the proxy) beside the
     /// current node.
     #[serde(default)]
     show_exit_ip: bool,
+    /// Hosts and domains the system proxy skips, one entry each, as the user
+    /// typed them in the settings page. The frontend joins them with the
+    /// platform's separator when it turns the system proxy on.
+    #[serde(default)]
+    sys_proxy_bypass: Vec<String>,
+    /// Whether the system proxy also skips local network addresses
+    /// (localhost, 127.*, 10.*, 172.16-31.*, 192.168.*, `<local>`); `None`
+    /// means the default, on.
+    #[serde(default)]
+    sys_proxy_bypass_local: Option<bool>,
     // --- Global user preferences (applied to all profiles) ---
     /// Proxy mode: rule, global, or direct.
     #[serde(default)]
@@ -838,7 +854,11 @@ fn save_settings(
     next.latency_test_url.clone_from(&guard.latency_test_url);
     next.speed_test_url.clone_from(&guard.speed_test_url);
     next.speed_test_max_secs = guard.speed_test_max_secs;
+    next.speed_test_enabled = guard.speed_test_enabled;
     next.show_exit_ip = guard.show_exit_ip;
+    // The system proxy bypass list is saved by its own dialog as a patch.
+    next.sys_proxy_bypass.clone_from(&guard.sys_proxy_bypass);
+    next.sys_proxy_bypass_local = guard.sys_proxy_bypass_local;
     // DNS choices and server edits also use patch_settings. An unrelated
     // full snapshot must not restore the values from before those edits.
     next.dns_rewrite_enabled = guard.dns_rewrite_enabled;
@@ -1009,9 +1029,35 @@ fn patch_settings_blocking(
                 ));
             }
         }
-        if let Some(value) = map.get("show_exit_ip") {
-            if !value.is_boolean() && !value.is_null() {
-                return Err("Invalid show_exit_ip: expected a boolean or null".to_owned());
+        for field in [
+            "show_exit_ip",
+            "speed_test_enabled",
+            "sys_proxy_bypass_local",
+        ] {
+            if let Some(value) = map.get(field) {
+                if !value.is_boolean() && !value.is_null() {
+                    return Err(format!("Invalid {field}: expected a boolean or null"));
+                }
+            }
+        }
+        if let Some(value) = map.get("sys_proxy_bypass") {
+            if !value.is_null() {
+                let entries = value.as_array().ok_or_else(|| {
+                    "Invalid sys_proxy_bypass: expected an array or null".to_owned()
+                })?;
+                if entries.len() > 500 {
+                    return Err(
+                        "Invalid sys_proxy_bypass: exceeds maximum of 500 entries".to_owned()
+                    );
+                }
+                for item in entries {
+                    let s = item.as_str().ok_or_else(|| {
+                        "Invalid sys_proxy_bypass: every entry must be a string".to_owned()
+                    })?;
+                    if !sys_proxy::is_valid_bypass_entry(s.trim()) {
+                        return Err(format!("Invalid sys_proxy_bypass entry: {s}"));
+                    }
+                }
             }
         }
         // Validate encrypt_configs before mutating state to prevent inconsistent in-memory state
@@ -1081,7 +1127,21 @@ fn patch_settings_blocking(
             guard.show_exit_ip = value.as_bool().unwrap_or(false);
             modified = true;
         }
+        if let Some(value) = map.get("speed_test_enabled") {
+            guard.speed_test_enabled = value.as_bool().unwrap_or(false);
+            modified = true;
+        }
         patch_field!(custom_args);
+        if let Some(value) = map.get("sys_proxy_bypass") {
+            if value.is_null() {
+                guard.sys_proxy_bypass.clear();
+                modified = true;
+            } else if let Ok(val) = serde_json::from_value::<Vec<String>>(value.clone()) {
+                guard.sys_proxy_bypass = val;
+                modified = true;
+            }
+        }
+        patch_field!(sys_proxy_bypass_local);
         // A non-null mode was already rejected during validation, so only an
         // explicit null (Restore Defaults) reaches here: it is an intentional
         // preference reset, not a live mode change. Live mode changes go
@@ -1735,6 +1795,13 @@ fn get_portable_mode() -> bool {
     crate::core_manager::core::core_process::is_portable_mode()
 }
 
+/// Expose to the frontend whether this is a Flatpak build, which Flatpak
+/// updates: the page then shows that instead of its own update controls.
+#[tauri::command]
+fn get_flatpak_mode() -> bool {
+    crate::core_manager::core::core_process::is_flatpak()
+}
+
 /// Set UI scale factor (1.0 = 100%, 1.25 = 125%, etc.)
 /// Persists to settings.json and returns the new scale value.
 #[tauri::command]
@@ -1865,9 +1932,13 @@ pub fn run() {
                 .build(),
         );
 
-    // Single instance detection: only enabled in release builds.
-    // In debug builds (pnpm run dev), multiple instances are allowed for testing.
-    #[cfg(all(desktop, not(debug_assertions)))]
+    // Single instance detection.
+    // Debug builds take the guard too: `tauri dev` shares the installed app's
+    // identifier, so a dev launch next to a running Zephyr would share its
+    // settings, profiles, `core/run_config.yaml` and log file, and each start
+    // ends the other's core (kill_owned_cores). The two then reload each
+    // other's profile into their cores. Quit the installed app to run dev.
+    #[cfg(desktop)]
     {
         // An elevated relaunch whose predecessor would not exit skips it: the
         // plugin would hand this launch back to that instance.
@@ -2027,9 +2098,9 @@ pub fn run() {
             // The relaunch wait ran before logging existed: log what it did now.
             #[cfg(target_os = "windows")]
             crate::elevation::log_forced_replacement();
-            // The single-instance plugin's window exists by now (release builds,
-            // unless it was left out because the replaced instance survived).
-            #[cfg(all(target_os = "windows", not(debug_assertions)))]
+            // The single-instance plugin's window exists by now (unless it was
+            // left out because the replaced instance survived).
+            #[cfg(target_os = "windows")]
             if !crate::elevation::predecessor_survived() {
                 crate::elevation::allow_forwarding_from_unelevated();
             }
@@ -2386,6 +2457,7 @@ pub fn run() {
             speed_test::lookup_exit_ip,
             speed_test::lookup_exit_ip_cancel,
             get_portable_mode,
+            get_flatpak_mode,
             set_ui_scale,
             start_core,
             stop_core,
@@ -2393,6 +2465,7 @@ pub fn run() {
             update_config_url,
             update_subscription_interval,
             update_subscription_ua,
+            update_subscription_private_network,
             download_sub,
             download_sub_batch,
             delete_config,
@@ -2405,6 +2478,7 @@ pub fn run() {
             disable_sysproxy,
             get_sys_proxy,
             has_sysproxy_ownership,
+            is_sysproxy_owned_active,
             restore_sys_proxy,
             get_settings,
             save_settings,
@@ -2917,6 +2991,26 @@ mod tests {
             Some("Main")
         );
         assert!((next.ui_scale - 1.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn speed_test_is_off_unless_saved_on() {
+        let old: Settings = serde_json::from_str(
+            r#"{"close_to_tray":true,"auto_update":false,"autostart":false,"theme":null,"last_config":null}"#,
+        )
+        .expect("settings from before the switch still load");
+        assert!(!old.speed_test_enabled);
+        assert!(!Settings::default().speed_test_enabled);
+        let on: Settings = serde_json::from_str(
+            r#"{"close_to_tray":true,"auto_update":false,"autostart":false,"theme":null,"last_config":null,"speed_test_enabled":true}"#,
+        )
+        .expect("saved switch loads");
+        assert!(on.speed_test_enabled);
+        let saved = serde_json::to_value(&on).expect("settings serialize");
+        assert_eq!(
+            saved.get("speed_test_enabled"),
+            Some(&serde_json::Value::Bool(true))
+        );
     }
 
     #[test]

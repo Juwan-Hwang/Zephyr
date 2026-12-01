@@ -700,3 +700,49 @@ async fn test_http_status_is_thread_confined_with_raii_cleanup() {
     .await
     .unwrap();
 }
+
+#[test]
+fn debounced_apply_waits_for_a_pending_frontend_rebuild_up_to_its_ceiling() {
+    use super::coordinator::should_wait_for_external_apply;
+    // Nothing pending: apply now.
+    assert!(!should_wait_for_external_apply(false, Duration::ZERO));
+    // A rebuild runs or was announced: wait, then re-check.
+    assert!(should_wait_for_external_apply(true, Duration::ZERO));
+    assert!(should_wait_for_external_apply(
+        true,
+        Duration::from_secs(29)
+    ));
+    // A rebuild that never finishes cannot hold the network rules back for good.
+    assert!(!should_wait_for_external_apply(
+        true,
+        Duration::from_secs(30)
+    ));
+    assert!(!should_wait_for_external_apply(
+        true,
+        Duration::from_secs(120)
+    ));
+}
+
+#[test]
+fn announced_frontend_rebuild_is_pending_until_it_runs_and_finishes() {
+    use super::coordinator::{
+        expect_external_apply_at, external_apply_pending_at, ExternalApplyGuard,
+    };
+    let start = std::time::Instant::now();
+    // Announced by a core start with the window open.
+    expect_external_apply_at(start, Duration::from_secs(5));
+    assert!(external_apply_pending_at(start));
+    {
+        // The rebuild begins: the running count covers it, the announcement is consumed.
+        let _rebuild = ExternalApplyGuard::acquire();
+        assert!(external_apply_pending_at(start));
+    }
+    // Finished: the coordinator re-checks (and finds the rules applied).
+    assert!(!external_apply_pending_at(start));
+    // An announcement that no rebuild follows expires on its own.
+    expect_external_apply_at(start, Duration::from_millis(20));
+    assert!(external_apply_pending_at(start + Duration::from_millis(10)));
+    assert!(!external_apply_pending_at(
+        start + Duration::from_millis(20)
+    ));
+}

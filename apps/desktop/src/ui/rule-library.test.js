@@ -68,6 +68,40 @@ describe('rule library page', () => {
         expect(insert.disabled).toBe(false);
         expect(document.getElementById('rl-btn-trace')).not.toBeNull();
     });
+    it('lists the rules the core runs, not only the library annotations', async () => {
+        prismMock.listRuleSnapshot.mockResolvedValue({
+            groups: [{ group_id: 'ai.prism.yaml', label: 'ai', enabled: true, rules: [{ raw: 'DOMAIN-SUFFIX,openai.com,OpenAI', index: 0 }] }],
+            rules: ['DOMAIN-SUFFIX,openai.com,OpenAI', 'DOMAIN,example.com,DIRECT', 'MATCH,Proxy'],
+            activeRules: [
+                { type: 'DomainSuffix', payload: 'openai.com', proxy: 'OpenAI' },
+                { type: 'Domain', payload: 'example.com', proxy: 'DIRECT' },
+                { type: 'Match', payload: '', proxy: 'Proxy' },
+            ],
+            annotationsConfirmed: true,
+        });
+        try {
+            const { initRuleLibraryPage } = await import('./rule-library.js');
+            await initRuleLibraryPage();
+            document.querySelector('[data-rl-tab="active-rules"]').click();
+            await vi.waitFor(() => expect(document.getElementById('arl-rules-count')?.textContent).toContain('3'));
+            expect(document.getElementById('arl-groups-count').textContent).toContain('2');
+            expect(prismMock.listRules).not.toHaveBeenCalled();
+            expect(document.getElementById('arl-empty')).toBeNull();
+        } finally { prismMock.listRuleSnapshot.mockResolvedValue({ groups: [], rules: [] }); }
+    });
+
+    it('says the core is stopped instead of showing an empty list', async () => {
+        prismMock.listRuleSnapshot.mockRejectedValue('Core is stopped');
+        try {
+            const { initRuleLibraryPage } = await import('./rule-library.js');
+            await initRuleLibraryPage();
+            document.querySelector('[data-rl-tab="active-rules"]').click();
+            await vi.waitFor(() => expect(document.getElementById('arl-empty')).not.toBeNull());
+            expect(document.getElementById('arl-empty').textContent).toContain('Start the core');
+            expect(document.getElementById('arl-retry')).not.toBeNull();
+        } finally { prismMock.listRuleSnapshot.mockResolvedValue({ groups: [], rules: [] }); }
+    });
+
     afterEach(async () => {
         try {
             // Assertions can fail before a test's normal close/wait. Release
