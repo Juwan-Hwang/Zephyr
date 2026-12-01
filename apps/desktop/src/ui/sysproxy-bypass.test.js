@@ -90,6 +90,13 @@ describe('buildBypassString', () => {
         expect(buildBypassString({ custom: ['LOCALHOST', 'a.com'], includeLocal: true }, 'linux'))
             .toBe([...LOCAL_BYPASS.linux, 'a.com'].join(','));
     });
+
+    it('keeps all 500 custom entries when local bypass is enabled', () => {
+        const custom = Array.from({ length: 500 }, (_, i) => `host-${i}.example`);
+        const out = buildBypassString({ custom, includeLocal: true }, 'linux').split(',');
+        expect(out).toHaveLength(LOCAL_BYPASS.linux.length + 500);
+        expect(out.at(-1)).toBe('host-499.example');
+    });
 });
 
 describe('readBypassSettings', () => {

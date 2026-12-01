@@ -33,7 +33,7 @@ import {
     RULE_TYPES, ruleTypeLabel, parseRuleLine, buildRuleLine, looksLikeFullRule, normalizeFullRule, loadPolicyNames, dropdownHtml, isPolicyOnlyType, stripRuleComment,
 } from './rule-library/rule-form.js';
 import { loadRuleTargets, saveToMyRules, myRulesScopeNote, noticeAfterApply } from './conn-rule.js';
-import { buildActiveRuleGroups, activeRulesErrorKind } from './rule-library/active-rules.js';
+import { buildActiveRuleGroups, activeRulesErrorKind, errorToText } from './rule-library/active-rules.js';
 
 /** Largest rule file the import accepts (matches the backend's MAX_RESPONSE_SIZE). */
 const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
@@ -54,7 +54,7 @@ let groups = [];
 
 /** @type {any[]} 实际为 RuleGroup[]（prism.listRules() 返回值），每个对象包含 group_id, label, enabled, immutable, rules: [{raw, index}] */
 let activeRules = [];
-/** @type {'stopped' | 'busy' | 'error' | null} Why the core's rules could not be read */
+/** @type {'stopped' | 'busy' | 'restart' | 'error' | null} Why the core's rules could not be read */
 let activeRulesError = null;
 let activeRulesErrorText = '';
 let refreshGeneration = 0;
@@ -124,59 +124,68 @@ export async function initRuleLibraryPage() {
 // ═══════════════════════════════════════════════════════════════════════
 
 /**
+ * @returns {Promise<{ snapshot: any, error: unknown }>}
+ */
+function loadActiveRulesSnapshot() {
+    // The tab shows what the core runs: read its /rules, not just the
+    // library's compile annotations (which leave out every profile rule).
+    return prism.listRuleSnapshot().then(
+        (snapshot) => ({ snapshot, error: null }),
+        (err) => {
+            rulesLogger.warn('[RuleLibrary] prism.listRuleSnapshot() failed:', err);
+            return { snapshot: null, error: err };
+        },
+    );
+}
+
+/**
+ * @param {{ snapshot: any, error: unknown }} loaded
+ */
+function applyActiveRulesSnapshot(loaded) {
+    const t = /** @type {Record<string, string>} */ (/** @type {any} */ (translations)[currentLang]);
+    activeRulesError = loaded?.error ? activeRulesErrorKind(loaded.error) : null;
+    activeRulesErrorText = loaded?.error ? errorToText(loaded.error) : '';
+    activeRules = loaded?.snapshot
+        ? buildActiveRuleGroups(loaded.snapshot, t.ruleLibraryRuntimeRules || 'Profile rules')
+        : [];
+}
+
+/**
  * @param {{loadActiveRules?: boolean}} [options]
  */
 async function refreshData(options) {
     const generation = ++refreshGeneration;
     const { loadActiveRules = activeTab === 'active-rules' } = options || {};
+    const snapshotPromise = loadActiveRules ? loadActiveRulesSnapshot() : null;
+    let ok = true;
     try {
-        const promises = [
+        const [filesResult, groupsResult] = await Promise.all([
             invoke(COMMANDS.RULE_LIST),
             invoke(COMMANDS.RULE_GROUP_LIST),
-        ];
-        // Only fetch active rules when explicitly requested (e.g. user switches to active-rules tab)
-        // to avoid slow listRules() blocking page entry
-        if (loadActiveRules) {
-            // The tab shows what the core runs: read its /rules, not just the
-            // library's compile annotations (which leave out every profile rule).
-            promises.push(
-                prism.listRuleSnapshot().then(
-                    (snapshot) => ({ snapshot, error: null }),
-                    (err) => {
-                        rulesLogger.warn('[RuleLibrary] prism.listRuleSnapshot() failed:', err);
-                        return { snapshot: null, error: err };
-                    },
-                ),
-            );
-        }
-        const results = await Promise.all(promises);
+        ]);
         if (generation < publishedGeneration) return false;
         publishedGeneration = generation;
-        ruleFiles = /** @type {typeof ruleFiles} */ (results[0] || []);
+        ruleFiles = /** @type {typeof ruleFiles} */ (filesResult || []);
         const warning = [...new Set(ruleFiles.map((file) => file.read_only_reason).filter((reason) => typeof reason === 'string' && reason.length > 0))].join('\n');
         if (warning && warning !== ownershipWarning) showNotification(warning, 'warning');
         ownershipWarning = warning;
-        groups = /** @type {typeof groups} */ ((results[1]?.groups) || []);
-        if (loadActiveRules) {
-            const t = /** @type {Record<string, string>} */ (/** @type {any} */ (translations)[currentLang]);
-            const loaded = /** @type {{ snapshot: any, error: unknown }} */ (results[2]);
-            activeRulesError = loaded?.error ? activeRulesErrorKind(loaded.error) : null;
-            activeRulesErrorText = loaded?.error ? String(loaded.error) : '';
-            activeRules = loaded?.snapshot
-                ? buildActiveRuleGroups(loaded.snapshot, t.ruleLibraryRuntimeRules || 'Profile rules')
-                : [];
-        }
+        groups = /** @type {typeof groups} */ ((groupsResult?.groups) || []);
     } catch (err) {
         if (generation !== refreshGeneration) return false;
         publishedGeneration = generation;
         showNotification(String(err), 'error');
-        // Engine status is independent of a failed file listing. Start its
-        // newer request so an older status reply cannot overwrite this visit.
-        void updateStatusBar(publishedGeneration);
-        return false;
+        ok = false;
     }
+    // Core snapshot loading is independent of rule-file listing so file-list
+    // errors never misreport a core failure or hide live rules.
+    if (snapshotPromise) {
+        const loaded = await snapshotPromise;
+        if (generation >= publishedGeneration) applyActiveRulesSnapshot(loaded);
+    }
+    // Engine status is independent of a failed file listing. Start its
+    // newer request so an older status reply cannot overwrite this visit.
     void updateStatusBar(publishedGeneration);
-    return true;
+    return ok;
 }
 
 /** @param {number} generation */
@@ -688,6 +697,9 @@ function renderActiveRules(container) {
                 activeRulesFlat.push({
                     kind: 'rule',
                     raw: rule.raw || String(rule),
+                    type: typeof rule.type === 'string' ? rule.type : undefined,
+                    payload: typeof rule.payload === 'string' ? rule.payload : undefined,
+                    proxy: typeof rule.proxy === 'string' ? rule.proxy : undefined,
                     index: rule.index ?? 0,
                     localIndex: localRuleIdx,
                     groupId,
@@ -754,11 +766,12 @@ function renderActiveRules(container) {
         const msg = document.createElement('p');
         msg.className = 'text-[var(--text-muted)] text-sm';
         if (activeRulesError === 'stopped') msg.textContent = t.ruleLibraryActiveCoreStopped || 'Start the core to see the rules it is running.';
+        else if (activeRulesError === 'restart') msg.textContent = t.ruleLibraryActiveCoreRestart || 'Restart the core to confirm and view the active rules.';
         else if (activeRulesError === 'busy') msg.textContent = t.ruleLibraryActiveCoreBusy || 'The core is reloading. Try again in a moment.';
         else if (activeRulesError) msg.textContent = `${t.ruleLibraryActiveLoadFailed || 'Couldn’t read the core’s rules:'} ${activeRulesErrorText}`;
         else msg.textContent = t.ruleLibraryActiveNone || 'The core is running no rules.';
         empty.appendChild(msg);
-        if (activeRulesError) {
+        if (activeRulesError && activeRulesError !== 'restart') {
             const retry = document.createElement('button');
             retry.type = 'button';
             retry.id = 'arl-retry';
@@ -800,6 +813,107 @@ function renderActiveRules(container) {
     const spacerBottom = /** @type {HTMLElement} */ (scrollBox.querySelector('#arl-vs-spacer-bottom'));
     const linesContainer = /** @type {HTMLElement} */ (scrollBox.querySelector('#arl-vs-lines'));
 
+    /**
+     * Render a collapsible group header inside the active-rules virtual scroll.
+     * Reads `translations[currentLang]` live so language switches update headers
+     * when `activeRulesVs.invalidate()` redraws existing items.
+     * @param {number} idx
+     * @param {any} item
+     * @returns {HTMLElement}
+     */
+    const createActiveGroupHeader = (idx, item) => {
+        const tNow = /** @type {Record<string, string>} */ (/** @type {any} */ (translations)[currentLang]);
+        const { group, ruleCount, isCollapsed } = item;
+        const groupId = group.group_id || group.id || '';
+        const label = group.source === 'runtime'
+            ? (tNow.ruleLibraryRuntimeRules || 'Profile rules')
+            : (group.label || groupId || '');
+        const enabled = group.enabled !== false;
+        const badgeColor = getGroupBadgeColor(label);
+
+        const header = document.createElement('div');
+        header.setAttribute('data-line-idx', String(idx));
+        header.className = `flex items-center justify-between p-2 rounded-[var(--radius-md)] border border-[var(--zephyr-border-subtle)] bg-[var(--zephyr-bg-input)] cursor-pointer select-none hover:border-[var(--zephyr-border-strong)] transition-all duration-[var(--zephyr-time-micro)] ${isCollapsed ? 'opacity-60' : ''}`;
+        header.setAttribute('role', 'button');
+        header.setAttribute('tabindex', '0');
+        header.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+        header.addEventListener('keydown', (e) => { if (e.target === header && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); header.click(); } });
+        // eslint-disable-next-line no-unsanitized/property -- values escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
+        header.innerHTML = `
+            <div class="flex items-center gap-3">
+                <svg class="w-3 h-3 text-[var(--text-muted)] collapse-arrow transition-transform duration-[var(--zephyr-time-micro)] ${isCollapsed ? 'rotate-[-90deg]' : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+                <span class="rl-pill text-xs px-2 py-0.5 rounded-full ${badgeColor}">${escapeHtml(label)}</span>
+                <span class="text-2xs tabular-nums text-[var(--text-muted)]">${ruleCount} ${escapeHtml(tNow.ruleLibraryRules || 'rules')}</span>
+            </div>
+            <div class="flex items-center gap-2">
+                <span class="text-2xs tabular-nums ${enabled ? 'text-emerald-500' : 'text-[var(--text-muted)]'}">${escapeHtml(enabled ? (tNow.ruleLibraryOn || 'On') : (tNow.ruleLibraryOff || 'Off'))}</span>
+            </div>
+        `;
+        header.addEventListener('click', () => {
+            const activeLineIdx = document.activeElement?.getAttribute('data-line-idx');
+            if (collapsedGroups.has(groupId)) {
+                collapsedGroups.delete(groupId);
+                header.setAttribute('aria-expanded', 'true');
+            } else {
+                collapsedGroups.add(groupId);
+                header.setAttribute('aria-expanded', 'false');
+            }
+            renderActiveRules();
+            if (activeLineIdx) {
+                const newEl = container?.querySelector('[data-line-idx="' + activeLineIdx + '"]');
+                (/** @type {HTMLElement} */ (newEl))?.focus();
+            }
+        });
+        return header;
+    };
+
+    /**
+     * Render one active rule row, preferring structured fields from the core's
+     * `/rules` response so logical AND/OR/NOT and regex rules containing commas
+     * are never split apart; falls back to top-level comma parsing via `parseRuleLine`.
+     * @param {number} idx
+     * @param {any} item
+     * @returns {HTMLElement | null}
+     */
+    const createActiveRuleRow = (idx, item) => {
+        const { raw, index, localIndex } = item;
+        let type;
+        let value;
+        let policy;
+        if (typeof item.type === 'string' && item.type) {
+            type = item.type;
+            value = typeof item.payload === 'string' ? item.payload : '';
+            policy = (typeof item.proxy === 'string' && item.proxy) ? item.proxy : 'Proxy';
+        } else {
+            const parsed = parseRuleLine(raw);
+            if (!parsed.type || (!parsed.value && !parsed.policy)) return null;
+            type = parsed.type;
+            value = parsed.value;
+            policy = parsed.policy || 'Proxy';
+        }
+
+        const el = document.createElement('div');
+        el.setAttribute('data-line-idx', String(idx));
+        el.className = 'active-rule-row flex items-center justify-between group';
+        // eslint-disable-next-line no-unsanitized/property -- values escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
+        el.innerHTML = `
+            <div class="flex items-center gap-4 flex-1 min-w-0">
+                <span class="text-xs text-[var(--text-tertiary)] w-6 shrink-0">${localIndex}</span>
+                <div class="type-badge text-[var(--text-muted)] shrink-0">${escapeHtml(type)}</div>
+                <div class="text-xs text-[var(--text-secondary)] font-mono truncate max-w-[300px]" title="${escapeAttr(value)}">${escapeHtml(value)}</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+                <div class="text-xs font-semibold ${getPolicyColor(policy)}">${escapeHtml(policy)}</div>
+            </div>
+        `;
+        el.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            showActiveRuleContextMenu(e, raw, index);
+        });
+        return el;
+    };
+
     // ── Create virtual scroll ──
     activeRulesVs = createVirtualScroll({
         container: scrollBox,
@@ -812,78 +926,10 @@ function renderActiveRules(container) {
         renderItem(idx, fragment) {
             const item = activeRulesFlat[idx];
             if (!item) return;
-
-            if (item.kind === 'group-header') {
-                const { group, ruleCount, isCollapsed } = item;
-                const groupId = group.group_id || group.id || '';
-                const label = group.label || groupId || '';
-                const enabled = group.enabled !== false;
-                const badgeColor = getGroupBadgeColor(label);
-
-                const header = document.createElement('div');
-                header.setAttribute('data-line-idx', String(idx));
-                header.className = `flex items-center justify-between p-2 rounded-[var(--radius-md)] border border-[var(--zephyr-border-subtle)] bg-[var(--zephyr-bg-input)] cursor-pointer select-none hover:border-[var(--zephyr-border-strong)] transition-all duration-[var(--zephyr-time-micro)] ${isCollapsed ? 'opacity-60' : ''}`;
-                header.setAttribute('role', 'button');
-                header.setAttribute('tabindex', '0');
-                header.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
-                header.addEventListener('keydown', (e) => { if (e.target === header && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); header.click(); } });
-                // eslint-disable-next-line no-unsanitized/property -- values escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
-                header.innerHTML = `
-                    <div class="flex items-center gap-3">
-                        <svg class="w-3 h-3 text-[var(--text-muted)] collapse-arrow transition-transform duration-[var(--zephyr-time-micro)] ${isCollapsed ? 'rotate-[-90deg]' : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
-                        <span class="rl-pill text-xs px-2 py-0.5 rounded-full ${badgeColor}">${escapeHtml(label)}</span>
-                        <span class="text-2xs tabular-nums text-[var(--text-muted)]">${ruleCount} ${escapeHtml(t.ruleLibraryRules || 'rules')}</span>
-                    </div>
-                    <div class="flex items-center gap-2">
-                        <span class="text-2xs tabular-nums ${enabled ? 'text-emerald-500' : 'text-[var(--text-muted)]'}">${escapeHtml(enabled ? (t.ruleLibraryOn || 'On') : (t.ruleLibraryOff || 'Off'))}</span>
-                    </div>
-                `;
-                header.addEventListener('click', () => {
-                    const activeLineIdx = document.activeElement?.getAttribute('data-line-idx');
-                    if (collapsedGroups.has(groupId)) {
-                        collapsedGroups.delete(groupId);
-                        header.setAttribute('aria-expanded', 'true');
-                    } else {
-                        collapsedGroups.add(groupId);
-                        header.setAttribute('aria-expanded', 'false');
-                    }
-                    renderActiveRules();
-                    if (activeLineIdx) {
-                        const newEl = container?.querySelector('[data-line-idx="' + activeLineIdx + '"]');
-                        (/** @type {HTMLElement} */ (newEl))?.focus();
-                    }
-                });
-                fragment.appendChild(header);
-            } else {
-                const { raw, index, localIndex } = item;
-                const parts = raw.split(',').map((/** @type {string} */ s) => s.trim());
-                if (parts.length < 2) return;
-
-                const type = parts[0];
-                const value = parts[1];
-                const policy = parts[2] || 'Proxy';
-
-                const el = document.createElement('div');
-                el.setAttribute('data-line-idx', String(idx));
-                el.className = 'active-rule-row flex items-center justify-between group';
-                // eslint-disable-next-line no-unsanitized/property -- values escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
-                el.innerHTML = `
-                    <div class="flex items-center gap-4 flex-1 min-w-0">
-                        <span class="text-xs text-[var(--text-tertiary)] w-6 shrink-0">${localIndex}</span>
-                        <div class="type-badge text-[var(--text-muted)] shrink-0">${escapeHtml(type)}</div>
-                        <div class="text-xs text-[var(--text-secondary)] font-mono truncate max-w-[300px]" title="${escapeAttr(value)}">${escapeHtml(value)}</div>
-                    </div>
-                    <div class="flex items-center gap-2 shrink-0">
-                        <div class="text-xs font-semibold ${getPolicyColor(policy)}">${escapeHtml(policy)}</div>
-                    </div>
-                `;
-                el.addEventListener('contextmenu', (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    showActiveRuleContextMenu(e, raw, index);
-                });
-                fragment.appendChild(el);
-            }
+            const node = item.kind === 'group-header'
+                ? createActiveGroupHeader(idx, item)
+                : createActiveRuleRow(idx, item);
+            if (node) fragment.appendChild(node);
         },
     });
     activeRulesVs.invalidate();

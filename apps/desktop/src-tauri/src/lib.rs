@@ -57,7 +57,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sys_proxy::{
     clear_sys_proxy, disable_sysproxy, enable_sysproxy, get_sys_proxy, has_sysproxy_ownership,
-    restore_sys_proxy,
+    is_sysproxy_owned_active, restore_sys_proxy,
 };
 use tauri::Manager as _;
 #[cfg(desktop)]
@@ -1029,10 +1029,34 @@ fn patch_settings_blocking(
                 ));
             }
         }
-        for field in ["show_exit_ip", "speed_test_enabled"] {
+        for field in [
+            "show_exit_ip",
+            "speed_test_enabled",
+            "sys_proxy_bypass_local",
+        ] {
             if let Some(value) = map.get(field) {
                 if !value.is_boolean() && !value.is_null() {
                     return Err(format!("Invalid {field}: expected a boolean or null"));
+                }
+            }
+        }
+        if let Some(value) = map.get("sys_proxy_bypass") {
+            if !value.is_null() {
+                let entries = value.as_array().ok_or_else(|| {
+                    "Invalid sys_proxy_bypass: expected an array or null".to_owned()
+                })?;
+                if entries.len() > 500 {
+                    return Err(
+                        "Invalid sys_proxy_bypass: exceeds maximum of 500 entries".to_owned()
+                    );
+                }
+                for item in entries {
+                    let s = item.as_str().ok_or_else(|| {
+                        "Invalid sys_proxy_bypass: every entry must be a string".to_owned()
+                    })?;
+                    if !sys_proxy::is_valid_bypass_entry(s.trim()) {
+                        return Err(format!("Invalid sys_proxy_bypass entry: {s}"));
+                    }
                 }
             }
         }
@@ -2446,6 +2470,7 @@ pub fn run() {
             disable_sysproxy,
             get_sys_proxy,
             has_sysproxy_ownership,
+            is_sysproxy_owned_active,
             restore_sys_proxy,
             get_settings,
             save_settings,
