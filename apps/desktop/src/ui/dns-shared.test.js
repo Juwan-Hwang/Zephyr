@@ -133,6 +133,38 @@ describe('createDnsReapply', () => {
         expect(apply).toHaveBeenCalledTimes(1);
     });
 
+    it('cancelling an active saved-choice read aborts its signal and follows the replacement restore', async () => {
+        const firstRead = deferred();
+        const firstStarted = deferred();
+        /** @type {AbortSignal | null} */
+        let firstSignal = null;
+        let calls = 0;
+        const apply = vi.fn(async () => {});
+        const r = createDnsReapply({
+            isSaved: (signal) => {
+                if (++calls === 1) {
+                    firstSignal = signal;
+                    firstStarted.resolve(undefined);
+                    return firstRead.promise;
+                }
+                return Promise.resolve(true);
+            },
+            apply,
+            persist: async () => {},
+            setChecked: vi.fn(),
+        });
+        const recovery = r.run();
+        await firstStarted.promise;
+        expect(firstSignal?.aborted).toBe(false);
+        r.cancelRestores();
+        expect(firstSignal?.aborted).toBe(true);
+        const newer = r.run();
+        firstRead.resolve(true);
+        await expect(recovery).resolves.toBe(true);
+        await expect(newer).resolves.toBe(true);
+        expect(apply).toHaveBeenCalledTimes(1);
+    });
+
     it('a restore cancelled with no newer restore still reports failure', async () => {
         const savedRead = deferred();
         const r = createDnsReapply({ isSaved: () => savedRead.promise, apply: vi.fn(async () => {}), persist: async () => {}, setChecked: vi.fn() });

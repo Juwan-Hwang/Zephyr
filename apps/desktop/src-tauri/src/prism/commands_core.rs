@@ -482,9 +482,6 @@ pub async fn prism_rebuild(
 
     tokio::task::spawn_blocking(move || {
         let _mode = mode_guard;
-        let compiled_network = external_apply
-            .as_ref()
-            .map(|_| crate::network_coordinator::coordinator::external_apply_network());
         // Held across the clean-base write and the compile, as every other
         // run_config.yaml writer does: an override apply in between would
         // otherwise be overwritten by this base, or be compiled over.
@@ -600,6 +597,12 @@ pub async fn prism_rebuild(
             }
             return Err(failure);
         }
+        // Sample right before compiling so `note_external_apply` records the
+        // network state `ext.apply` actually compiled rules for (not a stale
+        // state from before waiting on the run-config lock).
+        let compiled_network = external_apply
+            .as_ref()
+            .map(|_| crate::network_coordinator::coordinator::external_apply_network());
         let applied = ext.apply(opts);
         if applied.is_ok() {
             super::host::mark_rule_insert_cache_current();

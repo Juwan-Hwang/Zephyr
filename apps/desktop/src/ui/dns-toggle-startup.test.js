@@ -1103,4 +1103,33 @@ describe('DNS rewrite switch at startup', () => {
         expect(toggle.disabled).toBe(true);
         getConfig.mockReset();
     });
+
+    it('still restores DNS when CORE_RESTARTED arrives while startup sync awaits getConfig', async () => {
+        vi.resetModules();
+        document.body.innerHTML = '<input type="checkbox" id="dns-rewrite-toggle">';
+        const toggle = /** @type {HTMLInputElement} */ (document.getElementById('dns-rewrite-toggle'));
+        const { invoke } = await import('../api.js');
+        const { initDnsRewriteToggle } = await import('./dns-shared.js');
+        const { Bus, Events } = await import('./events.js');
+        vi.mocked(invoke).mockReset().mockImplementation(defaultDnsInvoke);
+        patchConfig.mockReset().mockResolvedValue(undefined);
+        getSetting.mockReset().mockImplementation(async (key, fallback) => key === 'dns_rewrite_enabled' ? true : fallback);
+        let resolveFirstConfig;
+        getConfig.mockReset().mockImplementationOnce(() => new Promise((resolve) => { resolveFirstConfig = resolve; }))
+            .mockResolvedValue({ dns: { enable: true } });
+        const startup = initDnsRewriteToggle();
+        try {
+            await vi.waitFor(() => expect(getConfig).toHaveBeenCalledTimes(1));
+            Bus.emit(Events.CORE_RESTARTED);
+            resolveFirstConfig({ dns: { enable: true } });
+            await startup;
+            await vi.waitFor(() => expect(patchConfig).toHaveBeenCalledTimes(1));
+            expect(toggle.disabled).toBe(false);
+            expect(toggle.checked).toBe(true);
+        } finally {
+            resolveFirstConfig?.({ dns: { enable: true } });
+            await startup;
+            getSetting.mockReset().mockResolvedValue(false);
+        }
+    });
 });

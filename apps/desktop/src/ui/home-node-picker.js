@@ -194,9 +194,9 @@ async function handlePickerSwitch(trigger, mainGroup, name, skipIfCurrent, selec
             canSend: () => networkUnchanged() && appStore.get('currentOutboundMode') === modeAtClick
                 && (appStore.get('uiGroupName') || null) === selectedGroup
                 && (selectedGroup ? (selectedGroup === targetGroup || nested)
-                    : modeAtClick === 'global' ? targetGroup === 'GLOBAL'
+                    : modeAtClick === 'global' ? (targetGroup === 'GLOBAL' || nested)
                         : (appStore.get('uiPrimaryGroupName') || null) === primaryGroupAtClick
-                            && (!primaryGroupAtClick || primaryGroupAtClick === targetGroup)),
+                            && (!primaryGroupAtClick || primaryGroupAtClick === targetGroup || nested)),
         }));
     } catch (error) {
         failure = error;
@@ -232,7 +232,9 @@ async function handlePickerSwitch(trigger, mainGroup, name, skipIfCurrent, selec
             syncCoreConfig(() => _pendingSessions.size === 0).catch(() => {});
             return;
         }
-        await afterPickerSwitch(targetGroup, name, currentSession, profileAtClick, switchSeq, coreAtClick, networkUnchanged, selectionUnchanged);
+        await afterPickerSwitch(targetGroup, name, currentSession, profileAtClick, {
+            switchSeq, coreAtClick, networkUnchanged, selectionUnchanged, nested,
+        });
         return;
     }
     // A GLOBAL selection is routed through the backend and reported as a
@@ -266,12 +268,21 @@ async function handlePickerSwitch(trigger, mainGroup, name, skipIfCurrent, selec
  * @param {string} name
  * @param {number} currentSession
  * @param {string} profileAtClick the profile the switch was clicked under
- * @param {number} [switchSeq] the switch's number, for isLatestSwitch
- * @param {number} [coreAtClick]
- * @param {() => boolean} [networkUnchanged]
- * @param {boolean} [selectionUnchanged]
+ * @param {{
+ *   switchSeq?: number,
+ *   coreAtClick?: number,
+ *   networkUnchanged?: () => boolean,
+ *   selectionUnchanged?: boolean,
+ *   nested?: boolean,
+ * }} [options]
  */
-async function afterPickerSwitch(targetGroup, name, currentSession, profileAtClick, switchSeq, coreAtClick = coreReplacements(), networkUnchanged = () => true, selectionUnchanged = false) {
+async function afterPickerSwitch(targetGroup, name, currentSession, profileAtClick, {
+    switchSeq,
+    coreAtClick = coreReplacements(),
+    networkUnchanged = () => true,
+    selectionUnchanged = false,
+    nested = false,
+} = {}) {
     invalidateProxiesCache();
     // A later switch the core took (any group, any surface) already closed
     // the connections: closing them again would cut the ones opened on its
@@ -367,11 +378,15 @@ async function afterPickerSwitch(targetGroup, name, currentSession, profileAtCli
             }
             if (!stillAccepted() || !ownsDisplay(currentSession) || !samePill() || !visible() || performance.now() >= confirmationDeadline) continue;
             if (observed !== name) { await sleep(1000); continue; }
-            try { await readBeforeDeadline(syncCoreConfig(() => stillAccepted() && ownsDisplay(currentSession) && samePill() && visible() && performance.now() < confirmationDeadline, { expectedNode: name }), confirmationDeadline); }
+            const syncExpectation = nested ? { expectedLeaf: name } : { expectedNode: name };
+            try { await readBeforeDeadline(syncCoreConfig(() => stillAccepted() && ownsDisplay(currentSession) && samePill() && visible() && performance.now() < confirmationDeadline, syncExpectation), confirmationDeadline); }
             catch (error) { homeNodePickerLogger.debug('Node display sync is not ready', error); }
             if (!stillAccepted() || !ownsDisplay(currentSession) || !samePill() || !visible() || performance.now() >= confirmationDeadline) continue;
             const shown = document.getElementById('current-node-name')?.textContent || '';
-            if (shown && !isPendingLabel(shown) && acceptedPill?.dataset.group === name) {
+            const confirmedDisplay = nested
+                ? acceptedPill?.dataset.leaf === name || acceptedPill?.dataset.group === name
+                : acceptedPill?.dataset.group === name;
+            if (shown && !isPendingLabel(shown) && confirmedDisplay) {
                 _lastSettledName = shown;
                 await renderVisibleProxyPage();
                 return;
@@ -394,17 +409,21 @@ async function renderVisibleProxyPage() {
  * page's lower-latency nodes), with the same bookkeeping as a pick in it.
  * @param {string} name
  * @param {string} [fromGroup] the group the button was drawn for
+ * @param {string} [outerGroup] the outer top group the button was drawn under
  */
-export function switchNodeFromHome(name, fromGroup = '') {
+export function switchNodeFromHome(name, fromGroup = '', outerGroup = '') {
     const trigger = document.getElementById('home-node-trigger');
-    const group = /** @type {string} */ (fromGroup || appStore.get('uiGroupName')
-        || (appStore.get('currentOutboundMode') === 'global' ? 'GLOBAL' : appStore.get('uiPrimaryGroupName')) || '');
-    if (!trigger || !group || !name) return;
-    // A node of a Selector nested under the selected group (the home bar
-    // offers the nodes beside the current one, not the top group's sub-groups).
+    const mode = appStore.get('currentOutboundMode');
     const selected = appStore.get('uiGroupName') || null;
-    const nested = !!fromGroup && !!selected && fromGroup !== selected;
-    void handlePickerSwitch(trigger, group, name, true, selected, appStore.get('currentOutboundMode'), nested);
+    const effectiveOuter = selected || (mode === 'global' ? 'GLOBAL' : (appStore.get('uiPrimaryGroupName') || null));
+    const group = /** @type {string} */ (fromGroup || effectiveOuter || '');
+    if (!trigger || !group || !name) return;
+    // A node of a Selector nested under the effective outer group is only valid
+    // when the button explicitly carries the matching outer group; a stale
+    // top-level group from another mode/group without matching outerGroup must
+    // still be rejected by canSend.
+    const nested = !!fromGroup && !!outerGroup && outerGroup === effectiveOuter && fromGroup !== outerGroup;
+    void handlePickerSwitch(trigger, group, name, true, selected, mode, nested);
 }
 
 const CHECK_PATH = 'M20 6 9 17l-5-5';
