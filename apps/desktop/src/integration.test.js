@@ -726,6 +726,7 @@ describe('Tauri plugin permission contract', () => {
         'plugin:window|is_visible',
         'plugin:window|set_focus',
         'plugin:window|is_maximized',
+        'plugin:window|start_resize_dragging',
         'plugin:autostart|enable',
         'plugin:autostart|disable',
         'plugin:autostart|is_enabled',

@@ -494,6 +494,26 @@ html.is-maximized {
   clip-path: none;
 }
 
+/* Corner resize hot zones (#2439, ui/window-resize-corners.js). Children of
+   <html>, outside body's UI-scale transform, so they stay 12 × 12 px and
+   pinned to the window corners. Transparent; only the cursor shows them.
+   Nothing to resize from while maximized. */
+.window-resize-corner {
+  position: fixed;
+  z-index: 2147483647;
+  width: 12px;
+  height: 12px;
+  background: transparent;
+  touch-action: none;
+}
+.window-resize-corner[data-corner="nw"] { top: 0; left: 0; cursor: nwse-resize; }
+.window-resize-corner[data-corner="ne"] { top: 0; right: 0; cursor: nesw-resize; }
+.window-resize-corner[data-corner="sw"] { bottom: 0; left: 0; cursor: nesw-resize; }
+.window-resize-corner[data-corner="se"] { bottom: 0; right: 0; cursor: nwse-resize; }
+html.is-maximized .window-resize-corner {
+  display: none;
+}
+
 /* 隐藏数字输入框默认的上下箭头 */
 input[type=number]::-webkit-inner-spin-button,
 input[type=number]::-webkit-outer-spin-button {

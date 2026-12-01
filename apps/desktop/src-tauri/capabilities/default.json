@@ -9,6 +9,7 @@
     "autostart:allow-is-enabled",
     "core:window:allow-close",
     "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
     "core:window:allow-minimize",
     "core:window:allow-maximize",
     "core:window:allow-hide",

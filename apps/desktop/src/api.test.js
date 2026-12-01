@@ -1784,11 +1784,27 @@ describe('getCurrentWindow', () => {
         expect(typeof win.setTitle).toBe('function');
         expect(typeof win.isVisible).toBe('function');
         expect(typeof win.setFocus).toBe('function');
+        expect(typeof win.startResizeDragging).toBe('function');
     });
 
     it('has default label "main" when no Tauri internals', () => {
         const win = getCurrentWindow();
         expect(win.label).toBe('main');
+    });
+
+    it('startResizeDragging sends the direction to the window plugin', async () => {
+        const invokeSpy = vi.fn(async () => undefined);
+        vi.stubGlobal('__TAURI_INTERNALS__', {
+            invoke: invokeSpy,
+            transformCallback: vi.fn(),
+            metadata: { currentWindow: { label: 'main' } },
+        });
+        vi.resetModules();
+        try {
+            const api = await import('./api.js');
+            await api.getCurrentWindow().startResizeDragging('SouthEast');
+            expect(invokeSpy).toHaveBeenCalledWith('plugin:window|start_resize_dragging', { label: 'main', value: 'SouthEast' });
+        } finally { vi.unstubAllGlobals(); vi.resetModules(); }
     });
 });
 

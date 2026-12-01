@@ -315,6 +315,11 @@ function getCurrentWindow() {
     /** @returns {Promise<boolean>} */
     isVisible:    () => invoke('plugin:window|is_visible',      { label }),
     setFocus:     () => invoke('plugin:window|set_focus',        { label }),
+    /**
+     * Start an OS-driven resize from one edge or corner (undecorated window).
+     * @param {'North'|'South'|'East'|'West'|'NorthEast'|'NorthWest'|'SouthEast'|'SouthWest'} direction
+     */
+    startResizeDragging: (direction) => invoke('plugin:window|start_resize_dragging', { label, value: direction }),
   };
 }
 
