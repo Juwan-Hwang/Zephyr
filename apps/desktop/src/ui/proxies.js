@@ -657,9 +657,9 @@ function setActiveNode(card, _container) {
  * Sync core config state to UI (mode, TUN, current node).
  * Re-exported for use by other modules.
  * @param {() => boolean} [canWriteNode] whether this caller still owns the node label
- * @param {{ owningNetworkChange?: boolean, expectedNode?: string }} [options] the active profile/restart operation owns this refresh
+ * @param {{ owningNetworkChange?: boolean, expectedNode?: string, expectedLeaf?: string }} [options] the active profile/restart operation owns this refresh
  */
-export async function syncCoreConfig(canWriteNode = () => document.getElementById('current-node-name')?.dataset.homeSwitchPending !== '1', { owningNetworkChange = false, expectedNode } = {}) {
+export async function syncCoreConfig(canWriteNode = () => document.getElementById('current-node-name')?.dataset.homeSwitchPending !== '1', { owningNetworkChange = false, expectedNode, expectedLeaf } = {}) {
     const coreAtRead = coreReplacements();
     const providersAtRead = providerGeneration();
     const networkUnchanged = noNetworkChangeSince();
@@ -750,17 +750,22 @@ export async function syncCoreConfig(canWriteNode = () => document.getElementByI
             // Resolve to leaf node and display with suffix if needed
             const leafNode = resolveLeafNode(currentNode, proxyMap);
             const currentNodeEl = document.getElementById('current-node-name');
-            if (currentNodeEl && (expectedNode === undefined || currentNode === expectedNode) && canWriteNode() && !proxySwitchedSince(switchMark, 0, { landedOnly: true })) {
-                // Store the group name in data attribute for robust observed node updates
+            const matchesExpected = (expectedNode === undefined || currentNode === expectedNode)
+                && (expectedLeaf === undefined || leafNode === expectedLeaf);
+            if (currentNodeEl && matchesExpected && canWriteNode() && !proxySwitchedSince(switchMark, 0, { landedOnly: true })) {
+                // Store the group name and resolved leaf in data attributes for robust observed/nested updates
                 currentNodeEl.dataset.group = currentNode;
+                if (leafNode) currentNodeEl.dataset.leaf = leafNode;
+                else delete currentNodeEl.dataset.leaf;
                 delete currentNodeEl.dataset.homeSwitchPending;
                 currentNodeEl.textContent = formatNodeDisplayName(currentNode, leafNode);
             }
         } else {
             // Fallback to Direct when no proxy groups available
             const currentNodeEl = document.getElementById('current-node-name');
-            if (currentNodeEl && expectedNode === undefined && canWriteNode() && !proxySwitchedSince(switchMark, 0, { landedOnly: true })) {
+            if (currentNodeEl && expectedNode === undefined && expectedLeaf === undefined && canWriteNode() && !proxySwitchedSince(switchMark, 0, { landedOnly: true })) {
                 delete currentNodeEl.dataset.group;
+                delete currentNodeEl.dataset.leaf;
                 delete currentNodeEl.dataset.homeSwitchPending;
                 currentNodeEl.textContent = 'Direct';
             }

@@ -33,7 +33,7 @@ import {
     RULE_TYPES, ruleTypeLabel, parseRuleLine, buildRuleLine, looksLikeFullRule, normalizeFullRule, loadPolicyNames, dropdownHtml, isPolicyOnlyType, stripRuleComment,
 } from './rule-library/rule-form.js';
 import { loadRuleTargets, saveToMyRules, myRulesScopeNote, noticeAfterApply } from './conn-rule.js';
-import { buildActiveRuleGroups, activeRulesErrorKind } from './rule-library/active-rules.js';
+import { buildActiveRuleGroups, activeRulesErrorKind, errorToText } from './rule-library/active-rules.js';
 
 /** Largest rule file the import accepts (matches the backend's MAX_RESPONSE_SIZE). */
 const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
@@ -54,7 +54,7 @@ let groups = [];
 
 /** @type {any[]} 实际为 RuleGroup[]（prism.listRules() 返回值），每个对象包含 group_id, label, enabled, immutable, rules: [{raw, index}] */
 let activeRules = [];
-/** @type {'stopped' | 'busy' | 'error' | null} Why the core's rules could not be read */
+/** @type {'stopped' | 'busy' | 'restart' | 'error' | null} Why the core's rules could not be read */
 let activeRulesError = null;
 let activeRulesErrorText = '';
 let refreshGeneration = 0;
@@ -161,7 +161,7 @@ async function refreshData(options) {
             const t = /** @type {Record<string, string>} */ (/** @type {any} */ (translations)[currentLang]);
             const loaded = /** @type {{ snapshot: any, error: unknown }} */ (results[2]);
             activeRulesError = loaded?.error ? activeRulesErrorKind(loaded.error) : null;
-            activeRulesErrorText = loaded?.error ? String(loaded.error) : '';
+            activeRulesErrorText = loaded?.error ? errorToText(loaded.error) : '';
             activeRules = loaded?.snapshot
                 ? buildActiveRuleGroups(loaded.snapshot, t.ruleLibraryRuntimeRules || 'Profile rules')
                 : [];
@@ -754,11 +754,12 @@ function renderActiveRules(container) {
         const msg = document.createElement('p');
         msg.className = 'text-[var(--text-muted)] text-sm';
         if (activeRulesError === 'stopped') msg.textContent = t.ruleLibraryActiveCoreStopped || 'Start the core to see the rules it is running.';
+        else if (activeRulesError === 'restart') msg.textContent = t.ruleLibraryActiveCoreRestart || 'Restart the core to confirm and view the active rules.';
         else if (activeRulesError === 'busy') msg.textContent = t.ruleLibraryActiveCoreBusy || 'The core is reloading. Try again in a moment.';
         else if (activeRulesError) msg.textContent = `${t.ruleLibraryActiveLoadFailed || 'Couldn’t read the core’s rules:'} ${activeRulesErrorText}`;
         else msg.textContent = t.ruleLibraryActiveNone || 'The core is running no rules.';
         empty.appendChild(msg);
-        if (activeRulesError) {
+        if (activeRulesError && activeRulesError !== 'restart') {
             const retry = document.createElement('button');
             retry.type = 'button';
             retry.id = 'arl-retry';
@@ -816,7 +817,9 @@ function renderActiveRules(container) {
             if (item.kind === 'group-header') {
                 const { group, ruleCount, isCollapsed } = item;
                 const groupId = group.group_id || group.id || '';
-                const label = group.label || groupId || '';
+                const label = group.source === 'runtime'
+                    ? (t.ruleLibraryRuntimeRules || 'Profile rules')
+                    : (group.label || groupId || '');
                 const enabled = group.enabled !== false;
                 const badgeColor = getGroupBadgeColor(label);
 
@@ -860,8 +863,9 @@ function renderActiveRules(container) {
                 if (parts.length < 2) return;
 
                 const type = parts[0];
-                const value = parts[1];
-                const policy = parts[2] || 'Proxy';
+                const isPolicyOnly = parts.length === 2 && type.toUpperCase() === 'MATCH';
+                const value = isPolicyOnly ? '' : parts[1];
+                const policy = (isPolicyOnly ? parts[1] : parts[2]) || 'Proxy';
 
                 const el = document.createElement('div');
                 el.setAttribute('data-line-idx', String(idx));

@@ -81,9 +81,30 @@ export function exitIpSummary(info, lang = currentLang) {
  */
 export function shortIp(ip) {
     if (!ip.includes(':') || ip.length <= 19) return ip;
-    const parts = ip.split(':').filter(Boolean);
-    if (parts.length < 4) return ip;
-    return `${parts[0]}:${parts[1]}:…:${parts[parts.length - 1]}`;
+    const rawParts = ip.split(':');
+    const tail = rawParts.at(-1);
+    if (!tail) return ip;
+    // Preserve any compressed zero group (`::`) in the prefix rather than
+    // dropping empty segments, so e.g. `2602::30:...` stays `2602::30:…:2a7`
+    // instead of shifting `30` into the second group.
+    if (ip.includes('::')) {
+        const [left, right] = ip.split('::');
+        const leftGroups = left ? left.split(':').filter(Boolean) : [];
+        const rightGroups = right ? right.split(':').filter(Boolean) : [];
+        if (leftGroups.length + rightGroups.length < 4) return ip;
+        if (leftGroups.length >= 2) {
+            return `${leftGroups[0]}:${leftGroups[1]}:…:${tail}`;
+        }
+        if (leftGroups.length === 1 && rightGroups.length >= 2) {
+            return `${leftGroups[0]}::${rightGroups[0]}:…:${tail}`;
+        }
+        if (leftGroups.length === 0 && rightGroups.length >= 2) {
+            return `::${rightGroups[0]}:…:${tail}`;
+        }
+        return ip;
+    }
+    if (rawParts.length < 4) return ip;
+    return `${rawParts[0]}:${rawParts[1]}:…:${tail}`;
 }
 
 /** @param {ExitIpInfo} info @param {string} lang */

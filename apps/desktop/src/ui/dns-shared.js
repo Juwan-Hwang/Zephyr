@@ -287,9 +287,10 @@ export function createDnsReapply({ isSaved, apply, persist, setChecked, confirme
             // reload nobody asked for (the network coordinator's) cancelling
             // the restart recovery's restore was reported as a failed recovery.
             /** @type {Promise<boolean>} */
-            const outcome = own.then((ok) => {
+            const outcome = own.then(async (ok) => {
                 if (ok !== false || gen !== generation || restoreGen === restoreGeneration) return ok;
-                return started < restoresStarted && newestRestore ? newestRestore : false;
+                if (started < restoresStarted && newestRestore !== null) return await newestRestore;
+                return false;
             });
             newestRestore = outcome;
             return outcome;

@@ -57,7 +57,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sys_proxy::{
     clear_sys_proxy, disable_sysproxy, enable_sysproxy, get_sys_proxy, has_sysproxy_ownership,
-    restore_sys_proxy,
+    is_sysproxy_owned_active, restore_sys_proxy,
 };
 use tauri::Manager as _;
 #[cfg(desktop)]
@@ -2446,6 +2446,7 @@ pub fn run() {
             disable_sysproxy,
             get_sys_proxy,
             has_sysproxy_ownership,
+            is_sysproxy_owned_active,
             restore_sys_proxy,
             get_settings,
             save_settings,

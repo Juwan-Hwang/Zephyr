@@ -86,7 +86,15 @@ describe('edit subscription: allow local network addresses (#284)', () => {
             expect(label?.textContent).toBe('允许本地网络地址');
             expect(hint?.textContent).toBe('如果此订阅总是更新失败，可以尝试打开。');
             expect(toggle.getAttribute('aria-labelledby')).toBe('edit-private-network-label');
-            expect(toggle.getAttribute('aria-describedby')).toBe('edit-private-network-hint');
+            expect(toggle.getAttribute('aria-describedby')).toBe('edit-private-network-hint edit-private-network-warning');
+            // The risk note shows only while the switch is on.
+            const warning = /** @type {HTMLElement} */ (modal.querySelector('#edit-private-network-warning'));
+            expect(warning.hidden).toBe(true);
+            expect(warning.textContent).toContain('仅对信任的订阅打开');
+            toggle.click();
+            expect(warning.hidden).toBe(false);
+            toggle.click();
+            expect(warning.hidden).toBe(true);
             // It sits in the field list, after the auto-update choice.
             const fields = /** @type {HTMLElement} */ (modal.querySelector('.space-y-4'));
             expect(fields.lastElementChild?.classList.contains('edit-switch-row')).toBe(true);

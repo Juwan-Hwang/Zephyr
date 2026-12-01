@@ -71,6 +71,7 @@ describe('update dialog', () => {
         openUpdateDialog();
         await flush();
         expect(phase()).toBe('latest');
+        expect(document.querySelector('.upd-sub')?.textContent).toContain('Flatpak');
     });
 
     it('says up to date when nothing is newer', async () => {

@@ -32,7 +32,7 @@ const RELEASES_URL = 'https://github.com/Juwan-Hwang/Zephyr/releases/latest';
  * @typedef {'idle'|'checking'|'latest'|'available'|'installing'|'done'|'check-failed'|'install-failed'} UpdatePhase
  * @typedef {{
  *   phase: UpdatePhase,
- *   app: string, core: string, portable: boolean,
+ *   app: string, core: string, portable: boolean, flatpak: boolean,
  *   coreLatest: { version: string, url: string } | null,
  *   clientLatest: { version: string, notes: string } | null,
  *   target: 'core'|'client'|null, coreDone: boolean, clientCurrent: boolean,
@@ -45,7 +45,7 @@ const RELEASES_URL = 'https://github.com/Juwan-Hwang/Zephyr/releases/latest';
 /** @returns {UpdateState} */
 function freshState() {
     return {
-        phase: 'idle', app: '', core: '', portable: false,
+        phase: 'idle', app: '', core: '', portable: false, flatpak: false,
         coreLatest: null, clientLatest: null, target: null, coreDone: false, clientCurrent: false,
         clientVariant: null,
         progress: 0, stage: '', error: '', warning: '', checkError: '',
@@ -199,6 +199,7 @@ async function runCheck() {
     // client lookup there, so only the core counts and this dialog stays the
     // way to update the core by hand.
     const flatpak = settledValue(flatpakRes) === true;
+    state.flatpak = flatpak;
     /** @type {any} */
     const core = settledValue(coreRes);
     /** @type {any} */
@@ -657,7 +658,16 @@ function bodyHTML() {
         case 'checking':
             return statusHead('muted', ICONS.spinner, t('updChecking', 'Checking for updates…'));
         case 'latest':
-            return statusHead('success', ICONS.check, t('updUpToDate', 'You’re up to date'), t('updUpToDateDesc', 'Zephyr and its core are on the latest versions.'))
+            return statusHead(
+                'success',
+                ICONS.check,
+                state.flatpak
+                    ? t('updCoreUpToDate', 'Core is up to date')
+                    : t('updUpToDate', 'You’re up to date'),
+                state.flatpak
+                    ? t('updCoreUpToDateFlatpakDesc', 'The core is on the latest version. Update Zephyr itself through Flatpak.')
+                    : t('updUpToDateDesc', 'Zephyr and its core are on the latest versions.'),
+            )
                 + versionRows();
         case 'available':
             return availableBody();

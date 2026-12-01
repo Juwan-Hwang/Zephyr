@@ -10,7 +10,7 @@
 
 import { getConnections, getProxiesMerged } from '../api.js';
 import { getProxiesCached, proxiesCacheRevision } from './cache.js';
-import { isRealOutboundNode, isNonProxyExit, observationMatchesSelection } from './proxy-groups.js';
+import { isRealOutboundNode, isNonProxyExit, isWritableGroupType, observationMatchesSelection } from './proxy-groups.js';
 import { exitIpFor, exitIpLookupGeneration, invalidateExitIpNode, onExitIpRefreshed, retryFailedExitIp } from './exit-ip.js';
 import { isSpeedTestBusy, onSpeedTestChange } from './speed-test.js';
 import { exitIpSummary, openNodeDetails, closeNodeDetails, adoptNodeDetails, dropOrphanedNodeDetails } from './node-details.js';
@@ -153,7 +153,7 @@ export function altsGroup(proxies, group) {
         const next = proxies?.[name]?.now;
         const p = next ? proxies?.[next] : null;
         if (!p || !Array.isArray(p.all) || seen.has(next)) return name;
-        if (String(p.type || '').toLowerCase() !== 'selector') return name;
+        if (!isWritableGroupType(p.type)) return name;
         seen.add(next);
         name = next;
     }

@@ -198,13 +198,11 @@ export function restoreSysProxy() {
  */
 export function reapplySysProxyBypass() {
     return _enqueueSysProxy(async () => {
-        // Only a proxy Zephyr turned on: re-enabling another program's
-        // would point it at Zephyr's port.
-        const [active, owned] = await Promise.all([
-            invoke(COMMANDS.GET_SYS_PROXY),
-            invoke(COMMANDS.HAS_SYSPROXY_OWNERSHIP),
-        ]);
-        if (!active || !owned) return false;
+        // Only a proxy Zephyr turned on AND that still points at Zephyr's own
+        // recorded endpoint: re-enabling another program's would point it at
+        // Zephyr's port even when a stale ownership marker remains.
+        const ownedActive = await invoke(COMMANDS.IS_SYSPROXY_OWNED_ACTIVE);
+        if (!ownedActive) return false;
         await _doSetSysProxyEnabled(true);
         return true;
     });
