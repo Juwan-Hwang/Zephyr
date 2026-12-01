@@ -11,7 +11,7 @@ import { translations, currentLang, t } from '../i18n.js';
 import { updateTrayStatus } from './tray.js';
 import { appStore } from './state.js';
 import { COMMANDS } from '@zephyr/shared';
-import { currentBypassString } from './sysproxy-bypass.js';
+import { currentBypassString, strictBypassString } from './sysproxy-bypass.js';
 
 export async function updateSysProxyUI() {
     const statusText = document.getElementById('proxy-status-text');
@@ -110,9 +110,18 @@ export function toggleSysProxy() {
     });
 }
 
-/** @param {boolean} enabled */
-async function _doSetSysProxyEnabled(enabled) {
+/**
+ * @param {boolean} enabled
+ * @param {{ strictBypass?: boolean }} [options]
+ */
+async function _doSetSysProxyEnabled(enabled, { strictBypass = false } = {}) {
     if (enabled) {
+        // Resolve the bypass list before reading the port so no await sits
+        // between reading the active HTTP port and sending ENABLE_SYSPROXY.
+        // Re-applying a saved bypass list requires a strict read so an
+        // unreadable settings file never silently overwrites the OS with
+        // built-in defaults; ordinary enabling keeps the null fallback.
+        const bypass = strictBypass ? await strictBypassString() : await currentBypassString();
         /** @type {Record<string, any>} */
         const currentConfig = await getConfig();
         // Only `mixed-port` / `port`: the system HTTP and HTTPS settings need an
@@ -130,9 +139,7 @@ async function _doSetSysProxyEnabled(enabled) {
         }
         await invoke(COMMANDS.ENABLE_SYSPROXY, {
             server: `127.0.0.1:${currentPort}`,
-            // The hosts the user chose to skip (null: settings unreadable,
-            // the backend's default list applies).
-            bypass: await currentBypassString(),
+            bypass,
         });
     } else {
         await invoke(COMMANDS.DISABLE_SYSPROXY);
@@ -172,6 +179,9 @@ export function restoreSysProxy() {
         // (a profile edited on disk before an administrator relaunch or a
         // restart) can listen elsewhere. A core with no HTTP listener gets no
         // system proxy, the same rule enabling it follows.
+        // Resolve the bypass list before reading the port so no await sits
+        // between reading the port and sending RESTORE_SYS_PROXY.
+        const bypass = await currentBypassString();
         /** @type {Record<string, any>} */
         const currentConfig = await getConfig();
         const currentPort = currentConfig?.['mixed-port'] || currentConfig?.port;
@@ -181,7 +191,7 @@ export function restoreSysProxy() {
         }
         await invoke(COMMANDS.RESTORE_SYS_PROXY, {
             server: `127.0.0.1:${currentPort}`,
-            bypass: await currentBypassString(),
+            bypass,
         });
         appStore.set('isSysProxyEnabled', true);
         await updateSysProxyUI();
@@ -198,14 +208,12 @@ export function restoreSysProxy() {
  */
 export function reapplySysProxyBypass() {
     return _enqueueSysProxy(async () => {
-        // Only a proxy Zephyr turned on: re-enabling another program's
-        // would point it at Zephyr's port.
-        const [active, owned] = await Promise.all([
-            invoke(COMMANDS.GET_SYS_PROXY),
-            invoke(COMMANDS.HAS_SYSPROXY_OWNERSHIP),
-        ]);
-        if (!active || !owned) return false;
-        await _doSetSysProxyEnabled(true);
+        // Only a proxy Zephyr turned on AND that still points at Zephyr's own
+        // recorded endpoint: re-enabling another program's would point it at
+        // Zephyr's port even when a stale ownership marker remains.
+        const ownedActive = await invoke(COMMANDS.IS_SYSPROXY_OWNED_ACTIVE);
+        if (!ownedActive) return false;
+        await _doSetSysProxyEnabled(true, { strictBypass: true });
         return true;
     });
 }

@@ -18,9 +18,13 @@ vi.mock('@zephyr/shared', () => ({
         GET_SYS_PROXY: 'get_sys_proxy',
         ENABLE_SYSPROXY: 'enable_sysproxy',
         HAS_SYSPROXY_OWNERSHIP: 'has_sysproxy_ownership',
+        IS_SYSPROXY_OWNED_ACTIVE: 'is_sysproxy_owned_active',
     },
 }));
-const bypass = { currentBypassString: vi.fn(async () => 'localhost,10.0.0.0/8') };
+const bypass = {
+    currentBypassString: vi.fn(async () => 'localhost,10.0.0.0/8'),
+    strictBypassString: vi.fn(async () => 'localhost,10.0.0.0/8'),
+};
 vi.mock('./sysproxy-bypass.js', () => bypass);
 
 const { restoreSysProxy, setSysProxyEnabled, reapplySysProxyBypass } = await import('./sysproxy.js');
@@ -62,6 +66,7 @@ describe('system proxy bypass list', () => {
         api.invoke.mockImplementation(async () => false);
         api.getConfig.mockResolvedValue({ 'mixed-port': 7890 });
         bypass.currentBypassString.mockResolvedValue('localhost,10.0.0.0/8');
+        bypass.strictBypassString.mockResolvedValue('localhost,10.0.0.0/8');
     });
 
     it('enabling passes the saved bypass list', async () => {
@@ -76,20 +81,35 @@ describe('system proxy bypass list', () => {
     });
 
     it('re-applies a proxy Zephyr has on', async () => {
-        api.invoke.mockImplementation(async (cmd) => cmd === 'get_sys_proxy' || cmd === 'has_sysproxy_ownership');
+        api.invoke.mockImplementation(async (cmd) => cmd === 'is_sysproxy_owned_active');
         await expect(reapplySysProxyBypass()).resolves.toBe(true);
         expect(enableCalls()).toEqual([['enable_sysproxy', { server: '127.0.0.1:7890', bypass: 'localhost,10.0.0.0/8' }]]);
     });
 
-    it('leaves a proxy that is off alone', async () => {
-        api.invoke.mockImplementation(async (cmd) => cmd === 'has_sysproxy_ownership');
-        await expect(reapplySysProxyBypass()).resolves.toBe(false);
+    it('rejects re-apply when bypass settings cannot be read instead of falling back to defaults', async () => {
+        api.invoke.mockImplementation(async (cmd) => cmd === 'is_sysproxy_owned_active');
+        bypass.strictBypassString.mockRejectedValueOnce(new Error('settings unreadable'));
+        await expect(reapplySysProxyBypass()).rejects.toThrow('settings unreadable');
         expect(enableCalls()).toEqual([]);
     });
 
-    it("leaves another program's proxy alone", async () => {
-        api.invoke.mockImplementation(async (cmd) => cmd === 'get_sys_proxy');
+    it('leaves a proxy that is off alone', async () => {
+        api.invoke.mockImplementation(async (cmd) => {
+            if (cmd === 'is_sysproxy_owned_active' || cmd === 'get_sys_proxy') return false;
+            return cmd === 'has_sysproxy_ownership';
+        });
         await expect(reapplySysProxyBypass()).resolves.toBe(false);
+        expect(api.invoke).toHaveBeenCalledWith('is_sysproxy_owned_active');
+        expect(enableCalls()).toEqual([]);
+    });
+
+    it("leaves the system proxy alone when backend ownership check rejects another program's proxy", async () => {
+        api.invoke.mockImplementation(async (cmd) => {
+            if (cmd === 'is_sysproxy_owned_active') return false;
+            return cmd === 'get_sys_proxy' || cmd === 'has_sysproxy_ownership';
+        });
+        await expect(reapplySysProxyBypass()).resolves.toBe(false);
+        expect(api.invoke).toHaveBeenCalledWith('is_sysproxy_owned_active');
         expect(enableCalls()).toEqual([]);
     });
 });

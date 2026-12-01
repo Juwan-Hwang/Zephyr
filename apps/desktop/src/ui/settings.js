@@ -2903,12 +2903,6 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                         afterSpeedSettingsReset(speedResetToken);
                     });
                     appSettingsSaved = true;
-                    // The bypass list went back to the default: show it, and
-                    // hand it to a system proxy Zephyr has on.
-                    void bypassSetting.refresh();
-                    reapplySysProxyBypass().catch((e) =>
-                        settingsLogger.warn('Failed to apply the reset system proxy bypass list', e)
-                    );
                     // The switches' preferences are cleared: a core started from
                     // now on runs what the profile holds, the defaults once the
                     // reset wrote them there, else a value not known here.
@@ -2929,6 +2923,16 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     // The atomic patch also updates the running log writers.
                 })));
                 invalidateSettingsCache();
+                if (appSettingsSaved) {
+                    // The bypass list went back to the default: show it, and
+                    // hand it to a system proxy Zephyr has on; surface any
+                    // re-apply failure in the reset summary without failing
+                    // the already-committed settings write.
+                    void bypassSetting.refresh();
+                    await trackResult('sysProxyBypass', async () => {
+                        await reapplySysProxyBypass();
+                    });
+                }
                 // Runs after the snapshot above is saved: a TUN-off restart
                 // rebuilds run_config.yaml from settings.json, so it must see
                 // the reset ports/IPv6/LAN preferences, not the old ones.

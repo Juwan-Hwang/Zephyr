@@ -59,6 +59,7 @@ export const SYS_PROXY = Object.freeze({
     DISABLE_SYSPROXY: "disable_sysproxy",
     GET_SYS_PROXY: "get_sys_proxy",
     HAS_SYSPROXY_OWNERSHIP: "has_sysproxy_ownership",
+    IS_SYSPROXY_OWNED_ACTIVE: "is_sysproxy_owned_active",
     RESTORE_SYS_PROXY: "restore_sys_proxy",
 });
 
