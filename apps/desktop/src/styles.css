@@ -3396,6 +3396,8 @@ button[data-home-mode] {
 .edit-url-current button#edit-url-change.btn-ghost:hover { background: color-mix(in srgb, var(--color-accent) 10%, transparent); }
 .edit-field-hint { font-size: 11px; line-height: 16px; color: var(--text-tertiary); margin: 0; }
 .edit-field-hint.hidden { display: none; }
+/* Edit subscription: "Allow local network addresses" switch row (#284), set off from the fields above. */
+.edit-switch-row { padding-top: 14px; border-top: 1px solid var(--zephyr-border-subtle); }
 .edit-select-tall { min-height: 42px; padding-inline: 1rem; border-radius: var(--zephyr-radius-md); }
 
 /* Subscription cards: name 13px, "in use" pill, full-strength action icons. */

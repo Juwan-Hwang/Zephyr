@@ -87,6 +87,9 @@ pub struct ConfigInfo {
     /// Per-subscription User-Agent override (exposed to frontend for the edit panel).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
+    /// Per-subscription "allow local network addresses" switch (#284), shown in
+    /// the edit panel.
+    pub allow_private_network: bool,
 }
 
 /// The protocol a managed proxy listener speaks.
@@ -398,7 +401,8 @@ pub mod tun_manager;
 pub use config_manager::{
     delete_config, export_logs, list_configs, open_config_folder, open_log_folder,
     profile_file_is_absent, read_config_file, rename_config, update_config_url,
-    update_subscription_interval, update_subscription_ua, write_config_file,
+    update_subscription_interval, update_subscription_private_network, update_subscription_ua,
+    write_config_file,
 };
 pub use core_log::read_core_log;
 pub use core_process::{

@@ -73,7 +73,7 @@ fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
         if name == "run_config.yaml" {
             continue;
         }
-        let (url, sub_info, last_updated, auto_update_interval, user_agent) =
+        let (url, sub_info, last_updated, auto_update_interval, user_agent, allow_private_network) =
             if let Some(meta) = metadata_for_config(&metadata, &paths.profiles_dir, name) {
                 (
                     meta.url.clone(),
@@ -81,11 +81,12 @@ fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
                     meta.last_updated,
                     meta.auto_update_interval,
                     meta.user_agent.clone(),
+                    meta.allow_private_network,
                 )
             } else {
                 // Fallback to reading old comments
                 let (url, sub_info) = legacy_header_info(&path);
-                (url, sub_info, None, None, None)
+                (url, sub_info, None, None, None, false)
             };
 
         let url_display = url.as_ref().map(|u| mask_url(u));
@@ -98,6 +99,7 @@ fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
             last_updated,
             auto_update_interval,
             user_agent,
+            allow_private_network,
         });
     }
     configs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -344,6 +346,40 @@ pub async fn update_subscription_ua(
             ..Default::default()
         });
     entry.user_agent.clone_from(&normalized);
+    save_metadata(&paths, &metadata)?;
+
+    Ok(())
+}
+
+/// Turn the per-subscription "allow local network addresses" switch (#284) on
+/// or off. When on, this subscription's own host may resolve to a private/LAN
+/// address on download and update; every other host (redirect targets
+/// included) keeps the full SSRF checks.
+#[tauri::command]
+pub async fn update_subscription_private_network(
+    app: AppHandle,
+    name: String,
+    allow: bool,
+) -> Result<(), String> {
+    let (paths, safe_name) = validate_config_for_update(&app, &name)?;
+    let fallback_url = get_config_url(&app, &safe_name).ok();
+
+    let _guard = lock_metadata();
+    let mut metadata = load_metadata(&paths);
+    // Same entry lookup as `update_subscription_ua`: update the record the
+    // file is already stored under rather than adding a second spelling.
+    let entry_key =
+        super::crypto::metadata_key_for_config(&metadata, &paths.profiles_dir, &safe_name)
+            .map(str::to_owned)
+            .unwrap_or_else(|| safe_name.clone());
+    let entry = metadata
+        .configs
+        .entry(entry_key)
+        .or_insert_with(|| ConfigMetadata {
+            url: fallback_url,
+            ..Default::default()
+        });
+    entry.allow_private_network = allow;
     save_metadata(&paths, &metadata)?;
 
     Ok(())

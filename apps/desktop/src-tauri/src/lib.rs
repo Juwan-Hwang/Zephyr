@@ -44,7 +44,8 @@ use core_manager::{
     is_machine_key_persisted, kill_all_mihomo_as_root_cmd, list_configs, open_config_folder,
     open_log_folder, read_config_file, record_tun_enabled, rename_config, restart_core_as_root_cmd,
     set_tun_enabled, start_core, stop_core, update_config_url, update_subscription_interval,
-    update_subscription_ua, write_config_file, CoreData, MihomoState,
+    update_subscription_private_network, update_subscription_ua, write_config_file, CoreData,
+    MihomoState,
 };
 use global_shortcut::ShortcutRegistry;
 use serde::{Deserialize, Serialize};
@@ -2432,6 +2433,7 @@ pub fn run() {
             update_config_url,
             update_subscription_interval,
             update_subscription_ua,
+            update_subscription_private_network,
             download_sub,
             download_sub_batch,
             delete_config,
