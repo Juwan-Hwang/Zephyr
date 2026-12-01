@@ -488,6 +488,9 @@ export const appStore = createStore('zephyr.app', {
         // every operation that checks it (switchConfig, TUN toggle, mode
         // selector, etc.).
         'isNetworkUpdating', 'isTestingLatency', 'latencyTestStartTime', 'noSubscription',
+        // Backend-owned opt-in (off by default); keep transient so a stale
+        // localStorage value cannot expose download tests before settings load.
+        'speedTestEnabled',
     ],
 });
 

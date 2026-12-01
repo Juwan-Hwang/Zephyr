@@ -481,16 +481,15 @@ html.dark {
   --dialog-shadow-color: rgba(0, 0, 0, 0.55);
 }
 
-/* Clip the root element to the window's overlay radius, preventing
-   WebView2's rectangular dark edge from showing at the corners.
-   Reset to 0 when the window is maximized to avoid rounding the
-   OS rectangular frame. */
-html {
-  clip-path: inset(0 round var(--zephyr-radius-window-clip, 24px));
-}
+/* Clip the visible body to the window's overlay radius, preventing
+   WebView2's rectangular dark edge from showing at the corners while keeping
+   <html>'s transparent corner resize hot zones (.window-resize-corner) outside
+   the clip so their full 12 × 12 grab area remains hit-testable.
+   Reset to 0 when the window is maximized to avoid rounding the OS frame. */
 html.is-maximized {
   --zephyr-radius-window-clip: 0px;
-
+}
+html.is-maximized body {
   clip-path: none;
 }
 
@@ -3398,6 +3397,9 @@ button[data-home-mode] {
 .edit-field-hint.hidden { display: none; }
 /* Edit subscription: "Allow local network addresses" switch row (#284), set off from the fields above. */
 .edit-switch-row { padding-top: 14px; border-top: 1px solid var(--zephyr-border-subtle); }
+/* Risk note under the "allow local network addresses" switch (#284), shown while it is on. */
+.private-network-warning { margin-top: 8px; font-size: 11px; line-height: 1.5; color: var(--zephyr-color-warning); }
+.private-network-warning[hidden] { display: none; }
 .edit-select-tall { min-height: 42px; padding-inline: 1rem; border-radius: var(--zephyr-radius-md); }
 
 /* Subscription cards: name 13px, "in use" pill, full-strength action icons. */

@@ -256,11 +256,13 @@ describe('proxy configuration readiness', () => {
             expect(values.get('currentSortMode')).toBe('speed');
 
             values.set('speedTestEnabled', true);
+            sortBySpeed.mockImplementationOnce((names) => names.reverse());
             await renderProxies();
             expect(document.getElementById('speed-test-btn').classList.contains('hidden')).toBe(false);
             expect(document.querySelectorAll('#proxies-list .node-speed-btn')).toHaveLength(2);
             expect(document.querySelector('#proxies-list .proxy-speed')).not.toBeNull();
             expect(sortBySpeed).toHaveBeenCalled();
+            expect([...document.querySelectorAll('#proxies-list [data-name]')].map((el) => el.dataset.name)).toEqual(['A', 'Z']);
         } finally {
             speedOf.mockImplementation(() => null);
             stopProviderPoll();
