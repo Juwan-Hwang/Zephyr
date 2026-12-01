@@ -66,7 +66,24 @@ export function exitIpSummary(info, lang = currentLang) {
     const english = info.country ? countryLabel({ ...info, country_name: '' }, 'en') : '';
     const city = info.city && ![info.country_name, info.country, country, english].some(same) ? info.city : '';
     const place = [city, country].filter(Boolean).join(', ');
-    return { ip: `IP ${info.ip}`, place, title: info.isp || '' };
+    const ip = String(info.ip ?? '');
+    const short = shortIp(ip);
+    // An abbreviated address keeps its whole form in the tooltip.
+    const title = [info.isp || '', short !== ip ? ip : ''].filter(Boolean).join('\n');
+    return { ip: `IP ${short}`, place, title };
+}
+
+/**
+ * An IPv6 address short enough for the node line ("2602:feda:…:2a7"); the
+ * full one would push the location out. IPv4 and short IPv6 stay as they are.
+ * @param {string} ip
+ * @returns {string}
+ */
+export function shortIp(ip) {
+    if (!ip.includes(':') || ip.length <= 19) return ip;
+    const parts = ip.split(':').filter(Boolean);
+    if (parts.length < 4) return ip;
+    return `${parts[0]}:${parts[1]}:…:${parts[parts.length - 1]}`;
 }
 
 /** @param {ExitIpInfo} info @param {string} lang */

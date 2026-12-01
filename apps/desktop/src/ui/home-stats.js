@@ -138,6 +138,28 @@ export function lastDelay(proxy) {
 }
 
 /**
+ * The group whose members the lower-latency list should come from: follow the
+ * selection down through nested Selector groups (Proxy → 手动选择 → node), so a
+ * top group that only lists other groups still offers the nodes beside the
+ * current one. Stops at an automatic group (URLTest / Fallback / LoadBalance),
+ * whose choice cannot be switched by hand.
+ * @param {Record<string, any>} proxies @param {string} group
+ * @returns {string}
+ */
+export function altsGroup(proxies, group) {
+    let name = group;
+    const seen = new Set([name]);
+    for (;;) {
+        const next = proxies?.[name]?.now;
+        const p = next ? proxies?.[next] : null;
+        if (!p || !Array.isArray(p.all) || seen.has(next)) return name;
+        if (String(p.type || '').toLowerCase() !== 'selector') return name;
+        seen.add(next);
+        name = next;
+    }
+}
+
+/**
  * The nodes of `group` with a lower measured delay than `current` (any
  * measured one while `current` has none), fastest first.
  * Only direct members that are real nodes (not groups, DIRECT or REJECT).
@@ -300,7 +322,7 @@ function forgetExitIp() {
     exitIpDisplayStale = false;
 }
 
-/** @type {{ key: string, group: string, leaf: string, nodeId?: string|null, delay: number | null, alts: Array<{ name: string, delay: number }> } | null} */
+/** @type {{ key: string, group: string, altGroup?: string, leaf: string, nodeId?: string|null, delay: number | null, alts: Array<{ name: string, delay: number }> } | null} */
 let nodeState = null;
 
 /** The group whose node the home bar shows. */
@@ -466,7 +488,8 @@ function paintAlts(stopped, state) {
     const alts = state?.alts || [];
     wrap.classList.toggle('hidden', alts.length === 0);
     wrap.classList.toggle('is-disabled', stopped);
-    const key = JSON.stringify([stopped, state?.group || '', alts.map((alt) => alt.name)]);
+    const altGroup = state?.altGroup || state?.group || '';
+    const key = JSON.stringify([stopped, altGroup, alts.map((alt) => alt.name)]);
     if (list.dataset.key === key) {
         // Same buttons: only the language may have changed, so keep focus.
         list.querySelectorAll('button.home-alt').forEach((b, i) => {
@@ -489,7 +512,7 @@ function paintAlts(stopped, state) {
         btn.dataset.node = alt.name;
         // The group these came from: a click switches that one, even if
         // another group was picked since they were drawn.
-        if (state?.group) btn.dataset.group = state.group;
+        if (altGroup) btn.dataset.group = altGroup;
         btn.disabled = stopped;
         btn.title = t('homeSwitchTo', { name: alt.name });
         btn.setAttribute('aria-label', `${alt.name}, ${alt.delay} ms`);
@@ -611,13 +634,15 @@ async function pollNode(instance) {
         invalidateExitIpNode(leafName);
         forgetExitIp();
     }
+    const altGroup = group && proxies[group] ? altsGroup(proxies, group) : '';
     nodeState = {
         key: nodeKey,
         group: group && proxies[group] ? group : '',
+        altGroup,
         leaf: leafName,
         nodeId,
         delay: lastDelay(leaf),
-        alts: group ? lowerLatencyNodes(proxies, group, leaf.name || nodeName) : [],
+        alts: altGroup ? lowerLatencyNodes(proxies, altGroup, leaf.name || nodeName) : [],
     };
     paintNode();
     void refreshNodeExitIp(nodeState.leaf);

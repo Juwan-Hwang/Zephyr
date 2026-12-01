@@ -50,7 +50,7 @@ import { setSysProxyEnabled, refreshSysProxyStatus } from './sysproxy.js';
 import { syncNoSubscriptionState } from './no-subscription.js';
 import { createProcessIcon } from './process-icon.js';
 import { mirrorTunToggle } from './tun.js';
-import { lowerLatencyNodes, splitFlag, exitIpButton, exitIpKey, setExitIpButtonInfo } from './home-stats.js';
+import { lowerLatencyNodes, altsGroup, splitFlag, exitIpButton, exitIpKey, setExitIpButtonInfo } from './home-stats.js';
 import { exitIpFor, onExitIpRefreshed, retryFailedExitIp } from './exit-ip.js';
 import { exitIpSummary, closeNodeDetails, adoptNodeDetails, dropOrphanedNodeDetails } from './node-details.js';
 import { initHomeProfile } from './home-profile.js';
@@ -1183,7 +1183,10 @@ function renderNodeAlts(proxies, leaf) {
     const group = pickerIsCurrent() ? pickerGroupName : '';
     const effective = (latencyStatus === 'value' || latencyStatus === 'timeout') && $('dz-node-name')?.dataset.leaf === leaf
         ? { ...proxies, [leaf]: { ...proxies[leaf], history: [{ delay: latencyStatus === 'value' ? state.latency : 0 }] } } : proxies;
-    const alts = group ? lowerLatencyNodes(effective, group, leaf, CONSOLE_ALTS) : [];
+    // A top group that only lists other groups: offer the nodes of the
+    // Selector the current node actually sits in.
+    const altGroup = group ? altsGroup(effective, group) : '';
+    const alts = altGroup ? lowerLatencyNodes(effective, altGroup, leaf, CONSOLE_ALTS) : [];
     wrap.hidden = alts.length === 0;
     // A refresh must not take keyboard focus away from the row it rebuilds.
     const focused = /** @type {HTMLElement | null} */ (list.contains(document.activeElement) ? document.activeElement : null);
@@ -1195,7 +1198,7 @@ function renderNodeAlts(proxies, leaf) {
         btn.type = 'button';
         btn.className = 'dz-alt';
         btn.dataset.node = alt.name;
-        btn.dataset.group = group;
+        btn.dataset.group = altGroup;
         btn.title = t('homeSwitchTo', { name: alt.name });
         btn.setAttribute('aria-label', `${alt.name}, ${alt.delay} ms`);
         if (flag) {
@@ -1566,6 +1569,40 @@ function renderPicker() {
  * @param {number} i
  * @param {string} [drawnGroup] group whose rows supplied this click
  */
+/**
+ * Switch a nested Selector (the group the current node sits in, under the
+ * selected top group) to one of the lower-latency nodes the card offered.
+ * @param {string} group @param {string} name
+ */
+async function switchNestedAlt(group, name) {
+    if (appStore.get('isNetworkUpdating')) {
+        showNotification(t('consoleSubUpdateBusy'), 'info');
+        return;
+    }
+    const networkUnchanged = noNetworkChangeSince();
+    const generation = latencyGeneration;
+    try {
+        const { ok, reason, maybeApplied, prepared: profileAtClick = '' } = await switchProxyResult(group, name, {
+            prepare: profileForSwitch,
+            skipIfCurrent: true,
+            canSend: () => networkUnchanged() && generation === latencyGeneration,
+        });
+        invalidateProxiesCache();
+        if (ok) {
+            Bus.emit(Events.PROXY_SELECTED, { node: name, group });
+            if (profileAtClick) await saveProxySelection(profileAtClick, { node: name, group }).catch((e) => consoleLogger.debug('save selection failed', e));
+        } else if (reason === SWITCH_BUSY) {
+            showNotification(t('consoleSubUpdateBusy'), 'info');
+        } else {
+            notifySwitchFailed(reason, !!maybeApplied);
+        }
+    } catch (error) {
+        invalidateProxiesCache();
+        notifySwitchFailed(error);
+    }
+    void refreshNodeData();
+}
+
 async function selectPickerNode(i, drawnGroup = pickerGroupName) {
     const opening = pickerOpening;
     const closeOwnPicker = () => { if (opening === pickerOpening) setPicker(false); };
@@ -2813,8 +2850,14 @@ function _buildConsoleHome(container) {
     const altsList = $('dz-node-alts-list');
     if (altsList) on(altsList, 'click', (/** @type {Event} */ e) => {
         const btn = /** @type {HTMLElement | null} */ ((/** @type {HTMLElement} */ (e.target)).closest?.('.dz-alt'));
-        const idx = btn ? pickerNodes.findIndex((n) => n.name === btn.dataset.node) : -1;
-        if (idx >= 0) void selectPickerNode(idx, btn?.dataset.group || '');
+        if (!btn?.dataset.node) return;
+        // A node of a nested Selector is not a row of the picker: switch that group.
+        if (btn.dataset.group && btn.dataset.group !== pickerGroupName) {
+            void switchNestedAlt(btn.dataset.group, btn.dataset.node);
+            return;
+        }
+        const idx = pickerNodes.findIndex((n) => n.name === btn.dataset.node);
+        if (idx >= 0) void selectPickerNode(idx, btn.dataset.group || '');
     });
 
     // ── Profile menu in the subscription card ──

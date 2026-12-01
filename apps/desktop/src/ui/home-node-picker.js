@@ -135,7 +135,7 @@ function ownsDisplay(session) {
  * @param {string|null} [selectedGroup] selected group when the row was drawn
  * @param {string|undefined} [selectedMode] mode when the picker opened
  */
-async function handlePickerSwitch(trigger, mainGroup, name, skipIfCurrent, selectedGroup = appStore.get('uiGroupName') || null, selectedMode = appStore.get('currentOutboundMode')) {
+async function handlePickerSwitch(trigger, mainGroup, name, skipIfCurrent, selectedGroup = appStore.get('uiGroupName') || null, selectedMode = appStore.get('currentOutboundMode'), nested = false) {
     // A mode switch, TUN toggle or profile change may still carry the previous node over
     // when it finishes; a switch now would race it and could be undone.
     if (appStore.get('isNetworkUpdating')) {
@@ -193,7 +193,7 @@ async function handlePickerSwitch(trigger, mainGroup, name, skipIfCurrent, selec
             // this switch, or take it to the core that replaces this one.
             canSend: () => networkUnchanged() && appStore.get('currentOutboundMode') === modeAtClick
                 && (appStore.get('uiGroupName') || null) === selectedGroup
-                && (selectedGroup ? selectedGroup === targetGroup
+                && (selectedGroup ? (selectedGroup === targetGroup || nested)
                     : modeAtClick === 'global' ? targetGroup === 'GLOBAL'
                         : (appStore.get('uiPrimaryGroupName') || null) === primaryGroupAtClick
                             && (!primaryGroupAtClick || primaryGroupAtClick === targetGroup)),
@@ -400,7 +400,11 @@ export function switchNodeFromHome(name, fromGroup = '') {
     const group = /** @type {string} */ (fromGroup || appStore.get('uiGroupName')
         || (appStore.get('currentOutboundMode') === 'global' ? 'GLOBAL' : appStore.get('uiPrimaryGroupName')) || '');
     if (!trigger || !group || !name) return;
-    void handlePickerSwitch(trigger, group, name, true);
+    // A node of a Selector nested under the selected group (the home bar
+    // offers the nodes beside the current one, not the top group's sub-groups).
+    const selected = appStore.get('uiGroupName') || null;
+    const nested = !!fromGroup && !!selected && fromGroup !== selected;
+    void handlePickerSwitch(trigger, group, name, true, selected, appStore.get('currentOutboundMode'), nested);
 }
 
 const CHECK_PATH = 'M20 6 9 17l-5-5';

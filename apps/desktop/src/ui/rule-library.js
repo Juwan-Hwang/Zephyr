@@ -33,6 +33,7 @@ import {
     RULE_TYPES, ruleTypeLabel, parseRuleLine, buildRuleLine, looksLikeFullRule, normalizeFullRule, loadPolicyNames, dropdownHtml, isPolicyOnlyType, stripRuleComment,
 } from './rule-library/rule-form.js';
 import { loadRuleTargets, saveToMyRules, myRulesScopeNote, noticeAfterApply } from './conn-rule.js';
+import { buildActiveRuleGroups, activeRulesErrorKind } from './rule-library/active-rules.js';
 
 /** Largest rule file the import accepts (matches the backend's MAX_RESPONSE_SIZE). */
 const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
@@ -53,6 +54,9 @@ let groups = [];
 
 /** @type {any[]} 实际为 RuleGroup[]（prism.listRules() 返回值），每个对象包含 group_id, label, enabled, immutable, rules: [{raw, index}] */
 let activeRules = [];
+/** @type {'stopped' | 'busy' | 'error' | null} Why the core's rules could not be read */
+let activeRulesError = null;
+let activeRulesErrorText = '';
 let refreshGeneration = 0;
 let publishedGeneration = 0;
 let statusRequest = 0;
@@ -133,11 +137,16 @@ async function refreshData(options) {
         // Only fetch active rules when explicitly requested (e.g. user switches to active-rules tab)
         // to avoid slow listRules() blocking page entry
         if (loadActiveRules) {
+            // The tab shows what the core runs: read its /rules, not just the
+            // library's compile annotations (which leave out every profile rule).
             promises.push(
-                prism.listRules().catch((err) => {
-                    rulesLogger.warn('[RuleLibrary] prism.listRules() failed, active rules will be empty:', err);
-                    return [];
-                }),
+                prism.listRuleSnapshot().then(
+                    (snapshot) => ({ snapshot, error: null }),
+                    (err) => {
+                        rulesLogger.warn('[RuleLibrary] prism.listRuleSnapshot() failed:', err);
+                        return { snapshot: null, error: err };
+                    },
+                ),
             );
         }
         const results = await Promise.all(promises);
@@ -149,7 +158,13 @@ async function refreshData(options) {
         ownershipWarning = warning;
         groups = /** @type {typeof groups} */ ((results[1]?.groups) || []);
         if (loadActiveRules) {
-            activeRules = /** @type {typeof activeRules} */ (results[2] || []);
+            const t = /** @type {Record<string, string>} */ (/** @type {any} */ (translations)[currentLang]);
+            const loaded = /** @type {{ snapshot: any, error: unknown }} */ (results[2]);
+            activeRulesError = loaded?.error ? activeRulesErrorKind(loaded.error) : null;
+            activeRulesErrorText = loaded?.error ? String(loaded.error) : '';
+            activeRules = loaded?.snapshot
+                ? buildActiveRuleGroups(loaded.snapshot, t.ruleLibraryRuntimeRules || 'Profile rules')
+                : [];
         }
     } catch (err) {
         if (generation !== refreshGeneration) return false;
@@ -179,7 +194,9 @@ async function updateStatusBar(generation) {
         if (request !== statusRequest || generation !== publishedGeneration) return;
 
         if (statusEl) {
-            const state = engineStatus?.state || engineStatus?.status || 'idle';
+            // PrismStatus reports the last compile, not a state string.
+            const failed = engineStatus?.last_compile_time && engineStatus.last_compile_success === false;
+            const state = engineStatus?.state || engineStatus?.status || (failed ? 'error' : 'idle');
             const isError = state === 'error';
             const isCompiling = state === 'compiling';
             let dotColor;
@@ -731,9 +748,30 @@ function renderActiveRules(container) {
     });
 
     if (activeRules.length === 0) {
-        const empty = document.createElement('p');
-        empty.className = 'py-20 text-center text-[var(--text-muted)] text-sm';
-        empty.textContent = t.ruleLibraryActiveRulesDesc || 'Rules currently in effect';
+        const empty = document.createElement('div');
+        empty.id = 'arl-empty';
+        empty.className = 'py-20 flex flex-col items-center gap-3 text-center';
+        const msg = document.createElement('p');
+        msg.className = 'text-[var(--text-muted)] text-sm';
+        if (activeRulesError === 'stopped') msg.textContent = t.ruleLibraryActiveCoreStopped || 'Start the core to see the rules it is running.';
+        else if (activeRulesError === 'busy') msg.textContent = t.ruleLibraryActiveCoreBusy || 'The core is reloading. Try again in a moment.';
+        else if (activeRulesError) msg.textContent = `${t.ruleLibraryActiveLoadFailed || 'Couldn’t read the core’s rules:'} ${activeRulesErrorText}`;
+        else msg.textContent = t.ruleLibraryActiveNone || 'The core is running no rules.';
+        empty.appendChild(msg);
+        if (activeRulesError) {
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.id = 'arl-retry';
+            retry.className = 'btn-ghost';
+            retry.textContent = t.retry || 'Retry';
+            retry.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                retry.disabled = true;
+                await refreshData({ loadActiveRules: true });
+                render();
+            });
+            empty.appendChild(retry);
+        }
         ct.appendChild(empty);
         return;
     }

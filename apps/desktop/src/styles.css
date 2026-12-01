@@ -2225,6 +2225,13 @@ html:not(.dark) #mode-slider { background: #fff; }
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 45%);
 }
 html:not(.dark) .home-hero-chart { opacity: .6; }
+/* With nothing under it the body is the card's bottom too: round its lower
+   corners as well, so the chart's baseline stays inside the card's curve. */
+.home-hero-body:last-child,
+.home-hero-body:has(+ .home-empty-state:last-child) {
+  border-end-start-radius: inherit;
+  border-end-end-radius: inherit;
+}
 .home-hero-speeds {
   position: relative;
   display: flex;
@@ -2575,6 +2582,8 @@ button.home-alt:focus-visible { outline: 2px solid var(--accent-primary); outlin
 .home-ip-btn { pointer-events: auto; display: inline-flex; align-items: center; min-width: 0; max-width: 100%; margin: -2px -4px; padding: 2px 4px; border-radius: 6px; color: inherit; font: inherit; white-space: nowrap; overflow: hidden; cursor: pointer; }
 .home-ip-btn > span { flex-shrink: 0; }
 .home-ip-btn > .home-ip-place { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* A long address yields after the place does, never pushing the row out. */
+.home-ip-btn > .home-ip { flex-shrink: 0.2; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .home-ip-btn:hover, .home-ip-btn[aria-expanded="true"] { background: color-mix(in srgb, var(--text-primary) 8%, transparent); color: var(--text-primary); }
 .home-ip-btn:focus-visible, .home-current-hit:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
 .home-ip-btn:focus-visible { outline-offset: -2px; }
