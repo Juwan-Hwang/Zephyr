@@ -209,7 +209,7 @@ html.is-mac .rl-pill {
   padding-top: 3px;
   padding-bottom: 1px;
 }
-html.is-mac :is(#proxy-group-trigger, .home-tun-status, .seg-btn, .seg-tab, #rl-status, .conn-detail-closed-tag, .sub-in-use, .proxy-hidden-chip, .latency-result, .core-error-retry, .home-empty-btn, .row-action, .env-format-chip, .log-jump-latest) {
+html.is-mac :is(#proxy-group-trigger, .home-tun-status, .seg-btn, .seg-tab, #rl-status, .conn-detail-closed-tag, .sub-in-use, .proxy-hidden-chip, .latency-result, .core-error-retry, .home-empty-btn, .row-action, .update-source-pill, .env-format-chip, .log-jump-latest) {
   /* fixed-height flex capsules: 2px of extra top padding moves the centred
      content down exactly 1px */
   padding-top: 2px;
@@ -2832,6 +2832,26 @@ html:not(.dark) .btn-ghost.active { color: var(--accent-ink); }
 .row-action + .row-action { margin-inline-start: 0; }
 .flex > .row-action:not(:last-child) { margin-inline-end: 0; }
 .row-action svg { width: 14px; height: 14px; }
+/* Flatpak builds (#1449): where updates come from, in place of "Check for
+   Updates" — a quiet read-out, not an action. */
+.update-source-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--radius-full);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  background: var(--zephyr-bg-muted);
+  border: 1px solid var(--zephyr-border-subtle);
+}
+.update-source-pill[hidden], #check-update-btn[hidden] { display: none; }
+.update-source-pill svg { width: 12px; height: 12px; }
+/* A setting this build cannot use: kept in place, dimmed. */
+#row-client-update.is-disabled { opacity: .5; }
 
 /* Segmented tabs (logs, rule library): one 32px pill track, raised thumb —
    the same selected look as the settings segmented controls */

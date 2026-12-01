@@ -860,6 +860,8 @@ export const translations = {
         // Auto update & core/client distinction
         autoUpdateClient: "Check for app updates",
         autoUpdateClientDesc: "On startup",
+        autoUpdateClientFlatpakDesc: "Check for updates in your software center.",
+        updatedByFlathub: "Updated by Flathub",
 
         // Dual update notification
         coreUpdateAvailable: "Core update available",
@@ -2058,6 +2060,8 @@ export const translations = {
         // Auto update & core/client distinction
         autoUpdateClient: "自动检查应用更新",
         autoUpdateClientDesc: "启动时检查",
+        autoUpdateClientFlatpakDesc: "可以在软件中心检查更新。",
+        updatedByFlathub: "由 Flathub 更新",
 
         // Dual update notification
         coreUpdateAvailable: "内核有更新",
@@ -2473,6 +2477,8 @@ export const translations = {
         autoUpdate3d: "3 日ごと",
         autoUpdateClient: "クライアント更新を自動確認",
         autoUpdateClientDesc: "起動時に Zephyr クライアント更新を自動確認",
+        autoUpdateClientFlatpakDesc: "ソフトウェアセンターで更新を確認できます。",
+        updatedByFlathub: "Flathub で更新",
         autoUpdateDisabled: "無効",
         autoUpdateInterval: "自動更新",
         autostart: "ログイン時に起動",
@@ -3626,6 +3632,8 @@ export const translations = {
         autoUpdate3d: "3일마다",
         autoUpdateClient: "클라이언트 업데이트 자동 확인",
         autoUpdateClientDesc: "시작 시 Zephyr 클라이언트 업데이트 자동 확인",
+        autoUpdateClientFlatpakDesc: "소프트웨어 센터에서 업데이트를 확인할 수 있습니다.",
+        updatedByFlathub: "Flathub에서 업데이트",
         autoUpdateDisabled: "사용 안 함",
         autoUpdateInterval: "자동 업데이트",
         autostart: "로그인 시 시작",
@@ -5261,6 +5269,8 @@ export const translations = {
         clientNewVersionTag: "Последняя версия: {version}",
         autoUpdateClient: "Автопроверка обновлений клиента",
         autoUpdateClientDesc: "Автоматически проверять обновления клиента Zephyr при запуске",
+        autoUpdateClientFlatpakDesc: "Проверяйте обновления в центре приложений.",
+        updatedByFlathub: "Обновляется через Flathub",
         coreUpdateAvailable: "Доступно обновление ядра",
         bothUpdateAvailable: "Доступны обновления ядра и клиента",
         recommendFullVersion: "Рекомендуется установить полную версию",
@@ -6409,6 +6419,8 @@ export const translations = {
         clientNewVersionTag: "Última versión: {version}",
         autoUpdateClient: "Verificar actualizaciones del cliente",
         autoUpdateClientDesc: "Comprobar actualizaciones de Zephyr automáticamente al iniciar",
+        autoUpdateClientFlatpakDesc: "Busca actualizaciones en tu centro de software.",
+        updatedByFlathub: "Actualizado por Flathub",
         coreUpdateAvailable: "Actualización del núcleo disponible",
         bothUpdateAvailable: "Hay actualizaciones del núcleo y del cliente",
         recommendFullVersion: "Se recomienda instalar la versión completa",
@@ -7557,6 +7569,8 @@ export const translations = {
         clientNewVersionTag: "آخرین نسخه: {version}",
         autoUpdateClient: "بررسی خودکار به‌روزرسانی کلاینت",
         autoUpdateClientDesc: "بررسی خودکار به‌روزرسانی‌های Zephyr هنگام راه‌اندازی",
+        autoUpdateClientFlatpakDesc: "به‌روزرسانی‌ها را در مرکز نرم‌افزار بررسی کنید.",
+        updatedByFlathub: "به‌روزرسانی از طریق Flathub",
         coreUpdateAvailable: "به‌روزرسانی هسته موجود است",
         bothUpdateAvailable: "هم هسته و هم کلاینت به‌روزرسانی دارند",
         recommendFullVersion: "نصب نسخهٔ کامل توصیه می‌شود",
@@ -8705,6 +8719,8 @@ export const translations = {
         clientNewVersionTag: "Iň soňky wersiýa: {version}",
         autoUpdateClient: "Klient täzelenmelerini awtomatik barla",
         autoUpdateClientDesc: "Başlatylanda Zephyr klient täzelenmelerini awtomatik barla",
+        autoUpdateClientFlatpakDesc: "Täzelenmeleri programma merkezinde barlap bilersiňiz.",
+        updatedByFlathub: "Flathub arkaly täzelenýär",
         coreUpdateAvailable: "Öýük täzelenmesi bar",
         bothUpdateAvailable: "Öýük we klient täzelenmeleri bar",
         recommendFullVersion: "Doly wersiýany gurmak maslahat berilýär",
@@ -9370,6 +9386,8 @@ export const translations = {
         autoUpdate3d: "၃ ရက် တိုင်း",
         autoUpdateClient: "ကလိုင်း အပ်ဒိတ်များ အလိုအလျောက် စစ်ဆေးရန်",
         autoUpdateClientDesc: "စတင်သည့်အခါ Zephyr ကလိုင်း အပ်ဒိတ်များကို အလိုအလျောက် စစ်ဆေးရန်",
+        autoUpdateClientFlatpakDesc: "ဆော့ဖ်ဝဲစင်တာတွင် အပ်ဒိတ်များကို စစ်ဆေးနိုင်သည်။",
+        updatedByFlathub: "Flathub မှ အပ်ဒိတ်လုပ်သည်",
         autoUpdateDisabled: "ပိတ်ထားသည်",
         autoUpdateInterval: "အလိုအလျောက် အပ်ဒိတ်",
         autostart: "ဝင်သည့်အခါ စတင်ရန်",
@@ -11001,6 +11019,8 @@ export const translations = {
         clientNewVersionTag: "أحدث إصدار: {version}",
         autoUpdateClient: "فحص تحديثات العميل تلقائيًا",
         autoUpdateClientDesc: "فحص تحديثات Zephyr تلقائيًا عند التشغيل",
+        autoUpdateClientFlatpakDesc: "يمكنك التحقق من التحديثات في مركز البرامج.",
+        updatedByFlathub: "يتم التحديث عبر Flathub",
         coreUpdateAvailable: "يتوفر تحديث للنواة",
         bothUpdateAvailable: "تحديث متاح للنواة والعميل معًا",
         recommendFullVersion: "يُنصح بتثبيت النسخة الكاملة",
@@ -12149,6 +12169,8 @@ export const translations = {
         clientNewVersionTag: "تازہ ترین ورژن: {version}",
         autoUpdateClient: "کلائنٹ اپڈیٹس کا خودکار فحص",
         autoUpdateClientDesc: "شروع ہونے پر Zephyr اپڈیٹس کا خودکار فحص",
+        autoUpdateClientFlatpakDesc: "اپڈیٹس سافٹ ویئر سینٹر میں چیک کریں۔",
+        updatedByFlathub: "Flathub کے ذریعے اپڈیٹ",
         coreUpdateAvailable: "کور اپڈیٹ دستیاب ہے",
         bothUpdateAvailable: "کور اور کلائنٹ دونوں کے اپڈیٹس دستیاب ہیں",
         recommendFullVersion: "مکمل ورژن انسٹال کرنے کی سفارش ہے",
@@ -13332,6 +13354,8 @@ export const translations = {
         // Auto update & core/client distinction
         autoUpdateClient: "Kagua otomatiki masasisho ya mteja",
         autoUpdateClientDesc: "Kagua otomatiki masasisho ya mteja wa Zephyr unapoanza",
+        autoUpdateClientFlatpakDesc: "Kagua masasisho katika kituo cha programu.",
+        updatedByFlathub: "Inasasishwa na Flathub",
 
         // Dual update notification
         coreUpdateAvailable: "Sasisho la kiini limepatikana",
@@ -14530,6 +14554,8 @@ export const translations = {
         // Auto update & core/client distinction
         autoUpdateClient: "İstemci güncellemelerini otomatik kontrol et",
         autoUpdateClientDesc: "Başlangıçta Zephyr istemci güncellemelerini otomatik kontrol et",
+        autoUpdateClientFlatpakDesc: "Güncellemeleri yazılım merkezinden kontrol edebilirsiniz.",
+        updatedByFlathub: "Flathub tarafından güncellenir",
 
         // Dual update notification
         coreUpdateAvailable: "Çekirdek güncellemesi mevcut",
@@ -15728,6 +15754,8 @@ export const translations = {
         // Auto update & core/client distinction
         autoUpdateClient: "Tự động kiểm tra cập nhật ứng dụng",
         autoUpdateClientDesc: "Tự động kiểm tra cập nhật ứng dụng Zephyr khi khởi động",
+        autoUpdateClientFlatpakDesc: "Kiểm tra cập nhật trong trung tâm phần mềm.",
+        updatedByFlathub: "Cập nhật qua Flathub",
 
         // Dual update notification
         coreUpdateAvailable: "Có cập nhật lõi",

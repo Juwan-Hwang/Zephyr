@@ -2484,9 +2484,17 @@ async fn fetch_client_update_info(
     })
 }
 
+/// Why a Flatpak build refuses every client self-update step (#1449).
+const FLATPAK_SELF_UPDATE_DISABLED: &str =
+    "The Flatpak version is updated by Flatpak. Check for updates in your software center.";
+
 /// Check for the latest Zephyr client version.
 #[command]
 pub async fn get_latest_client_version(app: tauri::AppHandle) -> Result<ClientUpdateInfo, String> {
+    // A Flatpak build never updates itself, so it does not look either.
+    if crate::core_manager::core::core_process::is_flatpak() {
+        return Err(FLATPAK_SELF_UPDATE_DISABLED.to_owned());
+    }
     fetch_client_update_info(&app, None).await
 }
 
@@ -2508,6 +2516,10 @@ async fn update_client_inner(
     // Portable mode: cannot self-update (exe is locked while running)
     if crate::core_manager::core::core_process::is_portable_mode() {
         return Err("Portable version does not support self-update. Please download the latest release manually.".to_owned());
+    }
+    // Flatpak: the sandbox's app files are read-only and Flatpak owns updates.
+    if crate::core_manager::core::core_process::is_flatpak() {
+        return Err(FLATPAK_SELF_UPDATE_DISABLED.to_owned());
     }
 
     emit_download_status_ext(

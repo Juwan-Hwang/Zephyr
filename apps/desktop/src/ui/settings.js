@@ -95,6 +95,7 @@ import { initSpeedSettings, afterSpeedSettingsReset, speedSettingsResetToken } f
 import { initTunnelSettings } from './settings/tunnels.js';
 import { applyFailover, applySmart, applyAutoTest, readSmartState, readAutoTestEnabled, shownFailover, queueSmartConfigWrite, smartEnabledOf } from './settings/auto-switch.js';
 import { initSubscriptionSettings, keepFallbackProfile } from './settings/subscriptions.js';
+import { applyFlatpakUpdateUi } from './settings/flatpak-updates.js';
 import { resetChangesPatch } from './settings/reset-merge.js';
 import { selectSegment } from './seg-control.js';
 import { openUpdateDialog, showPendingUpdateNote } from './update-dialog.js';
@@ -2072,6 +2073,10 @@ export async function initSettings() {
         const search = document.getElementById('settings-search');
         if (search instanceof HTMLInputElement && search.value) search.dispatchEvent(new Event('input'));
     }
+    // Flatpak: Flatpak updates the app, so the page offers no update of its
+    // own (#1449). Unknown is treated as not Flatpak: the backend refuses a
+    // client update in a Flatpak build either way.
+    const isFlatpak = await invoke(COMMANDS.GET_FLATPAK_MODE).then((v) => v === true, () => false);
 
     const langSelect = /** @type {HTMLSelectElement} */ (document.getElementById('setting-lang'));
     const closeTrayToggle = /** @type {HTMLInputElement} */ (document.getElementById('setting-close-tray'));
@@ -2352,6 +2357,8 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     if (silentStartToggle) silentStartToggle.checked = settings.silent_start || false;
     if (autoUpdateToggle) autoUpdateToggle.checked = settings.auto_update;
     if (autoUpdateClientToggle) autoUpdateClientToggle.checked = settings.auto_update_client || false;
+    // After the stored value is shown, so the Flatpak state wins over it.
+    if (isFlatpak) applyFlatpakUpdateUi();
     if (autostartToggle && !isPortable) autostartToggle.checked = await isAutoStartEnabled();
     if (hideTimeoutToggle) hideTimeoutToggle.checked = settings.hide_timeout_nodes || false;
     if (encryptConfigsToggle) encryptConfigsToggle.checked = settings.encrypt_configs || false;
@@ -3087,7 +3094,9 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             if (lightweightModeToggle) patch.lightweight_mode = lightweightModeToggle.checked;
             if (silentStartToggle) patch.silent_start = silentStartToggle.checked;
             if (autoUpdateToggle) patch.auto_update = autoUpdateToggle.checked;
-            if (autoUpdateClientToggle) patch.auto_update_client = autoUpdateClientToggle.checked;
+            // Flatpak builds show the switch off and disabled: that says
+            // nothing about the stored preference either.
+            if (autoUpdateClientToggle && !isFlatpak) patch.auto_update_client = autoUpdateClientToggle.checked;
             // Portable builds never read or set autostart: the switch's
             // state there says nothing about the stored preference.
             if (autostartToggle && !isPortable) patch.autostart = autostartToggle.checked;

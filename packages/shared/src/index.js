@@ -165,6 +165,7 @@ export const SETTINGS = Object.freeze({
 export const MISC = Object.freeze({
     GET_APP_VERSION: "get_app_version",
     GET_PORTABLE_MODE: "get_portable_mode",
+    GET_FLATPAK_MODE: "get_flatpak_mode",
     SHOW_MAIN_WINDOW: "show_main_window",
     SEND_NOTIFICATION: "rate_limited_send_notification",
     EXEMPT_UWP_APPS: "exempt_uwp_apps",

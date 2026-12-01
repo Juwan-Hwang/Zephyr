@@ -1747,6 +1747,13 @@ fn get_portable_mode() -> bool {
     crate::core_manager::core::core_process::is_portable_mode()
 }
 
+/// Expose to the frontend whether this is a Flatpak build, which Flatpak
+/// updates: the page then shows that instead of its own update controls.
+#[tauri::command]
+fn get_flatpak_mode() -> bool {
+    crate::core_manager::core::core_process::is_flatpak()
+}
+
 /// Set UI scale factor (1.0 = 100%, 1.25 = 125%, etc.)
 /// Persists to settings.json and returns the new scale value.
 #[tauri::command]
@@ -2402,6 +2409,7 @@ pub fn run() {
             speed_test::lookup_exit_ip,
             speed_test::lookup_exit_ip_cancel,
             get_portable_mode,
+            get_flatpak_mode,
             set_ui_scale,
             start_core,
             stop_core,

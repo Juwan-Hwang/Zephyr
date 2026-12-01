@@ -431,6 +431,8 @@ async function hasCoreUpdate() {
 async function hasClientUpdate() {
   try {
     if (await invoke(COMMANDS.GET_PORTABLE_MODE)) return false;
+    // Flatpak updates a Flatpak build; it never looks for its own (#1449).
+    if (await invoke(COMMANDS.GET_FLATPAK_MODE)) return false;
     const [info, currentVersion] = await Promise.all([
       invoke(COMMANDS.GET_LATEST_CLIENT_VERSION),
       invoke(COMMANDS.GET_APP_VERSION),
