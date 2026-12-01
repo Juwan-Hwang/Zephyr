@@ -919,12 +919,27 @@ async function loadSubConfigs() {
  * @param {any} runConfig
  * @returns {Record<string, {server?: string, port?: number|string}>}
  */
+/**
+ * "server:port", or the server alone when the node names no port.
+ * @param {{server?: string, port?: number|string}|undefined} host
+ * @returns {string}
+ */
+export function hostLabel(host) {
+    if (!host?.server) return '';
+    const port = host.port == null ? '' : String(host.port).trim();
+    const server = String(host.server);
+    // A bare IPv6 address needs brackets before a port.
+    const shown = port && server.includes(':') && !server.startsWith('[') ? `[${server}]` : server;
+    return port ? `${shown}:${port}` : server;
+}
+
 function buildHostMap(runConfig) {
     /** @type {Record<string, {server?: string, port?: number|string}>} */
     const hostMap = {};
     if (Array.isArray(runConfig?.proxies)) {
         for (const p of runConfig.proxies) {
-            if (p?.name) hostMap[p.name] = { server: p.server, port: p.port };
+            // Hysteria2 / TUIC with port hopping carry `ports` (a range) and no `port`.
+            if (p?.name) hostMap[p.name] = { server: p.server, port: p.port ?? p.ports };
         }
     }
     return hostMap;
@@ -1004,7 +1019,7 @@ async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferr
     pickerNodes = activeGroupAll.map((/** @type {string} */ name) => ({
         name,
         type: proxyMap[name]?.type || 'Unknown',
-        host: hostMap[name]?.server ? `${hostMap[name].server}:${hostMap[name].port || ''}` : '',
+        host: hostLabel(hostMap[name]),
         lat: 0,
     }));
     activeNodeIdx = pickerNodes.findIndex(n => n.name === currentNodeName);
@@ -1160,7 +1175,7 @@ function paintNodeIdentity(nodeName, leafName, node, host) {
         nameEl.textContent = (leafName && leafName !== nodeName) ? `${nodeName} - ${leafName}` : (leafName || nodeName || '—');
         nameEl.dataset.leaf = leafName || nodeName || '';
     }
-    if (hostEl) hostEl.textContent = host?.server ? `${host.server}:${host.port || ''}` : '';
+    if (hostEl) hostEl.textContent = hostLabel(host);
     if (typeEl) typeEl.textContent = node?.type || '—';
 
 }

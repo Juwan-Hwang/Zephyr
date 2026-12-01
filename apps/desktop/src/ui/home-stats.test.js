@@ -615,7 +615,8 @@ describe('home stats helpers', () => {
             D: { history: [{ delay: 40 }] },
             Resolver: { type: 'Dns', history: [{ delay: 2 }] },
         };
-        expect(lowerLatencyNodes(proxies, 'Select', 'B')).toEqual([]);
+        // Shown even when the current node is already the fastest.
+        expect(lowerLatencyNodes(proxies, 'Select', 'B')).toEqual([{ name: 'D', delay: 40 }, { name: 'A', delay: 60 }]);
         expect(lowerLatencyNodes(proxies, 'Select', 'A')).toEqual([{ name: 'B', delay: 20 }, { name: 'D', delay: 40 }]);
         expect(lowerLatencyNodes(proxies, 'Select', 'X', 1)).toEqual([{ name: 'B', delay: 20 }]);
         expect(lowerLatencyNodes(proxies, 'missing', 'X')).toEqual([]);
@@ -633,7 +634,7 @@ describe('home stats helpers', () => {
         };
         expect(altsGroup(proxies, 'GFW')).toBe('Manual');
         expect(lowerLatencyNodes(proxies, 'GFW', 'SG')).toEqual([]);
-        expect(lowerLatencyNodes(proxies, altsGroup(proxies, 'GFW'), 'SG')).toEqual([{ name: 'TW', delay: 60 }]);
+        expect(lowerLatencyNodes(proxies, altsGroup(proxies, 'GFW'), 'SG')).toEqual([{ name: 'TW', delay: 60 }, { name: 'JP', delay: 120 }]);
         // An automatic group's pick cannot be switched by hand: stay above it.
         expect(altsGroup(proxies, 'Fallback')).toBe('Fallback');
         expect(altsGroup(proxies, 'Manual')).toBe('Manual');

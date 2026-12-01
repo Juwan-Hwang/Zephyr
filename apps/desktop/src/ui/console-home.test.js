@@ -857,3 +857,14 @@ describe('node host click-to-copy feedback', () => {
         }
     });
 });
+
+describe('node host label', () => {
+    it('drops the colon when a node has no port and keeps a port range', async () => {
+        const { hostLabel } = await import('./console-home.js');
+        expect(hostLabel({ server: 'sg.example.com', port: 443 })).toBe('sg.example.com:443');
+        expect(hostLabel({ server: 'sg.example.com' })).toBe('sg.example.com');
+        expect(hostLabel({ server: 'sg.example.com', port: '20000-50000' })).toBe('sg.example.com:20000-50000');
+        expect(hostLabel({ server: '2001:db8::1', port: 443 })).toBe('[2001:db8::1]:443');
+        expect(hostLabel(undefined)).toBe('');
+    });
+});

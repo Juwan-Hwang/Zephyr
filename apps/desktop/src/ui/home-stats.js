@@ -172,15 +172,15 @@ export function lowerLatencyNodes(proxies, group, current, max = MAX_ALTS) {
     if (!Array.isArray(all)) return [];
     /** @type {Array<{ name: string, delay: number }>} */
     const out = [];
-    // Listed as "lower latency": with the current node measured, only faster
-    // ones; with no figure for it yet, the fastest measured ones.
-    const mine = lastDelay(proxies?.[current]);
+    // The fastest measured nodes other than the current one, whether or not
+    // they beat it: comparing against the current node's latest reading made
+    // the list come and go with every re-test (#home-alts flicker).
     for (const name of all) {
         const p = proxies[name];
         // Never DIRECT/REJECT/DNS-style outbounds or groups: only real nodes.
         if (!p || name === current || !isRealOutboundNode(name, p)) continue;
         const delay = lastDelay(p);
-        if (delay !== null && (mine === null || delay < mine)) out.push({ name, delay });
+        if (delay !== null) out.push({ name, delay });
     }
     out.sort((a, b) => a.delay - b.delay);
     return out.slice(0, max);
