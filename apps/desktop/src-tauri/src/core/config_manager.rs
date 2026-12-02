@@ -1296,6 +1296,11 @@ fn write_config_file_inner(
     // Parse and sanitize YAML content before writing to disk
     let final_content = sanitize_config_content(&content)?;
 
+    // Clear combined-rebuild confirmation both before and after writing so a
+    // concurrent `start_core` cannot snapshot stale confirmation mid-save and an
+    // in-flight `prism_rebuild` that read pre-save bytes cannot mark confirmed.
+    crate::prism::host::clear_combined_rebuild_confirmed();
+
     // run_config.yaml is always plaintext; profile files may be encrypted
     if config_file_name == "run_config.yaml" {
         write_file_secure(&resolved_path, &final_content)?;
@@ -1311,6 +1316,7 @@ fn write_config_file_inner(
         // The reverse order would deadlock the two.
         save_profile_file(&app, &resolved_path, &final_content)?;
     }
+    crate::prism::host::clear_combined_rebuild_confirmed();
 
     Ok("Config saved".to_owned())
 }

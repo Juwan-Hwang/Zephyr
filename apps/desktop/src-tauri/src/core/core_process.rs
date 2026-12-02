@@ -2412,6 +2412,34 @@ async fn superseded_since(
     false
 }
 
+/// Returns `true` when the running core at `core_rev` has a confirmed combined
+/// Prism + overrides build AND all `.prism.yaml` rule files on disk still match
+/// the exact SHA-256 snapshot compiled for that build.
+///
+/// Must be called WITHOUT holding `MihomoState` because verifying `.prism.yaml`
+/// digests performs blocking filesystem I/O on a worker thread.
+async fn is_prism_confirmed_and_rule_files_unchanged(
+    app: &AppHandle,
+    core_rev: u64,
+    reload_unconfirmed: bool,
+) -> bool {
+    if !crate::prism::host::is_combined_rebuild_confirmed_for_core(core_rev, reload_unconfirmed) {
+        return false;
+    }
+    let app_for_io = app.clone();
+    let disk_matches = tokio::task::spawn_blocking(move || {
+        crate::prism::host::compiled_rule_sources_match_disk(&app_for_io)
+    })
+    .await
+    .unwrap_or(false);
+    let reload_unconfirmed_now = crate::prism::runtime_reload_unconfirmed(app);
+    disk_matches
+        && crate::prism::host::is_combined_rebuild_confirmed_for_core(
+            core_rev,
+            reload_unconfirmed_now,
+        )
+}
+
 /// The start itself. The caller holds [`CORE_START_LOCK`] for as long as this
 /// runs (the guard lives in the caller's frame across the await).
 #[allow(clippy::cognitive_complexity)]
@@ -2575,6 +2603,8 @@ async fn start_core_locked(
                         port,
                         lock.last_secret().to_owned(),
                         lock.last_config_path().map(std::borrow::ToOwned::to_owned),
+                        lock.instance_revision(),
+                        lock.runtime_reload_unconfirmed(),
                     )
                 })
             } else {
@@ -2583,7 +2613,8 @@ async fn start_core_locked(
             drop(lock);
             info
         };
-        if let Some((port, recorded_secret, active_config)) = recorded {
+        if let Some((port, recorded_secret, active_config, core_rev, reload_unconfirmed)) = recorded
+        {
             if authenticated_health_check_once(
                 port,
                 &recorded_secret,
@@ -2591,10 +2622,15 @@ async fn start_core_locked(
             )
             .await
             {
+                let prism_already_applied =
+                    is_prism_confirmed_and_rule_files_unchanged(&app, core_rev, reload_unconfirmed)
+                        .await;
                 return Ok(CoreStartResult {
                     secret: recorded_secret,
                     port,
                     active_config,
+                    already_running: true,
+                    prism_already_applied,
                 });
             }
         }
@@ -2603,7 +2639,18 @@ async fn start_core_locked(
     // Check if core is already running with the SAME config (under CORE_START_LOCK protection).
     // If the requested config differs from the current one, we must restart to apply it.
     // Also extract port/secret for drain before killing.
-    let drain_info: Option<(u16, String)> = {
+    enum RunningCoreDecision {
+        Reuse {
+            secret: String,
+            port: u16,
+            active_config: Option<String>,
+            core_rev: u64,
+            reload_unconfirmed: bool,
+        },
+        Drain(Option<(u16, String)>),
+    }
+
+    let decision: RunningCoreDecision = {
         let mut lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
         if lock.process().is_some() {
             // Check if the process is actually still alive before deciding what to do.
@@ -2615,7 +2662,7 @@ async fn start_core_locked(
 
             if !alive {
                 // Process is dead — skip drain (no point draining a dead port)
-                None
+                RunningCoreDecision::Drain(None)
             } else {
                 let same_config = runs_requested_config(
                     lock.last_config_path(),
@@ -2624,23 +2671,51 @@ async fn start_core_locked(
                 );
                 if same_config && !force.unwrap_or(false) {
                     if let Some(port) = lock.last_port() {
-                        let active = lock.last_config_path().map(std::borrow::ToOwned::to_owned);
-                        return Ok(CoreStartResult {
+                        RunningCoreDecision::Reuse {
                             secret: lock.last_secret().to_owned(),
                             port,
-                            active_config: active,
-                        });
+                            active_config: lock
+                                .last_config_path()
+                                .map(std::borrow::ToOwned::to_owned),
+                            core_rev: lock.instance_revision(),
+                            reload_unconfirmed: lock.runtime_reload_unconfirmed(),
+                        }
+                    } else {
+                        RunningCoreDecision::Drain(None)
                     }
-                    None
                 } else {
                     // Core is running with a different config (or force restart) — prepare drain info
-                    lock.last_port()
-                        .map(|port| (port, lock.last_secret().to_owned()))
+                    RunningCoreDecision::Drain(
+                        lock.last_port()
+                            .map(|port| (port, lock.last_secret().to_owned())),
+                    )
                 }
             }
         } else {
-            None
+            RunningCoreDecision::Drain(None)
         }
+    };
+
+    let drain_info: Option<(u16, String)> = match decision {
+        RunningCoreDecision::Reuse {
+            secret,
+            port,
+            active_config,
+            core_rev,
+            reload_unconfirmed,
+        } => {
+            let prism_already_applied =
+                is_prism_confirmed_and_rule_files_unchanged(&app, core_rev, reload_unconfirmed)
+                    .await;
+            return Ok(CoreStartResult {
+                secret,
+                port,
+                active_config,
+                already_running: true,
+                prism_already_applied,
+            });
+        }
+        RunningCoreDecision::Drain(info) => info,
     };
 
     // Same-core reuse has already returned. Cancel diagnostics before draining
@@ -3436,6 +3511,8 @@ async fn start_core_locked(
                         secret: resolved_secret,
                         port: config_port,
                         active_config: active_config_name,
+                        already_running: false,
+                        prism_already_applied: false,
                     });
                 } else if has_root {
                     // Script ran (old root was killed), so the surviving root uses the new config.
@@ -3575,6 +3652,8 @@ async fn start_core_locked(
             secret,
             port: config_port,
             active_config: active_config_name,
+            already_running: false,
+            prism_already_applied: false,
         });
     }
 
@@ -3650,6 +3729,8 @@ async fn start_core_locked(
             secret: resolved_secret,
             port,
             active_config: active_config_name,
+            already_running: false,
+            prism_already_applied: false,
         }),
         &user_stopped,
     )
