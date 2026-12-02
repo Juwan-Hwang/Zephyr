@@ -956,7 +956,13 @@ fn write_running_config(
             .map_err(|e| format!("Failed to write run_config.yaml: {e}"))?;
         // Script output is newer than the dependency's compiled-output cache.
         // A low-level insert must not publish that older complete config again.
-        super::host::invalidate_rule_insert_cache();
+        // Inside `DeferredReloadGuard` (candidate assembly for `prism_rebuild`),
+        // preserve `PRISM_INPUT_GENERATION` so the active rebuild can still confirm.
+        if super::host::is_reload_deferred() {
+            super::host::invalidate_rule_insert_cache_only();
+        } else {
+            super::host::invalidate_rule_insert_cache();
+        }
         if effective_rules(&stripped) != effective_rules(before) {
             super::host::set_rule_annotations_confirmed(false);
         }

@@ -4542,6 +4542,7 @@ async fn download_sub_inner_raw(
         drop(transform_guard);
 
         metadata_result?;
+        crate::prism::host::clear_combined_rebuild_confirmed();
 
         // Success — clean up backup
         // (backup_path is derived from unique_id, so we can reconstruct it)

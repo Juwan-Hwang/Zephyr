@@ -2575,6 +2575,8 @@ async fn start_core_locked(
                         port,
                         lock.last_secret().to_owned(),
                         lock.last_config_path().map(std::borrow::ToOwned::to_owned),
+                        lock.instance_revision(),
+                        lock.runtime_reload_unconfirmed(),
                     )
                 })
             } else {
@@ -2583,7 +2585,8 @@ async fn start_core_locked(
             drop(lock);
             info
         };
-        if let Some((port, recorded_secret, active_config)) = recorded {
+        if let Some((port, recorded_secret, active_config, core_rev, reload_unconfirmed)) = recorded
+        {
             if authenticated_health_check_once(
                 port,
                 &recorded_secret,
@@ -2591,10 +2594,17 @@ async fn start_core_locked(
             )
             .await
             {
+                let prism_already_applied =
+                    crate::prism::host::is_combined_rebuild_confirmed_for_core(
+                        core_rev,
+                        reload_unconfirmed,
+                    );
                 return Ok(CoreStartResult {
                     secret: recorded_secret,
                     port,
                     active_config,
+                    already_running: true,
+                    prism_already_applied,
                 });
             }
         }
@@ -2625,10 +2635,17 @@ async fn start_core_locked(
                 if same_config && !force.unwrap_or(false) {
                     if let Some(port) = lock.last_port() {
                         let active = lock.last_config_path().map(std::borrow::ToOwned::to_owned);
+                        let prism_already_applied =
+                            crate::prism::host::is_combined_rebuild_confirmed_for_core(
+                                lock.instance_revision(),
+                                lock.runtime_reload_unconfirmed(),
+                            );
                         return Ok(CoreStartResult {
                             secret: lock.last_secret().to_owned(),
                             port,
                             active_config: active,
+                            already_running: true,
+                            prism_already_applied,
                         });
                     }
                     None
@@ -3436,6 +3453,8 @@ async fn start_core_locked(
                         secret: resolved_secret,
                         port: config_port,
                         active_config: active_config_name,
+                        already_running: false,
+                        prism_already_applied: false,
                     });
                 } else if has_root {
                     // Script ran (old root was killed), so the surviving root uses the new config.
@@ -3575,6 +3594,8 @@ async fn start_core_locked(
             secret,
             port: config_port,
             active_config: active_config_name,
+            already_running: false,
+            prism_already_applied: false,
         });
     }
 
@@ -3650,6 +3671,8 @@ async fn start_core_locked(
             secret: resolved_secret,
             port,
             active_config: active_config_name,
+            already_running: false,
+            prism_already_applied: false,
         }),
         &user_stopped,
     )

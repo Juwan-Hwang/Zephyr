@@ -499,16 +499,18 @@ pub async fn prism_rebuild(
                     .to_owned(),
             );
         }
-        let base_identity = {
+        let input_gen_before = super::host::current_prism_input_generation();
+        let (base_identity, core_rev_before) = {
             let state = tauri::Manager::state::<crate::core_manager::MihomoState>(&app);
             let core = lock_best_effort(&state.0);
-            (combined && core.confirmed_runtime_config().is_some()).then(|| {
+            let identity = (combined && core.confirmed_runtime_config().is_some()).then(|| {
                 (
                     core.last_port(),
                     core.last_secret().to_owned(),
                     core.started_at(),
                 )
-            })
+            });
+            (identity, core.instance_revision())
         };
         let preparation_failure =
             |rollback: &mut crate::prism::pipeline::PreparedConfigRollback, error: String| {
@@ -658,7 +660,7 @@ pub async fn prism_rebuild(
                             &prepared,
                         )?;
                         result.output_config = prepared;
-                        super::host::invalidate_rule_insert_cache();
+                        super::host::invalidate_rule_insert_cache_only();
                     }
                 }
             }
@@ -782,6 +784,14 @@ pub async fn prism_rebuild(
             }
         }
         drop(external_apply);
+        record_combined_rebuild_confirmation(
+            &app,
+            combined,
+            hot_reload_success,
+            hot_reload_uncertain,
+            core_rev_before,
+            input_gen_before,
+        );
         if hot_reload_success == Some(true) && super::host::rule_annotations_confirmed() {
             let mut lock = lock_critical(&inner, BackendModule::Prism, codes::PRISM_LOCK_FAILED)?;
             lock.last_trace = value
@@ -795,6 +805,36 @@ pub async fn prism_rebuild(
     })
     .await
     .map_err(|e| format!("Task join failed: {e}"))?
+}
+
+fn record_combined_rebuild_confirmation(
+    app: &tauri::AppHandle,
+    combined: bool,
+    hot_reload_success: Option<bool>,
+    hot_reload_uncertain: bool,
+    core_rev_before: u64,
+    input_gen_before: u64,
+) {
+    if !combined {
+        super::host::clear_combined_rebuild_confirmed();
+        return;
+    }
+    if hot_reload_success == Some(true)
+        && !hot_reload_uncertain
+        && super::host::rule_annotations_confirmed()
+    {
+        let core_rev_after = {
+            let state = tauri::Manager::state::<crate::core_manager::MihomoState>(app);
+            let core = lock_best_effort(&state.0);
+            core.instance_revision()
+        };
+        if core_rev_after != 0 && core_rev_after == core_rev_before {
+            let _ = super::host::mark_combined_rebuild_confirmed_if_unchanged(
+                core_rev_after,
+                input_gen_before,
+            );
+        }
+    }
 }
 
 fn attach_removal_bookkeeping_error(value: &mut serde_json::Value, error: Option<String>) {

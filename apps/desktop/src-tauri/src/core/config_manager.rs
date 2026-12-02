@@ -1311,6 +1311,7 @@ fn write_config_file_inner(
         // The reverse order would deadlock the two.
         save_profile_file(&app, &resolved_path, &final_content)?;
     }
+    crate::prism::host::clear_combined_rebuild_confirmed();
 
     Ok("Config saved".to_owned())
 }
