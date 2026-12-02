@@ -84,8 +84,8 @@
 交接时实测（在 2 号提交上跑的）：
 
 - `cargo clippy --workspace --all-targets -- -D warnings`（就是 pre-push 钩子里的命令）：**通过**。修之前是 17 个错误。
-- `cargo test` 结果见本文末尾「交接时的检查结果」。
-- 没跑 `pnpm test`、eslint、类型检查，也没在真机上跑过应用。
+- `cargo test --workspace` 和 `pnpm test` 都通过，见本文末尾「交接时的检查结果」。
+- 没在真机上跑过应用，下载测速也没在真实订阅上测过。
 
 后端做到哪一步：
 
@@ -171,5 +171,6 @@ curl -x http://127.0.0.1:17999 https://www.cloudflare.com/cdn-cgi/trace   # 应�
 在 `wip/ui-final-all` 最新提交上实测（2026-11-25）：
 
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过（退出码 0）。
-- `cargo test -p Zephyr speed_test`：7 个测试全部通过。完整的 `cargo test --workspace` 和 `pnpm test` 这次没有跑。
-- 前端改动为零，所以 eslint 和类型检查和 `ui/final-design` 一样；但前端还没调用这些新命令。
+- `cargo test -p Zephyr speed_test`：7 个测试全部通过。
+- 推送 `wip/ui-final-all` 时 pre-push 钩子正常跑完（没用 `--no-verify`）：Rust 测试 1102 个通过、0 个失败；前端 99 个测试文件、1677 个测试全部通过。
+- WIP 没改前端，前端也还没调用这些新命令。
