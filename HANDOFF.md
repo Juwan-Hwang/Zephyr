@@ -104,7 +104,7 @@
 `handoff/notes/mihomo-speedtest-check/` 里有交接前跑过的配置和日志：
 
 - `config.yaml`：两个节点 `n1`（direct）和 `n2`（指向 `127.0.0.1:1` 的死节点），用户的 `PROXY` 组和 `MATCH,PROXY` 规则，加上注入的隐藏组和 listener（端口 17999）。`secret: s` 是测试用的假值。
-- `mihomo-run-2026-11-25.log`：日志显示 `Mixed(http+socks)[zephyr-speed-test] proxy listening at: 127.0.0.1:17999`，经 listener 的请求是 `using ZEPHYR-SPEED-TEST[n1]`；把组切到 `n2` 后请求就去连 `127.0.0.1:1` 并失败，说明下载确实跟着隐藏组的选择走，而不是用户的 `PROXY` 组。
+- `mihomo-run-2026-11-25.txt`：日志显示 `Mixed(http+socks)[zephyr-speed-test] proxy listening at: 127.0.0.1:17999`，经 listener 的请求是 `using ZEPHYR-SPEED-TEST[n1]`；把组切到 `n2` 后请求就去连 `127.0.0.1:1` 并失败，说明下载确实跟着隐藏组的选择走，而不是用户的 `PROXY` 组。
 
 自己复现：
 
