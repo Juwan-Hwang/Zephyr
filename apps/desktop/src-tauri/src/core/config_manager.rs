@@ -1296,9 +1296,15 @@ fn write_config_file_inner(
     // Parse and sanitize YAML content before writing to disk
     let final_content = sanitize_config_content(&content)?;
 
+    // Clear combined-rebuild confirmation both before and after writing (even if
+    // the write returns an error after partial bytes hit disk) so a concurrent
+    // `start_core` cannot snapshot stale confirmation and an in-flight
+    // `prism_rebuild` that read pre-save bytes cannot mark confirmed.
+    crate::prism::host::clear_combined_rebuild_confirmed();
+
     // run_config.yaml is always plaintext; profile files may be encrypted
-    if config_file_name == "run_config.yaml" {
-        write_file_secure(&resolved_path, &final_content)?;
+    let write_result = if config_file_name == "run_config.yaml" {
+        write_file_secure(&resolved_path, &final_content)
     } else {
         // Reading the flag and writing the file under the same guard is what
         // makes the save safe: `patch_settings`' encryption batch holds this
@@ -1309,8 +1315,10 @@ fn write_config_file_inner(
         // Taken *before* the settings lock, matching `patch_settings`, which
         // reads the authoritative value under that lock while holding this one.
         // The reverse order would deadlock the two.
-        save_profile_file(&app, &resolved_path, &final_content)?;
-    }
+        save_profile_file(&app, &resolved_path, &final_content)
+    };
+    crate::prism::host::clear_combined_rebuild_confirmed();
+    write_result?;
 
     Ok("Config saved".to_owned())
 }
