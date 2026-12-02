@@ -499,17 +499,32 @@ pub async fn prism_rebuild(
                     .to_owned(),
             );
         }
-        let base_identity = {
+        let input_gen_before = super::host::current_prism_input_generation();
+        let (base_identity, core_rev_before, active_config_before) = {
             let state = tauri::Manager::state::<crate::core_manager::MihomoState>(&app);
             let core = lock_best_effort(&state.0);
-            (combined && core.confirmed_runtime_config().is_some()).then(|| {
+            let identity = (combined && core.confirmed_runtime_config().is_some()).then(|| {
                 (
                     core.last_port(),
                     core.last_secret().to_owned(),
                     core.started_at(),
                 )
-            })
+            });
+            (
+                identity,
+                core.instance_revision(),
+                core.last_config_path().map(str::to_owned),
+            )
         };
+        let combined_inputs_before = combined
+            .then(|| {
+                super::host::capture_combined_input_digests(
+                    &app,
+                    active_config_before.as_deref(),
+                    false,
+                )
+            })
+            .flatten();
         let preparation_failure =
             |rollback: &mut crate::prism::pipeline::PreparedConfigRollback, error: String| {
                 let message = rollback.with_restore_error(error);
@@ -544,6 +559,7 @@ pub async fn prism_rebuild(
             .as_ref()
             .map(|_| crate::speed_test::ReloadGuard::acquire());
         let deferred = combined.then(super::host::DeferredReloadGuard::enter);
+        let combined_candidate = combined.then(super::host::CombinedRebuildCandidateGuard::enter);
         // Captures the core's answer to the reload `ext.apply` triggers
         // (set by `ZephyrPrismHost::apply_config` on this thread).
         let status_guard = super::host::HttpStatusGuard::enter();
@@ -658,7 +674,7 @@ pub async fn prism_rebuild(
                             &prepared,
                         )?;
                         result.output_config = prepared;
-                        super::host::invalidate_rule_insert_cache();
+                        super::host::invalidate_rule_insert_cache_only();
                     }
                 }
             }
@@ -681,6 +697,7 @@ pub async fn prism_rebuild(
             }
         };
         crate::prism::remove_native_output_from_response(&mut value);
+        drop(combined_candidate);
         drop(deferred);
 
         // Whether the core took the rebuilt config: true / false (refused or
@@ -768,6 +785,9 @@ pub async fn prism_rebuild(
         } else {
             None
         };
+        let hot_reload_confirmed = hot_reload_success == Some(true)
+            && !hot_reload_uncertain
+            && removal_bookkeeping_error.is_none();
         attach_removal_bookkeeping_error(&mut value, removal_bookkeeping_error);
         attach_rebuild_reload_status(
             &mut value,
@@ -782,6 +802,14 @@ pub async fn prism_rebuild(
             }
         }
         drop(external_apply);
+        record_combined_rebuild_confirmation(
+            &app,
+            combined,
+            hot_reload_confirmed,
+            core_rev_before,
+            input_gen_before,
+            combined_inputs_before,
+        );
         if hot_reload_success == Some(true) && super::host::rule_annotations_confirmed() {
             let mut lock = lock_critical(&inner, BackendModule::Prism, codes::PRISM_LOCK_FAILED)?;
             lock.last_trace = value
@@ -795,6 +823,36 @@ pub async fn prism_rebuild(
     })
     .await
     .map_err(|e| format!("Task join failed: {e}"))?
+}
+
+fn record_combined_rebuild_confirmation(
+    app: &tauri::AppHandle,
+    combined: bool,
+    hot_reload_confirmed: bool,
+    core_rev_before: u64,
+    input_gen_before: u64,
+    combined_inputs_before: Option<super::host::CombinedInputSnapshot>,
+) {
+    if !combined {
+        super::host::clear_combined_rebuild_confirmed();
+        return;
+    }
+    if hot_reload_confirmed && super::host::rule_annotations_confirmed() {
+        let core_rev_after = {
+            let state = tauri::Manager::state::<crate::core_manager::MihomoState>(app);
+            let core = lock_best_effort(&state.0);
+            core.instance_revision()
+        };
+        if core_rev_after != 0 && core_rev_after == core_rev_before {
+            let finalized_snapshot = combined_inputs_before
+                .and_then(|snapshot| super::host::attach_override_meta_digest(app, snapshot));
+            let _ = super::host::mark_combined_rebuild_confirmed_if_unchanged(
+                core_rev_after,
+                input_gen_before,
+                finalized_snapshot,
+            );
+        }
+    }
 }
 
 fn attach_removal_bookkeeping_error(value: &mut serde_json::Value, error: Option<String>) {

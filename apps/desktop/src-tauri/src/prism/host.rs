@@ -32,10 +32,44 @@ static RULE_INSERT_CACHE_REVISION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static RULE_OUTPUT_CONFIRMED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// `CoreData::instance_revision()` for which a full combined (`with_overrides = true`)
+/// Prism rebuild has been confirmed via HTTP 2xx hot-reload. `0` means none confirmed.
+static CONFIRMED_COMBINED_REBUILD_CORE_REV: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Monotonic generation bumped whenever any Prism input (profile, rule file,
+/// override metadata/content, or non-combined apply) is mutated or invalidated.
+/// Capturing this before a combined rebuild prevents an in-flight rebuild that
+/// compiled stale inputs from marking itself confirmed after a concurrent edit.
+static PRISM_INPUT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Serializes writers to `PRISM_INPUT_GENERATION`, `CONFIRMED_COMBINED_REBUILD_CORE_REV`,
+/// and `CONFIRMED_COMBINED_INPUT_SNAPSHOT` so confirmation cannot race a concurrent
+/// invalidation, while atomic fast-path readers remain 100% lock-free.
+static COMBINED_REBUILD_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-pub(crate) fn invalidate_rule_insert_cache() {
+/// Snapshot of the non-`.prism.yaml` inputs (active profile file, override
+/// files and `meta.json`, and effective `GlobalPreferences`) used by the last
+/// confirmed combined rebuild. Compared on `start_core` reuse (off `MihomoState`)
+/// so external file edits or `patch_settings` changes never skip a required rebuild.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CombinedInputSnapshot {
+    active_profile: Option<(String, [u8; 32])>,
+    override_files: BTreeMap<String, [u8; 32]>,
+    global_prefs: Option<crate::core_manager::core::core_process::GlobalPreferences>,
+}
+
+static CONFIRMED_COMBINED_INPUT_SNAPSHOT: Mutex<Option<CombinedInputSnapshot>> = Mutex::new(None);
+
+/// Invalidate only the compiled rule-insertion cache (used during candidate
+/// preparation inside `prism_rebuild` itself, without bumping
+/// `PRISM_INPUT_GENERATION` for external input mutations).
+pub(crate) fn invalidate_rule_insert_cache_only() {
     RULE_INSERT_CACHE_INVALIDATED.store(true, std::sync::atomic::Ordering::SeqCst);
     RULE_OUTPUT_CONFIRMED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn invalidate_rule_insert_cache() {
+    invalidate_rule_insert_cache_only();
+    clear_combined_rebuild_confirmed();
 }
 
 /// A restored file does not restore the dependency's candidate annotations.
@@ -100,7 +134,7 @@ fn require_valid_rule_insert_cache() -> Result<(), String> {
 // Captured before ext.apply while RUN_CONFIG_LOCK excludes source
 // writers. A failed/deferred reload leaves these candidates untrusted; only a
 // confirmed reload enables edits against them.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct RuleSourceSnapshot {
     digest: [u8; 32],
     target: std::path::PathBuf,
@@ -216,11 +250,230 @@ pub(crate) fn rule_annotations_confirmed() -> bool {
     RULE_ANNOTATIONS_CONFIRMED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Current monotonic generation of Prism compilation inputs (profiles, rule
+/// files, overrides). Callers capture this before compiling a combined rebuild
+/// and pass it to [`mark_combined_rebuild_confirmed_if_unchanged`].
+#[must_use]
+pub(crate) fn current_prism_input_generation() -> u64 {
+    PRISM_INPUT_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Capture SHA-256 digests of the active profile file and override content files
+/// (`*.js`, `*.yaml`, `*.yml`, and optionally `meta.json`) on disk.
+///
+/// Skipping `*.log` and `*.log.json` execution logs prevents post-rebuild log
+/// writes (`finish_rebuild_logs` -> `{id}.log.json`) from falsely invalidating
+/// the snapshot.
+pub(crate) fn capture_combined_input_digests(
+    app: &tauri::AppHandle,
+    active_config: Option<&str>,
+    include_meta: bool,
+) -> Option<CombinedInputSnapshot> {
+    let paths = ensure_app_storage(app).ok()?;
+    let active_profile = if let Some(name) = active_config {
+        let profile_path = paths.profiles_dir.join(name);
+        validate_path_within_dir(&profile_path, &paths.profiles_dir).ok()?;
+        let bytes = std::fs::read(&profile_path).ok()?;
+        Some((name.to_owned(), Sha256::digest(&bytes).into()))
+    } else {
+        None
+    };
+
+    let mut override_files = BTreeMap::new();
+    if let Some(prism_state) = app.try_state::<crate::prism::PrismState>() {
+        if let Ok(dir) = prism_state.get_overrides_dir() {
+            collect_override_input_digests(&dir, include_meta, &mut override_files)?;
+        }
+    }
+
+    let global_prefs = app
+        .try_state::<crate::SettingsState>()
+        .map(|state| lock_best_effort(&state.0).to_global_prefs());
+
+    Some(CombinedInputSnapshot {
+        active_profile,
+        override_files,
+        global_prefs,
+    })
+}
+
+fn collect_override_input_digests(
+    dir: &std::path::Path,
+    include_meta: bool,
+    out: &mut BTreeMap<String, [u8; 32]>,
+) -> Option<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(()),
+        Err(_) => return None,
+    };
+    for result in entries {
+        let entry = result.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".log")
+            || name.ends_with(".log.json")
+            || (!include_meta && name == "meta.json")
+        {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path).ok()?;
+            out.insert(name, Sha256::digest(&bytes).into());
+        }
+    }
+    Some(())
+}
+
+/// Attach `meta.json`'s post-bookkeeping digest to a pre-compile snapshot after
+/// `confirm_pending_removals` finishes.
+pub(crate) fn attach_override_meta_digest(
+    app: &tauri::AppHandle,
+    mut snapshot: CombinedInputSnapshot,
+) -> Option<CombinedInputSnapshot> {
+    let Some(prism_state) = app.try_state::<crate::prism::PrismState>() else {
+        return Some(snapshot);
+    };
+    let dir = prism_state.get_overrides_dir().ok()?;
+    let meta_path = dir.join("meta.json");
+    match std::fs::read(&meta_path) {
+        Ok(bytes) => {
+            snapshot
+                .override_files
+                .insert("meta.json".to_owned(), Sha256::digest(&bytes).into());
+            Some(snapshot)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(snapshot),
+        Err(_) => None,
+    }
+}
+
+/// Record that a full combined Prism + overrides rebuild succeeded and was
+/// confirmed live on `core_revision`, ONLY if no Prism input mutation occurred
+/// since `expected_input_generation` was captured before compilation began.
+pub(crate) fn mark_combined_rebuild_confirmed_if_unchanged(
+    core_revision: u64,
+    expected_input_generation: u64,
+    input_snapshot: Option<CombinedInputSnapshot>,
+) -> bool {
+    if core_revision == 0 {
+        return false;
+    }
+    let _guard = COMBINED_REBUILD_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if PRISM_INPUT_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != expected_input_generation
+    {
+        return false;
+    }
+    *CONFIRMED_COMBINED_INPUT_SNAPSHOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = input_snapshot;
+    CONFIRMED_COMBINED_REBUILD_CORE_REV.store(core_revision, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
+/// Clear the confirmed combined-rebuild revision and advance
+/// `PRISM_INPUT_GENERATION` so any in-flight combined rebuild that compiled
+/// pre-mutation inputs cannot subsequently mark itself confirmed.
+pub(crate) fn clear_combined_rebuild_confirmed() {
+    let _guard = COMBINED_REBUILD_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Clear the confirmed core revision FIRST so lock-free readers immediately
+    // observe invalidation, then advance input generation to reject stale builds.
+    CONFIRMED_COMBINED_REBUILD_CORE_REV.store(0, std::sync::atomic::Ordering::SeqCst);
+    *CONFIRMED_COMBINED_INPUT_SNAPSHOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    PRISM_INPUT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Returns `true` when the running core at `core_revision` already has a
+/// confirmed full combined Prism + overrides build active with matching rule
+/// annotations and no unconfirmed reload in flight.
+///
+/// Lock-free (pure atomic reads) so callers holding `MihomoState` can query it
+/// safely without lock-ordering issues.
+#[must_use]
+pub(crate) fn is_combined_rebuild_confirmed_for_core(
+    core_revision: u64,
+    runtime_reload_unconfirmed: bool,
+) -> bool {
+    core_revision != 0
+        && !runtime_reload_unconfirmed
+        && CONFIRMED_COMBINED_REBUILD_CORE_REV.load(std::sync::atomic::Ordering::Acquire)
+            == core_revision
+        && rule_annotations_confirmed()
+}
+
+/// Returns `true` when the `.prism.yaml` rule files, active profile file, and
+/// override files on disk all match the exact SHA-256 snapshots captured for
+/// the last confirmed combined rebuild.
+///
+/// Detects external edits (e.g. modifying a `.prism.yaml` rule file, active
+/// profile via "Open Config Folder", or override file outside the app) so a
+/// reopened window never skips a required rebuild.
+#[must_use]
+pub(crate) fn compiled_inputs_match_disk(
+    app: &tauri::AppHandle,
+    active_config: Option<&str>,
+) -> bool {
+    let Ok(current_rules) = compiled_rule_sources(app) else {
+        return false;
+    };
+    let rules_match = COMPILED_RULE_SOURCES
+        .lock()
+        .is_ok_and(|expected| *expected == current_rules);
+    if !rules_match {
+        return false;
+    }
+    let Some(current_inputs) = capture_combined_input_digests(app, active_config, true) else {
+        return false;
+    };
+    CONFIRMED_COMBINED_INPUT_SNAPSHOT
+        .lock()
+        .is_ok_and(|expected| expected.as_ref() == Some(&current_inputs))
+}
+
+/// Returns `true` when the current thread is assembling a `prism_rebuild(combined = true)`
+/// candidate inside [`CombinedRebuildCandidateGuard`].
+#[must_use]
+pub(crate) fn is_in_combined_rebuild_candidate() -> bool {
+    IN_COMBINED_REBUILD_CANDIDATE.with(Cell::get)
+}
+
 thread_local! {
     static CURRENT_APPLY_HTTP_STATUS: Cell<Option<u16>> = const { Cell::new(None) };
     static CURRENT_APPLY_PUBLISHED: Cell<bool> = const { Cell::new(false) };
     static PENDING_RULE_SOURCES: RefCell<Option<BTreeMap<String, RuleSourceSnapshot>>> = const { RefCell::new(None) };
     static DEFER_RELOAD: Cell<bool> = const { Cell::new(false) };
+    static IN_COMBINED_REBUILD_CANDIDATE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Scopes candidate assembly exclusively to `prism_rebuild(combined = true)` so
+/// internal JS/selection writes preserve `PRISM_INPUT_GENERATION` while other
+/// `DeferredReloadGuard` callers (such as `override_apply_all_locked`) still
+/// invalidate combined-rebuild confirmation.
+pub(crate) struct CombinedRebuildCandidateGuard {
+    previous: bool,
+    _marker: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl CombinedRebuildCandidateGuard {
+    #[must_use]
+    pub(crate) fn enter() -> Self {
+        Self {
+            previous: IN_COMBINED_REBUILD_CANDIDATE.with(|value| value.replace(true)),
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for CombinedRebuildCandidateGuard {
+    fn drop(&mut self) {
+        IN_COMBINED_REBUILD_CANDIDATE.with(|value| value.set(self.previous));
+    }
 }
 
 /// Compile a whole candidate on one blocking thread before reloading it.
@@ -807,6 +1060,12 @@ impl PrismHost for ZephyrPrismHost {
         CURRENT_APPLY_PUBLISHED.with(|published| published.set(true));
         RULE_OUTPUT_CONFIRMED.store(false, std::sync::atomic::Ordering::SeqCst);
         set_rule_annotations_confirmed(false);
+        // A direct (non-deferred) `apply_config` replaces `run_config.yaml` without
+        // running the combined JS-overrides pipeline; invalidate combined-rebuild
+        // confirmation so a recreated window does not skip applying overrides.
+        if !DEFER_RELOAD.with(Cell::get) {
+            clear_combined_rebuild_confirmed();
+        }
         *rules_snapshot = compiled_rules;
         drop(rules_snapshot);
         if let Some(captured) = sources {
@@ -1208,6 +1467,67 @@ mod tests {
         assert!(require_current_rule_output().is_err());
         RULE_INSERT_CACHE_INVALIDATED.store(was_invalid, std::sync::atomic::Ordering::SeqCst);
         RULE_OUTPUT_CONFIRMED.store(was_output, std::sync::atomic::Ordering::SeqCst);
+        RULE_ANNOTATIONS_CONFIRMED.store(was_annotations, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn combined_rebuild_confirmation_tracks_exact_core_revision() {
+        let _config = crate::prism::pipeline::RUN_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_annotations = rule_annotations_confirmed();
+        let was_rev = CONFIRMED_COMBINED_REBUILD_CORE_REV.load(std::sync::atomic::Ordering::SeqCst);
+
+        clear_combined_rebuild_confirmed();
+        set_rule_annotations_confirmed(true);
+        assert!(!is_combined_rebuild_confirmed_for_core(0, false));
+        assert!(!is_combined_rebuild_confirmed_for_core(7, false));
+
+        // Zero revision is ignored so cold-start before any core starts never matches.
+        let gen1 = current_prism_input_generation();
+        assert!(!mark_combined_rebuild_confirmed_if_unchanged(0, gen1, None));
+        assert!(!is_combined_rebuild_confirmed_for_core(0, false));
+
+        assert!(mark_combined_rebuild_confirmed_if_unchanged(7, gen1, None));
+        assert!(is_combined_rebuild_confirmed_for_core(7, false));
+        // Unconfirmed reload or restarted core (different revision) must force rebuild.
+        assert!(!is_combined_rebuild_confirmed_for_core(7, true));
+        assert!(!is_combined_rebuild_confirmed_for_core(8, false));
+
+        // Invalidated rule annotations (e.g. direct config edit) must force rebuild.
+        set_rule_annotations_confirmed(false);
+        assert!(!is_combined_rebuild_confirmed_for_core(7, false));
+
+        set_rule_annotations_confirmed(true);
+        let gen2 = current_prism_input_generation();
+        assert!(mark_combined_rebuild_confirmed_if_unchanged(7, gen2, None));
+        assert!(is_combined_rebuild_confirmed_for_core(7, false));
+        // Rule-file / config writes call `invalidate_rule_insert_cache()` and
+        // must clear combined-rebuild confirmation AND advance input generation.
+        let was_output = RULE_OUTPUT_CONFIRMED.load(std::sync::atomic::Ordering::SeqCst);
+        let was_invalid = RULE_INSERT_CACHE_INVALIDATED.load(std::sync::atomic::Ordering::SeqCst);
+        invalidate_rule_insert_cache();
+        assert!(!is_combined_rebuild_confirmed_for_core(7, false));
+        // A stale rebuild that captured `gen2` before the concurrent mutation must
+        // NOT re-confirm the combined rebuild.
+        assert!(!mark_combined_rebuild_confirmed_if_unchanged(7, gen2, None));
+        assert!(!is_combined_rebuild_confirmed_for_core(7, false));
+
+        // Internal candidate preparation (`invalidate_rule_insert_cache_only`) must
+        // NOT advance input generation so the active rebuild can still confirm.
+        let gen3 = current_prism_input_generation();
+        invalidate_rule_insert_cache_only();
+        assert_eq!(current_prism_input_generation(), gen3);
+        assert!(mark_combined_rebuild_confirmed_if_unchanged(7, gen3, None));
+        assert!(is_combined_rebuild_confirmed_for_core(7, false));
+
+        RULE_INSERT_CACHE_INVALIDATED.store(was_invalid, std::sync::atomic::Ordering::SeqCst);
+        RULE_OUTPUT_CONFIRMED.store(was_output, std::sync::atomic::Ordering::SeqCst);
+
+        clear_combined_rebuild_confirmed();
+        assert!(!is_combined_rebuild_confirmed_for_core(7, false));
+
+        CONFIRMED_COMBINED_REBUILD_CORE_REV.store(was_rev, std::sync::atomic::Ordering::SeqCst);
         RULE_ANNOTATIONS_CONFIRMED.store(was_annotations, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -1743,5 +2063,40 @@ mod tests {
         .unwrap();
         restore_unchanged_provider_paths_yaml(&mut stripped, &modified, &before);
         assert_eq!(provider_path_yaml(&stripped), None);
+    }
+
+    #[test]
+    fn collect_override_input_digests_ignores_execution_log_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "zephyr-override-digest-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ov1.js"), b"function main(c) { return c; }").unwrap();
+        std::fs::write(dir.join("meta.json"), b"{\"items\":[]}").unwrap();
+        std::fs::write(
+            dir.join("ov1.log.json"),
+            b"{\"executed_at\":\"2026-01-01T00:00:00Z\"}",
+        )
+        .unwrap();
+
+        let mut before = BTreeMap::new();
+        assert!(collect_override_input_digests(&dir, true, &mut before).is_some());
+        assert!(before.contains_key("ov1.js"));
+        assert!(before.contains_key("meta.json"));
+        assert!(!before.contains_key("ov1.log.json"));
+
+        // Rewriting `{id}.log.json` after rebuild must not alter the snapshot.
+        std::fs::write(
+            dir.join("ov1.log.json"),
+            b"{\"executed_at\":\"2026-12-03T06:00:00Z\"}",
+        )
+        .unwrap();
+        let mut after = BTreeMap::new();
+        assert!(collect_override_input_digests(&dir, true, &mut after).is_some());
+        assert_eq!(before, after);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
