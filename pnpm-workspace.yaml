@@ -6,6 +6,9 @@ allowBuilds:
   '@parcel/watcher': true
   esbuild: true
 
+minimumReleaseAgeExclude:
+  - tar@8.0.5
+
 overrides:
   vite: 8.4.0
   # CVE-2024-4068: brace-expansion ReDoS — fix not backported to 1.x/2.x.
@@ -21,8 +24,8 @@ overrides:
   # cache poisoning (CVE-2026-13697, CVE-2026-14643), response desync
   # (CVE-2026-16728).  Transitive dep of @cyclonedx/cdxgen & cheerio.
   undici: 8.14.0
-  # CVE-2026-69152: tar uncontrolled recursion DoS via long-path member selection.
-  tar: 8.0.0
+  # tar: uncontrolled recursion, UnpackSync hang and path-reservation DoS (8.0.2+).
+  tar: 8.0.5
   # fast-uri: scheme spoofing, host confusion, path equivalence and scheme
   # injection in URI normalization.  Transitive dep of ajv (via cdxgen).
   fast-uri: 4.2.4

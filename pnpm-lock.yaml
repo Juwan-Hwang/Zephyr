@@ -187,7 +187,7 @@ overrides:
   ws: 8.23.1
   nanoid@3: 6.0.2
   undici: 8.14.0
-  tar: 8.0.0
+  tar: 8.0.5
   fast-uri: 4.2.4
   minimatch: 11.0.9
   glob@13: 14.0.6
@@ -2637,8 +2637,8 @@ packages:
   style-mod@4.1.5:
     resolution: {integrity: sha512-WQ2llCZa9sZSkJA+aOwpg5DkfbAXFKGh//t3MRTBeruFiSBC+GXUmbBzrw3bXyboCWAbtCW9InDfBsXrRD/rAg==}
 
-  tar@8.0.0:
-    resolution: {integrity: sha512-tpXKQS/jFJRDHsrSWBJf4SFCS7R2L/l7yDlujqDVMtb/Vafxcix6pbpHRjAsWUC0MwUfgjo+LYcYwQEpxbGV5Q==}
+  tar@8.0.5:
+    resolution: {integrity: sha512-iYroSHv/iVs5Bfy7uXCZVTye64oecqEETP3jvxksDcJlf8E3hreHYyhT+Qu7b+JgniditLaQbk4ZujNAnPEX9w==}
     engines: {node: '>=22'}
 
   thingies@2.6.1:
@@ -3212,7 +3212,7 @@ snapshots:
       read-package-json-fast: 5.0.0
       semver: 7.8.5
       ssri: 13.0.1
-      tar: 8.0.0
+      tar: 8.0.5
       treeverse: 3.0.0
       undici: 8.14.0
       walk-up-path: 4.0.0
@@ -5253,7 +5253,7 @@ snapshots:
 
   style-mod@4.1.5: {}
 
-  tar@8.0.0: {}
+  tar@8.0.5: {}
 
   thingies@2.6.1(tslib@2.9.1):
     dependencies:
