@@ -368,6 +368,15 @@ pub struct CoreStartResult {
     /// May differ from the requested config if a fallback occurred.
     /// `None` means a minimal/generated config was used.
     pub active_config: Option<String>,
+    /// `true` when `start_core` reused an already-running core instance on the
+    /// same config (e.g. lightweight-mode reopen or `WebView2` crash recovery)
+    /// instead of spawning a new core process.
+    pub already_running: bool,
+    /// `true` when `already_running` is `true` and a full combined Prism +
+    /// overrides rebuild has already been confirmed on this exact core
+    /// instance, allowing the recreated frontend to skip the redundant startup
+    /// rebuild.
+    pub prism_already_applied: bool,
 }
 
 #[derive(serde::Serialize)]
