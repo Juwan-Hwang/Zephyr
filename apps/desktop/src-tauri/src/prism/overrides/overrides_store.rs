@@ -405,6 +405,7 @@ pub fn write_content(state: &PrismState, id: &str, content: &str) -> Result<(), 
     let path = dir.join(item.content_filename());
     write_file_secure(&path, content).map_err(|e| format!("Failed to write content: {e}"))?;
     note_content_write(&path);
+    crate::prism::host::clear_combined_rebuild_confirmed();
     Ok(())
 }
 
@@ -483,7 +484,9 @@ fn save_meta_inner(state: &PrismState, meta: &OverrideMeta) -> Result<(), String
     let path = meta_path(state)?;
     let json =
         serde_json::to_string_pretty(meta).map_err(|e| format!("Failed to serialize meta: {e}"))?;
-    write_file_secure(&path, &json).map_err(|e| format!("Failed to write meta.json: {e}"))
+    write_file_secure(&path, &json).map_err(|e| format!("Failed to write meta.json: {e}"))?;
+    crate::prism::host::clear_combined_rebuild_confirmed();
+    Ok(())
 }
 
 #[cfg(test)]

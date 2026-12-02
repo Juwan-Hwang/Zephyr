@@ -509,19 +509,36 @@ pub(crate) struct ExplicitExitFlag(pub(crate) Arc<std::sync::atomic::AtomicBool>
 /// with millisecond latency. The heartbeat only fires when Layer 1 is absent
 /// (non-Windows) or silently fails.
 pub(crate) struct WebviewHealth {
-    /// Unix-millis timestamp of the last heartbeat from the frontend.
+    /// Monotonic-millis timestamp of the last heartbeat from the frontend.
     /// Updated atomically — no mutex, no allocation, nanosecond-level cost.
     ///
     /// Sentinel: `i64::MIN` means "explicitly invalidated" (written only by
-    /// `invalidate_heartbeat()` after window destroy). The initial value is
+    /// `invalidate_heartbeat()` after window destroy or crash). The initial value is
     /// `monotonic_ms()` (app startup time, always ≥ 1), so the cold-start
     /// window before the first frontend heartbeat arrives is not mistaken for
     /// a dead webview.
     pub last_heartbeat_ms: AtomicI64,
     /// Idempotent reconstruction gate. When `true`, a reconstruction is
-    /// already in progress and concurrent callers should skip.
+    /// already in progress and concurrent callers should skip (or coalesce show intent).
     /// Toggled via `compare_exchange` for lock-free mutual exclusion.
     pub reconstructing: std::sync::atomic::AtomicBool,
+    /// Coalesces user "show window" clicks that arrive while an async window
+    /// reconstruction is in progress so a background hidden recovery still
+    /// surfaces the window once it finishes building.
+    pub pending_show_after_recreate: std::sync::atomic::AtomicBool,
+    /// Prevents concurrent Windows pre-show OS health probes from stacking on
+    /// rapid tray double-clicks or `single_instance` wakeups.
+    #[cfg(target_os = "windows")]
+    pub show_probe_in_flight: std::sync::atomic::AtomicBool,
+    /// Set to `true` only when background crash recovery recreates a window
+    /// that was hidden-to-tray (`show_after = false`). Consumed once by the
+    /// recreated page's startup `show_main_window(from_startup = true)` call so
+    /// background recovery never unexpectedly pops up a hidden window.
+    pub suppress_startup_auto_show: std::sync::atomic::AtomicBool,
+    /// Signaled by `WindowEvent::Destroyed` when `"main"` is removed from Tauri's
+    /// window registry, allowing async recreation to wait deterministically instead
+    /// of racing `window.destroy()` against `WebviewWindowBuilder::new(app, "main", ...)`.
+    pub destroy_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Default for WebviewHealth {
@@ -531,6 +548,11 @@ impl Default for WebviewHealth {
             // (before the first heartbeat arrives) is not falsely judged dead.
             last_heartbeat_ms: AtomicI64::new(monotonic_ms()),
             reconstructing: std::sync::atomic::AtomicBool::new(false),
+            pending_show_after_recreate: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "windows")]
+            show_probe_in_flight: std::sync::atomic::AtomicBool::new(false),
+            suppress_startup_auto_show: std::sync::atomic::AtomicBool::new(false),
+            destroy_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -631,7 +653,7 @@ pub(crate) fn try_acquire_reconstruct_gate(app: &tauri::AppHandle) -> bool {
     if let Some(health) = app.try_state::<WebviewHealth>() {
         health
             .reconstructing
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     } else {
         true
@@ -641,21 +663,76 @@ pub(crate) fn try_acquire_reconstruct_gate(app: &tauri::AppHandle) -> bool {
 /// Release the reconstruction gate after reconstruction finishes.
 pub(crate) fn release_reconstruct_gate(app: &tauri::AppHandle) {
     if let Some(health) = app.try_state::<WebviewHealth>() {
-        health.reconstructing.store(false, Ordering::Release);
+        health.reconstructing.store(false, Ordering::SeqCst);
     }
 }
 
-/// Check whether the webview is alive based on the last heartbeat timestamp.
+/// Returns `true` when an async main-window reconstruction is currently in flight.
+#[cfg(target_os = "windows")]
+#[must_use]
+pub(crate) fn is_reconstructing(app: &tauri::AppHandle) -> bool {
+    app.try_state::<WebviewHealth>()
+        .is_some_and(|health| health.reconstructing.load(Ordering::SeqCst))
+}
+
+/// Wake any async window reconstruction waiting for the old `"main"` window to
+/// finish tearing down after `window.destroy()`.
+pub(crate) fn notify_main_window_destroyed(app: &tauri::AppHandle) {
+    if let Some(health) = app.try_state::<WebviewHealth>() {
+        health.destroy_notify.notify_waiters();
+    }
+}
+
+/// RAII guard that releases `WebviewHealth::reconstructing` on drop and drains
+/// any show request that raced between consuming `pending_show_after_recreate`
+/// and releasing the gate (`SeqCst` Dekker handoff).
+struct ReconstructGateGuard {
+    app: tauri::AppHandle,
+    recreation_ready: bool,
+}
+
+impl Drop for ReconstructGateGuard {
+    fn drop(&mut self) {
+        release_reconstruct_gate(&self.app);
+        if self.recreation_ready
+            && self.app.try_state::<WebviewHealth>().is_some_and(|health| {
+                health
+                    .pending_show_after_recreate
+                    .swap(false, Ordering::SeqCst)
+            })
+        {
+            show_or_recreate_main_window(&self.app);
+        }
+    }
+}
+
+/// RAII guard that releases `WebviewHealth::show_probe_in_flight` on drop.
+#[cfg(target_os = "windows")]
+struct ShowProbeGuard {
+    app: tauri::AppHandle,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ShowProbeGuard {
+    fn drop(&mut self) {
+        if let Some(health) = self.app.try_state::<WebviewHealth>() {
+            health.show_probe_in_flight.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Check whether the webview is alive based on the last heartbeat timestamp
+/// (and on Windows, whether OS-level probing has already flagged the browser
+/// process as dead/suspended/hung).
 ///
 /// Returns `false` if the heartbeat has been explicitly invalidated via
-/// [`invalidate_heartbeat`] (sentinel `i64::MIN`), even if the window is
-/// currently hidden — this ensures crash recovery proceeds during
-/// hidden-to-tray crashes.
+/// [`invalidate_heartbeat`] (sentinel `i64::MIN`) or if Windows OS probing
+/// flagged the browser unhealthy — even if the window is currently hidden.
 ///
-/// Otherwise returns `true` if the heartbeat is recent (< `HEARTBEAT_TIMEOUT_SECS`),
-/// if the window is currently hidden (browser engine throttles JS timers
-/// when hidden, so the heartbeat naturally stops), or if the health state
-/// is not yet registered.
+/// Otherwise returns `true` if the window is currently hidden (browser engine
+/// throttles JS timers when hidden, so the JS heartbeat naturally stops),
+/// if the heartbeat is recent (< `HEARTBEAT_TIMEOUT_SECS`), or if the health
+/// state is not yet registered.
 pub(crate) fn is_webview_alive(app: &tauri::AppHandle) -> bool {
     if let Some(health) = app.try_state::<WebviewHealth>() {
         let last = health.last_heartbeat_ms.load(Ordering::Relaxed);
@@ -663,14 +740,19 @@ pub(crate) fn is_webview_alive(app: &tauri::AppHandle) -> bool {
         // hidden-window shortcut below.  Otherwise, if `WebView2` crashes
         // while the window is hidden-to-tray, invalidate_heartbeat() would
         // set the sentinel but is_webview_alive() would short-circuit to
-        // `true` at the hidden check, causing recreate_window() to skip
-        // recreation and leaving a transparent zombie window.
+        // `true` at the hidden check, causing recreation to be skipped.
         if last == i64::MIN {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        if webview_recovery::is_browser_known_unhealthy() {
             return false;
         }
         // If the window is hidden, the browser engine throttles JS timers,
         // so the heartbeat will naturally stop. Treat the webview as alive
-        // to avoid false-positive recreation when showing.
+        // to avoid false-positive recreation when showing (on Windows, the
+        // pre-show OS probe independently verifies the browser process before
+        // calling `show()` / `set_focus()`).
         if let Some(window) = app.get_webview_window("main") {
             if !window.is_visible().unwrap_or(true) {
                 return true;
@@ -689,44 +771,226 @@ pub(crate) fn is_webview_alive(app: &tauri::AppHandle) -> bool {
     }
 }
 
-/// Show or recreate the main window, detecting dead webviews.
+/// Surface an existing healthy main window (unminimize, show, focus, update hold, grace period).
+fn surface_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    if let Some(health) = app.try_state::<WebviewHealth>() {
+        health
+            .suppress_startup_auto_show
+            .store(false, Ordering::Release);
+    }
+    let was_visible = window.is_visible().unwrap_or(true);
+    let _ = window.unminimize();
+    let shown = window.show().is_ok();
+    let _ = window.set_focus();
+    // Shown again, focused or not: a close the update hold turned
+    // into a hide no longer stands. Still hidden (show failed), it
+    // does, and the page is released when the hold ends.
+    if shown {
+        updater::window_reopened();
+    }
+    // Only apply the grace period when the window was previously
+    // hidden — if it was already visible, the heartbeat is current and
+    // artificially aging it could cause false-positive recreation.
+    if !was_visible {
+        reset_heartbeat_grace(app);
+    }
+}
+
+/// Record user intent to show the main window if an async reconstruction is
+/// already running. Returns `true` if reconstruction is still active and will
+/// handle surfacing the window; returns `false` if the gate already released
+/// (in which case the caller should proceed normally).
+fn coalesce_show_if_reconstructing(app: &tauri::AppHandle) -> bool {
+    let Some(health) = app.try_state::<WebviewHealth>() else {
+        return false;
+    };
+    if !health.reconstructing.load(Ordering::SeqCst) {
+        return false;
+    }
+    health
+        .pending_show_after_recreate
+        .store(true, Ordering::SeqCst);
+    health
+        .suppress_startup_auto_show
+        .store(false, Ordering::Release);
+    // SeqCst Dekker re-check: if the reconstruction gate released between our
+    // first check and setting `pending_show_after_recreate`, reclaim the flag
+    // (if `ReconstructGateGuard::drop` did not already drain it) and let this
+    // caller show the window directly.
+    if health.reconstructing.load(Ordering::SeqCst) {
+        true
+    } else {
+        !health
+            .pending_show_after_recreate
+            .swap(false, Ordering::SeqCst)
+    }
+}
+
+/// Show or recreate the main window, detecting dead or frozen webviews.
 ///
-/// This is the unified entry point for all "show window" paths:
-/// - `show_main_window` command (called from frontend)
-/// - Tray icon click
+/// Unified entry point for all "show window" paths:
+/// - `show_main_window` command (called from frontend / global shortcut)
+/// - Tray icon left-click / menu "Show"
 /// - Single-instance plugin (second launch)
 ///
-/// If the window exists but the webview heartbeat is stale (`WebView2` crash
-/// not caught by Layer 1, or non-Windows platform), the zombie window is
-/// destroyed and a fresh one is created.
+/// ## Windows deadlock prevention
+/// On Windows, calling `window.show()` or `window.set_focus()` synchronously
+/// while the embedded `msedgewebview2.exe` browser process is stuck suspended
+/// (e.g. `SuspendCount > 0` after `crashpad-handler` OOM) deadlocks the host
+/// main UI thread inside `win32k` (`NtUserShowWindow` / `NtUserSetForegroundWindow`)
+/// forever. Therefore, on Windows this function always runs a bounded OS-level
+/// browser health probe off the main thread BEFORE touching `show()` / `set_focus()`,
+/// and also avoids synchronous `WM_COPYDATA` re-entrancy from `single_instance`.
 pub(crate) fn show_or_recreate_main_window(app: &tauri::AppHandle) {
-    // Fast path: window exists and webview is alive — just show it.
-    if let Some(window) = app.get_webview_window("main") {
-        let was_visible = window.is_visible().unwrap_or(true);
-        if is_webview_alive(app) {
-            let shown = window.show().is_ok();
-            let _ = window.set_focus();
-            // Shown again, focused or not: a close the update hold turned
-            // into a hide no longer stands. Still hidden (show failed), it
-            // does, and the page is released when the hold ends.
-            if shown {
-                updater::window_reopened();
-            }
-            // Only apply the grace period when the window was previously
-            // hidden — if it was already visible, the heartbeat is current and
-            // artificially aging it could cause false-positive recreation.
-            if !was_visible {
-                reset_heartbeat_grace(app);
-            }
-            return;
-        }
+    if coalesce_show_if_reconstructing(app) {
+        return;
     }
 
-    // Slow path: window missing or webview dead.
-    // Acquire the reconstruction gate BEFORE destroying the zombie window.
-    // If another caller already holds the gate, we must not destroy the
-    // existing window — otherwise the app is left in a windowless state.
+    // Fast shortcut when there is no main window at all (e.g. lightweight mode):
+    // no existing window to probe or destroy — schedule immediate creation.
+    if app.get_webview_window("main").is_none() {
+        schedule_main_window_recreation(app, true);
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(health) = app.try_state::<WebviewHealth>() {
+            if health
+                .show_probe_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+        }
+
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _probe_guard = ShowProbeGuard {
+                app: app_handle.clone(),
+            };
+
+            if coalesce_show_if_reconstructing(&app_handle) {
+                return;
+            }
+            if app_handle.get_webview_window("main").is_none() {
+                schedule_main_window_recreation(&app_handle, true);
+                return;
+            }
+
+            // Probe WebView2 browser health off the main UI thread so a suspended
+            // or hung `msedgewebview2.exe` can never deadlock our main thread.
+            let os_health = tokio::task::spawn_blocking(|| {
+                webview_recovery::probe_browser_health(webview_recovery::PRE_SHOW_PROBE_TIMEOUT_MS)
+            })
+            .await
+            .unwrap_or(webview_recovery::WebviewOsHealth::Unknown);
+
+            if os_health.is_unhealthy() {
+                emit_warn!(
+                    System,
+                    SYS_WEBVIEW_BROWSER_FROZEN,
+                    "Pre-show OS probe detected unhealthy WebView2 browser ({os_health:?}) — skipping show() and recreating window"
+                );
+                invalidate_heartbeat(&app_handle);
+                schedule_main_window_recreation_with_zombie(
+                    &app_handle,
+                    true,
+                    os_health.zombie_target_to_terminate(),
+                );
+                return;
+            }
+
+            if !is_webview_alive(&app_handle) {
+                emit_info!(
+                    System,
+                    SYS_HEARTBEAT_STALE,
+                    "Webview heartbeat stale — recreating window"
+                );
+                schedule_main_window_recreation(&app_handle, true);
+                return;
+            }
+
+            let app_ui = app_handle.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                if coalesce_show_if_reconstructing(&app_ui) {
+                    return;
+                }
+                if let Some(window) = app_ui.get_webview_window("main") {
+                    if is_webview_alive(&app_ui) {
+                        surface_main_window(&app_ui, &window);
+                        return;
+                    }
+                }
+                schedule_main_window_recreation(&app_ui, true);
+            });
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(window) = app.get_webview_window("main") {
+            if is_webview_alive(app) {
+                surface_main_window(app, &window);
+                return;
+            }
+        }
+        emit_info!(
+            System,
+            SYS_HEARTBEAT_STALE,
+            "Webview heartbeat stale — recreating window"
+        );
+        schedule_main_window_recreation(app, true);
+    }
+}
+
+/// Schedule async destruction and recreation of the main window while preserving
+/// its current visibility (hidden-to-tray crashes stay hidden; visible crashes
+/// resurface).
+#[cfg(target_os = "windows")]
+pub(crate) fn schedule_main_window_recreation_preserving_visibility(app: &tauri::AppHandle) {
+    // Capture visibility *before* destroying the old window so crash recovery
+    // respects the hidden-to-tray state.
+    let was_visible = app
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(true));
+    schedule_main_window_recreation(app, was_visible);
+}
+
+/// Schedule async destruction and recreation of the main window.
+pub(crate) fn schedule_main_window_recreation(app: &tauri::AppHandle, show_after: bool) {
+    #[cfg(target_os = "windows")]
+    schedule_main_window_recreation_with_zombie(app, show_after, None);
+
+    #[cfg(not(target_os = "windows"))]
+    schedule_main_window_recreation_impl(app, show_after);
+}
+
+#[cfg(target_os = "windows")]
+fn schedule_main_window_recreation_with_zombie(
+    app: &tauri::AppHandle,
+    show_after: bool,
+    zombie_browser: Option<webview_recovery::ZombieBrowserTarget>,
+) {
+    schedule_main_window_recreation_impl(app, show_after, zombie_browser);
+}
+
+/// Destroy any existing zombie `"main"` window asynchronously, wait for Tauri's
+/// `WindowEvent::Destroyed` teardown so `"main"` is actually removed from the
+/// registry, and then build a fresh `"main"` window on the main thread.
+///
+/// Fixing the `window.destroy()` → `build("main")` race guarantees recreation
+/// never fails with `a webview with label 'main' already exists`.
+fn schedule_main_window_recreation_impl(
+    app: &tauri::AppHandle,
+    show_after: bool,
+    #[cfg(target_os = "windows")] zombie_browser: Option<webview_recovery::ZombieBrowserTarget>,
+) {
     if !try_acquire_reconstruct_gate(app) {
+        if show_after {
+            let _ = coalesce_show_if_reconstructing(app);
+        }
         emit_info!(
             System,
             SYS_RECONSTRUCTION_SKIPPED,
@@ -735,57 +999,229 @@ pub(crate) fn show_or_recreate_main_window(app: &tauri::AppHandle) {
         return;
     }
 
-    // Double-check: another caller may have already recreated the window
-    // while we were waiting for the gate.
-    if let Some(window) = app.get_webview_window("main") {
-        let was_visible = window.is_visible().unwrap_or(true);
-        if is_webview_alive(app) {
-            let shown = window.show().is_ok();
-            let _ = window.set_focus();
-            if shown {
-                updater::window_reopened();
+    if let Some(health) = app.try_state::<WebviewHealth>() {
+        health
+            .pending_show_after_recreate
+            .store(show_after, Ordering::SeqCst);
+        // Only suppress the newly loaded page's startup auto-show when we are
+        // recreating a window silently in the background (`show_after == false`).
+        health
+            .suppress_startup_auto_show
+            .store(!show_after, Ordering::Release);
+    }
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut gate = ReconstructGateGuard {
+            app: app_handle.clone(),
+            recreation_ready: false,
+        };
+
+        // Double-check: another path may have already recreated a healthy window.
+        if app_handle.get_webview_window("main").is_some() && is_webview_alive(&app_handle) {
+            let should_show = app_handle
+                .try_state::<WebviewHealth>()
+                .is_some_and(|h| h.pending_show_after_recreate.swap(false, Ordering::SeqCst));
+            if should_show {
+                let app_ui = app_handle.clone();
+                let _ = app_handle.run_on_main_thread(move || {
+                    if let Some(window) = app_ui.get_webview_window("main") {
+                        surface_main_window(&app_ui, &window);
+                    }
+                });
             }
-            // Same conditional grace period as the fast path above.
-            if !was_visible {
-                reset_heartbeat_grace(app);
-            }
-            release_reconstruct_gate(app);
+            gate.recreation_ready = true;
+            emit_info!(
+                System,
+                SYS_RECONSTRUCTION_SKIPPED,
+                "Window already recreated and alive — skipping"
+            );
             return;
         }
-    }
 
-    // Destroy zombie if it exists (now safe — we hold the gate).
-    if let Some(window) = app.get_webview_window("main") {
-        emit_info!(
-            System,
-            SYS_HEARTBEAT_STALE,
-            "Webview heartbeat stale — recreating window"
-        );
-        speed_test::speed_test_cancel(None);
-        speed_test::lookup_exit_ip_cancel();
-        let _ = window.destroy();
-    }
+        // On Windows, resolve and terminate any confirmed zombie WebView2 browser
+        // BEFORE calling `window.destroy()` — even on recovery paths (e.g. stale
+        // heartbeat / GPU crash loop) that did not supply a pre-probed target.
+        // Otherwise `DestroyWindow` can hang on a suspended child HWND and the
+        // zombie would continue holding `EBWebView\lockfile`.
+        #[cfg(target_os = "windows")]
+        terminate_zombie_browser_before_destroy(&app_handle, zombie_browser).await;
 
-    match recreate_main_window(app) {
-        Ok(window) => {
-            // `recreate_main_window()` internally calls `touch_heartbeat()`
-            // which clears the `i64::MIN` sentinel, preventing a queued
-            // `recreate_window` closure from destroying this new window.
-            let shown = window.show().is_ok();
-            let _ = window.set_focus();
-            if shown {
-                updater::window_reopened();
+        // Cancel in-flight diagnostics and confirm the old `"main"` window is
+        // actually gone before attempting to build its replacement.
+        if app_handle.get_webview_window("main").is_some() {
+            speed_test::speed_test_cancel(None);
+            speed_test::lookup_exit_ip_cancel();
+            if let Err(err) = destroy_main_window_and_wait(&app_handle).await {
+                emit_error!(
+                    System,
+                    SYS_WINDOW_RECREATE_FAILED,
+                    "Failed to tear down old main window before recreation: {err}"
+                );
+                return;
             }
         }
-        Err(e) => {
+
+        // Build the fresh main window on the UI thread (with one short retry in
+        // case Tauri's internal label cleanup lagged a few milliseconds behind).
+        let mut last_err = None;
+        for attempt in 0..2 {
+            match build_and_surface_main_window_on_ui(&app_handle).await {
+                Ok(()) => {
+                    last_err = None;
+                    gate.recreation_ready = true;
+                    break;
+                }
+                Err(err) => {
+                    let retryable = attempt == 0 && err.contains("already exists");
+                    last_err = Some(err);
+                    if retryable {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = last_err {
             emit_error!(
                 System,
                 SYS_WINDOW_RECREATE_FAILED,
-                "Failed to recreate main window: {e}"
+                "Failed to recreate main window: {err}"
             );
         }
+    });
+}
+
+#[cfg(target_os = "windows")]
+async fn terminate_zombie_browser_before_destroy(
+    app: &tauri::AppHandle,
+    known_zombie: Option<webview_recovery::ZombieBrowserTarget>,
+) {
+    let target = if known_zombie.is_some() {
+        known_zombie
+    } else if app.get_webview_window("main").is_some() {
+        tokio::task::spawn_blocking(|| {
+            webview_recovery::probe_browser_health(webview_recovery::PRE_DESTROY_PROBE_TIMEOUT_MS)
+                .zombie_target_to_terminate()
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
+    if let Some(zombie) = target {
+        let _ = tokio::task::spawn_blocking(move || {
+            webview_recovery::terminate_zombie_browser_if_needed(zombie)
+        })
+        .await;
     }
-    release_reconstruct_gate(app);
+}
+
+/// Request destruction of `"main"` without blocking the Tokio runtime and wait
+/// (bounded to 2.5 s total covering BOTH the `destroy()` dispatch and registry
+/// removal) until `"main"` is actually removed from Tauri's window registry.
+async fn destroy_main_window_and_wait(app: &tauri::AppHandle) -> Result<(), String> {
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+
+    let notify = app
+        .try_state::<WebviewHealth>()
+        .map(|health| std::sync::Arc::clone(&health.destroy_notify));
+
+    // Register notification listener BEFORE triggering `window.destroy()` so
+    // fast teardown cannot cause a missed wakeup.
+    let notified = notify.as_ref().map(|n| n.notified());
+    tokio::pin!(notified);
+    if let Some(fut) = notified.as_mut().as_pin_mut() {
+        fut.enable();
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2_500);
+    // Run `window.destroy()` off the async worker thread and bound it with the
+    // shared teardown deadline so a stuck native `DestroyWindow` cannot stall
+    // the reconstruction task forever.
+    let mut destroy_task = tokio::task::spawn_blocking(move || window.destroy());
+    let mut destroy_done = false;
+    let mut destroy_error: Option<String> = None;
+
+    while app.get_webview_window("main").is_some() || !destroy_done {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = (deadline - now).min(std::time::Duration::from_millis(25));
+        tokio::select! {
+            res = &mut destroy_task, if !destroy_done => {
+                destroy_done = true;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => destroy_error = Some(err.to_string()),
+                    Err(join_err) => destroy_error = Some(format!("destroy task failed: {join_err}")),
+                }
+                if app.get_webview_window("main").is_none() {
+                    break;
+                }
+            }
+            () = async {
+                if let Some(fut) = notified.as_mut().as_pin_mut() {
+                    fut.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if let Some(n) = notify.as_ref() {
+                    notified.set(Some(n.notified()));
+                    if let Some(rearmed) = notified.as_mut().as_pin_mut() {
+                        rearmed.enable();
+                    }
+                }
+                if app.get_webview_window("main").is_none() && destroy_done {
+                    break;
+                }
+            }
+            () = tokio::time::sleep(step) => {}
+        }
+    }
+
+    if app.get_webview_window("main").is_some() {
+        if let Some(err) = destroy_error {
+            return Err(format!(
+                "window.destroy() failed ({err}) and 'main' is still registered"
+            ));
+        }
+        return Err("timed out waiting 2.5s for old 'main' window removal".to_owned());
+    }
+    Ok(())
+}
+
+/// Dispatch `recreate_main_window` onto the main UI thread and await its result.
+async fn build_and_surface_main_window_on_ui(app: &tauri::AppHandle) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let app_ui = app.clone();
+    app.run_on_main_thread(move || {
+        let res = match recreate_main_window(&app_ui) {
+            Ok(window) => {
+                let should_show = app_ui
+                    .try_state::<WebviewHealth>()
+                    .is_some_and(|h| h.pending_show_after_recreate.swap(false, Ordering::SeqCst));
+                if should_show {
+                    surface_main_window(&app_ui, &window);
+                }
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        let _ = tx.send(res);
+    })
+    .map_err(|e| e.to_string())?;
+
+    rx.await
+        .map_err(|err| format!("Main thread dropped window recreation channel: {err}"))?
 }
 
 /// Full third-party license texts shipped with the app. The file is embedded
@@ -1575,7 +2011,16 @@ fn heartbeat(state: tauri::State<WebviewHealth>) {
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-fn show_main_window(app: tauri::AppHandle) {
+fn show_main_window(app: tauri::AppHandle, from_startup: Option<bool>) {
+    if from_startup == Some(true)
+        && app.try_state::<WebviewHealth>().is_some_and(|health| {
+            health
+                .suppress_startup_auto_show
+                .swap(false, Ordering::AcqRel)
+        })
+    {
+        return;
+    }
     show_or_recreate_main_window(&app);
 }
 
@@ -1583,20 +2028,17 @@ fn show_main_window(app: tauri::AppHandle) {
 /// Dimensions and properties mirror the config-defined window so that the
 /// recreated window is visually identical to the original.
 ///
-/// The `on_page_load` callback re-arms the `WebView2` crash recovery handler
-/// (Layer 1) once the new webview finishes loading — this covers both the
-/// initial creation and every subsequent recreation.
+/// On Windows, crash recovery (`ProcessFailed` + `BrowserProcessId` tracking)
+/// is armed right after `build()` succeeds, with `on_page_load` as fallback
+/// if the controller was not yet ready.
 pub(crate) fn recreate_main_window(
     app: &tauri::AppHandle,
 ) -> Result<tauri::WebviewWindow, tauri::Error> {
-    // Touch heartbeat immediately so that a show request arriving during
-    // page load doesn't mistake the fresh webview for a dead one (which
-    // would cause an infinite destroy→recreate loop). The `on_page_load`
-    // callback will touch again once the page finishes loading.
-    touch_heartbeat(app);
+    #[cfg(target_os = "windows")]
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(target_os = "windows")]
+    let armed_on_load = std::sync::Arc::clone(&armed);
 
-    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
-    let armed = std::sync::atomic::AtomicBool::new(false);
     let window_builder =
         tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
             .title("Zephyr")
@@ -1609,14 +2051,15 @@ pub(crate) fn recreate_main_window(
                 if payload.event() == tauri::webview::PageLoadEvent::Finished {
                     #[cfg(target_os = "windows")]
                     {
-                        if !armed.swap(true, Ordering::Relaxed) {
-                            if let Err(e) = webview_recovery::arm_crash_recovery(&webview_window) {
-                                emit_error!(
-                                    System,
-                                    SYS_CRASH_RECOVERY_ARM_FAILED,
-                                    "Failed to arm crash recovery: {e}"
-                                );
-                            }
+                        if let Err(e) = webview_recovery::arm_crash_recovery_with_flag(
+                            &webview_window,
+                            Some(std::sync::Arc::clone(&armed_on_load)),
+                        ) {
+                            emit_error!(
+                                System,
+                                SYS_CRASH_RECOVERY_ARM_FAILED,
+                                "Failed to arm crash recovery: {e}"
+                            );
                         }
                     }
                     // Reset heartbeat timestamp so Layer 2 doesn't falsely
@@ -1630,6 +2073,24 @@ pub(crate) fn recreate_main_window(
     let window_builder = window_builder.transparent(true);
 
     let window = window_builder.build()?;
+
+    // Touch heartbeat ONLY after `build()` succeeds: if `build()` errors (e.g.
+    // a transient label collision), leaving the `i64::MIN` sentinel intact ensures
+    // the next show attempt retries instead of assuming the dead window is alive
+    // for the next 45 seconds.
+    touch_heartbeat(app);
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(e) = webview_recovery::arm_crash_recovery_with_flag(&window, Some(armed)) {
+            emit_warn!(
+                System,
+                SYS_CRASH_RECOVERY_ARM_FAILED,
+                "Immediate crash recovery arming deferred to on_page_load: {e}"
+            );
+        }
+    }
+
     // Restore saved window state (position, size, maximized) if available.
     // Called while the window is still invisible to prevent a visual flash
     // from the default position/size before the saved state is applied.
@@ -2241,17 +2702,22 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
-                    // Only invalidate the heartbeat if the main window is
-                    // actually gone.  This prevents an asynchronous destroy
-                    // event from the old window from invalidating the
-                    // heartbeat of a newly recreated window.
-                    if window.label() == "main"
-                        && window.app_handle().get_webview_window("main").is_none()
-                    {
-                        speed_test::speed_test_cancel(None);
-                        speed_test::lookup_exit_ip_cancel();
-                        invalidate_heartbeat(window.app_handle());
-                        crate::prism::spawn_runtime_dns_restore(window.app_handle());
+                    if window.label() == "main" {
+                        #[cfg(target_os = "windows")]
+                        {
+                            let destroyed_hwnd = window.hwnd().map_or(0, |h| h.0 as isize);
+                            webview_recovery::clear_tracked_window_for_hwnd(destroyed_hwnd);
+                        }
+                        notify_main_window_destroyed(window.app_handle());
+                        // Only invalidate the heartbeat if the main window is actually
+                        // gone. This prevents an asynchronous destroy event from the old
+                        // window from clobbering a newly recreated window.
+                        if window.app_handle().get_webview_window("main").is_none() {
+                            speed_test::speed_test_cancel(None);
+                            speed_test::lookup_exit_ip_cancel();
+                            invalidate_heartbeat(window.app_handle());
+                            crate::prism::spawn_runtime_dns_restore(window.app_handle());
+                        }
                     }
                 }
                 // Only Windows picks the idle tray glyph by colour mode
@@ -2701,6 +3167,7 @@ pub fn run() {
                 // flight must not turn the proxy back on.
                 #[cfg(target_os = "windows")]
                 {
+                    webview_recovery::stop_watchdog();
                     let explicit = handle
                         .try_state::<ExplicitExitFlag>()
                         .is_some_and(|flag| flag.0.swap(true, std::sync::atomic::Ordering::SeqCst));
@@ -3043,5 +3510,33 @@ mod tests {
         assert!(!limiter.check_rate_limit("cmd_a", 500));
         assert!(!limiter.check_rate_limit("cmd_b", 500));
         assert!(limiter.check_rate_limit("cmd_c", 500));
+    }
+
+    #[test]
+    fn test_webview_health_defaults_and_destroy_notify() {
+        let health = WebviewHealth::default();
+        assert!(health.last_heartbeat_ms.load(Ordering::Relaxed) >= 1);
+        assert!(!health.reconstructing.load(Ordering::Relaxed));
+        assert!(!health.pending_show_after_recreate.load(Ordering::Relaxed));
+        #[cfg(target_os = "windows")]
+        assert!(!health.show_probe_in_flight.load(Ordering::Relaxed));
+        assert!(!health.suppress_startup_auto_show.load(Ordering::Relaxed));
+
+        let rt_res = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        assert!(rt_res.is_ok());
+        if let Ok(rt) = rt_res {
+            rt.block_on(async {
+                let notified = health.destroy_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                health.destroy_notify.notify_waiters();
+                let woke = tokio::time::timeout(Duration::from_millis(200), notified)
+                    .await
+                    .is_ok();
+                assert!(woke);
+            });
+        }
     }
 }

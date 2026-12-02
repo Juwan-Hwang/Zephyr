@@ -32,10 +32,15 @@ static RULE_INSERT_CACHE_REVISION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static RULE_OUTPUT_CONFIRMED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// `CoreData::instance_revision()` for which a full combined (`with_overrides = true`)
+/// Prism rebuild has been confirmed via HTTP 2xx hot-reload. `0` means none confirmed.
+static CONFIRMED_COMBINED_REBUILD_CORE_REV: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn invalidate_rule_insert_cache() {
     RULE_INSERT_CACHE_INVALIDATED.store(true, std::sync::atomic::Ordering::SeqCst);
     RULE_OUTPUT_CONFIRMED.store(false, std::sync::atomic::Ordering::SeqCst);
+    clear_combined_rebuild_confirmed();
 }
 
 /// A restored file does not restore the dependency's candidate annotations.
@@ -214,6 +219,39 @@ pub(crate) fn confirm_compiled_rule_annotations(app: &tauri::AppHandle) {
 #[must_use]
 pub(crate) fn rule_annotations_confirmed() -> bool {
     RULE_ANNOTATIONS_CONFIRMED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Record that a full combined Prism + overrides rebuild succeeded and was
+/// confirmed live on `core_revision`.
+pub(crate) fn mark_combined_rebuild_confirmed(core_revision: u64) {
+    if core_revision != 0 {
+        CONFIRMED_COMBINED_REBUILD_CORE_REV
+            .store(core_revision, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Clear the confirmed combined-rebuild revision (e.g. after a non-combined
+/// rebuild that intentionally omits overrides).
+pub(crate) fn clear_combined_rebuild_confirmed() {
+    CONFIRMED_COMBINED_REBUILD_CORE_REV.store(0, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns `true` when the running core at `core_revision` already has a
+/// confirmed full combined Prism + overrides build active with matching rule
+/// annotations and no unconfirmed reload in flight.
+///
+/// Lock-free (pure atomic reads) so callers holding `MihomoState` can query it
+/// safely without lock-ordering issues.
+#[must_use]
+pub(crate) fn is_combined_rebuild_confirmed_for_core(
+    core_revision: u64,
+    runtime_reload_unconfirmed: bool,
+) -> bool {
+    core_revision != 0
+        && !runtime_reload_unconfirmed
+        && CONFIRMED_COMBINED_REBUILD_CORE_REV.load(std::sync::atomic::Ordering::Acquire)
+            == core_revision
+        && rule_annotations_confirmed()
 }
 
 thread_local! {
@@ -807,6 +845,12 @@ impl PrismHost for ZephyrPrismHost {
         CURRENT_APPLY_PUBLISHED.with(|published| published.set(true));
         RULE_OUTPUT_CONFIRMED.store(false, std::sync::atomic::Ordering::SeqCst);
         set_rule_annotations_confirmed(false);
+        // A direct (non-deferred) `apply_config` replaces `run_config.yaml` without
+        // running the combined JS-overrides pipeline; invalidate combined-rebuild
+        // confirmation so a recreated window does not skip applying overrides.
+        if !DEFER_RELOAD.with(Cell::get) {
+            clear_combined_rebuild_confirmed();
+        }
         *rules_snapshot = compiled_rules;
         drop(rules_snapshot);
         if let Some(captured) = sources {
@@ -1208,6 +1252,52 @@ mod tests {
         assert!(require_current_rule_output().is_err());
         RULE_INSERT_CACHE_INVALIDATED.store(was_invalid, std::sync::atomic::Ordering::SeqCst);
         RULE_OUTPUT_CONFIRMED.store(was_output, std::sync::atomic::Ordering::SeqCst);
+        RULE_ANNOTATIONS_CONFIRMED.store(was_annotations, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn combined_rebuild_confirmation_tracks_exact_core_revision() {
+        let _config = crate::prism::pipeline::RUN_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_annotations = rule_annotations_confirmed();
+        let was_rev = CONFIRMED_COMBINED_REBUILD_CORE_REV.load(std::sync::atomic::Ordering::SeqCst);
+
+        clear_combined_rebuild_confirmed();
+        set_rule_annotations_confirmed(true);
+        assert!(!is_combined_rebuild_confirmed_for_core(0, false));
+        assert!(!is_combined_rebuild_confirmed_for_core(7, false));
+
+        // Zero revision is ignored so cold-start before any core starts never matches.
+        mark_combined_rebuild_confirmed(0);
+        assert!(!is_combined_rebuild_confirmed_for_core(0, false));
+
+        mark_combined_rebuild_confirmed(7);
+        assert!(is_combined_rebuild_confirmed_for_core(7, false));
+        // Unconfirmed reload or restarted core (different revision) must force rebuild.
+        assert!(!is_combined_rebuild_confirmed_for_core(7, true));
+        assert!(!is_combined_rebuild_confirmed_for_core(8, false));
+
+        // Invalidated rule annotations (e.g. direct config edit) must force rebuild.
+        set_rule_annotations_confirmed(false);
+        assert!(!is_combined_rebuild_confirmed_for_core(7, false));
+
+        set_rule_annotations_confirmed(true);
+        mark_combined_rebuild_confirmed(7);
+        assert!(is_combined_rebuild_confirmed_for_core(7, false));
+        // Rule-file / config writes call `invalidate_rule_insert_cache()` and
+        // must clear combined-rebuild confirmation even while annotations stay true.
+        let was_output = RULE_OUTPUT_CONFIRMED.load(std::sync::atomic::Ordering::SeqCst);
+        let was_invalid = RULE_INSERT_CACHE_INVALIDATED.load(std::sync::atomic::Ordering::SeqCst);
+        invalidate_rule_insert_cache();
+        assert!(!is_combined_rebuild_confirmed_for_core(7, false));
+        RULE_INSERT_CACHE_INVALIDATED.store(was_invalid, std::sync::atomic::Ordering::SeqCst);
+        RULE_OUTPUT_CONFIRMED.store(was_output, std::sync::atomic::Ordering::SeqCst);
+
+        clear_combined_rebuild_confirmed();
+        assert!(!is_combined_rebuild_confirmed_for_core(7, false));
+
+        CONFIRMED_COMBINED_REBUILD_CORE_REV.store(was_rev, std::sync::atomic::Ordering::SeqCst);
         RULE_ANNOTATIONS_CONFIRMED.store(was_annotations, std::sync::atomic::Ordering::SeqCst);
     }
 

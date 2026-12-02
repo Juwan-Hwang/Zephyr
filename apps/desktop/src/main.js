@@ -35,6 +35,7 @@ if (typeof Element.prototype.replaceChildren !== 'function') {
 }
 
 import {
+  getCurrentWindow,
   invoke,
   listen,
   setBaseUrl,
@@ -55,7 +56,11 @@ import {
 import { initChart, updateTrafficData, cleanupChart } from './modules/traffic-chart.js';
 import { initConnectionsPage, destroyConnectionsPage } from './modules/connections.js';
 import { initBackendEventListeners, cleanupBackendEventListeners } from './modules/backend-events.js';
-import { waitForStartupRebuild } from './modules/startup-rebuild.js';
+import {
+  waitForStartupRebuild,
+  shouldSkipStartupRebuild,
+  shouldSkipStartupAutoApply,
+} from './modules/startup-rebuild.js';
 import { apiLogger } from './utils/logger.js';
 import { forwardToBackend } from './utils/frontend-log.js';
 import { registerCleanup, runCleanup } from './utils/cleanup-registry.js';
@@ -276,6 +281,74 @@ async function retryStartWithoutTun(settings, startArgs, startErr) {
 let lastCoreStartError = '';
 let startupRebuildPending = false;
 let startupRebuildUnconfirmed = false;
+/** True when this frontend instance reattached to an already-running core (e.g. lightweight-mode reopen or WebView2 crash recovery). */
+let windowReattached = false;
+
+/**
+ * Run the combined Prism + overrides startup rebuild (bounded by the UI wait
+ * deadline) unless the running core already has a confirmed combined build.
+ * @param {any} coreResult
+ */
+async function runStartupPrismRebuild(coreResult) {
+  startupRebuildPending = false;
+  startupRebuildUnconfirmed = false;
+  if (shouldSkipStartupRebuild(coreResult)) {
+    apiLogger.info('[Zephyr] core and Prism rules already active — skipping redundant startup rebuild');
+    return;
+  }
+
+  const tPrism = performance.now();
+  startupRebuildPending = true;
+  const rebuilding = prism.rebuildWithOverrides().then((applyResult) => {
+    handleStartupRebuildResult(applyResult, (performance.now() - tPrism).toFixed(0));
+  }).catch((err) => {
+    // A lost command reply does not prove that the native reload failed.
+    if (!/^(?:Error: )?BASE_RUNTIME_CONFIRMED:/.test(String(err))) startupRebuildUnconfirmed = true;
+    apiLogger.warn('[Zephyr] startup rebuild failed (non-fatal, rules page may be empty):', err);
+    showNotification(String(err?.message ?? err), 'warning');
+  }).finally(() => {
+    startupRebuildPending = false;
+  });
+
+  if (!await waitForStartupRebuild(rebuilding)) {
+    startupRebuildUnconfirmed = startupRebuildPending;
+    apiLogger.warn('[Zephyr] startup rebuild is still pending; controls will initialize with runtime recovery unconfirmed');
+  }
+}
+
+/**
+ * Record and log the outcome of `prism.rebuildWithOverrides()` during startup.
+ * @param {any} applyResult
+ * @param {string} elapsed
+ */
+function handleStartupRebuildResult(applyResult, elapsed) {
+  if (applyResult?.skipped) {
+    // A backend that cannot rebuild must not replay patches on top of
+    // a previously compiled runtime file.
+    apiLogger.info(`[Zephyr] startup rebuild skipped: +${elapsed}ms`);
+    return;
+  }
+  const confirmed = (applyResult?.status?.hot_reload_success ?? applyResult?.hot_reload_success) === true;
+  if (!confirmed) {
+    if ((applyResult?.status?.hot_reload_uncertain ?? applyResult?.hot_reload_uncertain) === true) {
+      startupRebuildUnconfirmed = true;
+    }
+    apiLogger.warn(`[Zephyr] startup rebuild or runtime recovery was not confirmed: +${elapsed}ms`);
+    return;
+  }
+  startupRebuildUnconfirmed = false;
+  const stats = applyResult?.stats;
+  const annotationCount = applyResult?.rule_annotations?.length ?? 0;
+  apiLogger.info(
+    `[Zephyr] startup rebuild: +${elapsed}ms | patches=${stats?.succeeded ?? '?'}/${stats?.total_patches ?? '?'} | annotations=${annotationCount}`
+  );
+  if (annotationCount === 0 && (stats?.total_patches ?? 0) > 0) {
+    apiLogger.warn(
+      '[Zephyr] startup rebuild succeeded but produced 0 rule annotations.',
+      'Check that .prism.yaml files use $prepend/$append DSL syntax.',
+    );
+  }
+}
 
 /**
  * Start the mihomo core, apply early UI settings, and configure API endpoints.
@@ -348,46 +421,13 @@ async function startCoreAndConfigure() {
     setWsSecret(secret || '');
     setCoreReachable(true);
 
-    // Prefer finishing the combined reload before DNS startup. A lost IPC
-    // reply must not prevent the controls from being initialized indefinitely.
-    const tPrism = performance.now();
-    startupRebuildPending = true;
-    startupRebuildUnconfirmed = false;
-    const rebuilding = prism.rebuildWithOverrides().then(async (applyResult) => {
-        const elapsed = (performance.now() - tPrism).toFixed(0);
-        if (applyResult?.skipped) {
-            // A backend that cannot rebuild must not replay patches on top of
-            // a previously compiled runtime file.
-            apiLogger.info(`[Zephyr] startup rebuild skipped: +${elapsed}ms`);
-            return;
-        }
-        if ((applyResult?.status?.hot_reload_success ?? applyResult?.hot_reload_success) !== true) {
-            if ((applyResult?.status?.hot_reload_uncertain ?? applyResult?.hot_reload_uncertain) === true) startupRebuildUnconfirmed = true;
-            apiLogger.warn(`[Zephyr] startup rebuild or runtime recovery was not confirmed: +${elapsed}ms`);
-            return;
-        }
-        startupRebuildUnconfirmed = false;
-        const stats = applyResult?.stats;
-        const annotationCount = applyResult?.rule_annotations?.length ?? 0;
-        apiLogger.info(
-            `[Zephyr] startup rebuild: +${elapsed}ms | patches=${stats?.succeeded ?? '?'}/${stats?.total_patches ?? '?'} | annotations=${annotationCount}`
-        );
-        if (annotationCount === 0 && (stats?.total_patches ?? 0) > 0) {
-            apiLogger.warn(
-                '[Zephyr] startup rebuild succeeded but produced 0 rule annotations.',
-                'Check that .prism.yaml files use $prepend/$append DSL syntax.',
-            );
-        }
-    }).catch((err) => {
-        // A lost command reply does not prove that the native reload failed.
-        if (!/^(?:Error: )?BASE_RUNTIME_CONFIRMED:/.test(String(err))) startupRebuildUnconfirmed = true;
-        apiLogger.warn('[Zephyr] startup rebuild failed (non-fatal, rules page may be empty):', err);
-        showNotification(String(err?.message ?? err), 'warning');
-    }).finally(() => { startupRebuildPending = false; });
-    if (!await waitForStartupRebuild(rebuilding)) {
-        startupRebuildUnconfirmed = startupRebuildPending;
-        apiLogger.warn('[Zephyr] startup rebuild is still pending; controls will initialize with runtime recovery unconfirmed');
-    }
+    windowReattached = shouldSkipStartupAutoApply(coreResult);
+
+    // Prefer finishing the combined reload before DNS startup on cold boot.
+    // When reattaching a recreated window to an already-running core whose
+    // combined Prism + overrides build is already live, skip the redundant
+    // 5s rebuild & Mihomo hot-reload so the UI opens immediately.
+    await runStartupPrismRebuild(coreResult);
 
   } catch (err) {
     const message = err?.toString?.() || 'Core start failed';
@@ -534,8 +574,12 @@ async function initApp() {
   // 3. Initialize window controls
   initWindowControls();
 
-  // 4. Show window (unless silent start is enabled)
+  // 4. Show window (unless silent start is enabled or window was already surfaced by backend recreation)
   setTimeout(async () => {
+    const alreadyVisible = await getCurrentWindow().isVisible().catch(() => false);
+    if (alreadyVisible) {
+      return;
+    }
     let silentStart = false;
     try {
       const settings = await invoke(COMMANDS.GET_SETTINGS);
@@ -545,7 +589,7 @@ async function initApp() {
     }
     if (!silentStart) {
       try {
-        await invoke(COMMANDS.SHOW_MAIN_WINDOW);
+        await invoke(COMMANDS.SHOW_MAIN_WINDOW, { fromStartup: true });
       } catch (e) {
         apiLogger.warn('Failed to show window', e);
       }
@@ -608,7 +652,9 @@ async function initApp() {
   initPlugins();
   await initSettings();
   initUwpExemption();
-  autoApplyIfNeeded().catch(() => {}); // Non-blocking: avoid freezing UI on admin password prompt
+  if (!windowReattached) {
+    autoApplyIfNeeded().catch(() => {}); // Non-blocking: avoid freezing UI on admin password prompt
+  }
   initHomeNodePicker();
   registerCleanup(initHomeProfile());
   registerCleanup(initHomeStats({ switchNode: switchNodeFromHome, openConnections: () => navigateTo('connections') }));
