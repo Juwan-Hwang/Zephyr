@@ -808,7 +808,14 @@ pub async fn import_backup(app: AppHandle) -> Result<String, String> {
             Ok(())
         };
 
-        if let Err(e) = commit_result() {
+        // Clear Prism combined-rebuild confirmation BOTH before and after
+        // committing files so neither a concurrent `start_core` during the swap
+        // nor a partial commit / failed rollback can ever reuse stale confirmation.
+        crate::prism::host::clear_combined_rebuild_confirmed();
+        let commit_status = commit_result();
+        crate::prism::host::clear_combined_rebuild_confirmed();
+
+        if let Err(e) = commit_status {
             // Rollback: delete newly created files, then restore backups
             for created in &newly_created {
                 let _ = fs::remove_file(created);
@@ -1024,6 +1031,9 @@ pub async fn import_backup(app: AppHandle) -> Result<String, String> {
                 }
             }
         };
+        // Clear again after the profile encrypt/decrypt pass completes so any
+        // concurrent rebuild that started mid-import cannot confirm stale bytes.
+        crate::prism::host::clear_combined_rebuild_confirmed();
         Ok(reconcile_warning)
     })
     .await

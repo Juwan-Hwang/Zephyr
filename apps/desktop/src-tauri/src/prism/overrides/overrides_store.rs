@@ -102,7 +102,14 @@ pub(crate) fn set_pending_removals(
         }
     }
     if changed {
-        save_meta_inner(state, &meta)?;
+        // Clearing `pending_removal` (`pending == false`) is post-rebuild
+        // bookkeeping after the removal was already applied; it must not bump
+        // `PRISM_INPUT_GENERATION` and block that rebuild from confirming.
+        if pending {
+            save_meta_inner(state, &meta)?;
+        } else {
+            save_meta_file(state, &meta)?;
+        }
     }
     Ok(())
 }
@@ -405,6 +412,7 @@ pub fn write_content(state: &PrismState, id: &str, content: &str) -> Result<(), 
     let path = dir.join(item.content_filename());
     write_file_secure(&path, content).map_err(|e| format!("Failed to write content: {e}"))?;
     note_content_write(&path);
+    crate::prism::host::clear_combined_rebuild_confirmed();
     Ok(())
 }
 
@@ -478,12 +486,19 @@ fn load_meta_inner(state: &PrismState) -> Result<OverrideMeta, String> {
     serde_json::from_str(&content).map_err(|e| format!("Failed to parse meta.json: {e}"))
 }
 
-/// Save meta without acquiring the lock. Caller must already hold `META_LOCK`.
-fn save_meta_inner(state: &PrismState, meta: &OverrideMeta) -> Result<(), String> {
+/// Write `meta.json` directly without advancing `PRISM_INPUT_GENERATION`.
+fn save_meta_file(state: &PrismState, meta: &OverrideMeta) -> Result<(), String> {
     let path = meta_path(state)?;
     let json =
         serde_json::to_string_pretty(meta).map_err(|e| format!("Failed to serialize meta: {e}"))?;
     write_file_secure(&path, &json).map_err(|e| format!("Failed to write meta.json: {e}"))
+}
+
+/// Save meta without acquiring the lock. Caller must already hold `META_LOCK`.
+fn save_meta_inner(state: &PrismState, meta: &OverrideMeta) -> Result<(), String> {
+    save_meta_file(state, meta)?;
+    crate::prism::host::clear_combined_rebuild_confirmed();
+    Ok(())
 }
 
 #[cfg(test)]

@@ -338,6 +338,10 @@ pub mod codes {
     pub const SYS_INSTANCE_REPLACED: u16 = 6025;
     /// An elevated instance could not open its single-instance window to normal launches.
     pub const SYS_INSTANCE_FORWARDING: u16 = 6026;
+    /// `WebView2` browser process detected suspended or unresponsive by OS health probe / watchdog.
+    pub const SYS_WEBVIEW_BROWSER_FROZEN: u16 = 6027;
+    /// Repeated `WebView2` GPU process exits escalated to full window recreation.
+    pub const SYS_WEBVIEW_GPU_CRASH_LOOP: u16 = 6028;
 
     // Updater: 7000-7999
     pub const UPDATE_CHECK_FAILED: u16 = 7001;
