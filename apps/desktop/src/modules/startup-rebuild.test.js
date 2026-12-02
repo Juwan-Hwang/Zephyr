@@ -1,7 +1,30 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { waitForStartupRebuild } from './startup-rebuild.js';
+import {
+    waitForStartupRebuild,
+    shouldSkipStartupRebuild,
+    shouldSkipStartupAutoApply,
+} from './startup-rebuild.js';
 
 afterEach(() => { vi.useRealTimers(); });
+
+describe('startup rebuild skip predicates', () => {
+    it('skips startup rebuild only when core is already running and Prism is confirmed for it', () => {
+        expect(shouldSkipStartupRebuild({ already_running: true, prism_already_applied: true })).toBe(true);
+        expect(shouldSkipStartupRebuild({ already_running: true, prism_already_applied: false })).toBe(false);
+        expect(shouldSkipStartupRebuild({ already_running: false, prism_already_applied: true })).toBe(false);
+        expect(shouldSkipStartupRebuild({ already_running: false, prism_already_applied: false })).toBe(false);
+        expect(shouldSkipStartupRebuild({})).toBe(false);
+        expect(shouldSkipStartupRebuild(null)).toBe(false);
+        expect(shouldSkipStartupRebuild(undefined)).toBe(false);
+    });
+
+    it('skips one-shot startup auto-apply only when reattaching to an already-running core', () => {
+        expect(shouldSkipStartupAutoApply({ already_running: true })).toBe(true);
+        expect(shouldSkipStartupAutoApply({ already_running: false })).toBe(false);
+        expect(shouldSkipStartupAutoApply({})).toBe(false);
+        expect(shouldSkipStartupAutoApply(null)).toBe(false);
+    });
+});
 
 describe('startup rebuild UI wait', () => {
     it('releases UI startup while preserving the original late recovery', async () => {

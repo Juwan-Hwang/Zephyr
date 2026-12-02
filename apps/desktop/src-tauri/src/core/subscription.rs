@@ -4541,6 +4541,11 @@ async fn download_sub_inner_raw(
         // needs to be kept out.
         drop(transform_guard);
 
+        // Invalidate Prism confirmation before propagating `metadata_result?`:
+        // the profile swap already happened above, so even if metadata commit
+        // and rollback both fail, the new bytes may remain on disk.
+        crate::prism::host::clear_combined_rebuild_confirmed();
+
         metadata_result?;
 
         // Success — clean up backup
