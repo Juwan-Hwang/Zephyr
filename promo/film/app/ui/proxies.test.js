@@ -403,6 +403,39 @@ describe('proxy configuration readiness', () => {
             getProxiesCached.mockReset(); getConfigCached.mockReset(); document.body.innerHTML = '';
         }
     });
+
+    it('renders the group mismatch dismiss control with a centered SVG icon', async () => {
+        document.body.innerHTML = '<section data-page="proxies"><div id="group-explanation-bar" class="hidden"></div><div id="proxies-list"></div></section>';
+        const proxyMap = {
+            Proxy: { type: 'Selector', all: ['n1'], now: 'n1' },
+            Other: { type: 'Selector', all: ['n2'], now: 'n2' },
+            n1: { type: 'Shadowsocks', history: [] },
+            n2: { type: 'Shadowsocks', history: [] },
+        };
+        getProxiesCached.mockReset().mockResolvedValue({ proxies: proxyMap });
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'rule' });
+        fetchProxyGroups.mockReset().mockResolvedValue({
+            proxies: ['n2'],
+            allGroups: ['Proxy', 'Other'],
+            uiGroupName: 'Other',
+            effectiveGroupName: 'Proxy',
+            providerLoading: false,
+        });
+        try {
+            await renderProxies();
+            const bar = document.getElementById('group-explanation-bar');
+            expect(bar?.classList.contains('hidden')).toBe(false);
+            const dismiss = bar?.querySelector('.group-mismatch-close');
+            expect(dismiss).not.toBeNull();
+            expect(dismiss?.querySelector('svg[aria-hidden="true"] path')).not.toBeNull();
+            expect(dismiss?.textContent).toBe('');
+        } finally {
+            getProxiesCached.mockReset();
+            getConfigCached.mockReset();
+            fetchProxyGroups.mockReset();
+            document.body.innerHTML = '';
+        }
+    });
 });
 
 describe('core selection reconciliation', () => {

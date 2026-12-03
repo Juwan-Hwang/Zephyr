@@ -7,7 +7,7 @@ usage:
                                                          # only check stills + info/measure json to /tmp/capture-dry/<lang>/
                                                          # (never touches footage2/ or footage2-en/)
 
-film-v4 (UI of main 57aa1f5 / v2.6.1) changes against the v3 script:
+film-v4 (UI of main 2da9a9a / v2.6.1) changes against the v3 script:
   * console: the quick-control rows (.dz-quick-row) are gone; system proxy, rule/global/direct and TUN now sit in the
     top strip (#dz-strip). Targets are measured by id (#dz-sys-toggle, #dz-tun-toggle, [data-mode=...]), so they no
     longer depend on the UI language.
@@ -18,6 +18,8 @@ film-v4 (UI of main 57aa1f5 / v2.6.1) changes against the v3 script:
   * lang: the English cut now *ends* on English (v3's English lang shot ended on Chinese and then cut to an English
     minimal home); both cuts keep 14 switches on the same beat.
   * English cut: locale en-US, the demo mock switches to its English dataset (Hong Kong 03 IPLC, Tokyo 01, Split Enhancer).
+  * minimal: warm-up 80 s (was 30 s) and no pointer input; with the v2.6 minimal home a 30 s warm-up stalls the renderer
+    around frame 50 under virtual time.
 """
 import asyncio, json, os, sys, time
 import capture as C
@@ -227,10 +229,16 @@ async def run_minimal():
         chip = await pg.evaluate("(()=>{const r=document.getElementById('home-node-name').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2,r.width,r.height]})()")
         json.dump({'chip': chip}, open('/tmp/min_meas.json', 'w'))
         return {'mouse': [(0, 700, 560), (3.6, 690, 540)], 'clicks': []}
+    # v4: with the v2.6 minimal home the renderer stalls under virtual time a fixed fraction of the way past the warm-up
+    # (warm 20 s -> frame ~33, 30 s -> ~50, 60 s -> ~103: "screenshot timeout" x6, then "screenshot failed"), with or
+    # without pointer input, TUN toast or the 2da9a9a flag-font change. A longer warm-up (80 s) puts the stall past the
+    # shot's 108 frames. No pointer input either: the cursor is not drawn in this shot.
+    C.SYNTH_HOVER = True
     try:
-        await C.record('minimal', 'light', setup, plan, 3.6, warm=30000)
+        await C.record('minimal', 'light', setup, plan, 3.6, warm=80000)
     finally:
         C.W, C.H = 1082, 691
+        C.SYNTH_HOVER = False
     info = json.load(open(f'{C.OUT}/minimal/info.json')); info['probe'] = json.load(open('/tmp/min_meas.json'))
     json.dump(info, open(f'{C.OUT}/minimal/info.json', 'w'))
 

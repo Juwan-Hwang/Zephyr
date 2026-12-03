@@ -2,3 +2,5 @@ repos/
 film/out/
 *.log
 __pycache__/
+film/out2/
+film/out2-en/
