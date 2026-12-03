@@ -46,7 +46,7 @@ That's it. Your traffic is now routed through the selected proxy.
 
 ## Demo Video
 
-https://github.com/user-attachments/assets/a809b160-488e-4b87-a222-3a8dfffe085d
+https://github.com/user-attachments/assets/b933c9b7-d91a-4f80-8bca-10b7cd706358
 
 ---
 
