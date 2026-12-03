@@ -497,31 +497,335 @@ pub(crate) struct SettingsState(pub(crate) Arc<Mutex<Settings>>);
 /// from blocking the shutdown.
 pub(crate) struct ExplicitExitFlag(pub(crate) Arc<std::sync::atomic::AtomicBool>);
 
-/// Tracks webview liveness via a heartbeat from the frontend (Layer 2).
+/// Follow-up action returned by [`WindowLifecycleState::finish_reconstruct`] when
+/// `ReconstructGateGuard` releases the reconstruction gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReconstructFinishAction {
+    None,
+    /// A Show click arrived after the UI-thread build already checked `take_pending_show`.
+    ShowWindow,
+    /// Either teardown timed out while `WindowEvent::Destroyed` already removed
+    /// `"main"`, OR the newly built replacement window already reported a fatal
+    /// crash before the gate dropped — schedule recreation immediately.
+    RecreateNow {
+        show_after: bool,
+        failed_generation: Option<u64>,
+    },
+    /// The newly built replacement window was closed/destroyed before the gate
+    /// dropped, so `WindowEvent::Destroyed` deferred normal teardown cleanup;
+    /// invalidate heartbeat and restore DNS if `"main"` is still absent.
+    CleanupAfterDestroyedReplacement,
+}
+
+/// Follow-up action returned by [`WindowLifecycleState::on_main_window_destroyed`]
+/// when `WindowEvent::Destroyed` observes `"main"` removed from the registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DestroyOutcome {
+    /// A reconstruction task owns teardown; destruction was recorded for it.
+    HandledByActiveReconstruct,
+    /// A coalesced Show click or timed-out recovery is waiting for `"main"` to be
+    /// recreated once teardown completes.
+    Recreate { show_after: bool },
+    /// Normal teardown (e.g. lightweight-mode close without a concurrent Show click).
+    NormalTeardown,
+}
+
+/// Synchronized main-window lifecycle flags coordinated under a single short-lived
+/// mutex (held for nanoseconds, never across `.await` or native window calls).
 ///
-/// Uses a lock-free `AtomicI64` storing Unix-millis of the last heartbeat.
-/// If the heartbeat goes stale (> `HEARTBEAT_TIMEOUT_SECS`), the webview is
-/// considered dead (e.g. `WebView2` crash on a non-Windows platform, or
-/// Layer 1 missed an event) and the window will be recreated on the next
-/// show attempt.
-///
-/// This is a pure fallback — Layer 1 (`ProcessFailed`) handles the 95% case
-/// with millisecond latency. The heartbeat only fires when Layer 1 is absent
-/// (non-Windows) or silently fails.
+/// Grouping these flags eliminates multi-atomic interleaving races between:
+/// - background hidden crash recovery (`show_after = false`) vs concurrent tray clicks
+/// - reconstruction gate acquire/release vs show coalescing
+/// - lightweight-mode `window.destroy()` teardown vs concurrent tray clicks
+/// - timed-out teardowns vs late `WindowEvent::Destroyed` arrival
+#[derive(Debug, Default)]
+pub(crate) struct WindowLifecycleState {
+    /// `true` while an async main-window reconstruction task is in flight.
+    pub reconstructing: bool,
+    /// `true` while a lightweight-mode `window.destroy()` teardown is in flight
+    /// (between `CloseRequested` calling `window.destroy()` and `WindowEvent::Destroyed`).
+    pub lightweight_destroying: bool,
+    /// Monotonic token identifying the current lightweight-mode teardown so a
+    /// timed-out teardown watchdog from an older close never clears a newer one.
+    pub lightweight_destroy_seq: u64,
+    /// Coalesces user "show window" clicks that arrive while reconstruction or
+    /// lightweight-mode teardown is in flight.
+    pub pending_show_after_recreate: bool,
+    /// Recorded when `WindowEvent::Destroyed` removes `"main"` while `reconstructing`
+    /// is still `true`, so a teardown timeout that raced the final destroy event
+    /// still fulfills the pending rebuild immediately on gate release.
+    pub destroyed_during_reconstruct: bool,
+    /// Preserves pending rebuild intent (`Some(show_after)`) when
+    /// `destroy_main_window_and_wait` timed out while the old window was still
+    /// registered. Unlike `lightweight_destroying`, this does NOT block subsequent
+    /// user clicks; it is inherited by any new reconstruction and fulfilled if
+    /// `WindowEvent::Destroyed` arrives later.
+    pub late_destroy_recreate: Option<bool>,
+    /// Set to `true` only when background crash recovery recreates a window
+    /// that was hidden-to-tray (`show_after == false`) and no user show click
+    /// has arrived since. Consumed once by the recreated page's startup
+    /// `show_main_window(from_startup = true)` call.
+    pub suppress_startup_auto_show: bool,
+    /// Records `(failed_generation, show_after)` when a generation-tagged
+    /// recovery request arrives while another reconstruction still holds the
+    /// gate. On gate release, if `current_generation == Some(failed_generation)`,
+    /// the newly built replacement itself crashed before the gate dropped and
+    /// must be recreated immediately; older generations are cleanly discarded.
+    pub pending_failed_generation: Option<(u64, bool)>,
+}
+
+impl WindowLifecycleState {
+    /// Atomically try to start a reconstruction, or coalesce `show_after = true`
+    /// (and any generation-tagged failure) into an already-running reconstruction.
+    ///
+    /// Returns `true` if the caller owns the reconstruction gate; `false` if
+    /// another reconstruction is already in progress.
+    pub(crate) const fn try_begin_reconstruct(
+        &mut self,
+        show_after: bool,
+        failed_generation: Option<u64>,
+    ) -> bool {
+        if self.reconstructing {
+            if show_after {
+                self.pending_show_after_recreate = true;
+                self.suppress_startup_auto_show = false;
+            }
+            if let Some(gen) = failed_generation {
+                self.pending_failed_generation = match self.pending_failed_generation {
+                    Some((prev_gen, prev_show)) if prev_gen == gen => {
+                        Some((gen, prev_show || show_after))
+                    }
+                    Some((prev_gen, prev_show)) if prev_gen > gen => Some((prev_gen, prev_show)),
+                    _ => Some((gen, show_after)),
+                };
+            }
+            return false;
+        }
+        let inherited_show = matches!(self.late_destroy_recreate, Some(true));
+        self.late_destroy_recreate = None;
+        self.pending_failed_generation = None;
+        self.reconstructing = true;
+        self.lightweight_destroying = false;
+        self.destroyed_during_reconstruct = false;
+        self.pending_show_after_recreate |= show_after || inherited_show;
+        self.suppress_startup_auto_show = !self.pending_show_after_recreate;
+        true
+    }
+
+    /// Record user intent to show `"main"` if a reconstruction or lightweight-mode
+    /// teardown is currently in flight. Returns `true` when coalesced (caller
+    /// should return immediately and let the active transition surface/recreate).
+    ///
+    /// If a prior hidden recovery timed out (`late_destroy_recreate == Some(false)`),
+    /// upgrades it to `Some(true)` so a delayed `WindowEvent::Destroyed` cannot
+    /// recreate `"main"` hidden and drop the user's Show click.
+    pub(crate) const fn coalesce_show_if_busy(&mut self) -> bool {
+        if self.reconstructing || self.lightweight_destroying {
+            self.pending_show_after_recreate = true;
+            self.suppress_startup_auto_show = false;
+            true
+        } else {
+            if matches!(self.late_destroy_recreate, Some(false)) {
+                self.late_destroy_recreate = Some(true);
+            }
+            false
+        }
+    }
+
+    /// Mark that lightweight-mode `CloseRequested` has started tearing down `"main"`,
+    /// returning a monotonic token for its bounded teardown watchdog.
+    pub(crate) const fn begin_lightweight_destroy(&mut self) -> u64 {
+        self.lightweight_destroying = true;
+        self.lightweight_destroy_seq = self.lightweight_destroy_seq.wrapping_add(1);
+        self.lightweight_destroy_seq
+    }
+
+    /// Complete a synchronous `window.destroy()` failure in lightweight mode.
+    /// Returns `true` if a user Show click was coalesced during the attempt.
+    pub(crate) const fn abort_lightweight_destroy(&mut self) -> bool {
+        self.lightweight_destroying = false;
+        if !self.reconstructing && self.pending_show_after_recreate {
+            self.pending_show_after_recreate = false;
+            self.suppress_startup_auto_show = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Bounded fallback invoked if lightweight-mode `window.destroy()` does not
+    /// complete within 2.5 s so `lightweight_destroying` can never swallow future
+    /// tray/shortcut Show clicks permanently.
+    ///
+    /// Returns `true` if a user Show click was coalesced while waiting (the caller
+    /// should immediately invoke `show_or_recreate_main_window` if `"main"` is gone,
+    /// or let `late_destroy_recreate = Some(true)` fulfill it on late destroy).
+    pub(crate) const fn timeout_lightweight_destroy(
+        &mut self,
+        seq: u64,
+        main_absent: bool,
+    ) -> bool {
+        if !self.lightweight_destroying || self.lightweight_destroy_seq != seq {
+            return false;
+        }
+        self.lightweight_destroying = false;
+        if self.reconstructing {
+            return false;
+        }
+        let had_show = self.pending_show_after_recreate;
+        self.pending_show_after_recreate = false;
+        self.suppress_startup_auto_show = false;
+        if had_show && !main_absent {
+            self.late_destroy_recreate = Some(true);
+        }
+        had_show
+    }
+
+    /// Handle `WindowEvent::Destroyed` once `"main"` is absent from the registry.
+    pub(crate) const fn on_main_window_destroyed(&mut self) -> DestroyOutcome {
+        let lightweight = self.lightweight_destroying;
+        self.lightweight_destroying = false;
+        if self.reconstructing {
+            self.destroyed_during_reconstruct = true;
+            return DestroyOutcome::HandledByActiveReconstruct;
+        }
+        let late = self.late_destroy_recreate;
+        self.late_destroy_recreate = None;
+        if lightweight && self.pending_show_after_recreate {
+            self.pending_show_after_recreate = false;
+            self.suppress_startup_auto_show = false;
+            DestroyOutcome::Recreate { show_after: true }
+        } else if let Some(show_after) = late {
+            let should_show = show_after || self.pending_show_after_recreate;
+            self.pending_show_after_recreate = false;
+            self.suppress_startup_auto_show = false;
+            DestroyOutcome::Recreate {
+                show_after: should_show,
+            }
+        } else {
+            DestroyOutcome::NormalTeardown
+        }
+    }
+
+    /// Consume any pending show intent right after `"main"` is ready on the UI thread.
+    pub(crate) const fn take_pending_show(&mut self) -> bool {
+        let should_show = self.pending_show_after_recreate;
+        self.pending_show_after_recreate = false;
+        if should_show {
+            self.suppress_startup_auto_show = false;
+        }
+        should_show
+    }
+
+    /// Release the reconstruction gate when `ReconstructGateGuard` drops.
+    ///
+    /// - When `recreation_ready == true`:
+    ///   - If a generation-tagged failure arrived for the *current* replacement
+    ///     generation before gate release, returns `RecreateNow` for that generation.
+    ///   - Else if a Show click arrived after `take_pending_show`, returns `ShowWindow`.
+    ///   - Else if the replacement was closed before gate release (`destroyed_during_reconstruct`),
+    ///     returns `CleanupAfterDestroyedReplacement`.
+    /// - When `teardown_timed_out == true`, if `"main"` already disappeared before
+    ///   gate release (`destroyed_during_reconstruct`), returns `RecreateNow`;
+    ///   otherwise preserves `late_destroy_recreate = Some(show_after)` so a late
+    ///   `WindowEvent::Destroyed` completes the rebuild (hidden or shown).
+    /// - Ordinary build failures return `None` without triggering retry loops.
+    pub(crate) const fn finish_reconstruct(
+        &mut self,
+        recreation_ready: bool,
+        teardown_timed_out: bool,
+        current_generation: Option<u64>,
+    ) -> ReconstructFinishAction {
+        self.reconstructing = false;
+        let destroyed_meanwhile = self.destroyed_during_reconstruct;
+        self.destroyed_during_reconstruct = false;
+        let pending_failed = self.pending_failed_generation;
+        self.pending_failed_generation = None;
+
+        if recreation_ready {
+            let should_show = self.pending_show_after_recreate;
+            self.pending_show_after_recreate = false;
+            if let (Some((failed_gen, failed_show)), Some(cur_gen)) =
+                (pending_failed, current_generation)
+            {
+                if failed_gen == cur_gen {
+                    self.suppress_startup_auto_show = false;
+                    return ReconstructFinishAction::RecreateNow {
+                        show_after: should_show || failed_show,
+                        failed_generation: Some(failed_gen),
+                    };
+                }
+            }
+            if should_show {
+                self.suppress_startup_auto_show = false;
+                ReconstructFinishAction::ShowWindow
+            } else if destroyed_meanwhile {
+                self.suppress_startup_auto_show = false;
+                ReconstructFinishAction::CleanupAfterDestroyedReplacement
+            } else {
+                ReconstructFinishAction::None
+            }
+        } else if teardown_timed_out {
+            let show_after = self.pending_show_after_recreate;
+            self.pending_show_after_recreate = false;
+            self.suppress_startup_auto_show = false;
+            if destroyed_meanwhile {
+                ReconstructFinishAction::RecreateNow {
+                    show_after,
+                    failed_generation: None,
+                }
+            } else {
+                self.late_destroy_recreate = Some(show_after);
+                ReconstructFinishAction::None
+            }
+        } else {
+            self.pending_show_after_recreate = false;
+            self.suppress_startup_auto_show = false;
+            ReconstructFinishAction::None
+        }
+    }
+
+    pub(crate) const fn clear_startup_auto_show_suppression(&mut self) {
+        self.suppress_startup_auto_show = false;
+    }
+
+    pub(crate) const fn consume_startup_auto_show_suppression(&mut self) -> bool {
+        let suppressed = self.suppress_startup_auto_show;
+        self.suppress_startup_auto_show = false;
+        suppressed
+    }
+}
+
+/// Tracks webview liveness via a heartbeat from the frontend (Layer 2) and
+/// coordinates main-window teardown/reconstruction transitions.
 pub(crate) struct WebviewHealth {
-    /// Unix-millis timestamp of the last heartbeat from the frontend.
+    /// Monotonic-millis timestamp of the last heartbeat from the frontend.
     /// Updated atomically — no mutex, no allocation, nanosecond-level cost.
     ///
     /// Sentinel: `i64::MIN` means "explicitly invalidated" (written only by
-    /// `invalidate_heartbeat()` after window destroy). The initial value is
+    /// `invalidate_heartbeat()` after window destroy or crash). The initial value is
     /// `monotonic_ms()` (app startup time, always ≥ 1), so the cold-start
     /// window before the first frontend heartbeat arrives is not mistaken for
     /// a dead webview.
     pub last_heartbeat_ms: AtomicI64,
-    /// Idempotent reconstruction gate. When `true`, a reconstruction is
-    /// already in progress and concurrent callers should skip.
-    /// Toggled via `compare_exchange` for lock-free mutual exclusion.
-    pub reconstructing: std::sync::atomic::AtomicBool,
+    /// Atomically synchronized reconstruction / teardown / show-coalescing state.
+    pub lifecycle: Mutex<WindowLifecycleState>,
+    /// Prevents concurrent Windows pre-show OS health probes from stacking on
+    /// rapid tray double-clicks or `single_instance` wakeups.
+    #[cfg(target_os = "windows")]
+    pub show_probe_in_flight: std::sync::atomic::AtomicBool,
+    /// Signaled by `WindowEvent::Destroyed` when `"main"` is removed from Tauri's
+    /// window registry, allowing async recreation to wait deterministically instead
+    /// of racing `window.destroy()` against `WebviewWindowBuilder::new(app, "main", ...)`.
+    pub destroy_notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl WebviewHealth {
+    pub(crate) fn lock_lifecycle(&self) -> std::sync::MutexGuard<'_, WindowLifecycleState> {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl Default for WebviewHealth {
@@ -530,7 +834,10 @@ impl Default for WebviewHealth {
             // Initialise to app-startup time so the cold-start window
             // (before the first heartbeat arrives) is not falsely judged dead.
             last_heartbeat_ms: AtomicI64::new(monotonic_ms()),
-            reconstructing: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Mutex::new(WindowLifecycleState::default()),
+            #[cfg(target_os = "windows")]
+            show_probe_in_flight: std::sync::atomic::AtomicBool::new(false),
+            destroy_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -599,6 +906,16 @@ pub(crate) fn invalidate_heartbeat(app: &tauri::AppHandle) {
     }
 }
 
+/// Pure atomic check for whether the heartbeat has been explicitly invalidated
+/// (`i64::MIN`). Safe to call from background watchdog threads because it never
+/// queries Tauri windows or blocks on the main UI event loop.
+#[cfg(target_os = "windows")]
+#[must_use]
+pub(crate) fn is_heartbeat_invalidated(app: &tauri::AppHandle) -> bool {
+    app.try_state::<WebviewHealth>()
+        .is_some_and(|health| health.last_heartbeat_ms.load(Ordering::Relaxed) == i64::MIN)
+}
+
 /// Reset the heartbeat to a grace-period value.
 ///
 /// When a hidden window is surfaced (tray click, single-instance, etc.),
@@ -620,113 +937,416 @@ pub(crate) fn reset_heartbeat_grace(app: &tauri::AppHandle) {
     }
 }
 
-/// Try to acquire the reconstruction gate.
-///
-/// Returns `true` if this caller "wins" and should proceed with
-/// reconstruction. Returns `false` if another caller is already
-/// reconstructing — the caller should silently skip.
-///
-/// The gate is released by [`release_reconstruct_gate`].
-pub(crate) fn try_acquire_reconstruct_gate(app: &tauri::AppHandle) -> bool {
+/// Returns `true` when an async main-window reconstruction is currently in flight.
+#[cfg(target_os = "windows")]
+#[must_use]
+pub(crate) fn is_reconstructing(app: &tauri::AppHandle) -> bool {
+    app.try_state::<WebviewHealth>()
+        .is_some_and(|health| health.lock_lifecycle().reconstructing)
+}
+
+/// Wake any async window reconstruction waiting for the old `"main"` window to
+/// finish tearing down after `window.destroy()`.
+pub(crate) fn notify_main_window_destroyed(app: &tauri::AppHandle) {
     if let Some(health) = app.try_state::<WebviewHealth>() {
-        health
-            .reconstructing
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-    } else {
-        true
+        health.destroy_notify.notify_waiters();
     }
 }
 
-/// Release the reconstruction gate after reconstruction finishes.
-pub(crate) fn release_reconstruct_gate(app: &tauri::AppHandle) {
-    if let Some(health) = app.try_state::<WebviewHealth>() {
-        health.reconstructing.store(false, Ordering::Release);
+/// RAII guard that atomically releases `WindowLifecycleState::reconstructing` on
+/// drop and drains any show click that arrived after the UI-thread build checked
+/// `take_pending_show`.
+struct ReconstructGateGuard {
+    app: tauri::AppHandle,
+    recreation_ready: bool,
+    teardown_timed_out: bool,
+}
+
+impl Drop for ReconstructGateGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        let current_gen = webview_recovery::current_generation();
+        #[cfg(not(target_os = "windows"))]
+        let current_gen = None;
+
+        let action =
+            self.app
+                .try_state::<WebviewHealth>()
+                .map_or(ReconstructFinishAction::None, |health| {
+                    health.lock_lifecycle().finish_reconstruct(
+                        self.recreation_ready,
+                        self.teardown_timed_out,
+                        current_gen,
+                    )
+                });
+        match action {
+            ReconstructFinishAction::None => {}
+            ReconstructFinishAction::ShowWindow => show_or_recreate_main_window(&self.app),
+            ReconstructFinishAction::RecreateNow {
+                show_after,
+                failed_generation,
+            } => {
+                #[cfg(target_os = "windows")]
+                schedule_main_window_recreation_for_failed_generation(
+                    &self.app,
+                    show_after,
+                    failed_generation,
+                );
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = failed_generation;
+                    schedule_main_window_recreation(&self.app, show_after);
+                }
+            }
+            ReconstructFinishAction::CleanupAfterDestroyedReplacement => {
+                if self.app.get_webview_window("main").is_none() {
+                    invalidate_heartbeat(&self.app);
+                    crate::prism::spawn_runtime_dns_restore(&self.app);
+                }
+            }
+        }
     }
 }
 
-/// Check whether the webview is alive based on the last heartbeat timestamp.
+/// RAII guard that releases `WebviewHealth::show_probe_in_flight` on drop.
+#[cfg(target_os = "windows")]
+struct ShowProbeGuard {
+    app: tauri::AppHandle,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ShowProbeGuard {
+    fn drop(&mut self) {
+        if let Some(health) = self.app.try_state::<WebviewHealth>() {
+            health.show_probe_in_flight.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Check whether the webview is alive based on the last heartbeat timestamp
+/// (and on Windows, whether OS-level probing has already flagged the browser
+/// process as dead/suspended/hung).
 ///
 /// Returns `false` if the heartbeat has been explicitly invalidated via
-/// [`invalidate_heartbeat`] (sentinel `i64::MIN`), even if the window is
-/// currently hidden — this ensures crash recovery proceeds during
-/// hidden-to-tray crashes.
+/// [`invalidate_heartbeat`] (sentinel `i64::MIN`) or if Windows OS probing
+/// flagged the browser unhealthy — even if the window is currently hidden.
 ///
-/// Otherwise returns `true` if the heartbeat is recent (< `HEARTBEAT_TIMEOUT_SECS`),
-/// if the window is currently hidden (browser engine throttles JS timers
-/// when hidden, so the heartbeat naturally stops), or if the health state
-/// is not yet registered.
+/// Otherwise returns `true` if the window is currently hidden (browser engine
+/// throttles JS timers when hidden, so the JS heartbeat naturally stops),
+/// if the heartbeat is recent (< `HEARTBEAT_TIMEOUT_SECS`), or if the health
+/// state is not yet registered.
 pub(crate) fn is_webview_alive(app: &tauri::AppHandle) -> bool {
-    if let Some(health) = app.try_state::<WebviewHealth>() {
-        let last = health.last_heartbeat_ms.load(Ordering::Relaxed);
-        // Check the explicit invalidation sentinel FIRST — before the
-        // hidden-window shortcut below.  Otherwise, if `WebView2` crashes
-        // while the window is hidden-to-tray, invalidate_heartbeat() would
-        // set the sentinel but is_webview_alive() would short-circuit to
-        // `true` at the hidden check, causing recreate_window() to skip
-        // recreation and leaving a transparent zombie window.
-        if last == i64::MIN {
-            return false;
+    #[cfg(target_os = "windows")]
+    {
+        is_webview_alive_windows(app, true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        is_webview_alive_non_windows(app)
+    }
+}
+
+/// Non-blocking Windows liveness check for background Tokio tasks.
+///
+/// Uses only atomics and the Win32 `IsWindowVisible` query on the tracked HWND —
+/// never falls back to `window.is_visible()`, which dispatches synchronously onto
+/// Tauri's main UI event loop and could deadlock if the UI thread is hung.
+#[cfg(target_os = "windows")]
+fn is_webview_alive_nonblocking(app: &tauri::AppHandle) -> bool {
+    is_webview_alive_windows(app, false)
+}
+
+#[cfg(target_os = "windows")]
+fn is_webview_alive_windows(app: &tauri::AppHandle, allow_ui_visibility_fallback: bool) -> bool {
+    let Some(health) = app.try_state::<WebviewHealth>() else {
+        return true;
+    };
+    let last = health.last_heartbeat_ms.load(Ordering::Relaxed);
+    if last == i64::MIN || webview_recovery::is_browser_known_unhealthy() {
+        return false;
+    }
+    if let Some(visible) = webview_recovery::is_tracked_main_window_visible() {
+        if !visible {
+            return true;
         }
-        // If the window is hidden, the browser engine throttles JS timers,
-        // so the heartbeat will naturally stop. Treat the webview as alive
-        // to avoid false-positive recreation when showing.
+    } else if allow_ui_visibility_fallback {
         if let Some(window) = app.get_webview_window("main") {
             if !window.is_visible().unwrap_or(true) {
                 return true;
             }
         }
-        let elapsed_ms = monotonic_ms() - last;
-        let timeout_ms = i64::try_from(HEARTBEAT_TIMEOUT_SECS)
-            .ok()
-            .and_then(|t| t.checked_mul(1000))
-            .unwrap_or(i64::MAX);
-        elapsed_ms < timeout_ms
-    } else {
-        // No health state registered — assume alive to avoid false-positive
-        // recreation during early startup.
-        true
+    }
+    heartbeat_within_timeout(last)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_webview_alive_non_windows(app: &tauri::AppHandle) -> bool {
+    let Some(health) = app.try_state::<WebviewHealth>() else {
+        return true;
+    };
+    let last = health.last_heartbeat_ms.load(Ordering::Relaxed);
+    if last == i64::MIN {
+        return false;
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        if !window.is_visible().unwrap_or(true) {
+            return true;
+        }
+    }
+    heartbeat_within_timeout(last)
+}
+
+fn heartbeat_within_timeout(last: i64) -> bool {
+    let elapsed_ms = monotonic_ms() - last;
+    let timeout_ms = i64::try_from(HEARTBEAT_TIMEOUT_SECS)
+        .ok()
+        .and_then(|t| t.checked_mul(1000))
+        .unwrap_or(i64::MAX);
+    elapsed_ms < timeout_ms
+}
+
+/// Surface an existing healthy main window (unminimize, show, focus, update hold, grace period).
+fn surface_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    if let Some(health) = app.try_state::<WebviewHealth>() {
+        health
+            .lock_lifecycle()
+            .clear_startup_auto_show_suppression();
+    }
+    let was_visible = window.is_visible().unwrap_or(true);
+    let _ = window.unminimize();
+    let shown = window.show().is_ok();
+    let _ = window.set_focus();
+    // Shown again, focused or not: a close the update hold turned
+    // into a hide no longer stands. Still hidden (show failed), it
+    // does, and the page is released when the hold ends.
+    if shown {
+        updater::window_reopened();
+    }
+    // Only apply the grace period when the window was previously
+    // hidden — if it was already visible, the heartbeat is current and
+    // artificially aging it could cause false-positive recreation.
+    if !was_visible {
+        reset_heartbeat_grace(app);
     }
 }
 
-/// Show or recreate the main window, detecting dead webviews.
+/// Record user intent to show the main window if an async reconstruction or
+/// lightweight-mode teardown is currently running. Returns `true` if coalesced;
+/// returns `false` if no transition is active and the caller should proceed normally.
+fn coalesce_show_if_reconstructing(app: &tauri::AppHandle) -> bool {
+    app.try_state::<WebviewHealth>()
+        .is_some_and(|health| health.lock_lifecycle().coalesce_show_if_busy())
+}
+
+/// Show or recreate the main window, detecting dead or frozen webviews.
 ///
-/// This is the unified entry point for all "show window" paths:
-/// - `show_main_window` command (called from frontend)
-/// - Tray icon click
+/// Unified entry point for all "show window" paths:
+/// - `show_main_window` command (called from frontend / global shortcut)
+/// - Tray icon left-click / menu "Show"
 /// - Single-instance plugin (second launch)
 ///
-/// If the window exists but the webview heartbeat is stale (`WebView2` crash
-/// not caught by Layer 1, or non-Windows platform), the zombie window is
-/// destroyed and a fresh one is created.
+/// ## Windows deadlock prevention
+/// On Windows, calling `window.show()` or `window.set_focus()` synchronously
+/// while the embedded `msedgewebview2.exe` browser process is stuck suspended
+/// (e.g. `SuspendCount > 0` after `crashpad-handler` OOM) deadlocks the host
+/// main UI thread inside `win32k` (`NtUserShowWindow` / `NtUserSetForegroundWindow`)
+/// forever. Therefore, on Windows this function always runs a bounded OS-level
+/// browser health probe off the main thread BEFORE touching `show()` / `set_focus()`,
+/// and also avoids synchronous `WM_COPYDATA` re-entrancy from `single_instance`.
 pub(crate) fn show_or_recreate_main_window(app: &tauri::AppHandle) {
-    // Fast path: window exists and webview is alive — just show it.
-    if let Some(window) = app.get_webview_window("main") {
-        let was_visible = window.is_visible().unwrap_or(true);
-        if is_webview_alive(app) {
-            let shown = window.show().is_ok();
-            let _ = window.set_focus();
-            // Shown again, focused or not: a close the update hold turned
-            // into a hide no longer stands. Still hidden (show failed), it
-            // does, and the page is released when the hold ends.
-            if shown {
-                updater::window_reopened();
-            }
-            // Only apply the grace period when the window was previously
-            // hidden — if it was already visible, the heartbeat is current and
-            // artificially aging it could cause false-positive recreation.
-            if !was_visible {
-                reset_heartbeat_grace(app);
-            }
-            return;
-        }
+    if coalesce_show_if_reconstructing(app) {
+        return;
     }
 
-    // Slow path: window missing or webview dead.
-    // Acquire the reconstruction gate BEFORE destroying the zombie window.
-    // If another caller already holds the gate, we must not destroy the
-    // existing window — otherwise the app is left in a windowless state.
-    if !try_acquire_reconstruct_gate(app) {
+    // Fast shortcut when there is no main window at all (e.g. lightweight mode):
+    // no existing window to probe or destroy — schedule immediate creation.
+    if app.get_webview_window("main").is_none() {
+        schedule_main_window_recreation(app, true);
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(health) = app.try_state::<WebviewHealth>() {
+            if health
+                .show_probe_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+        }
+
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let probe_guard = ShowProbeGuard {
+                app: app_handle.clone(),
+            };
+
+            if coalesce_show_if_reconstructing(&app_handle) {
+                return;
+            }
+            if app_handle.get_webview_window("main").is_none() {
+                schedule_main_window_recreation(&app_handle, true);
+                return;
+            }
+
+            // Probe WebView2 browser health off the main UI thread so a suspended
+            // or hung `msedgewebview2.exe` can never deadlock our main thread.
+            let (probe_gen, os_health) = tokio::task::spawn_blocking(|| {
+                webview_recovery::probe_browser_health(webview_recovery::PRE_SHOW_PROBE_TIMEOUT_MS)
+            })
+            .await
+            .unwrap_or((None, webview_recovery::WebviewOsHealth::Unknown));
+
+            let confirmed_unhealthy = os_health.is_unhealthy()
+                && if let Some(generation) = probe_gen {
+                    webview_recovery::mark_generation_unhealthy_and_invalidate_heartbeat(
+                        &app_handle,
+                        generation,
+                    )
+                } else {
+                    invalidate_heartbeat(&app_handle);
+                    true
+                };
+            if confirmed_unhealthy {
+                emit_warn!(
+                    System,
+                    SYS_WEBVIEW_BROWSER_FROZEN,
+                    "Pre-show OS probe detected unhealthy WebView2 browser ({os_health:?}) — skipping show() and recreating window"
+                );
+                schedule_main_window_recreation_with_zombie(
+                    &app_handle,
+                    true,
+                    os_health.zombie_target_to_terminate(),
+                    probe_gen,
+                );
+                return;
+            }
+
+            if !is_webview_alive_nonblocking(&app_handle) {
+                emit_info!(
+                    System,
+                    SYS_HEARTBEAT_STALE,
+                    "Webview heartbeat stale — recreating window"
+                );
+                schedule_main_window_recreation(&app_handle, true);
+                return;
+            }
+
+            let app_ui = app_handle.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                if coalesce_show_if_reconstructing(&app_ui) {
+                    return;
+                }
+                // Confirm the replacement window was not swapped in after our probe:
+                // never call synchronous `show()` / `set_focus()` on an unprobed
+                // newer generation.
+                if webview_recovery::current_generation() != probe_gen {
+                    drop(probe_guard);
+                    show_or_recreate_main_window(&app_ui);
+                    return;
+                }
+                if let Some(window) = app_ui.get_webview_window("main") {
+                    if is_webview_alive(&app_ui) {
+                        surface_main_window(&app_ui, &window);
+                        return;
+                    }
+                }
+                drop(probe_guard);
+                schedule_main_window_recreation(&app_ui, true);
+            });
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(window) = app.get_webview_window("main") {
+            if is_webview_alive(app) {
+                surface_main_window(app, &window);
+                return;
+            }
+        }
+        emit_info!(
+            System,
+            SYS_HEARTBEAT_STALE,
+            "Webview heartbeat stale — recreating window"
+        );
+        schedule_main_window_recreation(app, true);
+    }
+}
+
+/// Schedule async destruction and recreation of the main window while preserving
+/// its current visibility (hidden-to-tray crashes stay hidden; visible crashes
+/// resurface), tagging `failed_generation` so a fresh heartbeat from that same
+/// failing generation cannot cancel the forced rebuild.
+#[cfg(target_os = "windows")]
+pub(crate) fn schedule_main_window_recreation_preserving_visibility_for_generation(
+    app: &tauri::AppHandle,
+    failed_generation: Option<u64>,
+) {
+    // Capture visibility *before* destroying the old window so crash recovery
+    // respects the hidden-to-tray state.
+    let was_visible = webview_recovery::is_tracked_main_window_visible().unwrap_or_else(|| {
+        app.get_webview_window("main")
+            .is_some_and(|w| w.is_visible().unwrap_or(true))
+    });
+    schedule_main_window_recreation_impl(app, was_visible, None, failed_generation);
+}
+
+/// Schedule async destruction and recreation of a specific failed Windows
+/// generation with explicit target visibility.
+#[cfg(target_os = "windows")]
+pub(crate) fn schedule_main_window_recreation_for_failed_generation(
+    app: &tauri::AppHandle,
+    show_after: bool,
+    failed_generation: Option<u64>,
+) {
+    schedule_main_window_recreation_impl(app, show_after, None, failed_generation);
+}
+
+/// Schedule async destruction and recreation of the main window.
+pub(crate) fn schedule_main_window_recreation(app: &tauri::AppHandle, show_after: bool) {
+    #[cfg(target_os = "windows")]
+    schedule_main_window_recreation_with_zombie(app, show_after, None, None);
+
+    #[cfg(not(target_os = "windows"))]
+    schedule_main_window_recreation_impl(app, show_after);
+}
+
+#[cfg(target_os = "windows")]
+fn schedule_main_window_recreation_with_zombie(
+    app: &tauri::AppHandle,
+    show_after: bool,
+    zombie_browser: Option<webview_recovery::ZombieBrowserTarget>,
+    failed_generation: Option<u64>,
+) {
+    schedule_main_window_recreation_impl(app, show_after, zombie_browser, failed_generation);
+}
+
+/// Destroy any existing zombie `"main"` window asynchronously, wait for Tauri's
+/// `WindowEvent::Destroyed` teardown so `"main"` is actually removed from the
+/// registry, and then build a fresh `"main"` window on the main thread.
+///
+/// Fixing the `window.destroy()` → `build("main")` race guarantees recreation
+/// never fails with `a webview with label 'main' already exists`.
+fn schedule_main_window_recreation_impl(
+    app: &tauri::AppHandle,
+    show_after: bool,
+    #[cfg(target_os = "windows")] zombie_browser: Option<webview_recovery::ZombieBrowserTarget>,
+    #[cfg(target_os = "windows")] failed_generation: Option<u64>,
+) {
+    #[cfg(target_os = "windows")]
+    let requested_failed_gen = failed_generation;
+    #[cfg(not(target_os = "windows"))]
+    let requested_failed_gen = None;
+
+    let acquired = app.try_state::<WebviewHealth>().is_none_or(|health| {
+        health
+            .lock_lifecycle()
+            .try_begin_reconstruct(show_after, requested_failed_gen)
+    });
+    if !acquired {
         emit_info!(
             System,
             SYS_RECONSTRUCTION_SKIPPED,
@@ -735,57 +1355,361 @@ pub(crate) fn show_or_recreate_main_window(app: &tauri::AppHandle) {
         return;
     }
 
-    // Double-check: another caller may have already recreated the window
-    // while we were waiting for the gate.
-    if let Some(window) = app.get_webview_window("main") {
-        let was_visible = window.is_visible().unwrap_or(true);
-        if is_webview_alive(app) {
-            let shown = window.show().is_ok();
-            let _ = window.set_focus();
-            if shown {
-                updater::window_reopened();
-            }
-            // Same conditional grace period as the fast path above.
-            if !was_visible {
-                reset_heartbeat_grace(app);
-            }
-            release_reconstruct_gate(app);
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut gate = ReconstructGateGuard {
+            app: app_handle.clone(),
+            recreation_ready: false,
+            teardown_timed_out: false,
+        };
+
+        // Double-check: another path may have already recreated a healthy replacement.
+        // When `failed_generation` is specified (e.g. GPU/render crash-loop escalation),
+        // never cancel the forced rebuild merely because that SAME failing window
+        // generation emitted a fresh heartbeat before this task ran.
+        #[cfg(target_os = "windows")]
+        let already_replaced = failed_generation
+            .is_none_or(|failed_gen| webview_recovery::current_generation() != Some(failed_gen));
+        #[cfg(not(target_os = "windows"))]
+        let already_replaced = true;
+
+        #[cfg(target_os = "windows")]
+        let alive_now = is_webview_alive_nonblocking(&app_handle);
+        #[cfg(not(target_os = "windows"))]
+        let alive_now = is_webview_alive(&app_handle);
+
+        if already_replaced && app_handle.get_webview_window("main").is_some() && alive_now {
+            // Keep `pending_show_after_recreate` intact so `ReconstructGateGuard::drop`
+            // releases the gate and routes any pending show through
+            // `show_or_recreate_main_window`, re-running the guarded pre-show check.
+            gate.recreation_ready = true;
+            emit_info!(
+                System,
+                SYS_RECONSTRUCTION_SKIPPED,
+                "Window already recreated and alive — skipping"
+            );
             return;
         }
-    }
 
-    // Destroy zombie if it exists (now safe — we hold the gate).
-    if let Some(window) = app.get_webview_window("main") {
-        emit_info!(
-            System,
-            SYS_HEARTBEAT_STALE,
-            "Webview heartbeat stale — recreating window"
-        );
-        speed_test::speed_test_cancel(None);
-        speed_test::lookup_exit_ip_cancel();
-        let _ = window.destroy();
-    }
+        // On Windows, resolve and terminate any confirmed zombie WebView2 browser
+        // BEFORE calling `window.destroy()` — even on recovery paths (e.g. stale
+        // heartbeat / GPU crash loop) that did not supply a pre-probed target.
+        // Otherwise `DestroyWindow` can hang on a suspended child HWND and the
+        // zombie would continue holding `EBWebView\lockfile`.
+        #[cfg(target_os = "windows")]
+        if !terminate_zombie_browser_before_destroy(&app_handle, zombie_browser).await {
+            gate.teardown_timed_out = true;
+            emit_warn!(
+                System,
+                SYS_WINDOW_RECREATE_FAILED,
+                "Zombie WebView2 browser remained alive after termination retry — deferring main window teardown"
+            );
+            let retry_gen = failed_generation.or_else(webview_recovery::current_generation);
+            spawn_deferred_zombie_teardown_retry(&app_handle, retry_gen);
+            return;
+        }
 
-    match recreate_main_window(app) {
-        Ok(window) => {
-            // `recreate_main_window()` internally calls `touch_heartbeat()`
-            // which clears the `i64::MIN` sentinel, preventing a queued
-            // `recreate_window` closure from destroying this new window.
-            let shown = window.show().is_ok();
-            let _ = window.set_focus();
-            if shown {
-                updater::window_reopened();
+        // Cancel in-flight diagnostics and confirm the old `"main"` window is
+        // actually gone before attempting to build its replacement.
+        if app_handle.get_webview_window("main").is_some() {
+            speed_test::speed_test_cancel(None);
+            speed_test::lookup_exit_ip_cancel();
+            if let Err(err) = destroy_main_window_and_wait(&app_handle).await {
+                gate.teardown_timed_out = true;
+                emit_error!(
+                    System,
+                    SYS_WINDOW_RECREATE_FAILED,
+                    "Failed to tear down old main window before recreation: {err}"
+                );
+                return;
             }
         }
-        Err(e) => {
+
+        // Build the fresh main window on the UI thread (with one short retry in
+        // case Tauri's internal label cleanup lagged a few milliseconds behind).
+        let mut last_err = None;
+        for attempt in 0..2 {
+            match build_and_surface_main_window_on_ui(&app_handle).await {
+                Ok(()) => {
+                    last_err = None;
+                    gate.recreation_ready = true;
+                    break;
+                }
+                Err(err) => {
+                    let retryable = attempt == 0 && err.contains("already exists");
+                    last_err = Some(err);
+                    if retryable {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = last_err {
             emit_error!(
                 System,
                 SYS_WINDOW_RECREATE_FAILED,
-                "Failed to recreate main window: {e}"
+                "Failed to recreate main window: {err}"
             );
+            // `WindowEvent::Destroyed` delegated DNS restoration while reconstruction
+            // owned teardown. If no replacement window exists after terminal failure,
+            // restore saved DNS in the background (it yields if a window reappears).
+            if app_handle.get_webview_window("main").is_none() {
+                crate::prism::spawn_runtime_dns_restore(&app_handle);
+            }
+        }
+    });
+}
+
+/// Returns `true` when it is safe to proceed with `window.destroy()`, or `false`
+/// if a verified zombie browser remained `StillAlive` even after a bounded retry.
+#[cfg(target_os = "windows")]
+async fn terminate_zombie_browser_before_destroy(
+    app: &tauri::AppHandle,
+    known_zombie: Option<webview_recovery::ZombieBrowserTarget>,
+) -> bool {
+    let target = if known_zombie.is_some() {
+        known_zombie
+    } else if app.get_webview_window("main").is_some() {
+        tokio::task::spawn_blocking(|| {
+            webview_recovery::probe_browser_health(webview_recovery::PRE_DESTROY_PROBE_TIMEOUT_MS)
+                .1
+                .zombie_target_to_terminate()
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
+    if let Some(zombie) = target {
+        for attempt in 0..2 {
+            let outcome = tokio::task::spawn_blocking(move || {
+                webview_recovery::terminate_zombie_browser_if_needed(zombie)
+            })
+            .await
+            .unwrap_or(webview_recovery::ZombieTerminationResult::Inconclusive);
+            if outcome != webview_recovery::ZombieTerminationResult::StillAlive {
+                return true;
+            }
+            if attempt == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+/// Bounded delayed retry (at most 2 automatic retries per generation) when a
+/// verified zombie browser remained `StillAlive` after pre-destroy termination
+/// attempts. Ensures recovery does not stall waiting for a `WindowEvent::Destroyed`
+/// that was never submitted, while preventing unbounded retry loops.
+#[cfg(target_os = "windows")]
+fn spawn_deferred_zombie_teardown_retry(app: &tauri::AppHandle, failed_generation: Option<u64>) {
+    // `(tracked_gen, attempts_for_gen, in_flight_gen)` — scoping the in-flight
+    // marker to the generation ensures a newer generation B failing within 2 s
+    // is never dropped just because an obsolete retry for generation A is asleep.
+    static RETRY_STATE: Mutex<(u64, u8, Option<u64>)> = Mutex::new((0, 0, None));
+    const MAX_AUTO_RETRIES_PER_GEN: u8 = 2;
+
+    let gen_key = failed_generation.unwrap_or(0);
+    {
+        let mut state = RETRY_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.0 != gen_key {
+            state.0 = gen_key;
+            state.1 = 0;
+        }
+        if state.1 >= MAX_AUTO_RETRIES_PER_GEN || state.2 == Some(gen_key) {
+            return;
+        }
+        state.1 += 1;
+        state.2 = Some(gen_key);
+    }
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        {
+            let mut state = RETRY_STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.2 == Some(gen_key) {
+                state.2 = None;
+            }
+        }
+
+        let same_gen =
+            failed_generation.is_none_or(|gen| webview_recovery::current_generation() == Some(gen));
+        if !same_gen
+            || is_reconstructing(&app_handle)
+            || app_handle.get_webview_window("main").is_none()
+            || (failed_generation.is_none() && is_webview_alive_nonblocking(&app_handle))
+        {
+            return;
+        }
+        let show_after = app_handle
+            .try_state::<WebviewHealth>()
+            .is_some_and(|h| matches!(h.lock_lifecycle().late_destroy_recreate, Some(true)));
+        schedule_main_window_recreation_for_failed_generation(
+            &app_handle,
+            show_after,
+            failed_generation,
+        );
+    });
+}
+
+/// Bounded 2.5 s watchdog for lightweight-mode `window.destroy()` teardown.
+///
+/// If `WindowEvent::Destroyed` is delayed or missed (e.g. a hung `WebView2`
+/// child stalls native teardown), clears `lightweight_destroying` at the
+/// deadline so future tray/shortcut Show clicks are never swallowed permanently,
+/// and fulfills any Show click that was already coalesced while waiting.
+fn spawn_lightweight_destroy_watchdog(app: &tauri::AppHandle, seq: u64) {
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let notify = app_handle
+            .try_state::<WebviewHealth>()
+            .map(|health| std::sync::Arc::clone(&health.destroy_notify));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2_500);
+
+        loop {
+            let still_active = app_handle.try_state::<WebviewHealth>().is_some_and(|h| {
+                let lifecycle = h.lock_lifecycle();
+                lifecycle.lightweight_destroying && lifecycle.lightweight_destroy_seq == seq
+            });
+            if !still_active {
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline || app_handle.get_webview_window("main").is_none() {
+                break;
+            }
+            let step = (deadline - now).min(std::time::Duration::from_millis(50));
+            if let Some(n) = notify.as_ref() {
+                let _ = tokio::time::timeout(step, n.notified()).await;
+            } else {
+                tokio::time::sleep(step).await;
+            }
+        }
+
+        let main_absent = app_handle.get_webview_window("main").is_none();
+        let had_show = app_handle.try_state::<WebviewHealth>().is_some_and(|h| {
+            h.lock_lifecycle()
+                .timeout_lightweight_destroy(seq, main_absent)
+        });
+        if had_show && main_absent {
+            show_or_recreate_main_window(&app_handle);
+        }
+    });
+}
+
+/// Request destruction of `"main"` without blocking the Tokio runtime and wait
+/// (bounded to 2.5 s total covering BOTH the `destroy()` dispatch and registry
+/// removal) until `"main"` is actually removed from Tauri's window registry.
+async fn destroy_main_window_and_wait(app: &tauri::AppHandle) -> Result<(), String> {
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+
+    let notify = app
+        .try_state::<WebviewHealth>()
+        .map(|health| std::sync::Arc::clone(&health.destroy_notify));
+
+    // Register notification listener BEFORE triggering `window.destroy()` so
+    // fast teardown cannot cause a missed wakeup.
+    let notified = notify.as_ref().map(|n| n.notified());
+    tokio::pin!(notified);
+    if let Some(fut) = notified.as_mut().as_pin_mut() {
+        fut.enable();
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2_500);
+    // Run `window.destroy()` off the async worker thread and bound it with the
+    // shared teardown deadline so a stuck native `DestroyWindow` cannot stall
+    // the reconstruction task forever.
+    let mut destroy_task = tokio::task::spawn_blocking(move || window.destroy());
+    let mut destroy_done = false;
+    let mut destroy_error: Option<String> = None;
+
+    while app.get_webview_window("main").is_some() || !destroy_done {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = (deadline - now).min(std::time::Duration::from_millis(25));
+        tokio::select! {
+            res = &mut destroy_task, if !destroy_done => {
+                destroy_done = true;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => destroy_error = Some(err.to_string()),
+                    Err(join_err) => destroy_error = Some(format!("destroy task failed: {join_err}")),
+                }
+                if app.get_webview_window("main").is_none() {
+                    break;
+                }
+            }
+            () = async {
+                if let Some(fut) = notified.as_mut().as_pin_mut() {
+                    fut.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if let Some(n) = notify.as_ref() {
+                    notified.set(Some(n.notified()));
+                    if let Some(rearmed) = notified.as_mut().as_pin_mut() {
+                        rearmed.enable();
+                    }
+                }
+                if app.get_webview_window("main").is_none() && destroy_done {
+                    break;
+                }
+            }
+            () = tokio::time::sleep(step) => {}
         }
     }
-    release_reconstruct_gate(app);
+
+    if app.get_webview_window("main").is_some() {
+        if let Some(err) = destroy_error {
+            return Err(format!(
+                "window.destroy() failed ({err}) and 'main' is still registered"
+            ));
+        }
+        return Err("timed out waiting 2.5s for old 'main' window removal".to_owned());
+    }
+    Ok(())
+}
+
+/// Dispatch `recreate_main_window` onto the main UI thread and await its result.
+async fn build_and_surface_main_window_on_ui(app: &tauri::AppHandle) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let app_ui = app.clone();
+    app.run_on_main_thread(move || {
+        let res = match recreate_main_window(&app_ui) {
+            Ok(window) => {
+                let should_show = app_ui
+                    .try_state::<WebviewHealth>()
+                    .is_some_and(|h| h.lock_lifecycle().take_pending_show());
+                if should_show {
+                    surface_main_window(&app_ui, &window);
+                }
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        let _ = tx.send(res);
+    })
+    .map_err(|e| e.to_string())?;
+
+    rx.await
+        .map_err(|err| format!("Main thread dropped window recreation channel: {err}"))?
 }
 
 /// Full third-party license texts shipped with the app. The file is embedded
@@ -865,6 +1789,7 @@ fn save_settings(
     next.dns_nameservers.clone_from(&guard.dns_nameservers);
     next.dns_fallbacks.clone_from(&guard.dns_fallbacks);
     keep_backend_owned(&mut next, &guard);
+    let global_prefs_changed = guard.to_global_prefs() != next.to_global_prefs();
     let snapshot = next.clone();
     // Persist before publishing the snapshot in memory, so a failed write cannot
     // leave memory holding settings that `settings.json` does not (and vice
@@ -873,6 +1798,9 @@ fn save_settings(
     persist_settings(&app, &snapshot)?;
     *guard = next;
     drop(guard);
+    if global_prefs_changed {
+        crate::prism::host::clear_combined_rebuild_confirmed();
+    }
     Ok(())
 }
 
@@ -1275,10 +2203,14 @@ fn patch_settings_blocking(
     // persistence: a stale snapshot can never land after a newer mode.
     // Publishing only after a successful write keeps memory and
     // `settings.json` from diverging when the write fails.
+    let global_prefs_changed = lock_guard.to_global_prefs() != snapshot.to_global_prefs();
     persist_settings(app, &snapshot)?;
     *lock_guard = snapshot.clone();
     drop(lock_guard);
     drop(dns_config_guard);
+    if global_prefs_changed {
+        crate::prism::host::clear_combined_rebuild_confirmed();
+    }
 
     // An explicit `tun_enabled: null` reset is durably stored now: the
     // live TUN override an override script recorded described the
@@ -1575,7 +2507,16 @@ fn heartbeat(state: tauri::State<WebviewHealth>) {
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-fn show_main_window(app: tauri::AppHandle) {
+fn show_main_window(app: tauri::AppHandle, from_startup: Option<bool>) {
+    if from_startup == Some(true)
+        && app.try_state::<WebviewHealth>().is_some_and(|health| {
+            health
+                .lock_lifecycle()
+                .consume_startup_auto_show_suppression()
+        })
+    {
+        return;
+    }
     show_or_recreate_main_window(&app);
 }
 
@@ -1583,20 +2524,17 @@ fn show_main_window(app: tauri::AppHandle) {
 /// Dimensions and properties mirror the config-defined window so that the
 /// recreated window is visually identical to the original.
 ///
-/// The `on_page_load` callback re-arms the `WebView2` crash recovery handler
-/// (Layer 1) once the new webview finishes loading — this covers both the
-/// initial creation and every subsequent recreation.
+/// On Windows, crash recovery (`ProcessFailed` + `BrowserProcessId` tracking)
+/// is armed right after `build()` succeeds, with `on_page_load` as fallback
+/// if the controller was not yet ready.
 pub(crate) fn recreate_main_window(
     app: &tauri::AppHandle,
 ) -> Result<tauri::WebviewWindow, tauri::Error> {
-    // Touch heartbeat immediately so that a show request arriving during
-    // page load doesn't mistake the fresh webview for a dead one (which
-    // would cause an infinite destroy→recreate loop). The `on_page_load`
-    // callback will touch again once the page finishes loading.
-    touch_heartbeat(app);
+    #[cfg(target_os = "windows")]
+    let arm_state = std::sync::Arc::new(webview_recovery::CrashRecoveryArmState::new());
+    #[cfg(target_os = "windows")]
+    let arm_state_on_load = std::sync::Arc::clone(&arm_state);
 
-    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
-    let armed = std::sync::atomic::AtomicBool::new(false);
     let window_builder =
         tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
             .title("Zephyr")
@@ -1609,14 +2547,15 @@ pub(crate) fn recreate_main_window(
                 if payload.event() == tauri::webview::PageLoadEvent::Finished {
                     #[cfg(target_os = "windows")]
                     {
-                        if !armed.swap(true, Ordering::Relaxed) {
-                            if let Err(e) = webview_recovery::arm_crash_recovery(&webview_window) {
-                                emit_error!(
-                                    System,
-                                    SYS_CRASH_RECOVERY_ARM_FAILED,
-                                    "Failed to arm crash recovery: {e}"
-                                );
-                            }
+                        if let Err(e) = webview_recovery::arm_crash_recovery_with_state(
+                            &webview_window,
+                            Some(std::sync::Arc::clone(&arm_state_on_load)),
+                        ) {
+                            emit_error!(
+                                System,
+                                SYS_CRASH_RECOVERY_ARM_FAILED,
+                                "Failed to arm crash recovery: {e}"
+                            );
                         }
                     }
                     // Reset heartbeat timestamp so Layer 2 doesn't falsely
@@ -1630,6 +2569,28 @@ pub(crate) fn recreate_main_window(
     let window_builder = window_builder.transparent(true);
 
     let window = window_builder.build()?;
+
+    // Arm Windows crash recovery BEFORE touching the heartbeat so the tracked
+    // window generation advances first; any concurrent old-generation watchdog
+    // or `ProcessFailed` callback holding `TRACKED_BROWSER` then sees the
+    // generation mismatch and cannot overwrite this replacement's fresh heartbeat.
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(e) = webview_recovery::arm_crash_recovery_with_state(&window, Some(arm_state)) {
+            emit_warn!(
+                System,
+                SYS_CRASH_RECOVERY_ARM_FAILED,
+                "Immediate crash recovery arming deferred to on_page_load: {e}"
+            );
+        }
+    }
+
+    // Touch heartbeat ONLY after `build()` succeeds (and Windows generation
+    // advances): if `build()` errors (e.g. a transient label collision), leaving
+    // the `i64::MIN` sentinel intact ensures the next show attempt retries instead
+    // of assuming the dead window is alive for the next 45 seconds.
+    touch_heartbeat(app);
+
     // Restore saved window state (position, size, maximized) if available.
     // Called while the window is still invisible to prevent a visual flash
     // from the default position/size before the saved state is applied.
@@ -2218,11 +3179,32 @@ pub fn run() {
                             // Lightweight mode: destroy the WebView to free memory.
                             // The app stays alive in the tray because we prevent
                             // exit on ExitRequested. Tray click recreates the window.
-                            if window.label() == "main" {
+                            let is_main = window.label() == "main";
+                            let destroy_seq = if is_main {
                                 speed_test::speed_test_cancel(None);
                                 speed_test::lookup_exit_ip_cancel();
+                                window
+                                    .app_handle()
+                                    .try_state::<WebviewHealth>()
+                                    .map(|health| health.lock_lifecycle().begin_lightweight_destroy())
+                            } else {
+                                None
+                            };
+                            if window.destroy().is_err() {
+                                if is_main {
+                                    let should_show = window
+                                        .app_handle()
+                                        .try_state::<WebviewHealth>()
+                                        .is_some_and(|health| {
+                                            health.lock_lifecycle().abort_lightweight_destroy()
+                                        });
+                                    if should_show {
+                                        show_or_recreate_main_window(window.app_handle());
+                                    }
+                                }
+                            } else if let Some(seq) = destroy_seq {
+                                spawn_lightweight_destroy_watchdog(window.app_handle(), seq);
                             }
-                            let _ = window.destroy();
                         } else {
                             let _ = window.hide();
                         }
@@ -2241,17 +3223,40 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
-                    // Only invalidate the heartbeat if the main window is
-                    // actually gone.  This prevents an asynchronous destroy
-                    // event from the old window from invalidating the
-                    // heartbeat of a newly recreated window.
-                    if window.label() == "main"
-                        && window.app_handle().get_webview_window("main").is_none()
-                    {
-                        speed_test::speed_test_cancel(None);
-                        speed_test::lookup_exit_ip_cancel();
-                        invalidate_heartbeat(window.app_handle());
-                        crate::prism::spawn_runtime_dns_restore(window.app_handle());
+                    if window.label() == "main" {
+                        let app = window.app_handle();
+                        let main_absent = app.get_webview_window("main").is_none();
+                        #[cfg(target_os = "windows")]
+                        {
+                            let destroyed_hwnd = window.hwnd().map_or(0, |h| h.0 as isize);
+                            webview_recovery::clear_tracked_window_for_hwnd(
+                                destroyed_hwnd,
+                                main_absent,
+                            );
+                        }
+                        notify_main_window_destroyed(app);
+                        if main_absent {
+                            let outcome = app
+                                .try_state::<WebviewHealth>()
+                                .map_or(DestroyOutcome::NormalTeardown, |health| {
+                                    health.lock_lifecycle().on_main_window_destroyed()
+                                });
+                            match outcome {
+                                DestroyOutcome::HandledByActiveReconstruct => {}
+                                DestroyOutcome::Recreate { show_after } => {
+                                    speed_test::speed_test_cancel(None);
+                                    speed_test::lookup_exit_ip_cancel();
+                                    invalidate_heartbeat(app);
+                                    schedule_main_window_recreation(app, show_after);
+                                }
+                                DestroyOutcome::NormalTeardown => {
+                                    speed_test::speed_test_cancel(None);
+                                    speed_test::lookup_exit_ip_cancel();
+                                    invalidate_heartbeat(app);
+                                    crate::prism::spawn_runtime_dns_restore(app);
+                                }
+                            }
+                        }
                     }
                 }
                 // Only Windows picks the idle tray glyph by colour mode
@@ -2701,6 +3706,7 @@ pub fn run() {
                 // flight must not turn the proxy back on.
                 #[cfg(target_os = "windows")]
                 {
+                    webview_recovery::stop_watchdog();
                     let explicit = handle
                         .try_state::<ExplicitExitFlag>()
                         .is_some_and(|flag| flag.0.swap(true, std::sync::atomic::Ordering::SeqCst));
@@ -3043,5 +4049,236 @@ mod tests {
         assert!(!limiter.check_rate_limit("cmd_a", 500));
         assert!(!limiter.check_rate_limit("cmd_b", 500));
         assert!(limiter.check_rate_limit("cmd_c", 500));
+    }
+
+    #[test]
+    fn test_webview_health_defaults_and_destroy_notify() {
+        let health = WebviewHealth::default();
+        assert!(health.last_heartbeat_ms.load(Ordering::Relaxed) >= 1);
+        let (reconstructing, lightweight_destroying, pending_show, suppress_auto_show) = {
+            let lifecycle = health.lock_lifecycle();
+            (
+                lifecycle.reconstructing,
+                lifecycle.lightweight_destroying,
+                lifecycle.pending_show_after_recreate,
+                lifecycle.suppress_startup_auto_show,
+            )
+        };
+        assert!(!reconstructing);
+        assert!(!lightweight_destroying);
+        assert!(!pending_show);
+        assert!(!suppress_auto_show);
+        #[cfg(target_os = "windows")]
+        assert!(!health.show_probe_in_flight.load(Ordering::Relaxed));
+
+        let rt_res = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        assert!(rt_res.is_ok());
+        if let Ok(rt) = rt_res {
+            rt.block_on(async {
+                let notified = health.destroy_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                health.destroy_notify.notify_waiters();
+                let woke = tokio::time::timeout(Duration::from_millis(200), notified)
+                    .await
+                    .is_ok();
+                assert!(woke);
+            });
+        }
+    }
+
+    #[test]
+    fn test_window_lifecycle_state_hidden_recovery_coalesces_show_click() {
+        let mut state = WindowLifecycleState::default();
+
+        // Hidden crash recovery starts with `show_after = false`: startup auto-show is suppressed.
+        assert!(state.try_begin_reconstruct(false, None));
+        assert!(state.reconstructing);
+        assert!(!state.pending_show_after_recreate);
+        assert!(state.suppress_startup_auto_show);
+
+        // Concurrent user tray click coalesces and lifts startup suppression.
+        assert!(state.coalesce_show_if_busy());
+        assert!(state.pending_show_after_recreate);
+        assert!(!state.suppress_startup_auto_show);
+
+        // Another concurrent `try_begin_reconstruct(true, None)` fails cleanly while preserving show intent.
+        assert!(!state.try_begin_reconstruct(true, None));
+        assert!(state.pending_show_after_recreate);
+
+        // UI thread consumes pending show; a late click before gate release is drained on finish.
+        assert!(state.take_pending_show());
+        assert!(!state.pending_show_after_recreate);
+        assert!(state.coalesce_show_if_busy());
+        assert_eq!(
+            state.finish_reconstruct(true, false, None),
+            ReconstructFinishAction::ShowWindow
+        );
+        assert!(!state.reconstructing);
+        assert!(!state.pending_show_after_recreate);
+    }
+
+    #[test]
+    fn test_window_lifecycle_state_lightweight_destroy_coalesces_show_click() {
+        let mut state = WindowLifecycleState::default();
+
+        state.begin_lightweight_destroy();
+        assert!(state.lightweight_destroying);
+
+        // Tray click during lightweight teardown coalesces instead of touching dying window.
+        assert!(state.coalesce_show_if_busy());
+        assert!(state.pending_show_after_recreate);
+
+        // `WindowEvent::Destroyed` clears flag and signals caller to recreate & show.
+        assert_eq!(
+            state.on_main_window_destroyed(),
+            DestroyOutcome::Recreate { show_after: true }
+        );
+        assert!(!state.lightweight_destroying);
+        assert!(!state.pending_show_after_recreate);
+
+        // Subsequent destroy with no coalesced click runs normal teardown.
+        state.begin_lightweight_destroy();
+        assert_eq!(
+            state.on_main_window_destroyed(),
+            DestroyOutcome::NormalTeardown
+        );
+    }
+
+    #[test]
+    fn test_window_lifecycle_state_failed_reconstruct_and_late_destroy_cases() {
+        let mut state = WindowLifecycleState::default();
+
+        // 1. Ordinary build failure clears pending show and does NOT retry automatically.
+        assert!(state.try_begin_reconstruct(true, None));
+        assert!(state.pending_show_after_recreate);
+        assert_eq!(
+            state.finish_reconstruct(false, false, None),
+            ReconstructFinishAction::None
+        );
+        assert!(!state.reconstructing);
+        assert!(!state.pending_show_after_recreate);
+        assert_eq!(state.late_destroy_recreate, None);
+        assert!(!state.suppress_startup_auto_show);
+
+        // 2. Hidden recovery teardown timeout preserves hidden rebuild intent for late destroy.
+        assert!(state.try_begin_reconstruct(false, None));
+        assert_eq!(
+            state.finish_reconstruct(false, true, None),
+            ReconstructFinishAction::None
+        );
+        assert!(!state.reconstructing);
+        assert_eq!(state.late_destroy_recreate, Some(false));
+        assert_eq!(
+            state.on_main_window_destroyed(),
+            DestroyOutcome::Recreate { show_after: false }
+        );
+        assert_eq!(state.late_destroy_recreate, None);
+
+        // 2b. A Show click after a hidden teardown timeout upgrades late-destroy intent to visible.
+        assert!(state.try_begin_reconstruct(false, None));
+        assert_eq!(
+            state.finish_reconstruct(false, true, None),
+            ReconstructFinishAction::None
+        );
+        assert!(!state.coalesce_show_if_busy());
+        assert_eq!(state.late_destroy_recreate, Some(true));
+        assert_eq!(
+            state.on_main_window_destroyed(),
+            DestroyOutcome::Recreate { show_after: true }
+        );
+    }
+
+    #[test]
+    fn test_window_lifecycle_state_late_destroy_inheritance_and_race() {
+        let mut state = WindowLifecycleState::default();
+
+        // Timed-out Show recovery inherited by a subsequent hidden recovery preserves Show.
+        assert!(state.try_begin_reconstruct(true, None));
+        assert_eq!(
+            state.finish_reconstruct(false, true, None),
+            ReconstructFinishAction::None
+        );
+        assert_eq!(state.late_destroy_recreate, Some(true));
+        assert!(state.try_begin_reconstruct(false, None));
+        assert!(state.pending_show_after_recreate);
+        assert!(!state.suppress_startup_auto_show);
+
+        // Destroy arriving right before gate release on teardown timeout triggers RecreateNow.
+        assert_eq!(
+            state.on_main_window_destroyed(),
+            DestroyOutcome::HandledByActiveReconstruct
+        );
+        assert_eq!(
+            state.finish_reconstruct(false, true, None),
+            ReconstructFinishAction::RecreateNow {
+                show_after: true,
+                failed_generation: None,
+            }
+        );
+        assert_eq!(state.late_destroy_recreate, None);
+    }
+
+    #[test]
+    fn test_window_lifecycle_state_replacement_closed_before_gate_release() {
+        let mut state = WindowLifecycleState::default();
+
+        // Replacement window built (`recreation_ready = true`), then closed before gate drop:
+        // must request post-destroy cleanup (invalidate heartbeat + restore DNS).
+        assert!(state.try_begin_reconstruct(true, None));
+        assert!(state.take_pending_show());
+        assert_eq!(
+            state.on_main_window_destroyed(),
+            DestroyOutcome::HandledByActiveReconstruct
+        );
+        assert_eq!(
+            state.finish_reconstruct(true, false, None),
+            ReconstructFinishAction::CleanupAfterDestroyedReplacement
+        );
+        assert!(!state.reconstructing);
+    }
+
+    #[test]
+    fn test_window_lifecycle_state_replacement_crashed_before_gate_release() {
+        let mut state = WindowLifecycleState::default();
+
+        // Reconstruction #1 builds replacement gen 2; before gate drops, gen 2 crashes.
+        assert!(state.try_begin_reconstruct(false, Some(1)));
+        assert!(!state.try_begin_reconstruct(false, Some(2)));
+        assert_eq!(
+            state.finish_reconstruct(true, false, Some(2)),
+            ReconstructFinishAction::RecreateNow {
+                show_after: false,
+                failed_generation: Some(2),
+            }
+        );
+
+        // A stale failure for old gen 1 arriving during reconstruction is ignored once gen 2 is active.
+        assert!(state.try_begin_reconstruct(false, Some(1)));
+        assert!(!state.try_begin_reconstruct(false, Some(1)));
+        assert_eq!(
+            state.finish_reconstruct(true, false, Some(2)),
+            ReconstructFinishAction::None
+        );
+    }
+
+    #[test]
+    fn test_window_lifecycle_state_lightweight_destroy_timeout() {
+        let mut state = WindowLifecycleState::default();
+        let seq = state.begin_lightweight_destroy();
+        assert!(state.coalesce_show_if_busy());
+        // Stale sequence token must be ignored.
+        assert!(!state.timeout_lightweight_destroy(seq.wrapping_sub(1), false));
+        assert!(state.lightweight_destroying);
+        // Matching sequence clears flag and promotes coalesced Show to `late_destroy_recreate`.
+        assert!(state.timeout_lightweight_destroy(seq, false));
+        assert!(!state.lightweight_destroying);
+        assert_eq!(state.late_destroy_recreate, Some(true));
+        assert_eq!(
+            state.on_main_window_destroyed(),
+            DestroyOutcome::Recreate { show_after: true }
+        );
     }
 }
