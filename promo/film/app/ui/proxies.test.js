@@ -1,0 +1,1258 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+// Tests for proxies.js: the provider poller and the failover switch.
+
+// ─── Mock all proxies.js dependencies ──────────────────────────────────────
+// The tests drive the poller and handleFailoverAction through the mocks below;
+// all other imports are mocked as no-ops so the module loads cleanly.
+
+// NOTE: Can't use importOriginal() because it loads the real api.js module graph
+// (websocket.js, events.js, etc.) which requires logger exports not mocked here.
+vi.mock('../api.js', () => ({
+    testProxy: vi.fn(),
+    abortLatencyTests: vi.fn(),
+    closeAllConnections: vi.fn().mockResolvedValue(undefined),
+    getConfig: vi.fn().mockResolvedValue({ mode: 'rule' }),
+    invoke: vi.fn(),
+    getLatencyTestSignal: vi.fn(),
+    resetLatencyTestController: vi.fn(),
+    restartCore: vi.fn(),
+    getProxies: vi.fn(),
+    getProxiesMerged: vi.fn().mockImplementation((data) => Promise.resolve(data)),
+    SPECIAL_PROXY_NAMES: Object.freeze(new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE'])),
+    proxySwitchMark: vi.fn(() => 0),
+    proxySwitchedSince: vi.fn(() => false),
+    isLatestSwitch: vi.fn(() => true),
+    coreReplacements: vi.fn(() => 0),
+    providerGeneration: vi.fn(() => 0),
+    clearProviderCache: vi.fn(),
+    canProbeProxyName: vi.fn(() => true),
+    // Like api.js: the switch counts as started, then waits for its turn,
+    // where canSend may drop it; switchProxy stands for the core's answer.
+    ...(() => {
+        let starts = 0;
+        const api = {
+            switchProxy: vi.fn(),
+            proxySwitchStartCount: vi.fn(() => starts),
+            SWITCH_BUSY: 'busy',
+            switchProxyResult: vi.fn(async (group, name, opts = {}) => {
+                starts += 1;
+                if (opts.canSend && !opts.canSend()) return { ok: false, reason: 'busy', seq: starts };
+                try {
+                    return { ok: !!(await api.switchProxy(group, name)), reason: null, seq: starts };
+                } catch (error) {
+                    return { ok: false, reason: error, error, seq: starts };
+                }
+            }),
+        };
+        return api;
+    })(),
+}));
+
+vi.mock('../utils/logger.js', () => ({ proxyLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
+vi.mock('../utils/sanitize.js', () => ({ escapeHtml: vi.fn(s => s) }));
+vi.mock('../utils/format.js', () => ({ getDelayColorClass: vi.fn(() => '') }));
+vi.mock('../utils/array.js', () => ({ buildLatencyPriorityQueue: vi.fn(() => []) }));
+vi.mock('../utils/debounce.js', () => ({ debounce: vi.fn(fn => fn) }));
+vi.mock('../i18n.js', () => ({
+    translations: { en: {}, zh: {} },
+    currentLang: 'en',
+    getDirection: vi.fn(() => 'ltr'),
+    // Read as fields (t.loadingNodes) and called with a key (t('failoverSwitched')).
+    t: Object.assign(vi.fn((key) => key), { loadingNodes: 'Loading…', noGroupsFound: 'No groups', providerPollExhausted: 'Exhausted', retry: 'Retry' }),
+}));
+vi.mock('./notifications.js', () => ({ showNotification: vi.fn(), showConfirmModal: vi.fn() }));
+vi.mock('./icons.js', () => ({ SVG_ICONS: { loading: '' } }));
+vi.mock('./3d-effect.js', () => ({ setup3DEffect: vi.fn() }));
+vi.mock('../utils/roving-tabindex.js', () => ({ createRovingTabindex: vi.fn(() => ({ destroy: vi.fn() })), setItemTabStop: vi.fn() }));
+vi.mock('@zephyr/shared', () => ({ COMMANDS: { GET_SETTINGS: 'get_settings', GET_SYS_PROXY: 'get_sys_proxy', GET_CORE_INSTANCE_REVISION: 'get_core_instance_revision' } }));
+vi.mock('./cache.js', () => ({
+    getConfigCached: vi.fn(),
+    getProxiesCached: vi.fn(),
+    getSettingsCached: vi.fn(),
+    invalidateProxiesCache: vi.fn(),
+    proxiesCacheRevision: vi.fn(() => 0),
+}));
+vi.mock('./state.js', () => {
+    const watchers = new Map();
+    return { appStore: { get: vi.fn(), set: vi.fn(), subscribe: vi.fn(),
+        watchEach: (key, callback) => { watchers.set(key, callback); return () => watchers.delete(key); },
+        emitEach: (key, value) => watchers.get(key)?.(value),
+    } };
+});
+vi.mock('./prism.js', () => ({
+    smartScore: vi.fn(), smartNextInterval: vi.fn(), smartSelectBest: vi.fn(),
+    smartRank: vi.fn(), smartConfig: vi.fn(), failoverReport: vi.fn(),
+}));
+vi.mock('./proxy-groups.js', async () => ({
+    ...await vi.importActual('./proxy-groups.js'),
+    fetchProxyGroups: vi.fn(),
+    isWritableGroupType: vi.fn(() => true),
+}));
+vi.mock('./speed-test.js', () => ({
+    onSpeedTestChange: vi.fn(() => () => {}), speedOf: vi.fn(() => null), reconcileSpeedResults: vi.fn(),
+    isSpeedTestRunning: vi.fn(() => false), isSpeedTestBusy: vi.fn(() => false),
+    speedTestProgress: vi.fn(() => null), speedTestFraction: vi.fn(() => 0),
+    startSpeedTest: vi.fn(), stopSpeedTest: vi.fn(), sortBySpeed: vi.fn(),
+    readSpeedTestSettings: vi.fn(async () => ({})), maxTrafficBytes: vi.fn(() => 0),
+}));
+vi.mock('./events.js', () => ({
+    Bus: { on: vi.fn(), off: vi.fn(), emit: vi.fn(), offAll: vi.fn() },
+    Events: {},
+}));
+vi.mock('./proxy-memory.js', () => ({
+    saveProxySelection: vi.fn(),
+    savePrimaryGroupPreference: vi.fn(),
+}));
+vi.mock('./run-config-cache.js', () => ({ invalidateRunConfigCache: vi.fn() }));
+vi.mock('./lifecycle.js', () => ({ postRestartRecovery: vi.fn(), restartedProfile: vi.fn(() => ''), withPageBusy: (fn) => fn() }));
+vi.mock('./observed-group.js', () => ({
+    startObservedGroupWatcher: vi.fn(),
+    stopObservedGroupWatcher: vi.fn(),
+    resetObservedGroup: vi.fn(),
+}));
+vi.mock('./navigation.js', () => ({ switchPage: vi.fn() }));
+vi.mock('./tun.js', () => ({ syncTunMirrors: vi.fn() }));
+vi.mock('./tray.js', () => ({ updateTrayStatus: vi.fn(async () => {}) }));
+vi.mock('./known-selection.js', () => {
+    const knownSelectionRevision = vi.fn(() => 0);
+    return {
+        noteKnownSelection: vi.fn(),
+        knownSelectionRevision,
+        // Any revision change counts here as a record for the running profile.
+        knownSelectionChangedSince: vi.fn((since) => knownSelectionRevision() > since),
+    };
+});
+
+// Import after mocks are set up
+import { switchProxy, invoke, getProxies, getConfig, proxySwitchedSince, providerGeneration, coreReplacements } from '../api.js';
+import { proxyLogger } from '../utils/logger.js';
+import { getConfigCached, getProxiesCached, getSettingsCached, invalidateProxiesCache } from './cache.js';
+import { fetchProxyGroups } from './proxy-groups.js';
+import { saveProxySelection } from './proxy-memory.js';
+import { appStore } from './state.js';
+import { knownSelectionRevision } from './known-selection.js';
+import { startProviderPoll, stopProviderPoll, handleFailoverAction, syncCoreConfig, renderProxies, updateSysProxyUI, initProxyControls } from './proxies.js';
+
+describe('proxy configuration readiness', () => {
+    it('retries configuration-pending proxies even when the config request fails first', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<section data-page="proxies"><div id="proxies-list"></div></section>';
+        let rejectProxy;
+        getConfigCached.mockRejectedValueOnce(new Error('temporary config failure'));
+        getProxiesCached.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectProxy = reject; }));
+        const rendering = renderProxies();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            rejectProxy(Object.assign(new Error('pending'), { name: 'ProxyConfigurationPending' }));
+            await rendering;
+            expect(document.getElementById('proxies-list').getAttribute('aria-busy')).toBe('true');
+            expect(document.getElementById('restart-core-btn')).toBeNull();
+        } finally { rejectProxy?.(new Error('cleanup')); await rendering; stopProviderPoll(); vi.clearAllTimers(); vi.useRealTimers(); document.body.innerHTML = ''; }
+    });
+    it('waits for search rendering during settings or confirmation and rejects changed membership', async () => {
+        const { showConfirmModal, showNotification } = await import('./notifications.js');
+        const { startSpeedTest, readSpeedTestSettings } = await import('./speed-test.js');
+        const values = new Map([['uiGroupName', 'Main'], ['currentOutboundMode', 'rule'], ['currentSortMode', 'default'], ['speedTestEnabled', true]]);
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        const data = { proxies: {
+            Main: { type: 'Selector', all: ['Z', 'A'], now: 'A' },
+            Z: { type: 'Shadowsocks', history: [{ delay: 40 }] },
+            A: { type: 'Shadowsocks', history: [{ delay: 20 }] },
+        } };
+        const resolved = { uiGroupName: 'Main', mainGroup: 'Main', current: 'A', proxies: ['Z', 'A'], groups: [] };
+        getProxiesCached.mockReset().mockResolvedValue(data);
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'rule' });
+        getSettingsCached.mockReset().mockResolvedValue({});
+        fetchProxyGroups.mockReset().mockResolvedValue(resolved);
+        providerGeneration.mockReturnValue(0);
+        readSpeedTestSettings.mockReset().mockResolvedValue({ maxSecs: 5, file: null });
+        startSpeedTest.mockReset().mockResolvedValue(undefined);
+        document.body.innerHTML = '<section data-page="proxies"><input id="proxy-search"><button id="test-all-btn"></button><button id="speed-test-btn"><span id="speed-test-label"></span></button><div id="proxies-list"></div></section>';
+        initProxyControls();
+        let confirm;
+        let finishRead;
+        let finishSettings;
+        let rendering;
+        try {
+            for (const [phase, changed] of [['before', false], ['before', true], ['after', false], ['after', true]]) {
+                document.getElementById('proxy-search').value = '';
+                fetchProxyGroups.mockResolvedValue(resolved);
+                await renderProxies();
+                startSpeedTest.mockClear();
+                showNotification.mockClear();
+                confirm = undefined;
+                finishRead = undefined;
+                finishSettings = undefined;
+                readSpeedTestSettings.mockReset().mockResolvedValue({ maxSecs: 5, file: null });
+                if (phase === 'before') readSpeedTestSettings.mockImplementationOnce(() => new Promise((resolve) => { finishSettings = resolve; }));
+                showConfirmModal.mockReset().mockImplementation(() => new Promise((resolve) => { confirm = resolve; }));
+                document.getElementById('speed-test-btn').click();
+                if (phase === 'before') await vi.waitFor(() => expect(finishSettings).toBeTypeOf('function'));
+                else await vi.waitFor(() => expect(confirm).toBeTypeOf('function'));
+                getProxiesCached.mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve; }));
+                document.getElementById('proxy-search').value = 'A';
+                if (changed) fetchProxyGroups.mockResolvedValue({ ...resolved, proxies: ['A'] });
+                rendering = renderProxies();
+                if (phase === 'before') finishSettings({ maxSecs: 5, file: null });
+                else confirm(true);
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                expect(startSpeedTest).not.toHaveBeenCalled();
+                if (phase === 'before') expect(showConfirmModal).not.toHaveBeenCalled();
+                expect(showNotification).not.toHaveBeenCalledWith('speedTestGroupChanged', 'info');
+                finishRead(data);
+                await rendering;
+                if (phase === 'before' && !changed) {
+                    await vi.waitFor(() => expect(confirm).toBeTypeOf('function'));
+                    confirm(true);
+                }
+                await vi.waitFor(() => expect(document.getElementById('speed-test-btn').disabled).toBe(false));
+                if (changed) {
+                    expect(startSpeedTest).not.toHaveBeenCalled();
+                    if (phase === 'before') expect(showConfirmModal).not.toHaveBeenCalled();
+                    else expect(showNotification).toHaveBeenCalledWith('speedTestGroupChanged', 'info');
+                } else expect(startSpeedTest).toHaveBeenCalledExactlyOnceWith(['Z', 'A'], { maxSecs: 5, file: null });
+            }
+        } finally {
+            finishSettings?.({ maxSecs: 5, file: null }); confirm?.(false); finishRead?.(data); await rendering;
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            confirm?.(false);
+            stopProviderPoll();
+            appStore.get.mockReset(); appStore.set.mockReset(); getProxiesCached.mockReset();
+            getConfigCached.mockReset(); getSettingsCached.mockReset(); document.body.innerHTML = '';
+        }
+    });
+
+    it('shows nothing of the download speed test while it is off, and all of it once on', async () => {
+        const { sortBySpeed, speedOf } = await import('./speed-test.js');
+        const values = new Map([['uiGroupName', 'Main'], ['currentOutboundMode', 'rule'], ['currentSortMode', 'speed'], ['speedTestEnabled', false]]);
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        providerGeneration.mockReturnValue(0);
+        const data = { proxies: {
+            Main: { type: 'Selector', all: ['Z', 'A'], now: 'A' },
+            Z: { type: 'Shadowsocks', history: [{ delay: 40 }] },
+            A: { type: 'Shadowsocks', history: [{ delay: 20 }] },
+        } };
+        getProxiesCached.mockReset().mockResolvedValue(data);
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'rule' });
+        getSettingsCached.mockReset().mockResolvedValue({});
+        fetchProxyGroups.mockReset().mockResolvedValue({ uiGroupName: 'Main', mainGroup: 'Main', current: 'A', proxies: ['Z', 'A'], groups: [] });
+        sortBySpeed.mockClear();
+        // A result left from before: never drawn while the test is off.
+        speedOf.mockImplementation(() => ({ state: 'done', mbps: 12.3 }));
+        document.body.innerHTML = '<section data-page="proxies"><input id="proxy-search"><button id="test-all-btn"></button><button id="speed-test-btn"><span id="speed-test-label"></span></button><div id="proxies-list"></div></section>';
+        try {
+            initProxyControls();
+            await renderProxies();
+            expect(document.getElementById('speed-test-btn').classList.contains('hidden')).toBe(true);
+            expect(document.querySelector('#proxies-list .node-speed-btn')).toBeNull();
+            expect(document.querySelector('#proxies-list .proxy-speed, #proxies-list .proxy-speed-progress')).toBeNull();
+            expect(document.querySelector('#proxies-list .node-retest-btn')).not.toBeNull();
+            // The saved "By Download Speed" sorts as the default order, and is kept.
+            expect(sortBySpeed).not.toHaveBeenCalled();
+            expect([...document.querySelectorAll('#proxies-list [data-name]')].map((el) => el.dataset.name)).toEqual(['Z', 'A']);
+            expect(values.get('currentSortMode')).toBe('speed');
+
+            values.set('speedTestEnabled', true);
+            sortBySpeed.mockImplementationOnce((names) => names.reverse());
+            await renderProxies();
+            expect(document.getElementById('speed-test-btn').classList.contains('hidden')).toBe(false);
+            expect(document.querySelectorAll('#proxies-list .node-speed-btn')).toHaveLength(2);
+            expect(document.querySelector('#proxies-list .proxy-speed')).not.toBeNull();
+            expect(sortBySpeed).toHaveBeenCalled();
+            expect([...document.querySelectorAll('#proxies-list [data-name]')].map((el) => el.dataset.name)).toEqual(['A', 'Z']);
+        } finally {
+            speedOf.mockImplementation(() => null);
+            stopProviderPoll();
+            appStore.get.mockReset(); appStore.set.mockReset(); getProxiesCached.mockReset();
+            getConfigCached.mockReset(); getSettingsCached.mockReset(); document.body.innerHTML = '';
+        }
+    });
+
+    it.each(['sort', 'sort-inflight', 'provider', 'pending', 'group'])('checks queued card membership after a %s refresh', async (change) => {
+        const { switchProxyResult } = await import('../api.js');
+        const values = new Map([['uiGroupName', 'Main'], ['currentOutboundMode', 'rule'], ['currentSortMode', 'default']]);
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        providerGeneration.mockReturnValue(0);
+        const data = { proxies: {
+            Main: { type: 'Selector', all: ['Z', 'A'], now: 'A' },
+            Z: { type: 'Shadowsocks', history: [{ delay: 40 }] },
+            A: { type: 'Shadowsocks', history: [{ delay: 20 }] },
+        } };
+        const resolved = { uiGroupName: 'Main', mainGroup: 'Main', current: 'A', proxies: ['Z', 'A'], groups: [] };
+        getProxiesCached.mockReset().mockResolvedValue(data);
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'rule' });
+        getSettingsCached.mockReset().mockResolvedValue({});
+        fetchProxyGroups.mockReset().mockResolvedValue(resolved);
+        switchProxy.mockReset().mockResolvedValue(false);
+        document.body.innerHTML = '<section data-page="proxies"><div id="proxies-list"></div></section>';
+        let release;
+        let finishRender;
+        let rendering;
+        const held = new Promise((resolve) => { release = resolve; });
+        switchProxyResult.mockImplementationOnce(async (group, name, options) => {
+            await held;
+            await options.prepare();
+            if (options.canSend()) await switchProxy(group, name);
+            return { ok: false, reason: 'test refusal', seq: 1 };
+        });
+        let switching;
+        try {
+            await renderProxies();
+            const card = document.querySelector('[data-name="Z"] .proxy-card');
+            expect(card).not.toBeNull();
+            switching = card.onclick(new MouseEvent('click'));
+            if (change.startsWith('sort')) values.set('currentSortMode', 'name');
+            if (change === 'provider') providerGeneration.mockReturnValue(1);
+            if (change === 'pending') getProxiesCached.mockRejectedValue(Object.assign(new Error('pending'), { name: 'ProxyConfigurationPending' }));
+            if (change === 'group') fetchProxyGroups.mockResolvedValue({ ...resolved, uiGroupName: 'Other', mainGroup: 'Other' });
+            if (change === 'sort-inflight') {
+                getProxiesCached.mockImplementationOnce(() => new Promise((resolve) => { finishRender = resolve; }));
+                rendering = renderProxies();
+                release();
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                expect(switchProxy).not.toHaveBeenCalled();
+                finishRender(data);
+                await rendering;
+            } else await renderProxies();
+            if (change === 'sort' || change === 'provider') expect(document.querySelector('[data-name="Z"] .proxy-card')).toBe(card);
+            if (change === 'pending') expect(document.getElementById('proxies-list').getAttribute('aria-busy')).toBe('true');
+            release();
+            await switching;
+            if (change.startsWith('sort')) expect(switchProxy).toHaveBeenCalledExactlyOnceWith('Main', 'Z');
+            else expect(switchProxy).not.toHaveBeenCalled();
+        } finally {
+            finishRender?.(data); release?.(); await rendering; await switching; stopProviderPoll();
+            providerGeneration.mockReturnValue(0); appStore.get.mockReset(); appStore.set.mockReset();
+            getProxiesCached.mockReset(); getConfigCached.mockReset(); getSettingsCached.mockReset();
+            document.body.innerHTML = '';
+        }
+    });
+
+    it('shows core stopped even when the OS proxy query fails', async () => {
+        document.body.innerHTML = '<main id="app-main-container" class="core-down"><span id="proxy-status-text">On</span><input id="sys-proxy-toggle" type="checkbox" checked></main>';
+        invoke.mockRejectedValueOnce(new Error('OS query failed'));
+        await updateSysProxyUI();
+        expect(invoke).toHaveBeenCalledWith('get_sys_proxy');
+        expect(document.getElementById('proxy-status-text').dataset.i18n).toBe('coreNotRunning');
+        expect(document.getElementById('sys-proxy-toggle').checked).toBe(true);
+        document.body.innerHTML = '';
+    });
+    it.each([false, true])('waits and retries without a restart action while configuration is pending (existing=%s)', async (existing) => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<section data-page="proxies"><div id="proxies-list"></div></section>';
+        const list = document.getElementById('proxies-list');
+        if (existing) list.innerHTML = '<div data-name="old-node">Existing node</div>';
+        const card = list.firstElementChild;
+        getProxiesCached.mockReset().mockRejectedValue(Object.assign(new Error('pending'), { name: 'ProxyConfigurationPending' }));
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'rule' });
+        const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+        try {
+            await renderProxies();
+            if (existing) expect(list.firstElementChild).toBe(card);
+            else expect(document.getElementById('proxies-loading-state')).not.toBeNull();
+            expect(list.getAttribute('aria-busy')).toBe('true');
+            if (existing) expect(card.getAttribute('aria-disabled')).toBe('true');
+            expect(list.querySelector('button')).toBeNull();
+            await vi.advanceTimersByTimeAsync(1500);
+            expect(getProxiesCached).toHaveBeenCalledTimes(2);
+            expect(list.querySelector('button')).toBeNull();
+            stopProviderPoll();
+            await vi.advanceTimersByTimeAsync(9000);
+            expect(getProxiesCached).toHaveBeenCalledTimes(2);
+            expect(document.getElementById('restart-core-btn')).toBeNull();
+        } finally {
+            stopProviderPoll(); visibility.mockRestore(); vi.clearAllTimers(); vi.useRealTimers();
+            getProxiesCached.mockReset(); getConfigCached.mockReset(); document.body.innerHTML = '';
+        }
+    });
+
+    it.each([false, true])('offers an enabled restart after bounded configuration waiting (existing=%s)', async (existing) => {
+        vi.useFakeTimers();
+        stopProviderPoll();
+        document.body.innerHTML = '<section data-page="proxies"><div id="proxies-list"></div></section>';
+        const list = document.getElementById('proxies-list');
+        if (existing) list.innerHTML = '<div data-name="old-node"><button>Old action</button></div>';
+        const card = list.firstElementChild;
+        getProxiesCached.mockReset().mockRejectedValue(Object.assign(new Error('pending'), { name: 'ProxyConfigurationPending' }));
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'rule' });
+        const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+        try {
+            await renderProxies();
+            await vi.advanceTimersByTimeAsync(29_999);
+            expect(list.querySelector('.configuration-recovery')).toBeNull();
+            await vi.advanceTimersByTimeAsync(1501);
+            const restart = list.querySelector('.configuration-recovery button');
+            expect(restart).not.toBeNull();
+            expect(restart.disabled).toBe(false);
+            expect(restart.textContent).toBe('Restart Core');
+            expect(list.hasAttribute('aria-busy')).toBe(false);
+            if (existing) {
+                expect(list.firstElementChild).toBe(card);
+                expect(card.getAttribute('aria-disabled')).toBe('true');
+                expect(card.querySelector('button').disabled).toBe(true);
+            }
+            const attempts = getProxiesCached.mock.calls.length;
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(getProxiesCached).toHaveBeenCalledTimes(attempts);
+        } finally {
+            stopProviderPoll(); visibility.mockRestore(); vi.clearAllTimers(); vi.useRealTimers();
+            getProxiesCached.mockReset(); getConfigCached.mockReset(); document.body.innerHTML = '';
+        }
+    });
+});
+
+describe('core selection reconciliation', () => {
+    it('does not replay a mode read across an away-and-back mode change', async () => {
+        const values = new Map([['currentOutboundMode', 'global']]);
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        let finish;
+        getConfig.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+        document.body.innerHTML = '';
+        const reading = syncCoreConfig();
+        try {
+            await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+            appStore.emitEach('isNetworkUpdating', true);
+            values.set('currentOutboundMode', 'rule');
+            appStore.emitEach('isNetworkUpdating', false);
+            appStore.emitEach('isNetworkUpdating', true);
+            values.set('currentOutboundMode', 'global');
+            appStore.emitEach('isNetworkUpdating', false);
+            finish({ mode: 'rule' });
+            await reading;
+            expect(values.get('currentOutboundMode')).toBe('global');
+        } finally { finish?.({}); await reading; appStore.get.mockReset(); appStore.set.mockReset(); }
+    });
+    it.each([false, true])('publishes observed TUN only without an unanswered PATCH (unconfirmed=%s)', async (unconfirmed) => {
+        const values = /** @type {Map<string, unknown>} */ (new Map([['isNetworkUpdating', true], ['isTunEnabled', false], ['currentOutboundMode', 'rule']]));
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        getConfig.mockResolvedValueOnce({ tun: { enable: true } });
+        invoke.mockReset().mockImplementation(async (command) => command === 'get_core_instance_revision' ? 1 : null);
+        document.body.innerHTML = '<input id="tun-proxy-toggle" type="checkbox"><span id="tun-status-text"></span>';
+        if (unconfirmed) document.getElementById('tun-proxy-toggle').dataset.tunUnconfirmedInstance = '1';
+        try {
+            await syncCoreConfig(undefined, { owningNetworkChange: true });
+            expect(values.get('isTunEnabled')).toBe(!unconfirmed);
+            expect(document.getElementById('tun-proxy-toggle').checked).toBe(!unconfirmed);
+        } finally { appStore.get.mockReset(); appStore.set.mockReset(); invoke.mockReset().mockResolvedValue(null); }
+    });
+
+    it.each([
+        ['1', 1, 1, false], ['1', 2, 2, true], ['1', null, null, false],
+        ['1', 1, 2, false], ['1', 2, 3, false], ['unknown', 2, 2, false],
+    ])('clears TUN uncertainty only for a stable new native instance (%s, %s -> %s)', async (marker, before, after, cleared) => {
+        const values = /** @type {Map<string, unknown>} */ (new Map([['isNetworkUpdating', true], ['isTunEnabled', false], ['currentOutboundMode', 'rule']]));
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        coreReplacements.mockReturnValue(4); // A renderer restart attempt is not native replacement proof.
+        getConfig.mockReset().mockResolvedValue({ tun: { enable: true } });
+        let reads = 0;
+        invoke.mockReset().mockImplementation(async (command) => command === 'get_core_instance_revision' ? (++reads === 1 ? before : after) : null);
+        document.body.innerHTML = '<input id="tun-proxy-toggle" type="checkbox"><span id="tun-status-text"></span>';
+        const toggle = document.getElementById('tun-proxy-toggle');
+        toggle.dataset.tunUnconfirmedInstance = marker;
+        toggle.indeterminate = true;
+        try {
+            await syncCoreConfig(undefined, { owningNetworkChange: true });
+            expect(reads).toBe(2);
+            expect(values.get('isTunEnabled')).toBe(cleared);
+            expect(toggle.checked).toBe(cleared);
+            expect(toggle.indeterminate).toBe(!cleared);
+            expect(toggle.dataset.tunUnconfirmedInstance).toBe(cleared ? undefined : marker);
+        } finally {
+            coreReplacements.mockReturnValue(0); getConfig.mockReset().mockResolvedValue({ mode: 'rule' });
+            appStore.get.mockReset(); appStore.set.mockReset(); invoke.mockReset().mockResolvedValue(null); document.body.innerHTML = '';
+        }
+    });
+    it('does not overwrite TUN from a read started while a network change was running', async () => {
+        const values = /** @type {Map<string, unknown>} */ (new Map([['isNetworkUpdating', true], ['isTunEnabled', false], ['currentOutboundMode', 'rule']]));
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        let answer = (/** @type {any} */ _value) => {};
+        getConfig.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+        document.body.innerHTML = '<input id="tun-proxy-toggle" type="checkbox"><span id="tun-status-text"></span>';
+        const toggle = document.getElementById('tun-proxy-toggle');
+        const syncing = syncCoreConfig();
+        try {
+            values.set('isTunEnabled', true);
+            values.set('isNetworkUpdating', false);
+            toggle.checked = true;
+            answer({ tun: { enable: false } });
+            await syncing;
+            expect(values.get('isTunEnabled')).toBe(true);
+            expect(toggle.checked).toBe(true);
+        } finally { answer({}); appStore.get.mockReset(); appStore.set.mockReset(); }
+    });
+    it.each(['none', 'group', 'reload', 'mode', 'pending'])('does not replace a newer selection (change=%s)', async (change) => {
+        const values = new Map([['currentOutboundMode', 'rule'], ['uiGroupName', 'Old']]);
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        /** @type {(value: any) => void} */
+        let answer = () => {};
+        fetchProxyGroups.mockClear();
+        fetchProxyGroups.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+        document.body.innerHTML = '<span id="current-node-name" data-home-switch-pending="1">new node</span>';
+        try {
+            const syncing = change === 'pending' ? syncCoreConfig() : syncCoreConfig(() => true);
+            await vi.waitFor(() => expect(fetchProxyGroups).toHaveBeenCalled());
+            if (change === 'group') values.set('uiGroupName', 'New');
+            if (change === 'reload') providerGeneration.mockReturnValue(1);
+            if (change === 'mode') values.set('currentOutboundMode', 'global');
+            answer({ uiGroupName: 'Old', current: 'old node', data: { proxies: { Old: { now: 'old node' } } } });
+            await syncing;
+            expect(document.getElementById('current-node-name').textContent).toBe(change === 'none' ? 'old node' : 'new node');
+            expect(document.getElementById('current-node-name').hasAttribute('data-home-switch-pending')).toBe(change !== 'none');
+        } finally {
+            appStore.get.mockReset();
+            appStore.set.mockReset();
+            fetchProxyGroups.mockClear();
+            providerGeneration.mockReturnValue(0);
+        }
+    });
+});
+
+describe('Provider poller state machine', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        stopProviderPoll(); // Reset all poller state
+    });
+
+    afterEach(() => {
+        stopProviderPoll();
+        vi.useRealTimers();
+    });
+
+    // ─── Cancellation ───────────────────────────────────────────────────
+    describe('cancellation', () => {
+        it('stopProviderPoll prevents scheduled timer callback from executing', () => {
+            vi.useFakeTimers();
+
+            startProviderPoll('MyGroup', 'MyGroup', 0);
+            stopProviderPoll();
+
+            vi.advanceTimersByTime(5000);
+
+            expect(getProxies).not.toHaveBeenCalled();
+        });
+
+        it('stopProviderPoll during in-flight await prevents stale update', async () => {
+            vi.useFakeTimers();
+
+            // Make getProxies return a promise that we control
+            let resolveGetProxies;
+            getProxies.mockReturnValue(new Promise(r => { resolveGetProxies = r; }));
+
+            startProviderPoll('MyGroup', 'MyGroup', 0);
+            vi.advanceTimersByTime(1500); // Fire the timer
+
+            // getProxies is now in-flight — cancel while awaiting
+            stopProviderPoll();
+
+            // Resolve the in-flight promise — should be ignored due to generation check
+            resolveGetProxies({ proxies: { MyGroup: { type: 'Selector', all: ['n1'] } } });
+            await vi.advanceTimersByTimeAsync(100);
+
+            expect(invalidateProxiesCache).not.toHaveBeenCalled();
+        });
+    });
+
+    // ─── Success ────────────────────────────────────────────────────────
+    describe('successful node delivery', () => {
+        it('calls invalidateProxiesCache when nodes arrive during polling', async () => {
+            vi.useFakeTimers();
+
+            const proxyData = { proxies: { MyGroup: { type: 'Selector', all: ['n1', 'n2'] }, n1: { type: 'Shadowsocks' }, n2: { type: 'Shadowsocks' } } };
+            getProxies.mockResolvedValue(proxyData);
+            getConfigCached.mockResolvedValue({ mode: 'rule' });
+            fetchProxyGroups.mockResolvedValue({
+                proxies: ['n1', 'n2'],
+                providerLoading: false,
+                uiGroupName: 'MyGroup',
+            });
+
+            startProviderPoll('MyGroup', 'MyGroup', 0);
+            await vi.advanceTimersByTimeAsync(1500);
+
+            expect(getProxies).toHaveBeenCalledTimes(1);
+            expect(getConfigCached).toHaveBeenCalledTimes(1);
+            expect(fetchProxyGroups).toHaveBeenCalledTimes(1);
+            expect(invalidateProxiesCache).toHaveBeenCalledTimes(1);
+        });
+
+        it('retries when fetchProxyGroups returns empty proxies', async () => {
+            vi.useFakeTimers();
+
+            getProxies.mockResolvedValue({ proxies: { MyGroup: { type: 'Selector', all: [] } } });
+            getConfigCached.mockResolvedValue({ mode: 'rule' });
+            fetchProxyGroups.mockResolvedValue({
+                proxies: [],
+                providerLoading: true,
+                uiGroupName: 'MyGroup',
+            });
+
+            startProviderPoll('MyGroup', 'MyGroup', 0);
+            await vi.advanceTimersByTimeAsync(1500);
+
+            // After first poll with empty result, it should schedule another attempt
+            // Verify by checking that getProxies was called once and a new timer is set
+            expect(getProxies).toHaveBeenCalledTimes(1);
+
+            // Advance to the next poll
+            await vi.advanceTimersByTimeAsync(1500);
+            expect(getProxies).toHaveBeenCalledTimes(2);
+        });
+    });
+
+    // ─── Missing node details ─────────────────────────────────────────
+    describe('missing node details', () => {
+        it('retries when proxy names exist in all[] but details missing from data.proxies', async () => {
+            vi.useFakeTimers();
+
+            // Group has nodes in all[], but data.proxies doesn't have their details
+            // (mihomo half-updated state)
+            getProxies.mockResolvedValue({ proxies: { MyGroup: { type: 'Selector', all: ['n1', 'n2'] } } });
+            getConfigCached.mockResolvedValue({ mode: 'rule' });
+            fetchProxyGroups.mockResolvedValue({
+                proxies: ['n1', 'n2'],
+                providerLoading: false,
+                uiGroupName: 'MyGroup',
+            });
+
+            startProviderPoll('MyGroup', 'MyGroup', 0);
+            await vi.advanceTimersByTimeAsync(1500);
+
+            // Should NOT call invalidateProxiesCache — nodes are still missing details
+            expect(invalidateProxiesCache).not.toHaveBeenCalled();
+            // Should retry — schedule next poll
+            expect(getProxies).toHaveBeenCalledTimes(1);
+
+            await vi.advanceTimersByTimeAsync(1500);
+            expect(getProxies).toHaveBeenCalledTimes(2);
+        });
+
+        it('does not retry when all[] contains special names (DIRECT, COMPATIBLE) alongside detailed nodes', async () => {
+            vi.useFakeTimers();
+
+            // Group has DIRECT + COMPATIBLE (special, no detail records) + real nodes
+            getProxies.mockResolvedValue({ proxies: { MyGroup: { type: 'Selector', all: ['DIRECT', 'COMPATIBLE', 'n1'] }, n1: { type: 'Shadowsocks' } } });
+            getConfigCached.mockResolvedValue({ mode: 'rule' });
+            fetchProxyGroups.mockResolvedValue({
+                proxies: ['DIRECT', 'COMPATIBLE', 'n1'],
+                providerLoading: false,
+                uiGroupName: 'MyGroup',
+            });
+
+            startProviderPoll('MyGroup', 'MyGroup', 0);
+            await vi.advanceTimersByTimeAsync(1500);
+
+            // Should call invalidateProxiesCache — special names are excluded from check
+            expect(invalidateProxiesCache).toHaveBeenCalledTimes(1);
+        });
+
+        it('handles lowercase and mixed-case special names (direct, Compatible)', async () => {
+            vi.useFakeTimers();
+
+            // Mixed-case special names should also be excluded (case-insensitive)
+            getProxies.mockResolvedValue({ proxies: { MyGroup: { type: 'Selector', all: ['direct', 'Compatible', 'n1'] }, n1: { type: 'Shadowsocks' } } });
+            getConfigCached.mockResolvedValue({ mode: 'rule' });
+            fetchProxyGroups.mockResolvedValue({
+                proxies: ['direct', 'Compatible', 'n1'],
+                providerLoading: false,
+                uiGroupName: 'MyGroup',
+            });
+
+            startProviderPoll('MyGroup', 'MyGroup', 0);
+            await vi.advanceTimersByTimeAsync(1500);
+
+            // Should call invalidateProxiesCache — lowercase specials are excluded too
+            expect(invalidateProxiesCache).toHaveBeenCalledTimes(1);
+        });
+    });
+
+
+    // ─── Exhaustion ─────────────────────────────────────────────────────
+    describe('exhaustion after max retries', () => {
+        it('stops polling after PROVIDER_POLL_MAX attempts', async () => {
+            vi.useFakeTimers();
+
+            // Always return empty — simulate provider that never loads
+            getProxies.mockResolvedValue({ proxies: { MyGroup: { type: 'Selector', all: [] } } });
+            getConfigCached.mockResolvedValue({ mode: 'rule' });
+            fetchProxyGroups.mockResolvedValue({
+                proxies: [],
+                providerLoading: true,
+                uiGroupName: 'MyGroup',
+            });
+
+            startProviderPoll('MyGroup', 'MyGroup', 0);
+
+            // Advance through 20 poll cycles (PROVIDER_POLL_MAX = 20)
+            for (let i = 0; i < 20; i++) {
+                await vi.advanceTimersByTimeAsync(1500);
+            }
+
+            // After exhaustion, no more polls should be scheduled
+            const callsAfterExhaustion = getProxies.mock.calls.length;
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(getProxies.mock.calls.length).toBe(callsAfterExhaustion);
+        });
+
+        it('handles malformed response as retryable', async () => {
+            vi.useFakeTimers();
+
+            getProxies.mockResolvedValue(null); // Malformed response
+            getConfigCached.mockResolvedValue({ mode: 'rule' });
+
+            startProviderPoll('MyGroup', 'MyGroup', 0);
+            await vi.advanceTimersByTimeAsync(1500);
+
+            // Should have retried — schedule next poll
+            expect(getProxies).toHaveBeenCalledTimes(1);
+
+            await vi.advanceTimersByTimeAsync(1500);
+            expect(getProxies).toHaveBeenCalledTimes(2);
+        });
+    });
+
+    // ─── Network error recovery ─────────────────────────────────────────
+    describe('network error handling', () => {
+        it('retries on network error', async () => {
+            vi.useFakeTimers();
+
+            getProxies.mockRejectedValue(new Error('Network error'));
+            getConfigCached.mockResolvedValue({ mode: 'rule' });
+
+            startProviderPoll('MyGroup', 'MyGroup', 0);
+            await vi.advanceTimersByTimeAsync(1500);
+
+            // Should retry despite the error
+            expect(getProxies).toHaveBeenCalledTimes(1);
+
+            await vi.advanceTimersByTimeAsync(1500);
+            expect(getProxies).toHaveBeenCalledTimes(2);
+        });
+    });
+
+    // ─── stopProviderPoll state cleanup ─────────────────────────────────
+    describe('stopProviderPoll cleanup', () => {
+        it('can be called multiple times without error', () => {
+            expect(() => {
+                stopProviderPoll();
+                stopProviderPoll();
+                stopProviderPoll();
+            }).not.toThrow();
+        });
+
+        it('allows starting a new poll after stop', async () => {
+            vi.useFakeTimers();
+
+            getProxies.mockResolvedValue({ proxies: { G: { type: 'Selector', all: ['n1'] }, n1: { type: 'Shadowsocks' } } });
+            getConfigCached.mockResolvedValue({ mode: 'rule' });
+            fetchProxyGroups.mockResolvedValue({ proxies: ['n1'], providerLoading: false });
+
+            startProviderPoll('G', 'G', 0);
+            vi.advanceTimersByTime(1000); // Before timer fires
+            stopProviderPoll();
+
+            // Start fresh
+            startProviderPoll('G', 'G', 0);
+            await vi.advanceTimersByTimeAsync(1500);
+
+            expect(getProxies).toHaveBeenCalled();
+            expect(invalidateProxiesCache).toHaveBeenCalled();
+        });
+    });
+});
+
+// The UI group is Main and failover is on unless a test says otherwise.
+const failoverStore = (enabled = true) => (key) => (key === 'uiGroupName' ? 'Main' : key === 'failoverEnabled' ? enabled : null);
+// The current node of Main failed three times; the engine asks for `target`.
+const failover = (target, ...args) => handleFailoverAction({ failedNode: 'failed.example.com', failureCount: 3, target }, ...args);
+
+const proxyMap = {
+    Main: { type: 'Selector', now: 'failed.example.com', all: ['failed.example.com', 'good.example.com'] },
+    'failed.example.com': { type: 'Vmess', history: [] },
+    'good.example.com': { type: 'Vmess', history: [{ delay: 80 }] },
+};
+
+describe('failover switch', () => {
+    afterEach(() => {
+        appStore.get.mockReset();
+    });
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        appStore.get.mockImplementation(failoverStore());
+        knownSelectionRevision.mockImplementation(() => 0);
+        getProxiesCached.mockResolvedValue({ proxies: proxyMap });
+        // The live read sees what the cached one saw unless a test says otherwise.
+        getProxies.mockImplementation(() => getProxiesCached());
+        invoke.mockImplementation(async (cmd) => (cmd === 'get_settings' ? { last_config: 'a.yaml' } : null));
+    });
+
+    it('saves the node it switched to as the choice of the running profile', async () => {
+        switchProxy.mockResolvedValue(true);
+        await failover('next');
+        expect(switchProxy).toHaveBeenCalledWith('Main', 'good.example.com');
+        expect(saveProxySelection).toHaveBeenCalledWith('a.yaml', { group: 'Main', node: 'good.example.com' });
+    });
+
+    it('records nothing when the switch was not applied', async () => {
+        switchProxy.mockResolvedValue(false);
+        await failover('next');
+        expect(saveProxySelection).not.toHaveBeenCalled();
+    });
+
+    it('records nothing when another profile runs once the switch is done', async () => {
+        const running = ['a.yaml', 'a.yaml', 'b.yaml'];
+        invoke.mockImplementation(async (cmd) => (cmd === 'get_settings' ? { last_config: running.shift() ?? 'b.yaml' } : null));
+        switchProxy.mockResolvedValue(true);
+        await failover('next');
+        expect(switchProxy).toHaveBeenCalledWith('Main', 'good.example.com');
+        expect(saveProxySelection).not.toHaveBeenCalled();
+    });
+
+    it('does not switch when another profile came up while the groups loaded', async () => {
+        const running = ['a.yaml', 'b.yaml'];
+        invoke.mockImplementation(async (cmd) => (cmd === 'get_settings' ? { last_config: running.shift() ?? 'b.yaml' } : null));
+        switchProxy.mockResolvedValue(true);
+        await failover('next');
+        expect(switchProxy).not.toHaveBeenCalled();
+        expect(saveProxySelection).not.toHaveBeenCalled();
+    });
+
+    it('does not switch once Stop aborted the test that called for it', async () => {
+        switchProxy.mockResolvedValue(true);
+        const stopped = new AbortController();
+        stopped.abort();
+        await failover('next', 'a.yaml', stopped.signal);
+        expect(switchProxy).not.toHaveBeenCalled();
+        // Also when Stop comes while the live selection is read: the run is
+        // the current one until then, so the check reaches that read.
+        const { getLatencyTestSignal } = await import('../api.js');
+        const later = new AbortController();
+        vi.mocked(getLatencyTestSignal).mockReturnValue(later.signal);
+        getProxies.mockImplementation(async () => {
+            later.abort();
+            return getProxiesCached();
+        });
+        await failover('next', 'a.yaml', later.signal);
+        expect(getProxies).toHaveBeenCalled();
+        expect(later.signal.aborted).toBe(true);
+        expect(switchProxy).not.toHaveBeenCalled();
+        vi.mocked(getLatencyTestSignal).mockReset();
+    });
+
+    it('does not switch once a newer test of the failed node replaced the one that failed', async () => {
+        switchProxy.mockResolvedValue(true);
+        await failover('next', 'a.yaml', undefined, () => false);
+        expect(switchProxy).not.toHaveBeenCalled();
+        await failover('next', 'a.yaml', undefined, () => true);
+        expect(switchProxy).toHaveBeenCalled();
+    });
+
+    it('does not switch for a test that a newer test run replaced', async () => {
+        const { getLatencyTestSignal } = await import('../api.js');
+        switchProxy.mockResolvedValue(true);
+        const older = new AbortController();
+        const newer = new AbortController();
+        vi.mocked(getLatencyTestSignal).mockReturnValue(newer.signal);
+        await failover('next', 'a.yaml', older.signal);
+        expect(switchProxy).not.toHaveBeenCalled();
+        await failover('next', 'a.yaml', newer.signal);
+        expect(switchProxy).toHaveBeenCalled();
+        vi.mocked(getLatencyTestSignal).mockReset();
+    });
+
+    it('does not switch while a profile, mode or TUN change is under way', async () => {
+        // Failover on: only the network change stops it.
+        appStore.get.mockImplementation((key) => (key === 'isNetworkUpdating' ? true : failoverStore()(key)));
+        try {
+            switchProxy.mockResolvedValue(true);
+            await failover('next');
+            expect(switchProxy).not.toHaveBeenCalled();
+        } finally {
+            appStore.get.mockImplementation(failoverStore());
+        }
+    });
+
+    it('does not switch once failover was turned off while the checks ran', async () => {
+        // On when failover begins, turned off while the live selection is read.
+        let enabled = true;
+        appStore.get.mockImplementation((key) => failoverStore(enabled)(key));
+        const live = getProxies.getMockImplementation();
+        getProxies.mockImplementation(async (...args) => {
+            enabled = false;
+            return live ? live(...args) : getProxiesCached();
+        });
+        try {
+            switchProxy.mockResolvedValue(true);
+            await failover('next');
+            expect(getProxies).toHaveBeenCalled();
+            expect(switchProxy).not.toHaveBeenCalled();
+        } finally {
+            if (live) getProxies.mockImplementation(live);
+            appStore.get.mockImplementation(failoverStore());
+        }
+    });
+
+    it('never switches to an outbound that hands the traffic back to the rules', async () => {
+        getProxiesCached.mockResolvedValue({
+            proxies: {
+                Main: { type: 'Selector', now: 'failed.example.com', all: ['failed.example.com', 'PASS-RULE', 'Again', 'Real'] },
+                'failed.example.com': { type: 'Vmess', history: [] },
+                'PASS-RULE': { type: 'PassRule', history: [{ delay: 1 }] },
+                Again: { type: 'Rematch', history: [{ delay: 1 }] },
+                Real: { type: 'Vmess', history: [{ delay: 90 }] },
+            },
+        });
+        switchProxy.mockResolvedValue(true);
+        await failover('PASS-RULE');
+        expect(switchProxy).toHaveBeenCalledTimes(1);
+        expect(switchProxy).toHaveBeenCalledWith('Main', 'Real');
+    });
+
+    it('picks the engine target when it is a candidate, else the lowest delay', async () => {
+        getProxiesCached.mockResolvedValue({
+            proxies: {
+                Main: { type: 'Selector', now: 'failed.example.com', all: ['failed.example.com', 'slow.example.com', 'fast.example.com', 'none.example.com', 'block'] },
+                'failed.example.com': { type: 'Vmess', history: [] },
+                'slow.example.com': { type: 'Vmess', history: [{ delay: 300 }] },
+                'fast.example.com': { type: 'Vmess', history: [{ delay: 900 }, { delay: 40 }] },
+                'none.example.com': { type: 'Vmess', history: [{ delay: 0 }] },
+                block: { type: 'Reject', history: [{ delay: 1 }] },
+            },
+        });
+        switchProxy.mockResolvedValue(true);
+        await failover('next');
+        expect(switchProxy).toHaveBeenLastCalledWith('Main', 'fast.example.com');
+        await failover('slow.example.com');
+        expect(switchProxy).toHaveBeenLastCalledWith('Main', 'slow.example.com');
+        await failover('block');
+        expect(switchProxy).toHaveBeenLastCalledWith('Main', 'fast.example.com');
+    });
+    it('keeps a choice recorded while the switch ran', async () => {
+        // The user picked a node during the switch: that record is newer.
+        // (Read before, when the switch's turn comes, and after it.)
+        const revisions = [4, 4, 5];
+        knownSelectionRevision.mockImplementation(() => revisions.shift() ?? 5);
+        switchProxy.mockResolvedValue(true);
+        await failover('next');
+        expect(switchProxy).toHaveBeenCalledWith('Main', 'good.example.com');
+        expect(saveProxySelection).not.toHaveBeenCalled();
+    });
+
+    it('is not sent when the user\'s pick was started after the checks, ahead of it', async () => {
+        const { switchProxyResult, proxySwitchedSince: switchedSince } = await import('../api.js');
+        switchProxy.mockResolvedValue(true);
+        // The user's switch starts between the checks and the failover's
+        // turn: against the checks' mark, more started than its own.
+        let bumped = false;
+        switchedSince.mockImplementation((mark, own = 0) => bumped && own === 1);
+        switchProxyResult.mockImplementationOnce(async (group, name, opts) => {
+            bumped = true;
+            return opts.canSend() ? { ok: true, reason: null, seq: 1 } : { ok: false, reason: 'busy', seq: 1 };
+        });
+        try {
+            await failover('next');
+            expect(switchProxy).not.toHaveBeenCalled();
+            expect(saveProxySelection).not.toHaveBeenCalled();
+            // Checked against the mark the checks used, allowing its own switch.
+            expect(switchedSince).toHaveBeenLastCalledWith(0, 1, { ownInFlight: 1 });
+        } finally {
+            switchedSince.mockReset();
+            switchedSince.mockReturnValue(false);
+        }
+    });
+
+    it('leaves the user\'s later switch alone: no save, no notice, no closed connections', async () => {
+        const api = await import('../api.js');
+        const { showNotification } = await import('./notifications.js');
+        vi.mocked(showNotification).mockClear();
+        vi.mocked(api.closeAllConnections).mockClear();
+        switchProxy.mockResolvedValue(true);
+        api.isLatestSwitch.mockReturnValue(false);
+        try {
+            await failover('next');
+            expect(switchProxy).toHaveBeenCalled();
+            expect(saveProxySelection).not.toHaveBeenCalled();
+            expect(showNotification).not.toHaveBeenCalled();
+            expect(api.closeAllConnections).not.toHaveBeenCalled();
+        } finally {
+            api.isLatestSwitch.mockReturnValue(true);
+        }
+    });
+
+    it('is not sent when failover was turned off before its turn came', async () => {
+        const { switchProxyResult } = await import('../api.js');
+        let enabled = true;
+        appStore.get.mockImplementation((key) => failoverStore(enabled)(key));
+        switchProxy.mockResolvedValue(true);
+        switchProxyResult.mockImplementationOnce(async (group, name, opts) => {
+            // Turned off while it waited behind an earlier switch.
+            enabled = false;
+            return opts.canSend() ? { ok: true, reason: null, seq: 1 } : { ok: false, reason: 'busy', seq: 1 };
+        });
+        try {
+            await failover('next');
+            expect(switchProxy).not.toHaveBeenCalled();
+            expect(saveProxySelection).not.toHaveBeenCalled();
+        } finally {
+            appStore.get.mockImplementation(failoverStore());
+        }
+    });
+
+    it('is not sent when a choice was recorded before its turn came', async () => {
+        const revisions = [4, 5];
+        knownSelectionRevision.mockImplementation(() => revisions.shift() ?? 5);
+        switchProxy.mockResolvedValue(true);
+        await failover('next');
+        expect(switchProxy).not.toHaveBeenCalled();
+    });
+
+    it('never switches to an outbound that is not a proxy', async () => {
+        getProxiesCached.mockResolvedValue({
+            proxies: {
+                Main: { type: 'Selector', now: 'failed.example.com', all: ['failed.example.com', 'DIRECT', 'drop', 'dns-out'] },
+                'failed.example.com': { type: 'Vmess', history: [] },
+                DIRECT: { type: 'Direct', history: [{ delay: 1 }] },
+                drop: { type: 'RejectDrop', history: [{ delay: 1 }] },
+                'dns-out': { type: 'Dns', history: [{ delay: 1 }] },
+            },
+        });
+        switchProxy.mockResolvedValue(true);
+        await failover('DIRECT');
+        expect(switchProxy).not.toHaveBeenCalled();
+    });
+
+    it('never switches to a nested group that leads to a non-proxy outbound', async () => {
+        getProxiesCached.mockResolvedValue({
+            proxies: {
+                Main: { type: 'Selector', now: 'failed.example.com', all: ['failed.example.com', 'Bypass', 'Listed', 'blocked', 'Real'] },
+                'failed.example.com': { type: 'Vmess', history: [] },
+                // A selector sitting on DIRECT (not listed in the map itself).
+                Bypass: { type: 'Selector', now: 'DIRECT', all: ['DIRECT'], history: [{ delay: 1 }] },
+                // A selector sitting on a listed reject outbound.
+                Listed: { type: 'Selector', now: 'drop', all: ['drop'], history: [{ delay: 1 }] },
+                drop: { type: 'Reject-Drop', history: [{ delay: 1 }] },
+                blocked: { type: 'Reject-Drop', history: [{ delay: 1 }] },
+                Real: { type: 'Selector', now: 'good.example.com', all: ['good.example.com'] },
+                'good.example.com': { type: 'Vmess', history: [{ delay: 80 }] },
+            },
+        });
+        switchProxy.mockResolvedValue(true);
+        await failover('Bypass');
+        expect(switchProxy).toHaveBeenCalledTimes(1);
+        expect(switchProxy).toHaveBeenCalledWith('Main', 'Real');
+    });
+
+    it('never switches to another group that leads to the node a failed group leads to', async () => {
+        getProxiesCached.mockResolvedValue({
+            proxies: {
+                Main: { type: 'Selector', now: 'Auto', all: ['Auto', 'Manual', 'Real'] },
+                Auto: { type: 'Selector', now: 'bad.example.com', all: ['bad.example.com'] },
+                Manual: { type: 'Selector', now: 'bad.example.com', all: ['bad.example.com'] },
+                'bad.example.com': { type: 'Vmess', history: [{ delay: 1 }] },
+                Real: { type: 'Selector', now: 'good.example.com', all: ['good.example.com'] },
+                'good.example.com': { type: 'Vmess', history: [{ delay: 80 }] },
+            },
+        });
+        switchProxy.mockResolvedValue(true);
+        await handleFailoverAction({ failedNode: 'Auto', failureCount: 3, target: 'Manual' });
+        expect(switchProxy).toHaveBeenCalledTimes(1);
+        expect(switchProxy).toHaveBeenCalledWith('Main', 'Real');
+    });
+
+    it('never switches to a load balancer that has DIRECT among its members', async () => {
+        getProxiesCached.mockResolvedValue({
+            proxies: {
+                Main: { type: 'Selector', now: 'failed.example.com', all: ['failed.example.com', 'Balance', 'good.example.com'] },
+                Balance: { type: 'LoadBalance', all: ['fast.example.com', 'DIRECT'] },
+                'fast.example.com': { type: 'Vmess', history: [{ delay: 1 }] },
+                DIRECT: { type: 'Direct' },
+                'failed.example.com': { type: 'Vmess', history: [{ delay: 0 }] },
+                'good.example.com': { type: 'Vmess', history: [{ delay: 90 }] },
+            },
+        });
+        switchProxy.mockResolvedValue(true);
+        await failover('Balance');
+        expect(switchProxy).toHaveBeenCalledTimes(1);
+        expect(switchProxy).toHaveBeenCalledWith('Main', 'good.example.com');
+    });
+
+    it.each([['LoadBalance'], ['Smart']])('never switches to a %s group with a DIRECT member, even when it reports a now', async (type) => {
+        getProxiesCached.mockResolvedValue({
+            proxies: {
+                Main: { type: 'Selector', now: 'failed.example.com', all: ['failed.example.com', 'Balance', 'good.example.com'] },
+                Balance: { type, now: 'fast.example.com', all: ['fast.example.com', 'DIRECT'] },
+                'fast.example.com': { type: 'Vmess', history: [{ delay: 1 }] },
+                DIRECT: { type: 'Direct' },
+                'failed.example.com': { type: 'Vmess', history: [{ delay: 0 }] },
+                'good.example.com': { type: 'Vmess', history: [{ delay: 90 }] },
+            },
+        });
+        switchProxy.mockResolvedValue(true);
+        await failover('Balance');
+        expect(switchProxy).toHaveBeenCalledTimes(1);
+        expect(switchProxy).toHaveBeenCalledWith('Main', 'good.example.com');
+    });
+
+    it.each([['URLTest'], ['Fallback']])('never switches to a %s group that lists DIRECT, wherever it sits now', async (type) => {
+        getProxiesCached.mockResolvedValue({
+            proxies: {
+                Main: { type: 'Selector', now: 'failed.example.com', all: ['failed.example.com', 'Auto', 'good.example.com'] },
+                // On a proxy now, but free to move to DIRECT on its own later.
+                Auto: { type, now: 'fast.example.com', all: ['fast.example.com', 'DIRECT'] },
+                'fast.example.com': { type: 'Vmess', history: [{ delay: 1 }] },
+                DIRECT: { type: 'Direct' },
+                'failed.example.com': { type: 'Vmess', history: [{ delay: 0 }] },
+                'good.example.com': { type: 'Vmess', history: [{ delay: 90 }] },
+            },
+        });
+        switchProxy.mockResolvedValue(true);
+        await failover('Auto');
+        expect(switchProxy).toHaveBeenCalledTimes(1);
+        expect(switchProxy).toHaveBeenCalledWith('Main', 'good.example.com');
+    });
+
+    it.each([
+        ['with a DIRECT member the core does not list', 'DIRECT'],
+        ['that lists the failed node', 'failed.example.com'],
+    ])('never switches to a load balancer %s', async (_case, member) => {
+        getProxiesCached.mockResolvedValue({
+            proxies: {
+                Main: { type: 'Selector', now: 'failed.example.com', all: ['failed.example.com', 'Balance', 'good.example.com'] },
+                Balance: { type: 'LoadBalance', all: ['fast.example.com', member] },
+                'fast.example.com': { type: 'Vmess', history: [{ delay: 1 }] },
+                'failed.example.com': { type: 'Vmess', history: [{ delay: 0 }] },
+                'good.example.com': { type: 'Vmess', history: [{ delay: 90 }] },
+            },
+        });
+        switchProxy.mockResolvedValue(true);
+        await failover('Balance');
+        expect(switchProxy).toHaveBeenCalledTimes(1);
+        expect(switchProxy).toHaveBeenCalledWith('Main', 'good.example.com');
+    });
+
+    it('keeps a choice recorded while the running profile was read', async () => {
+        // The snapshot is taken before the first await of the switch flow.
+        const revisions = [4, 5];
+        knownSelectionRevision.mockImplementation(() => revisions.shift() ?? 5);
+        invoke.mockImplementation(async (cmd) => (cmd === 'get_settings' ? { last_config: 'a.yaml' } : null));
+        switchProxy.mockResolvedValue(true);
+        await failover('next');
+        expect(knownSelectionRevision.mock.invocationCallOrder[0]).toBeLessThan(invoke.mock.invocationCallOrder[0]);
+        expect(saveProxySelection).not.toHaveBeenCalled();
+    });
+
+    it('does not replace a node the user picked while the failover ran', async () => {
+        getProxies.mockResolvedValue({ proxies: { ...proxyMap, Main: { ...proxyMap.Main, now: 'good.example.com' } } });
+        switchProxy.mockResolvedValue(true);
+        await failover('next');
+        expect(switchProxy).not.toHaveBeenCalled();
+    });
+
+    it('does not switch when the running profile cannot be read', async () => {
+        for (const failing of [1, 2]) {
+            let calls = 0;
+            invoke.mockImplementation(async (cmd) => {
+                if (cmd !== 'get_settings') return null;
+                calls += 1;
+                if (calls === failing) throw new Error('settings unavailable');
+                return { last_config: 'a.yaml' };
+            });
+            switchProxy.mockResolvedValue(true);
+            await failover('next');
+        }
+        expect(switchProxy).not.toHaveBeenCalled();
+        expect(saveProxySelection).not.toHaveBeenCalled();
+    });
+
+    it('does not switch while a node switch is on its way', async () => {
+        proxySwitchedSince.mockReturnValueOnce(true);
+        switchProxy.mockResolvedValue(true);
+        await failover('next');
+        expect(switchProxy).not.toHaveBeenCalled();
+    });
+
+    it('does not switch when a node switch starts during the checks', async () => {
+        // None at the first check; one counted at the last check before switching.
+        proxySwitchedSince.mockReturnValueOnce(false).mockReturnValue(true);
+        try {
+            switchProxy.mockResolvedValue(true);
+            await failover('next');
+            expect(switchProxy).not.toHaveBeenCalled();
+        } finally {
+            proxySwitchedSince.mockReset();
+            proxySwitchedSince.mockReturnValue(false);
+        }
+    });
+
+    it('a failed settings read is not taken for the minimal config', async () => {
+        // '' = the minimal config runs; a failed read must not match it.
+        let calls = 0;
+        invoke.mockImplementation(async (cmd) => {
+            if (cmd !== 'get_settings') return null;
+            calls += 1;
+            if (calls === 3) throw new Error('settings unavailable');
+            return { last_config: 'a.yaml' };
+        });
+        switchProxy.mockResolvedValue(true);
+        await failover('next');
+        expect(switchProxy).toHaveBeenCalledTimes(1);
+        expect(saveProxySelection).not.toHaveBeenCalled();
+    });
+    it('does not switch to a target the core has moved to DIRECT since the cached read', async () => {
+        const nested = {
+            Main: { type: 'Selector', now: 'failed.example.com', all: ['failed.example.com', 'Sub'] },
+            Sub: { type: 'Selector', now: 'good.example.com', all: ['good.example.com', 'DIRECT'] },
+            'failed.example.com': { type: 'Vmess', history: [] },
+            'good.example.com': { type: 'Vmess', history: [{ delay: 80 }] },
+            DIRECT: { type: 'Direct' },
+        };
+        getProxiesCached.mockResolvedValue({ proxies: nested });
+        getProxies.mockResolvedValue({ proxies: { ...nested, Sub: { ...nested.Sub, now: 'DIRECT' } } });
+        switchProxy.mockResolvedValue(true);
+        await failover('next');
+        expect(switchProxy).not.toHaveBeenCalled();
+        // Still a proxy live: switched.
+        getProxies.mockResolvedValue({ proxies: nested });
+        await failover('next');
+        expect(switchProxy).toHaveBeenCalledWith('Main', 'Sub');
+    });
+
+    it('reads the live selection before the last profile check', async () => {
+        switchProxy.mockResolvedValue(true);
+        await failover('next');
+        const settingsReads = invoke.mock.calls
+            .map((call, i) => (call[0] === 'get_settings' ? invoke.mock.invocationCallOrder[i] : null))
+            .filter((order) => order !== null);
+        // Read 2 is the check right before the switch: after the live read.
+        expect(getProxies.mock.invocationCallOrder[0]).toBeLessThan(settingsReads[1]);
+        expect(settingsReads[1]).toBeLessThan(switchProxy.mock.invocationCallOrder[0]);
+    });
+
+    it('does nothing for a test that ran under another profile', async () => {
+        switchProxy.mockResolvedValue(true);
+        await failover('next', 'b.yaml');
+        await failover('next', null);
+        expect(switchProxy).not.toHaveBeenCalled();
+        await failover('next', 'a.yaml');
+        expect(switchProxy).toHaveBeenCalledWith('Main', 'good.example.com');
+    });
+
+    it('logs a switch the core refused', async () => {
+        switchProxy.mockRejectedValue(new Error('HTTP 400: Bad Request'));
+        await failover('next');
+        expect(proxyLogger.warn).toHaveBeenCalledWith(
+            expect.stringContaining('good.example.com'),
+            expect.any(Error),
+        );
+        expect(saveProxySelection).not.toHaveBeenCalled();
+    });
+});

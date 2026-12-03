@@ -26,6 +26,9 @@ import {
     setBaseUrl,
     getConfig,
     closeAllConnections,
+    noteCoreReplaced,
+    coreReplacements,
+    speedTestReadyGeneration,
 } from '../api.js';
 import { setWsSecret, setWsBaseUrl, forceReconnect } from '../websocket.js';
 import { translations, setLanguage } from '../i18n.js';
@@ -37,13 +40,17 @@ import { showNotification, showConfirmModal } from './notifications.js';
 import { applyTheme, DEFAULT_THEME } from './theme.js';
 import { appStore } from './state.js';
 import { Bus, Events } from './events.js';
+import { nextClipboardSeq, getLatestLandedSeq } from './tray.js';
 import { pasteWithFeedback } from '../utils/clipboard.js';
 import { checkConsoleWidthNotification } from './console-width.js';
 import { invalidateSettingsCache } from './cache.js';
 import { postRestartRecovery, restartedProfile, withPageBusy } from './lifecycle.js';
 import { currentProfile } from './active-profile.js';
-import { saveSetting, saveSettingChecked, saveSettings } from './settings-helpers.js';
+import { inSettingsSaveQueue, loadedToggleState, portPatchError, saveSettingChecked, saveSettingsChecked } from './settings-helpers.js';
+import { applyCoreToggle, noteCoreToggleApplied, noteCoreToggleUnconfirmed, noteCoreTogglePersisted, coreToggleApplied, pauseCoreToggles, coreToggleMark, coreToggleChangedSince, coreToggleShownBeforeHeld, coreToggleClickedDuringReset } from './settings/core-toggle.js';
+import { confirmCoreToggleCurrent } from './settings/core-toggle-runtime.js';
 import { initNetworkOptim } from './network-optim.js';
+import { noNetworkChangeSince } from './network-change.js';
 import {
     DEFAULT_DNS_CONFIG,
     isValidIPv6,
@@ -51,9 +58,7 @@ import {
     getDnsConfig,
     buildDnsRewritePayload,
     applyDnsRewrite,
-    dnsShownAfterFailure,
-    forgetUnsavedDnsChoice,
-    rememberUnsavedDnsChoice,
+    resetDnsDefaults,
     initDnsRewriteToggle,
 } from './dns-shared.js';
 import { toError } from '../types/guards.js';
@@ -72,6 +77,8 @@ function dropOpenModal(id) {
     el.remove();
 }
 import { initSettingsNav } from './settings-nav.js';
+import { initSysProxyBypassSetting } from './settings/sys-proxy-bypass.js';
+import { reapplySysProxyBypass } from './sysproxy.js';
 import { createStatusRing } from './status-ring.js';
 import * as prism from './prism.js';
 
@@ -86,14 +93,23 @@ import { updateModeUI } from './modes.js';
 
 // Settings submodules
 import { initThemeSettings } from './settings/theme.js';
+import { initSpeedSettings, afterSpeedSettingsReset, speedSettingsResetToken } from './settings/speed-settings.js';
 import { initTunnelSettings } from './settings/tunnels.js';
 import { applyFailover, applySmart, applyAutoTest, readSmartState, readAutoTestEnabled, shownFailover, queueSmartConfigWrite, smartEnabledOf } from './settings/auto-switch.js';
 import { initSubscriptionSettings, keepFallbackProfile } from './settings/subscriptions.js';
-import { withResetChanges } from './settings/reset-merge.js';
+import { applyFlatpakUpdateUi } from './settings/flatpak-updates.js';
+import { resetChangesPatch } from './settings/reset-merge.js';
 import { selectSegment } from './seg-control.js';
 import { openUpdateDialog, showPendingUpdateNote } from './update-dialog.js';
-import { createClientVersionFetcher, isValidClientVersions } from './settings/client-version-fetch.js';
+import { createClientVersionFetcher, DEFAULT_MAX_ATTEMPTS, isValidClientVersions } from './settings/client-version-fetch.js';
+import { uaTripleFromBackendUA, createUaEditTracker, trimLikeRust } from './settings/ua-triple.js';
+import { configUpdateOutcome, configUpdateIsCurrent, configUpdateRevision, updateConfigThenSync } from './config-update.js';
+import { readRunningProfile } from './running-profile.js';
 
+/** The privacy policy (Settings › About). */
+export const PRIVACY_POLICY_URL = 'https://github.com/Juwan-Hwang/Zephyr/blob/main/PRIVACY.md';
+
+/** @type {ReturnType<typeof initCustomDropdown> | null} */
 let __langDropdown = null;
 /** @type {(() => Promise<void>) | null} */
 let _dropUnlisten = null;
@@ -158,16 +174,442 @@ function getSubscriptionUserAgent() {
     return getFakeClientUA();
 }
 
+/** Monotonic generation for UA syncs: a stale catch must not roll back a newer edit. */
+let uaSyncSeq = 0;
+
+/**
+ * Tracks user edits to the fake-client triple (see `createUaEditTracker`):
+ * a backup import captures the generation when its queue task starts and
+ * only restores the imported triple when no edit landed in between.
+ */
+const uaEditTracker = createUaEditTracker();
+
+/**
+ * Record a user edit to the fake-client controls: bump the edit
+ * generation (so an import in flight recognizes it instead of restoring
+ * over it) and clear the stale-import marker (an explicit edit is the
+ * user's choice even if the value happens to equal the pre-import one,
+ * so its sync is sent instead of skipped as stale). Only user edits
+ * use this — the programmatic version refresh must not: it refreshes
+ * the marker instead of clearing it.
+ */
+function noteUaUserEdit() {
+    uaEditTracker.noteEdit();
+    sessionStorage.removeItem('zephyr-stale-import-ua');
+}
+
+/**
+ * The last UA triple the backend accepted. A validation rejection must roll
+ * back to this — never to a snapshot taken inside the sync itself: by then
+ * the input listener has already overwritten localStorage with the rejected
+ * draft, so such a snapshot IS the bad value and the "revert" restores
+ * nothing. It is set only by a successful sync, never seeded from the values
+ * loaded at init: a previous session can end with an unsynced draft in
+ * localStorage, and seeding from that would "restore" the very draft that
+ * was just rejected.
+ * @type {{ enabled: string|null, type: string|null, custom: string|null }|null}
+ */
+let lastAcceptedUA = null;
+
+/**
+ * Refresh the fake-client controls from a restored triple. Registered by
+ * initFakeClient, which owns the toggle, the custom dropdown and the
+ * visibility rules; without it the rollback below could only restore
+ * storage and the custom input, leaving the other controls showing the
+ * rejected edit.
+ * @type {((triple: { enabled: string|null, type: string|null, custom: string|null }) => void)|null}
+ */
+let uaRollbackUI = null;
+
+/** Read the current UA triple from localStorage. */
+function readUATriple() {
+    return {
+        enabled: localStorage.getItem('fakeClientEnabled'),
+        type: localStorage.getItem('fakeClientType'),
+        custom: localStorage.getItem('fakeClientCustom'),
+    };
+}
+
+/**
+ * Write a UA triple back to storage and refresh the fake-client controls
+ * from it. Restoring storage alone would leave the toggle and the preset
+ * select showing the rejected edit.
+ * @param {{ enabled: string|null, type: string|null, custom: string|null }} triple
+ */
+function restoreUATriple(triple) {
+    const { enabled, type, custom } = triple;
+    if (enabled === null) localStorage.removeItem('fakeClientEnabled');
+    else localStorage.setItem('fakeClientEnabled', enabled);
+    if (type === null) localStorage.removeItem('fakeClientType');
+    else localStorage.setItem('fakeClientType', type);
+    if (custom === null) localStorage.removeItem('fakeClientCustom');
+    else localStorage.setItem('fakeClientCustom', custom);
+    if (uaRollbackUI) {
+        uaRollbackUI({ enabled, type, custom });
+    } else {
+        const customInput = /** @type {HTMLInputElement} */ (document.getElementById('fake-client-custom'));
+        if (customInput) customInput.value = custom ?? '';
+    }
+}
+
+/**
+ * Read the UA the backend last accepted, as a triple the rollback can
+ * restore. Only used when no sync has succeeded this session, so there
+ * is no in-memory snapshot yet. A preset UA maps back to its preset;
+ * anything else is a custom text value. Returns null when the backend
+ * holds nothing, when the read fails, or when the user has already typed
+ * a newer value while the read was in flight (restoring then would
+ * clobber the newer draft).
+ * @param {string|null} sentUa the UA this sync just tried to send
+ * @returns {Promise<{ enabled: string|null, type: string|null, custom: string|null }|null>}
+ */
+async function readBackendAcceptedUA(sentUa) {
+    try {
+        const settings = await invoke(COMMANDS.GET_SETTINGS);
+        if (getSubscriptionUserAgent() !== sentUa) return null;
+        return uaTripleFromBackendUA(settings?.subscription_user_agent);
+    } catch (readErr) {
+        settingsLogger.error('[fake-client] Failed to read the accepted User-Agent:', readErr);
+        return null;
+    }
+}
+
+/**
+ * Serializes UA syncs in call order: overlapping syncs used to commit
+ * out of order, so a success could be discarded as superseded while its
+ * value was live on the backend, and a later validation rejection would
+ * roll back to an older value the backend no longer holds. Each link
+ * runs even if the previous settled with an error, so one failure
+ * cannot stall later syncs; a stalled sync can still delay later ones,
+ * but syncs are debounced and IPC resolves quickly in practice.
+ * @type {Promise<unknown>}
+ */
+let uaSyncQueue = Promise.resolve();
+
+/**
+ * Run `task` on the UA sync queue, behind every sync enqueued so far.
+ * The backup import uses this so its publish and capture cannot
+ * interleave with a pending UA write (see the import handler). The
+ * queue itself never rejects, so one failure cannot stall later work;
+ * the task's own result (or rejection) is returned to the caller.
+ * @template T
+ * @param {() => Promise<T>} task
+ * @returns {Promise<T>}
+ */
+function runAfterUaSyncs(task) {
+    const result = uaSyncQueue.then(task, task);
+    uaSyncQueue = result.catch(() => {});
+    return result;
+}
+
+/**
+ * After a backup import whose UA could not be read back, the stored
+ * triple is the pre-import one and a stale-import marker blocks syncs
+ * of it — so the controls keep showing the pre-import UA while the
+ * backend already holds the imported one. Read the backend value back
+ * now and restore it, then clear the marker. Returns false (and leaves
+ * the marker and the stored triple alone) when there is no marker, the
+ * read fails, the backend value is still unknown, or a user edit landed
+ * while the read was in flight — that edit's own sync carries the
+ * current value.
+ * @param {((triple: { enabled: string|null, type: string|null, custom: string|null }) => void)|undefined} [onRestored] Called with the restored triple after a successful restore, so the caller can re-apply state the restore may have lost (a version lookup that already ran).
+ * @returns {Promise<boolean>} Whether the marker was consumed.
+ */
+async function reconcileStaleImportUa(onRestored) {
+    if (sessionStorage.getItem('zephyr-stale-import-ua') === null) return false;
+    const editGenBefore = uaEditTracker.capture();
+    try {
+        const settings = await invoke(COMMANDS.GET_SETTINGS) || {};
+        if (!uaEditTracker.unchangedSince(editGenBefore)) return false;
+        const triple = uaTripleFromBackendUA(settings.subscription_user_agent);
+        if (!triple) return false;
+        // A null backend value reads back as the disabled triple — but
+        // it is also what a backup without the field (or with a stripped
+        // invalid value) reads back as, and this path cannot tell them
+        // apart (see the import handler's `importedUaMissing` rule).
+        // Restoring it would switch the feature off and drop the user's
+        // preset for a backup that says nothing about it. Leave the
+        // local triple alone instead: clear the marker and push the
+        // local value back, exactly as the successful-read import path
+        // does. Clear the marker first, or the sync guard would skip
+        // this sync as stale.
+        if (triple.enabled === 'false' && triple.type === null) {
+            sessionStorage.removeItem('zephyr-stale-import-ua');
+            lastAcceptedUA = null;
+            void syncUserAgentToBackend();
+            return true;
+        }
+        lastAcceptedUA = triple;
+        restoreUATriple(triple);
+        sessionStorage.removeItem('zephyr-stale-import-ua');
+        onRestored?.(triple);
+        return true;
+    } catch (err) {
+        settingsLogger.error('[fake-client] Failed to read settings to reconcile the imported User-Agent:', err);
+        return false;
+    }
+}
+
+/**
+ * Whether the stored UA is the stale-import marker's preset at a newer
+ * version of the same family (e.g. clash-verge/1.6.0 vs
+ * clash-verge/2.3.0). The marker is a JSON-encoded UA string; a null UA
+ * (feature off) is never a refresh, and unparseable content is not
+ * either.
+ * @param {string|null} ua
+ * @param {string} markerJson
+ * @returns {boolean}
+ */
+function isSamePresetFamilyRefresh(ua, markerJson) {
+    if (typeof ua !== 'string') return false;
+    let marker;
+    try {
+        marker = JSON.parse(markerJson);
+    } catch (_) {
+        return false;
+    }
+    if (typeof marker !== 'string' || marker === ua) return false;
+    const familyOf = (/** @type {string} */ value) => {
+        if (value.startsWith('clash-verge/')) return 'clash-verge';
+        if (value.startsWith('mihomo-party/')) return 'mihomo-party';
+        if (value.startsWith('Flclash/')) return 'Flclash';
+        return null;
+    };
+    const family = familyOf(ua);
+    return family !== null && family === familyOf(marker);
+}
+
 /**
  * Sync the current fake client UA to backend settings
  * so the subscription scheduler can use it for auto-updates.
  * Uses atomic field-level update to avoid Read-Modify-Write race.
+ * Runs serialized through `syncUserAgentToBackend`.
+ * @param {{ silent?: boolean, ignoreStaleImport?: boolean, clearCustomBaseline?: boolean }} [options] When silent, failures are only
+ * logged, not toasted: callers that report the failure themselves (like
+ * Restore Defaults, which lists failed steps in its own summary) would
+ * otherwise show the same failure twice. `ignoreStaleImport` bypasses
+ * the stale-import guard below; only an explicit overwrite (Restore
+ * Defaults) may use it. `clearCustomBaseline` drops the previously
+ * accepted custom text from the rollback snapshot when this sync lands:
+ * only Restore Defaults uses it, so a later validation rejection cannot
+ * revive the custom text the reset cleared.
+ * @returns {Promise<'ok' | 'superseded' | 'failed'>} 'ok' when the backend
+ * now holds the sent value (including when there was nothing to send
+ * because the stored triple is a stale pre-import one — see below);
+ * 'superseded' when a newer sync carries the current value instead, so
+ * this one did not land and the caller must not count it as a success;
+ * 'failed' when the sync failed and the backend still holds the
+ * previous value.
  */
-async function syncUserAgentToBackend() {
+async function syncUserAgentToBackendNow(options) {
+    const ua = getSubscriptionUserAgent();
+    // A backup import replaces the backend settings, but its UA could
+    // not be read back (see the import handler): the stored triple is
+    // the pre-import one, and sending it now would undo the import.
+    // Skip syncs that would send exactly that stale value; the marker
+    // survives a reload in sessionStorage, so it covers the reloaded
+    // page's init sync too. A version refresh moves the stored preset
+    // to a newer version — still the pre-import preset, so
+    // `applyLatestVersions` refreshes the marker to the new value
+    // instead of syncing. Any different value — a user edit, a reset —
+    // sends normally and clears the marker. 'ok', not 'failed':
+    // nothing failed, there is simply nothing this sync should send.
+    const staleImportUa = sessionStorage.getItem('zephyr-stale-import-ua');
+    if (staleImportUa !== null) {
+        if (JSON.stringify(ua) === staleImportUa && !options?.ignoreStaleImport) {
+            return 'ok';
+        }
+        // A version refresh moves the stored preset to a newer version
+        // of the same family — still the pre-import preset, so the
+        // marker (set before the refresh, holding the older version)
+        // no longer matches exactly. Treat same-family as the same
+        // stale value: refresh the marker to the stored value and skip
+        // the sync. A user edit cannot produce this: every edit clears
+        // the marker, so same-family-different-version is necessarily
+        // a programmatic refresh.
+        if (!options?.ignoreStaleImport && isSamePresetFamilyRefresh(ua, staleImportUa)) {
+            sessionStorage.setItem('zephyr-stale-import-ua', JSON.stringify(ua));
+            return 'ok';
+        }
+        sessionStorage.removeItem('zephyr-stale-import-ua');
+    }
+    // The triple being sent: on success this is what the backend now holds.
+    // Custom text is only actually sent (and validated) while custom mode
+    // is on: when a preset is selected or the toggle is off, the stored
+    // custom text is an unsent draft, and saving it as "accepted" would
+    // let a later rejection restore a value that was never validated.
+    // Keep the previously accepted custom text in that case instead.
+    const current = readUATriple();
+    const sent = {
+        ...current,
+        custom:
+            current.enabled === 'true' && current.type === 'custom'
+                ? (current.custom == null ? null : trimLikeRust(current.custom))
+                : (lastAcceptedUA?.custom ?? null),
+    };
+    const seq = ++uaSyncSeq;
     try {
-        const ua = getSubscriptionUserAgent();
         await invoke(COMMANDS.UPDATE_SUBSCRIPTION_USER_AGENT, { userAgent: ua });
-    } catch { /* ignore */ }
+        // Only the newest sync may set the rollback snapshot. Syncs run
+        // one at a time through the queue, so no newer sync can start
+        // while this one is in flight and the seq check always holds
+        // here; it stays as a backstop in case syncs ever run in
+        // parallel again.
+        if (seq === uaSyncSeq) {
+            // An explicit reset clears the custom text: its preset sync
+            // must also clear the rollback baseline, or a later
+            // validation rejection would restore the pre-reset custom
+            // text and undo that part of the reset. Only for the reset's
+            // own sync — an ordinary preset change keeps the previously
+            // accepted custom text as the baseline for a draft the user
+            // has not sent yet. And only when this sync sent a preset:
+            // a custom send's baseline is its own (trimmed) text.
+            const clearCustomBaseline = options?.clearCustomBaseline
+                && !(current.enabled === 'true' && current.type === 'custom');
+            lastAcceptedUA = clearCustomBaseline ? { ...sent, custom: null } : sent;
+            // The backend stores the trimmed value: when the custom
+            // text had padding, the snapshot above is already trimmed,
+            // but storage and the input still hold the padded original
+            // — a later rejection would then restore a value that
+            // differs from the backend's. Write the trimmed value back
+            // so snapshot, storage, input and backend agree. Only when
+            // nothing changed under us: the input listener writes
+            // storage synchronously, so a different stored value means
+            // the user typed meanwhile, and their newer text must not
+            // be clobbered. And never while the user is still typing:
+            // they paused long enough for the debounced sync to fire,
+            // but the box still has focus — trimming the input now
+            // would delete a space they just typed and move the caret
+            // to the end, so the next keystroke joins the words. The
+            // snapshot above already holds the trimmed value, so
+            // rollback still restores it; the next keystroke's sync (or
+            // the init sync after a reload) re-trims storage.
+            if (
+                current.enabled === 'true' && current.type === 'custom'
+                && sent.custom !== null && sent.custom !== current.custom
+                && localStorage.getItem('fakeClientCustom') === current.custom
+            ) {
+                const customInput = /** @type {HTMLInputElement} */ (document.getElementById('fake-client-custom'));
+                if (!customInput || document.activeElement !== customInput) {
+                    localStorage.setItem('fakeClientCustom', sent.custom);
+                    if (customInput && customInput.value === current.custom) customInput.value = sent.custom;
+                }
+            }
+        }
+        return 'ok';
+    } catch (err) {
+        // The user has already typed a newer value (the input listener
+        // writes localStorage synchronously): the stale failure must not
+        // clobber the newer draft. A newer sync cannot have started
+        // while this one was in flight — syncs run one at a time
+        // through the queue — so the seq half of the check below is a
+        // backstop only; the live half is the typed-newer-value check.
+        // The newer value will be carried by the next sync, so there is
+        // no failure to report — but the caller must not count this sync
+        // as landed either: it reports 'superseded', and callers that
+        // need a landed value (Restore Defaults) follow up with a sync
+        // of the current value and report that result instead.
+        if (seq !== uaSyncSeq || getSubscriptionUserAgent() !== ua) return 'superseded';
+        const message = toError(err).message || '';
+        const t = /** @type {any} */ (translations)[appStore.get('currentLang')] ?? {};
+        // Only a validation rejection means "revert to the saved value".
+        // Any other failure (IPC, settings persist) leaves the user's edit
+        // in place so the next edit retries it, instead of discarding a
+        // valid edit behind a misleading "rejected" notice.
+        const isValidationRejection =
+            message.includes('User-Agent string too long') ||
+            message.includes('User-Agent contains invalid control characters');
+        // The failure report for a sync that did not land and did not
+        // revert: log it, and tell the user the edit is kept (unless the
+        // caller reports failures itself — see `silent`). Shared by the
+        // non-validation path and the no-snapshot path below, which used
+        // to write the same two lines twice.
+        /** @returns {'failed'} */
+        const keepEdit = () => {
+            settingsLogger.error('[fake-client] Failed to sync User-Agent:', err);
+            if (!options?.silent) showNotification(t.userAgentSyncFailed || 'Failed to sync User-Agent; your edit is kept and will retry on the next change.', 'error');
+            return 'failed';
+        };
+        if (!isValidationRejection) return keepEdit();
+        // Validation can only reject a custom text value: preset UAs are
+        // short and clean, and null always passes. Restore the last
+        // accepted triple to storage and refresh all three controls from
+        // it — restoring storage alone would leave the toggle and the
+        // preset select showing the rejected edit.
+        // (No accepted triple yet means no sync has ever succeeded this
+        // session — but the backend still holds the value it last
+        // accepted, from an earlier session. A saved draft rejected on
+        // the first sync of the session must roll back to that, or the
+        // UI keeps showing the draft while the backend keeps its own
+        // value: manual downloads send the frontend value and fall back
+        // to the default when it is invalid, while scheduled downloads
+        // use the backend value, so the two would silently disagree.
+        // When the backend holds nothing, the disabled triple is the
+        // restore (the backend uses its default UA exactly then). Only
+        // when the read itself fails, or the stored value is not
+        // trustworthy, is there nothing to restore: then keep the edit
+        // and say so instead of claiming a revert that did not happen.)
+        // The rollback target: the snapshot when one exists, else the
+        // backend value (see the comment above — no snapshot yet this
+        // session means the backend still holds the last accepted value
+        // from an earlier session). No target means the read itself
+        // failed or the stored value is not trustworthy: keep the edit
+        // instead of claiming a revert that did not happen.
+        const target = lastAcceptedUA ?? await readBackendAcceptedUA(ua);
+        if (!target) {
+            // The rejection is about a value the user has already
+            // replaced while the read was in flight: the new value's
+            // own sync will validate it, so do not show the rule
+            // notice for the stale one.
+            if (getSubscriptionUserAgent() !== ua) return 'superseded';
+            // No rollback target: do not claim the edit "will retry"
+            // (a retry of the same value fails the same way) — say
+            // plainly that nothing could be restored, and show the
+            // rule the value broke.
+            settingsLogger.error('[fake-client] Failed to sync User-Agent:', err);
+            if (!options?.silent) showNotification(t.userAgentRejectedNoSaved || 'Custom User-Agent was rejected, and no saved value could be restored. Use at most 512 bytes and no control characters.', 'error');
+            return 'failed';
+        }
+        lastAcceptedUA = target;
+        restoreUATriple(target);
+        // The restore may substitute the fetched version for a preset
+        // the dropdown no longer offers: storage then holds a newer
+        // version than the backend, and nothing re-syncs it — scheduled
+        // downloads keep using the backend's older UA. Sync the
+        // restored value when it differs from the target; when it is
+        // the target itself the backend already holds it. Silent: the
+        // rejection notice below already told the user the value was
+        // reverted, and a failed follow-up only logs. The stale-import
+        // guard still applies inside the sync, so an import is not
+        // undone; and a preset cannot be validation-rejected, so the
+        // follow-up cannot roll back again. Queued behind the current
+        // sync, it runs once this one returns.
+        const restoredUa = getSubscriptionUserAgent();
+        const targetUa = target.enabled === 'true'
+            ? (target.type === 'custom' ? (target.custom || null) : (target.type || null))
+            : null;
+        if (restoredUa !== targetUa) void syncUserAgentToBackend({ silent: true });
+        if (!options?.silent) showNotification(t.userAgentRejected || 'Custom User-Agent was rejected and has been reverted to the saved value. Use at most 512 bytes and no control characters.', 'error');
+        return 'failed';
+    }
+}
+
+/**
+ * Serialized entry point for UA syncs: enqueue the sync behind any
+ * still-running one instead of firing it concurrently.
+ * @param {{ silent?: boolean, ignoreStaleImport?: boolean, clearCustomBaseline?: boolean }} [options] Passed through to
+ * `syncUserAgentToBackendNow` (see its docs for what silent does).
+ * @returns {Promise<'ok' | 'superseded' | 'failed'>} Whether the sent value
+ * landed (see `syncUserAgentToBackendNow`); 'failed' when the sync itself
+ * threw instead of returning a status.
+ */
+function syncUserAgentToBackend(options) {
+    /** @type {Promise<'ok' | 'superseded' | 'failed'>} */
+    const synced = uaSyncQueue
+        .then(() => syncUserAgentToBackendNow(options), () => syncUserAgentToBackendNow(options))
+        .catch(() => 'failed');
+    uaSyncQueue = synced;
+    return synced;
 }
 
 /** Debounced version for input events (avoids IPC on every keystroke). */
@@ -182,20 +624,173 @@ const debouncedSyncUA = debounce(() => syncUserAgentToBackend(), 500);
  * - Copy button: copies env vars in the configured format
  * - Format chip: shows the shell format and opens a menu to change it
  */
-function initCopyEnvSettings() {
+export function initCopyEnvSettings() {
     const copyBtn = document.getElementById('copy-env-btn');
     const formatBtn = document.getElementById('copy-env-format-btn');
 
     /** @type {() => Record<string, any>} */
     const getT = () => /** @type {any} */ (translations)[appStore.get('currentLang')] ?? {};
 
+    /**
+     * Bumped on every copy click. Only ever incremented, never rewound:
+     * each click's sequence must stay unique — the write queue and the
+     * feedback guards below both compare sequences, and reusing one
+     * would let two clicks own the same outcome.
+     */
+    let copyFeedbackSeq = 0;
+
+    /**
+     * The newest write sequence actually queued. A click's write
+     * sequence is its own `mySeq` (taken synchronously at the click),
+     * but only a click that reaches the queue updates this, so a click
+     * that fails before queueing (settings or config lookup) cannot
+     * drop an earlier valid copy. Only a queueing click newer than
+     * the current newest moves this: two clicks can resolve their
+     * awaits out of order, and the slower, older click must not move
+     * this backwards past a newer write that already queued.
+     *
+     * This is also the feedback owner: a click reports its outcome
+     * only while it is the newest queued write. A newer click that
+     * merely started (and failed before queueing) never takes
+     * ownership, so it cannot silence an earlier write's report.
+     */
+    let newestEnqueuedWriteSeq = 0;
+
+    /**
+     * The tray sequence of the newest queued write (the `myTraySeq`
+     * that write passed to `copyToClipboard`). The handoff in the
+     * catch checks it against the clipboard's current landing: an
+     * external copy landing after the write replaces the text, so
+     * reusing the write's success would report a copy that is no
+     * longer on the clipboard.
+     */
+    let newestEnqueuedTraySeq = 0;
+
+    /**
+     * Whether the newest queued write has settled, and whether it
+     * landed. A click that fails before queueing reads these in its
+     * catch: if the newest write already landed and still owns the
+     * clipboard (see `newestEnqueuedTraySeq`), the failure must not
+     * be reported as the copy's outcome; if it is still in flight,
+     * the button is left to it. Both start settled with nothing
+     * landed: no write is queued yet.
+     */
+    let newestEnqueuedWriteSettled = true;
+    let newestEnqueuedWriteLanded = false;
+
+    /**
+     * Serializes clipboard writes in click order: two pending `writeText`
+     * calls can resolve out of order, so the pre-write sequence check
+     * alone cannot stop an older write landing last and overwriting the
+     * newer click's contents. A queued write that is no longer the newest
+     * is skipped when it reaches the front, and the chain stays alive
+     * when a write fails. A write that never settles cannot stall the
+     * chain either: `copyToClipboard` time-boxes the write and falls
+     * back, so a hung write rejects here instead of hanging forever.
+     * @type {Promise<unknown>}
+     */
+    let copyWriteChain = Promise.resolve();
+
+    // A language switch during the 1.5 s feedback window would let
+    // applyTranslations() rewrite the span and aria-label back to the
+    // idle labels and swallow the "Copied" feedback early. While the
+    // restore timer is still armed, re-apply the feedback in the new
+    // language instead.
+    const reapplyCopyFeedback = () => {
+        if (!copyBtn?.dataset._copyTimeout) return;
+        const textSpan = copyBtn.querySelector('span') ?? copyBtn;
+        const copied = getT().copyEnvCopied || 'Copied';
+        textSpan.textContent = copied;
+        copyBtn.setAttribute('aria-label', copied);
+    };
+    Bus.on(Events.I18N_APPLIED, reapplyCopyFeedback);
+    registerCleanup(() => Bus.off(Events.I18N_APPLIED, reapplyCopyFeedback));
+
+    /**
+     * Show the "Copied" feedback: button text, aria-label, accent
+     * colour, and a 1500 ms restore timer. A newer call replaces the
+     * armed timer, so only the latest feedback's timer may restore —
+     * two shows of the same copy must not stack timers (the earlier
+     * one would cut the later window short), and a timer must never
+     * outlive the feedback it guards. Used by a click's own success
+     * path and by a later click that failed before queueing while
+     * this click's write already landed — both report the same
+     * landed copy.
+     */
+    const showCopiedFeedback = () => {
+        if (!copyBtn) return;
+        const t = getT();
+        // Visual feedback: briefly change button text (target span to preserve i18n)
+        const textSpan = copyBtn.querySelector('span') ?? copyBtn;
+        textSpan.textContent = t.copyEnvCopied || 'Copied';
+        // The static aria-label would otherwise keep announcing the old
+        // name and hide the "Copied" feedback from screen readers.
+        copyBtn.setAttribute('aria-label', t.copyEnvCopied || 'Copied');
+        copyBtn.style.color = 'var(--accent-primary, #007AFF)';
+        // Clear any already-armed timer so a stale one can't fire later
+        // and a newer click's feedback gets its full window.
+        if (copyBtn.dataset._copyTimeout) {
+            clearTimeout(Number(copyBtn.dataset._copyTimeout));
+            delete copyBtn.dataset._copyTimeout;
+        }
+        const timeoutId = setTimeout(() => {
+            // Only the timer that currently owns the button may restore:
+            // an older timer must not cut short a newer click's feedback.
+            // Ownership is keyed on the stored timer id (not the write
+            // sequence), so a queued-but-silent write can never leave the
+            // button stuck on "Copied". The label is re-read so a language
+            // switch during the window is not overwritten with the old
+            // language's text.
+            if (copyBtn.dataset._copyTimeout !== String(timeoutId)) return;
+            // The span's own key is `copy` ("Copy"); only the
+            // accessible name uses `copyProxyEnv`.
+            textSpan.textContent = getT().copy || 'Copy';
+            copyBtn.setAttribute('aria-label', getT().copyProxyEnv || 'Copy Proxy Env');
+            copyBtn.style.color = '';
+            delete copyBtn.dataset._copyTimeout;
+        }, 1500);
+        copyBtn.dataset._copyTimeout = String(timeoutId);
+    };
+
     // --- Copy button ---
     copyBtn?.addEventListener('click', async () => {
+        // This click owns the button only until a newer click starts: the
+        // awaits below (settings, config, clipboard) resolve out of order,
+        // so an earlier click must never restore over or blank a later one.
+        const mySeq = ++copyFeedbackSeq;
+        // The tray sequence for this click, taken synchronously here: the
+        // awaits below let a newer copy claim the record first, and taking
+        // the sequence only when the write starts (inside
+        // copyToClipboard) would let this older click write last. Passing
+        // the click-time sequence makes copyToClipboard bail out instead
+        // (see there) — the newer copy reports itself.
+        const myTraySeq = nextClipboardSeq();
+        /** Whether this click's write has reached the queue yet: a click that fails before queueing (settings or config lookup) reports its failure in the catch only if no newer queued write owns the outcome. */
+        let queued = false;
+        /**
+         * The newest queued write as this click started, and whether it
+         * was still in flight then. The catch hands the button to a
+         * queued write only when it overlaps this click: it was already
+         * in flight when the click started, or it queued while the click
+         * was awaiting settings. A write that settled before this click
+         * started is old news — reporting it would mask this click's
+         * own failure.
+         */
+        const writeSeqAtClickStart = newestEnqueuedWriteSeq;
+        const writePendingAtClickStart = !newestEnqueuedWriteSettled;
         try {
-            // Clear any pending restore timeout to prevent text getting stuck
+            // Clear any pending restore timeout to prevent text getting stuck.
+            // A previous "Copied" is showing exactly while that timeout is
+            // armed, so restore the idle labels with it: otherwise the old
+            // success stays visible (and announced) while this copy is
+            // still pending.
             if (copyBtn.dataset._copyTimeout) {
                 clearTimeout(Number(copyBtn.dataset._copyTimeout));
                 delete copyBtn.dataset._copyTimeout;
+                const pendingSpan = copyBtn.querySelector('span') ?? copyBtn;
+                pendingSpan.textContent = getT().copy || 'Copy';
+                copyBtn.setAttribute('aria-label', getT().copyProxyEnv || 'Copy Proxy Env');
+                copyBtn.style.color = '';
             }
             const settings = await invoke(COMMANDS.GET_SETTINGS);
             const { generateProxyEnvVars, copyToClipboard, resolveEnvFormat } = await import('./tray.js');
@@ -209,26 +804,116 @@ function initCopyEnvSettings() {
             const port = httpPort || socksPort;
             if (!port) throw new Error('No proxy listener is configured');
             const text = generateProxyEnvVars(format, port, httpPort ? 'http' : 'socks5h');
-            await copyToClipboard(text);
-            const t = getT();
-            // Visual feedback: briefly change button text (target span to preserve i18n)
-            const textSpan = copyBtn.querySelector('span') || copyBtn;
-            // Store original text only on first click (not during "Copied" state)
-            if (!copyBtn.dataset._originalText) {
-                copyBtn.dataset._originalText = textSpan.textContent || '';
+            // Writes run one at a time in click order through copyWriteChain:
+            // the sequence check below can only stop a write that has not
+            // started yet, and two pending `writeText` calls can resolve
+            // out of order. A queued write that is no longer the newest is
+            // skipped when it reaches the front, so the clipboard always
+            // ends up with the latest click's text. The write sequence is
+            // the click's own sequence, taken synchronously above: taking
+            // it here, after the awaits, would let a slower older click
+            // queue behind a newer one and then write last. The tray
+            // sequence is separate: `myTraySeq` (also taken at click time)
+            // is passed to `copyToClipboard`, so a direct copy requested
+            // after this click but landing before it — which the chain
+            // cannot see — still wins over this older click.
+            const myWriteSeq = mySeq;
+            // Only a queueing click newer than the current newest
+            // resets the outcome tracking: an older click queueing late
+            // (its write is skipped at the front of the chain) must not
+            // clear the newer write's settled/landed state.
+            if (myWriteSeq > newestEnqueuedWriteSeq) {
+                newestEnqueuedWriteSeq = myWriteSeq;
+                newestEnqueuedTraySeq = myTraySeq;
+                newestEnqueuedWriteSettled = false;
+                newestEnqueuedWriteLanded = false;
             }
-            textSpan.textContent = t.copyEnvCopied || 'Copied';
-            copyBtn.style.color = 'var(--accent-primary, #007AFF)';
-            const timeoutId = setTimeout(() => {
-                textSpan.textContent = copyBtn.dataset._originalText || '';
-                copyBtn.style.color = '';
-                delete copyBtn.dataset._originalText;
-                delete copyBtn.dataset._copyTimeout;
-            }, 1500);
-            copyBtn.dataset._copyTimeout = String(timeoutId);
+            const writeTask = copyWriteChain.then(async () => {
+                if (myWriteSeq !== newestEnqueuedWriteSeq) return;
+                return copyToClipboard(text, myTraySeq);
+            });
+            copyWriteChain = writeTask.catch(() => {});
+            // Record this write's outcome for a later click that fails
+            // before queueing: only the newest queued write's outcome
+            // counts — an older write settling late must not overwrite
+            // it. The click's own await below reads its own result
+            // directly, so this tracking is purely for other clicks.
+            writeTask.then(
+                (landed) => {
+                    if (myWriteSeq !== newestEnqueuedWriteSeq) return;
+                    newestEnqueuedWriteSettled = true;
+                    newestEnqueuedWriteLanded = landed === true;
+                },
+                () => {
+                    if (myWriteSeq !== newestEnqueuedWriteSeq) return;
+                    newestEnqueuedWriteSettled = true;
+                    newestEnqueuedWriteLanded = false;
+                },
+            );
+            queued = true;
+            const landedNewest = await writeTask;
+            // A newer copy (through another path) claimed the record
+            // while this write was in flight: the clipboard now holds
+            // that text, so showing "Copied" for this one would be a
+            // lie. Stay silent — the newer copy shows its own feedback.
+            if (!landedNewest) return;
+            // A newer write has queued since: it owns the button now, so
+            // this stale success must not overwrite its feedback or arm a
+            // timer that would later cut it short. A newer click that
+            // merely started (and failed before queueing) never queued,
+            // so it does not take ownership.
+            if (mySeq !== newestEnqueuedWriteSeq) return;
+            showCopiedFeedback();
         } catch (err) {
             settingsLogger.error('[copy-env] Failed to copy:', err);
+            // A failure is stale when a newer write has queued since:
+            // that write owns the button now, and its own success or
+            // failure will report itself. A newer click that failed
+            // before queueing never queued, so it does not make this
+            // failure stale — and the timer it would otherwise orphan
+            // must be cancelled, not just have its id deleted, or it
+            // later blanks the button.
+            if (newestEnqueuedWriteSeq > mySeq) return;
+            // This click failed before its write reached the queue
+            // (settings or config lookup): the copy it was about to make
+            // never started, so its failure is not the copy's outcome —
+            // but only when the newest queued write overlaps this click.
+            // A write that settled before this click started is old
+            // news: reporting it would mask this click's own failure,
+            // so the error below is reported instead.
+            if (!queued) {
+                const overlaps =
+                    newestEnqueuedWriteSeq > writeSeqAtClickStart || writePendingAtClickStart;
+                if (overlaps && newestEnqueuedWriteLanded) {
+                    // The newest queued write already landed — but
+                    // only report its success while it still owns the
+                    // clipboard: an external copy landing after it
+                    // replaces the text, and this click copied
+                    // nothing, so its own lookup failure is the
+                    // outcome to report instead.
+                    if (getLatestLandedSeq() === newestEnqueuedTraySeq) {
+                        showCopiedFeedback();
+                        return;
+                    }
+                }
+                if (overlaps && !newestEnqueuedWriteSettled) {
+                    // The newest queued write is still in flight: leave
+                    // the button to it — its success shows "Copied",
+                    // its failure shows the error.
+                    return;
+                }
+            }
             showNotification(`${getT().copyFailed || 'Copy failed'}: ${toError(err).message}`, 'error');
+            if (copyBtn.dataset._copyTimeout) {
+                clearTimeout(Number(copyBtn.dataset._copyTimeout));
+                delete copyBtn.dataset._copyTimeout;
+            }
+            const textSpan = copyBtn.querySelector('span') ?? copyBtn;
+            // The span's own key is `copy` ("Copy"); only the
+            // accessible name uses `copyProxyEnv`.
+            textSpan.textContent = getT().copy || 'Copy';
+            copyBtn.setAttribute('aria-label', getT().copyProxyEnv || 'Copy Proxy Env');
+            copyBtn.style.color = '';
         }
     });
 
@@ -300,7 +985,7 @@ function initCopyEnvSettings() {
         closeMenu();
         formatBtn?.focus();
         // Saves go out one after another, so the last pick is the one that ends up saved.
-        const save = formatSaveChain.then(() => invoke(COMMANDS.PATCH_SETTINGS, { patch: { copy_env_format: key } }));
+        const save = saveSettingsChecked({ copy_env_format: key });
         formatSaveChain = save.catch(() => {});
         try {
             await save;
@@ -406,6 +1091,16 @@ export function initUwpExemption() {
 }
 
 // ---------------------------------------------------------------------------
+let logSettingsResetEpoch = 0;
+/** Last edit sequence superseded by a successful reset, per limit field. */
+const logLimitResetSequences = new Map();
+/** @param {number} epoch @param {string} field @param {number} sequence */
+const logLimitSaveCurrent = (epoch, field, sequence) => epoch === logSettingsResetEpoch
+    || sequence > (logLimitResetSequences.get(field) ?? 0);
+/** @type {Map<string, number>} */
+const logFieldSequences = new Map();
+/** @type {Map<string, boolean>} */
+const pendingLogToggles = new Map();
 function initLogSettingsModal() {
     const settingsBtn = document.getElementById('log-settings-btn');
     const exportBtn = document.getElementById('log-export-btn');
@@ -418,8 +1113,8 @@ function initLogSettingsModal() {
         dropOpenModal('log-settings-modal');
 
         const t = getT();
-        const logAppEnabled = Boolean(appStore.get('logAppEnabled'));
-        const logCoreEnabled = Boolean(appStore.get('logCoreEnabled'));
+        const logAppEnabled = pendingLogToggles.get('log_app_enabled') ?? Boolean(appStore.get('logAppEnabled'));
+        const logCoreEnabled = pendingLogToggles.get('log_core_enabled') ?? Boolean(appStore.get('logCoreEnabled'));
         const rawRetention = Number(appStore.get('logRetentionDays'));
         const retentionDays = Number.isInteger(rawRetention) && rawRetention >= 1 && rawRetention <= 30 ? rawRetention : 3;
         const rawMaxFileMb = Number(appStore.get('logMaxFileMb'));
@@ -440,16 +1135,16 @@ function initLogSettingsModal() {
 
                 <div class="space-y-3">
                     <label class="flex items-center justify-between gap-4 cursor-pointer">
-                        <span class="text-sm text-[var(--text-primary)]">${escapeHtml(t.logAppEnabled || 'Save app logs')}</span>
+                        <span id="log-app-label" class="text-sm text-[var(--text-primary)]">${escapeHtml(t.logAppEnabled || 'Save app logs')}</span>
                         <span class="ios-switch">
-                            <input type="checkbox" id="log-app-toggle" ${logAppEnabled ? 'checked' : ''}>
+                            <input type="checkbox" id="log-app-toggle" ${logAppEnabled ? 'checked' : ''} aria-labelledby="log-app-label">
                             <span class="switch-slider"></span>
                         </span>
                     </label>
                     <label class="flex items-center justify-between gap-4 cursor-pointer">
-                        <span class="text-sm text-[var(--text-primary)]">${escapeHtml(t.logCoreEnabled || 'Save core logs')}</span>
+                        <span id="log-core-label" class="text-sm text-[var(--text-primary)]">${escapeHtml(t.logCoreEnabled || 'Save core logs')}</span>
                         <span class="ios-switch">
-                            <input type="checkbox" id="log-core-toggle" ${logCoreEnabled ? 'checked' : ''}>
+                            <input type="checkbox" id="log-core-toggle" ${logCoreEnabled ? 'checked' : ''} aria-labelledby="log-core-label">
                             <span class="switch-slider"></span>
                         </span>
                     </label>
@@ -523,8 +1218,6 @@ function initLogSettingsModal() {
         const retentionInput = /** @type {HTMLInputElement} */ (modal.querySelector('#log-retention-days'));
         const maxFileInput = /** @type {HTMLInputElement} */ (modal.querySelector('#log-max-file-mb'));
         const limits = modal.querySelector('#log-limits');
-        retentionInput?.addEventListener('input', () => saveSettings());
-        maxFileInput?.addEventListener('input', () => saveSettings());
 
         // Toggle handlers. Retention and size apply to both files; they are dimmed when neither is saved.
         const appToggle = /** @type {HTMLInputElement} */ (modal.querySelector('#log-app-toggle'));
@@ -537,40 +1230,73 @@ function initLogSettingsModal() {
         };
         syncLimits();
 
-        appToggle?.addEventListener('change', () => {
-            appStore.set('logAppEnabled', appToggle.checked);
-            syncLimits();
-            saveSettings();
-        });
-        coreToggle?.addEventListener('change', () => {
-            appStore.set('logCoreEnabled', coreToggle.checked);
-            syncLimits();
-            saveSettings();
-        });
-
-        // Save settings via patch_settings
-        const saveSettings = debounce(async () => {
-            try {
-                let retention = parseInt(retentionInput?.value || '3', 10);
-                if (isNaN(retention) || retention < 1) retention = 3;
-                if (retention > 30) retention = 30;
-                let maxMb = parseInt(maxFileInput?.value || '50', 10);
-                if (isNaN(maxMb) || maxMb < 1) maxMb = 50;
-                if (maxMb > 500) maxMb = 500;
-                appStore.set('logRetentionDays', retention);
-                appStore.set('logMaxFileMb', maxMb);
-                await invoke('patch_settings', {
-                    patch: {
-                        log_app_enabled: appToggle?.checked ?? false,
-                        log_core_enabled: coreToggle?.checked ?? false,
-                        log_retention_days: retention,
-                        log_max_file_mb: maxMb,
+        /** @param {HTMLInputElement} toggle @param {string} field @param {'logAppEnabled'|'logCoreEnabled'} storeKey */
+        const bindLogToggle = (toggle, field, storeKey) => {
+            toggle.addEventListener('change', async () => {
+                const current = (logFieldSequences.get(field) ?? 0) + 1;
+                logFieldSequences.set(field, current);
+                const wanted = toggle.checked;
+                pendingLogToggles.set(field, wanted);
+                syncLimits();
+                try {
+                    await saveSettingsChecked({ [field]: wanted });
+                    // Keep the shared saved value equal to the last accepted write;
+                    // pending choices are tracked separately across dialog instances.
+                    appStore.set(storeKey, wanted);
+                } catch (error) {
+                    settingsLogger.error('[log-settings] Failed to save:', error);
+                    showNotification(getT().saveFailed || 'Save failed', 'error');
+                } finally {
+                    if (current === logFieldSequences.get(field)) {
+                        pendingLogToggles.delete(field);
+                        const activeToggle = /** @type {HTMLInputElement|null} */ (document.getElementById(toggle.id));
+                        if (activeToggle) {
+                            activeToggle.checked = Boolean(appStore.get(storeKey));
+                            activeToggle.dispatchEvent(new Event('log-toggle-saved'));
+                        }
                     }
-                });
-            } catch (err) {
-                settingsLogger.error('[log-settings] Failed to save:', err);
-            }
-        }, 500);
+                }
+            });
+            toggle.addEventListener('log-toggle-saved', syncLimits);
+        };
+        bindLogToggle(appToggle, 'log_app_enabled', 'logAppEnabled');
+        bindLogToggle(coreToggle, 'log_core_enabled', 'logCoreEnabled');
+
+        // Patch only the field actually edited, including after this dialog closes.
+        /** @param {HTMLInputElement} input @param {string} field @param {'logRetentionDays'|'logMaxFileMb'} storeKey @param {number} fallback @param {number} max */
+        const bindLogLimit = (input, field, storeKey, fallback, max) => {
+            const save = debounce(async (/** @type {number} */ scheduledAt, /** @type {number} */ sequence) => {
+                if (!logLimitSaveCurrent(scheduledAt, field, sequence)) return;
+                const text = input.value;
+                let value = input.valueAsNumber;
+                if (!Number.isFinite(value) || value < 1) value = fallback;
+                value = Math.min(max, Math.floor(value));
+                try {
+                    await saveSettingsChecked({ [field]: value }, () => logLimitSaveCurrent(scheduledAt, field, sequence));
+                    if (!logLimitSaveCurrent(scheduledAt, field, sequence)) return;
+                    appStore.set(storeKey, value);
+                    if (sequence === logFieldSequences.get(field)) {
+                        if (input.value === text) input.value = String(value);
+                        const activeInput = /** @type {HTMLInputElement|null} */ (document.getElementById(input.id));
+                        if (activeInput) activeInput.value = String(value);
+                    }
+                } catch (err) {
+                    settingsLogger.error('[log-settings] Failed to save:', err);
+                    showNotification(getT().saveFailed || 'Save failed', 'error');
+                    if (logLimitSaveCurrent(scheduledAt, field, sequence) && sequence === logFieldSequences.get(field)) {
+                        const activeInput = /** @type {HTMLInputElement|null} */ (document.getElementById(input.id));
+                        if (activeInput) activeInput.value = String(appStore.get(storeKey) ?? fallback);
+                    }
+                }
+            }, 500);
+            input.addEventListener('input', () => {
+                const sequence = (logFieldSequences.get(field) ?? 0) + 1;
+                logFieldSequences.set(field, sequence);
+                save(logSettingsResetEpoch, sequence);
+            });
+        };
+        bindLogLimit(retentionInput, 'log_retention_days', 'logRetentionDays', 3, 30);
+        bindLogLimit(maxFileInput, 'log_max_file_mb', 'logMaxFileMb', 50, 500);
     });
 
     // --- Export Modal (export button) ---
@@ -735,7 +1461,7 @@ function initLogSettingsModal() {
             void (async () => {
                 try {
                     showNotification(t.logExporting || 'Exporting logs...');
-                    const path = await invoke('export_logs', {
+                    const path = await invoke(COMMANDS.EXPORT_LOGS, {
                         logType,
                         fromDate: from,
                         toDate: to,
@@ -765,7 +1491,7 @@ function initLogSettingsModal() {
 
         modal.querySelector('#log-open-folder')?.addEventListener('click', async () => {
             try {
-                await invoke('open_log_folder');
+                await invoke(COMMANDS.OPEN_LOG_FOLDER);
             } catch (err) {
                 settingsLogger.error('[log-settings] Failed to open folder:', err);
             }
@@ -899,13 +1625,21 @@ function initFakeClient() {
     // failure/empty replies, and a bounded number of automatic retries.
     // Previously the `finally` re-entered updateVisibility() -> fetch, which
     // spun in a tight loop whenever the backend failed fast.
+    // The versions the last lookup returned, so a restore that ran
+    // after the lookup can re-apply them (see the reconcile callback
+    // at the end of this function).
+    /** @type {import('./settings/client-version-fetch.js').ClientVersions | null} */
+    let lastFetchedVersions = null;
     const versionFetcher = createClientVersionFetcher({
         fetch: () => {
             spinner?.classList.remove('hidden');
             return invoke(COMMANDS.GET_LATEST_CLIENT_VERSIONS);
         },
         isValid: isValidClientVersions,
-        onSuccess: applyLatestVersions,
+        onSuccess: (versions) => {
+            lastFetchedVersions = versions;
+            applyLatestVersions(versions);
+        },
         onFailure: (err) => {
             settingsLogger.error('Failed to fetch latest client versions', err);
         },
@@ -925,10 +1659,111 @@ function initFakeClient() {
         /** @param {string} val */
         onChange: (val) => {
             localStorage.setItem('fakeClientType', val);
+            noteUaUserEdit();
             updateVisibility();
             void syncUserAgentToBackend();
         },
     });
+
+    /**
+     * The fetched version for a restored preset, if the version lookup
+     * already ran; null when it is still in flight or the value is not
+     * a versioned preset.
+     * @param {string} type
+     * @returns {string|null}
+     */
+    function fetchedPresetVersion(type) {
+        if (!lastFetchedVersions) return null;
+        if (type.startsWith('clash-verge/')) return lastFetchedVersions.verge;
+        if (type.startsWith('mihomo-party/')) return lastFetchedVersions.mihomo_party;
+        if (type.startsWith('Flclash/')) return lastFetchedVersions.flclash;
+        return null;
+    }
+
+    // A validation rejection rolls storage back to the last accepted
+    // triple; the visible controls must follow it, or the toggle and the
+    // type dropdown keep showing the rejected edit. setValue only moves
+    // the select and its trigger label — it does not re-fire onChange,
+    // so this cannot loop back into another sync.
+    uaRollbackUI = ({ enabled, type, custom }) => {
+        toggle.checked = enabled === null ? true : enabled === 'true';
+        // The disabled triple carries no type, but the dropdown shows a
+        // preset: use the one actually offered — once the version lookup
+        // has run, the option carries the fetched version, not the 1.6.0
+        // fallback, so writing the fallback would sync a UA the dropdown
+        // no longer shows. Same lookup as the reset path.
+        const vergeOpt = select?.querySelector('option[value^="clash-verge"]');
+        const defaultType = vergeOpt
+            ? /** @type {HTMLOptionElement} */ (vergeOpt).value
+            : 'clash-verge/1.6.0';
+        const restoredType = type || defaultType;
+        if (type === null) {
+            // The disabled triple carries no type, but the dropdown shows
+            // the default preset: persist it, or re-enabling the toggle
+            // later would sync a null UA while the UI still shows the
+            // preset. (The not-offered branch below still overwrites this
+            // with Custom when the preset itself is gone.)
+            localStorage.setItem('fakeClientType', restoredType);
+        }
+        if (fakeClientDropdown) fakeClientDropdown.setValue(restoredType);
+        else select.value = restoredType;
+        let restoredCustom = custom ?? '';
+        if (!select.value) {
+            // The restored preset is no longer offered (a version fetch
+            // replaced it with a newer version). Do not strand it as
+            // custom text: the version refresh only upgrades stored
+            // presets, so a stranded preset never updates again — and
+            // the reloaded page keeps showing Custom for it.
+            const fetchedVersion = fetchedPresetVersion(restoredType);
+            if (fetchedVersion) {
+                // The lookup already ran: the fetched version IS offered,
+                // so restore straight to it — select and storage agree,
+                // and the refresh keeps working.
+                if (fakeClientDropdown) fakeClientDropdown.setValue(fetchedVersion);
+                else select.value = fetchedVersion;
+                localStorage.setItem('fakeClientType', fetchedVersion);
+            } else if (
+                restoredType.startsWith('clash-verge/') ||
+                restoredType.startsWith('mihomo-party/') ||
+                restoredType.startsWith('Flclash/')
+            ) {
+                // The lookup is still in flight: keep the preset type in
+                // storage so the lookup upgrades it when it lands, and
+                // carry the string as the custom text as before. The
+                // dropdown shows Custom until then; a custom edit in
+                // that short window is ignored, because the UA is read
+                // from storage by type — the same trade-off the
+                // stale-import reconcile already accepts.
+                if (fakeClientDropdown) fakeClientDropdown.setValue('custom');
+                else select.value = 'custom';
+                localStorage.setItem('fakeClientType', restoredType);
+                localStorage.setItem('fakeClientCustom', restoredType);
+                restoredCustom = restoredType;
+            } else {
+                // Not a preset at all: showing Custom while storage
+                // still holds the preset would leave later custom edits
+                // ignored, because the UA is read from storage by type.
+                // Keep the UA string itself unchanged by carrying it as
+                // the custom text instead.
+                if (fakeClientDropdown) fakeClientDropdown.setValue('custom');
+                else select.value = 'custom';
+                localStorage.setItem('fakeClientType', 'custom');
+                localStorage.setItem('fakeClientCustom', restoredType);
+                restoredCustom = restoredType;
+            }
+        }
+        customInput.value = restoredCustom;
+        // A restore re-enables the feature programmatically (Restore
+        // Defaults, a validation rollback): it never fires the toggle's
+        // change event, so the fresh retry budget the manual toggle
+        // handler grants never runs. If the lookup already gave up
+        // (paused after being switched off, or the failure budget
+        // spent), the visibility refresh below would silently do
+        // nothing and the dropdown would stay on the fallback version.
+        // Give a restore the same fresh budget a manual re-enable gets.
+        if (toggle.checked && (versionFetcher.state.paused || versionFetcher.state.failures >= DEFAULT_MAX_ATTEMPTS)) versionFetcher.retryNow();
+        updateVisibility();
+    };
 
     function updateVisibility() {
         if (toggle.checked) {
@@ -943,6 +1778,10 @@ function initFakeClient() {
         } else {
             /** @type {HTMLElement} */ (optionsContainer).classList.remove('max-h-40', 'opacity-100');
             /** @type {HTMLElement} */ (optionsContainer).classList.add('max-h-0', 'opacity-0', 'overflow-hidden');
+            // The feature is off, so no versions are needed: stop scheduled
+            // retries too. This also covers a validation rollback that
+            // restores the disabled state while a lookup is in flight.
+            versionFetcher.pause();
             setTimeout(() => { if (customContainer) customContainer.classList.add('hidden'); }, 300);
         }
     }
@@ -971,24 +1810,55 @@ function initFakeClient() {
             if (flclashBtn) { flclashBtn.setAttribute('data-value', versions.flclash); flclashBtn.textContent = `Flclash (${versions.flclash})`; flclashBtn.setAttribute('data-label', `Flclash (${versions.flclash})`); }
         }
 
-        if (savedType && savedType.startsWith('clash-verge')) {
+        // Read the current selection, not the init-time one: the user may
+        // have switched preset (or picked Custom) while the lookup was
+        // pending, and applying the stale preset would overwrite that
+        // choice and sync the wrong UA to the backend.
+        //
+        // Capture the effective UA first: the init sync already ran
+        // before this fetch finished, so syncing again when nothing
+        // changed would repeat the same rejection — and its notice —
+        // for an invalid stored value. Only a preset that actually
+        // upgraded changes the value.
+        const beforeUa = getSubscriptionUserAgent();
+        const currentType = localStorage.getItem('fakeClientType') || 'clash-verge/1.6.0';
+        if (currentType.startsWith('clash-verge')) {
             select.value = versions.verge;
             localStorage.setItem('fakeClientType', versions.verge);
-        } else if (savedType && savedType.startsWith('mihomo-party')) {
+        } else if (currentType.startsWith('mihomo-party')) {
             select.value = versions.mihomo_party;
             localStorage.setItem('fakeClientType', versions.mihomo_party);
-        } else if (savedType && savedType.startsWith('Flclash')) {
+        } else if (currentType.startsWith('Flclash')) {
             select.value = versions.flclash;
             localStorage.setItem('fakeClientType', versions.flclash);
         } else {
-            select.value = savedType;
+            select.value = currentType;
         }
 
         if (fakeClientDropdown) fakeClientDropdown.syncUI();
+        if (getSubscriptionUserAgent() === beforeUa) {
+            return;
+        }
+        // The init sync ran before this fetch finished, so the backend
+        // still holds the old preset version: sync the replaced preset
+        // now, or the scheduler keeps using the old UA until the next
+        // manual change. Unless a stale-import marker is set: the stored
+        // preset is the pre-import one, and the refreshed version is
+        // equally stale — sending it would undo the import, and so would
+        // the reloaded page's init sync once the value differs from the
+        // marker. Refresh the marker to the new version instead, and
+        // skip the sync; the import reconciliation reads the backend
+        // value back on reload.
+        if (sessionStorage.getItem('zephyr-stale-import-ua') !== null) {
+            sessionStorage.setItem('zephyr-stale-import-ua', JSON.stringify(getSubscriptionUserAgent()));
+            return;
+        }
+        void syncUserAgentToBackend();
     }
 
     toggle.addEventListener('change', () => {
         localStorage.setItem('fakeClientEnabled', toggle.checked.toString());
+        noteUaUserEdit();
         // Re-enabling is an explicit user action: allow a fresh retry budget.
         if (toggle.checked) versionFetcher.retryNow();
         else versionFetcher.pause();
@@ -1002,7 +1872,22 @@ function initFakeClient() {
     });
 
     customInput.addEventListener('input', () => {
+        // The dropdown may show Custom while storage still holds a
+        // preset: the version lookup is still in flight (or never
+        // succeeded — the lookup gives up after its retry budget, and
+        // nothing grants a new one until a toggle or a restore), and
+        // the restored preset is carried as the custom text; a stored
+        // preset the dropdown no longer offers shows Custom the same
+        // way after a reload. The UA is read from storage by type, so
+        // an edit typed here would be ignored — the sync would send
+        // the preset instead. Claim the edit as custom first, so what
+        // the user typed is what syncs; a lookup landing later leaves
+        // a custom type alone.
+        if (select.value === 'custom' && localStorage.getItem('fakeClientType') !== 'custom') {
+            localStorage.setItem('fakeClientType', 'custom');
+        }
         localStorage.setItem('fakeClientCustom', customInput.value);
+        noteUaUserEdit();
         debouncedSyncUA();
     });
 
@@ -1016,6 +1901,38 @@ document.getElementById('fake-client-custom-paste-btn')?.addEventListener('click
         updateVisibility();
         setTimeout(() => optionsContainer.style.transition = '', 50);
     }
+
+    // A backup import may have left a stale-import marker (its UA could
+    // not be read back): reconcile the stored triple from the backend so
+    // the controls show the imported value instead of the pre-import
+    // one. Runs last, after the rollback UI is registered, so the
+    // restore refreshes the toggle and the preset select too.
+    void reconcileStaleImportUa((triple) => {
+        // The version lookup may have finished before the reconcile:
+        // its results replaced the option values, so restoring the
+        // imported preset (an older version) falls through to Custom
+        // in the rollback UI — and the fetched version then never
+        // applies, because the lookup is already done. Re-apply the
+        // cached versions to the restored preset: the marker is
+        // already cleared, so the upgraded preset syncs normally.
+        // The restore may have stored the preset as a custom draft;
+        // put the restored preset back first, or the re-apply would
+        // read the draft and leave it there.
+        if (!lastFetchedVersions || triple.enabled !== 'true' || !triple.type) return;
+        if (localStorage.getItem('fakeClientType') === 'custom') localStorage.setItem('fakeClientType', triple.type);
+        applyLatestVersions(lastFetchedVersions);
+        // The restore substituted the fetched version for the imported
+        // preset, but `applyLatestVersions` sees no change from the
+        // already-upgraded storage value and skips its sync — so the
+        // backend still holds the imported older version while storage
+        // and the controls say the newer one. Sync the restored value
+        // when it differs from the restored triple, like the rejection
+        // rollback's follow-up sync does. Silent: the restore itself is
+        // not an error to report.
+        const restoredUa = getSubscriptionUserAgent();
+        const targetUa = triple.type === 'custom' ? (triple.custom || null) : (triple.type || null);
+        if (restoredUa !== targetUa) void syncUserAgentToBackend({ silent: true });
+    });
 }
 
 /** @type {boolean} In-flight guard for home-mode switch. */
@@ -1158,6 +2075,10 @@ export async function initSettings() {
         const search = document.getElementById('settings-search');
         if (search instanceof HTMLInputElement && search.value) search.dispatchEvent(new Event('input'));
     }
+    // Flatpak: Flatpak updates the app, so the page offers no update of its
+    // own (#1449). Unknown is treated as not Flatpak: the backend refuses a
+    // client update in a Flatpak build either way.
+    const isFlatpak = await invoke(COMMANDS.GET_FLATPAK_MODE).then((v) => v === true, () => false);
 
     const langSelect = /** @type {HTMLSelectElement} */ (document.getElementById('setting-lang'));
     const closeTrayToggle = /** @type {HTMLInputElement} */ (document.getElementById('setting-close-tray'));
@@ -1184,6 +2105,8 @@ export async function initSettings() {
     const encryptConfigsToggle = /** @type {HTMLInputElement} */ (document.getElementById('setting-encrypt-configs'));
     const portConfigBtn = /** @type {HTMLButtonElement|null} */ (document.getElementById('port-config-btn'));
     const portDisplay = /** @type {HTMLElement|null} */ (document.getElementById('current-port-display'));
+    /** @type {number|null} */
+    let portUnconfirmed = null;
     const versionText = document.getElementById('core-version-text');
     const configsList = document.getElementById('configs-list');
     const customArgsInput = /** @type {HTMLTextAreaElement} */ (document.getElementById('custom-args-input'));
@@ -1245,6 +2168,18 @@ export async function initSettings() {
         gotoAdvancedBtn.onclick = () => {
             navigateTo('advanced');
         };
+    }
+
+    const privacyBtn = document.getElementById('view-privacy-btn');
+    if (privacyBtn) {
+        privacyBtn.onclick = () => {
+            openUrl(PRIVACY_POLICY_URL).catch(err => {
+                settingsLogger.warn('Failed to open the privacy policy', err);
+                const text = /** @type {any} */ (translations)[appStore.get('currentLang')] || {};
+                showNotification(text.updateFailed || 'Failed', 'error');
+            });
+        };
+        privacyBtn.removeAttribute('disabled');
     }
 
     const gotoGithubBtn = document.getElementById('btn-goto-github');
@@ -1330,8 +2265,26 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             optionAttr: 'data-lang-value',
             /** @param {string} value */
             onChange: (value) => {
-                setLanguage(value);
+                // Store first: setLanguage() applies translations synchronously
+                // and emits I18N_APPLIED, whose listeners (e.g. the copy
+                // feedback re-apply) read the language from appStore.
+                const previous = appStore.get('currentLang');
                 appStore.set('currentLang', value);
+                try {
+                    setLanguage(value);
+                } catch (err) {
+                    // The persist inside setLanguage failed (blocked or
+                    // full localStorage): the DOM was never re-translated,
+                    // so roll the store and the dropdown back — otherwise
+                    // the store would claim the new language while the UI
+                    // still shows the old one.
+                    appStore.set('currentLang', previous);
+                    __langDropdown?.setValue(previous);
+                    settingsLogger.error('[language] Failed to switch language:', err);
+                    const tr = /** @type {any} */ (translations)[appStore.get('currentLang')] ?? {};
+                    showNotification(`${tr.saveFailed || 'Failed to save'}: ${toError(err).message}`, 'error');
+                    return;
+                }
                 Bus.emit(Events.LANGUAGE_CHANGED, value);
                 void renderConfigs();
             },
@@ -1406,6 +2359,8 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     if (silentStartToggle) silentStartToggle.checked = settings.silent_start || false;
     if (autoUpdateToggle) autoUpdateToggle.checked = settings.auto_update;
     if (autoUpdateClientToggle) autoUpdateClientToggle.checked = settings.auto_update_client || false;
+    // After the stored value is shown, so the Flatpak state wins over it.
+    if (isFlatpak) applyFlatpakUpdateUi();
     if (autostartToggle && !isPortable) autostartToggle.checked = await isAutoStartEnabled();
     if (hideTimeoutToggle) hideTimeoutToggle.checked = settings.hide_timeout_nodes || false;
     if (encryptConfigsToggle) encryptConfigsToggle.checked = settings.encrypt_configs || false;
@@ -1443,6 +2398,9 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
         });
     });
 
+    // ---- Latency test address + download speed test (settings/speed-settings.js) ----
+    registerCleanup(initSpeedSettings());
+
     // ---- Theme + Opacity (delegated to settings/theme.js) ----
     const _themeApi = initThemeSettings({
         savedTheme: settings.theme,
@@ -1461,7 +2419,20 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
 
     // ---- Restore defaults ----
     if (restoreDefaultsBtn) {
+        // One reset at a time: a second one would take the switch clicks the
+        // first one held (and already saved) as still held, and keep them
+        // over its own defaults.
+        let resetRunning = false;
         restoreDefaultsBtn.onclick = async () => {
+            if (resetRunning) return;
+            resetRunning = true;
+            try {
+                await restoreDefaults();
+            } finally {
+                resetRunning = false;
+            }
+        };
+        const restoreDefaults = async () => {
             /** @type {any} */
             const t = /** @type {any} */ (translations)[appStore.get('currentLang')];
             const confirmed = await showConfirmModal(
@@ -1471,12 +2442,17 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     danger: true,
                     confirmText: t.restoreDefaultsBtn || 'Restore defaults',
                     points: [
-                        { tone: 'danger', label: t.restoreDefaultsResetsLabel || 'Resets: ', text: t.restoreDefaultsResetsList || '' },
+                        { tone: 'danger', label: t.restoreDefaultsResetsLabel || 'Resets: ', text: [t.restoreDefaultsResetsList, t.sysProxyBypass, t.sysProxyBypassLocal, t.latencyTestUrl, t.speedTestSetting, t.speedTestFile, t.speedTestMaxSecs, t.showExitIp].filter(Boolean).join(', ') },
                         { tone: 'success', label: t.restoreDefaultsKeepsLabel || 'Keeps: ', text: t.restoreDefaultsKeepsList || '' },
                     ],
                 }
             );
             if (!confirmed) return;
+
+            // A switch save still running would write its value after the
+            // reset's own save and undo the reset: let those finish first,
+            // and hold switch clicks made during the reset until it ends.
+            const releaseCoreToggles = await pauseCoreToggles();
 
             // The reset saves the whole settings object: start from what is stored now,
             // not the copy read when the page loaded, so a setting changed since then
@@ -1622,25 +2598,25 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     }
                 }
 
-                if (unifiedDelayToggle) unifiedDelayToggle.checked = true;
-                if (ipv6Toggle) ipv6Toggle.checked = false;
-                if (allowLanToggle) allowLanToggle.checked = false;
-
-                const dnsToggle = /** @type {HTMLInputElement} */ (document.getElementById('dns-rewrite-toggle'));
-                if (dnsToggle) {
-                    dnsToggle.checked = true;
-                    resetTo('dns_rewrite_enabled', true);
-                    // The default servers: the saved custom ones are reset below
-                    // and only saved at the end, after this has been applied.
-                    if (!await trackResult('dnsRewrite', async () => {
-                        await applyDnsRewrite(DEFAULT_DNS_CONFIG);
-                    })) {
-                        // Refused by the core: show and save what is in effect,
-                        // as the switch itself does when this fails.
-                        const shown = await dnsShownAfterFailure(true, resetBase.dns_rewrite_enabled !== false);
-                        dnsToggle.checked = shown;
-                        settings.dns_rewrite_enabled = shown;
-                    }
+                // What the core ran before the reset: shown again when the
+                // core does not take the defaults.
+                // Each with its click count once the default is shown: a
+                // click after that decides what the switch shows.
+                /** @type {Array<[HTMLInputElement, boolean, number, boolean, boolean|undefined]>} */
+                const coreTogglesBefore = [];
+                for (const [toggle, value] of /** @type {Array<[HTMLInputElement|null, boolean]>} */ ([
+                    [unifiedDelayToggle, true], [ipv6Toggle, false], [allowLanToggle, false],
+                ])) {
+                    if (!toggle) continue;
+                    // Keep a display fallback for a failed reset. An earlier
+                    // unanswered save can still leave the running value unknown;
+                    // the fallback must not become a confirmed applied record.
+                    const before = coreToggleShownBeforeHeld(toggle);
+                    // A click held since the reset began is saved once the
+                    // reset is done: the switch keeps the user's choice.
+                    const held = coreToggleClickedDuringReset(toggle);
+                    if (!held) toggle.checked = value;
+                    coreTogglesBefore.push([toggle, before, coreToggleMark(toggle).clicks, held, coreToggleApplied(toggle)]);
                 }
 
                 if (opacitySlider) {
@@ -1655,35 +2631,148 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     successItems.push('opacity');
                 }
 
-                currentTunnels = [];
-                tunnelApi.resetTunnels();
-
+                /** What the core config reset returned: the profile holds the defaults on true or 'restart'. @type {boolean|'restart'|'partial'|'unconfirmed'} */
+                let coreResetResult = false;
+                let coreResetProfileSaved = false;
+                let coreResetUnconfirmed = false;
+                /** @type {string|null} */
+                let coreResetProfile = null;
                 await trackResult('coreConfig', async () => {
-                    const result = await saveConfigToCore({
-                        'unified-delay': true,
-                        ipv6: false,
-                        'allow-lan': false,
-                        tunnels: [],
-                    });
+                    // After the tunnel saves already started, with new ones
+                    // waiting until this one is done.
+                    // Checked against the profile running now: the emptied
+                    // tunnel list is that profile's.
+                    // With the running profile not known, the empty list
+                    // could not be checked against the profile it reaches:
+                    // nothing is sent and the core settings count as not reset.
+                    const resetProfile = await readRunningProfile();
+                    coreResetProfile = resetProfile;
+                    let resetGeneration = coreReplacements();
+                    let resetRuntimeCurrent = () => true;
+                    const result = await tunnelApi.saveAfterPending(() => {
+                        resetGeneration = coreReplacements();
+                        return resetProfile === null
+                        ? Promise.resolve(/** @type {const} */ (false))
+                        : saveConfigToCore({
+                            'unified-delay': true,
+                            ipv6: false,
+                            'allow-lan': false,
+                            tunnels: [],
+                        }, resetProfile, false, (saved) => { coreResetProfileSaved = saved; }, (current) => { resetRuntimeCurrent = current; });
+                    }, resetProfile);
+                    // Empty the list only once the core took it; 'partial' (live, but the
+                    // active profile still has the old values) also offers its retry row.
+                    // A failed save leaves the list the core still runs.
+                    if (tunnelApi.resetAfterSave(result)) currentTunnels = [];
+                    coreResetResult = result;
+                    coreResetUnconfirmed = result === 'unconfirmed';
+                    // The core runs the defaults now ('partial' too: live, only the
+                    // profile kept the old values): a switch click held during the
+                    // reset whose save fails goes back to them, not to the value
+                    // the switch showed before the reset. Not on 'restart': the
+                    // files hold the defaults, but the core runs its old values
+                    // until it restarts.
+                    if ((result === true || result === 'partial') && resetGeneration === coreReplacements() && resetRuntimeCurrent()) {
+                        if (unifiedDelayToggle) noteCoreToggleApplied(unifiedDelayToggle, true);
+                        if (ipv6Toggle) noteCoreToggleApplied(ipv6Toggle, false);
+                        if (allowLanToggle) noteCoreToggleApplied(allowLanToggle, false);
+                    } else if (result === 'unconfirmed' && resetRuntimeCurrent()) {
+                        for (const toggle of [unifiedDelayToggle, ipv6Toggle, allowLanToggle]) {
+                            if (toggle) noteCoreToggleUnconfirmed(toggle, resetGeneration);
+                        }
+                    }
                     if (!result) {
+                        // The core kept its values: the switches show them
+                        // again, unless one was clicked meanwhile (also a
+                        // click back to the default).
+                        // A switch whose click was already held keeps the
+                        // user's choice: its held save reads the switch.
+                        // What the core last took wins over the value read at
+                        // the start: an overlapping reset may have applied
+                        // its defaults since.
+                        for (const [toggle, before, clicksAtReset, held, appliedAtReset] of coreTogglesBefore) {
+                            if (!held && coreToggleMark(toggle).clicks === clicksAtReset) {
+                                const appliedNow = coreToggleApplied(toggle);
+                                toggle.checked = appliedNow !== undefined && appliedNow !== appliedAtReset ? appliedNow : before;
+                            }
+                        }
+                    }
+                    if (!result || result === 'partial' || (result === 'unconfirmed' && !coreResetProfileSaved)) {
                         throw new Error(t.failedSaveSettings || 'Failed to save core settings');
                     }
                 });
 
+                const dnsToggle = /** @type {HTMLInputElement} */ (document.getElementById('dns-rewrite-toggle'));
+                if (dnsToggle) {
+                    // Apply after the core-config reload above, which replaces
+                    // runtime DNS. Commit DNS preferences in that same queue
+                    // entry so a later user toggle wins live and on disk.
+                    await trackResult('dnsRewrite', resetDnsDefaults);
+                }
+
                 const fakeClientToggle = /** @type {HTMLInputElement} */ (document.getElementById('setting-fake-client'));
                 if (fakeClientToggle) {
                     fakeClientToggle.checked = true;
-                    localStorage.setItem('fakeClientEnabled', 'true');
-                    localStorage.removeItem('fakeClientType');
-                    localStorage.removeItem('fakeClientCustom');
+                    // Reset to the Clash Verge option that is actually
+                    // offered: once the version lookup has run, the option
+                    // carries the fetched version, not the 1.6.0 fallback,
+                    // so writing the fallback would sync a UA the dropdown
+                    // no longer shows. Refresh through the same restore
+                    // path the rollback uses, so the dropdown label and
+                    // the custom editor visibility follow the reset too.
                     const fakeClientSelect = /** @type {HTMLSelectElement} */ (document.getElementById('fake-client-select'));
-                    if (fakeClientSelect) fakeClientSelect.value = 'clash-verge/1.6.0';
-                    const optionsContainer = document.getElementById('fake-client-options');
-                    if (optionsContainer) {
-                        optionsContainer.classList.remove('max-h-0', 'opacity-0');
-                        optionsContainer.classList.add('max-h-40', 'opacity-100');
-                    }
-                    successItems.push('fakeClient');
+                    const vergeOpt = fakeClientSelect?.querySelector('option[value^="clash-verge"]');
+                    const resetType = vergeOpt
+                        ? /** @type {HTMLOptionElement} */ (vergeOpt).value
+                        : 'clash-verge/1.6.0';
+                    restoreUATriple({ enabled: 'true', type: resetType, custom: null });
+                    // A reset is an explicit rewrite, newer than the
+                    // import: note it like a user edit, so an import in
+                    // flight recognizes it instead of restoring over it.
+                    uaEditTracker.noteEdit();
+                    // The reset changed the fake-client triple without
+                    // syncing it: the backend would keep the pre-reset UA
+                    // for scheduled downloads, and `lastAcceptedUA` would
+                    // still hold the pre-reset triple, so a later
+                    // validation rejection would restore the pre-reset
+                    // values and undo the reset. Sync now, and count the
+                    // step as failed if the sync does not land — the
+                    // controls would otherwise show the preset while
+                    // scheduled downloads keep the old UA. Silent: the
+                    // sync's own toast would duplicate the failure in
+                    // the restore summary below, and its wording ("your
+                    // edit is kept") does not fit a reset. An explicit
+                    // reset is a deliberate overwrite, so it also
+                    // bypasses the stale-import guard (an import whose
+                    // UA could not be read back must not block it).
+                    await trackResult('fakeClient', async () => {
+                        // A superseded sync is not a success: the reset's
+                        // own write did not land, because a newer edit is
+                        // in flight (or still in the input debounce).
+                        // Follow up with a sync of the current value and
+                        // report THAT result: the follow-up sends whatever
+                        // storage holds now — the reset value, or the
+                        // user's newer choice — so the step only counts
+                        // as failed if neither landed. Bounded: a user
+                        // typing continuously keeps superseding, and the
+                        // step must not wait forever.
+                        let result = await syncUserAgentToBackend({ silent: true, ignoreStaleImport: true, clearCustomBaseline: true });
+                        for (let attempt = 0; result === 'superseded' && attempt < 3; attempt += 1) {
+                            // The follow-up carries the same clear-baseline
+                            // intent: a preset or disabled send from the
+                            // reset's own retry must also clear the
+                            // pre-reset custom baseline, or a later
+                            // rejected edit resurrects the cleared draft.
+                            // A custom send is unaffected — the option is
+                            // a no-op for it, its baseline is its own text
+                            // — so a newer custom edit the follow-up sends
+                            // is never cleared by mistake.
+                            result = await syncUserAgentToBackend({ silent: true, ignoreStaleImport: true, clearCustomBaseline: true });
+                        }
+                        if (result !== 'ok') {
+                            throw new Error(t.failedSaveSettings || 'Failed to save settings');
+                        }
+                    });
                 }
 
                 // Reset theme mode
@@ -1743,8 +2832,6 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 resetTo('ipv6', null);
                 resetTo('allow_lan', null);
                 resetTo('unified_delay', null);
-                resetTo('dns_nameservers', null);
-                resetTo('dns_fallbacks', null);
 
                 localStorage.removeItem('appTheme');
                 appStore.set('currentTheme', DEFAULT_THEME);
@@ -1762,8 +2849,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 // settles first (its store value may be a click that is about
                 // to roll back), and a scale click saved meanwhile can't land
                 // between this save and the scale it applies.
-                // Saved even when the log-size patch after it fails: the home
-                // mode below follows the saved settings.
+                // The home mode below follows the saved settings.
                 let appSettingsSaved = false;
                 // The TUN item's restart ran, but some recovery step failed.
                 let recoveryFailed = false;
@@ -1773,26 +2859,59 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     // Items the reset used to skip (the confirm says "all settings"):
                     resetTo('ui_scale', 1);
                     resetTo('lightweight_mode', false);
-                    delete settings.copy_env_format;   // missing → backend default for this platform
-                    resetKeys.add('copy_env_format');
+                    resetTo('copy_env_format', '');
                     resetTo('log_retention_days', 3);
                     resetTo('log_max_file_mb', 50);
+                    // Latency test address, download test (off, its file and time) and the IP line (null: the default).
+                    resetTo('latency_test_url', null);
+                    resetTo('speed_test_url', null);
+                    resetTo('speed_test_max_secs', null);
+                    resetTo('show_exit_ip', false);
+                    resetTo('speed_test_enabled', false);
+                    // System proxy bypass list: no custom entries, local addresses skipped.
+                    resetTo('sys_proxy_bypass', []);
+                    resetTo('sys_proxy_bypass_local', null);
                     // Owned by the auto-switch switch: if it was turned on while the
                     // reset ran, this snapshot must not save it back off.
                     if (failoverToggle) resetTo('failover_enabled', !!appStore.get('failoverEnabled'));
-                    // Onto what is stored now: a save that landed while the
-                    // reset ran (a proxy choice, a subscription update) stays.
+                    // Patch only what this reset changed. Other settings keep
+                    // concurrent writes made by the frontend or backend.
                     const forced = [...resetKeys];
-                    /** @type {any} */
-                    // Unread, the snapshot alone would put back everything
-                    // saved while the reset ran: the item fails instead.
-                    const now = await invoke(COMMANDS.GET_SETTINGS);
-                    if (!now || typeof now !== 'object') throw new Error('Settings could not be read before saving the reset');
-                    const stored = withResetChanges(now, resetBase, settings, forced);
-                    await invoke(COMMANDS.SAVE_SETTINGS, { settings: stored });
+                    // In the settings write queue: a switch saved just before
+                    // (the IP line) lands first and is reset; one saved after
+                    // lands after the reset.
+                    const speedResetToken = speedSettingsResetToken();
+                    await inSettingsSaveQueue(async () => {
+                        const patch = resetChangesPatch(resetBase, settings, forced);
+                        // The DNS queue already committed these independently.
+                        delete patch.dns_rewrite_enabled;
+                        delete patch.dns_nameservers;
+                        delete patch.dns_fallbacks;
+                        const logSequencesAtReset = new Map(logFieldSequences);
+                        await invoke(COMMANDS.PATCH_SETTINGS, { patch });
+                        invalidateSettingsCache();
+                        logSettingsResetEpoch++;
+                        for (const field of ['log_retention_days', 'log_max_file_mb']) {
+                            logLimitResetSequences.set(field, logSequencesAtReset.get(field) ?? 0);
+                        }
+                        const retention = /** @type {HTMLInputElement|null} */ (document.getElementById('log-retention-days'));
+                        const maxSize = /** @type {HTMLInputElement|null} */ (document.getElementById('log-max-file-mb'));
+                        if (retention && logFieldSequences.get('log_retention_days') === logSequencesAtReset.get('log_retention_days')) retention.value = '3';
+                        if (maxSize && logFieldSequences.get('log_max_file_mb') === logSequencesAtReset.get('log_max_file_mb')) maxSize.value = '50';
+                        // Before the queue advances, discard editor saves that
+                        // captured values from before this successful reset.
+                        afterSpeedSettingsReset(speedResetToken);
+                    });
                     appSettingsSaved = true;
-                    // The DNS rewrite choice is in the saved settings now.
-                    forgetUnsavedDnsChoice();
+                    // The switches' preferences are cleared: a core started from
+                    // now on runs what the profile holds, the defaults once the
+                    // reset wrote them there, else a value not known here.
+                    const profileHoldsDefaults = coreResetProfileSaved || coreResetResult === true || coreResetResult === 'restart';
+                    for (const [toggle, value] of /** @type {Array<[HTMLInputElement|null, boolean]>} */ ([
+                        [unifiedDelayToggle, true], [ipv6Toggle, false], [allowLanToggle, false],
+                    ])) {
+                        if (toggle) noteCoreTogglePersisted(toggle, profileHoldsDefaults ? value : undefined);
+                    }
                     _homeModeWrites += 1;
                     _lastSavedHomeMode = 'minimal';
                     resetHomeWrite = _homeModeWrites;
@@ -1801,15 +2920,19 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     if (lightweightModeToggle) lightweightModeToggle.checked = false;
                     appStore.set('logRetentionDays', 3);
                     appStore.set('logMaxFileMb', 50);
-                    // The running log writers take a new size limit only through a patch.
-                    await invoke(COMMANDS.PATCH_SETTINGS, { patch: { log_max_file_mb: 50 } });
+                    // The atomic patch also updates the running log writers.
                 })));
                 invalidateSettingsCache();
-                // The core runs the reset DNS choice (or what it kept after a
-                // refusal) but the settings still hold the old one: re-applies
-                // after a restart follow the core's, as after a failed toggle save.
-                const resetDnsToggle = /** @type {HTMLInputElement | null} */ (document.getElementById('dns-rewrite-toggle'));
-                if (!appSettingsSaved && resetDnsToggle) rememberUnsavedDnsChoice(resetDnsToggle.checked);
+                if (appSettingsSaved) {
+                    // The bypass list went back to the default: show it, and
+                    // hand it to a system proxy Zephyr has on; surface any
+                    // re-apply failure in the reset summary without failing
+                    // the already-committed settings write.
+                    void bypassSetting.refresh();
+                    await trackResult('sysProxyBypass', async () => {
+                        await reapplySysProxyBypass();
+                    });
+                }
                 // Runs after the snapshot above is saved: a TUN-off restart
                 // rebuilds run_config.yaml from settings.json, so it must see
                 // the reset ports/IPv6/LAN preferences, not the old ones.
@@ -1893,6 +3016,10 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                                 // the reset snapshot is saved only when its save
                                 // above succeeded.
                                 const coreResult = await restartCore(configName, afterDisable?.custom_args || []);
+                                if (coreResetProfileSaved && coreResetProfile !== null && coreResult
+                                    && 'active_config' in coreResult && (coreResult.active_config ?? '') === coreResetProfile) {
+                                    coreResetUnconfirmed = false;
+                                }
                                 // The core can fall back to another profile, or to
                                 // the minimal config: say so, save the one it runs
                                 // (the next launch must not retry the rejected
@@ -1942,6 +3069,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 if (proxyContainer) proxyContainer.replaceChildren();
                 Bus.emit(Events.CONFIG_UPDATED);
 
+                if (coreResetUnconfirmed && !errors.some((error) => error.startsWith('coreConfig:'))) errors.push('coreConfig');
                 if (errors.length > 0) {
                     showNotification(`${t.partialRestore || 'Some settings failed to restore'}: ${errors.join(', ')}`, "warning");
                 } else if (!recoveryFailed) {
@@ -1953,6 +3081,8 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             } catch (err) {
                 const error = toError(err);
                 showNotification(`${t.restoreFailed || 'Failed to restore defaults'}: ${error.message || err}`, 'error');
+            } finally {
+                releaseCoreToggles();
             }
         };
     }
@@ -1970,21 +3100,28 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     /** @returns {Promise<boolean>} whether the settings were saved */
     async function saveNow() {
         try {
-            /** @type {any} */
-            const currentSettings = await invoke(COMMANDS.GET_SETTINGS);
-            if (closeTrayToggle) currentSettings.close_to_tray = closeTrayToggle.checked;
-            if (lightweightModeToggle) currentSettings.lightweight_mode = lightweightModeToggle.checked;
-            if (silentStartToggle) currentSettings.silent_start = silentStartToggle.checked;
-            if (autoUpdateToggle) currentSettings.auto_update = autoUpdateToggle.checked;
-            if (autoUpdateClientToggle) currentSettings.auto_update_client = autoUpdateClientToggle.checked;
-            if (autostartToggle) currentSettings.autostart = autostartToggle.checked;
-            if (hideTimeoutToggle) currentSettings.hide_timeout_nodes = hideTimeoutToggle.checked;
+            // Only the fields this page owns, as a patch: a full snapshot read
+            // first would put back the old value of any field another save
+            // (a core switch's settings.json write) changed in between.
+            /** @type {Record<string, any>} */
+            const patch = {};
+            if (closeTrayToggle) patch.close_to_tray = closeTrayToggle.checked;
+            if (lightweightModeToggle) patch.lightweight_mode = lightweightModeToggle.checked;
+            if (silentStartToggle) patch.silent_start = silentStartToggle.checked;
+            if (autoUpdateToggle) patch.auto_update = autoUpdateToggle.checked;
+            // Flatpak builds show the switch off and disabled: that says
+            // nothing about the stored preference either.
+            if (autoUpdateClientToggle && !isFlatpak) patch.auto_update_client = autoUpdateClientToggle.checked;
+            // Portable builds never read or set autostart: the switch's
+            // state there says nothing about the stored preference.
+            if (autostartToggle && !isPortable) patch.autostart = autostartToggle.checked;
+            if (hideTimeoutToggle) patch.hide_timeout_nodes = hideTimeoutToggle.checked;
             // Owned by the auto-switch switch (applyFailover keeps the store current; the
             // switch may show off only because the Prism page turned the policy off).
-            if (failoverToggle) currentSettings.failover_enabled = !!appStore.get('failoverEnabled');
-            currentSettings.theme = appStore.get('currentTheme');
-            if (customArgsInput) currentSettings.custom_args = customArgsInput.value.split('\n').map(a => a.trim()).filter(Boolean);
-            await invoke(COMMANDS.SAVE_SETTINGS, { settings: currentSettings });
+            if (failoverToggle) patch.failover_enabled = !!appStore.get('failoverEnabled');
+            patch.theme = appStore.get('currentTheme');
+            if (customArgsInput) patch.custom_args = customArgsInput.value.split('\n').map(a => a.trim()).filter(Boolean);
+            await invoke(COMMANDS.PATCH_SETTINGS, { patch });
             invalidateSettingsCache();
             return true;
         } catch (err) {
@@ -2081,19 +3218,66 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     // ---- Save config to core ----
     /**
      * @param {Record<string, any>} patch
-     * @returns {Promise<boolean|'restart'>} true when hot-reloaded, 'restart' when saved
-     *   but the core must restart (already announced), false when it failed
+     * @param {string|null} [expectProfile] the profile the patch was made for ('' for the
+     *   minimal config); the backend refuses it once the core runs another one
+     * @param {boolean} [restoreDns] false when Restore Defaults applies its own DNS next
+     * @param {(saved: boolean) => void} [onProfileSaved] preserves persistence separately from runtime confirmation
+     * @param {(current: () => boolean, retiredAccepted: boolean) => void} [onRuntimeCurrent] exposes native ordering to delayed display updates
+     * @returns {Promise<boolean|'restart'|'partial'|'unconfirmed'>} true when hot-reloaded and saved
+     *   everywhere; 'restart' when every file was saved and the core applies it after the
+     *   restart notice already shown; 'partial' when the run config took the change but the
+     *   active profile did not (warning already shown): the change is not kept in the
+     *   profile, so callers must not treat it as saved; 'unconfirmed' when the core
+     *   has not confirmed the change; false when it failed (also when
+     *   neither the profile nor the core took it)
      */
-    async function saveConfigToCore(patch) {
+    async function saveConfigToCore(patch, expectProfile = null, restoreDns = true, onProfileSaved = undefined, onRuntimeCurrent = undefined) {
         try {
             /** @type {any} */
-            const result = await invoke(COMMANDS.UPDATE_CONFIG, { patch });
-            await syncCoreConfig();
+            const result = await updateConfigThenSync(patch, {
+                // With expectProfile the backend refuses the patch, saving
+                // nothing, once the core runs another profile.
+                update: (p) => invoke(COMMANDS.UPDATE_CONFIG, { patch: p, expectProfile }),
+                sync: syncCoreConfig,
+                onSyncError: (syncErr) => settingsLogger.warn('Config saved, but re-reading it from the core failed', syncErr),
+            });
 
-            if (result && !result.hot_reload_success) {
+            // No result object (an old backend): treat as applied, as before.
+            const outcome = result ? configUpdateOutcome(result) : 'applied';
+            onRuntimeCurrent?.(() => result?.reload_retired !== true && configUpdateIsCurrent(result),
+                result?.reload_retired === true && result?.retired_reload_accepted === true);
+            onProfileSaved?.(result?.profile_saved === true || result?.files_saved === true);
+            if (configUpdateIsCurrent(result) && (result?.hot_reload_success || result?.reload_unconfirmed)) {
+                // Every full settings reload replaces the runtime DNS overlay.
+                // Schedule restoration after confirmed reloads; do not await its
+                // preference write while a settings save queue may be held here.
+                Bus.emit(Events.CONFIG_UPDATED, {
+                    reloaded: result.hot_reload_success === true,
+                    restoreRuntime: result.reload_unconfirmed === true,
+                    restoreDns,
+                });
+            }
+            if (outcome === 'failed') {
+                // Neither live nor kept in the profile: a failure, not a partial save.
                 /** @type {any} */
                 const t2 = /** @type {any} */ (translations)[appStore.get('currentLang')];
-                showNotification(result.message || t2.requireRestart || "Changes saved. Restart the core to take effect.", "info");
+                showNotification(result?.message || t2.failedSaveSettings || 'Failed to save settings to core', 'error');
+                return false;
+            }
+            if (outcome === 'partial' || outcome === 'unconfirmed') {
+                // A partial save is live but missing from the profile. An
+                // unconfirmed reload may still apply; do not record it as live.
+                /** @type {any} */
+                const t2 = /** @type {any} */ (translations)[appStore.get('currentLang')];
+                const message = result?.message || t2.failedSaveSettings || 'Failed to save settings to core';
+                const recovery = result?.reload_unconfirmed ? t2.diagnosticsPausedRestart : '';
+                showNotification([message, recovery].filter(Boolean).join('\n'), 'warning');
+                return outcome;
+            }
+            if (outcome === 'restart') {
+                /** @type {any} */
+                const t2 = /** @type {any} */ (translations)[appStore.get('currentLang')];
+                showNotification(result?.message || t2.requireRestart || "Changes saved. Restart the core to take effect.", "info");
                 return 'restart';
             }
             return true;
@@ -2108,44 +3292,59 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     }
 
     // ---- Core settings toggles ----
-    unifiedDelayToggle?.addEventListener('change', async () => {
-        if (!unifiedDelayToggle) return;
-        // Hot-reload via core API, then persist to settings.json
-        const ok = await saveConfigToCore({ 'unified-delay': unifiedDelayToggle.checked });
-        if (ok) await saveSetting('unified_delay', unifiedDelayToggle.checked);
-        /** @type {any} */
-        const t = /** @type {any} */ (translations)[appStore.get('currentLang')];
-        // Hot reload already applied it; saveConfigToCore warns itself when a restart is needed.
-        if (ok === true) showNotification(t.settingApplied || "Applied", "success");
-        // "restart": saved, takes effect after the restart notice saveConfigToCore already showed.
-        else if (ok !== 'restart') { unifiedDelayToggle.checked = !unifiedDelayToggle.checked; showNotification(t.saveFailed || "Failed to save", "error"); }
-    });
-
-    ipv6Toggle?.addEventListener('change', async () => {
-        if (!ipv6Toggle) return;
-        // Hot-reload via core API, then persist to settings.json
-        const ok = await saveConfigToCore({ ipv6: ipv6Toggle.checked });
-        if (ok) await saveSetting('ipv6', ipv6Toggle.checked);
-        /** @type {any} */
-        const t = /** @type {any} */ (translations)[appStore.get('currentLang')];
-        // Hot reload already applied it; saveConfigToCore warns itself when a restart is needed.
-        if (ok === true) showNotification(t.settingApplied || "Applied", "success");
-        // "restart": saved, takes effect after the restart notice saveConfigToCore already showed.
-        else if (ok !== 'restart') { ipv6Toggle.checked = !ipv6Toggle.checked; showNotification(t.saveFailed || "Failed to save", "error"); }
-    });
-
-    allowLanToggle?.addEventListener('change', async () => {
-        if (!allowLanToggle) return;
-        // Hot-reload via core API, then persist to settings.json
-        const ok = await saveConfigToCore({ 'allow-lan': allowLanToggle.checked });
-        if (ok) await saveSetting('allow_lan', allowLanToggle.checked);
-        /** @type {any} */
-        const t = /** @type {any} */ (translations)[appStore.get('currentLang')];
-        // Hot reload already applied it; saveConfigToCore warns itself when a restart is needed.
-        if (ok === true) showNotification(t.settingApplied || "Applied", "success");
-        // "restart": saved, takes effect after the restart notice saveConfigToCore already showed.
-        else if (ok !== 'restart') { allowLanToggle.checked = !allowLanToggle.checked; showNotification(t.saveFailed || "Failed to save", "error"); }
-    });
+    /** @type {import('./settings/core-toggle.js').CoreToggleDeps['texts']} */
+    const currentTexts = () => /** @type {any} */ (translations)[appStore.get('currentLang')];
+    /** settings.json keys whose last core-accepted value failed to save. @type {Set<string>} */
+    const unsavedCoreToggles = new Set();
+    /**
+     * Hot-reload the switch's value via the core API, then keep it in settings.json
+     * (it overrides every profile when the core starts, so it keeps the choice even
+     * when the active profile did not take it: 'partial').
+     * @param {HTMLInputElement|null} toggle
+     * @param {string} coreKey
+     * @param {string} settingsKey
+     */
+    const bindCoreToggle = (toggle, coreKey, settingsKey) => {
+        toggle?.addEventListener('change', () => {
+            let runtimeCurrent = () => true;
+            let retiredAccepted = false;
+            void applyCoreToggle(toggle, coreKey, {
+                saveCore: async (patch) => {
+                    runtimeCurrent = () => false;
+                    retiredAccepted = false;
+                    const result = await saveConfigToCore(patch, null, true, undefined, (current, retired) => {
+                        runtimeCurrent = current;
+                        retiredAccepted = retired;
+                    });
+                    if ((result === true || result === 'partial') && !retiredAccepted && !runtimeCurrent()) {
+                        runtimeCurrent = await confirmCoreToggleCurrent(coreKey, patch[coreKey], {
+                            read: getConfig, ready: speedTestReadyGeneration, core: coreReplacements, revision: configUpdateRevision,
+                        });
+                    }
+                    return result;
+                },
+                runtimeCurrent: () => runtimeCurrent(),
+                retiredAccepted: () => retiredAccepted,
+                // A value the core took but settings.json did not is kept
+                // track of: until a later write lands, a reload shows what
+                // the core runs, not the stale saved preference.
+                persist: async (value) => {
+                    try {
+                        await queueSmartConfigWrite(() => saveSettingChecked(settingsKey, value));
+                        unsavedCoreToggles.delete(settingsKey);
+                    } catch (e) {
+                        unsavedCoreToggles.add(settingsKey);
+                        throw e;
+                    }
+                },
+                notify: showNotification,
+                texts: currentTexts,
+            });
+        });
+    };
+    bindCoreToggle(unifiedDelayToggle, 'unified-delay', 'unified_delay');
+    bindCoreToggle(ipv6Toggle, 'ipv6', 'ipv6');
+    bindCoreToggle(allowLanToggle, 'allow-lan', 'allow_lan');
 
     // ---- Port configuration modal ----
     const portModal = document.getElementById('port-config-modal');
@@ -2178,6 +3377,8 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
 
     /** @type {ReturnType<typeof createFocusTrap> | null} */
     let portFocusTrap = null;
+    /** The profile the port dialog's values were read from (null: unknown). @type {string|null} */
+    let portModalProfile = null;
 
     /**
      * Open the port config modal and populate with current values.
@@ -2186,12 +3387,34 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
      */
     async function openPortModal() {
         try {
+            // The Redir/TProxy fields show one profile's ports: their save is
+            // checked against it, so they are not written into another profile
+            // that runs by the time Save is pressed.
+            const coreBefore = coreReplacements();
+            // A change already running when the read starts (its start is not
+            // counted) makes the profile unknown as well.
+            const noChange = noNetworkChangeSince();
+            const profileBefore = await readRunningProfile();
+            // A config that cannot be read leaves every field without its
+            // value: blank fields would save as 0 and turn those listeners
+            // off, so the dialog does not open then.
             const [userSettings, coreConfig] = await Promise.all([
                 invoke(COMMANDS.GET_SETTINGS),
-                invoke(COMMANDS.READ_CONFIG).catch(() => ({})),
+                invoke(COMMANDS.READ_CONFIG).catch((/** @type {unknown} */ e) => {
+                    settingsLogger.warn('Failed to read the config for the port dialog', e);
+                    return null;
+                }),
             ]);
+            if (!coreConfig) {
+                showNotification((/** @type {any} */ (translations)[appStore.get('currentLang')] ?? {}).portsNotLoaded || 'The port settings could not be read from the core, so they were not opened. Try again.', 'error');
+                return;
+            }
+            const profileAfter = await readRunningProfile();
+            portModalProfile = profileBefore !== null && profileBefore === profileAfter
+                && coreReplacements() === coreBefore
+                && noChange() ? profileBefore : null;
             /** @type {any} */
-            const core = coreConfig || {};
+            const core = coreConfig;
             // Use settings.json values when set, otherwise fall back to core config
             if (portMixedInput) portMixedInput.value = String(userSettings.mixed_port ?? core['mixed-port'] ?? core.port ?? '');
             if (portSocksInput) portSocksInput.value = String(userSettings.socks_port ?? core['socks-port'] ?? '');
@@ -2249,6 +3472,10 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     if (portConfigBtn) {
         portConfigBtn.addEventListener('click', openPortModal);
     }
+
+    // ---- System proxy bypass list (row below the ports) ----
+    const bypassSetting = initSysProxyBypassSetting();
+    registerCleanup(bypassSetting.destroy);
     if (portCancelBtn) {
         portCancelBtn.addEventListener('click', closePortModal);
     }
@@ -2280,28 +3507,11 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 // Hidden Redir/TProxy fields are left out of range checks and writes.
                 if (portRedirShown) ports.push({ val: redirVal, key: 'redir-port', settingsKey: null });
                 if (portIsLinux) ports.push({ val: tproxyVal, key: 'tproxy-port', settingsKey: null });
-                for (const { val } of ports) {
-                    if (!Number.isInteger(val) || val < 0 || val > 65535) {
-                        showNotification(t.portRangeError || 'Port must be between 0 and 65535', 'error');
-                        return;
-                    }
-                }
-
-                // Require at least one active proxy port (mixed or socks)
-                if (mixedVal === 0 && socksVal === 0) {
-                    showNotification(t.portAllDisabledError || 'At least one proxy port (Mixed or SOCKS5) must be enabled', 'error');
-                    return;
-                }
-
                 // Two listeners cannot share a port (0 = disabled, ignored). Hidden Redir/TProxy
-                // ports may still be live in the core config, so they count here too.
-                const hiddenLive = [
-                    ...(portRedirShown ? [] : [redirVal]),
-                    ...(portIsLinux ? [] : [tproxyVal]),
-                ].filter(v => Number.isInteger(v));
-                const used = [...ports.map(p => p.val), ...hiddenLive].filter(v => v > 0);
-                if (new Set(used).size !== used.length) {
-                    showNotification(t.portDuplicateError || 'Each port can only be used once', 'error');
+                // fields are hidden where the core does not start them, so they hold no port.
+                const invalid = portPatchError(ports.map(p => p.val), mixedVal, socksVal);
+                if (invalid) {
+                    showNotification(t[invalid.key] || invalid.fallback, 'error');
                     return;
                 }
 
@@ -2317,12 +3527,39 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     if (settingsKey) settingsPatch[settingsKey] = val;
                 }
 
-                const ok = await saveConfigToCore(patch);
+                // The patch goes into the profile (Redir/TProxy live only
+                // there, and the legacy `port: 0` goes with every save): with
+                // the profile the dialog read unknown, it could land in
+                // another profile, so nothing is written, on every platform.
+                if (portModalProfile === null) {
+                    showNotification(t.portsProfileUnknown
+                        || 'The active profile could not be read, so the ports were not saved. Reopen the port settings and try again.', 'warning');
+                    return;
+                }
+                const portGeneration = coreReplacements();
+                let runtimeCurrent = () => true;
+                let profileSaved = false;
+                const ok = await saveConfigToCore(patch, portModalProfile, true, (saved) => { profileSaved = saved; }, (current) => { runtimeCurrent = current; });
+                if (portGeneration === coreReplacements() && runtimeCurrent()) {
+                    if (ok === 'unconfirmed') portUnconfirmed = portGeneration;
+                    else if (ok === true || ok === 'partial') portUnconfirmed = null;
+                }
                 if (ok) {
-                    // Persist port values to settings.json
-                    await saveSettings(settingsPatch);
+                    // An unconfirmed change missing from the profile must not
+                    // become a global port override at the next core start.
+                    let persisted = true;
+                    try {
+                        if (ok !== 'unconfirmed' || profileSaved) await saveSettingsChecked(settingsPatch);
+                    } catch {
+                        // The core runs the new ports, but the old ones in settings.json
+                        // would come back at the next start: keep the dialog open.
+                        persisted = false;
+                        showNotification(t.saveFailed || 'Failed to save', 'warning');
+                    }
                     await loadSettingsFromCore();
-                    closePortModal();
+                    // 'partial': the active profile did not take the ports (redir and
+                    // TProxy live only there). Keep the dialog open so Save can retry.
+                    if (persisted && ok !== 'partial' && ok !== 'unconfirmed') closePortModal();
                 }
             } finally {
                 portSaveBtn.classList.remove('opacity-50', 'pointer-events-none');
@@ -2431,22 +3668,155 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 return;
             }
             appStore.set('isNetworkUpdating', true);
-            let result;
+            // Capture both here, when the import is enqueued — not when
+            // the queued task starts: the file picker only opens once
+            // the task starts, so the page stays interactive in between
+            // and an edit landing there would otherwise be captured as
+            // part of the pre-import state and restored over. The
+            // pre-import UA is for the stale marker below; the edit
+            // generation marks the point after which an edit is newer
+            // than the import and must not be restored over — the input
+            // listener writes localStorage synchronously and does not go
+            // through this queue.
+            const preImportUa = getSubscriptionUserAgent();
+            const editGenBefore = uaEditTracker.capture();
+            // The import runs as one link on the UA sync queue, behind
+            // every sync enqueued so far: a sync that started before the
+            // import must not commit after the import publishes, or it
+            // silently overwrites the imported User-Agent. The capture
+            // above was taken when the import was enqueued, so a sync
+            // settling in between cannot change it: syncs do not touch
+            // storage or the edit generation. A sync from a later edit
+            // waits behind this link and sends the value storage holds
+            // then: the imported value, unless the user edited in the
+            // meantime (see the generation guard below), in which case
+            // the newer edit wins.
+            let imported;
             try {
-                result = await invoke(COMMANDS.MISC.IMPORT_BACKUP);
+                imported = await runAfterUaSyncs(async () => {
+                    const importResult = await invoke(COMMANDS.MISC.IMPORT_BACKUP);
+                    // The settings read is separate from the import: if
+                    // it fails, the import itself still succeeded, so the
+                    // window reload below must still run — but the core
+                    // restart must not: configPath/customArgs would be
+                    // defaults, and restarting on them could run (and
+                    // persist as fallback) the wrong profile. One retry
+                    // first — the backend just finished a heavy write and
+                    // may be briefly busy.
+                    /** @type {any} */
+                    let importedSettings = {};
+                    let settingsRead = true;
+                    try {
+                        importedSettings = await invoke(COMMANDS.GET_SETTINGS) || {};
+                    } catch (readErr) {
+                        settingsLogger.error('[fake-client] Failed to read settings after backup import, retrying:', readErr);
+                        try {
+                            await new Promise((resolve) => setTimeout(resolve, 500));
+                            importedSettings = await invoke(COMMANDS.GET_SETTINGS) || {};
+                        } catch (retryErr) {
+                            settingsLogger.error('[fake-client] Failed to read settings after backup import:', retryErr);
+                            settingsRead = false;
+                            // The imported UA is unknown, so the stored
+                            // triple is stale: mark it, and the sync
+                            // guard in `syncUserAgentToBackendNow`
+                            // refuses to send that stale value back over
+                            // the import — including on the reloaded
+                            // page, where the init sync would otherwise
+                            // undo the import. Any different value (a
+                            // user edit, a reset) still syncs and clears
+                            // the marker. But only when no edit landed
+                            // while the import was in flight: an edit
+                            // whose net value happens to equal the
+                            // pre-import one would otherwise be skipped
+                            // by its own queued sync (the guard only
+                            // compares values, not generations), and the
+                            // user's choice would never reach the
+                            // backend. With no marker, that edit's queued
+                            // sync sends the current value normally.
+                            if (uaEditTracker.unchangedSince(editGenBefore)) {
+                                sessionStorage.setItem('zephyr-stale-import-ua', JSON.stringify(preImportUa));
+                            }
+                        }
+                    }
+                    // The import replaced the backend settings, so the
+                    // fake-client snapshot from before the import is
+                    // stale: a sync rejection landing before the reload
+                    // would restore the pre-import triple to storage, and
+                    // the reloaded page would then sync it back to the
+                    // backend, undoing the import's User-Agent. Refresh
+                    // the snapshot (and storage) from the imported value
+                    // now — but only when no user edit landed while the
+                    // import was in flight: that edit is newer than the
+                    // import, and restoring over it would drop it from
+                    // storage and from the backend (its queued sync reads
+                    // storage after the restore). Whenever the imported
+                    // value is not applied — an edit landed, or the import
+                    // carried no usable value — drop the snapshot instead:
+                    // clearing it to null makes a later rejection re-read
+                    // the backend value rather than restore a stale
+                    // pre-import one.
+                    // A null imported value is left alone: it means the
+                    // backup carries no User-Agent — backups predating
+                    // the field have no key, and the backend reads a
+                    // missing key as null, so an explicit "off" is
+                    // indistinguishable from "no info" here. Restoring
+                    // the disabled triple would switch the feature off
+                    // and drop the user's preset for a backup that says
+                    // nothing about it. Leave the local triple alone
+                    // instead: the reloaded page's init sync pushes it
+                    // to the backend, so the import simply does not
+                    // touch the User-Agent. (An invalid value never
+                    // reaches here — the import strips those first —
+                    // and the same rule applies to it: a bad value in
+                    // the backup must not disable a working local one.)
+                    const importedTriple = uaTripleFromBackendUA(
+                        importedSettings.subscription_user_agent,
+                    );
+                    const editedDuringImport = !uaEditTracker.unchangedSince(editGenBefore);
+                    const importedUaMissing = importedTriple !== null
+                        && importedTriple.enabled === 'false'
+                        && importedTriple.type === null;
+                    if (importedTriple && !editedDuringImport && !importedUaMissing) {
+                        lastAcceptedUA = importedTriple;
+                        restoreUATriple(importedTriple);
+                        // Re-assert the imported value behind any sync
+                        // that started before the import: the queue runs
+                        // it after that sync settles, so a late response
+                        // cannot leave the pre-import snapshot (and the
+                        // backend value) in place. The reloaded page
+                        // re-syncs the same value on init as well.
+                        void syncUserAgentToBackend();
+                    } else {
+                        lastAcceptedUA = null;
+                    }
+                    return {
+                        result: importResult,
+                        settingsRead,
+                        configPath: importedSettings.last_config || 'config.yaml',
+                        customArgs: importedSettings.custom_args || [],
+                    };
+                });
             } catch (err) {
                 appStore.set('isNetworkUpdating', false);
                 throw err;
             }
-            showNotification(result, 'success');
-            // Reload settings and restart core in the background to avoid
-            // blocking the UI. The import is already complete at this point.
+            showNotification(imported.result, 'success');
+            // Restart the core in the background to avoid blocking the
+            // UI. The import and its settings capture are already
+            // complete at this point.
             void (async () => {
                 let reloadDelay = 0;
                 try {
-                    const importedSettings = await invoke(COMMANDS.GET_SETTINGS) || {};
-                    const configPath = importedSettings.last_config || 'config.yaml';
-                    const customArgs = importedSettings.custom_args || [];
+                    if (!imported.settingsRead) {
+                        // Both settings reads failed, so the profile and
+                        // args below are just defaults: restarting on them
+                        // could run the wrong profile (and persist it as
+                        // the fallback). Do not restart — the reload below
+                        // re-reads the imported settings from disk.
+                        throw new Error('Failed to read settings after backup import');
+                    }
+                    const configPath = imported.configPath;
+                    const customArgs = imported.customArgs;
                     abortLatencyTests();
                     const coreResult = await restartCore(configPath, customArgs);
                     // A fallback is saved before the reload, and its warning
@@ -2487,45 +3857,142 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
         tunnelsList,
         tunnelsEmpty,
         initialTunnels: currentTunnels,
+        // Nothing is saved over the core's list before it was read.
+        initialKnown: false,
         saveConfigToCore,
+        // Declared below; only called on a click, after Settings loaded.
+        readFromCore: () => loadSettingsFromCore(),
+        readProfile: readRunningProfile,
+        coreGeneration: coreReplacements,
+        readResetBaseline: async (profile) => {
+            const generation = coreReplacements();
+            const noChange = noNetworkChangeSince();
+            if (await readRunningProfile() !== profile) return null;
+            const readyBefore = await invoke(COMMANDS.SPEED_TEST_READY_GENERATION);
+            const tunnels = await invoke(COMMANDS.READ_CONFIRMED_TUNNELS);
+            const after = await readRunningProfile();
+            const readyAfter = await invoke(COMMANDS.SPEED_TEST_READY_GENERATION);
+            if (!Number.isSafeInteger(readyBefore) || readyBefore !== readyAfter || !noChange()
+                || generation !== coreReplacements() || after !== profile) return null;
+            return Array.isArray(tunnels) ? tunnels : null;
+        },
     });
 
     // ---- Load settings from core ----
     // Reads user preferences from settings.json; falls back to core config
     // for any field that is null (meaning "use YAML default").
+    let settingsRefreshSequence = 0;
     const loadSettingsFromCore = async () => {
+        const refresh = ++settingsRefreshSequence;
         try {
-            const [userSettings, coreConfig] = await Promise.all([
+            // A tunnel save running or started during the read may not be in it.
+            const tunnelMark = tunnelApi.readMark();
+            // Likewise a switch clicked during the read (or still saving):
+            // it keeps what it shows.
+            /** @type {(toggle: HTMLInputElement|null) => (() => boolean)} */
+            const untouchedSince = (toggle) => {
+                if (!toggle) return () => false;
+                const mark = coreToggleMark(toggle);
+                return () => !coreToggleChangedSince(toggle, mark);
+            };
+            const unifiedDelayUntouched = untouchedSince(unifiedDelayToggle);
+            const ipv6Untouched = untouchedSince(ipv6Toggle);
+            const allowLanUntouched = untouchedSince(allowLanToggle);
+            // The profile the tunnel list belongs to, read before and after
+            // the config: a profile switch between them could otherwise tag
+            // one profile's list as another's (null: unknown).
+            // A switch away and back (A, B, A) reads the same name on both
+            // sides: a core replacement or a network change (every profile
+            // switch is one) begun meanwhile makes it unknown too.
+            const coreBefore = coreReplacements();
+            // A change already running when the read starts (its start is not
+            // counted) makes the profile unknown as well.
+            const noChange = noNetworkChangeSince();
+            const profileBefore = await readRunningProfile();
+            const readyBefore = await invoke(COMMANDS.SPEED_TEST_READY_GENERATION).catch(() => null);
+            const [userSettings, coreConfig, liveConfig, confirmedTunnels] = await Promise.all([
                 invoke(COMMANDS.GET_SETTINGS),
-                invoke(COMMANDS.READ_CONFIG).catch(() => ({})),
+                // A failed read is unknown, not an empty config.
+                invoke(COMMANDS.READ_CONFIG).catch(() => null),
+                getConfig().catch(() => null),
+                invoke(COMMANDS.READ_CONFIRMED_TUNNELS).catch(() => null),
             ]);
+            const profileAfter = await readRunningProfile();
+            // The final generation must follow readiness so a reload between
+            // the two reads cannot validate an older config or tunnel list.
+            const runtimeReady = await invoke(COMMANDS.RUNTIME_DNS_READY).catch(() => false);
+            const readyAfter = await invoke(COMMANDS.SPEED_TEST_READY_GENERATION).catch(() => null);
+            const runningProfile = profileBefore !== null && profileBefore === profileAfter
+                && coreReplacements() === coreBefore
+                && noChange() ? profileBefore : null;
+            // A config read while the profile changed may be the previous
+            // profile's: it counts as not read, as for the tunnel list.
+            const configRead = !!coreConfig && runningProfile !== null;
             /** @type {any} */
-            const config = coreConfig || {};
-            // Prefer settings.json values; fall back to core config
-            if (unifiedDelayToggle) unifiedDelayToggle.checked = userSettings.unified_delay != null ? !!userSettings.unified_delay : config['unified-delay'] !== false;
-            if (ipv6Toggle) ipv6Toggle.checked = userSettings.ipv6 != null ? !!userSettings.ipv6 : !!config.ipv6;
-            if (allowLanToggle) allowLanToggle.checked = userSettings.allow_lan != null ? !!userSettings.allow_lan : !!config['allow-lan'];
+            const config = configRead ? coreConfig : {};
+            const liveRead = !!liveConfig && runtimeReady === true && Number.isSafeInteger(readyBefore)
+                && readyBefore === readyAfter && runningProfile !== null && refresh === settingsRefreshSequence;
+            // Prefer settings.json values; fall back to core config. With
+            // neither (unset, and the config not read) the switch keeps what
+            // it shows: the config's defaults may not be what the core runs.
+            /** @type {(toggle: HTMLInputElement|null, untouched: () => boolean, saved: unknown, fromConfig: () => boolean) => void} */
+            const showToggle = (toggle, untouched, saved, fromConfig) => {
+                if (!toggle || !untouched() || refresh !== settingsRefreshSequence) return;
+                // What the core runs, read from its config for the running
+                // profile: a reset that fails later falls back to this, not
+                // to an older value recorded before a restart.
+                if (liveRead) noteCoreToggleApplied(toggle, fromConfig());
+                if (toggle.indeterminate && !liveRead) return;
+                const state = loadedToggleState(saved, liveRead || configRead, fromConfig);
+                if (state !== null) toggle.checked = state;
+            };
+            // A value the core took but settings.json did not save is not
+            // replaced by the stale saved one.
+            /** @type {(key: string, saved: unknown) => unknown} */
+            const savedPref = (key, saved) => (unsavedCoreToggles.has(key) ? null : saved);
+            const toggleConfig = /** @type {any} */ (liveRead ? liveConfig : config);
+            showToggle(unifiedDelayToggle, unifiedDelayUntouched, savedPref('unified_delay', userSettings.unified_delay), () => toggleConfig['unified-delay'] !== false);
+            showToggle(ipv6Toggle, ipv6Untouched, savedPref('ipv6', userSettings.ipv6), () => !!toggleConfig.ipv6);
+            showToggle(allowLanToggle, allowLanUntouched, savedPref('allow_lan', userSettings.allow_lan), () => !!toggleConfig['allow-lan']);
 
             // Update port display — use settings.json values when set, fallback to core config
-            if (portDisplay) {
+            if (portDisplay && refresh === settingsRefreshSequence) {
                 // Check all ports in priority order: mixed > socks
                 const settingsPort = [userSettings.mixed_port, userSettings.socks_port]
                     .find((port) => port != null && port > 0);
                 const displayPort = settingsPort
                     || config['mixed-port'] || config.port || config['socks-port'] || 0;
-                portDisplay.textContent = displayPort > 0 ? String(displayPort) : '--';
+                if (portUnconfirmed !== null && portUnconfirmed !== coreReplacements()) portUnconfirmed = null;
+                const portTexts = /** @type {any} */ (translations)[appStore.get('currentLang')] || {};
+                portDisplay.textContent = portUnconfirmed !== null ? (portTexts.unknown || 'Unknown') : displayPort > 0 ? String(displayPort) : '--';
             }
 
-            if (config.tunnels && Array.isArray(config.tunnels)) {
-                currentTunnels = config.tunnels;
-            } else {
-                currentTunnels = [];
+            // Not read: the list keeps what it shows (and adds nothing until
+            // the core's list is known), so no save drops the core's tunnels.
+            // Nor when the profile it belongs to is not known: a save of it
+            // could not be checked against the profile running then.
+            if (Array.isArray(confirmedTunnels) && runtimeReady === true && Number.isSafeInteger(readyBefore)
+                && readyBefore === readyAfter && runningProfile !== null && refresh === settingsRefreshSequence) {
+                if (tunnelApi.setTunnels(confirmedTunnels, tunnelMark, runningProfile)) currentTunnels = confirmedTunnels;
             }
-            tunnelApi.setTunnels(currentTunnels);
         } catch (err) {
             settingsLogger.error('Failed to load core config into settings', err);
         }
     };
+
+    let settingsReconcileAfterUnlock = false;
+    appStore.subscribe('isNetworkUpdating', (/** @type {boolean} */ busy) => {
+        if (!busy && settingsReconcileAfterUnlock) {
+            settingsReconcileAfterUnlock = false;
+            void loadSettingsFromCore();
+        }
+    });
+    Bus.on(Events.CONFIG_UPDATED, (/** @type {any} */ data) => {
+        if (data?.reloaded !== true) return;
+        portUnconfirmed = null;
+        if (appStore.get('isNetworkUpdating')) settingsReconcileAfterUnlock = true;
+        else void loadSettingsFromCore();
+    });
 
     // ---- Open config folder ----
     openConfigFolderBtn?.addEventListener('click', async () => {
@@ -2609,6 +4076,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     };
     /** Point the API and traffic stream at the core an update started. @param {any} coreResult */
     const pointAtNewCore = (coreResult) => {
+        noteCoreReplaced();
         if (coreResult?.port) {
             setBaseUrl(`http://127.0.0.1:${coreResult.port}`);
             setWsBaseUrl(`ws://127.0.0.1:${coreResult.port}`);

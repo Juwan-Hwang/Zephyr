@@ -35,11 +35,14 @@ if (typeof Element.prototype.replaceChildren !== 'function') {
 }
 
 import {
+  getCurrentWindow,
   invoke,
   listen,
   setBaseUrl,
   setSecret,
   setCoreReachable,
+  noteCoreReplaced,
+  setLatencyTestUrl,
 } from './api.js';
 import {
   setBaseUrl as setWsBaseUrl,
@@ -51,8 +54,13 @@ import {
   applyTranslations,
 } from './i18n.js';
 import { initChart, updateTrafficData, cleanupChart } from './modules/traffic-chart.js';
-import { initConnectionsPage } from './modules/connections.js';
+import { initConnectionsPage, destroyConnectionsPage } from './modules/connections.js';
 import { initBackendEventListeners, cleanupBackendEventListeners } from './modules/backend-events.js';
+import {
+  waitForStartupRebuild,
+  shouldSkipStartupRebuild,
+  shouldSkipStartupAutoApply,
+} from './modules/startup-rebuild.js';
 import { apiLogger } from './utils/logger.js';
 import { forwardToBackend } from './utils/frontend-log.js';
 import { registerCleanup, runCleanup } from './utils/cleanup-registry.js';
@@ -65,14 +73,16 @@ import { initSettings, initUwpExemption } from './ui/settings.js';
 import { autoApplyIfNeeded } from './ui/network-optim.js';
 import { initNavigation, switchPage, navigateTo } from './ui/navigation.js';
 import { initNavTooltips } from './ui/nav-tooltip.js';
+import { initSidebar } from './ui/sidebar.js';
 import { initProxyControls, syncCoreConfig, refreshProxies } from './ui/proxies.js';
 import { initPlugins } from './ui/plugins.js';
 import { initModeSelector } from './ui/modes.js';
 import { initConsoleHome, activateConsole, deactivateConsole } from './ui/console-home.js';
 import { initTunToggle } from './ui/tun.js';
 import { initDnsRewriteToggle } from './ui/dns.js';
-import { initNodeWheel } from './ui/node-wheel.js';
+import { initHomeNodePicker, switchNodeFromHome } from './ui/home-node-picker.js';
 import { initHomeStats } from './ui/home-stats.js';
+import { initHomeProfile } from './ui/home-profile.js';
 import { initHeaderFit } from './ui/header-fit.js';
 import { initTablistKeys } from './ui/tablist-keys.js';
 import {
@@ -215,8 +225,7 @@ const TUN_START_FAILED_MARKER = 'tun_start_failed';
  * A failed root TUN start (macOS) must not leave the app with no core. The
  * backend marks that failure with TUN_START_FAILED_MARKER; any other error is
  * rethrown untouched, so it never changes the saved TUN preference. TUN off is
- * recorded (the backend may already have done so; the session takes the
- * non-TUN path even if the write fails) and the start is retried once. If the
+ * recorded (the backend may already have done so) before the start is retried once. If the
  * retry fails too, it was not a TUN problem: the preference read before the
  * first start (true or unset) is put back and the original error is thrown.
  * @param {any} settings settings read before the first start
@@ -227,9 +236,18 @@ async function retryStartWithoutTun(settings, startArgs, startErr) {
   if (typeof startErr !== 'string' || !startErr.startsWith(TUN_START_FAILED_MARKER)) {
     throw startErr;
   }
-  await invoke(COMMANDS.RECORD_TUN_ENABLED, { enable: false, alreadyApplied: true }).catch((e) => {
+  try {
+    const expectedInstance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION);
+    if (!Number.isSafeInteger(expectedInstance)) throw new Error('Core identity unavailable');
+    await invoke(COMMANDS.RECORD_TUN_ENABLED, { enable: false, alreadyApplied: true, expectedInstance });
+  } catch (e) {
     apiLogger.warn('[Zephyr] saving TUN off before the retry failed', e);
-  });
+    // Only this native acknowledgement proves the session preference is off
+    // despite a persistence failure; unknown identity/state must still stop.
+    if (!/^(?:Error: )?TUN_RECORD_APPLIED:/.test(String(e))) {
+      throw new Error(`Could not prepare a start without TUN: ${String(e)}`);
+    }
+  }
   apiLogger.warn('[Zephyr] TUN start failed; retrying without TUN', startErr);
   let coreResult;
   try {
@@ -261,6 +279,76 @@ async function retryStartWithoutTun(settings, startArgs, startErr) {
 
 /** Raw error of the last failed start_core, shown on the in-app error card. */
 let lastCoreStartError = '';
+let startupRebuildPending = false;
+let startupRebuildUnconfirmed = false;
+/** True when this frontend instance reattached to an already-running core (e.g. lightweight-mode reopen or WebView2 crash recovery). */
+let windowReattached = false;
+
+/**
+ * Run the combined Prism + overrides startup rebuild (bounded by the UI wait
+ * deadline) unless the running core already has a confirmed combined build.
+ * @param {any} coreResult
+ */
+async function runStartupPrismRebuild(coreResult) {
+  startupRebuildPending = false;
+  startupRebuildUnconfirmed = false;
+  if (shouldSkipStartupRebuild(coreResult)) {
+    apiLogger.info('[Zephyr] core and Prism rules already active — skipping redundant startup rebuild');
+    return;
+  }
+
+  const tPrism = performance.now();
+  startupRebuildPending = true;
+  const rebuilding = prism.rebuildWithOverrides().then((applyResult) => {
+    handleStartupRebuildResult(applyResult, (performance.now() - tPrism).toFixed(0));
+  }).catch((err) => {
+    // A lost command reply does not prove that the native reload failed.
+    if (!/^(?:Error: )?BASE_RUNTIME_CONFIRMED:/.test(String(err))) startupRebuildUnconfirmed = true;
+    apiLogger.warn('[Zephyr] startup rebuild failed (non-fatal, rules page may be empty):', err);
+    showNotification(String(err?.message ?? err), 'warning');
+  }).finally(() => {
+    startupRebuildPending = false;
+  });
+
+  if (!await waitForStartupRebuild(rebuilding)) {
+    startupRebuildUnconfirmed = startupRebuildPending;
+    apiLogger.warn('[Zephyr] startup rebuild is still pending; controls will initialize with runtime recovery unconfirmed');
+  }
+}
+
+/**
+ * Record and log the outcome of `prism.rebuildWithOverrides()` during startup.
+ * @param {any} applyResult
+ * @param {string} elapsed
+ */
+function handleStartupRebuildResult(applyResult, elapsed) {
+  if (applyResult?.skipped) {
+    // A backend that cannot rebuild must not replay patches on top of
+    // a previously compiled runtime file.
+    apiLogger.info(`[Zephyr] startup rebuild skipped: +${elapsed}ms`);
+    return;
+  }
+  const confirmed = (applyResult?.status?.hot_reload_success ?? applyResult?.hot_reload_success) === true;
+  if (!confirmed) {
+    if ((applyResult?.status?.hot_reload_uncertain ?? applyResult?.hot_reload_uncertain) === true) {
+      startupRebuildUnconfirmed = true;
+    }
+    apiLogger.warn(`[Zephyr] startup rebuild or runtime recovery was not confirmed: +${elapsed}ms`);
+    return;
+  }
+  startupRebuildUnconfirmed = false;
+  const stats = applyResult?.stats;
+  const annotationCount = applyResult?.rule_annotations?.length ?? 0;
+  apiLogger.info(
+    `[Zephyr] startup rebuild: +${elapsed}ms | patches=${stats?.succeeded ?? '?'}/${stats?.total_patches ?? '?'} | annotations=${annotationCount}`
+  );
+  if (annotationCount === 0 && (stats?.total_patches ?? 0) > 0) {
+    apiLogger.warn(
+      '[Zephyr] startup rebuild succeeded but produced 0 rule annotations.',
+      'Check that .prism.yaml files use $prepend/$append DSL syntax.',
+    );
+  }
+}
 
 /**
  * Start the mihomo core, apply early UI settings, and configure API endpoints.
@@ -275,6 +363,8 @@ async function startCoreAndConfigure() {
     const tGetSettings = performance.now();
     const settings = await invoke(COMMANDS.GET_SETTINGS);
     apiLogger.info(`[Zephyr] get_settings: +${(performance.now() - tGetSettings).toFixed(0)}ms`);
+    // The latency test asks for the address chosen in Settings > Proxy.
+    setLatencyTestUrl(settings.latency_test_url);
 
     // Apply saved UI scale early (before UI renders)
     if (settings.ui_scale && settings.ui_scale > 0 && settings.ui_scale !== 1) {
@@ -285,11 +375,11 @@ async function startCoreAndConfigure() {
     // This prevents the flash of the minimal home page when console mode is enabled.
     const homePageMode = settings.home_page_mode || 'minimal';
     appStore.set('homePageMode', homePageMode);
-    if (homePageMode === 'console') {
+    if (homePageMode === 'console' && document.querySelector('[data-page="home"]:not(.hidden)')) {
       // Use switchPage() to toggle page + glow visibility consistently
       switchPage('console');
       // Initialize console DOM early so content exists before rendering.
-      // activateConsole() is called later in step 8b after the core is started.
+      // Navigation activates the visible page after its controls are ready.
       try { initConsoleHome(); } catch (err) { apiLogger.warn('Early console init failed', err); }
     }
 
@@ -331,35 +421,14 @@ async function startCoreAndConfigure() {
     setWsSecret(secret || '');
     setCoreReachable(true);
 
-    // 5b. Initialize Prism engine — compile patches and populate rule annotations.
-    const tPrism = performance.now();
-    prism.apply().then((applyResult) => {
-        const elapsed = (performance.now() - tPrism).toFixed(0);
-        const stats = applyResult?.stats;
-        const annotationCount = applyResult?.rule_annotations?.length ?? 0;
-        apiLogger.info(
-            `[Zephyr] prism.apply: +${elapsed}ms | patches=${stats?.succeeded ?? '?'}/${stats?.total ?? '?'} | annotations=${annotationCount}`
-        );
-        if (annotationCount === 0 && (stats?.total ?? 0) > 0) {
-            apiLogger.warn(
-                '[Zephyr] prism.apply succeeded but produced 0 rule annotations.',
-                'Check that .prism.yaml files use $prepend/$append DSL syntax.',
-            );
-        }
-    }).catch((err) => {
-        apiLogger.warn('[Zephyr] prism.apply failed (non-fatal, rules page may be empty):', err);
-    });
+    windowReattached = shouldSkipStartupAutoApply(coreResult);
 
-    // 5c. Apply all enabled overrides (JS + Prism YAML).
-    invoke(COMMANDS.OVERRIDE.APPLY_ALL).then((logs) => {
-        const successCount = logs?.filter((/** @type {{success: boolean}} */ l) => l.success).length ?? 0;
-        const failCount = logs?.filter((/** @type {{success: boolean}} */ l) => !l.success).length ?? 0;
-        if (logs && logs.length > 0) {
-            apiLogger.info(`[Zephyr] override_apply_all: ${successCount} succeeded, ${failCount} failed (${logs.length} total)`);
-        }
-    }).catch((err) => {
-        apiLogger.warn('[Zephyr] override_apply_all failed (non-fatal):', err);
-    });
+    // Prefer finishing the combined reload before DNS startup on cold boot.
+    // When reattaching a recreated window to an already-running core whose
+    // combined Prism + overrides build is already live, skip the redundant
+    // 5s rebuild & Mihomo hot-reload so the UI opens immediately.
+    await runStartupPrismRebuild(coreResult);
+
   } catch (err) {
     const message = err?.toString?.() || 'Core start failed';
     apiLogger.error('Failed to start core', err);
@@ -402,6 +471,8 @@ async function hasCoreUpdate() {
 async function hasClientUpdate() {
   try {
     if (await invoke(COMMANDS.GET_PORTABLE_MODE)) return false;
+    // Flatpak updates a Flatpak build; it never looks for its own (#1449).
+    if (await invoke(COMMANDS.GET_FLATPAK_MODE)) return false;
     const [info, currentVersion] = await Promise.all([
       invoke(COMMANDS.GET_LATEST_CLIENT_VERSION),
       invoke(COMMANDS.GET_APP_VERSION),
@@ -474,6 +545,10 @@ await import('./demo/mock-api.js');
   await _backendListenersReady;
   registerCleanup(cleanupBackendEventListeners);
 
+  // Restore the sidebar's expanded/collapsed state before the window is
+  // shown, so it does not jump open once the core has started.
+  registerCleanup(initSidebar());
+
   apiLogger.info(`[Zephyr] initApp started at ${new Date().toLocaleTimeString()}`);
 
   // 0a. Reset transient locks that may have been persisted to localStorage
@@ -501,8 +576,12 @@ await import('./demo/mock-api.js');
   // 3. Initialize window controls
   initWindowControls();
 
-  // 4. Show window (unless silent start is enabled)
+  // 4. Show window (unless silent start is enabled or window was already surfaced by backend recreation)
   setTimeout(async () => {
+    const alreadyVisible = await getCurrentWindow().isVisible().catch(() => false);
+    if (alreadyVisible) {
+      return;
+    }
     let silentStart = false;
     try {
       const settings = await invoke(COMMANDS.GET_SETTINGS);
@@ -512,7 +591,7 @@ await import('./demo/mock-api.js');
     }
     if (!silentStart) {
       try {
-        await invoke(COMMANDS.SHOW_MAIN_WINDOW);
+        await invoke(COMMANDS.SHOW_MAIN_WINDOW, { fromStartup: true });
       } catch (e) {
         apiLogger.warn('Failed to show window', e);
       }
@@ -520,6 +599,33 @@ await import('./demo/mock-api.js');
       apiLogger.info('[Zephyr] silent_start enabled — staying hidden in tray');
     }
   }, 50);
+
+  // Navigation is usable while configuration recovery is still pending.
+  // Page callbacks wait until their controls and core dependencies are ready.
+  let coreUiReady = false;
+  const navigationCallbacks = {
+    onProxies: () => { void refreshProxies(); },
+    onAdvanced: () => { import('./ui/advanced.js').then(m => m.renderAdvancedSettings?.()).catch(() => {}); },
+    onHome: () => { refreshSysProxyStatus().catch(() => {}); },
+    onConsole: () => { activateConsole(); refreshSysProxyStatus().catch(() => {}); },
+    onLeaveConsole: () => { deactivateConsole(); },
+    onRuleLibrary: () => { import('./ui/rule-library.js').then(m => m.initRuleLibraryPage()).catch(() => {}); },
+    onConnections: () => { initConnectionsPage(); },
+    // Drops polls and responses still in flight for the page being left.
+    onLeaveConnections: () => { destroyConnectionsPage(); },
+    onLogs: () => { import('./ui/logs.js').then(m => m.initLogsPage()).catch(() => {}); },
+    onLeaveLogs: () => { import('./ui/logs.js').then(m => m.destroyLogsPage()).catch(() => {}); },
+    onLeaveProxies: () => {
+        import('./ui/observed-group.js').then(m => m.stopObservedGroupWatcher()).catch(() => {});
+        import('./ui/proxies.js').then(m => { if (m.stopProviderPoll) m.stopProviderPoll(); }).catch(() => {});
+    },
+  };
+  initNavigation(Object.fromEntries(Object.entries(navigationCallbacks).map(([key, callback]) =>
+    [key, () => {
+      if (coreUiReady || key === 'onLogs' || key === 'onLeaveLogs') callback();
+      else if (key === 'onConsole') initConsoleHome();
+    }])));
+  registerCleanup(initNavTooltips());
 
   // 5. Start core and configure endpoints
   // A failed start shows an error card with Retry instead of a native alert;
@@ -532,39 +638,38 @@ await import('./demo/mock-api.js');
   // 6. Initialize all UI modules
   const tUI = performance.now();
 
-  initNavigation({
-    onProxies: () => { void refreshProxies(); },
-    onAdvanced: () => { import('./ui/advanced.js').then(m => m.renderAdvancedSettings?.()).catch(() => {}); },
-    onHome: () => { refreshSysProxyStatus().catch(() => {}); },
-    onConsole: () => { activateConsole(); refreshSysProxyStatus().catch(() => {}); },
-    onLeaveConsole: () => { deactivateConsole(); },
-    onRuleLibrary: () => { import('./ui/rule-library.js').then(m => m.initRuleLibraryPage()).catch(() => {}); },
-    onConnections: () => { initConnectionsPage(); },
-    onLogs: () => { import('./ui/logs.js').then(m => m.initLogsPage()).catch(() => {}); },
-    onLeaveLogs: () => { import('./ui/logs.js').then(m => m.destroyLogsPage()).catch(() => {}); },
-    onLeaveProxies: () => {
-        import('./ui/observed-group.js').then(m => m.stopObservedGroupWatcher()).catch(() => {});
-        import('./ui/proxies.js').then(m => { if (m.stopProviderPoll) m.stopProviderPoll(); }).catch(() => {});
-    },
-  });
-  registerCleanup(initNavTooltips());
   initNoSubscriptionState();
   initChart();
   initTrayEventListeners().catch((err) => apiLogger.warn('[Zephyr] tray listener init failed', err));
   await initProxyToggle();
-  void initDnsRewriteToggle();
+  // The DNS toggle keeps its own readiness state and serial write queue.
+  // Navigation, Home handlers and the heartbeat need not wait for its read.
+  void initDnsRewriteToggle().catch((err) => apiLogger.warn('DNS controls could not initialize', err));
+  // Its handlers register synchronously, before the queued startup read can
+  // continue. A late confirmed rebuild emits the normal recovery event.
+  if (startupRebuildUnconfirmed) Bus.emit(Events.CONFIG_UPDATED, { reloaded: false, restoreRuntime: true });
   initModeSelector();
   initTunToggle();
   initProxyControls();
   initPlugins();
   await initSettings();
   initUwpExemption();
-  autoApplyIfNeeded().catch(() => {}); // Non-blocking: avoid freezing UI on admin password prompt
-  initNodeWheel();
-  registerCleanup(initHomeStats());
+  // Intentionally skip OS-level network optimization auto-apply when a window
+  // reattaches to an already-running core (lightweight reopen / crash recovery):
+  // re-running it on every tray reopen would re-prompt the macOS admin password
+  // dialog and re-spawn redundant Windows `netsh` subprocesses.
+  if (!windowReattached) {
+    autoApplyIfNeeded().catch(() => {}); // Non-blocking: avoid freezing UI on admin password prompt
+  }
+  initHomeNodePicker();
+  registerCleanup(initHomeProfile());
+  registerCleanup(initHomeStats({ switchNode: switchNodeFromHome, openConnections: () => navigateTo('connections') }));
   registerCleanup(initHeaderFit());
   registerCleanup(initTablistKeys());
   initShortcutSettings();
+  coreUiReady = true;
+  const visiblePage = document.querySelector('[data-page]:not(.hidden)')?.getAttribute('data-page');
+  if (visiblePage && visiblePage !== 'logs') navigateTo(visiblePage, { reenter: true });
 
   // 6b. Initialize reactive bindings (Bus -> store -> DOM)
   initReactiveBindings();
@@ -644,24 +749,7 @@ await import('./demo/mock-api.js');
   // recovery (say after an administrator relaunch) must still run.
   startUnifiedSync();
 
-  // 8b. Activate console home page (if enabled and still visible)
-  try {
-    if (appStore.get('homePageMode') === 'console') {
-      const consolePage = document.querySelector('[data-page="console"]');
-      const isConsoleVisible = consolePage && !consolePage.classList.contains('hidden');
-      // Only activate if the console page is still visible - the user may
-      // have navigated to another page during the async startup steps.
-      // activateConsole() calls initConsoleHome() internally and renders
-      // the failure UI if initialization throws.
-      if (isConsoleVisible) {
-        activateConsole();
-      }
-    }
-  } catch (err) {
-    apiLogger.warn('Failed to init console home', err);
-  }
-
-  // 8c. Auto-check for updates on startup if enabled
+  // 8b. Auto-check for updates on startup if enabled
   scheduleAutoUpdateCheck();
 
   // 9. Traffic WebSocket
@@ -696,6 +784,7 @@ await import('./demo/mock-api.js');
   registerCleanup(() => Bus.off(Events.CORE_RESTARTED, countRestart));
   listen('core-restarted-after-resume', async (/** @type {any} */ event) => {
     const r = event?.payload;
+    noteCoreReplaced();
     if (r?.port) {
       setBaseUrl(`http://127.0.0.1:${r.port}`);
       setWsBaseUrl(`ws://127.0.0.1:${r.port}`);

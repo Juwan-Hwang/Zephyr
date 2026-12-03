@@ -11,6 +11,7 @@ import { COMMANDS } from '@zephyr/shared';
 import { appStore } from './state.js';
 import { registerCleanup } from '../utils/cleanup-registry.js';
 import { uiLogger } from '../utils/logger.js';
+import { initResizeCorners } from './window-resize-corners.js';
 
 /** How long the page stays marked busy after the network lock is released. */
 export const PAGE_IDLE_GRACE_MS = 600;
@@ -20,6 +21,7 @@ export const PAGE_IDLE_GRACE_MS = 600;
  * - Close button: closes the application window
  * - Core loading icon: falls back to app-icon.png on error
  * - App title lockup: falls back to app-icon.png on error
+ * - Window corners: resize hot zones (not on macOS, hidden when maximized)
  */
 export function initWindowControls() {
     const closeBtn = document.getElementById('close-btn');
@@ -64,6 +66,9 @@ export function initWindowControls() {
     sendBusy(!!appStore.get('isNetworkUpdating'));
     registerCleanup(/** @type {() => void} */ (appStore.subscribe('isNetworkUpdating', (/** @type {unknown} */ v) => reportBusy(!!v))));
     registerCleanup(() => { if (idleTimer !== null) clearTimeout(idleTimer); });
+
+    // Corner resize hot zones for the undecorated window (#2439).
+    registerCleanup(initResizeCorners());
 
     const coreLoadingIcon = document.getElementById('core-loading-icon');
     if (coreLoadingIcon) {

@@ -4,7 +4,7 @@
  * Extracted from ui.js for modularity.
  */
 
-import { patchConfig, closeAllConnections, invoke, restartCore, setSecret, getConfig, getCurrentWindow } from '../api.js';
+import { closeAllConnections, invoke, restartCore, setSecret, getConfig, getCurrentWindow, whileCoreReplaced, coreReplacements, coreReplacementInProgress } from '../api.js';
 import { tunLogger } from '../utils/logger.js';
 import { setWsSecret } from '../websocket.js';
 import { showNotification, showConfirmModal } from './notifications.js';
@@ -14,6 +14,15 @@ import { COMMANDS } from '@zephyr/shared';
 import { postRestartRecovery, restartedProfile } from './lifecycle.js';
 import { currentProfile } from './active-profile.js';
 import { renderTunStatus } from './tun-status.js';
+import { Bus, Events } from './events.js';
+
+/**
+ * The backend's answer when the user stopped the core before a root restart
+ * ran (`core_process::CORE_STOPPED_BEFORE_START`).
+ */
+const CORE_STOPPED_BEFORE_START = 'core was stopped by the user before the start ran';
+/** The backend's answer when the user stopped the core during the root restart (`CORE_STOPPED_MEANWHILE`). */
+const CORE_STOPPED_MEANWHILE = 'core was stopped by the user meanwhile';
 
 // Records the TUN preference only, for callers that
 // have already applied TUN to the running core themselves — `patch_settings`
@@ -21,11 +30,28 @@ import { renderTunStatus } from './tun-status.js';
 // command exists to serve.
 const RECORD_TUN_ENABLED = COMMANDS.RECORD_TUN_ENABLED;
 
+/** Read TUN with the native identity that must still own its preference write. */
+async function readTunObservation() {
+    const instance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION);
+    const config = await getConfig();
+    const after = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION);
+    if (!Number.isSafeInteger(instance) || instance !== after) throw new Error('TUN_RECORD_RETIRED: the observed core was replaced');
+    return { config, instance };
+}
+
+/** @param {boolean} enable @param {(instance: number) => void} [onInstance] */
+async function recordCurrentTun(enable, onInstance) {
+    const expectedInstance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION);
+    if (!Number.isSafeInteger(expectedInstance)) throw new Error('TUN_RECORD_RETIRED: core identity unavailable');
+    onInstance?.(expectedInstance);
+    await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true, expectedInstance });
+}
+
 /** Re-syncs every mirrored TUN switch from the home toggle (see `mirrorTunToggle`). */
 /** @type {Set<() => void>} */
 const mirrorSyncs = new Set();
 
-function syncTunMirrors() {
+export function syncTunMirrors() {
     for (const sync of mirrorSyncs) sync();
 }
 
@@ -52,11 +78,13 @@ export function mirrorTunToggle(toggle) {
     const home = () => /** @type {HTMLInputElement|null} */ (document.getElementById('tun-proxy-toggle'));
     const sync = () => {
         toggle.checked = !!appStore.get('isTunEnabled');
+        toggle.indeterminate = home()?.indeterminate === true;
+        toggle.dispatchEvent(new Event('tun-state-synced'));
     };
     const unsubs = [
         // A store change carries the new state (tray, Restore Defaults) even
         // before the home toggle has caught up.
-        appStore.subscribe('isTunEnabled', (/** @type {boolean} */ on) => { toggle.checked = !!on; }),
+        appStore.subscribe('isTunEnabled', sync),
         // No second click while a switch is in flight; re-read when it settles.
         appStore.subscribe('isNetworkUpdating', (/** @type {boolean} */ busy) => {
             toggle.disabled = !!busy;
@@ -210,8 +238,27 @@ export function initTunToggle() {
         }
 
         const enable = toggle.checked;
+        const wasUnknown = toggle.dataset.tunUnknown === '1';
+        const priorValue = Boolean(appStore.get('isTunEnabled'));
         /** @type {Record<string, string>} */
         const t = /** @type {Record<string, string>} */ (/** @type {any} */ (translations)[currentLang]);
+        if (toggle.dataset.tunUnconfirmedInstance !== undefined) {
+            toggle.checked = priorValue;
+            toggle.indeterminate = true;
+            showNotification(`${t.unknown || 'Unknown'}\n${t.requireRestart || 'Restart the core, then retry.'}`, 'warning');
+            syncTunMirrors();
+            return;
+        }
+        const showUnknown = () => {
+            toggle.checked = Boolean(appStore.get('isTunEnabled'));
+            toggle.indeterminate = true;
+            toggle.dataset.tunUnknown = '1';
+            if (statusText) {
+                statusText.textContent = t.unknown || 'Unknown';
+                statusText.dataset.i18n = 'unknown';
+                statusText.classList.remove('text-accent');
+            }
+        };
         const isMac = navigator.platform.toLowerCase().includes('mac');
         appStore.set('isNetworkUpdating', true);
 
@@ -229,21 +276,41 @@ export function initTunToggle() {
         // keeps the committed state and suppresses the success notice rather than
         // claiming the whole operation worked.
         let committedWithLaterFailure = false;
+        let tunWriteAcknowledged = false;
+        let tunRuntimeUnconfirmed = false;
+        /** @type {number|null} */
+        let tunWriteGeneration = null;
+        /** @type {number|null} */
+        let tunWriteInstance = null;
+        const currentTunWrite = () => tunWriteGeneration === null
+            || (tunWriteGeneration === coreReplacements() && !coreReplacementInProgress());
 
         try {
             // On macOS, handle TUN mode with root privileges
             if (isMac) {
                 if (enable) {
                     try {
-                        const result = await invoke(COMMANDS.RESTART_AS_ROOT, { enableTun: true });
+                        // The root core replaces the running one: switches
+                        // made for the core before it are not sent to it.
+                        const result = await whileCoreReplaced(
+                            () => invoke(COMMANDS.RESTART_AS_ROOT, { enableTun: true }));
                         if (result) {
                             setSecret(result);
                             setWsSecret(result);
                         }
+                        // This privileged replacement bypasses restartCore's
+                        // event. Restore runtime overlays using the new secret.
+                        Bus.emit(Events.CORE_RESTARTED);
                     } catch (authErr) {
-                        tunLogger.error('authErr', authErr);
+                        // A stop of the user's during the restart is no failure.
+                        if (authErr !== CORE_STOPPED_BEFORE_START && authErr !== CORE_STOPPED_MEANWHILE) {
+                            tunLogger.error('authErr', authErr);
+                        }
                         if (authErr === 'canceled') {
                             showNotification(t.tunAuthCanceled || 'Authorization canceled', 'error');
+                        } else if (authErr === CORE_STOPPED_BEFORE_START || authErr === CORE_STOPPED_MEANWHILE) {
+                            // The user stopped the core while this restart
+                            // waited: nothing was started, nothing failed.
                         } else if (typeof authErr === 'string' && authErr.startsWith('root_start_failed')) {
                             // The backend prefixes the marker and appends the
                             // detail, so this must be a prefix match: the script
@@ -254,8 +321,11 @@ export function initTunToggle() {
                         } else {
                             showNotification(t.tunAuthFailed || 'Authorization failed', 'error');
                         }
-                        toggle.checked = false;
-                        renderTunStatus(statusText, false);
+                        if (wasUnknown) showUnknown();
+                        else {
+                            toggle.checked = false;
+                            renderTunStatus(statusText, false);
+                        }
                         return;
                     }
                     // Recording the preference is a separate step from the
@@ -267,9 +337,13 @@ export function initTunToggle() {
                     // the stale flag would send the next start down the non-TUN
                     // path — which re-prompts for administrator rights to kill the
                     // core this very toggle just started.
+                    tunWriteGeneration = coreReplacements();
                     try {
-                        await invoke(RECORD_TUN_ENABLED, { enable: true, alreadyApplied: true });
+                        await recordCurrentTun(true, (instance) => { tunWriteInstance = instance; });
                     } catch (recordErr) {
+                        tunRuntimeUnconfirmed = String(recordErr).includes('TUN_UPDATE_UNCONFIRMED');
+                        if (tunRuntimeUnconfirmed) throw recordErr;
+                        if (/TUN_RECORD_RETIRED|TUN_RECORD_UNCONFIRMED/.test(String(recordErr))) throw recordErr;
                         tunLogger.error('failed to record tun_enabled after root restart', recordErr);
                         committedWithLaterFailure = true;
                         showNotification(
@@ -328,13 +402,33 @@ export function initTunToggle() {
                     }
                 }
             } else {
-                // Non-macOS: use API to update config
-                await patchConfig({ tun: { enable } });
+                // Share the native config lock with full DNS overlay reloads.
+                tunWriteGeneration = coreReplacements();
+                const instance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => {
+                    throw new Error('TUN_RECORD_UNCONFIRMED: core identity unavailable');
+                });
+                if (!Number.isSafeInteger(instance)) throw new Error('TUN_RECORD_UNCONFIRMED: core identity unavailable');
+                tunWriteInstance = instance;
+                if (!currentTunWrite()) {
+                    if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
+                    return;
+                }
+                await invoke(COMMANDS.APPLY_RUNTIME_TUN, { enable, expectedInstance: tunWriteInstance });
+                tunWriteAcknowledged = true;
 
-                const _coreConfig = await invoke(COMMANDS.READ_CONFIG).catch(() => null);
-                const config = await getConfig();
+                const observation = await readTunObservation().catch((error) => {
+                    if (String(error).includes('TUN_RECORD_RETIRED')) throw error;
+                    throw new Error('TUN_UPDATE_UNCONFIRMED: the applied state could not be read');
+                });
+                if (!currentTunWrite()) {
+                    if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
+                    return;
+                }
                 /** @type {{tun?: {enable?: boolean}}} */
-                const typedConfig = /** @type {{tun?: {enable?: boolean}}} */ (config);
+                const typedConfig = /** @type {{tun?: {enable?: boolean}}} */ (observation.config);
+                if (typeof typedConfig?.tun?.enable !== 'boolean') {
+                    throw new Error('TUN_UPDATE_UNCONFIRMED: the applied state could not be read');
+                }
                 if (typedConfig?.tun?.enable !== enable) {
                     throw new Error(t.tunRejected || "Core rejected TUN mode change");
                 }
@@ -350,8 +444,11 @@ export function initTunToggle() {
                 // the toggle would make it disagree with the running core. Same
                 // handling as the macOS branch.
                 try {
-                    await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true });
+                    await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true, expectedInstance: observation.instance });
                 } catch (recordErr) {
+                    tunRuntimeUnconfirmed = String(recordErr).includes('TUN_UPDATE_UNCONFIRMED');
+                    if (tunRuntimeUnconfirmed) throw recordErr;
+                    if (/TUN_RECORD_RETIRED|TUN_RECORD_UNCONFIRMED/.test(String(recordErr))) throw recordErr;
                     tunLogger.error('failed to record tun_enabled after core confirmed TUN', recordErr);
                     committedWithLaterFailure = true;
                     showNotification(
@@ -361,6 +458,10 @@ export function initTunToggle() {
                 }
             }
 
+            if (!currentTunWrite()) {
+                    if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
+                    return;
+                }
             // Best-effort: TUN is committed by now, and the core may be down
             // after a committed disable whose restart failed. A rejection here
             // must not reach the outer catch, which would revert the toggle.
@@ -368,19 +469,132 @@ export function initTunToggle() {
                 tunLogger.warn('closeAllConnections failed after TUN change', e)
             );
 
+            if (!currentTunWrite()) {
+                    if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
+                    return;
+                }
             appStore.set('isTunEnabled', enable);
 
             if (!committedWithLaterFailure) {
                 showNotification(enable ? t.tunEnabled : t.tunDisabled, 'success');
             }
 
+            toggle.indeterminate = false;
+            delete toggle.dataset.tunUnknown;
             renderTunStatus(statusText, enable);
         } catch (err) {
             // The prompts below replace this error with their own message: keep it in the log.
             tunLogger.error(`TUN ${enable ? 'enable' : 'disable'} failed`, err);
-            toggle.checked = !enable;
-            appStore.set('isTunEnabled', !enable);
-            renderTunStatus(statusText, !enable);
+            const reason = String(err);
+            if (reason.includes('TUN_UPDATE_UNCONFIRMED') && (!tunWriteAcknowledged || tunRuntimeUnconfirmed)) {
+                // A failed restart can advance the renderer's generation while
+                // the original native process and its unanswered write survive.
+                toggle.dataset.tunUnconfirmedInstance = tunWriteInstance === null ? 'unknown' : String(tunWriteInstance);
+            }
+            if (!currentTunWrite()) {
+                if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
+                return;
+            }
+            if (reason.includes('TUN_RECORD_RETIRED')) {
+                if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
+                return;
+            }
+            if (reason.includes('TUN_RECORD_UNCONFIRMED')) {
+                showUnknown();
+                showNotification(t.unknown || 'Unknown', 'warning');
+                return;
+            }
+            if (reason.includes('TUN_UPDATE_POISONED')) {
+                if (wasUnknown) showUnknown();
+                else {
+                    toggle.checked = priorValue;
+                    toggle.indeterminate = false;
+                    renderTunStatus(statusText, priorValue);
+                }
+                showNotification(t.requireRestart || 'Restart the application, then retry.', 'warning');
+                return;
+            }
+            if (reason.includes('TUN_UPDATE_UNCONFIRMED')) {
+                if (!tunWriteAcknowledged || tunRuntimeUnconfirmed) {
+                    // A timed-out PATCH can land after a subsequent GET. Only
+                    // a confirmed replacement ends this uncertain write.
+                    toggle.dataset.tunUnconfirmedInstance = tunWriteInstance === null ? 'unknown' : String(tunWriteInstance);
+                    showUnknown();
+                    showNotification(`${t.unknown || 'Unknown'}\n${t.requireRestart || 'Restart the core, then retry.'}`, 'warning');
+                    return;
+                }
+                // A write may have landed on the previous core. Display the
+                // current core's observation, or unknown, without guessing.
+                if (coreReplacementInProgress()) { showUnknown(); return; }
+                const coreAtRead = coreReplacements();
+                const observation = await readTunObservation().catch(() => null);
+                const actual = /** @type {any} */ (observation?.config)?.tun?.enable;
+                if (coreReplacementInProgress() || coreReplacements() !== coreAtRead) {
+                    if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
+                    return;
+                }
+                toggle.indeterminate = typeof actual !== 'boolean';
+                if (typeof actual === 'boolean') {
+                    if (actual !== enable) {
+                        delete toggle.dataset.tunUnknown;
+                        toggle.checked = actual;
+                        toggle.indeterminate = false;
+                        appStore.set('isTunEnabled', actual);
+                        renderTunStatus(statusText, actual);
+                        showNotification(t.tunRejected || 'Core rejected TUN mode change', 'error');
+                        return;
+                    }
+                    try {
+                        await invoke(RECORD_TUN_ENABLED, { enable: actual, alreadyApplied: true, expectedInstance: observation?.instance });
+                    } catch (recordErr) {
+                        tunLogger.error('failed to record TUN after follow-up confirmation', recordErr);
+                        if (coreReplacementInProgress() || coreReplacements() !== coreAtRead) {
+                            if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
+                            return;
+                        }
+                        if (String(recordErr).includes('TUN_UPDATE_UNCONFIRMED')) {
+                            toggle.dataset.tunUnconfirmedInstance = tunWriteInstance === null ? 'unknown' : String(tunWriteInstance);
+                            showUnknown();
+                            showNotification(`${t.unknown || 'Unknown'}\n${t.requireRestart || 'Restart the core, then retry.'}`, 'warning');
+                            return;
+                        }
+                        if (/TUN_RECORD_RETIRED|TUN_RECORD_UNCONFIRMED/.test(String(recordErr))) {
+                            if (currentTunWrite()) showUnknown();
+                            return;
+                        }
+                        showNotification(actual ? t.tunPrefSaveFailed : t.tunPrefSaveFailedOff, 'warning');
+                    }
+                    if (coreReplacementInProgress() || coreReplacements() !== coreAtRead) {
+                        if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
+                        return;
+                    }
+                    delete toggle.dataset.tunUnknown;
+                    toggle.checked = actual;
+                    toggle.indeterminate = false;
+                    appStore.set('isTunEnabled', actual);
+                    renderTunStatus(statusText, actual);
+                } else {
+                    showUnknown();
+                    showNotification(t.unknown || 'Unknown', 'warning');
+                }
+                return;
+            }
+            if (reason.includes('TUN_UPDATE_BUSY')) {
+                if (wasUnknown) showUnknown();
+                else {
+                    toggle.checked = priorValue;
+                    toggle.indeterminate = false;
+                    renderTunStatus(statusText, priorValue);
+                }
+                showNotification(t.consoleSubUpdateBusy || 'Another network change is in progress. Try again shortly.', 'warning');
+                return;
+            }
+            if (wasUnknown) showUnknown();
+            else {
+                toggle.checked = !enable;
+                appStore.set('isTunEnabled', !enable);
+                renderTunStatus(statusText, !enable);
+            }
             // The prompts below keep the switch busy; show the rollback now.
             syncTunMirrors();
 
@@ -418,7 +632,7 @@ export function initTunToggle() {
                             //
                             // The restart regenerates `run_config.yaml` from the
                             // stored preference, and `prepare_runtime_config`
-                            // lets `tun_enabled` override whatever `patchConfig`
+                            // lets `tun_enabled` override whatever the live patch
                             // wrote. So with this write failed, restarting would
                             // set `tun.enable: false` and bring the core up
                             // without TUN — the restart would undo the change it
@@ -458,6 +672,8 @@ export function initTunToggle() {
 
                             appStore.set('isTunEnabled', true);
                             toggle.checked = true;
+                            toggle.indeterminate = false;
+                            delete toggle.dataset.tunUnknown;
                             renderTunStatus(statusText, true);
                             showNotification(t.tunEnabled, 'success');
                             return;
@@ -467,14 +683,17 @@ export function initTunToggle() {
                             // preference as off rather than leaving it at the
                             // value written before the attempt.
                             //
-                            // Its own `try`, because a failure here would skip the
-                            // fallback restart below: STOP_CORE already ran, so
-                            // the core would simply stay stopped and the user
-                            // would see no error for it.
                             try {
-                                await invoke(RECORD_TUN_ENABLED, { enable: false, alreadyApplied: true });
+                                await recordCurrentTun(false);
                             } catch (recordErr) {
                                 tunLogger.error('failed to record tun_enabled=false after retry failure', recordErr);
+                                showNotification(t.tunPrefSaveFailedOff, 'warning');
+                                // Only the native applied marker proves the
+                                // in-memory preference is off despite a disk failure.
+                                if (!String(recordErr).includes('TUN_RECORD_APPLIED:')) {
+                                    showUnknown();
+                                    return;
+                                }
                             }
                             try {
                                 await restartOnCurrentProfile();
@@ -501,7 +720,6 @@ export function initTunToggle() {
             if (spinner) spinner.classList.add('hidden');
             syncTunMirrors();
             appStore.set('isNetworkUpdating', false);
-            invoke(COMMANDS.RELEASE_TUN_TOGGLE).catch(() => {});
         }
     };
 }

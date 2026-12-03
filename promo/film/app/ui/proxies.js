@@ -7,30 +7,46 @@
  */
 
 import { decideGroupMismatch } from './group-mismatch.js';
-import { switchProxy, switchProxyResult, testProxy, abortLatencyTests, closeAllConnections, getConfig, invoke, getLatencyTestSignal, resetLatencyTestController, restartCore, getProxies, getProxiesMerged, SPECIAL_PROXY_NAMES } from '../api.js';
+import { switchProxyResult, SWITCH_BUSY, testProxy, canProbeProxyName, abortLatencyTests, closeAllConnections, getConfig, invoke, getLatencyTestSignal, resetLatencyTestController, restartCore, getProxies, getProxiesMerged, SPECIAL_PROXY_NAMES, proxySwitchMark, proxySwitchedSince, isLatestSwitch, coreReplacements, clearProviderCache, providerGeneration } from '../api.js';
+import { noNetworkChangeSince, networkChangesBegun } from './network-change.js';
 import { proxyLogger } from '../utils/logger.js';
 import { getDelayColorClass } from '../utils/format.js';
 import { buildLatencyPriorityQueue } from '../utils/array.js';
 import { debounce } from '../utils/debounce.js';
 import { translations, currentLang, t, t as tFmt, getDirection } from '../i18n.js';
-import { showNotification } from './notifications.js';
+import { showNotification, showConfirmModal } from './notifications.js';
 import { SVG_ICONS } from './icons.js';
 import { setup3DEffect } from './3d-effect.js';
 import { createRovingTabindex, setItemTabStop } from '../utils/roving-tabindex.js';
 import { COMMANDS } from '@zephyr/shared';
-import { getConfigCached, getProxiesCached, getSettingsCached, invalidateProxiesCache } from './cache.js';
+import { getConfigCached, getProxiesCached, getSettingsCached, invalidateProxiesCache, proxiesCacheRevision } from './cache.js';
 import { appStore } from './state.js';
 import { smartScore, smartNextInterval, smartRank, smartConfig, failoverReport } from './prism.js';
 import { fetchProxyGroups as fetchProxyGroupsShared, isWritableGroupType, isGroup as hasGroupMembers, isNonProxyExit, isRealOutboundNode, providerMembersPending, providerPageState } from './proxy-groups.js';
 import { Bus, Events } from './events.js';
 import { saveProxySelection, savePrimaryGroupPreference } from './proxy-memory.js';
+import { knownSelectionRevision, knownSelectionChangedSince } from './known-selection.js';
 import { invalidateRunConfigCache } from './run-config-cache.js';
 import { queueSmartConfigWrite, syncSmartShown, readAutoTestEnabled } from './settings/auto-switch.js';
 import { postRestartRecovery, restartedProfile, withPageBusy } from './lifecycle.js';
 import { activeProfile, currentProfile } from './active-profile.js';
+import { readRunningProfile } from './running-profile.js';
 import { startObservedGroupWatcher, stopObservedGroupWatcher, resetObservedGroup } from './observed-group.js';
 import { renderTunStatus } from './tun-status.js';
+import { syncTunMirrors } from './tun.js';
 import { updateModeUI } from './modes.js';
+import { onSpeedTestChange, speedOf, reconcileSpeedResults, isSpeedTestRunning, isSpeedTestBusy, speedTestProgress, speedTestFraction, startSpeedTest, stopSpeedTest, sortBySpeed, readSpeedTestSettings, maxTrafficBytes } from './speed-test.js';
+
+/**
+ * The profile a node switch is filed under, read live when it is clicked
+ * and when it is answered (a cached read could still name the profile a
+ * switch replaced): a failed read is no profile, and then nothing is saved.
+ * @returns {Promise<string>}
+ */
+async function profileForSwitch() {
+    return (await readRunningProfile()) ?? '';
+}
+
 
 // Re-export switchPage for external consumers that import from this module
 
@@ -38,29 +54,37 @@ import { updateModeUI } from './modes.js';
  * Node switch failed: say what happened (title), that nothing changed, and the
  * core's reason when there is one, instead of a bare error string.
  * @param {unknown} [err]
+ * @param {boolean} [maybeApplied] the switch reached the core and went unanswered
+ * @param {() => boolean} [canWriteNode] whether reconciliation still owns the node label
+ * @returns {boolean} whether it re-reads the core's selection itself (an
+ *   unknown outcome), so the caller need not start another read
  */
-export function notifySwitchFailed(err) {
+export function notifySwitchFailed(err, maybeApplied = false, canWriteNode = undefined) {
     const tr = /** @type {any} */ (translations)[appStore.get('currentLang')] || translations.en;
     const title = tr.proxySwitchFailed || translations.en.proxySwitchFailed;
     const detail = err ? String(/** @type {any} */ (err)?.message ?? err).replace(/^Error:\s*/, '').trim() : '';
     // A transport failure (no HTTP status) may have reached the core anyway, so
     // don't claim the old node was kept; re-read the core's selection instead.
     const anyErr = /** @type {any} */ (err);
-    const unknownOutcome = err instanceof TypeError
+    const unknownOutcome = maybeApplied || err instanceof TypeError
         || (anyErr?.name === 'ApiError' && anyErr?.status == null);
     if (unknownOutcome) {
         showNotification(detail || title, 'error', title);
-        void syncCoreConfig()
+        // The core may run the new node: cached groups (the cards, the home
+        // list, failover) would still show the old one.
+        invalidateProxiesCache();
+        void syncCoreConfig(canWriteNode)
             .then(() => {
                 // The cards must follow the confirmed selection too, not just the node pill.
                 const page = document.querySelector('[data-page="proxies"]');
                 if (page && !page.classList.contains('hidden')) return renderProxies();
             })
             .catch((e) => proxyLogger.warn('Failed to resync after an unconfirmed switch', e));
-        return;
+        return true;
     }
     const kept = tr.proxySwitchKept || translations.en.proxySwitchKept;
     showNotification(detail ? `${kept}\n${detail}` : kept, 'error', title);
+    return false;
 }
 
 export { switchPage } from './navigation.js';
@@ -370,7 +394,7 @@ const queueLatencySort = debounce(() => {
 class SmartScoreBatcher {
     /** @param {number} maxConcurrency */
     constructor(maxConcurrency) {
-        /** @type {Array<{name: string, latencyMs: number, success: boolean}>} */
+        /** @type {Array<{name: string, latencyMs: number, success: boolean, revision: number}>} */
         this._queue = [];
         this._running = 0;
         this._max = maxConcurrency;
@@ -379,7 +403,7 @@ class SmartScoreBatcher {
     }
     /** @param {string} name @param {number} latencyMs @param {boolean} success */
     push(name, latencyMs, success) {
-        this._queue.push({ name, latencyMs, success });
+        this._queue.push({ name, latencyMs, success, revision: _diagnosticConfigRevision });
         this._flush();
     }
     _flush() {
@@ -387,7 +411,7 @@ class SmartScoreBatcher {
             const item = this._queue.shift();
             if (!item) break;
             this._running++;
-            void updateSmartScore(item.name, item.latencyMs, item.success).finally(() => {
+            void updateSmartScore(item.name, item.latencyMs, item.success, item.revision).finally(() => {
                 this._running--;
                 this._flush();
                 if (this._running === 0 && this._queue.length === 0) {
@@ -410,10 +434,13 @@ const _smartBatcher = new SmartScoreBatcher(2);
  *  @param {string} nodeName
  *  @param {number} latencyMs
  *  @param {boolean} success
+ *  @param {number} revision
  */
-async function updateSmartScore(nodeName, latencyMs, success) {
+async function updateSmartScore(nodeName, latencyMs, success, revision) {
     try {
+        if (revision !== _diagnosticConfigRevision) return;
         const score = await smartScore(nodeName, latencyMs, success);
+        if (revision !== _diagnosticConfigRevision) return;
         const rounded = Math.round(score);
         if (rounded === 0) return; // No meaningful score yet
 
@@ -437,6 +464,9 @@ async function updateSmartScore(nodeName, latencyMs, success) {
  * @param {HTMLElement} container
  */
 async function backfillSmartScores(container) {
+    const revision = _renderGeneration;
+    const providers = providerGeneration();
+    const current = () => container.isConnected && revision === _renderGeneration && providers === providerGeneration();
     try {
         // Check smart enabled state directly (CSS var may not be set yet due to async init)
         let smartEnabled = document.documentElement.style.getPropertyValue('--smart-enabled') === '1';
@@ -446,10 +476,10 @@ async function backfillSmartScores(container) {
             // without a timer start, and the settings switches show it.
             try { smartEnabled = await syncSmartFromEngine(); } catch { /* not enabled */ }
         }
-        if (!smartEnabled) return;
+        if (!smartEnabled || !current()) return;
 
         const rankings = await smartRank();
-        if (!Array.isArray(rankings) || rankings.length === 0) return;
+        if (!current() || !Array.isArray(rankings) || rankings.length === 0) return;
         const scoreMap = new Map(rankings.map((r) => [r.name, Math.round(r.score)]));
         container.querySelectorAll('[data-name]').forEach((wrapper) => {
             if (!(wrapper instanceof HTMLElement)) return;
@@ -475,10 +505,13 @@ export async function applySmartSortToDom() {
     const container = document.getElementById('proxies-list');
     if (!container) return;
     const cards = Array.from(container.children);
+    const renderAtStart = _renderGeneration;
     if (cards.length === 0) return;
 
     try {
         const rankings = await smartRank();
+        if (appStore.get('currentSortMode') !== 'smart' || renderAtStart !== _renderGeneration
+            || document.getElementById('proxies-list') !== container) return;
         if (!rankings || rankings.length === 0) return;
 
         // Build name -> rank map from backend results
@@ -623,17 +656,32 @@ function setActiveNode(card, _container) {
 /**
  * Sync core config state to UI (mode, TUN, current node).
  * Re-exported for use by other modules.
+ * @param {() => boolean} [canWriteNode] whether this caller still owns the node label
+ * @param {{ owningNetworkChange?: boolean, expectedNode?: string, expectedLeaf?: string }} [options] the active profile/restart operation owns this refresh
  */
-export async function syncCoreConfig() {
+export async function syncCoreConfig(canWriteNode = () => document.getElementById('current-node-name')?.dataset.homeSwitchPending !== '1', { owningNetworkChange = false, expectedNode, expectedLeaf } = {}) {
+    const coreAtRead = coreReplacements();
+    const providersAtRead = providerGeneration();
+    const networkUnchanged = noNetworkChangeSince();
+    const networkAtRead = networkChangesBegun();
     // A mode switch that lands while this GET is in flight owns the newer
     // value; writing this (older) response afterwards would roll the store
     // and the tray back to the previous mode.
     const modeBeforeFetch = appStore.get('currentOutboundMode');
+    // Likewise a node switch made meanwhile: its own sync draws the pill.
+    const switchMark = proxySwitchMark();
+    const tunAtRead = document.getElementById('tun-proxy-toggle');
+    const uncertainInstance = tunAtRead?.dataset.tunUnconfirmedInstance;
+    const nativeBefore = uncertainInstance === undefined ? null
+        : await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => null);
     const config = await getConfig();
-    if (!config) return;
+    const nativeAfter = uncertainInstance === undefined ? null
+        : await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => null);
+    if (!config || coreReplacements() !== coreAtRead || providersAtRead !== providerGeneration()) return;
 
     // Sync Mode
-    if ((/** @type {any} */ (config)).mode && appStore.get('currentOutboundMode') === modeBeforeFetch) {
+    if ((/** @type {any} */ (config)).mode && networkChangesBegun() === networkAtRead
+        && appStore.get('currentOutboundMode') === modeBeforeFetch) {
         const liveMode = String((/** @type {any} */ (config)).mode).toLowerCase();
         updateModeUI(liveMode);
         // The store drives the tray menu's mode indicator; reconciling only
@@ -644,11 +692,21 @@ export async function syncCoreConfig() {
 
     // Sync TUN
     const tunToggle = document.getElementById('tun-proxy-toggle');
-    if (tunToggle instanceof HTMLInputElement && (/** @type {any} */ (config)).tun) {
+    const unknownInstance = tunToggle?.dataset.tunUnconfirmedInstance;
+    const confirmedReplacement = unknownInstance !== undefined && unknownInstance !== 'unknown'
+        && unknownInstance === uncertainInstance && Number.isSafeInteger(nativeBefore)
+        && nativeBefore === nativeAfter && String(nativeBefore) !== unknownInstance;
+    const uncertainTun = unknownInstance !== undefined && !confirmedReplacement;
+    if ((networkUnchanged() || (owningNetworkChange && networkChangesBegun() === networkAtRead))
+        && !uncertainTun && tunToggle instanceof HTMLInputElement && typeof (/** @type {any} */ (config)).tun?.enable === 'boolean') {
         const tunEnable = (/** @type {any} */ (config)).tun.enable;
         appStore.set('isTunEnabled', tunEnable);
         tunToggle.checked = tunEnable;
+        tunToggle.indeterminate = false;
+        delete tunToggle.dataset.tunUnknown;
+        delete tunToggle.dataset.tunUnconfirmedInstance;
         renderTunStatus(document.getElementById('tun-status-text'), Boolean(tunEnable));
+        syncTunMirrors();
         // updateTrayStatus is handled by the main ui.js module
         try {
             const { updateTrayStatus } = await import('./tray.js');
@@ -659,7 +717,13 @@ export async function syncCoreConfig() {
     // Update current node display
     try {
         const preferredGroupName = appStore.get('uiGroupName') || null;
+        const modeAtGroupFetch = appStore.get('currentOutboundMode');
+        const configMode = String((/** @type {any} */ (config)).mode || '').toLowerCase();
+        if (configMode && configMode !== modeAtGroupFetch) return;
         const proxyGroupsResult = await fetchProxyGroupsShared({ existingConfig: config, preferredGroupName });
+        if (coreReplacements() !== coreAtRead || providersAtRead !== providerGeneration()
+            || appStore.get('currentOutboundMode') !== modeAtGroupFetch
+            || (appStore.get('uiGroupName') || null) !== preferredGroupName) return;
         let currentNode = 'Direct';
         if (proxyGroupsResult) {
             // Use the resolved uiGroupName for accurate current node display
@@ -686,16 +750,23 @@ export async function syncCoreConfig() {
             // Resolve to leaf node and display with suffix if needed
             const leafNode = resolveLeafNode(currentNode, proxyMap);
             const currentNodeEl = document.getElementById('current-node-name');
-            if (currentNodeEl) {
-                // Store the group name in data attribute for robust observed node updates
+            const matchesExpected = (expectedNode === undefined || currentNode === expectedNode)
+                && (expectedLeaf === undefined || leafNode === expectedLeaf);
+            if (currentNodeEl && matchesExpected && canWriteNode() && !proxySwitchedSince(switchMark, 0, { landedOnly: true })) {
+                // Store the group name and resolved leaf in data attributes for robust observed/nested updates
                 currentNodeEl.dataset.group = currentNode;
+                if (leafNode) currentNodeEl.dataset.leaf = leafNode;
+                else delete currentNodeEl.dataset.leaf;
+                delete currentNodeEl.dataset.homeSwitchPending;
                 currentNodeEl.textContent = formatNodeDisplayName(currentNode, leafNode);
             }
         } else {
             // Fallback to Direct when no proxy groups available
             const currentNodeEl = document.getElementById('current-node-name');
-            if (currentNodeEl) {
+            if (currentNodeEl && expectedNode === undefined && expectedLeaf === undefined && canWriteNode() && !proxySwitchedSince(switchMark, 0, { landedOnly: true })) {
                 delete currentNodeEl.dataset.group;
+                delete currentNodeEl.dataset.leaf;
+                delete currentNodeEl.dataset.homeSwitchPending;
                 currentNodeEl.textContent = 'Direct';
             }
         }
@@ -721,18 +792,95 @@ export async function updateSysProxyUI() {
         }
 
         if (!statusText) return;
+        if (document.getElementById('app-main-container')?.classList.contains('core-down')) {
+            statusText.dataset.i18n = 'coreNotRunning';
+            statusText.textContent = t('coreNotRunning');
+            statusText.classList.remove('text-accent');
+            statusText.classList.add('text-[var(--text-muted)]');
+            return;
+        }
 
+        // data-i18n follows the state, so a language switch keeps it (as ui/sysproxy.js does).
+        const key = isActive ? 'stateOn' : (appStore.get('noSubscription') ? 'sysProxyNeedsSubscription' : 'stateOff');
+        statusText.dataset.i18n = key;
         if (isActive) {
-            statusText.textContent = /** @type {any} */ (translations)[currentLang].proxyStatusActive || 'Proxy Active';
+            statusText.textContent = t('stateOn');
             statusText.classList.remove('text-[var(--text-muted)]');
             statusText.classList.add('text-accent');
         } else {
-            statusText.textContent = appStore.get('noSubscription') ? t('sysProxyNeedsSubscription') : t('proxyStatusReady');
+            statusText.textContent = appStore.get('noSubscription') ? t('sysProxyNeedsSubscription') : t('stateOff');
             statusText.classList.remove('text-accent');
             statusText.classList.add('text-[var(--text-muted)]');
         }
     } catch (err) {
         proxyLogger.error('Failed to update sys proxy UI', err);
+    } finally {
+        if (statusText && document.getElementById('app-main-container')?.classList.contains('core-down')) {
+            statusText.dataset.i18n = 'coreNotRunning';
+            statusText.textContent = t('coreNotRunning');
+            statusText.classList.remove('text-accent');
+            statusText.classList.add('text-[var(--text-muted)]');
+        }
+    }
+}
+
+/** @type {{ signal: AbortSignal, finish: () => Promise<void> } | null} */
+let activeLatencyPass = null;
+
+/**
+ * Restore the latency controls and cards after a completed, stopped or invalidated pass.
+ * Keeping cleanup separate also avoids an ESLint code-path recursion limit.
+ * @param {{ testBtn: HTMLElement, icon: HTMLElement|null, iconMarkup: string, testLabel: HTMLElement|null, testLabelKey?: string, testBtnTitleKey?: string, hideTimeoutEnabled: boolean, passSignal: AbortSignal }} context
+ */
+async function finishLatencyPass({ testBtn, icon, iconMarkup, testLabel, testLabelKey, testBtnTitleKey, hideTimeoutEnabled, passSignal: finishedSignal }) {
+    if (activeLatencyPass?.signal !== finishedSignal) return;
+    activeLatencyPass = null;
+    appStore.set('isTestingLatency', false);
+    appStore.set('latencyTestStartTime', null);
+    if (latencySortTimer) clearTimeout(latencySortTimer);
+    // Restore UI controls first — must never be skipped by render failures
+    // eslint-disable-next-line no-unsanitized/property -- restores the original static markup
+    if (icon) icon.innerHTML = iconMarkup; // nosemgrep: js-innerhtml-assignment — static markup
+    testBtn.classList.remove('is-testing');
+    testBtn.removeAttribute('aria-busy');
+    testBtn.style.removeProperty('--test-progress');
+    if (testLabel) testLabel.textContent = /** @type {any} */ (translations)[currentLang]?.testLatency || 'Test Latency';
+    if (testLabel && testLabelKey) testLabel.dataset.i18n = testLabelKey;
+    testBtn.title = /** @type {any} */ (translations)[currentLang]?.testLatency || 'Test Latency';
+    if (testBtnTitleKey) testBtn.dataset.i18nTitle = testBtnTitleKey;
+    if (finishedSignal !== getLatencyTestSignal()) return;
+    // Safety net: clear stuck pending state and re-render BEFORE
+    // sorting — the sort must not gate or block this cleanup.
+    let hadStuckPending = false;
+    try {
+        const container = document.getElementById('proxies-list');
+        if (container) {
+            const stuck = container.querySelectorAll('[data-pending="1"]');
+            hadStuckPending = stuck.length > 0;
+            stuck.forEach(el => {
+                (/** @type {HTMLElement} */ (el)).dataset.pending = '0';
+            });
+        }
+        invalidateProxiesCache();
+        if (hideTimeoutEnabled) flashHiddenChip();
+        if (hideTimeoutEnabled || hadStuckPending) {
+            await renderProxies();
+        }
+    } catch (e) {
+        proxyLogger.warn('post-latency render failed', e);
+    }
+    if (finishedSignal !== getLatencyTestSignal() || appStore.get('isTestingLatency')) return;
+    // Sort is best-effort — failures here must not affect cleanup
+    try {
+        if (appStore.get('currentSortMode') === 'smart') {
+            await _smartBatcher.wait();
+            if (finishedSignal !== getLatencyTestSignal() || appStore.get('isTestingLatency')) return;
+            await applySmartSortToDom();
+        } else {
+            applyLatencySortToDom(true);
+        }
+    } catch (e) {
+        proxyLogger.warn('post-latency sort failed', e);
     }
 }
 
@@ -749,8 +897,8 @@ export function initProxyControls() {
     // Init sort label
     if (sortLabel) {
         const t = /** @type {any} */ (translations)[currentLang];
-        const labels = { default: t.sortDefault, name: t.sortName, latency: t.sortLatency, smart: t.sortSmart };
-        sortLabel.textContent = (/** @type {any} */ (labels))[appStore.get('currentSortMode')] || labels['default'];
+        const labels = { default: t.sortDefault, name: t.sortName, latency: t.sortLatency, smart: t.sortSmart, speed: t.sortSpeed };
+        sortLabel.textContent = (/** @type {any} */ (labels))[sortModeInUse()] || labels['default'];
     }
 
     if (testBtn) {
@@ -786,13 +934,19 @@ export function initProxyControls() {
             });
         }
 
+        initSpeedTestButton();
+
         testBtn.onclick = async () => {
             // While a test runs the button reads "Stop · 8/19": a second click stops it.
             if (appStore.get('isTestingLatency')) {
                 abortLatencyTests();
                 return;
             }
+            // One test at a time: a download test shares the nodes and the bandwidth.
+            if (isSpeedTestBusy()) return;
             resetLatencyTestController();  // Reset controller before starting
+            const passSignal = getLatencyTestSignal();
+            const passInvalidated = () => getLatencyTestSignal() !== passSignal;
             appStore.set('isTestingLatency', true);
             appStore.set('latencyTestStartTime', Date.now());
 
@@ -807,12 +961,20 @@ export function initProxyControls() {
             // putting the static "Test Latency" back over it (restored in finally).
             const testLabelKey = testLabel?.dataset.i18n;
             if (testLabel && testLabelKey) delete testLabel.dataset.i18n;
+            // The tooltip must describe the Stop action while testing: keep a
+            // language change from putting "Test Latency" back over it
+            // (restored in finally).
+            const testBtnTitleKey = testBtn.dataset.i18nTitle;
+            if (testBtnTitleKey) delete testBtn.dataset.i18nTitle;
+            testBtn.title = _t.latencyStop || 'Stop';
             let testedCount = 0;
             _testRunResults.clear();
             let totalCount = 0;
             const showProgress = () => {
                 const tr = /** @type {any} */ (translations)[currentLang] || {};
                 if (testLabel) testLabel.textContent = totalCount > 0 ? `${tr.latencyStop || 'Stop'} · ${testedCount}/${totalCount}` : (tr.latencyStop || 'Stop');
+                // Keep the tooltip in sync with language changes during the test.
+                testBtn.title = tr.latencyStop || 'Stop';
                 testBtn.style.setProperty('--test-progress', totalCount > 0 ? `${Math.round((testedCount / totalCount) * 100)}%` : '0%');
             };
             testBtn.classList.add('is-testing');
@@ -820,10 +982,22 @@ export function initProxyControls() {
             showProgress();
 
             let hideTimeoutEnabled = false;
+            const setupStopped = () => {
+                if (passInvalidated()) return true;
+                if (!passSignal.aborted) return false;
+                const tr = /** @type {any} */ (translations)[currentLang] || {};
+                showLatencyResult(tr.latencyTestStopped || 'Test stopped', 'warn', null, null, null);
+                return true;
+            };
+            activeLatencyPass = {
+                signal: passSignal,
+                finish: () => finishLatencyPass({ testBtn, icon, iconMarkup, testLabel, testLabelKey, testBtnTitleKey, hideTimeoutEnabled, passSignal }),
+            };
 
             try {
                 showLatencyLoadingForAllCards();
                 await renderProxies();
+                if (setupStopped()) return;
 
                 // CRITICAL: Pass the user's currently-viewed group so the resolver
                 // returns that group's proxies (individual node names), not the
@@ -838,6 +1012,7 @@ export function initProxyControls() {
                 }
                 const { data, proxies, uiGroupName: testedGroup } = proxyGroupsResult;
                 const settings = await getSettingsCached();
+                if (setupStopped()) return;
                 hideTimeoutEnabled = !!settings?.hide_timeout_nodes;
                 // The "switch to fastest" action belongs to this profile only.
                 const testedProfile = activeProfile(settings, 'config.yaml');
@@ -856,16 +1031,18 @@ export function initProxyControls() {
 
                 // Test a single proxy and update UI immediately
                 const testProxyAndUpdate = async (/** @type {string} */ name) => {
+                    if (passSignal.aborted || passInvalidated()) return;
                     // testProxy already handles abort internally and returns -1 on cancellation
                     const gen = beginNodeTest(name);
+                    const testSignal = passSignal;
                     const delay = await testProxy(name);
                     // Cut short by Stop: no result, so neither a timeout on the card nor a
                     // failure for the smart score (the cleanup redraws pending cards).
-                    if (getLatencyTestSignal().aborted && !(delay > 0)) return;
+                    if (testSignal.aborted || getLatencyTestSignal() !== testSignal) return;
                     // A single-node re-test started after this one owns the card, and
                     // its newer figure is the one that counts.
                     const isLatest = isLatestNodeTest(name, gen);
-                    if (!getLatencyTestSignal().aborted) {
+                    if (!passSignal.aborted) {
                         testedCount += 1;
                         showProgress();
                     }
@@ -887,9 +1064,10 @@ export function initProxyControls() {
                     }
 
                     // Report to failover engine if enabled
-                    if (isLatest && appStore.get('failoverEnabled') && !getLatencyTestSignal().aborted) {
+                    if (isLatest && appStore.get('failoverEnabled') && !passSignal.aborted) {
                         const failoverSuccess = delay > 0 && delay < 999999;
-                        void reportFailover(name, failoverSuccess);
+                        // A single-node re-test started meanwhile owns the node's result.
+                        void reportFailover(name, failoverSuccess, testSignal, () => isLatestNodeTest(name, gen));
                     }
                 };
 
@@ -902,7 +1080,7 @@ export function initProxyControls() {
                 const concurrency = Math.min(12, priorityQueue.length);
                 const workers = Array.from({ length: concurrency }, async () => {
                     while (queueIndex < priorityQueue.length) {
-                        if (getLatencyTestSignal().aborted) break;
+                        if (passSignal.aborted || passInvalidated()) break;
                         const currentIndex = queueIndex;
                         queueIndex += 1;
                         await testProxyAndUpdate(priorityQueue[currentIndex]);
@@ -912,13 +1090,15 @@ export function initProxyControls() {
                 // A single-node re-test started during the run owns its node's figure:
                 // wait for it, so the summary and the fastest pick read what the card shows.
                 // One started while waiting counts too, so wait until none is left.
-                while (_retestsInFlight.size > 0) {
+                while (_retestsInFlight.size > 0 && !passInvalidated()) {
                     await Promise.allSettled(_retestsInFlight);
                 }
 
+                if (passInvalidated()) return;
+
                 // One summary instead of making the user scan every card.
                 const tr = /** @type {any} */ (translations)[currentLang] || {};
-                const stopped = getLatencyTestSignal().aborted;
+                const stopped = passSignal.aborted;
                 // The summary and the fastest pick read the run's figures (_testRunResults),
                 // the same ones the cards show: a re-test during the run replaces its node's
                 // figure, and one that lands after Stop for a node the run never reached
@@ -953,6 +1133,7 @@ export function initProxyControls() {
                 }
                 showLatencyResult(parts.join(' · '), available > 0 ? 'ok' : 'warn', best, testedGroup || null, testedProfile);
             } catch (err) {
+                if (passInvalidated()) return;
                 proxyLogger.error('Latency test error', err);
                 const _err = err instanceof Error ? err : new Error(String(err));
                 showNotification(
@@ -960,48 +1141,7 @@ export function initProxyControls() {
                     'error'
                 );
             } finally {
-                appStore.set('isTestingLatency', false);
-                appStore.set('latencyTestStartTime', null);
-                if (latencySortTimer) clearTimeout(latencySortTimer);
-                // Restore UI controls first — must never be skipped by render failures
-                // eslint-disable-next-line no-unsanitized/property -- restores the original static markup
-                if (icon) icon.innerHTML = iconMarkup; // nosemgrep: js-innerhtml-assignment — static markup
-                testBtn.classList.remove('is-testing');
-                testBtn.removeAttribute('aria-busy');
-                testBtn.style.removeProperty('--test-progress');
-                if (testLabel) testLabel.textContent = /** @type {any} */ (translations)[currentLang]?.testLatency || 'Test Latency';
-                if (testLabel && testLabelKey) testLabel.dataset.i18n = testLabelKey;
-                // Safety net: clear stuck pending state and re-render BEFORE
-                // sorting — the sort must not gate or block this cleanup.
-                let hadStuckPending = false;
-                try {
-                    const container = document.getElementById('proxies-list');
-                    if (container) {
-                        const stuck = container.querySelectorAll('[data-pending="1"]');
-                        hadStuckPending = stuck.length > 0;
-                        stuck.forEach(el => {
-                            (/** @type {HTMLElement} */ (el)).dataset.pending = '0';
-                        });
-                    }
-                    invalidateProxiesCache();
-                    if (hideTimeoutEnabled) flashHiddenChip();
-                    if (hideTimeoutEnabled || hadStuckPending) {
-                        await renderProxies();
-                    }
-                } catch (e) {
-                    proxyLogger.warn('post-latency render failed', e);
-                }
-                // Sort is best-effort — failures here must not affect cleanup
-                try {
-                    if (appStore.get('currentSortMode') === 'smart') {
-                        await _smartBatcher.wait();
-                        await applySmartSortToDom();
-                    } else {
-                        applyLatencySortToDom(true);
-                    }
-                } catch (e) {
-                    proxyLogger.warn('post-latency sort failed', e);
-                }
+                await finishLatencyPass({ testBtn, icon, iconMarkup, testLabel, testLabelKey, testBtnTitleKey, hideTimeoutEnabled, passSignal });
             }
         };
     }
@@ -1078,112 +1218,463 @@ function rememberMismatchDismissed(key) {
 }
 
 /**
+ * Whether a test run under `signal` no longer counts: aborted, or replaced
+ * by a newer run (a new controller is made when one starts).
+ * @param {AbortSignal|undefined} signal
+ * @returns {boolean}
+ */
+function latencyRunStale(signal) {
+    return !!signal && (signal.aborted || signal !== getLatencyTestSignal());
+}
+
+/**
  * Report a proxy test result to the failover engine if the tested node
  * is the currently active node (or its resolved leaf).
  * Only active-node results are reported to avoid stale failure counts.
  * @param {string} name - Tested proxy name
  * @param {boolean} success - Whether the test succeeded
+ * @param {AbortSignal} [testSignal] the latency-test signal the test ran under
+ * @param {() => boolean} [isFresh] false once a newer test of the node replaced this one
  */
-async function reportFailover(name, success) {
+async function reportFailover(name, success, testSignal = getLatencyTestSignal(), isFresh = () => true) {
     if (!appStore.get('failoverEnabled')) return;
+    // Taken before the first await: a node the user picks, a network change
+    // or a core replacement while the groups and the profile are read below
+    // also drops the failover's switch.
+    const marks = takeFailoverMarks();
     const uiGroupName = appStore.get('uiGroupName');
     const proxyMap = await getProxiesCached().then(getProxiesMerged).then(d => d?.proxies).catch(() => null);
     const currentNode = proxyMap?.[uiGroupName]?.now;
     const activeLeaf = currentNode ? resolveLeafNode(currentNode, proxyMap) : null;
     const activeNode = activeLeaf || currentNode;
     if (!activeNode || (name !== activeNode && name !== currentNode)) return;
+    // The profile the result belongs to: an action for it does nothing once
+    // another profile runs (its same-named group is another group).
+    const testedProfile = await readRunningProfile();
+    // A profile switch since the test started aborts tests, and a profile,
+    // mode or TUN change under way sets the flag: the result may belong to
+    // the core before it, so it is not reported.
+    if (latencyRunStale(testSignal) || !isFresh() || appStore.get('isNetworkUpdating')) return;
     try {
         const action = await failoverReport(name, success);
-        if (action) {
+        // A change that starts and ends while the groups are read or the
+        // report is awaited leaves the flag clear: the marker still sees it.
+        if (action && marks.networkUnchanged()) {
             void (async () => {
-                try { await handleFailoverAction(action); }
+                try { await handleFailoverAction(action, testedProfile, testSignal, isFresh, marks); }
                 catch { /* ignore failover action errors */ }
             })();
         }
     } catch { /* ignore failover IPC errors */ }
 }
 
+/**
+ * @typedef {{ revisionBefore: number, switchMark: number,
+ *   networkUnchanged: () => boolean, coreAtSend: number }} FailoverMarks
+ */
+
+/**
+ * What a failover's switch is checked against: the choices recorded, the
+ * node switches started, network changes and core replacements up to now.
+ * @returns {FailoverMarks}
+ */
+function takeFailoverMarks() {
+    return {
+        revisionBefore: knownSelectionRevision(),
+        switchMark: proxySwitchMark(),
+        networkUnchanged: noNetworkChangeSince(),
+        coreAtSend: coreReplacements(),
+    };
+}
+
+/** Node card clicks, numbered in click order. */
+let _cardSwitchCounter = 0;
+/** The newest card click whose switch the core took. */
+let _acceptedCardSwitch = 0;
+/** Card selection saves, chained so they are written in order. @type {Promise<void>} */
+let _cardSelectionSave = Promise.resolve();
+
 /** @type {boolean} */
 let _isFailovering = false;
 
 /**
- * Handle a failover action returned by the failover engine.
- * Switches to the best available node (lowest latency) in the current group.
- * @param {{failedNode: string, failureCount: number, target: string}} action
+ * Outbound types failover never switches to: none of them is a proxy. DIRECT
+ * would send the traffic out unproxied, the others drop it or hand it back to
+ * the rules (PASS, PASS-RULE, Rematch). Compared lowercased without
+ * separators (`Reject-Drop` = `rejectdrop`, `PassRule` = `passrule`).
  */
-async function handleFailoverAction(action) {
+const NOT_FAILOVER_TARGETS = new Set(['direct', 'reject', 'rejectdrop', 'compatible', 'pass', 'passrule', 'rematch', 'dns']);
+
+/**
+ * Whether the proxy entry is one of the outbounds failover never picks.
+ * @param {any} entry
+ * @returns {boolean}
+ */
+function isNotFailoverTarget(entry) {
+    const type = String(entry?.type ?? '').toLowerCase().replace(/[^a-z]/g, '');
+    return NOT_FAILOVER_TARGETS.has(type);
+}
+
+/**
+ * Group types that pick their member themselves: url-test and fallback move
+ * to another member on their own (their `now` is only the current one).
+ * Compared lowercased without separators.
+ */
+const SELF_CHOOSING_GROUPS = new Set(['urltest', 'fallback']);
+
+/**
+ * Group types that pick a member for each connection: a load balancer and a
+ * Smart group may send traffic to any member, whatever `now` they report.
+ * Compared lowercased without separators.
+ */
+const PER_CONNECTION_GROUPS = new Set(['loadbalance', 'smart']);
+
+/**
+ * Whether traffic sent to `name` may end at an outbound that `isBad` names:
+ * a group with a selection follows it (a selector sitting on DIRECT); a load
+ * balancer or a Smart group uses every member, so any such member counts,
+ * even when it reports a `now`.
+ * With `anyMember`, a url-test or fallback group counts any member too: it
+ * may move there on its own later (url-test to a faster DIRECT, fallback
+ * to DIRECT once the members before it fail).
+ * @param {string} name
+ * @param {Record<string, any>} proxyMap
+ * @param {(name: string, entry: any) => boolean} isBad
+ * @param {{ anyMember?: boolean }} [options]
+ * @param {Set<string>} [visited]
+ * @returns {boolean}
+ */
+function mayReach(name, proxyMap, isBad, options = {}, visited = new Set()) {
+    if (visited.has(name)) return false;
+    visited.add(name);
+    const entry = proxyMap[name];
+    if (isBad(name, entry)) return true;
+    if (!entry || !Array.isArray(entry.all) || entry.all.length === 0) return false;
+    const type = String(entry.type ?? '').toLowerCase().replace(/[^a-z]/g, '');
+    // A load balancer or a Smart group spreads traffic over every member,
+    // whatever `now` it reports: each member counts.
+    const followsSelection = !PER_CONNECTION_GROUPS.has(type)
+        && (!options.anyMember || !SELF_CHOOSING_GROUPS.has(type));
+    if (entry.now && followsSelection) return mayReach(entry.now, proxyMap, isBad, options, visited);
+    return entry.all.some((/** @type {string} */ member) => mayReach(member, proxyMap, isBad, options, visited));
+}
+
+/**
+ * Whether the outbound is not a proxy. A built-in one the core does not
+ * list (DIRECT missing from `/proxies`) is read by its name.
+ * @param {string} name
+ * @param {any} entry
+ * @returns {boolean}
+ */
+function isNonProxy(name, entry) {
+    return isNotFailoverTarget(entry ?? { type: name });
+}
+
+/**
+ * The nodes failover may switch the group to: not the failed node, nor one
+ * that leads to it or may use it (a load balancer listing it), nor an
+ * outbound that is not a proxy, nor a nested group that may send traffic
+ * to one (a selector sitting on DIRECT, a load balancer, url-test or
+ * fallback group with DIRECT among its members).
+ * @param {{ all: string[] }} group
+ * @param {Record<string, any>} proxyMap
+ * @param {string} failedNode
+ * @returns {string[]}
+ */
+function failoverCandidates(group, proxyMap, failedNode) {
+    // The failed node may be a nested group: what failed is the node it
+    // leads to, and a member leading there too fails the same way.
+    const failedLeaf = resolveLeafNode(failedNode, proxyMap) || failedNode;
+    const isFailed = (/** @type {string | null} */ name) => name === failedNode || name === failedLeaf;
+    return group.all.filter((n) => {
+        if (isFailed(n)) return false;
+        const entry = proxyMap[n];
+        if (!entry || isNotFailoverTarget(entry)) return false;
+        const leaf = resolveLeafNode(n, proxyMap);
+        if (leaf && leaf !== n && isNonProxy(leaf, proxyMap[leaf])) return false;
+        // A url-test or fallback group listing DIRECT may move to it later
+        // on its own. One listing the failed node is still a candidate when
+        // it has moved off it: its own health checks keep it off a dead node.
+        if (mayReach(n, proxyMap, isNonProxy, { anyMember: true })) return false;
+        if (mayReach(n, proxyMap, isFailed)) return false;
+        return !isFailed(leaf);
+    });
+}
+
+/**
+ * The last measured delay of a candidate (of the node it leads to), or
+ * Infinity when it has none usable.
+ * @param {string} name
+ * @param {Record<string, any>} proxyMap
+ * @returns {number}
+ */
+function lastDelayOf(name, proxyMap) {
+    const leaf = resolveLeafNode(name, proxyMap);
+    const history = (leaf ? proxyMap[leaf] : proxyMap[name])?.history;
+    const lastDelay = history?.length ? history[history.length - 1]?.delay : undefined;
+    return isInvalidDelay(lastDelay) ? Infinity : lastDelay;
+}
+
+/**
+ * The node to switch to: the engine's own target when it is a candidate,
+ * otherwise the candidate with the lowest last delay (the first when none
+ * has one).
+ * @param {string[]} candidates non-empty
+ * @param {Record<string, any>} proxyMap
+ * @param {string} target
+ * @returns {string}
+ */
+function pickFailoverTarget(candidates, proxyMap, target) {
+    if (target !== 'next' && candidates.includes(target)) return target;
+    let bestNode = null;
+    let bestDelay = Infinity;
+    for (const name of candidates) {
+        const delay = lastDelayOf(name, proxyMap);
+        if (delay < bestDelay) {
+            bestDelay = delay;
+            bestNode = name;
+        }
+    }
+    return bestNode || candidates[0];
+}
+
+/**
+ * Whether the switch still makes sense by the core's live state: the group
+ * still sits on the failed node (or on a group leading to it), and the
+ * target is still one failover may pick (a nested group the core has moved
+ * to DIRECT since the cached read is not).
+ * @param {string} groupName
+ * @param {string} failedNode
+ * @param {string} targetNode
+ * @returns {Promise<boolean>}
+ */
+async function liveStillCallsForSwitch(groupName, failedNode, targetNode) {
+    const generation = providerGeneration();
+    const live = /** @type {Record<string, any>|null} */ (await getProxies()
+        .then(getProxiesMerged)
+        .then((/** @type {any} */ d) => d?.proxies)
+        .catch(() => null));
+    if (!live || generation !== providerGeneration()) return false;
+    const group = live[groupName];
+    const now = group?.now;
+    if (!now || !Array.isArray(group.all)) return false;
+    if (now !== failedNode && resolveLeafNode(now, live) !== failedNode) return false;
+    return failoverCandidates(group, live, failedNode).includes(targetNode);
+}
+
+/**
+ * Handle a failover action returned by the failover engine.
+ * Switches to the best available node (lowest latency) in the current group,
+ * and saves it as the profile's choice: a restart then restores it rather
+ * than the failed node, and a profile switch whose read of the live
+ * selection times out saves it too. Saved only when the same profile runs
+ * before and after the switch (a profile switch that finished meanwhile
+ * would otherwise file the new profile's node under the old one) and no
+ * other choice was recorded meanwhile (a node the user picked during the
+ * switch is newer). Nothing is switched when the running profile cannot be
+ * read or changed, or when a node switch was sent meanwhile or is still on
+ * its way (the user's pick could land after this one), nor when the test
+ * that called for it ran under another profile.
+ * Exported for tests.
+ * @param {{failedNode: string, failureCount: number, target: string}} action
+ * @param {string|null} [testedProfile] the running profile when the failed
+ *   test was reported (null: unreadable then); omitted: not checked
+ * @param {AbortSignal} [testSignal] the latency-test signal the failed test
+ *   ran under: once Stop or a profile switch aborts it (also while the
+ *   engine was asked), nothing is switched
+ * @param {() => boolean} [isFresh] false once a newer test of the failed
+ *   node replaced the one that failed (a single-node re-test that may have
+ *   found it working again): nothing is switched then
+ * @param {FailoverMarks} [marks] taken when the failed test was reported,
+ *   before its first await: a choice, a node switch, a network change or a
+ *   core replacement since then drops the switch too; omitted: taken here
+ */
+export async function handleFailoverAction(action, testedProfile, testSignal, isFresh = () => true, marks = undefined) {
     if (_isFailovering) return;
     _isFailovering = true;
     try {
         const uiGroupName = appStore.get('uiGroupName');
         if (!uiGroupName) return;
 
-        const proxyMap = /** @type {Record<string, any>} */ (await getProxiesCached().then(getProxiesMerged).then(d => d?.proxies).catch(() => null));
-        if (!proxyMap) return;
-
-        const group = proxyMap[uiGroupName];
-        if (!group?.all?.length) return;
-
-        const currentNode = group.now;
-        const activeLeaf = resolveLeafNode(currentNode, proxyMap);
-        if (action.failedNode !== currentNode && action.failedNode !== activeLeaf) return;
-
-        const candidates = group.all.filter(/** @param {string} n */ n => {
-            if (n === action.failedNode) return false;
-            const entry = proxyMap[n];
-            if (!entry) return false;
-            const nodeType = entry.type?.toLowerCase() || '';
-            if (nodeType === 'reject' || nodeType === 'compatible' || nodeType === 'pass') return false;
-            const leaf = resolveLeafNode(n, proxyMap);
-            if (leaf === action.failedNode) return false;
-            return true;
-        });
-
-        if (candidates.length === 0) return;
-
-        let targetNode;
-        if (action.target !== 'next' && candidates.includes(action.target)) {
-            targetNode = action.target;
-        } else {
-            let bestNode = null;
-            let bestDelay = Infinity;
-            for (const name of candidates) {
-                const leaf = resolveLeafNode(name, proxyMap);
-                const lookupEntry = leaf ? proxyMap[leaf] : proxyMap[name];
-                const history = lookupEntry?.history;
-                if (history && history.length > 0) {
-                    const lastDelay = history[history.length - 1]?.delay;
-                    if (!isInvalidDelay(lastDelay) && lastDelay < bestDelay) {
-                        bestDelay = lastDelay;
-                        bestNode = name;
-                    }
-                }
-            }
-            targetNode = bestNode || candidates[0];
+        // The profile the switch applies to, read before the groups and
+        // again after the switch. A choice recorded after this (the user
+        // picking a node meanwhile) is newer than the failover's and stays.
+        const { revisionBefore, switchMark, networkUnchanged, coreAtSend } = marks ?? takeFailoverMarks();
+        // A switch already on its way is not counted after the mark: it
+        // could land during the reads below and still be replaced.
+        if (proxySwitchedSince(switchMark)) return;
+        const runningProfile = await readRunningProfile();
+        if (runningProfile === null) return;
+        if (testedProfile !== undefined && testedProfile !== runningProfile) {
+            proxyLogger.info('Failover skipped: the failed test ran under another profile');
+            return;
         }
 
-        const success = await switchProxy(uiGroupName, targetNode);
+        const targetNode = await failoverTargetFor(action, uiGroupName);
+        if (!targetNode) return;
+        if (latencyRunStale(testSignal) || !isFresh()) return;
+        if (!await stillCallsForFailover(uiGroupName, action.failedNode, targetNode, runningProfile, switchMark)) return;
+        if (latencyRunStale(testSignal) || !isFresh()) return;
+
+        // Checked again when the switch's turn comes, against the mark the
+        // checks above were made with: a node switch started since (the
+        // user's pick, which may go out first, also one started while the
+        // checks were finishing), a network change begun since, or failover
+        // turned off meanwhile drops it unsent, as does a latency run that
+        // replaced the one it acts on. Its own switch is the one
+        // started and in flight it allows.
+        const result = await switchProxyResult(uiGroupName, targetNode, {
+            canSend: () => !latencyRunStale(testSignal) && isFresh()
+                && networkUnchanged() && Boolean(appStore.get('failoverEnabled'))
+                && coreReplacements() === coreAtSend
+                && !proxySwitchedSince(switchMark, 1, { ownInFlight: 1 })
+                && !knownSelectionChangedSince(revisionBefore, runningProfile),
+        });
+        if (result.reason === SWITCH_BUSY) {
+            proxyLogger.info('Failover skipped: a node switch or network change started before it was sent');
+            return;
+        }
+        if (result.error) {
+            proxyLogger.warn(`Failover switch to '${targetNode}' was refused:`, result.error);
+            void syncCoreConfig().catch((error) => proxyLogger.warn('Sync after refused failover failed', error));
+            return;
+        }
+        const success = result.ok;
         if (success) {
-            showNotification(
-                t('failoverSwitched', { failed: action.failedNode, target: targetNode }),
-                'success'
-            );
-            void (async () => {
-                try {
-                    await closeAllConnections();
-                    invalidateProxiesCache();
-                    await syncCoreConfig();
-                    await renderProxies();
-                } catch { /* ignore post-failover errors */ }
-            })();
+            await afterFailoverSwitch(action, uiGroupName, targetNode, runningProfile, revisionBefore, result.seq, coreAtSend);
         } else {
             // Automatic failover: log the rejected switch rather than raising a
             // notification, so a failing failover does not spam the user.
             proxyLogger.warn('Failover switch was not applied');
+            // Sent and unanswered: the core may run the node now, so the page
+            // reads what it runs. Nothing is saved for a switch not confirmed.
+            if (result.maybeApplied) resyncAfterUnknownFailover('an unconfirmed failover switch');
+            else void syncCoreConfig().catch((error) => proxyLogger.warn('Sync after refused failover failed', error));
         }
+    } catch (err) {
+        // A transport failure after the switch went out leaves its outcome
+        // unknown: the page reads what the core runs, nothing is saved.
+        proxyLogger.warn('Failover switch failed', err);
+        resyncAfterUnknownFailover('a failed failover switch');
     } finally {
         _isFailovering = false;
     }
+}
+
+/**
+ * After a failover switch whose outcome is unknown: the cache is dropped and
+ * the core read again, and the cards follow what it runs when the page is
+ * open, not only the node pill.
+ * @param {string} what
+ */
+function resyncAfterUnknownFailover(what) {
+    invalidateProxiesCache();
+    void syncCoreConfig()
+        .then(() => {
+            const page = document.querySelector('[data-page="proxies"]');
+            if (page && !page.classList.contains('hidden')) return renderProxies();
+        })
+        .catch((e) => proxyLogger.warn(`Failed to resync after ${what}`, e));
+}
+
+/**
+ * The node failover switches `uiGroupName` to, read from the current groups:
+ * null when the failed node is no longer the group's selection or nothing
+ * qualifies.
+ * @param {{failedNode: string, target: string}} action
+ * @param {string} uiGroupName
+ * @returns {Promise<string|null>}
+ */
+async function failoverTargetFor(action, uiGroupName) {
+    const proxyMap = /** @type {Record<string, any>} */ (await getProxiesCached().then(getProxiesMerged).then(d => d?.proxies).catch(() => null));
+    const group = proxyMap?.[uiGroupName];
+    if (!group?.all?.length) return null;
+
+    const activeLeaf = resolveLeafNode(group.now, proxyMap);
+    if (action.failedNode !== group.now && action.failedNode !== activeLeaf) return null;
+
+    const candidates = failoverCandidates(group, proxyMap, action.failedNode);
+    if (candidates.length === 0) return null;
+    return pickFailoverTarget(candidates, proxyMap, action.target);
+}
+
+/**
+ * The checks right before the failover switch. A profile, mode or TUN change
+ * under way would have the switch land on a core that is changing (and
+ * replace the node it carries over). The selection is read live: a node the
+ * user picked while this ran is not replaced, and a target that no longer
+ * qualifies is not taken. The node was picked from this profile's groups:
+ * when another profile came up while they loaded (or which one runs cannot be
+ * read), its same-named group may not be the one that failed. A user pick
+ * still on its way could land after a check of the live selection; one made
+ * from here on is sent after this switch (the switches of a group go out in
+ * order), so the core ends on it.
+ * @param {string} uiGroupName
+ * @param {string} failedNode
+ * @param {string} targetNode
+ * @param {string} runningProfile
+ * @param {number} switchMark
+ * @returns {Promise<boolean>}
+ */
+async function stillCallsForFailover(uiGroupName, failedNode, targetNode, runningProfile, switchMark) {
+    if (appStore.get('isNetworkUpdating')) return false;
+    if (!await liveStillCallsForSwitch(uiGroupName, failedNode, targetNode)) return false;
+    if (await readRunningProfile() !== runningProfile) return false;
+    // Turned off while the checks above ran: no automatic switch any more.
+    if (appStore.get('isNetworkUpdating') || !appStore.get('failoverEnabled')) return false;
+    return !proxySwitchedSince(switchMark);
+}
+
+/**
+ * After a failover switch the core took: save it as the profile's choice
+ * when the same profile still runs and no newer choice was recorded, tell
+ * the user, and refresh.
+ * @param {{failedNode: string}} action
+ * @param {string} uiGroupName
+ * @param {string} targetNode
+ * @param {string} runningProfile
+ * @param {number} revisionBefore
+ * @param {number} [switchSeq] the failover switch's number (isLatestSwitch)
+ */
+async function afterFailoverSwitch(action, uiGroupName, targetNode, runningProfile, revisionBefore, switchSeq, coreAtSend = coreReplacements()) {
+    // Another profile runs now: the switch landed on the core it replaced,
+    // so there is nothing to save, tell, or close in the one running now.
+    // When which one runs cannot be read, the choice is not saved, but the
+    // connections still move to the new node.
+    const profileNow = await readRunningProfile();
+    if (profileNow !== null && profileNow !== runningProfile) return;
+    // Likewise a core replaced since the switch went out (a restart of the
+    // same profile): it runs its own selection, and the connections open
+    // now are its own.
+    if (coreReplacements() !== coreAtSend) return;
+    // A later switch the core took (the user's pick) is what it runs now:
+    // that switch tells and closes the connections itself, so this one says
+    // nothing of its node and leaves them alone.
+    if (!isLatestSwitch(uiGroupName, switchSeq)) return;
+    if (profileNow !== null && runningProfile && !knownSelectionChangedSince(revisionBefore, runningProfile)) {
+        await saveProxySelection(runningProfile, { group: uiGroupName, node: targetNode });
+        // Changed while the choice was saved: the connections now are the
+        // new profile's, or a later switch the core took is its own. A read
+        // that fails says neither, so the connections still move, as above.
+        const profileAfter = await readRunningProfile();
+        if ((profileAfter !== null && profileAfter !== runningProfile) || coreReplacements() !== coreAtSend
+            || !isLatestSwitch(uiGroupName, switchSeq)) return;
+    }
+    showNotification(
+        t('failoverSwitched', { failed: action.failedNode, target: targetNode }),
+        'success'
+    );
+    void (async () => {
+        try {
+            // Dropped before the close is awaited: latency reports meanwhile
+            // read the switched node, not the cached failed one.
+            invalidateProxiesCache();
+            // A failed close still leaves the page to follow the switch.
+            await closeAllConnections().catch((err) => proxyLogger.warn('Failed to close connections after failover', err));
+            await syncCoreConfig();
+            await renderProxies();
+        } catch { /* ignore post-failover errors */ }
+    })();
 }
 
 /**
@@ -1220,6 +1711,343 @@ const DIRECT_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" 
 
 /** Circular arrow: re-test one node. */
 const RETEST_ICON = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
+/** Arrow into a tray: download speed. */
+const SPEED_ICON = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></svg>';
+
+/** Whether the download speed test is turned on in Settings (off by default). */
+function speedTestOn() {
+    return !!appStore.get('speedTestEnabled');
+}
+
+/**
+ * The sort in use: "By Download Speed" saved while the test is off sorts as
+ * the default order (the saved choice comes back when the test is turned on).
+ * @returns {string}
+ */
+function sortModeInUse() {
+    const mode = appStore.get('currentSortMode') || 'default';
+    return mode === 'speed' && !speedTestOn() ? 'default' : mode;
+}
+
+/** The header button, hidden with the other list tools or while the test is off. */
+function paintSpeedTestButtonVisibility() {
+    // A run still going keeps its Stop, unless the test was turned off (that stops it).
+    document.getElementById('speed-test-btn')?.classList.toggle('hidden', !speedTestOn() || (_proxyToolsHidden && !speedTestProgress()));
+}
+
+/**
+ * Show a node's download speed (or its place in a running test) where the
+ * card shows its protocol; put the protocol back when there is no result.
+ * @param {HTMLElement} card
+ * @param {string} name
+ */
+function paintCardSpeed(card, name) {
+    const pending = !!card.closest('[aria-disabled="true"], [aria-busy="true"]');
+    const latencyAction = /** @type {HTMLButtonElement | null} */ (card.querySelector('.node-retest-btn:not(.node-speed-btn)'));
+    if (latencyAction) latencyAction.disabled = pending || isSpeedTestBusy() || latencyAction.classList.contains('is-spinning');
+    const action = /** @type {HTMLButtonElement|null} */ (card.querySelector('.node-speed-btn'));
+    if (action) action.disabled = pending || isSpeedTestRunning() || !!appStore.get('isTestingLatency') || _retestsInFlight.size > 0;
+    const meta = /** @type {HTMLElement|null} */ (card.querySelector('.proxy-meta'));
+    if (!meta || meta.dataset.groupNow === '1') return;
+    // Turned off: no live state, bar or result on the card (results are being cleared).
+    const e = speedTestOn() ? speedOf(name) : undefined;
+    const testing = e?.state === 'testing';
+    card.classList.toggle('is-speed-testing', testing);
+    let bar = /** @type {HTMLElement|null} */ (card.querySelector('.proxy-speed-progress'));
+    if (testing) {
+        if (!bar) {
+            bar = document.createElement('div');
+            bar.className = 'proxy-speed-progress';
+            bar.setAttribute('role', 'progressbar');
+            bar.dataset.i18nAriaLabel = 'speedTesting';
+            bar.setAttribute('aria-label', t('speedTesting'));
+            bar.setAttribute('aria-valuemin', '0');
+            bar.setAttribute('aria-valuemax', '100');
+            bar.appendChild(document.createElement('span'));
+            card.appendChild(bar);
+        }
+        const pct = Math.round(speedTestFraction(name) * 100);
+        bar.setAttribute('aria-valuenow', String(pct));
+        /** @type {HTMLElement} */ (bar.firstElementChild).style.width = `${pct}%`;
+    } else {
+        bar?.remove();
+    }
+    if (!e) {
+        if (meta.dataset.speed) {
+            meta.textContent = meta.dataset.label || '';
+            delete meta.dataset.speed;
+        }
+        return;
+    }
+    const key = `${e.state}:${e.mbps ?? ''}`;
+    if (meta.dataset.speed === key) return;
+    meta.dataset.speed = key;
+    const span = document.createElement('span');
+    if (e.state === 'done' || (testing && typeof e.mbps === 'number')) {
+        span.className = testing ? 'proxy-speed is-live' : 'proxy-speed';
+        // eslint-disable-next-line no-unsanitized/property -- static SVG constant
+        span.innerHTML = SPEED_ICON; // nosemgrep: js-innerhtml-assignment — static markup
+        span.append(`${(e.mbps ?? 0).toFixed(1)} MB/s`);
+    } else {
+        span.className = testing ? 'proxy-speed is-live' : 'proxy-speed is-muted';
+        const labelKey = { waiting: 'speedWaiting', testing: 'speedTesting', skipped: 'speedSkipped', failed: 'speedFailed', done: '' }[e.state];
+        span.textContent = t(labelKey);
+        // A language switch retranslates it in place.
+        if (labelKey) span.dataset.i18n = labelKey;
+    }
+    meta.replaceChildren(span);
+}
+
+/** Repaint the header and changed progress card, or every card for state changes.
+ * @param {string|null} [progressNode]
+ */
+function paintSpeedTest(progressNode) {
+    paintFocusedSpeedAction();
+    const cards = typeof progressNode === 'string'
+        ? document.querySelectorAll(`#proxies-list [data-name="${CSS.escape(progressNode)}"]`)
+        : progressNode === null ? [] : document.querySelectorAll('#proxies-list [data-name]');
+    cards.forEach((w) => {
+        const wrapper = /** @type {HTMLElement} */ (w);
+        const card = /** @type {HTMLElement|null} */ (wrapper.querySelector('.proxy-card'));
+        if (card && wrapper.dataset.name) paintCardSpeed(card, wrapper.dataset.name);
+    });
+    const btn = document.getElementById('speed-test-btn');
+    const label = document.getElementById('speed-test-label');
+    const testBtn = /** @type {HTMLButtonElement|null} */ (document.getElementById('test-all-btn'));
+    const p = speedTestProgress();
+    if (btn && label) {
+        btn.classList.toggle('is-running', !!p);
+        paintSpeedTestButtonVisibility();
+        if (p) {
+            delete label.dataset.i18n;
+            delete btn.dataset.i18nTitle;
+            const text = `${t('speedTestStop')} ${p.done}/${p.total}`;
+            // Unchanged on most ticks: rewriting it would only re-run the header fit.
+            if (label.textContent !== text) label.textContent = text;
+            if (btn.title !== text) btn.title = text;
+            btn.setAttribute('aria-keyshortcuts', 'Escape');
+        } else {
+            label.dataset.i18n = 'speedTestAll';
+            btn.dataset.i18nTitle = 'speedTestAll';
+            label.textContent = t('speedTestAll');
+            btn.title = t('speedTestAll');
+            btn.removeAttribute('aria-keyshortcuts');
+        }
+        btn.toggleAttribute('disabled', !p && (_groupSpeedTestPending || !currentSpeedTestCandidates()?.names.length || !!appStore.get('isTestingLatency') || _retestsInFlight.size > 0));
+    }
+    // One test at a time: latency and download share the nodes and the bandwidth.
+    if (testBtn) testBtn.toggleAttribute('disabled', isSpeedTestBusy());
+}
+
+let _groupSpeedTestPending = false;
+
+/**
+ * Test the download speed of `names`; `confirmFirst` asks before a run over a
+ * whole group, saying how much traffic it may use.
+ * @param {string[]} names
+ * @param {boolean} confirmFirst
+ */
+async function runSpeedTest(names, confirmFirst) {
+    if (confirmFirst && _groupSpeedTestPending) return;
+    if (confirmFirst) { _groupSpeedTestPending = true; paintSpeedTest(); }
+    try {
+        await runSpeedTestChecked(names, confirmFirst);
+    } catch (error) {
+        showNotification(error instanceof Error ? error.message : String(error), 'error');
+    } finally {
+        if (confirmFirst) { _groupSpeedTestPending = false; paintSpeedTest(); }
+    }
+}
+
+/** @param {string[]} names @param {boolean} confirmFirst */
+async function runSpeedTestChecked(names, confirmFirst) {
+    // Turned off in Settings (a click that raced the change): nothing to run.
+    if (!speedTestOn()) return;
+    if (!names.length) {
+        showNotification(t('notifNoNodesForSelection'), 'info');
+        return;
+    }
+    // A profile, mode or TUN change is under way: the core is about to change.
+    if (appStore.get('isNetworkUpdating')) {
+        showNotification(t('consoleSubUpdateBusy'), 'info');
+        return;
+    }
+    // The core these names were read from; another one (a profile switch,
+    // even with the same group and node names) runs other nodes.
+    const coreAtStart = coreReplacements();
+    const configAtStart = _diagnosticConfigRevision;
+    /** @type {Awaited<ReturnType<typeof readSpeedTestSettings>> | undefined} */
+    let confirmed;
+    if (confirmFirst) {
+        // The group the names came from (the list's own state, not the
+        // header, which a render updates first): the prompt names that group.
+        const listGroup = () => currentSpeedTestCandidates()?.group || '';
+        const group = listGroup();
+        // The header may already name a group picked since (its list not drawn yet).
+        const label = group || document.getElementById('proxy-group-label')?.textContent?.trim() || '';
+        // The run uses exactly the settings the prompt shows.
+        confirmed = await readSpeedTestSettings();
+        await waitForProxyRender();
+        const currentGroup = appStore.get('uiGroupName');
+        const beforePrompt = currentSpeedTestCandidates()?.names || [];
+        const requestedNames = new Set(names);
+        if (listGroup() !== group || (currentGroup && currentGroup !== group)
+            || coreReplacements() !== coreAtStart || configAtStart !== _diagnosticConfigRevision
+            || appStore.get('isNetworkUpdating') || beforePrompt.length !== names.length
+            || beforePrompt.some((candidate) => !requestedNames.has(candidate))) return;
+        const { maxSecs, file } = confirmed;
+        const bytes = maxTrafficBytes(names.length, file);
+        const vars = { count: String(names.length), group: label, secs: String(maxSecs) };
+        let msg = t('speedTestConfirmBody', vars);
+        msg += ` ${t(file ? 'speedTestConfirmTraffic' : 'speedTestConfirmTrafficMax', { size: formatTraffic(bytes) })}`;
+        const ok = await showConfirmModal(t('speedTestConfirmTitle', vars), msg, { confirmText: t('speedTestStart') });
+        // Another group or another core (profile) now: these are not its nodes.
+        // A group picked from the menu meanwhile (its list not drawn yet) is not this one either.
+        if (!ok) return;
+        // A search-only refresh can temporarily clear candidates while the
+        // confirmation is open. Compare with its settled membership.
+        await waitForProxyRender();
+        const picked = appStore.get('uiGroupName');
+        if (listGroup() !== group || (picked && picked !== group) || coreReplacements() !== coreAtStart
+            || configAtStart !== _diagnosticConfigRevision || appStore.get('isNetworkUpdating')) {
+            showNotification(t('speedTestGroupChanged'), 'info');
+            return;
+        }
+        const currentNames = currentSpeedTestCandidates()?.names || [];
+        const confirmedNames = new Set(names);
+        if (currentNames.length !== names.length || currentNames.some((name) => !confirmedNames.has(name))) {
+            showNotification(t('speedTestGroupChanged'), 'info');
+            return;
+        }
+        if (isSpeedTestRunning() || appStore.get('isTestingLatency') || _retestsInFlight.size > 0) return;
+    }
+    // Turned off while the prompt was open.
+    if (!speedTestOn()) return;
+    const out = await startSpeedTest(names, confirmed);
+    if (out === 'unavailable') showNotification(t('speedTestUnavailable'), 'warning');
+    if (sortModeInUse() === 'speed') await refreshProxies();
+}
+
+/** @param {number} bytes */
+function formatTraffic(bytes) {
+    const gb = bytes / (1024 ** 3);
+    // Rounded up: the confirmation must not understate the data used.
+    return gb >= 1 ? `${(Math.ceil(gb * 10) / 10).toFixed(1)} GiB` : `${Math.ceil(bytes / (1024 ** 2))} MiB`;
+}
+
+let _speedWired = false;
+/** The whole resolved group, before search and timeout filters. */
+/** @type {{ group: string, names: string[], core: number } | null} */
+let _speedTestCandidates = null;
+/** @type {string|null} */
+let _checkingSpeedGroup = null;
+let _diagnosticConfigRevision = 0;
+function currentSpeedTestCandidates() {
+    const picked = appStore.get('uiGroupName');
+    const candidate = _speedTestCandidates;
+    if (!candidate || candidate.core !== coreReplacements() || (picked || '') !== candidate.group) return null;
+    return candidate;
+}
+let _focusedSpeedNode = '';
+function focusedSpeedCardPresent() {
+    const list = document.getElementById('proxies-list');
+    const group = currentSpeedTestCandidates()?.group ?? _checkingSpeedGroup;
+    return group !== null && group !== undefined && list?.dataset.proxyGroup === group
+        && !!list.querySelector(`[data-name="${CSS.escape(_focusedSpeedNode)}"]`);
+}
+function paintFocusedSpeedAction() {
+    const button = /** @type {HTMLButtonElement|null} */ (document.getElementById('focused-node-speed-test'));
+    if (!button) return;
+    const valid = focusedSpeedCardPresent() && !!currentSpeedTestCandidates()?.names.includes(_focusedSpeedNode);
+    const checking = _checkingSpeedGroup !== null && _checkingSpeedGroup === (appStore.get('uiGroupName') || '')
+        && focusedSpeedCardPresent();
+    if (!valid && !checking && document.activeElement === button) {
+        const fallback = _proxyToolsHidden ? document.querySelector('[data-nav="proxies"]')
+            : document.getElementById('proxy-search') || document.querySelector('#proxies-list [tabindex="0"]');
+        if (fallback instanceof HTMLElement) fallback.focus();
+    }
+    button.hidden = !speedTestOn() || (!valid && !checking);
+    button.disabled = isSpeedTestRunning() || !!appStore.get('isTestingLatency') || !!appStore.get('isNetworkUpdating') || _retestsInFlight.size > 0;
+    button.setAttribute('aria-disabled', String(!valid || button.disabled));
+    const label = `${t('speedTestNode')}: ${_focusedSpeedNode}`;
+    if (button.textContent !== label) button.textContent = label;
+}
+function clearSpeedTestCandidates(checking = false) {
+    _checkingSpeedGroup = checking ? (appStore.get('uiGroupName') || '') : null;
+    _speedTestCandidates = null;
+    paintSpeedTest();
+}
+
+/** A separate action remains discoverable outside the listbox's options. */
+function initFocusedSpeedAction() {
+    const list = document.getElementById('proxies-list');
+    if (!list || document.getElementById('focused-node-speed-test')) return;
+    const button = document.createElement('button');
+    button.id = 'focused-node-speed-test';
+    button.type = 'button';
+    button.className = 'btn-ghost proxy-focused-speed-action';
+    button.hidden = true;
+    list.insertAdjacentElement('afterend', button);
+    list.addEventListener('focusin', (event) => {
+        const node = event.target instanceof Element ? /** @type {HTMLElement|null} */ (event.target.closest('[data-name]')) : null;
+        _focusedSpeedNode = node?.dataset.name || '';
+        paintFocusedSpeedAction();
+    });
+    button.addEventListener('click', () => {
+        if (!speedTestOn() || button.disabled || _retestsInFlight.size || !focusedSpeedCardPresent() || !currentSpeedTestCandidates()?.names.includes(_focusedSpeedNode)) return;
+        void runSpeedTest([_focusedSpeedNode], false);
+    });
+}
+function initSpeedTestButton() {
+    const btn = document.getElementById('speed-test-btn');
+    if (!btn || _speedWired) return;
+    _speedWired = true;
+    initFocusedSpeedAction();
+    btn.addEventListener('click', () => {
+        if (isSpeedTestRunning()) { void stopSpeedTest(); return; }
+        if (appStore.get('isTestingLatency') || _retestsInFlight.size > 0) return;
+        const candidate = currentSpeedTestCandidates();
+        if (!candidate) return; // the current group has not finished loading
+        const names = [...candidate.names];
+        void runSpeedTest(names, true);
+    });
+    // Esc stops a run, unless something else (a dialog, a field) wants it.
+    document.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || e.defaultPrevented || !isSpeedTestRunning()) return;
+        // Only on the Nodes page: an Esc elsewhere closes that page's own things.
+        const list = document.getElementById('proxies-list');
+        if (!list || list.closest('.hidden, [hidden]')) return;
+        const target = /** @type {Element|null} */ (e.target instanceof Element ? e.target : null);
+        if (target?.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
+        if ([...document.querySelectorAll('[aria-modal="true"]')].some((el) => !el.closest('.hidden, [hidden]'))) return;
+        e.preventDefault();
+        void stopSpeedTest();
+    });
+    onSpeedTestChange(paintSpeedTest);
+    Bus.on(Events.I18N_APPLIED, () => {
+        document.querySelectorAll('#proxies-list [data-name] .node-retest-btn').forEach((el) => {
+            const button = /** @type {HTMLButtonElement} */ (el);
+            const name = /** @type {HTMLElement|null} */ (button.closest('[data-name]'))?.dataset.name || '';
+            const label = t(button.classList.contains('node-speed-btn') ? 'speedTestNode' : 'retestNode');
+            button.title = label;
+            button.setAttribute('aria-label', `${label}: ${name}`);
+        });
+        paintSpeedTest();
+    });
+    appStore.subscribe('isTestingLatency', () => paintSpeedTest());
+    appStore.subscribe('isNetworkUpdating', paintFocusedSpeedAction);
+    appStore.subscribe('uiGroupName', () => paintSpeedTest());
+    // Turned on or off in Settings, without a restart: the header button and the
+    // focused-node action follow now; the cards are drawn again with or without
+    // their download button (a run still going is stopped by speed-test.js).
+    Bus.on(Events.SPEED_TEST_SETTING_CHANGED, () => {
+        if (_sortMenu) closeSortMenu();
+        paintSpeedTest();
+        if (document.getElementById('proxies-list')?.dataset.proxyGroup !== undefined) renderProxies().catch(() => {});
+    });
+    paintSpeedTest();
+}
+
 
 /** Results of the running full test, so a re-render mid-test (search, sort) keeps them instead of re-pending. */
 const _testRunResults = new Map();
@@ -1303,7 +2131,8 @@ function applyNodeLatency(name, delay) {
  * @param {HTMLButtonElement} btn
  */
 async function retestSingleNode(name, latVal, btn) {
-    if (btn.disabled) return;
+    // A download test is measuring through these nodes: a latency request now would skew it.
+    if (btn.disabled || btn.closest('[aria-disabled="true"], [aria-busy="true"]') || isSpeedTestBusy()) return;
     btn.disabled = true;
     btn.classList.add('is-spinning');
     try {
@@ -1317,13 +2146,17 @@ async function retestSingleNode(name, latVal, btn) {
         const gen = beginNodeTest(name);
         const pending = testProxy(name);
         _retestsInFlight.add(pending);
+        paintSpeedTest();
         /** @type {number} */
         let delay = -1;
         try {
             delay = await pending;
         } finally {
             _retestsInFlight.delete(pending);
+            paintSpeedTest();
         }
+        // A replacement controller belongs to a new configuration/pass.
+        if (signal !== getLatencyTestSignal()) return;
         // Cut short by Stop: no measurement, so leave the card as it was.
         if (signal.aborted && !(delay > 0)) return;
         // A newer test of this node (the full list) owns the result.
@@ -1346,14 +2179,15 @@ async function retestSingleNode(name, latVal, btn) {
         invalidateProxiesCache();
         // A node that just timed out drops out of the list when timeouts are hidden.
         if (!(delay > 0 && delay < 999999) && (await getSettingsCached())?.hide_timeout_nodes) {
+            if (signal !== getLatencyTestSignal() || signal.aborted || !isLatestNodeTest(name, gen)) return;
             flashHiddenChip();
             await renderProxies();
         }
     } catch (err) {
         proxyLogger.warn('Single node test failed', err);
     } finally {
-        btn.disabled = false;
         btn.classList.remove('is-spinning');
+        btn.disabled = isSpeedTestBusy();
     }
 }
 
@@ -1431,6 +2265,15 @@ async function switchToFastest(testedGroup, node, testedProfile = null) {
         showNotification(t('consoleSubUpdateBusy'), 'info');
         return;
     }
+    // Taken before any await: a change that begins while the profile, the
+    // groups or the core's selection are read is caught when the switch
+    // goes out, and stops the save of an already-selected node too.
+    const networkUnchanged = noNetworkChangeSince();
+    // Also before any await: a pick on another surface, or a core replaced,
+    // while the profile, the groups or the core's selection are read is
+    // newer than this switch.
+    const switchMarkAtRead = proxySwitchMark();
+    const coreAtRead = coreReplacements();
     try {
         // The profile changed since the test: its group and node may exist here too,
         // but the result says nothing about this profile, so neither switch nor save.
@@ -1468,25 +2311,77 @@ async function switchToFastest(testedGroup, node, testedProfile = null) {
             return;
         }
         if (group && proxyMap?.[group]?.now === node) {
-            // Already in use, but the saved choice for the profile may still differ.
-            await saveSelection(group);
-            notifySwitched(node);
+            if (!networkUnchanged()) {
+                showNotification(t('consoleSubUpdateBusy'), 'info');
+                return;
+            }
+            // Already in use, but the saved choice for the profile may still
+            // differ. Not when another switch the core took, or a core
+            // replaced, came after the read: the node read may no longer be
+            // the one in use.
+            // Neither is it announced as the one in use then.
+            if (!proxySwitchedSince(switchMarkAtRead, 0, { landedOnly: true })
+                && coreReplacements() === coreAtRead) {
+                await saveSelection(group);
+                // Not when a later switch landed while the choice was saved.
+                if (!proxySwitchedSince(switchMarkAtRead, 0, { landedOnly: true })
+                    && coreReplacements() === coreAtRead) notifySwitched(node);
+            }
             return;
         }
-        if (!group || !(await switchProxy(group, node))) {
+        if (!group) {
             showNotification(tr.proxySwitchFailed || 'Failed to switch proxy', 'error');
             return;
         }
+        // A pick made on another surface while the reads above ran is newer
+        // than this one: this switch is not sent over it.
+        const result = await switchProxyResult(group, node, {
+            canSend: () => networkUnchanged() && !proxySwitchedSince(switchMarkAtRead, 1, { ownInFlight: 1 })
+                // The node was picked from the latencies of the core read
+                // then: a core that replaced it does not get this switch.
+                && coreReplacements() === coreAtRead,
+        });
+        if (result.reason === SWITCH_BUSY) {
+            showNotification(t('consoleSubUpdateBusy'), 'info');
+            return;
+        }
+        if (!result.ok) {
+            // Sent and unanswered: the core may run the node, so the pages
+            // re-read what it runs, as the card and wheel paths do.
+            if (result.maybeApplied) invalidateProxiesCache();
+            if (!notifySwitchFailed(result.reason, result.maybeApplied)) {
+                void syncCoreConfig().catch((e) => proxyLogger.warn('Config sync after refused switch failed', e));
+            }
+            return;
+        }
         invalidateProxiesCache();
-        await saveSelection(group);
+        // A later pick the core took (from any surface) is the choice kept.
+        if (isLatestSwitch(group, result.seq)) await saveSelection(group);
+        // A core that replaced the one switched (a restart meanwhile) runs
+        // its own selection: its connections stay, and this node is not
+        // announced as the one in use.
+        // A later pick the core took while the choice was saved closes the
+        // connections and announces its own node.
+        if (coreReplacements() !== coreAtRead || !isLatestSwitch(group, result.seq)) {
+            await renderProxies().catch((e) => proxyLogger.warn('Re-render after switch failed', e));
+            return;
+        }
         await closeConnsAfterSwitch();
+        // A later switch or a restart during the close owns what is announced.
+        if (coreReplacements() !== coreAtRead || !isLatestSwitch(group, result.seq)) {
+            await renderProxies().catch((e) => proxyLogger.warn('Re-render after switch failed', e));
+            return;
+        }
         notifySwitched(node);
         // The switch already happened: a failed refresh afterwards is not a failed switch.
         await syncCoreConfig().catch((e) => proxyLogger.warn('Config sync after switch failed', e));
         await renderProxies().catch((e) => proxyLogger.warn('Re-render after switch failed', e));
     } catch (err) {
         proxyLogger.warn('Switch to fastest node failed', err);
-        showNotification(`${tr.proxySwitchFailed || 'Failed to switch proxy'}: ${String(/** @type {any} */ (err)?.message ?? err)}`, 'error');
+        // A transport failure may have reached the core: notifySwitchFailed
+        // reads what it runs instead of claiming the old node was kept.
+        invalidateProxiesCache();
+        notifySwitchFailed(err);
     }
 }
 
@@ -1551,18 +2446,20 @@ function toggleSortMenu(sortBtn, sortLabel) {
     const tr = /** @type {any} */ (translations)[currentLang] || {};
     const smartEnabled = document.documentElement.style.getPropertyValue('--smart-enabled') === '1';
     if (!smartEnabled && appStore.get('currentSortMode') === 'smart') appStore.set('currentSortMode', 'default');
-    const modes = smartEnabled ? ['default', 'name', 'latency', 'smart'] : ['default', 'name', 'latency'];
+    // "By Download Speed" only while the download speed test is on.
+    const modes = ['default', 'name', 'latency', ...(speedTestOn() ? ['speed'] : []), ...(smartEnabled ? ['smart'] : [])];
     /** @type {Record<string, [string, string]>} */
     const text = {
         default: [tr.sortDefault, tr.sortDefaultDesc],
         name: [tr.sortName, tr.sortNameDesc],
         latency: [tr.sortLatency, tr.sortLatencyDesc],
         smart: [tr.sortSmart, tr.sortSmartDesc],
+        speed: [tr.sortSpeed, tr.sortSpeedDesc],
     };
     const menu = document.createElement('div');
     menu.className = 'proxy-group-menu proxy-sort-menu rounded-lg shadow-2xl border border-[var(--zephyr-border-default)]';
     menu.setAttribute('role', 'menu');
-    const current = appStore.get('currentSortMode') || 'default';
+    const current = sortModeInUse();
     for (const mode of modes) {
         const item = document.createElement('button');
         item.type = 'button';
@@ -1689,10 +2586,16 @@ function setProxyHeaderMeta(meta) {
 const ALERT_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
 
 /** Sort / test-all mean nothing when no node is used (direct mode). */
+/** No node list to act on (direct mode, no nodes): the list tools are hidden. */
+let _proxyToolsHidden = false;
+
 function setProxyToolsHidden(/** @type {boolean} */ hidden) {
+    _proxyToolsHidden = hidden;
+    if (hidden) clearSpeedTestCandidates();
     for (const id of ['sort-btn', 'test-all-btn']) {
         document.getElementById(id)?.classList.toggle('hidden', hidden);
     }
+    paintSpeedTestButtonVisibility();
     // Search means nothing without a node list (direct mode / no nodes).
     const search = /** @type {HTMLElement|null} */ (document.querySelector('label.proxy-search'));
     if (search) search.style.display = hidden ? 'none' : '';
@@ -1829,6 +2732,7 @@ function renderGroupExplanationBar(uiGroupName, effectiveGroupName, observedGrou
         btn.onclick = async () => {
             try {
                 appStore.set('uiGroupName', targetGroup);
+                _renderGeneration++;
                 invalidateProxiesCache();
                 invalidateRunConfigCache();
                 // Persist group preference for restore after restart
@@ -2026,6 +2930,7 @@ function renderGroupSelector(groups, currentGroup, proxyMap = {}) {
             // Switch group
             try {
                 appStore.set('uiGroupName', groupName);
+                _renderGeneration++;
                 invalidateProxiesCache();
                 invalidateRunConfigCache();
 
@@ -2139,6 +3044,10 @@ let _loadingTimeout = null;
 /** Provider-loading poller handle (retry when include-all group has empty all[]). */
 /** @type {ReturnType<typeof setTimeout> | null} */
 let _providerPollTimer = null;
+/** @type {ReturnType<typeof setTimeout> | null} */
+let _configurationRetry = null;
+/** @type {{core: number, started: number} | null} */
+let _configurationWait = null;
 
 /** True while the poll's async fetch/resolve cycle is in-flight. */
 let _providerPollInFlight = false;
@@ -2292,6 +3201,7 @@ async function handleCoreRestart(btn, context) {
  * @param {string} loadingText
  */
 function renderProxiesLoading(container, loadingText) {
+    clearSpeedTestCandidates();
     clearLoadingTimeout();
     container.replaceChildren();
     const loading = document.createElement('div');
@@ -2337,6 +3247,7 @@ function renderProxiesLoading(container, loadingText) {
  * @param {any} tObj - i18n translations object
  */
 function renderProviderPollExhausted(container, tObj) {
+    clearSpeedTestCandidates();
     clearLoadingTimeout();
     container.replaceChildren();
     const wrap = document.createElement('div');
@@ -2428,6 +3339,7 @@ function startProviderPoll(preferredGroupName, exhaustionKey, attempt = 0) {
             const _stillWaiting = result && result.uiGroupUsesProviders
                 && providerMembersPending(result.proxies || [], data?.proxies);
             if (result && !result.providerLoading && !_hasMissingDetails && !_stillWaiting) {
+                reconcileSpeedResults(data.proxies);
                 // Nodes have arrived — invalidate cache + re-render
                 invalidateProxiesCache();
                 void refreshProxies();
@@ -2443,13 +3355,16 @@ function startProviderPoll(preferredGroupName, exhaustionKey, attempt = 0) {
             // Network error — keep polling
             startProviderPoll(preferredGroupName, exhaustionKey, attempt + 1);
         } finally {
-            _providerPollInFlight = false;
+            if (gen === _providerPollGeneration) _providerPollInFlight = false;
         }
     }, 1500);
 }
 
 /** Stop the provider-loading poller if active. */
 function stopProviderPoll() {
+    if (_configurationRetry !== null) clearTimeout(_configurationRetry);
+    _configurationRetry = null;
+    _configurationWait = null;
     _providerPollGeneration++;  // Cancel any in-flight callbacks
     if (_providerPollTimer) {
         clearTimeout(_providerPollTimer);
@@ -2484,9 +3399,18 @@ async function updateProxiesInPlace(container, proxies, data, current) {
     const existingWrappers = Array.from(container.children);
     const existingNames = new Set(existingWrappers.map(w => (/** @type {HTMLElement} */ (w)).dataset.name));
     const newNames = new Set(proxies);
+    // A same-named entry that changed between node and group (or DIRECT-like)
+    // gains or loses its download button and speed line: draw it anew. So does
+    // every card when the download speed test is turned on or off.
+    const sameKinds = existingWrappers.every((w) => {
+        const name = /** @type {string} */ ((/** @type {HTMLElement} */ (w)).dataset.name);
+        const node = (/** @type {any} */ (data)).proxies?.[name];
+        return !!w.querySelector('.node-speed-btn') === (speedTestOn() && !!node?.type && isRealOutboundNode(name, node) && canProbeProxyName(name));
+    });
     const canUpdateInPlace = existingWrappers.length > 0 &&
         existingWrappers.length === proxies.length &&
-        [...existingNames].every(name => newNames.has(/** @type {string} */ (name)));
+        [...existingNames].every(name => newNames.has(/** @type {string} */ (name))) &&
+        sameKinds;
 
     if (!canUpdateInPlace) return false;
 
@@ -2523,9 +3447,12 @@ async function updateProxiesInPlace(container, proxies, data, current) {
             const meta = /** @type {HTMLElement | null} */ (card.querySelector('.proxy-meta'));
             if (meta) {
                 meta.textContent = proxyMetaLabel(proxy, groupNow);
+                meta.dataset.label = meta.textContent;
+                delete meta.dataset.speed;
                 meta.title = proxy?.type || '';
                 if (groupNow) meta.dataset.groupNow = '1';
                 else delete meta.dataset.groupNow;
+                paintCardSpeed(/** @type {HTMLElement} */ (card), name);
             }
             const delayColor = getDelayColorClass(shownDelay);
             const latVal = card.querySelector('[id^="latency-"]');
@@ -2660,7 +3587,10 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
 
         // --- Bottom row: status dot + protocol (or group target) + latency ---
         const bottom = document.createElement('div');
-        bottom.className = 'flex items-end justify-between gap-2 mt-auto pointer-events-none min-w-0';
+        // One fixed 20px line (the re-test buttons' height), everything centred on it:
+        // bottom-aligning the 16px text against the 20px buttons left the icons 2px high,
+        // and a row that grew when the buttons appeared would move the text on hover.
+        bottom.className = 'node-card-foot flex items-center justify-between gap-2 mt-auto pointer-events-none min-w-0';
         const left = document.createElement('div');
         left.className = 'flex items-center gap-2 min-w-0';
         const dot = document.createElement('span');
@@ -2672,13 +3602,14 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
         // Group: "→ node". Otherwise protocol + transport, e.g. "SS · TCP", "Hy2 · QUIC";
         // types without a known transport (DIRECT/REJECT, future types) show the protocol only.
         metaText.textContent = proxyMetaLabel(proxy, groupNow);
+        metaText.dataset.label = metaText.textContent;
         if (isGroup) metaText.dataset.groupNow = '1';
         metaText.title = proxy.type || '';
         left.appendChild(dot);
         left.appendChild(metaText);
 
         const right = document.createElement('div');
-        right.className = 'flex items-end shrink-0';
+        right.className = 'node-card-actions flex items-center shrink-0';
 
         const latVal = document.createElement('span');
         latVal.id = `latency-${CSS.escape(name)}`;
@@ -2695,6 +3626,7 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
         const retest = document.createElement('button');
         retest.type = 'button';
         retest.className = 'node-retest-btn';
+        retest.disabled = isSpeedTestBusy();
         retest.tabIndex = -1;
         retest.title = t('retestNode');
         retest.setAttribute('aria-label', `${t('retestNode')}: ${name}`);
@@ -2705,6 +3637,27 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
             void retestSingleNode(name, latVal, retest);
         });
         right.appendChild(retest);
+        // Test this node's download speed (leaf nodes only: a group has no speed of its
+        // own), while the test is turned on in Settings.
+        if (speedTestOn() && proxy?.type && isRealOutboundNode(name, proxy) && canProbeProxyName(name)) {
+            const speedBtn = document.createElement('button');
+            speedBtn.type = 'button';
+            speedBtn.className = 'node-retest-btn node-speed-btn';
+            speedBtn.tabIndex = -1;
+            speedBtn.disabled = isSpeedTestRunning() || !!appStore.get('isTestingLatency') || _retestsInFlight.size > 0;
+            speedBtn.title = t('speedTestNode');
+            speedBtn.setAttribute('aria-label', `${t('speedTestNode')}: ${name}`);
+            // eslint-disable-next-line no-unsanitized/property -- static SVG constant
+            speedBtn.innerHTML = SPEED_ICON; // nosemgrep: js-innerhtml-assignment — static markup
+            speedBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (isSpeedTestRunning() || appStore.get('isTestingLatency') || _retestsInFlight.size > 0) return;
+                const candidates = currentSpeedTestCandidates();
+                if (!card.isConnected || candidates?.group !== mainGroup || !candidates.names.includes(name)) return;
+                void runSpeedTest([name], false);
+            });
+            right.appendChild(speedBtn);
+        }
         right.appendChild(latVal);
 
         bottom.appendChild(left);
@@ -2721,9 +3674,15 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
 
 
         card.appendChild(bottom);
+        paintCardSpeed(card, name);
 
         // --- Click handler: switch proxy ---
         card.onclick = async () => {
+            const providersAtClick = providerGeneration();
+            const cardCurrent = () => card.isConnected && container.dataset.proxyRender === String(_renderGeneration)
+                && providersAtClick === providerGeneration() && container.dataset.proxyGroup === mainGroup
+                && !!_virtState.get(container)?.proxies?.includes(name);
+            if (!cardCurrent()) return;
             // A mode switch, TUN toggle or profile change holds this guard
             // and may still carry the previous node over when it finishes;
             // a click now would race it and could be undone.
@@ -2748,35 +3707,97 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
                 latVal.innerHTML = originalLatContent; // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
             };
 
+            const cardSwitch = ++_cardSwitchCounter;
+            const coreAtClick = coreReplacements();
+            const networkUnchanged = noNetworkChangeSince();
             try {
-                const { ok: success, reason: switchRejection } = await switchProxyResult(mainGroup, name);
+                // The profile the click was made under, read in the switch's
+                // turn so a later click cannot go out first: a profile switch
+                // while the request runs must not file this node under the
+                // one that replaced it.
+                const { ok: success, reason: switchRejection, maybeApplied: switchMaybeApplied, prepared: profileAtClick = '', seq: switchSeq } = await switchProxyResult(mainGroup, name, {
+                    prepare: async () => {
+                        const profile = await profileForSwitch();
+                        await waitForProxyRender();
+                        return profile;
+                    },
+                    // A change that began meanwhile could carry its own node
+                    // over this switch, or take it to the core that replaces this one.
+                    canSend: () => networkUnchanged() && cardCurrent(),
+                });
                 invalidateProxiesCache();
 
                 card.classList.remove('opacity-50', 'pointer-events-none');
                 restoreLatency();
+                if (switchRejection === SWITCH_BUSY) {
+                    showNotification(t('consoleSubUpdateBusy'), 'info');
+                    void syncCoreConfig().catch((err) => proxyLogger.warn('Failed to sync after a deferred switch', err));
+                    return;
+                }
 
                 if (success) {
-                    setActiveNode(card, container);
+                    // Not on a core that replaced the one the click went to:
+                    // the cards may show the new core's node already.
+                    // Nor for a switch a later one replaced, nor on a card a redraw
+                    // took off the page.
+                    if (coreReplacements() === coreAtClick && isLatestSwitch(mainGroup, switchSeq)
+                        && card.isConnected) setActiveNode(card, container);
 
-                    // Save proxy selection for current profile (use cached settings)
-                    try {
-                        const settings = await getSettingsCached();
-                        const currentProfile = activeProfile(settings, 'config.yaml');
-                        if (currentProfile) await saveProxySelection(currentProfile, { node: name, group: mainGroup });
-                    } catch (_e) { /* ignore */ }
+                    // Save the selection for the profile it was clicked under.
+                    // Saves run one at a time and only for the newest switch the
+                    // core took, so an older choice is never written last.
+                    if (cardSwitch > _acceptedCardSwitch) _acceptedCardSwitch = cardSwitch;
+                    _cardSelectionSave = _cardSelectionSave.then(async () => {
+                        if (_acceptedCardSwitch !== cardSwitch) return;
+                        const currentProfile = await profileForSwitch();
+                        // A later switch from another surface (the wheel) stands over this one too.
+                        if (currentProfile && currentProfile === profileAtClick && _acceptedCardSwitch === cardSwitch
+                            && isLatestSwitch(mainGroup, switchSeq)) {
+                            await saveProxySelection(currentProfile, { node: name, group: mainGroup });
+                        }
+                    }).catch(() => { /* ignore */ });
+                    await _cardSelectionSave;
+                    // Replaced since the click (a restart or another
+                    // profile): the connections open now are the new core's,
+                    // and the cards follow what that core runs.
+                    if (coreReplacements() !== coreAtClick) {
+                        void syncCoreConfig().catch((err) => proxyLogger.warn('Failed to sync core after proxy switch', err));
+                        return;
+                    }
+                    // A later switch the core took (from another surface) is
+                    // what runs now: this node is neither announced nor its
+                    // connections closed for it; the page follows the core.
+                    if (!isLatestSwitch(mainGroup, switchSeq)) {
+                        void syncCoreConfig().catch((err) => proxyLogger.warn('Failed to sync core after proxy switch', err));
+                        return;
+                    }
 
                     if (appStore.get('currentSortMode') === 'smart') {
                         await applySmartSortToDom();
+                        // The sort waited: a restart or a later switch that
+                        // landed meanwhile is what runs now, as above.
+                        if (coreReplacements() !== coreAtClick || !isLatestSwitch(mainGroup, switchSeq)) {
+                            void syncCoreConfig().catch((err) => proxyLogger.warn('Failed to sync core after proxy switch', err));
+                            return;
+                        }
                     } else if (typeof applyLatencySortToDom === 'function') {
                         applyLatencySortToDom();
                     }
 
                     // Open connections are closed so the new node applies at once.
                     await closeConnsAfterSwitch();
+                    // A later switch or a restart during the close owns what is
+                    // announced.
+                    if (coreReplacements() !== coreAtClick || !isLatestSwitch(mainGroup, switchSeq)) {
+                        void syncCoreConfig().catch((err) => proxyLogger.warn('Failed to sync core after proxy switch', err));
+                        return;
+                    }
                     notifySwitched(name);
                     void syncCoreConfig().catch((err) => proxyLogger.warn('Failed to sync core after proxy switch', err));
                 } else {
-                    notifySwitchFailed(switchRejection);
+                    if (!notifySwitchFailed(switchRejection, switchMaybeApplied)) {
+                        void syncCoreConfig().catch((err) => proxyLogger.warn('Failed to sync after a refused switch', err));
+                    }
                 }
             } catch (err) {
                 card.classList.remove('opacity-50', 'pointer-events-none');
@@ -2842,14 +3863,35 @@ export function refreshProxies() {
  * Render the proxy node list. Supports in-place updates when the list
  * hasn't changed (for smooth latency re-testing) and full re-renders.
  */
-export async function renderProxies() {
+/** @type {Promise<void>|null} */
+let _latestProxyRender = null;
+
+async function waitForProxyRender() {
+    let pending = _latestProxyRender;
+    while (pending !== null) {
+        await pending.catch(() => {});
+        if (pending === _latestProxyRender) break;
+        pending = _latestProxyRender;
+    }
+}
+
+export function renderProxies() {
+    const rendered = renderProxiesNow();
+    _latestProxyRender = rendered;
+    return rendered;
+}
+
+async function renderProxiesNow() {
+    const coreAtRender = coreReplacements();
     const container = document.getElementById('proxies-list');
-    if (!container) return;
+    if (!container) { clearSpeedTestCandidates(); return; }
 
     // Render generation token — must be incremented before any async work
     // so that early-return paths (no data, direct mode, no groups) also
     // invalidate stale renders from older invocations.
     const _renderGen = ++_renderGeneration;
+    // Membership may change while providers load, even within the same group.
+    clearSpeedTestCandidates(true);
     // Results landing after this point are newer than the history this render fetches.
     const resultMark = _shownResultSeq;
 
@@ -2874,23 +3916,73 @@ export async function renderProxies() {
     let data = null;
     /** @type {any} */
     let config = null;
-    try {
-        [data, config] = await Promise.all([
-            getProxiesCached().then(getProxiesMerged),
-            getConfigCached(),
-        ]);
-    } catch (err) {
-        proxyLogger.warn('Failed to load proxies', err);
+    let configurationPending = false;
+    const [proxyRead, configRead] = await Promise.allSettled([
+        getProxiesCached().then(getProxiesMerged), getConfigCached(),
+    ]);
+    if (proxyRead.status === 'fulfilled' && configRead.status === 'fulfilled') {
+        data = proxyRead.value;
+        config = configRead.value;
+    } else {
+        configurationPending = proxyRead.status === 'rejected' && proxyRead.reason?.name === 'ProxyConfigurationPending';
+        const error = proxyRead.status === 'rejected' ? proxyRead.reason : configRead.status === 'rejected' ? configRead.reason : null;
+        if (!configurationPending) proxyLogger.warn('Failed to load proxies', error);
     }
 
     // Guard: if a newer render started while fetching, abort — the newer render takes precedence.
-    if (_renderGen !== _renderGeneration) return;
+    if (_renderGen !== _renderGeneration || coreAtRender !== coreReplacements()) return;
 
     // Clear loading timeout — data fetch completed (success or failure)
     clearLoadingTimeout();
 
     // Re-read after await: user may have switched language during fetch.
     t = /** @type {any} */ (translations)[currentLang] || {};
+
+    if (configurationPending) {
+        if (!_configurationWait || _configurationWait.core !== coreAtRender) {
+            _configurationWait = { core: coreAtRender, started: performance.now() };
+        }
+        clearSpeedTestCandidates(true);
+        container.setAttribute('aria-busy', 'true');
+        container.classList.add('opacity-50');
+        container.querySelectorAll('[data-name]').forEach((card) => card.setAttribute('aria-disabled', 'true'));
+        container.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+        if (!container.querySelector('[data-name]')) renderProxiesLoading(container, t.loadingNodes);
+        clearLoadingTimeout();
+        if (_configurationRetry !== null) clearTimeout(_configurationRetry);
+        if (performance.now() - _configurationWait.started >= 30_000) {
+            _configurationRetry = null;
+            container.removeAttribute('aria-busy');
+            container.classList.remove('opacity-50');
+            if (!container.querySelector('.configuration-recovery')) {
+                const recovery = buildProxiesEmptyState({
+                    icon: ALERT_ICON,
+                    title: t.failedToConnect || 'Core configuration could not be confirmed',
+                    actionLabel: t.restartCore || 'Restart Core',
+                    onAction: (button) => handleCoreRestart(button, 'unconfirmed configuration'),
+                });
+                recovery.classList.add('configuration-recovery');
+                container.appendChild(recovery);
+            }
+            container.querySelectorAll('.configuration-recovery button').forEach((button) => {
+                if (button instanceof HTMLButtonElement) button.disabled = false;
+            });
+            return;
+        }
+        _configurationRetry = setTimeout(() => {
+            _configurationRetry = null;
+            const page = container.closest('[data-page="proxies"]');
+            if (_renderGen !== _renderGeneration || coreAtRender !== coreReplacements()
+                || !container.isConnected || document.hidden || page?.classList.contains('hidden')) return;
+            invalidateProxiesCache();
+            void refreshProxies();
+        }, 1500);
+        return;
+    }
+    _configurationWait = null;
+    container.querySelector('.configuration-recovery')?.remove();
+    container.removeAttribute('aria-busy');
+    container.classList.remove('opacity-50');
 
     if (!data || !data.proxies) {
         setProxyToolsHidden(true);
@@ -2933,7 +4025,7 @@ export async function renderProxies() {
         preferredGroupName,
     });
     // Guard: if a newer render started while fetching, abort.
-    if (_renderGen !== _renderGeneration) return;
+    if (_renderGen !== _renderGeneration || coreAtRender !== coreReplacements()) return;
     // Re-read after await: user may have switched language during fetch.
     t = /** @type {any} */ (translations)[currentLang] || {};
     if (!proxyGroupsResult) {
@@ -3058,14 +4150,23 @@ export async function renderProxies() {
     if (showMembersAfterPoll && uiGroupName) _providerPollExhaustedGroup = uiGroupName;
 
     // Render the group explanation bar (observed/effective vs ui group mismatch indicator)
-    const observedGroupName = appStore.get('observedGroupName');
-    const observedNodeName = appStore.get('observedNodeName');
+    // Membership is already resolved. Publish it before the settings read so
+    // a confirmation cannot compare itself with an older provider snapshot.
+    _checkingSpeedGroup = null;
+    reconcileSpeedResults(data?.proxies || {});
+    _speedTestCandidates = {
+        group: uiGroupName || '',
+        names: [...new Set(proxies)].filter((name) => data?.proxies?.[name]?.type && isRealOutboundNode(name, data.proxies[name]) && canProbeProxyName(name)),
+        core: coreAtRender,
+    };
     // Settings name the active profile (the explanation bar's dismissals belong to it)
     // and whether timeouts are hidden.
     const settings = await getSettingsCached();
     // Guard: if a newer render started while fetching, abort.
-    if (_renderGen !== _renderGeneration) return;
+    if (_renderGen !== _renderGeneration || coreAtRender !== coreReplacements()) return;
     _barSuppressed = false;
+    const observedGroupName = appStore.get('observedGroupName');
+    const observedNodeName = appStore.get('observedNodeName');
     renderGroupExplanationBar(uiGroupName || '', effectiveGroupName, observedGroupName, observedNodeName, /** @type {Record<string, any>} */ (data?.proxies), settings?.last_config || 'config.yaml');
 
     // Filter out unavailable (timeout) proxies if setting is enabled
@@ -3079,6 +4180,7 @@ export async function renderProxies() {
         if (searchEl) searchEl.value = '';
     }
     const groupTotal = proxies.length;
+    paintSpeedTest();
     let hiddenTimeoutCount = 0;
     if (settings?.hide_timeout_nodes && !_showHiddenTimeouts) {
         const preFilterCount = proxies.length;
@@ -3111,32 +4213,42 @@ export async function renderProxies() {
         hidden: hiddenTimeoutCount,
         hideEnabled: !!settings?.hide_timeout_nodes,
     });
+    // Sync sort label with current mode (may be reset by applyTranslations or speed-test toggle)
+    const sortMode = sortModeInUse();
+    const sortLabelEl = document.getElementById('sort-label');
+    if (sortLabelEl) {
+        const sortLabels = { default: t.sortDefault, name: t.sortName, latency: t.sortLatency, smart: t.sortSmart, speed: t.sortSpeed };
+        sortLabelEl.textContent = (/** @type {any} */ (sortLabels))[sortMode] || sortLabels['default'];
+    }
     if (query && proxies.length === 0) {
+        const restoreSearchFocus = container.contains(document.activeElement);
         container.replaceChildren();
         container.appendChild(buildProxiesEmptyState({ icon: SEARCH_ICON, title: t.noSearchMatches || 'No matching nodes' }));
+        paintFocusedSpeedAction();
+        if (restoreSearchFocus) document.getElementById('proxy-search')?.focus();
         return;
     }
 
-    if (appStore.get('currentSortMode') === 'name') {
+    if (sortMode === 'name') {
         proxies.sort((/** @type {string} */ a, /** @type {string} */ b) => a.localeCompare(b));
-    } else if (appStore.get('currentSortMode') === 'latency') {
+    } else if (sortMode === 'latency') {
         sortProxiesByLatency(proxies, data);
-    }
-
-    // Sync sort label with current mode (may be reset by applyTranslations)
-    const sortLabelEl = document.getElementById('sort-label');
-    if (sortLabelEl) {
-        const sortLabels = { default: t.sortDefault, name: t.sortName, latency: t.sortLatency, smart: t.sortSmart };
-        sortLabelEl.textContent = (/** @type {any} */ (sortLabels))[appStore.get('currentSortMode')] || sortLabels['default'];
+    } else if (sortMode === 'speed') {
+        sortBySpeed(proxies);
     }
 
     // Store virtual data for lazy card creation
     _virtState.set(container, { proxies, data, current, isTestingLatency: appStore.get('isTestingLatency'), mainGroup: uiGroupName });
 
     // --- In-place update path ---
-    if (await updateProxiesInPlace(container, proxies, data, current)) {
+    const updatedInPlace = container.dataset.proxyGroup === uiGroupName
+        && !container.querySelector('[aria-disabled="true"]') && await updateProxiesInPlace(container, proxies, data, current);
+    if (_renderGen !== _renderGeneration || coreAtRender !== coreReplacements()) return;
+    if (updatedInPlace) {
         // Guard: if a newer render started while updating, abort.
         if (_renderGen !== _renderGeneration) return;
+        container.dataset.proxyRender = String(_renderGen);
+        paintFocusedSpeedAction();
         // The in-place path rewrites cards from the core's history; mid-test, keep
         // what this run already measured.
         if (appStore.get('isTestingLatency')) {
@@ -3153,10 +4265,16 @@ export async function renderProxies() {
     }
 
     // --- Full render path ---
+    const focused = document.activeElement;
+    const focusedName = focused instanceof Element && container.contains(focused)
+        ? /** @type {HTMLElement|null} */ (focused.closest('[data-name]'))?.dataset.name : undefined;
     const fragment = buildProxyWrappers(container, proxies, data, current, uiGroupName || '');
 
     container.replaceChildren();
     container.appendChild(fragment);
+    container.dataset.proxyGroup = uiGroupName || '';
+    container.dataset.proxyRender = String(_renderGen);
+    paintFocusedSpeedAction();
     // Re-rendered mid-test: nodes already measured in this run show their result, not a spinner.
     if (appStore.get('isTestingLatency')) {
         for (const [name, delay] of _testRunResults) applyNodeLatency(name, delay);
@@ -3171,7 +4289,18 @@ export async function renderProxies() {
     _activeCard = currentWrapper ? /** @type {HTMLElement|null} */ (currentWrapper.firstElementChild) : null;
     // The rebuilt cards carry no Tab stop yet: mark the selected node so Tab into the
     // list lands on it (the roving controller adopts it), not on the old index.
-    if (currentWrapper instanceof HTMLElement) setItemTabStop(currentWrapper, true);
+    const focusReplacement = focusedName === undefined ? null
+        : container.querySelector(`[data-name="${CSS.escape(focusedName)}"]`);
+    if (focusReplacement instanceof HTMLElement) {
+        setItemTabStop(focusReplacement, true);
+        focusReplacement.focus({ preventScroll: true });
+    } else {
+        const fallback = currentWrapper instanceof HTMLElement ? currentWrapper : container.querySelector('[data-name]');
+        if (fallback instanceof HTMLElement) {
+            setItemTabStop(fallback, true);
+            if (focusedName !== undefined) fallback.focus({ preventScroll: true });
+        } else if (focusedName !== undefined) document.getElementById('proxy-search')?.focus();
+    }
 
     // Backfill existing smart scores from backend (avoids showing '--' when scores exist)
     await backfillSmartScores(container);
@@ -3224,19 +4353,65 @@ async function syncSmartUiVisibility() {
 }
 
 // --- Event Bus: react to config updates from other modules (e.g. settings.js) ---
+let autoTestRuntimeConfirmed = true;
 
-Bus.on(Events.CONFIG_UPDATED, async () => {
+function clearLatencyResults() {
+    _diagnosticConfigRevision++;
+    stopProviderPoll();
+    abortLatencyTests();
+    resetLatencyTestController();
+    // Release the invalidated pass before rendering a new list. Its eventual
+    // finally can no longer reset controls owned by a newer pass.
+    void activeLatencyPass?.finish();
+    const container = document.getElementById('proxies-list');
+    if (container) {
+        container.querySelectorAll('[data-pending="1"]').forEach((entry) => {
+            /** @type {HTMLElement} */ (entry).dataset.pending = '0';
+        });
+        // In-place updates preserve latency markup, so rebuild once after
+        // invalidation to remove spinners from the retired generation.
+        delete container.dataset.proxyGroup;
+    }
+    _testRunResults.clear();
+    _shownResults.clear();
+    document.querySelector('[data-page="proxies"] .latency-result')?.remove();
+}
+
+Bus.on(Events.CONFIG_UPDATED, async (/** @type {any} */ data) => {
+    if (data?.deferAutoTest === true) { autoTestRuntimeConfirmed = false; stopSmartAutoTest(); }
+    if (data?.reloaded || data?.restoreRuntime) {
+        autoTestRuntimeConfirmed = data.reloaded === true && data.deferAutoTest !== true;
+        if (!autoTestRuntimeConfirmed) stopSmartAutoTest();
+        clearLatencyResults();
+        clearSpeedTestCandidates();
+        _renderGeneration += 1;
+    }
+    // A reload can move a node to another provider under the same name.
+    if (data?.reloaded || data?.restoreRuntime) clearProviderCache();
     invalidateRunConfigCache();
     await syncSmartUiVisibility();
     void refreshProxies();
 });
 
 Bus.on(Events.CORE_RESTARTED, () => {
+    autoTestRuntimeConfirmed = true;
+    clearLatencyResults();
+    clearSpeedTestCandidates();
+    _renderGeneration += 1;
     invalidateRunConfigCache();
     invalidateProxiesCache();
     // Do NOT reset uiGroupName here — restoreProxySelection depends on it
     // to restore the correct group after core restart. The resolver will
     // re-validate uiGroupName against the new proxyMap on next render.
+    void refreshProxies();
+});
+
+Bus.on(Events.DIAGNOSTICS_INVALIDATED, () => {
+    clearLatencyResults();
+    clearSpeedTestCandidates();
+    _renderGeneration += 1;
+    invalidateRunConfigCache();
+    invalidateProxiesCache();
     void refreshProxies();
 });
 
@@ -3269,7 +4444,9 @@ const _renderExplanationBarFromStore = debounce(async () => {
     const proxiesPage = document.querySelector('[data-page="proxies"]');
     if (proxiesPage && !proxiesPage.classList.contains('hidden')) {
         try {
+            const generation = providerGeneration();
             const [data, settings] = await Promise.all([getProxiesCached().then(getProxiesMerged), getSettingsCached()]);
+            if (generation !== providerGeneration()) return;
             const uiGroupName = appStore.get('uiGroupName');
             const effectiveGroupName = appStore.get('effectiveGroupName');
             const observedGroupName = appStore.get('observedGroupName');
@@ -3289,54 +4466,29 @@ function formatNodeDisplayName(group, leaf) {
     return (leaf && leaf !== group) ? `${group} - ${leaf}` : (leaf || group);
 }
 
-// Check if observed node is in the current group (supports nested groups)
-/** @param {string} node @param {string} group @param {Record<string, any>} proxyMap @param {Set<string>} [visited] */
-const isNodeInGroup = (node, group, proxyMap, visited = new Set()) => {
-    if (!group || !proxyMap || visited.has(group)) return false;
-    visited.add(group);
-    const entry = proxyMap[group];
-    if (!entry || !entry.all) return false;
-    if (entry.all.includes(node)) return true;
-    return entry.all.some(/** @param {string} member */ member => isNodeInGroup(node, member, proxyMap, visited));
-};
-
 // Update capsule display when observed node or group changes (avoid full syncCoreConfig API calls)
 const updateCapsuleDisplay = () => {
     const currentNodeEl = document.getElementById('current-node-name');
-    if (!currentNodeEl) return;
+    if (!currentNodeEl || currentNodeEl.dataset.homeSwitchPending === '1') return;
 
     const currentGroupName = currentNodeEl.dataset.group;
     if (!currentGroupName) return;
+    const coreAtRead = coreReplacements();
+    const providersAtRead = providerGeneration();
+    const selectionAtRead = proxySwitchMark();
+    const cacheAtRead = proxiesCacheRevision();
 
-    getProxiesCached().then(getProxiesMerged).then(data => {
+    Promise.all([getProxiesCached().then(getProxiesMerged), import('./home-stats.js')]).then(([data, { displayedLeaf }]) => {
         // Verify the group hasn't changed during the async API call to prevent race conditions
-        if (currentNodeEl.dataset.group !== currentGroupName) return;
+        if (coreReplacements() !== coreAtRead || providerGeneration() !== providersAtRead
+            || proxySwitchedSince(selectionAtRead) || proxiesCacheRevision() !== cacheAtRead
+            || currentNodeEl.dataset.group !== currentGroupName || currentNodeEl.dataset.homeSwitchPending === '1') return;
 
         const proxyMap = data?.proxies;
-        // Read latest values inside the callback to prevent stale closures
-        const observedNodeName = appStore.get('observedNodeName');
-        const observedGroupName = appStore.get('observedGroupName');
-
-        // If no observed node or group, revert to default leaf node display
-        if (!observedNodeName || !observedGroupName) {
-            const leafNode = resolveLeafNode(currentGroupName, proxyMap);
-            currentNodeEl.textContent = formatNodeDisplayName(currentGroupName, leafNode);
-            return;
-        }
-
-        // Check if observed node is related to current group
-        // Only use exact group match or membership check
-        const isRelated = currentGroupName === observedGroupName ||
-            (proxyMap && isNodeInGroup(observedNodeName, currentGroupName, proxyMap));
-
-        if (isRelated) {
-            // Dynamically append observed node name when it differs from group name
-            currentNodeEl.textContent = formatNodeDisplayName(currentGroupName, observedNodeName);
-        } else {
-            // Revert to default leaf node display if not related
-            const leafNode = resolveLeafNode(currentGroupName, proxyMap);
-            currentNodeEl.textContent = formatNodeDisplayName(currentGroupName, leafNode);
-        }
+        const leaf = displayedLeaf(proxyMap || {}, currentGroupName);
+        const leafName = leaf?.name || Object.keys(proxyMap || {}).find((key) => proxyMap[key] === leaf)
+            || resolveLeafNode(currentGroupName, proxyMap);
+        currentNodeEl.textContent = formatNodeDisplayName(currentGroupName, leafName);
     }).catch(() => {});
 };
 
@@ -3382,6 +4534,10 @@ async function nextAutoTestSecs() {
  */
 async function autoTestProbe(name, stopped, passSignal) {
     try {
+        // A test of this node started from here on (a single-node retest) is
+        // newer than this one: its result, not this one, decides failover.
+        // Read, not bumped: the retest's own result must still show.
+        const testsBefore = _nodeTestGen.get(name) || 0;
         // testProxy already handles abort internally and returns -1 on cancellation.
         const delay = await testProxy(name);
         const success = delay > 0 && delay < 999999;
@@ -3395,7 +4551,7 @@ async function autoTestProbe(name, stopped, passSignal) {
         }
         // Report to failover engine if enabled
         if (appStore.get('failoverEnabled')) {
-            void reportFailover(name, success);
+            void reportFailover(name, success, passSignal, () => (_nodeTestGen.get(name) || 0) === testsBefore);
         }
     } catch { /* skip individual failures */ }
     return true;
@@ -3411,14 +4567,15 @@ const _autoTest = {
     /** Check whether auto-test is enabled (setting + smart enabled). */
     _isEnabled() {
         const cssEnabled = document.documentElement.style.getPropertyValue('--smart-enabled');
-        return readAutoTestEnabled() && cssEnabled === '1';
+        return autoTestRuntimeConfirmed && readAutoTestEnabled() && cssEnabled === '1';
     },
 
     /** Run a single auto-test cycle for all nodes in the current proxy group. */
     async _runOnce() {
         if (!this._isEnabled() || this._running) return;
-        // A full test is running: try again later instead of ending the schedule.
-        if (appStore.get('isTestingLatency')) {
+        // A full test or a download test is running: try again later instead
+        // of ending the schedule (probes would share the download's bandwidth).
+        if (appStore.get('isTestingLatency') || isSpeedTestBusy() || _retestsInFlight.size > 0) {
             this._scheduleNext(AUTO_TEST_BUSY_RETRY_MS);
             return;
         }
@@ -3458,7 +4615,8 @@ const _autoTest = {
             let idx = 0;
             const workers = Array.from({ length: concurrency }, async () => {
                 while (idx < validProxies.length) {
-                    if (passSignal.aborted || getLatencyTestSignal() !== passSignal || stopped()) break;
+                    // A download test started meanwhile: leave the rest to the next pass.
+                    if (passSignal.aborted || getLatencyTestSignal() !== passSignal || stopped() || isSpeedTestBusy()) break;
                     const name = validProxies[idx++];
                     if (!(await autoTestProbe(name, stopped, passSignal))) break;
                 }
@@ -3522,7 +4680,9 @@ const _autoTest = {
 };
 
 /** Start the smart auto-test scheduler. */
-export function startSmartAutoTest() {
+/** @param {{confirmedRuntime?: boolean}} [options] */
+export function startSmartAutoTest({ confirmedRuntime = false } = {}) {
+    if (confirmedRuntime) autoTestRuntimeConfirmed = true;
     _autoTest.start();
 }
 

@@ -16,7 +16,7 @@
 import {
   MOCK_PROXIES, MOCK_CONFIG, MOCK_RULES, MOCK_SETTINGS,
   MOCK_VERSION, MOCK_CONFIG_LIST, getOSPaths, generateTrafficTick, generateLogLine,
-  getProxySet
+  getProxySet, demoText, demoData
 } from './mock-data.js';
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -24,13 +24,13 @@ import {
 // ═══════════════════════════════════════════════════════════════════════════
 
 let currentOS = 'windows';
-let proxyState = JSON.parse(JSON.stringify(MOCK_PROXIES));
+let proxyState = demoData(MOCK_PROXIES);
 let configState = JSON.parse(JSON.stringify(MOCK_CONFIG));
 let sysProxyEnabled = false;
 let tunEnabled = false;
 let autostartEnabled = false;
 let currentMode = 'rule';
-let selectedProxy = '🚀 节点选择';
+let selectedProxy = demoText('🚀 节点选择');
 let coreRunning = true;
 let uiScale = 1.0;
 
@@ -48,19 +48,19 @@ const subscriptions = [
   { id: 'sub-2', name: '备用订阅', url: 'https://backup.example.com/sub', enabled: false, updated: '2026-04-16T08:00:00Z', nodes: 18 },
 ];
 
-const ruleLibrary = [
+const ruleLibrary = demoData([
   { id: 'rule-1', name: 'AI 服务规则', rules: ['DOMAIN-SUFFIX,openai.com,AI', 'DOMAIN-SUFFIX,anthropic.com,AI'], created: '2026-04-15' },
   { id: 'rule-2', name: '流媒体规则', rules: ['DOMAIN-SUFFIX,netflix.com,Stream', 'DOMAIN-SUFFIX,youtube.com,Stream'], created: '2026-04-14' },
-];
+]);
 
-const ruleGroups = [
+const ruleGroups = demoData([
   { id: 'group-1', name: '默认分组', rules: ['rule-1', 'rule-2'], created: '2026-04-15' },
-];
+]);
 
-const overrides = [
+const overrides = demoData([
   { id: 'ov-1', name: '广告拦截', ext: '.yaml', type: 'script', enabled: true, content: 'payload:\n  - DOMAIN-SUFFIX,ad.com,REJECT', created: '2026-04-15' },
   { id: 'ov-2', name: '分流增强', ext: '.yaml', type: 'script', enabled: false, content: "# 分流增强 · Prism DSL\n__when__:\n  platform: [macos, windows]\n  enabled: true\n\nrules:\n  $prepend:\n    - \"DOMAIN-SUFFIX,anthropic.com,🤖 AI 服务\"\n    - \"DOMAIN-SUFFIX,openai.com,🤖 AI 服务\"\n    - \"DOMAIN-KEYWORD,adservice,REJECT\"\n  $append:\n    - \"MATCH,{{proxy}}\"\n\ndns:\n  $override:\n    enable: true\n    enhanced-mode: fake-ip\n    nameserver:\n      - https://doh.pub/dns-query\n", created: '2026-04-14' },
-];
+]);
 
 const connections = new Map();
 let connectionIdCounter = 1;
@@ -127,7 +127,7 @@ function emitTauriEvent(event, payload) {
 
 // Initialize mock connections (film dataset)
 function initConnections() {
-  const rows = [
+  const rows = demoData([
     ['api.anthropic.com','Claude','🤖 AI 服务','🇯🇵 日本 东京 01','DOMAIN-SUFFIX'],
     ['github.com','Safari','🚀 节点选择','🇭🇰 香港 03 IPLC','DOMAIN-SUFFIX'],
     ['www.youtube.com','Chrome','🚀 节点选择','🇭🇰 香港 03 IPLC','GEOSITE'],
@@ -140,7 +140,7 @@ function initConnections() {
     ['www.bilibili.com','Safari','DIRECT','DIRECT','GEOIP'],
     ['x.com','Arc','🚀 节点选择','🇭🇰 香港 03 IPLC','DOMAIN-SUFFIX'],
     ['crates.io','cargo','🚀 节点选择','🇭🇰 香港 03 IPLC','DOMAIN-SUFFIX'],
-  ];
+  ]);
   let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
   rows.forEach((r, i) => {
     const id = `conn-${connectionIdCounter++}`;
@@ -246,7 +246,7 @@ proxy-groups:
     if (args?.configPath) {
       settingsState.last_config = args.configPath;
       const newProxySet = getProxySet(args.configPath);
-      proxyState = JSON.parse(JSON.stringify(newProxySet));
+      proxyState = demoData(newProxySet);
       console.log('[Mock API] Switched proxy set to:', args.configPath, '(nodes:', Object.keys(proxyState.proxies).length, ')');
     }
     return { port: 9090, pid: 12345, secret: 'mock-secret-' + Date.now() };
@@ -256,7 +256,7 @@ proxy-groups:
   'get_core_uptime': () => 93784,
   'update_core': () => null,
   'get_latest_version': () => ({ version: '1.19.0', name: 'Meta' }),
-  'get_latest_client_version': () => ({ version: '0.5.0', download_url: '', notes: '' }),
+  'get_latest_client_version': () => ({ version: '2.6.1', download_url: '', notes: '' }),
   // current UI (settings UA builder) expects { verge, mihomo_party, flclash } version strings
   'get_latest_client_versions': () => ({ verge: '2.4.3', mihomo_party: '1.9.5', flclash: '0.8.92' }),
   'set_page_busy': () => null,
@@ -344,7 +344,8 @@ proxy-groups:
   'exempt_uwp_apps': () => null,
 
   // ─── Rule Library ──────────────────────────────────────────────────
-  'rule_list': () => ({ rules: ruleLibrary }),
+  // rule_library.rs rule_list → Vec<RuleFileInfo>
+  'rule_list': () => ruleLibrary.map(r => ({ filename: r.name + '.prism.yaml', rule_count: r.rules.length, source: 'local', enabled: true, read_only: false })),
   'rule_read': (args) => ruleLibrary.find(r => r.id === args?.id) || null,
   'rule_extract_from_profile': (args) => {
     const configName = args?.profile || settingsState.last_config;
@@ -399,7 +400,7 @@ proxy-groups:
   },
   'rule_import_file': () => ({ id: `rule-${Date.now()}`, count: 5 }),
   'rule_import_url': () => ({ id: `rule-${Date.now()}`, count: 8 }),
-  'rule_group_list': () => ({ groups: ruleGroups }),
+  'rule_group_list': () => ({ groups: ruleGroups.map(g => ({ name: g.name, files: g.rules.map(id => { const r = ruleLibrary.find(x => x.id === id); return r ? r.name + '.prism.yaml' : id; }) })) }),
   'rule_group_create': (args) => {
     const group = { id: `group-${Date.now()}`, name: args?.name || '新分组', rules: args?.rules || [], created: new Date().toISOString() };
     ruleGroups.push(group);
@@ -516,8 +517,11 @@ proxy-groups:
 
   // ─── Settings (partial) ───────────────────────────────────────────
   'patch_settings': (args) => {
-    if (args?.settings) {
-      settingsState = { ...settingsState, ...args.settings };
+    // current UI sends { patch } (settings.rs patch_settings); older callers sent { settings }
+    const patch = args?.patch ?? args?.settings;
+    if (patch && typeof patch === 'object') {
+      settingsState = { ...settingsState, ...patch };
+      if (patch.theme) localStorage.setItem('zephyr-theme', patch.theme);
     }
     return null;
   },
@@ -532,7 +536,8 @@ proxy-groups:
 
   // ─── Prism Engine ──────────────────────────────────────────────────
   'prism_apply': () => { emitTauriEvent('prism-event', { type: 'applied' }); return null; },
-  'prism_rebuild': () => null,
+  // prism rebuild → ApplyResult with a confirmed hot reload (main.js handleStartupRebuildResult)
+  'prism_rebuild': () => ({ hot_reload_success: true, status: { hot_reload_success: true }, stats: { succeeded: 2, total_patches: 2 }, rule_annotations: [{ index: 0, source: demoText('分流增强') }, { index: 1, source: demoText('分流增强') }] }),
   'prism_status': () => ({ active: false, rules_count: 0 }),
   'prism_list_rules': () => ({ rules: [] }),
   'prism_preview_rules': (args) => ({ rules: [{ type: 'DOMAIN-SUFFIX', payload: 'preview.example.com', proxy: 'GLOBAL' }] }),
@@ -552,10 +557,13 @@ proxy-groups:
   'prism_read_raw_profile': () => ({ content: '# Raw profile content' }),
 
   // ─── Logs ──────────────────────────────────────────────────────────
-  'read_core_log': () => {
-    const lines = [];
-    for (let i = 0; i < 100; i++) lines.push(generateLogLine());
-    return lines.join('\n');
+  // core_log.rs read_core_log → ReadLogResult; mihomo's logfmt lines (log-highlight.js CORE_LINE_RE)
+  'read_core_log': (args) => {
+    const all = mockCoreLogLines();
+    const off = Math.max(0, Number(args?.offset) || 0);
+    const lines = off === 0 ? all : [];
+    const size = all.join('\n').length + 1;
+    return { lines, next_offset: off === 0 ? size : off, file_size: size, has_more: false, rotated: false };
   },
 
   // ─── File/Folder ───────────────────────────────────────────────────
@@ -613,7 +621,7 @@ proxy-groups:
   // ─── Misc ──────────────────────────────────────────────────────────
   'smart_config': () => smartConfigData,
   'get_portable_mode': () => false,
-  'get_app_version': () => '0.5.0',
+  'get_app_version': () => '2.6.1',   // film-v4: the release version (release.yml writes the tag into tauri.conf.json)
 
   // ─── Smart Proxy Selector ──────────────────────────────────────────
   'smart_score': (args) => ({ name: args?.name || 'node', score: Math.floor(Math.random() * 100) }),
@@ -679,7 +687,129 @@ proxy-groups:
   'write_frontend_log': () => null,
   'export_backup': () => ({ success: true, count: 1 }),
   'import_backup': () => ({ success: true, count: 1 }),
+
+  // ─── v2.6 UI commands (film-v4 refresh against main 57aa1f5) ────────
+  // Core identity / confirmed-runtime admission (lib.rs, runtime_dns.rs, speed_test.rs)
+  'get_core_instance_revision': () => 1,
+  'speed_test_generation': () => 1,
+  'speed_test_ready_generation': () => 1,
+  'speed_test_group_owned': () => true,
+  'speed_test_port': () => 7899,
+  'runtime_dns_ready': () => true,
+  'apply_runtime_dns': (args) => { if (args && args.dns) { configState.dns = Object.assign({}, configState.dns, args.dns, { enable: args.enabled !== false }); } return null; },
+  'read_confirmed_tunnels': () => [],
+  'update_subscription_private_network': () => null,
+  'prism_get_last_trace': () => [],
+  'prism_insert_rule_available': () => null,
+  // TUN (tun_manager.rs): runtime apply + persisted preference
+  'apply_runtime_tun': (args) => { const on = !!(args && args.enable); tunEnabled = on; configState.tun = Object.assign({}, configState.tun, { enable: on }); emitTauriEvent('tray-tun-changed', { enabled: on }); return null; },
+  'record_tun_enabled': (args) => { const on = !!(args && args.enable); tunEnabled = on; settingsState.tun_enabled = on; configState.tun = Object.assign({}, configState.tun, { enable: on }); return null; },
+  'is_process_elevated': () => true,
+  'can_elevate_as_self': () => true,
+  'restart_as_admin_cmd': () => null,
+  // Node switching through the backend (runtime_dns.rs switch_proxy_node / lib.rs switch_global_node)
+  'switch_proxy_node': (args) => { const g = proxyState.proxies[args?.group]; if (g && args?.name) g.now = args.name; return null; },
+  'switch_global_node': (args) => { const g = proxyState.proxies.GLOBAL; const same = !!(g && g.now === args?.name); if (g && args?.name) g.now = args.name; return same; },
+  'is_sysproxy_owned_active': () => sysProxyEnabled,
+  // Download speed test (speed_test.rs): progress events every 500 ms, result = SpeedResult (camelCase)
+  'speed_test_select_node': (args) => { lastSpeedNode = args?.name ?? null; return null; },
+  'speed_test_cancel': () => { speedTestCancelled = true; return null; },
+  'speed_test_download': (args) => mockSpeedDownload(args || {}),
+  // Exit IP & node details (speed_test.rs ExitIp; snake_case fields, ip-info.com shape)
+  'lookup_exit_ip': (args) => mockExitIp(args || {}),
+  'lookup_exit_ip_cancel': () => null,
+  // Network coordinator (network_coordinator.rs NetworkState)
+  'get_network_state': () => ({ interface_type: 'wifi', is_connected: true, ssid: 'Studio-5G' }),
+  'notify_network_change': () => null,
+  // Misc
+  'open_log_folder': () => null,
+  'export_logs': () => null,
+  'end_update_hold': () => null,
+  'get_third_party_licenses': () => 'Zephyr bundles third-party software; see THIRD-PARTY-LICENSES.txt.',
+  'get_flatpak_mode': () => false,
+  'get_process_icon': () => null,
 };
+
+let speedTestCancelled = false;
+
+// Film dataset: a plausible mihomo core log, timestamped relative to page load.
+const LOG_T0 = Date.now() - 95_000;
+let _coreLog = null;
+function mockCoreLogLines() {
+  if (_coreLog) return _coreLog;
+  const L = (dt, level, msg) => `time="${new Date(LOG_T0 + dt).toISOString()}" level=${level} msg="${msg.replace(/"/g, '\\"')}"`;
+  const rows = [
+    [0, 'info', 'Start initial configuration in progress'],
+    [120, 'info', 'Geodata Loader mode: memconservative'],
+    [180, 'info', 'Geosite Matcher implementation: succinct'],
+    [420, 'info', 'Initial configuration complete, total time: 412ms'],
+    [460, 'info', 'RESTful API listening at: 127.0.0.1:9090'],
+    [470, 'info', 'Mixed(http+socks) proxy listening at: 127.0.0.1:7890'],
+    [900, 'info', 'Start initial Compatible provider default'],
+    [2300, 'info', '[TCP] 127.0.0.1:51822 --> api.anthropic.com:443 match DomainSuffix(anthropic.com) using 🤖 AI 服务[🇯🇵 日本 东京 01]'],
+    [2900, 'info', '[TCP] 127.0.0.1:51830 --> github.com:443 match DomainSuffix(github.com) using 🚀 节点选择[🇭🇰 香港 03 IPLC]'],
+    [3400, 'info', '[TCP] 127.0.0.1:51836 --> www.youtube.com:443 match GeoSite(youtube) using 🚀 节点选择[🇭🇰 香港 03 IPLC]'],
+    [4100, 'info', '[UDP] 127.0.0.1:61402 --> rr3---sn-i3b7kn7s.googlevideo.com:443 match GeoSite(youtube) using 🚀 节点选择[🇭🇰 香港 03 IPLC]'],
+    [5200, 'info', '[TCP] 127.0.0.1:51851 --> api.openai.com:443 match DomainSuffix(openai.com) using 🤖 AI 服务[🇯🇵 日本 东京 01]'],
+    [6800, 'info', '[TCP] 127.0.0.1:51866 --> registry.npmjs.org:443 match DomainSuffix(npmjs.org) using 🚀 节点选择[🇭🇰 香港 03 IPLC]'],
+    [7600, 'info', '[TCP] 127.0.0.1:51870 --> www.bilibili.com:443 match GeoIP(cn) using DIRECT'],
+    [9100, 'warning', '[TCP] dial 🇬🇧 英国 伦敦 01 (match RuleSet(ads)/REJECT) to adservice.example.net:443 error: rejected by rule'],
+    [11200, 'info', '[TCP] 127.0.0.1:51902 --> www.figma.com:443 match Match using 🚀 节点选择[🇭🇰 香港 03 IPLC]'],
+    [13400, 'info', '[TCP] 127.0.0.1:51917 --> open.spotify.com:443 match Match using 🚀 节点选择[🇸🇬 新加坡 01]'],
+    [15800, 'info', '[TCP] 127.0.0.1:51933 --> crates.io:443 match DomainSuffix(crates.io) using 🚀 节点选择[🇭🇰 香港 03 IPLC]'],
+  ];
+  _coreLog = rows.map(([dt, lv, m]) => L(dt, lv, demoText(m)));
+  return _coreLog;
+}
+
+// backend-event entries for the console's "recent events" card (backend-events.js _handleBackendEvent)
+setTimeout(() => {
+  const now = Date.now();
+  [
+    [-61000, 'info', 'Core', 'mihomo started · mixed-port 7890 · controller 127.0.0.1:9090'],
+    [-60500, 'info', 'Prism', 'Rules rebuilt: 2 patches applied'],
+    [-42000, 'info', 'Subscription', 'subscription updated · 15 nodes'],
+    [-12000, 'info', 'Network', 'Wi-Fi Studio-5G connected'],
+  ].forEach(([dt, level, module, message]) => emitTauriEvent('backend-event', { level, module, message, timestamp: now + dt }));
+}, 1200);
+// Deterministic per-node download speeds (bytes/s) for the film dataset.
+const SPEED_BPS = demoData({
+  '🇭🇰 香港 03 IPLC': 41.8e6, '🇭🇰 香港 01': 27.4e6, '🇭🇰 香港 02': 24.9e6, '🇯🇵 日本 东京 01': 33.6e6, '🇯🇵 日本 大阪 02': 21.3e6,
+  '🇸🇬 新加坡 01': 19.7e6, '🇸🇬 新加坡 02': 17.2e6, '🇹🇼 台湾 01': 22.6e6, '🇺🇸 美国 硅谷 01': 12.4e6, '🇺🇸 美国 洛杉矶 02': 10.9e6,
+  '🇰🇷 韩国 首尔 01': 18.2e6, '🇬🇧 英国 伦敦 01': 7.6e6,
+});
+let lastSpeedNode = null;
+function mockSpeedDownload({ id, run, maxSecs }) {
+  speedTestCancelled = false;
+  const node = lastSpeedNode;
+  let h = 0; for (const ch of String(node || id || '')) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  const peak = SPEED_BPS[node] || (8e6 + (h % 26000) / 1000 * 1e6);
+  const secs = Math.min(3, Math.max(1, Number(maxSecs) || 3));   // demo: a short run, same event cadence as the backend
+  return new Promise((resolve) => {
+    const t0 = performance.now(); let bytes = 0; let k = 0;
+    const tick = () => {
+      if (speedTestCancelled) { resolve({ bytes: 0, elapsedMs: Math.round(performance.now() - t0), peakBps: 0, cancelled: true }); return; }
+      k++;
+      const bps = Math.round(peak * (0.82 + 0.18 * Math.min(1, k / 3)));
+      bytes += Math.round(bps / 2);
+      emitTauriEvent('speed-test-progress', { id, run: run ?? null, bytes, bps });
+      if (k >= secs * 2) { resolve({ bytes, elapsedMs: Math.round(performance.now() - t0), peakBps: Math.round(peak), cancelled: false }); return; }
+      setTimeout(tick, 500);
+    };
+    setTimeout(tick, 500);
+  });
+}
+const EXIT_IPS = {
+  HK: { ip: '203.0.113.48', country: 'HK', country_name: 'Hong Kong', continent_name: 'Asia', is_eu: false, region: 'Hong Kong', region_code: 'HK', city: 'Hong Kong', district: 'Kwai Tsing', latitude: 22.3526, longitude: 114.1290, timezone: 'Asia/Hong_Kong', asn: 64512, as_name: 'EXAMPLE-IPLC-HK', isp: 'Example Transit HK', org: 'Example Edge Network', connection_type: 'hosting', user_type: 'hosting' },
+  JP: { ip: '198.51.100.23', country: 'JP', country_name: 'Japan', continent_name: 'Asia', is_eu: false, region: 'Tokyo', region_code: '13', city: 'Tokyo', district: 'Minato', latitude: 35.6581, longitude: 139.7516, timezone: 'Asia/Tokyo', asn: 64513, as_name: 'EXAMPLE-NET-JP', isp: 'Example Cloud Japan', org: 'Example Edge Network', connection_type: 'hosting', user_type: 'hosting' },
+  SG: { ip: '192.0.2.77', country: 'SG', country_name: 'Singapore', continent_name: 'Asia', is_eu: false, region: 'Singapore', region_code: '01', city: 'Singapore', latitude: 1.2897, longitude: 103.8501, timezone: 'Asia/Singapore', asn: 64514, as_name: 'EXAMPLE-NET-SG', isp: 'Example Cloud Singapore', org: 'Example Edge Network', connection_type: 'hosting', user_type: 'hosting' },
+  US: { ip: '198.51.100.141', country: 'US', country_name: 'United States', continent_name: 'North America', is_eu: false, region: 'California', region_code: 'CA', city: 'Los Angeles', latitude: 34.0522, longitude: -118.2437, timezone: 'America/Los_Angeles', asn: 64515, as_name: 'EXAMPLE-NET-US', isp: 'Example Cloud US', org: 'Example Edge Network', connection_type: 'hosting', user_type: 'hosting' },
+};
+function mockExitIp({ leaf }) {
+  const n = String(leaf || lastSpeedNode || '');
+  const cc = /日本|Tokyo|Osaka/.test(n) ? 'JP' : /新加坡|Singapore/.test(n) ? 'SG' : /美国|Silicon Valley|Los Angeles/.test(n) ? 'US' : 'HK';
+  return new Promise((resolve) => setTimeout(() => resolve({ ...EXIT_IPS[cc], source: 'ip-info.com' }), 450));
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Inject into Tauri Internals
@@ -751,7 +881,7 @@ window.fetch = async function(input, init) {
       return mockResponse(configState);
     }
     if (path === '/rules') {
-      return mockResponse(MOCK_RULES);
+      return mockResponse(demoData(MOCK_RULES));
     }
     if (path === '/connections') {
       const conns = Array.from(connections.values());
@@ -765,6 +895,14 @@ window.fetch = async function(input, init) {
     }
     if (path === '/version') {
       return mockResponse(MOCK_VERSION);
+    }
+    // film-v4: GET /proxies/:name (api.js readProxyRecord → exit IP / node details), with a stable adapter id
+    if (path.startsWith('/proxies/') && !path.includes('/delay')) {
+      let nm = ''; try { nm = decodeURIComponent(path.slice('/proxies/'.length).split('?')[0]); } catch (e) {}
+      const rec = proxyState.proxies && proxyState.proxies[nm];
+      if (!rec) return new Response(JSON.stringify({ message: 'resource not found' }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+      let h = 0; for (const c of nm) h = (h * 31 + c.codePointAt(0)) >>> 0;
+      return mockResponse({ ...rec, id: rec.id || `adapter-${h.toString(16)}` });
     }
     if (path.includes('/delay')) {
       let nm = ''; try { nm = decodeURIComponent(path.split('/')[2] || ''); } catch(e) {}
@@ -874,6 +1012,9 @@ window.fetch = async function(input, init) {
     }
     if (path === '/connections') {
       connections.clear();
+      // film-v4: like a real client, the apps reconnect a moment later (a mode switch closes every connection)
+      clearTimeout(window.__demoReconnect);
+      window.__demoReconnect = setTimeout(() => { if (connections.size === 0) initConnections(); }, 1200);
       return mockResponse(null);
     }
   }

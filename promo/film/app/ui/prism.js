@@ -10,11 +10,16 @@
  * @module ui/prism
  */
 
-import { invoke } from '../api.js';
+import { invoke, clearProviderCache } from '../api.js';
 import { COMMANDS } from '@zephyr/shared';
+import { Bus, Events } from './events.js';
+import { invalidateProxiesCache, invalidateConfigCache } from './cache.js';
+import { invalidateRunConfigCache } from './run-config-cache.js';
+import { t } from '../i18n.js';
 
-/** @type {string[]} Cached trace from the last apply() call. Updated automatically. */
-let _lastTrace = [];
+// A stuck settings read must not keep all later rule saves waiting forever.
+// DNS contention can last 60 s, followed by a 5 s preference save.
+const RESTORE_TIMEOUT_MS = 70_000;
 
 // ═══════════════════════════════════════════════════════════════════════
 //  Plugin System
@@ -97,7 +102,7 @@ export async function pluginCheckPermission(pluginId, permission) {
 //  Script Engine
 // ═══════════════════════════════════════════════════════════════════════
 
-/** Execute a script against the running config.
+/** Execute a script in the sandbox with a copy of the running config.
  *  @param {string} script - JavaScript source code
  *  @param {string} scriptName - Name for logging
  *  @returns {Promise<{logs: Array<{level: string, message: string}>, duration_us: number, success: boolean, error: string|null}>}
@@ -265,9 +270,20 @@ export async function smartTrimHistory(maxRecords) {
 /** Apply all .prism.yaml patches and reload config. Options: { skipDisabled?: bool, validateOutput?: bool } */
 export async function apply(/** @type {object|undefined} */ options = undefined) {
     const result = await invoke(COMMANDS.PRISM.APPLY, { options: options ?? null });
-    // Cache trace for handleViewChanges — avoids recompilation on "View Impact".
-    if (Array.isArray(result?.trace)) {
-        _lastTrace = result.trace;
+    // The core reloaded the written config: what lives only in the running
+    // core (the DNS rewrite) is put back before this reports.
+    const reloaded = result?.status?.hot_reload_success ?? result?.hot_reload_success;
+    // A rejected candidate does not describe the configuration the core runs.
+    const uncertain = result?.status?.hot_reload_uncertain ?? result?.hot_reload_uncertain;
+    if (reloaded !== true && uncertain === true) await restoreAfterReload(false);
+    if (result && reloaded === true && !(await restoreAfterReload())) {
+        return {
+            ...result,
+            core_reload_confirmed: true,
+            runtime_restore_success: false,
+            hot_reload_success: false,
+            ...(result.status && typeof result.status === 'object' ? { status: { ...result.status, hot_reload_success: false } } : {}),
+        };
     }
     return result;
 }
@@ -291,14 +307,22 @@ export async function listRules() {
     return invoke(COMMANDS.PRISM.LIST_RULES);
 }
 
+/** The runtime rules and their editable annotations, read with writers excluded.
+ * @param {string | null} [sourceFile] include the selected source's file version
+ */
+export async function listRuleSnapshot(sourceFile = null) {
+    return invoke(COMMANDS.PRISM.LIST_RULES, { withRunningRules: true, sourceFile });
+}
+
 /** Preview rule changes for a specific patch. */
 export async function previewRules(/** @type {string} */ patchId) {
     return invoke(COMMANDS.PRISM.PREVIEW_RULES, { patchId });
 }
 
-/** Get cached trace from the last apply() — returns in-memory cache, no IPC. */
+/** Get the last confirmed trace, including background builds outside this webview. */
 export async function getLastTrace() {
-    return _lastTrace;
+    const trace = await invoke(COMMANDS.PRISM.GET_LAST_TRACE);
+    return Array.isArray(trace) ? trace : [];
 }
 
 /** Check if a rule at the given index is managed by Prism. */
@@ -313,6 +337,14 @@ export async function isPrismRule(/** @type {number} */ index) {
  */
 export async function insertRule(rule, position, groupId) {
     return invoke(COMMANDS.PRISM.INSERT_RULE, { rule, position, groupId: groupId ?? null });
+}
+
+/** Check whether insertion can safely use the current compiled output.
+ * @param {string} [position]
+ * @returns {Promise<void>}
+ */
+export async function requireRuleInsertion(position = 'append') {
+    return invoke(COMMANDS.PRISM.INSERT_RULE_AVAILABLE, { position });
 }
 
 /** Insert a rule from a string at the specified position.
@@ -332,9 +364,81 @@ export async function toggleGroup(/** @type {string} */ groupId, /** @type {bool
 
 /** Rebuild: reset run_config.yaml to the original profile, then re-apply all patches.
  *  This produces a clean result — previously appended rules from disabled/skipped
- *  patches are properly removed. */
-export async function rebuild(/** @type {object|undefined} */ options = undefined) {
-    return invoke(COMMANDS.PRISM.REBUILD, { options: options ?? null });
+ *  patches are properly removed. The lifecycle recovery caller includes enabled
+ *  overrides, then restores selections and DNS after the combined reload. */
+export async function rebuild(/** @type {object|undefined} */ options = undefined, { withOverrides = false } = {}) {
+    /** @type {any} */
+    const result = await invoke(COMMANDS.PRISM.REBUILD, { options: options ?? null, ...(withOverrides ? { withOverrides: true } : {}) });
+    reportBookkeeping(result);
+    // View Impact describes the confirmed build, never a rejected candidate.
+    return result;
+}
+
+/** @param {any} result */
+function reportBookkeeping(result) {
+    if (!result?.removal_bookkeeping_error) return;
+    void import('./notifications.js').then(({ showNotification }) => {
+        showNotification(String(result.removal_bookkeeping_error), 'warning');
+    }).catch(() => {});
+}
+
+/**
+ * Build the profile, rule files and enabled overrides in one backend turn,
+ * then reload once. No intermediate config is made active.
+ * @param {object|undefined} [options]
+ * @returns {Promise<any>} the rebuild result
+ */
+export async function rebuildWithOverrides(options = undefined) {
+    /** @type {any} */
+    const result = await invoke(COMMANDS.PRISM.REBUILD, { options: options ?? null, withOverrides: true });
+    if (!result) return result;
+    reportBookkeeping(result);
+    /** @param {any} r */
+    const notRunning = (r) => ({
+        ...r,
+        hot_reload_success: false,
+        ...(r.status && typeof r.status === 'object' ? { status: { ...r.status, hot_reload_success: false } } : {}),
+    });
+    // Nothing was rebuilt (no active profile): saved, but not running yet.
+    if (result.skipped) return notRunning(result);
+    const reloaded = result?.status?.hot_reload_success ?? result?.hot_reload_success;
+    if (reloaded !== true) {
+        if (result.hot_reload_uncertain === true) await restoreAfterReload(false);
+        return notRunning(result);
+    }
+    // The core reloaded the config: what lives only in the running core (the
+    // DNS rewrite) is put back, as after a restart, before this reports.
+    return await restoreAfterReload() ? result : {
+        ...notRunning(result), core_reload_confirmed: true, runtime_restore_success: false,
+    };
+}
+
+/**
+ * Tell the pages the running config was replaced, and wait for what they
+ * restore on it (the DNS rewrite). False when some of it could not be restored.
+ * @param {boolean} [confirmed] false when restoring after an uncertain reload
+ * @returns {Promise<boolean>}
+ */
+async function restoreAfterReload(confirmed = true) {
+    /** @type {Promise<unknown>[]} */
+    const restoring = [];
+    // Its groups, nodes and settings may have changed: no page may read the old ones.
+    invalidateProxiesCache();
+    invalidateConfigCache();
+    invalidateRunConfigCache();
+    clearProviderCache();
+    Bus.emit(Events.CONFIG_UPDATED, { reloaded: confirmed, restoreRuntime: true, waitFor: (/** @type {Promise<unknown>} */ p) => { restoring.push(p); } });
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer;
+    const expired = new Promise((resolve) => { timer = setTimeout(() => resolve(false), RESTORE_TIMEOUT_MS); });
+    try {
+        return await Promise.race([
+            Promise.allSettled(restoring).then((settled) => settled.every((r) => r.status === 'fulfilled' && r.value !== false)),
+            expired,
+        ]) === true;
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -498,6 +602,7 @@ export async function traceFilterBySource(source) {
  * @property {'local'|'remote'} type
  * @property {'js'|'prismYaml'} ext
  * @property {boolean} enabled
+ * @property {boolean} [pendingRemoval]
  * @property {boolean} global
  * @property {string[]} profileIds
  * @property {string|null} url
@@ -516,6 +621,8 @@ export async function traceFilterBySource(source) {
  * @property {number} durationUs
  * @property {boolean} success
  * @property {boolean} configModified
+ * @property {boolean} [reloaded] false when saved with no running core
+ * @property {boolean} [reloadUncertain] a dispatched reload may be live without confirmation
  * @property {string|null} error
  * @property {{level: string, message: string}[]} logs
  */
@@ -570,7 +677,24 @@ export async function overrideGetContent(id) {
  *  @returns {Promise<OverrideLog>}
  */
 export async function overrideSetContent(id, content, dryRun = false, saveOnly = false) {
-    return invoke(COMMANDS.OVERRIDE.SET_CONTENT, saveOnly ? { id, content, dryRun, saveOnly } : { id, content, dryRun });
+    const result = await invoke(COMMANDS.OVERRIDE.SET_CONTENT, saveOnly ? { id, content, dryRun, saveOnly } : { id, content, dryRun });
+    return dryRun || saveOnly ? result : restoreAfterOverride(result);
+}
+
+/**
+ * A live single-override command only succeeds after its reload was accepted.
+ * Clear node diagnostics and restore running-only settings before reporting it.
+ * @param {OverrideLog} result
+ * @returns {Promise<OverrideLog>}
+ */
+async function restoreAfterOverride(result) {
+    if (result?.reloadUncertain === true) {
+        await restoreAfterReload(false);
+        return result;
+    }
+    if (!result?.success || !result.configModified || result.reloaded === false) return result;
+    if (await restoreAfterReload()) return result;
+    return { ...result, success: false, error: t('requireRestart') };
 }
 
 /** Reorder override items.
@@ -601,7 +725,7 @@ export async function overrideTest(id) {
  *  @returns {Promise<OverrideLog>}
  */
 export async function overrideRefreshRemote(id) {
-    return invoke(COMMANDS.OVERRIDE.REFRESH_REMOTE, { id });
+    return restoreAfterOverride(await invoke(COMMANDS.OVERRIDE.REFRESH_REMOTE, { id }));
 }
 
 /** Apply all enabled overrides.

@@ -32,10 +32,11 @@ const RELEASES_URL = 'https://github.com/Juwan-Hwang/Zephyr/releases/latest';
  * @typedef {'idle'|'checking'|'latest'|'available'|'installing'|'done'|'check-failed'|'install-failed'} UpdatePhase
  * @typedef {{
  *   phase: UpdatePhase,
- *   app: string, core: string, portable: boolean,
+ *   app: string, core: string, portable: boolean, flatpak: boolean,
  *   coreLatest: { version: string, url: string } | null,
  *   clientLatest: { version: string, notes: string } | null,
  *   target: 'core'|'client'|null, coreDone: boolean, clientCurrent: boolean,
+ *   clientVariant: 'full'|'lite'|null,
  *   progress: number, stage: string, error: string, warning: string, checkError: string,
  * }} UpdateState
  * @typedef {{ onCoreUpdated?: (result: any) => Promise<void> | void, closeQuits?: () => boolean }} UpdateDeps
@@ -44,8 +45,9 @@ const RELEASES_URL = 'https://github.com/Juwan-Hwang/Zephyr/releases/latest';
 /** @returns {UpdateState} */
 function freshState() {
     return {
-        phase: 'idle', app: '', core: '', portable: false,
+        phase: 'idle', app: '', core: '', portable: false, flatpak: false,
         coreLatest: null, clientLatest: null, target: null, coreDone: false, clientCurrent: false,
+        clientVariant: null,
         progress: 0, stage: '', error: '', warning: '', checkError: '',
     };
 }
@@ -185,17 +187,23 @@ async function runCheck() {
     // invoke() throws synchronously without IPC: an async wrapper turns that
     // into a failed lookup instead of leaving "checking" up.
     const call = async (/** @type {string} */ cmd) => invoke(cmd);
-    const [coreRes, clientRes, appRes, localCoreRes, portableRes] = await Promise.allSettled([
+    const [coreRes, clientRes, appRes, localCoreRes, portableRes, flatpakRes] = await Promise.allSettled([
         call(COMMANDS.GET_LATEST_VERSION),
         call(COMMANDS.GET_LATEST_CLIENT_VERSION),
         call(COMMANDS.GET_APP_VERSION),
         call(COMMANDS.GET_CORE_VERSION),
         call(COMMANDS.GET_PORTABLE_MODE),
+        call(COMMANDS.GET_FLATPAK_MODE),
     ]);
+    // A Flatpak build is updated by Flatpak (#1449): the backend refuses the
+    // client lookup there, so only the core counts and this dialog stays the
+    // way to update the core by hand.
+    const flatpak = settledValue(flatpakRes) === true;
+    state.flatpak = flatpak;
     /** @type {any} */
     const core = settledValue(coreRes);
     /** @type {any} */
-    const client = settledValue(clientRes);
+    const client = flatpak ? null : settledValue(clientRes);
     state.app = String(settledValue(appRes) || '');
     state.core = String(settledValue(localCoreRes) || '');
     // Unknown portable mode is treated as portable: the releases page always
@@ -211,7 +219,7 @@ async function runCheck() {
     // A source that could not be read is not "up to date". With an update
     // found the problem is still shown, so the other row isn't taken as current.
     // Portable mode only matters for installing an app update.
-    const lookups = [coreRes, clientRes, appRes, localCoreRes];
+    const lookups = flatpak ? [coreRes, appRes, localCoreRes] : [coreRes, clientRes, appRes, localCoreRes];
     if (state.clientLatest) lookups.push(portableRes);
     state.error = checkProblem(lookups, core, client);
     state.checkError = state.error;
@@ -421,8 +429,10 @@ async function installTarget(target) {
     render();
     if (target === 'client') {
         // The backend looks up the release again before downloading; when it
-        // turns out to be the running version, no installer opens.
-        const result = await invoke(COMMANDS.UPDATE_CLIENT);
+        // turns out to be the running version, no installer opens. The
+        // variant settled when the install started is passed along; without
+        // one the backend picks the variant itself.
+        const result = await invoke(COMMANDS.UPDATE_CLIENT, state.clientVariant ? { variant: state.clientVariant } : undefined);
         if (result === CLIENT_ALREADY_CURRENT) {
             state.clientCurrent = true;
             state.clientLatest = null;
@@ -492,6 +502,14 @@ async function runInstall() {
     state.phase = 'installing';
     state.error = '';
     state.clientCurrent = false;
+    // The package variant is settled when the install starts, not when the
+    // app step runs: by then the core has just been updated, so asking again
+    // would never see that both had updates. With both, the recommended
+    // package is Full unless the user picked Lite; a retry keeps the choice
+    // the first run made.
+    if (!state.clientVariant && targets.includes('core') && targets.includes('client')) {
+        state.clientVariant = 'full';
+    }
     // A retry after the app installer failed installs only the app: keep the
     // earlier core result so the outcome still names it.
     if (targets[0] === 'core') {
@@ -640,7 +658,16 @@ function bodyHTML() {
         case 'checking':
             return statusHead('muted', ICONS.spinner, t('updChecking', 'Checking for updates…'));
         case 'latest':
-            return statusHead('success', ICONS.check, t('updUpToDate', 'You’re up to date'), t('updUpToDateDesc', 'Zephyr and its core are on the latest versions.'))
+            return statusHead(
+                'success',
+                ICONS.check,
+                state.flatpak
+                    ? t('updCoreUpToDate', 'Core is up to date')
+                    : t('updUpToDate', 'You’re up to date'),
+                state.flatpak
+                    ? t('updCoreUpToDateFlatpakDesc', 'The core is on the latest version. Update Zephyr itself through Flatpak.')
+                    : t('updUpToDateDesc', 'Zephyr and its core are on the latest versions.'),
+            )
                 + versionRows();
         case 'available':
             return availableBody();
@@ -671,7 +698,14 @@ function availableActions() {
         if (!state.coreLatest) return [later, { ...releases, kind: 'primary' }];
         return [later, { ...releases, kind: 'ghost' }, { id: 'upd-install', label: t('updInstallCore', 'Update core only'), kind: 'primary' }];
     }
-    return [later, { id: 'upd-install', label: t('updInstall', 'Download and update'), kind: 'primary' }];
+    const install = { id: 'upd-install', label: t('updInstall', 'Download and update'), kind: /** @type {const} */ ('primary') };
+    if (state.coreLatest && state.clientLatest) {
+        // Both updates: the recommended download is the Full package, but
+        // the Lite package stays one click away — it pins that choice
+        // instead of leaving it to the backend's own pick.
+        return [later, { id: 'upd-lite', label: t('updLiteInstead', 'Download Lite instead'), kind: /** @type {const} */ ('ghost') }, install];
+    }
+    return [later, install];
 }
 
 /** @returns {{ id: string, label: string, kind: 'primary'|'ghost' }[]} */
@@ -780,6 +814,7 @@ function buildDialog() {
         }
         const id = target.closest('button')?.id;
         if (id === 'upd-x' || id === 'upd-close' || id === 'upd-later') closeDialog();
+        else if (id === 'upd-lite') { state.clientVariant = 'lite'; void runInstall(); }
         else if (id === 'upd-install' || id === 'upd-retry-install') void runInstall();
         else if (id === 'upd-retry-check') void runCheck();
         else if (id === 'upd-releases') {

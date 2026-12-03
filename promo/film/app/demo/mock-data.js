@@ -73,10 +73,14 @@ export const MOCK_SETTINGS = {
 
 export const MOCK_VERSION = { meta: true, version: '1.19.0' };
 
+// film-v4: timestamps relative to now; the active profile carries a subscription-userinfo header
+// (sub_info, utils/sub-info.js) so the console's usage card shows real-looking numbers.
+const _NOW_S = Math.floor(Date.now() / 1000);
 export const MOCK_CONFIG_LIST = [
-  { name: 'config.yaml', size: 4096, modified: '2026-04-17T10:00:00Z', is_active: true },
-  { name: 'subscription.yaml', size: 1024, modified: '2026-04-16T08:00:00Z', is_active: false, url_display: 'https://example.com/subscription', last_updated: 1713340800, auto_update_interval: 86400 },
-  { name: 'backup-sub.yaml', size: 2048, modified: '2026-04-15T06:00:00Z', is_active: false, url_display: 'https://backup.example.com/sub', last_updated: 1713254400, auto_update_interval: 0 }
+  { name: 'config.yaml', size: 48213, modified: new Date((_NOW_S - 3 * 3600) * 1000).toString(), is_active: true, url_display: 'https://sub.example.com/api/v1/client/subscribe', last_updated: _NOW_S - 3 * 3600, auto_update_interval: 43200, node_count: 15,
+    sub_info: `upload=2952790016; download=58411892736; total=214748364800; expire=${_NOW_S + 187 * 86400}` },
+  { name: 'subscription.yaml', size: 1024, modified: new Date((_NOW_S - 2 * 86400) * 1000).toString(), is_active: false, url_display: 'https://example.com/subscription', last_updated: _NOW_S - 2 * 86400, auto_update_interval: 86400 },
+  { name: 'backup-sub.yaml', size: 2048, modified: new Date((_NOW_S - 9 * 86400) * 1000).toString(), is_active: false, url_display: 'https://backup.example.com/sub', last_updated: _NOW_S - 9 * 86400, auto_update_interval: 0 }
 ];
 
 // Traffic generator (smooth, deterministic)
@@ -94,3 +98,31 @@ export const generateLogLine = () => {
   const domain = domains[Math.floor(Math.random() * domains.length)];
   return `[INFO] ${new Date().toISOString()} connection: ${domain} => 日本-东京-01`;
 };
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  film-v4: English dataset for the English cut (footage2-en)
+//  The v3 English footage used English node/group/override names; that dataset
+//  was not committed, so it lives here now. Active when the page's language is
+//  English (localStorage 'lang', else navigator.language) at mock load time.
+// ═══════════════════════════════════════════════════════════════════════════
+export const DEMO_EN = /^en\b/i.test((typeof localStorage !== 'undefined' && localStorage.getItem('lang')) || (typeof navigator !== 'undefined' && navigator.language) || '');
+// longest first, so '日本 东京' wins over '日本'
+const EN_NAMES = [
+  ['🚀 节点选择', '🚀 Node Select'], ['♻️ 自动选择', '♻️ Auto Select'], ['🤖 AI 服务', '🤖 AI Services'], ['🎯 流媒体', '🎯 Streaming'],
+  ['香港 03 IPLC', 'Hong Kong 03 IPLC'], ['日本 东京', 'Tokyo'], ['日本 大阪', 'Osaka'], ['美国 硅谷', 'Silicon Valley'], ['美国 洛杉矶', 'Los Angeles'],
+  ['韩国 首尔', 'Seoul'], ['英国 伦敦', 'London'], ['香港', 'Hong Kong'], ['新加坡', 'Singapore'], ['台湾', 'Taiwan'],
+  ['日本-大阪', 'Osaka'], ['日本-东京', 'Tokyo'], ['韩国-首尔', 'Seoul'], ['德国-法兰克福', 'Frankfurt'], ['英国-伦敦', 'London'], ['法国-巴黎', 'Paris'],
+  ['加拿大-多伦多', 'Toronto'], ['美国-洛杉矶', 'Los Angeles'], ['美国-纽约', 'New York'], ['澳大利亚-悉尼', 'Sydney'], ['印度-孟买', 'Mumbai'], ['巴西-圣保罗', 'São Paulo'],
+  ['分流增强', 'Split Enhancer'], ['广告拦截', 'Ad Block'], ['AI 服务规则', 'AI Services Rules'], ['流媒体规则', 'Streaming Rules'], ['默认分组', 'Default Group'],
+  ['默认订阅', 'Default Subscription'], ['备用订阅', 'Backup Subscription'],
+];
+/** Translate the film dataset's Chinese names when the English cut is recorded (identity otherwise). */
+export function demoText(str) {
+  if (!DEMO_EN || typeof str !== 'string') return str;
+  let out = str;
+  for (const [zh, en] of EN_NAMES) out = out.split(zh).join(en);
+  return out;
+}
+/** Deep-translate a JSON-able value. */
+export function demoData(v) { return DEMO_EN ? JSON.parse(demoText(JSON.stringify(v))) : v; }

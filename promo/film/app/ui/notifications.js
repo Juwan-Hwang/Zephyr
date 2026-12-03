@@ -109,6 +109,12 @@ export function showNotification(message, type = 'info', title = null, { log = t
         closeBtn.type = 'button';
         closeBtn.className = 'toast-close';
         closeBtn.setAttribute('aria-label', _tr('dismiss', 'Dismiss'));
+        closeBtn.setAttribute('title', _tr('dismiss', 'Dismiss'));
+        // Mark the keys so a language switch re-translates a still-visible
+        // sticky toast instead of leaving its tooltip and accessible name
+        // in the old language.
+        closeBtn.dataset.i18nTitle = 'dismiss';
+        closeBtn.dataset.i18nAriaLabel = 'dismiss';
         closeBtn.textContent = '×';
         closeBtn.addEventListener('click', () => dismiss());
         notif.appendChild(closeBtn);
@@ -235,7 +241,7 @@ function releaseModal() {
     _releaseModal();
 }
 
-export function showModal(/** @type {string} */ title, placeholder = '', defaultValue = '', isCustomContent = false, customHtml = '', /** @type {((contentArea: HTMLElement, close: (val: string|HTMLElement|null) => void) => void)|undefined} */ onReady = undefined) {
+export function showModal(/** @type {string} */ title, placeholder = '', defaultValue = '', isCustomContent = false, customHtml = '', /** @type {((contentArea: HTMLElement, close: (val: string|HTMLElement|null) => void) => void)|undefined} */ onReady = undefined, /** @type {() => boolean} */ canClose = () => true) {
     if (_modalOpen) return Promise.resolve(null);
     claimModal();
     // A throw while building the dialog must not leave the shared modal claimed forever.
@@ -295,7 +301,7 @@ export function showModal(/** @type {string} */ title, placeholder = '', default
 
         let closed = false;
         const close = (/** @type {string|HTMLElement|null} */ val) => {
-            if (closed) return;
+            if (closed || !canClose()) return;
             closed = true;
             bg.classList.add('opacity-0');
             container.classList.add('scale-95');

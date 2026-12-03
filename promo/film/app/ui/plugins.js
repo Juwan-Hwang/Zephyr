@@ -23,7 +23,6 @@ import {
     overrideTest,
     // eslint-disable-next-line no-unused-vars -- reserved for future use
     overrideRefreshRemote,
-    // eslint-disable-next-line no-unused-vars -- reserved for future use
     overrideApplyAll,
     overrideExport,
     overrideImport,
@@ -36,6 +35,8 @@ import { showNotification, showModal, showConfirmModal } from './notifications.j
 import { createFocusTrap } from '../utils/focus-trap.js';
 import { showLinkDialog } from './link-dialog.js';
 import { createEditor, getEditorContent } from './editor/prism-editor.js';
+import { getLatestLandedSeq, noteExternalClipboardWrite, nextClipboardSeq, withClipboardTimeout } from './tray.js';
+import { Bus, Events } from './events.js';
 
 /**
  * Status text for the inline editor: "Ln 9, Col 31 · 248 chars".
@@ -248,6 +249,12 @@ let activeOverrideName = '';
  * @type {import('./prism.js').OverrideItem[]}
  */
 let overrideItems = [];
+let overrideReadGeneration = 0;
+
+/** @param {unknown} error */
+function removalPending(error) {
+    return /^(?:Error:\s*)?OVERRIDE_REMOVAL_PENDING:/.test(String(error));
+}
 
 /** Drag state for mouse-based reorder (HTML5 DnD unreliable in Tauri WebView). @type {null|{el: HTMLElement, id: string, startY: number, moved: boolean, elHeight?: number, offsetY?: number, clone?: HTMLElement, currentIndex?: number, cardMids?: number[], cards?: HTMLElement[], targetIndex?: number}} */
 let _dragState = null;
@@ -949,6 +956,7 @@ function openScopeEditor(overrideId, currentGlobal, currentProfileIds) {
         const selectedProfiles = allCbs.filter(cb => cb.checked).map(cb => cb.dataset.profileName ?? '');
         const isGlobal = globalCheck.checked || selectedProfiles.length === allCbs.length;
 
+        overrideReadGeneration++;
         try {
             await overrideUpdate(overrideId, {
                 global: isGlobal,
@@ -958,7 +966,10 @@ function openScopeEditor(overrideId, currentGlobal, currentProfileIds) {
             void loadOverrides();
             scopeTrap.deactivate();
         } catch (err) {
-            showNotification(String(err), 'error');
+            await loadOverrides();
+            if (removalPending(err)) {
+                showNotification(String(err).replace(/^(?:Error:\s*)?OVERRIDE_REMOVAL_PENDING:\s*/, ''), 'warning');
+            } else showNotification(String(err), 'error');
             closeScope();
         }
     });
@@ -989,15 +1000,27 @@ function openScopeEditor(overrideId, currentGlobal, currentProfileIds) {
  * @param {boolean} enabled
  */
 async function bulkToggle(enabled) {
+    if (document.getElementById('plugin-list')?.dataset.unverified === 'true') {
+        await loadOverrides();
+        if (document.getElementById('plugin-list')?.dataset.unverified === 'true') return;
+    }
+    overrideReadGeneration++;
+    const pending = new Set();
     try {
         for (const item of overrideItems) {
-            if (item.enabled !== enabled) {
-                await overrideToggle(item.id, enabled);
+            if (item.enabled !== enabled || (!enabled && item.pendingRemoval)) {
+                try { await overrideToggle(item.id, enabled); }
+                catch (error) {
+                    if (!removalPending(error)) throw error;
+                    pending.add(String(error).replace(/^(?:Error:\s*)?OVERRIDE_REMOVAL_PENDING:\s*/, ''));
+                }
             }
         }
         await loadOverrides();
+        if (pending.size) showNotification([...pending].join('\n'), 'warning');
     } catch (err) {
         showNotification(String(err), 'error');
+        await loadOverrides();
     }
 }
 
@@ -1008,6 +1031,7 @@ async function bulkToggle(enabled) {
 async function loadOverrides() {
     const pluginList = document.getElementById('plugin-list');
     if (!pluginList) return;
+    const generation = ++overrideReadGeneration;
 
     // Mouse-based drag reorder (HTML5 DnD unreliable in Tauri WebView)
     // Bind document-level listeners only once
@@ -1044,6 +1068,7 @@ async function loadOverrides() {
 
             // First move — create floating clone & cache card positions
             if (!_dragState.moved) {
+                overrideReadGeneration++;
                 _dragState.moved = true;
                 const uiScale = getUiScale();
                 const rect = _dragState.el.getBoundingClientRect();
@@ -1206,6 +1231,7 @@ async function loadOverrides() {
                         // The order is applied inside the queue: an earlier move whose save fails
                         // re-renders the old order, so this one re-applies (and re-renders) its own.
                         _reorderChain = _reorderChain.then(async () => {
+                            overrideReadGeneration++;
                             const newItems = [];
                             for (const id of newIds) {
                                 const item = overrideItems.find(i => i.id === id);
@@ -1218,10 +1244,10 @@ async function loadOverrides() {
                             }
                             try {
                                 await overrideReorder(newIds);
-                                // No need to reload — DOM already matches
                             } catch (err) {
                                 showNotification(String(err), 'error');
-                                // Revert: reload from backend
+                            } finally {
+                                overrideReadGeneration++;
                                 await loadOverrides();
                             }
                         }).catch((e) => { rulesLogger.warn('Override move failed', e); });
@@ -1241,15 +1267,55 @@ async function loadOverrides() {
         });
     }
 
-    pluginList.replaceChildren();
-
     try {
-        overrideItems = (await overrideList()) ?? [];
-    } catch {
-        overrideItems = [];
+        const stored = await overrideList();
+        if (generation !== overrideReadGeneration) return;
+        if (!Array.isArray(stored)) throw new Error('Could not read overrides');
+        overrideItems = stored;
+    } catch (error) {
+        if (generation !== overrideReadGeneration) return;
+        pluginList.dataset.unverified = 'true';
+        pluginList.setAttribute('aria-busy', 'true');
+        pluginList.inert = true;
+        pluginList.querySelectorAll('.override-toggle-input').forEach((control) => {
+            if (control instanceof HTMLInputElement) control.indeterminate = true;
+        });
+        let retry = document.getElementById('plugin-list-retry');
+        if (!retry) {
+            retry = document.createElement('button');
+            retry.id = 'plugin-list-retry';
+            retry.className = 'btn-ghost';
+            retry.textContent = t('retry') ?? 'Retry';
+            retry.addEventListener('click', () => { void loadOverrides(); });
+            pluginList.insertAdjacentElement('beforebegin', retry);
+        }
+        showNotification(`${t('unknown') ?? 'Unknown'}: ${String(error)}`, 'warning');
+        return;
     }
-
+    const retry = document.getElementById('plugin-list-retry');
+    const restoreFocus = retry === document.activeElement;
+    const focused = document.activeElement;
+    const focusedCard = focused instanceof HTMLElement && pluginList.contains(focused)
+        ? getOverrideCards(pluginList).find((card) => card === focused || card.contains(focused)) : undefined;
+    const focusedIndex = focusedCard && focused !== focusedCard
+        ? [...focusedCard.querySelectorAll('button, input, select, textarea, a')].indexOf(/** @type {Element} */ (focused)) : -1;
+    retry?.remove();
+    delete pluginList.dataset.unverified;
+    pluginList.removeAttribute('aria-busy');
+    pluginList.inert = false;
+    // A fresh native snapshot also replaces handlers that captured old scope,
+    // name or script type. Failed reads above retain the existing cards.
+    pluginList.replaceChildren();
     renderOverrideCards(pluginList, overrideItems, searchFilter);
+    if (restoreFocus) {
+        const target = getOverrideCards(pluginList)[0] || document.getElementById('plugin-new-btn') || document.getElementById('close-plugins-btn') || pluginList;
+        if (target === pluginList) pluginList.tabIndex = -1;
+        target.focus({ preventScroll: true });
+    } else if (focusedCard) {
+        const card = getOverrideCards(pluginList).find((item) => item.dataset.id === focusedCard.dataset.id);
+        const target = focusedIndex < 0 ? card : card?.querySelectorAll('button, input, select, textarea, a')[focusedIndex];
+        if (target instanceof HTMLElement) target.focus({ preventScroll: true });
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1303,10 +1369,11 @@ function renderOverrideCards(container, items, filter) {
             updateOverrideCardContent(card, item);
         });
 
-        // Re-append in new order
-        filtered.forEach(item => {
+        // Moving an attached card can drop focus, even when the order did not
+        // change. Only move cards whose position actually differs.
+        filtered.forEach((item, index) => {
             const card = cardMap.get(item.id);
-            if (card) container.appendChild(card);
+            if (card && container.children[index] !== card) container.insertBefore(card, container.children[index] ?? null);
         });
     } else {
         // Full rebuild (first render or items added/removed)
@@ -1316,6 +1383,9 @@ function renderOverrideCards(container, items, filter) {
             container.appendChild(card);
         }
     }
+    if (container.dataset.unverified === 'true') container.querySelectorAll('.override-toggle-input').forEach((control) => {
+        if (control instanceof HTMLInputElement) control.indeterminate = true;
+    });
 }
 
 /**
@@ -1340,6 +1410,7 @@ function updateOverrideCardContent(card, item) {
         status.textContent = text;
         status.classList.toggle('hidden', !text);
     }
+    card.querySelector('[data-override-retry-removal]')?.classList.toggle('hidden', !item.pendingRemoval);
 
     // Update enable switch
     const toggleInput = card.querySelector('.override-toggle-input');
@@ -1380,6 +1451,7 @@ export function overrideScopeInfo(item) {
  * @returns {string}
  */
 export function overrideFailureText(item) {
+    if (item.pendingRemoval) return `${t('pluginDisable') || 'Disable'}: ${t('unknown') || 'Unknown'}`;
     if (!item.enabled || item.lastSuccess !== false) return '';
     const head = t('overrideLastFailed') || 'Last run failed';
     const detail = (formatScriptError(item.lastError ?? null) || '').split('\n')[0].trim();
@@ -1424,6 +1496,7 @@ function buildOverrideCard(item) {
                         <svg class="w-3 h-3 text-[var(--text-tertiary)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
                     </button>
                     <span class="override-status truncate ${failure ? '' : 'hidden'}" data-override-status>${escapeHtml(failure)}</span>
+                    <button type="button" class="btn-ghost text-xs ${item.pendingRemoval ? '' : 'hidden'}" data-override-retry-removal>${escapeHtml(t('retry') || 'Retry')}</button>
                 </div>
             </div>
         </div>
@@ -1453,6 +1526,19 @@ function buildOverrideCard(item) {
     card.querySelector('[data-action="delete"]')?.addEventListener('click', (e) => {
         e.stopPropagation();
         void showDeleteConfirm(item.id, item.name ?? '');
+    });
+    card.querySelector('[data-override-retry-removal]')?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const button = /** @type {HTMLButtonElement} */ (e.currentTarget);
+        if (button.disabled) return;
+        button.disabled = true;
+        overrideReadGeneration++;
+        try {
+            const logs = await overrideApplyAll();
+            const failed = logs.filter((log) => !log.success);
+            if (failed.length) showNotification(failed.map((log) => log.error || log.scriptName).join('\n'), 'warning');
+        } catch (error) { showNotification(String(error), 'error'); }
+        finally { await loadOverrides(); button.disabled = false; }
     });
 
     // ── Keyboard: Enter opens, Alt+↑/↓ moves (same as the arrow buttons) ──
@@ -1578,8 +1664,9 @@ async function toggleOverride(id, enabled) {
     // Update in memory first for instant UI feedback
     const item = overrideItems.find(i => i.id === id);
     if (!item) return;
+    if (document.getElementById('plugin-list')?.dataset.unverified === 'true') { await loadOverrides(); return; }
+    overrideReadGeneration++;
 
-    const oldEnabled = item.enabled;
     item.enabled = enabled;
 
     // Update UI immediately
@@ -1589,10 +1676,10 @@ async function toggleOverride(id, enabled) {
     try {
         await overrideToggle(id, enabled);
     } catch (err) {
-        // Revert on error
-        item.enabled = oldEnabled;
-        if (pluginList) renderOverrideCards(pluginList, overrideItems, searchFilter);
-        showNotification(String(err), 'error');
+        showNotification(String(err).replace(/^(?:Error:\s*)?OVERRIDE_REMOVAL_PENDING:\s*/, ''), removalPending(err) ? 'warning' : 'error');
+    } finally {
+        // The saved flag and pending removal can differ from optimistic state.
+        await loadOverrides();
     }
 }
 
@@ -1628,6 +1715,7 @@ let _reorderChain = Promise.resolve();
 async function moveOverrideTo(id, toIdx) {
     const idx = overrideItems.findIndex(i => i.id === id);
     if (idx < 0 || toIdx < 0 || toIdx >= overrideItems.length || toIdx === idx) return;
+    overrideReadGeneration++;
 
     const before = overrideItems;
     const newItems = [...overrideItems];
@@ -1650,6 +1738,9 @@ async function moveOverrideTo(id, toIdx) {
         overrideItems = before;
         if (pluginList) renderOverrideCards(pluginList, overrideItems, searchFilter);
         showNotification(String(err), 'error');
+    } finally {
+        overrideReadGeneration++;
+        await loadOverrides();
     }
 }
 
@@ -1680,6 +1771,7 @@ function bindOverrideDrag(container) {
     document.addEventListener('mousemove', (e) => {
         if (!drag) return;
         if (!drag.moved && Math.abs(e.clientY - drag.startY) < 5) return;
+        if (!drag.moved) overrideReadGeneration++;
         drag.moved = true;
         const cards = getOverrideCards(container);
         const from = cards.indexOf(drag.card);
@@ -1773,6 +1865,18 @@ function initFullscreenEditor() {
     runBtn?.addEventListener('click', runFullscreenEditor);
     clearOutputBtn?.addEventListener('click', clearFullscreenOutput);
     copyOutputBtn?.addEventListener('click', copyFullscreenOutput);
+
+    // A language switch during the 1.5 s feedback window would let
+    // applyTranslations() rewrite the button back to the idle label and
+    // swallow the "Copied" feedback early. While the restore timer is
+    // still armed, re-apply the feedback in the new language instead —
+    // and refresh the cached idle label, so the timer restores the
+    // new-language text rather than the pre-switch one.
+    Bus.on(Events.I18N_APPLIED, () => {
+        if (!copyOutputBtn?.dataset._copyTimeout) return;
+        copyOutputBtn.textContent = t('overrideCopied') || 'Copied';
+        copyOutputBtn.dataset._copyIdleText = t('overrideCopy') || 'Copy';
+    });
 
     // Close on backdrop click
     overlay?.addEventListener('click', (e) => {
@@ -2160,9 +2264,36 @@ function formatScriptError(error) {
 }
 
 /**
+ * Show the fullscreen editor's "Copied" feedback. The idle label is
+ * captured once (while no feedback is showing) and the previous timer
+ * is cleared first: two quick successful copies must not let the
+ * earlier timer cut the newer feedback short, or the later timer
+ * restore the button to "Copied" — the label it read while the first
+ * feedback was still showing — and leave it stuck there.
+ * @param {HTMLElement | null} copyBtn
+ */
+function showFullscreenCopied(copyBtn) {
+    if (!copyBtn) return;
+    if (copyBtn.dataset._copyTimeout) {
+        clearTimeout(Number(copyBtn.dataset._copyTimeout));
+    } else {
+        copyBtn.dataset._copyIdleText = copyBtn.textContent ?? '';
+    }
+    copyBtn.textContent = t('overrideCopied') || 'Copied';
+    copyBtn.style.color = 'var(--accent-primary, #007AFF)';
+    const timeoutId = setTimeout(() => {
+        copyBtn.textContent = copyBtn.dataset._copyIdleText ?? '';
+        copyBtn.style.color = '';
+        delete copyBtn.dataset._copyTimeout;
+        delete copyBtn.dataset._copyIdleText;
+    }, 1500);
+    copyBtn.dataset._copyTimeout = String(timeoutId);
+}
+
+/**
  * Copy fullscreen editor output to clipboard.
  */
-function copyFullscreenOutput() {
+export function copyFullscreenOutput() {
     const output = document.getElementById('fullscreen-editor-output');
     const copyBtn = document.getElementById('fullscreen-editor-copy-output-btn');
     if (!output) return;
@@ -2170,39 +2301,81 @@ function copyFullscreenOutput() {
     const text = output.textContent || output.innerText || '';
     if (!text.trim()) return;
 
-    navigator.clipboard.writeText(text).then(() => {
-        if (copyBtn) {
-            const originalText = copyBtn.textContent;
-            copyBtn.textContent = t('overrideCopied') || 'Copied';
-            copyBtn.style.color = 'var(--accent-primary, #007AFF)';
-            setTimeout(() => {
-                copyBtn.textContent = originalText;
-                copyBtn.style.color = '';
-            }, 1500);
-        }
+    // The sequence, taken when the write is requested: a direct write
+    // that resolves after a newer tray copy must not become the repair
+    // target for it.
+    const seq = nextClipboardSeq();
+    // A hung permission prompt leaves `writeText` unsettled forever:
+    // race it so the textarea fallback below runs instead of the
+    // button staying silent with no feedback.
+    // `writeText` is evaluated synchronously as the argument: without
+    // the Clipboard API it throws before the promise chain exists, so
+    // the fallback below would never run. Guard the call instead of
+    // catching it — a promise-returning call inside `try` trips S4822,
+    // and the only way the call can throw synchronously is the API
+    // being absent, which this check already covers.
+    const write =
+        typeof navigator.clipboard?.writeText === 'function'
+            ? navigator.clipboard.writeText(text)
+            : Promise.reject(new Error('Clipboard API unavailable'));
+    withClipboardTimeout(write, 5000, () => {
+        // A native write that lands after the timeout still changed
+        // the clipboard: record it so a newer copy it overwrote is
+        // repaired back. Feedback stays with the fallback below —
+        // this only keeps the tracker honest.
+        noteExternalClipboardWrite(text, seq);
+    }).then(() => {
+        // This write bypasses copyToClipboard: tell the tray module
+        // the newest copied text, so a repair in flight re-asserts
+        // this text instead of overwriting it with an older one.
+        // Only show "Copied" when this write is still the newest on
+        // the clipboard: a newer tray copy may have claimed the record
+        // while this write was pending, in which case the repair
+        // already re-asserted that text.
+        if (noteExternalClipboardWrite(text, seq)) showFullscreenCopied(copyBtn);
     }).catch(() => {
+        // A newer copy already landed while this write was pending:
+        // the fallback would overwrite it with this older text, and
+        // the repair that follows can itself fail and leave the older
+        // text on the clipboard. Skip it — the clipboard already
+        // holds the newer text, and no feedback is owed for this one.
+        if (seq < getLatestLandedSeq()) return;
         // Fallback for environments without clipboard API
         const textarea = document.createElement('textarea');
         textarea.value = text;
         textarea.style.position = 'fixed';
         textarea.style.opacity = '0';
         document.body.appendChild(textarea);
+        // select() moves focus onto the textarea, so remember where it
+        // was: once the temporary element is removed, focus would
+        // otherwise be lost (the clicked button would no longer be
+        // focused).
+        const previouslyFocused = document.activeElement;
         textarea.select();
         try {
-            document.execCommand('copy');
-            if (copyBtn) {
-                const originalText = copyBtn.textContent;
-                copyBtn.textContent = t('overrideCopied') || 'Copied';
-                copyBtn.style.color = 'var(--accent-primary, #007AFF)';
-                setTimeout(() => {
-                    copyBtn.textContent = originalText;
-                    copyBtn.style.color = '';
-                }, 1500);
+            // execCommand reports success with its return value: only
+            // note a fallback copy that actually landed, like the
+            // native path above — otherwise a late tray write would
+            // re-assert the stale tracker value over this text. The
+            // feedback is gated on the same result: a failed fallback
+            // copied nothing, so it must not show "Copied" — and a
+            // superseded one was repaired away, so it must not show
+            // "Copied" either.
+            if (document.execCommand('copy')) {
+                if (noteExternalClipboardWrite(text, seq)) showFullscreenCopied(copyBtn);
+            } else {
+                // A failed fallback copied nothing: it must not show
+                // "Copied", but it must not stay silent either — the
+                // button would otherwise do nothing and the user could
+                // not tell the copy failed.
+                showNotification(t('copyFailed') ?? 'Copy failed', 'error');
             }
         } catch (_e) {
-            // silently fail
+            showNotification(t('copyFailed') ?? 'Copy failed', 'error');
+        } finally {
+            document.body.removeChild(textarea);
+            if (previouslyFocused instanceof HTMLElement) previouslyFocused.focus();
         }
-        document.body.removeChild(textarea);
     });
 }
 

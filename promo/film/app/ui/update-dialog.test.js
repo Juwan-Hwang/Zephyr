@@ -48,12 +48,34 @@ beforeEach(() => {
         get_app_version: '1.2.0',
         get_core_version: 'v1.19.0',
         get_portable_mode: false,
+        get_flatpak_mode: false,
         update_core: { port: 9090, secret: 's' },
         update_client: 'ok',
     });
 });
 
 describe('update dialog', () => {
+    it('checks only the core in a Flatpak build', async () => {
+        responses.get_flatpak_mode = true;
+        // Even if a client release existed, Flatpak mode ignores client updates.
+        responses.get_latest_client_version = { version: '1.3.0', release_notes: '## Client' };
+        responses.get_latest_version = { version: 'v1.20.0', download_url: 'https://x/core.gz' };
+        openUpdateDialog();
+        await flush();
+        expect(phase()).toBe('available');
+        expect(document.querySelector('.upd-new')?.textContent).toBe('v1.20.0');
+        expect(document.getElementById('update-dialog')?.textContent).not.toContain('1.3.0');
+    });
+
+    it('says up to date in a Flatpak build when only the client lookup is refused', async () => {
+        responses.get_flatpak_mode = true;
+        responses.get_latest_client_version = new Error('Flatpak builds are updated by Flatpak');
+        openUpdateDialog();
+        await flush();
+        expect(phase()).toBe('latest');
+        expect(document.querySelector('.upd-sub')?.textContent).toContain('Flatpak');
+    });
+
     it('says up to date when nothing is newer', async () => {
         openUpdateDialog();
         expect(phase()).toBe('checking');
@@ -136,6 +158,50 @@ describe('update dialog', () => {
         expect(calls('update_core')).toBe(1);
         expect(calls('update_client')).toBe(2);
         expect(calls('get_latest_version')).toBe(1);
+    });
+
+    it('offers the Lite package when both have updates and passes the choice to the backend', async () => {
+        responses.get_latest_version = { version: 'v1.20.0', download_url: 'u' };
+        responses.get_latest_client_version = { version: '1.3.0', release_notes: '- new' };
+        openUpdateDialog();
+        await flush();
+        expect(phase()).toBe('available');
+        expect(document.getElementById('upd-lite')).not.toBeNull();
+        click('upd-lite');
+        await flush(); await flush(); await flush();
+        expect(phase()).toBe('done');
+        const order = invoke.mock.calls.map((c) => c[0]).filter((c) => c === 'update_core' || c === 'update_client');
+        expect(order).toEqual(['update_core', 'update_client']);
+        const clientCalls = invoke.mock.calls.filter((c) => c[0] === 'update_client');
+        expect(clientCalls.length).toBe(1);
+        expect(clientCalls[0]?.[1]).toEqual({ variant: 'lite' });
+    });
+
+    it('passes the Full variant for the recommended dual update', async () => {
+        responses.get_latest_version = { version: 'v1.20.0', download_url: 'u' };
+        responses.get_latest_client_version = { version: '1.3.0' };
+        openUpdateDialog();
+        await flush();
+        click('upd-install');
+        await flush(); await flush(); await flush();
+        expect(phase()).toBe('done');
+        const clientCalls = invoke.mock.calls.filter((c) => c[0] === 'update_client');
+        expect(clientCalls.length).toBe(1);
+        expect(clientCalls[0]?.[1]).toEqual({ variant: 'full' });
+    });
+
+    it('offers no Lite choice for an app-only update and passes no variant', async () => {
+        responses.get_latest_client_version = { version: '1.3.0' };
+        openUpdateDialog();
+        await flush();
+        expect(phase()).toBe('available');
+        expect(document.getElementById('upd-lite')).toBeNull();
+        click('upd-install');
+        await flush(); await flush();
+        expect(phase()).toBe('done');
+        const clientCalls = invoke.mock.calls.filter((c) => c[0] === 'update_client');
+        expect(clientCalls.length).toBe(1);
+        expect(clientCalls[0]?.[1]).toBeUndefined();
     });
 
     it('keeps the core refresh warning when only the app installer is retried', async () => {

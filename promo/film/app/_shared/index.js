@@ -18,8 +18,12 @@ export const CORE = Object.freeze({
     STOP_CORE: "stop_core",
     GET_CORE_VERSION: "get_core_version",
     GET_CORE_UPTIME: "get_core_uptime",
+    GET_CORE_INSTANCE_REVISION: "get_core_instance_revision",
     READ_CONFIG: "read_config",
     UPDATE_CONFIG: "update_config",
+    APPLY_RUNTIME_DNS: "apply_runtime_dns",
+    RUNTIME_DNS_READY: "runtime_dns_ready",
+    READ_CONFIRMED_TUNNELS: "read_confirmed_tunnels",
     READ_LOG: "read_core_log",
 });
 
@@ -32,6 +36,7 @@ export const CONFIG_FILES = Object.freeze({
     UPDATE_CONFIG_URL: "update_config_url",
     UPDATE_SUBSCRIPTION_INTERVAL: "update_subscription_interval",
     UPDATE_SUBSCRIPTION_UA: "update_subscription_ua",
+    UPDATE_SUBSCRIPTION_PRIVATE_NETWORK: "update_subscription_private_network",
     UPDATE_PROXY_SELECTION: "update_proxy_selection",
     UPDATE_PRIMARY_GROUP_PREFERENCE: "update_primary_group_preference",
     UPDATE_SUBSCRIPTION_USER_AGENT: "update_subscription_user_agent",
@@ -41,6 +46,8 @@ export const CONFIG_FILES = Object.freeze({
     READ_CONFIG_FILE: "read_config_file",
     WRITE_CONFIG_FILE: "write_config_file",
     OPEN_FOLDER: "open_config_folder",
+    OPEN_LOG_FOLDER: "open_log_folder",
+    EXPORT_LOGS: "export_logs",
 });
 
 // ---------------------------------------------------------------------------
@@ -52,6 +59,7 @@ export const SYS_PROXY = Object.freeze({
     DISABLE_SYSPROXY: "disable_sysproxy",
     GET_SYS_PROXY: "get_sys_proxy",
     HAS_SYSPROXY_OWNERSHIP: "has_sysproxy_ownership",
+    IS_SYSPROXY_OWNED_ACTIVE: "is_sysproxy_owned_active",
     RESTORE_SYS_PROXY: "restore_sys_proxy",
 });
 
@@ -69,10 +77,12 @@ export const CRYPTO = Object.freeze({
 
 export const TUN = Object.freeze({
     SET_TUN_ENABLED: "set_tun_enabled",
+    APPLY_RUNTIME_TUN: "apply_runtime_tun",
     // Live mode and node owners. `patch_settings` rejects a non-null `mode`, so
     // these are the only way to change either.
     SWITCH_MODE: "switch_mode",
     SWITCH_GLOBAL_NODE: "switch_global_node",
+    SWITCH_PROXY_NODE: "switch_proxy_node",
     // Records the TUN preference only, for flows that have already applied TUN
     // to the running core themselves (privileged macOS restart, non-macOS config
     // patch, Linux permission-gated restart, failure rollback).
@@ -157,6 +167,7 @@ export const SETTINGS = Object.freeze({
 export const MISC = Object.freeze({
     GET_APP_VERSION: "get_app_version",
     GET_PORTABLE_MODE: "get_portable_mode",
+    GET_FLATPAK_MODE: "get_flatpak_mode",
     SHOW_MAIN_WINDOW: "show_main_window",
     SEND_NOTIFICATION: "rate_limited_send_notification",
     EXEMPT_UWP_APPS: "exempt_uwp_apps",
@@ -167,6 +178,16 @@ export const MISC = Object.freeze({
     GET_PROCESS_ICON: "get_process_icon",
     // clash:// links that arrived before the page had its listener.
     TAKE_PENDING_DEEP_LINKS: "take_pending_deep_links",
+    // Download speed test through the hidden speed-test listener.
+    SPEED_TEST_PORT: "speed_test_port",
+    SPEED_TEST_GENERATION: "speed_test_generation",
+    SPEED_TEST_READY_GENERATION: "speed_test_ready_generation",
+    SPEED_TEST_GROUP_OWNED: "speed_test_group_owned",
+    SPEED_TEST_SELECT_NODE: "speed_test_select_node",
+    SPEED_TEST_DOWNLOAD: "speed_test_download",
+    SPEED_TEST_CANCEL: "speed_test_cancel",
+    LOOKUP_EXIT_IP: "lookup_exit_ip",
+    LOOKUP_EXIT_IP_CANCEL: "lookup_exit_ip_cancel",
 });
 
 // ---------------------------------------------------------------------------
@@ -188,8 +209,10 @@ export const PRISM = Object.freeze({
     STATUS: "prism_status",
     LIST_RULES: "prism_list_rules",
     PREVIEW_RULES: "prism_preview_rules",
+    GET_LAST_TRACE: "prism_get_last_trace",
     IS_PRISM_RULE: "prism_is_prism_rule",
     INSERT_RULE: "prism_insert_rule",
+    INSERT_RULE_AVAILABLE: "prism_insert_rule_available",
     INSERT_RULE_STR: "prism_insert_rule_str",
     TOGGLE_GROUP: "prism_toggle_group",
     TRACE_REPORT: "prism_trace_report",

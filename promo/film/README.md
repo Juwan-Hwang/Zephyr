@@ -25,7 +25,8 @@ RECAPTURE=1 sh reproduce.sh  # 额外从 app/ 快照重新录制 UI、重新渲�
 
 分支内已包含 v3 的全部输入，因此可以完整复现：
 
-- `app/`：录制用的前端快照（Zephyr UI、Argon v9 logo、demo mock 及修复补丁）。2026-10-23 已按主仓库 main（135143e，即 v2.5.0 界面）刷新：源码取自 apps/desktop/src，令牌与 UnoCSS 样式按仓库 build:css 步骤重新生成，mock 补齐了现行界面新增的命令。
+- `app/`：录制用的前端快照，由 `refresh_app.sh [仓库路径] [提交]` 生成（默认 `/workspace/work/Zephyr` 的 `origin/main`）：`git archive` 导出该提交，`pnpm install --frozen-lockfile` 并执行 `build:css` 重新生成令牌与 UnoCSS 样式，用 `apps/desktop/src` 替换 `app/`，再叠加 `app-overlay/`（Argon v9 logo、字体、`pf-override.css`、demo mock 与引导），来源提交写入 `app/.source-commit`。2026-12-03 已按 main 57aa1f5（v2.6.1 界面）刷新。**mock 请在 `app-overlay/demo/` 修改**，`app/demo/` 每次刷新都会被覆盖。
+- 录制前可用 `DRY_RUN=1 python3 capture2.py <镜头…>` 实时回放并只输出检查图到 `/tmp/capture-dry/<语言>/`；`CAP_LANG=en` 录制英文版到 `footage2-en/`。
 - `footage2/`：UI 实录序列，含鼠标轨迹、点击时刻与 DOM 测量。
 - `film/frames/`：3D 开场与结尾帧。
 - `film/fonts/PingFangSF.ttf`、`film/node_modules/three@0.170.0`。

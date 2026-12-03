@@ -6,7 +6,7 @@
  * 此模块可以导入 api.js 和 UI 模块，避免 api.js 出现分层违规。
  */
 
-import { abortLatencyTests, closeAllConnections, restartCore, invoke } from '../api.js';
+import { abortLatencyTests, closeAllConnections, restartCore, invoke, proxySwitchMark, proxySwitchedSince, coreReplacements, settleProxySwitches } from '../api.js';
 import { COMMANDS } from '@zephyr/shared';
 import { appStore } from './state.js';
 import { invalidateSettingsCache, invalidateProxiesCache, invalidateConfigCache } from './cache.js';
@@ -16,6 +16,36 @@ import { showNotification } from './notifications.js';
 import { t } from '../i18n.js';
 
 import { activeProfile, noteActiveProfile } from './active-profile.js';
+import { knownSelection, hasKnownSelections, knownSelectionRevision, knownSelectionChangedSince } from './known-selection.js';
+
+let recoverySequence = 0;
+/** @type {{ sequence: number, instance: number, core: number, rules: number }|null} */
+let pendingDnsAutoTestRecovery = null;
+
+/** A later confirmed DNS write may finish a previously failed restoration. */
+export async function retryPendingAutoTestAfterDnsRecovery() {
+  const pending = pendingDnsAutoTestRecovery;
+  if (!pending) return;
+  const [{ currentRulesVersion }, { startSmartAutoTest }] = await Promise.all([
+    import('./events.js'), import('./proxies.js'),
+  ]);
+  const current = () => pendingDnsAutoTestRecovery === pending && recoverySequence === pending.sequence
+    && coreReplacements() === pending.core && currentRulesVersion().revision === pending.rules;
+  if (!current()) {
+    if (pendingDnsAutoTestRecovery === pending) pendingDnsAutoTestRecovery = null;
+    return;
+  }
+  const before = await invoke(COMMANDS.SPEED_TEST_READY_GENERATION).catch(() => null);
+  if (!Number.isSafeInteger(before) || !current()) return;
+  const [ready, instance] = await Promise.all([
+    invoke(COMMANDS.RUNTIME_DNS_READY).catch(() => false),
+    invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => null),
+  ]);
+  const after = await invoke(COMMANDS.SPEED_TEST_READY_GENERATION).catch(() => null);
+  if (!current() || before !== after || ready !== true || instance !== pending.instance) return;
+  pendingDnsAutoTestRecovery = null;
+  startSmartAutoTest({ confirmedRuntime: true });
+}
 
 /**
  * Save the active profile. Resolves to the error instead of throwing it.
@@ -34,54 +64,139 @@ export async function persistActiveConfig(configName) {
 }
 
 /**
+ * The core's current selection, read with a short timeout: null when the
+ * core is too busy to answer (a latency test still queued) or the read fails.
+ * @param {string|null} groupName the group open in the UI
+ * @returns {Promise<any>} the `fetchProxyGroups` result, or null
+ */
+async function readSelectionWithin(groupName) {
+  const { fetchProxyGroups } = await import('./proxy-groups.js');
+  // 使用短超时 —— 如果 mihomo 繁忙（如延迟测试仍在队列中），
+  // 回退到已知的最近一次选择而不是阻塞数秒
+  let timer;
+  // Pass preferredGroupName so the resolver targets the user's chosen group
+  // instead of the effective group.  Without this, `current` may come from
+  // a different group (e.g., "兜底分流") whose `now` is a group name (e.g.,
+  // "手动切换"), which would be incorrectly saved as the proxy node.
+  // A failed read falls back to the known choice the same way as a slow one.
+  const fetchPromise = fetchProxyGroups({ preferredGroupName: groupName ?? undefined })
+    .catch((/** @type {unknown} */ e) => {
+      apiLogger.warn('[switchToConfig] Reading the current selection failed:', e);
+      return null;
+    });
+  const timeoutPromise = new Promise(resolve => { timer = setTimeout(() => resolve(null), 500); });
+  const result = await Promise.race([fetchPromise, timeoutPromise]);
+  clearTimeout(timer);
+  return result;
+}
+
+/**
+ * The selection to save for `activeConfig`: the live one when the core
+ * answered, otherwise the choice known for that profile and the open group.
+ * No group open in the UI (reset after its group vanished): which group the
+ * known choice belongs to cannot be checked, so there is none.
+ * @param {any} live the core's answer, or null
+ * @param {string|null} groupName
+ * @param {string} activeConfig
+ * @returns {{ node: string, group: string|null } | null}
+ */
+function selectionToSave(live, groupName, activeConfig) {
+  if (live) {
+    // fetch 成功，使用实时数据。Use the resolver's uiGroupName (it may
+    // normalize or fall back from the raw appStore value).
+    return { node: live.current, group: live.uiGroupName || live.mainGroup || groupName || null };
+  }
+  // fetch 超时：只用属于当前配置、当前分组的已知选择。
+  const known = groupName ? knownSelection(activeConfig, groupName) : null;
+  return known ? { node: known.node, group: known.group } : null;
+}
+
+/** How long a profile switch waits for running node switches to be answered. */
+const SWITCH_SETTLE_MS = 3000;
+
+/**
  * 切换前保存当前配置的代理选择（失败只记日志）
+ *
+ * Reads the live choice from the core with a short timeout. When the core is
+ * too busy to answer (a latency test still queued) or the read fails, it saves
+ * the last choice known for the running profile and group instead.
  */
 async function saveCurrentSelection() {
   try {
-    const { fetchProxyGroups } = await import('./proxy-groups.js');
-    const groupName = appStore.get('uiGroupName');
-    // 使用短超时 —— 如果 mihomo 繁忙（如延迟测试仍在队列中），
-    // 回退到 appStore 状态而不是阻塞数秒
-    let timer;
-    // Pass preferredGroupName so the resolver targets the user's chosen group
-    // instead of the effective group.  Without this, `current` may come from
-    // a different group (e.g., "兜底分流") whose `now` is a group name (e.g.,
-    // "手动切换"), which would be incorrectly saved as the proxy node.
-    const fetchPromise = fetchProxyGroups({ preferredGroupName: groupName ?? undefined });
-    const timeoutPromise = new Promise(resolve => { timer = setTimeout(() => resolve(null), 500); });
-    const currentProxyGroups = await Promise.race([fetchPromise, timeoutPromise]);
-    clearTimeout(timer);
-
-    let nodeToSave = null;
-    if (currentProxyGroups && currentProxyGroups.current) {
-      // fetch 成功，使用实时数据
-      nodeToSave = currentProxyGroups.current;
-    } else {
-      // fetch 超时，回退到 appStore 中缓存的当前节点
-      nodeToSave = appStore.get('currentProxy');
+    // A switch the core takes while the live node is read makes that read
+    // stale. Its own save would not stand in for this one: the restart that
+    // follows replaces the core, and a save checked against the latest
+    // switch then skips it. So the node is read again once it is answered.
+    for (let attempt = 0; attempt < SELECTION_READ_ATTEMPTS; attempt++) {
+      if (await saveSelectionOnce() !== 'retry') return;
     }
-
-    if (nodeToSave) {
-      const liveSettings = await invoke(COMMANDS.GET_SETTINGS);
-      const activeConfig = activeProfile(liveSettings, 'config.yaml');
-      // The minimal config runs: no profile to save the choice under.
-      if (!activeConfig) return;
-      const { saveProxySelection } = await import('./proxy-memory.js');
-      // Use the resolver's uiGroupName when live data was available
-      // (it may normalize or fall back from the raw appStore value).
-      // On timeout fallback, use the raw groupName to keep node and
-      // group sources consistent.
-      const resolvedGroup = (currentProxyGroups && currentProxyGroups.current)
-        ? (currentProxyGroups.uiGroupName || currentProxyGroups.mainGroup || groupName || null)
-        : (groupName || null);
-      await saveProxySelection(activeConfig, {
-        node: nodeToSave,
-        group: resolvedGroup,
-      });
-    }
+    apiLogger.warn('[switchToConfig] Node switches kept landing; the proxy selection was not saved');
   } catch (e) {
     apiLogger.warn('[switchToConfig] Failed to save proxy selection:', e);
   }
+}
+
+/** How many times the live node is read while switches keep landing. */
+const SELECTION_READ_ATTEMPTS = 3;
+
+/**
+ * One read and save of the selection for saveCurrentSelection.
+ * @returns {Promise<'done' | 'retry'>} retry: a switch the core took meanwhile
+ *   made the read stale, nothing was saved
+ */
+async function saveSelectionOnce() {
+  // A node switch still running lands first: the node the core runs
+  // after it is the one saved. Skipping instead would lose it, as the
+  // restart that follows drops the ones still queued unsent.
+  const markBeforeSettle = proxySwitchMark();
+  await settleProxySwitches(SWITCH_SETTLE_MS);
+  // A choice recorded from here on is newer than the live node read below.
+  const revisionBefore = knownSelectionRevision();
+  // So is a node switch sent from here on, or one still waiting for the
+  // core: its choice is recorded only once the core answers.
+  const switchMark = proxySwitchMark();
+  // A core replaced from here on (a restart after resume loading another
+  // profile) runs another profile than the one the live node was read from.
+  const coreBefore = coreReplacements();
+  const groupName = appStore.get('uiGroupName');
+  const currentProxyGroups = await readSelectionWithin(groupName);
+
+  // The core answered but its group has no selection: there is nothing to
+  // save, and a known choice would not be what the core runs now. Unless a
+  // switch landed while it was read: the answer may predate it.
+  if (currentProxyGroups && !currentProxyGroups.current) {
+    return proxySwitchedSince(switchMark, 0, { landedOnly: true }) ? 'retry' : 'done';
+  }
+  const live = currentProxyGroups?.current ? currentProxyGroups : null;
+  // Not read (timed out) right after a switch landed: its own save may not
+  // have run yet, so the known choice is stale. Read again.
+  if (!live && proxySwitchedSince(markBeforeSettle, 0, { landedOnly: true })) return 'retry';
+  // Nothing live and nothing known: nothing to save.
+  if (!live && !hasKnownSelections()) return 'done';
+
+  const liveSettings = await invoke(COMMANDS.GET_SETTINGS);
+  const activeConfig = activeProfile(liveSettings, 'config.yaml');
+  // The minimal config runs: no profile to save the choice under.
+  if (!activeConfig) return 'done';
+
+  const { saveProxySelection } = await import('./proxy-memory.js');
+  // A switch sent meanwhile and taken may not show in the live read, and
+  // the known choice may be the one it replaces: read again once it is
+  // answered. One the core refused changed nothing: the node it still
+  // runs is saved here.
+  if (proxySwitchedSince(switchMark, 0, { landedOnly: true })) return 'retry';
+  // A node picked while the settings were read is newer than the live
+  // read: it is already saved, and the older node must not replace it.
+  if (live && knownSelectionChangedSince(revisionBefore, activeConfig)) return 'done';
+  // A replaced core runs its own selection, which neither the live read
+  // nor the known choice describes.
+  if (coreReplacements() !== coreBefore) return 'done';
+  // Taken right before the save (no await in between): the known choice
+  // is then the newest one recorded.
+  const selection = selectionToSave(live, groupName, activeConfig);
+  if (!selection) return 'done';
+  await saveProxySelection(activeConfig, selection);
+  return 'done';
 }
 
 /**
@@ -166,47 +281,32 @@ export async function switchToConfig(configName, customArgs = []) {
 /**
  * Recovery step 1. Each step logs its own failure and returns how many
  * failures to count; none throws.
- * @returns {Promise<number>}
+ * @returns {Promise<{ failed: number, confirmed: boolean, uncertain: boolean, rejected: boolean }>}
  */
 async function rebuildPrismStep() {
   try {
     const { rebuild } = await import('./prism.js');
-    const result = await rebuild();
-    // Rewritten config the core refused: the patches are saved but not running.
-    if (result?.hot_reload_success === false) {
-      apiLogger.warn('[postRestartRecovery] prism.rebuild: the core rejected the reload');
-      return 1;
+    const result = await rebuild(undefined, { withOverrides: true });
+    // Rules may depend on groups created by scripts. Validate and reload the
+    // complete candidate once, then restore the selection only if accepted.
+    const confirmed = (result?.status?.hot_reload_success ?? result?.hot_reload_success) === true;
+    if (!confirmed) {
+      apiLogger.warn('[postRestartRecovery] combined rebuild was not confirmed');
     }
-    return 0;
+    const uncertain = result?.hot_reload_uncertain === true;
+    // Explicit refusal leaves the restarted base running. Its live groups
+    // can still accept the saved selection; a stopped or unknown result cannot.
+    const rejected = result?.hot_reload_success === false && result?.hot_reload_uncertain === false
+      && typeof result?.hot_reload_error === 'string';
+    return { failed: confirmed ? 0 : 1, confirmed, uncertain, rejected };
   } catch (e) {
     apiLogger.warn('[postRestartRecovery] prism.rebuild failed:', e);
-    return 1;
+    return { failed: 1, confirmed: false, uncertain: false, rejected: /^(?:Error: )?BASE_RUNTIME_CONFIRMED:/.test(String(e)) };
   }
 }
 
 /**
- * Recovery step 2: counts each override script that failed.
- * @returns {Promise<number>}
- */
-async function reapplyOverridesStep() {
-  try {
-    const { overrideApplyAll } = await import('./prism.js');
-    const logs = await overrideApplyAll();
-    const overrideLogs = Array.isArray(logs) ? logs : [];
-    const successCount = overrideLogs.filter(l => l?.success).length;
-    const failCount = overrideLogs.filter(l => !l?.success).length;
-    if (overrideLogs.length > 0) {
-      apiLogger.info(`[postRestartRecovery] override_apply_all: ${successCount} succeeded, ${failCount} failed`);
-    }
-    return failCount;
-  } catch (e) {
-    apiLogger.warn('[postRestartRecovery] override_apply_all failed:', e);
-    return 1;
-  }
-}
-
-/**
- * Recovery step 3. The core is waited for once: one that is not ready
+ * Recovery step 2. The core is waited for once: one that is not ready
  * counts as one failure, and the selection restore (which needs it) is
  * skipped rather than waiting all over again.
  * @param {string} configName
@@ -263,47 +363,51 @@ export function restartedProfile(coreResult, requested) {
 }
 
 /**
- * Post-restart recovery: rebuild prism patches, reapply all override scripts,
+ * Post-restart recovery: rebuild prism patches with all override scripts,
  * restore the last proxy selection, and refresh the proxy UI.
  *
  * Must be called after every `restartCore()` invocation — `restartCore`
  * rewrites `run_config.yaml` from the raw profile, so all previously-applied
  * overrides (JS proxy-groups, Prism YAML patches, etc.) are lost.
  *
- * Each step's failure is logged and the remaining steps still run.
+ * An unknown or thrown rebuild skips selection restoration; frontend refresh still runs.
  *
  * @param {string} configName - The active profile name (used for restoreProxySelection).
- * @returns {Promise<{ failed: number }>} How many steps did not complete,
- *   counting each override script that failed to apply.
+ * @returns {Promise<{ failed: number }>} How many recovery steps did not complete.
  */
 export async function postRestartRecovery(configName) {
+  const sequence = ++recoverySequence;
+  pendingDnsAutoTestRecovery = null;
+  const coreAtRecovery = coreReplacements();
+  const ownsRecovery = () => sequence === recoverySequence && coreReplacements() === coreAtRecovery;
+  const recoveryInstance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => null);
   let failed = 0;
+  if (!ownsRecovery()) return { failed };
   invalidateRunConfigCache();
 
-  // 1. Rebuild prism patches (__when__.profile conditions need re-evaluation)
-  failed += await rebuildPrismStep();
+  // 1. Rebuild profile-dependent rules and their enabled scripts together.
+  const rebuilt = await rebuildPrismStep();
+  failed += rebuilt.failed;
+  if (!ownsRecovery()) return { failed };
 
-  // 2. Re-apply all enabled override scripts
-  //    JS overrides may modify proxy-groups; without re-execution, rules
-  //    referencing those groups will fail.
-  failed += await reapplyOverridesStep();
-
-  // 3. Restore last proxy selection for this profile
+  // 2. Restore last proxy selection for this profile
   //    Re-invalidate run_config cache — the concurrent CORE_RESTARTED
   //    → renderProxies() handler may have repopulated it with pre-override
   //    data (GH#603 race condition).
   invalidateRunConfigCache();
-  failed += await restoreSelectionStep(configName);
+  if (rebuilt.confirmed || rebuilt.rejected) failed += await restoreSelectionStep(configName);
+  if (!ownsRecovery()) return { failed };
 
-  // 4. Refresh frontend proxy display (overrides may have modified proxy-groups)
+  // 3. Refresh frontend proxy display (overrides may have modified proxy-groups)
   //    Cache invalidations happen AFTER overrides are applied and BEFORE rendering.
   //    The earlier invalidation at the top of this function may have been
   //    repopulated by the CORE_RESTARTED → renderProxies() handler, which runs
   //    concurrently and can re-fill run_config/proxies caches with pre-override
   //    data (race condition — see GH#603).
   try {
-    const { Bus, Events } = await import('./events.js');
-    const { startSmartAutoTest, syncCoreConfig } = await import('./proxies.js');
+    const { Bus, Events, currentRulesVersion } = await import('./events.js');
+    const { startSmartAutoTest, stopSmartAutoTest, syncCoreConfig } = await import('./proxies.js');
+    if (!ownsRecovery()) return { failed };
     // Re-invalidate all caches after overrides applied, before rendering.
     // This clears any stale data repopulated by the CORE_RESTARTED render cycle.
     // Rendering is handled by the CONFIG_UPDATED event below — no need for
@@ -312,26 +416,57 @@ export async function postRestartRecovery(configName) {
     invalidateConfigCache();
     invalidateRunConfigCache();
     try {
-      await syncCoreConfig();
+      await syncCoreConfig(undefined, { owningNetworkChange: true });
     } catch (e) {
       apiLogger.warn('[postRestartRecovery] syncing the core config failed:', e);
       failed += 1;
     }
-    // reloaded: the running config was replaced (DNS rewrite re-applies).
-    // Emitted even when the sync above failed: the reload happened anyway.
+    // The restart replaced the running config even if a combined candidate
+    // was refused. An unanswered reload is unknown and must not start a DNS write.
     // Handlers hand back the work that restores the config (the DNS
     // rewrite); recovery, and the page hold around it, wait for it. Work
     // that resolves to false, or rejects, could not be restored.
     /** @type {Promise<unknown>[]} */
     const restoring = [];
-    Bus.emit(Events.CONFIG_UPDATED, { reloaded: true, waitFor: (/** @type {Promise<unknown>} */ p) => { restoring.push(p); } });
+    const instanceBeforeDispatch = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => null);
+    if (!ownsRecovery() || !Number.isSafeInteger(recoveryInstance) || instanceBeforeDispatch !== recoveryInstance) return { failed };
+    Bus.emit(Events.CONFIG_UPDATED, {
+      reloaded: rebuilt.confirmed || rebuilt.rejected,
+      ...(rebuilt.uncertain ? { restoreRuntime: true } : {}),
+      deferAutoTest: true,
+      waitFor: (/** @type {Promise<unknown>} */ p) => { restoring.push(p); },
+    });
+    const recoveryRules = currentRulesVersion().revision;
+    let runtimeRestored = rebuilt.confirmed || rebuilt.rejected;
     for (const r of await Promise.allSettled(restoring)) {
       if (r.status === 'rejected' || r.value === false) {
         apiLogger.warn('[postRestartRecovery] restoring the config after the reload failed', r.status === 'rejected' ? r.reason : '');
         failed += 1;
+        runtimeRestored = false;
       }
     }
-    startSmartAutoTest();
+    const stillOwnsRecovery = () => sequence === recoverySequence
+      && coreReplacements() === coreAtRecovery && currentRulesVersion().revision === recoveryRules;
+    if (!stillOwnsRecovery() || !Number.isSafeInteger(recoveryInstance)) return { failed };
+    const candidate = !runtimeRestored && (rebuilt.confirmed || rebuilt.rejected)
+      ? { sequence, instance: Number(recoveryInstance), core: coreAtRecovery, rules: recoveryRules } : null;
+    // A successful DNS retry can arrive during the final identity read.
+    // Expose its proof now; the retry independently checks native readiness.
+    if (candidate) pendingDnsAutoTestRecovery = candidate;
+    const instance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => null);
+    if (!stillOwnsRecovery() || instance !== recoveryInstance) {
+      if (candidate && pendingDnsAutoTestRecovery === candidate
+        && (!stillOwnsRecovery() || Number.isSafeInteger(instance))) pendingDnsAutoTestRecovery = null;
+      return { failed };
+    }
+    if (candidate && pendingDnsAutoTestRecovery !== candidate) return { failed };
+    if (runtimeRestored) startSmartAutoTest({ confirmedRuntime: true });
+    else {
+      stopSmartAutoTest();
+      // DNS can recover while another restoration handler is still pending,
+      // before this candidate existed. Recheck its complete proof now.
+      if (candidate) await retryPendingAutoTestAfterDnsRecovery();
+    }
   } catch (e) {
     apiLogger.warn('[postRestartRecovery] refresh proxies failed:', e);
     failed += 1;

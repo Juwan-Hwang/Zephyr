@@ -33,53 +33,221 @@ import { translations } from './i18n.js';
 // fail at runtime with "command not found".
 
 describe('Backend ↔ Frontend IPC command contract', () => {
-    // Derive backend commands from COMMANDS (all non-namespace-ref string values).
-    // This keeps the test in sync automatically as new commands are added.
-    const NAMESPACE_REFS = new Set([
-        'CORE', 'CONFIG_FILES', 'SYS_PROXY', 'TUN', 'TRAY', 'UPDATER',
-        'SHORTCUTS', 'SCHEDULER', 'SETTINGS', 'MISC', 'CRYPTO', 'SUBSCRIPTION', 'PRISM', 'RULE',
-        'PLUGIN', 'SCRIPT', 'SMART', 'FAILOVER', 'KV', 'TRACE_ADVANCED', 'OVERRIDE', 'NETWORK_OPTIM',
-        'NETWORK_COORDINATOR',
+    const srcTauriDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src-tauri/src');
+
+    /**
+     * `source` with Rust comments (nested block comments included) and the
+     * contents of string, raw string and char literals blanked to spaces,
+     * newlines kept, so indices still line up. Text that only looks like
+     * code there (`// generate_handler![old_cmd]`, `"]"`, `']'`) is gone.
+     * @param {string} source
+     * @returns {string}
+     */
+    function codeOnly(source) {
+        const blank = (/** @type {string} */ text) => text.replace(/[^\n]/g, ' ');
+        const rawString = /b?r(#*)"/y;
+        const charLiteral = /'(?:\\u\{[0-9a-fA-F]+\}|\\.|[^\\'\n])'/y;
+        /** End (exclusive) of the comment or literal starting at `i`, or `i` when none does. */
+        const literalEnd = (/** @type {number} */ i) => {
+            if (source.startsWith('//', i)) {
+                const nl = source.indexOf('\n', i);
+                return nl === -1 ? source.length : nl;
+            }
+            if (source.startsWith('/*', i)) {
+                let depth = 0;
+                let j = i;
+                do {
+                    if (source.startsWith('/*', j)) { depth++; j += 2; }
+                    else if (source.startsWith('*/', j)) { depth--; j += 2; }
+                    else j++;
+                } while (depth > 0 && j < source.length);
+                return j;
+            }
+            rawString.lastIndex = i;
+            const raw = !/[A-Za-z0-9_]/.test(source[i - 1] || '') && rawString.exec(source);
+            if (raw) {
+                const close = source.indexOf(`"${raw[1]}`, i + raw[0].length);
+                return close === -1 ? source.length : close + 1 + raw[1].length;
+            }
+            if (source[i] === '"') {
+                let j = i + 1;
+                while (j < source.length && source[j] !== '"') j += source[j] === '\\' ? 2 : 1;
+                return j + 1;
+            }
+            charLiteral.lastIndex = i;
+            const char = charLiteral.exec(source);
+            return char ? i + char[0].length : i;
+        };
+        let out = '';
+        let i = 0;
+        while (i < source.length) {
+            const end = literalEnd(i);
+            if (end > i) {
+                out += blank(source.slice(i, end));
+                i = end;
+            } else {
+                out += source[i];
+                i++;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The text between the `[` at `open` and its matching `]` in code that
+     * went through codeOnly(), so only real brackets count.
+     * @param {string} code
+     * @param {number} open index of the opening `[`
+     * @returns {string|null} null when the list is never closed
+     */
+    function bracketBody(code, open) {
+        let depth = 0;
+        for (let i = open; i < code.length; i++) {
+            if (code[i] === '[') depth++;
+            else if (code[i] === ']' && --depth === 0) return code.slice(open + 1, i);
+        }
+        return null;
+    }
+
+    /**
+     * Commands registered with Tauri, read from the Rust source (not from
+     * COMMANDS): every `generate_handler![...]` list in lib.rs, each entry
+     * mapped from its path (`prism::prism_apply`) to the command name Tauri
+     * exposes (`prism_apply`). Attributes on an entry (`#[cfg(...)]`) are
+     * dropped; the entry itself still counts.
+     * @param {string} source
+     * @returns {string[]}
+     */
+    function registeredCommands(source) {
+        const names = [];
+        const code = codeOnly(source);
+        const re = /generate_handler!\s*\[/g;
+        let m;
+        while ((m = re.exec(code)) !== null) {
+            const open = m.index + m[0].length - 1;
+            const body = bracketBody(code, open);
+            if (body === null) throw new Error('generate_handler! list is never closed');
+            const entries = body.replace(/#\[[^\]]*\]/g, '');
+            for (const entry of entries.split(',')) {
+                const item = entry.trim();
+                if (item) names.push(item.split('::').pop().trim());
+            }
+        }
+        return names;
+    }
+
+    /**
+     * Every command name in COMMANDS, namespaces included.
+     * @param {Record<string, unknown>} obj
+     * @returns {string[]}
+     */
+    function commandValues(obj) {
+        /** @type {string[]} */
+        const out = [];
+        for (const v of Object.values(obj)) {
+            if (typeof v === 'string') out.push(v);
+            else if (v && typeof v === 'object') out.push(...commandValues(/** @type {Record<string, unknown>} */ (v)));
+        }
+        return out;
+    }
+
+    // Registered for the backend's own use (or kept for API completeness) and
+    // not called from the UI. Anything else registered must be in COMMANDS.
+    const BACKEND_ONLY = new Set([
+        'script_execute_write',
     ]);
-    const backendCommands = Object.values(COMMANDS).filter(
-        v => typeof v === 'string' && v.length > 0
-    );
+
+    const libSource = fs.readFileSync(path.join(srcTauriDir, 'lib.rs'), 'utf8');
+    const backendCommands = registeredCommands(libSource);
+    const backendSet = new Set(backendCommands);
+    const frontendSet = new Set(commandValues(COMMANDS));
+
+    it('reads the registered command list from lib.rs', () => {
+        // A parse that silently found nothing would make every check below pass.
+        expect(backendCommands.length).toBeGreaterThan(100);
+        expect(backendSet.has('start_core')).toBe(true);
+        expect(backendSet.has('prism_apply')).toBe(true);
+        for (const name of backendCommands) expect(name).toMatch(/^[a-z_][a-z0-9_]*$/);
+        expect(new Set(backendCommands).size, 'a command is registered twice').toBe(backendCommands.length);
+    });
+
+    it('parses entries after an attributed one, ignoring lists and brackets in comments, strings and chars', () => {
+        const sample = [
+            'fn run() {',
+            '    let _ = "not [a list]";',
+            '    builder.invoke_handler(tauri::generate_handler![',
+            '        first_cmd, // a comment with ] in it',
+            '        #[cfg(target_os = "windows")]',
+            '        platform::windows_only_cmd,',
+            '        /* block ] comment */ #[cfg(all(feature = "x", not(test)))] nested::attr_cmd,',
+            '        last_cmd',
+            '    ]);',
+            '    let _ = generate_handler![other_list_cmd];',
+            '    // tauri::generate_handler![commented_out_cmd]',
+            '    /* generate_handler![block_cmd /* nested */ still_comment] */',
+            '    let _ = "generate_handler![in_string_cmd]";',
+            '    let _ = r#"generate_handler![in_raw_string_cmd] "quoted" "#;',
+            "    let _ = (']', '\\'', '[');",
+            '    let _ = generate_handler![after_chars_cmd];',
+            '}',
+        ].join('\n');
+        expect(registeredCommands(sample)).toEqual([
+            'first_cmd', 'windows_only_cmd', 'attr_cmd', 'last_cmd', 'other_list_cmd', 'after_chars_cmd',
+        ]);
+    });
+
+    it('no command is renamed away from its function name', () => {
+        // The parser maps a registration to its function name; a renamed
+        // command would need the parser to follow the rename.
+        /** @type {string[]} */
+        const renamed = [];
+        /** @param {string} dir */
+        const walk = (dir) => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(full);
+                else if (entry.name.endsWith('.rs')
+                    && /#\[\s*(?:tauri\s*::\s*)?command\s*\([^)]*\brename\s*=/.test(codeOnly(fs.readFileSync(full, 'utf8')))) {
+                    renamed.push(path.relative(srcTauriDir, full));
+                }
+            }
+        };
+        walk(srcTauriDir);
+        expect(renamed).toEqual([]);
+    });
 
     it('every backend command has a matching COMMANDS entry', () => {
-        // Verify all COMMANDS values that aren't namespace refs are valid strings
-        const commandEntries = Object.entries(COMMANDS);
-        const invalid = commandEntries.filter(([key, value]) => {
-            if (NAMESPACE_REFS.has(key)) return false;
-            return typeof value !== 'string' || value.length === 0;
-        });
+        const missing = backendCommands.filter(name => !frontendSet.has(name) && !BACKEND_ONLY.has(name));
         expect(
-            invalid,
-            invalid.length > 0
-                ? `COMMANDS has non-string or empty values:\n  ${invalid.map(([k, v]) => `${k}: ${typeof v}`).join('\n  ')}`
-                : 'all COMMANDS values are valid strings'
+            missing,
+            `Registered in lib.rs but missing from COMMANDS (add it, or to BACKEND_ONLY):\n  ${missing.join('\n  ')}`
         ).toEqual([]);
     });
 
     it('COMMANDS has no orphan entries (every value maps to a real backend command)', () => {
-        // Since backendCommands is derived from COMMANDS, this checks for consistency.
-        const backendSet = new Set(backendCommands);
-        const commandEntries = Object.entries(COMMANDS);
-        const orphans = commandEntries.filter(([key, value]) => {
-            if (NAMESPACE_REFS.has(key)) return false; // namespace refs
-            return !backendSet.has(value);
-        });
-
+        const orphans = [...frontendSet].filter(name => !backendSet.has(name));
         expect(
-            orphans.map(([k]) => k),
-            orphans.length > 0
-                ? `Orphan COMMANDS entries with no backend registration:\n  ${orphans.map(([k, v]) => `${k}: ${v}`).join('\n  ')}`
-                : 'no orphans'
+            orphans,
+            `COMMANDS values with no generate_handler! registration (invoke would fail with "command not found"):\n  ${orphans.join('\n  ')}`
         ).toEqual([]);
+    });
+
+    it('BACKEND_ONLY lists only registered commands that COMMANDS does not have', () => {
+        const stale = [...BACKEND_ONLY].filter(name => !backendSet.has(name) || frontendSet.has(name));
+        expect(stale).toEqual([]);
+    });
+
+    it('every COMMANDS key maps to a non-empty string or a namespace', () => {
+        const invalid = Object.entries(COMMANDS).filter(([, value]) => {
+            if (value && typeof value === 'object') return false; // namespace ref
+            return typeof value !== 'string' || value.length === 0;
+        });
+        expect(invalid.map(([k]) => k)).toEqual([]);
     });
 
     it('PRISM namespace covers all prism_* commands', () => {
         const prismValues = Object.values(PRISM);
-        expect(prismValues).toHaveLength(19);
+        expect(prismValues).toHaveLength(21);
         expect(prismValues.every(v => v.startsWith('prism_'))).toBe(true);
     });
 
@@ -138,6 +306,7 @@ describe('UI → shared/index.js COMMANDS reference contract', () => {
         // settings.js
         'COMMANDS.SET_UI_SCALE', 'COMMANDS.EXEMPT_UWP_APPS', 'COMMANDS.GET_LATEST_CLIENT_VERSIONS',
         'COMMANDS.UPDATE_CONFIG', 'COMMANDS.UPDATE_GEO_DATA', 'COMMANDS.READ_CONFIG',
+        'COMMANDS.EXPORT_LOGS', 'COMMANDS.OPEN_LOG_FOLDER',
         'COMMANDS.UPDATE_CORE', 'COMMANDS.UPDATE_CLIENT',
         'COMMANDS.DELETE_CONFIG',
         // Rule Library (settings.js)
@@ -401,9 +570,9 @@ describe('COMMANDS namespace collision check', () => {
 // side without the other is a silent integration failure.
 
 describe('Prism + Rule command count integrity', () => {
-    it('PRISM constant has exactly 19 entries matching lib.rs registration', () => {
+    it('PRISM constant has exactly 21 entries matching lib.rs registration', () => {
         const prismCmds = Object.values(PRISM).filter(v => v.startsWith('prism_'));
-        expect(prismCmds).toHaveLength(19);
+        expect(prismCmds).toHaveLength(21);
     });
 
     it('RULE constant has exactly 18 entries matching lib.rs registration', () => {
@@ -440,6 +609,7 @@ describe('Backend emit ↔ Frontend listen event contract', () => {
         'profiles-imported',     // lib.rs:382
         'deep-link',             // deep_link.rs:103, 115
         'prism-event',           // prism.rs:100
+        'diagnostics-invalidated', // confirmed runtime reload
         'tray-mode-changed',     // tray.rs:239
         'tray-subscription-changed', // tray.rs:244
         'tray-sysproxy-changed', // tray.rs:283
@@ -463,6 +633,7 @@ describe('Backend emit ↔ Frontend listen event contract', () => {
         'global-shortcut',           // ui/global-shortcut.js:474
         'profiles-imported',         // ui/settings.js:1035
         'prism-event',               // ui/logs.js:371
+        'diagnostics-invalidated',   // modules/backend-events.js
         'core-download-status',      // ui/update-dialog.js
         'backend-event',             // ui/logs.js:445 (prism logs via backend_event.rs)
         'network-state-changed',      // main.js (network coordinator UI updates)
@@ -509,6 +680,13 @@ describe('Backend emit ↔ Frontend listen event contract', () => {
         expect(missing).toEqual([]);
     });
 
+    it('emits diagnostic invalidation from the confirmed reload notifier', () => {
+        const code = fs.readFileSync(path.join(srcDir, '..', 'src-tauri', 'src', 'speed_test.rs'), 'utf8');
+        expect(code).toMatch(/const INVALIDATED_EVENT:\s*&str\s*=\s*"diagnostics-invalidated"/);
+        const notifier = code.match(/fn notify_reloaded\([^)]*\)\s*\{([\s\S]*?)^\}/m)?.[1];
+        expect(notifier).toMatch(/app\.emit\(\s*INVALIDATED_EVENT\s*,/);
+    });
+
     it('every frontend-listened event has a backend emitter', () => {
         const emitted = new Set(backendEmittedEvents);
         const orphanListeners = frontendListenedEvents.filter(e => !emitted.has(e));
@@ -548,6 +726,7 @@ describe('Tauri plugin permission contract', () => {
         'plugin:window|is_visible',
         'plugin:window|set_focus',
         'plugin:window|is_maximized',
+        'plugin:window|start_resize_dragging',
         'plugin:autostart|enable',
         'plugin:autostart|disable',
         'plugin:autostart|is_enabled',
@@ -699,6 +878,11 @@ describe('Rust Settings struct ↔ Frontend settings.xxx field contract', () => 
         'failover_enabled',
         'network_optim_auto_apply',
         'lightweight_mode',
+        'latency_test_url',
+        'speed_test_url',
+        'speed_test_max_secs',
+        'show_exit_ip',
+        'speed_test_enabled',
     ];
 
     // All settings.xxx property accesses in frontend JS code
@@ -729,7 +913,26 @@ describe('Rust Settings struct ↔ Frontend settings.xxx field contract', () => 
         'failover_enabled',   // settings.js
         'network_optim_auto_apply', // settings.js
         'lightweight_mode',   // settings.js
+        'latency_test_url',   // main.js, settings/speed-settings.js
+        'speed_test_url',     // speed-test.js
+        'speed_test_max_secs', // speed-test.js
+        'show_exit_ip',       // home-stats.js, settings/speed-settings.js
+        'speed_test_enabled', // settings/speed-settings.js
     ];
+
+    it('every listed Rust field is still declared in lib.rs', () => {
+        // The list above is kept by hand: a field renamed or dropped in Rust
+        // must fail here, not pass against a stale copy.
+        const libRs = fs.readFileSync(
+            path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src-tauri/src/lib.rs'),
+            'utf8',
+        );
+        const settingsStruct = libRs.match(/(?:pub\s+)?struct Settings\s*\{([\s\S]*?)^\}/m)?.[1];
+        expect(settingsStruct).toBeDefined();
+        const declared = new Set([...(settingsStruct ?? '').matchAll(/^\s+(?:pub(?:\([a-z]+\))?\s+)?([a-z][a-z0-9_]*):\s/gm)].map((m) => m[1]));
+        const stale = rustSettingsFields.filter((f) => !declared.has(f));
+        expect(stale, `not declared in lib.rs: ${stale.join(', ')}`).toEqual([]);
+    });
 
     it('every frontend settings.xxx access has a matching Rust struct field', () => {
         const rustFields = new Set(rustSettingsFields);

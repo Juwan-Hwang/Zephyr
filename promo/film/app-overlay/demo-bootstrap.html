@@ -1,0 +1,16 @@
+<!-- Demo Bootstrap -->
+<script>
+// Create mutable target for demo API injection
+var _demoTarget = {
+  invoke: function(cmd, args) { return Promise.resolve(null); },
+  transformCallback: function(fn) { return 'mock-cb'; },
+  metadata: { currentWindow: { label: 'main' } },
+};
+window.__TAURI_INTERNALS__ = new Proxy(_demoTarget, {
+  get: function(target, prop) { return target[prop]; },
+  set: function(target, prop, value) { target[prop] = value; return true; }
+});
+window.__DEMO_INTERNALS_TARGET__ = _demoTarget;
+window.__AETHER_DEMO__ = true;
+</script>
+<!-- End Demo Bootstrap -->

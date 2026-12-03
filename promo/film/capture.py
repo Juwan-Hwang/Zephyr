@@ -23,6 +23,7 @@ JS_UP = '''([x,y])=>{const e=window.__pressEl||document.elementFromPoint(x,y); i
 W, H, DPR = 1080, 690, 2
 URL = 'http://localhost:8765/index.html'
 OUT = 'footage'
+LOCALE = 'zh-CN'   # browser locale for the recording (capture2.py sets en-US for the English cut)
 pool = ThreadPoolExecutor(2)
 
 
@@ -74,7 +75,7 @@ async def record(name, scheme, setup, plan, dur, warm=60000):
     async with async_playwright() as p:
         b = await p.chromium.launch()
         ctx = await b.new_context(viewport={'width': W, 'height': H}, device_scale_factor=DPR,
-                                  locale='zh-CN', color_scheme=scheme, reduced_motion='no-preference')
+                                  locale=LOCALE, color_scheme=scheme, reduced_motion='no-preference')
         pg = await ctx.new_page()
         errs = []
         pg.on('pageerror', lambda e: errs.append(str(e)))
@@ -285,7 +286,7 @@ async def record_rt(name, scheme, setup, plan, dur, rate=0.05, probe=None):
     os.makedirs(f'{OUT}/{name}', exist_ok=True)
     async with async_playwright() as p:
         b = await p.chromium.launch()
-        ctx = await b.new_context(viewport={'width': W, 'height': H}, device_scale_factor=DPR, locale='zh-CN', color_scheme=scheme)
+        ctx = await b.new_context(viewport={'width': W, 'height': H}, device_scale_factor=DPR, locale=LOCALE, color_scheme=scheme)
         pg = await ctx.new_page()
         await pg.goto(URL); await pg.wait_for_timeout(2500)
         await pg.mouse.move(W - 2, H - 2)

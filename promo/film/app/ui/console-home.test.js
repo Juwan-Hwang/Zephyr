@@ -2,18 +2,23 @@
 import { describe, it, expect, vi, beforeEach, afterEach, beforeAll } from 'vitest';
 
 vi.mock('../api.js', () => ({
+    SPECIAL_PROXY_NAMES: new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE']),
     invoke: vi.fn().mockImplementation((cmd) => {
         if (cmd === 'list_configs') return Promise.resolve([]);
         return Promise.resolve({});
     }),
+    isIpcAvailable: vi.fn().mockReturnValue(true),
     getConnections: vi.fn().mockResolvedValue({ connections: [] }),
     getProxies: vi.fn().mockResolvedValue({ proxies: {} }),
     getProxiesMerged: vi.fn(async (data) => data),
     testProxy: vi.fn().mockResolvedValue({ delay: 100 }),
+    coreReplacements: vi.fn(() => 0),
+    abortLatencyTests: vi.fn(),
     getLatencyTestSignal: vi.fn(() => new AbortController().signal),
     resetLatencyTestController: vi.fn(),
     switchProxy: vi.fn().mockResolvedValue(true),
     switchProxyResult: vi.fn().mockResolvedValue({ ok: true, reason: null }),
+    isLatestSwitch: vi.fn(() => true),
     getConfig: vi.fn().mockResolvedValue({ mode: 'rule' }),
     closeAllConnections: vi.fn().mockResolvedValue(true),
 }));
@@ -62,6 +67,7 @@ import { testProxy, getLatencyTestSignal, resetLatencyTestController } from '../
 import { appStore } from './state.js';
 import { showNotification } from './notifications.js';
 import { t } from '../i18n.js';
+import * as speedTest from './speed-test.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -235,8 +241,74 @@ describe('Console Dashboard Width Threshold and Notification', () => {
                 const tunToggle = document.getElementById('dz-tun-toggle');
                 expect(tunToggle).not.toBeNull();
                 expect(freshMirror).toHaveBeenCalledWith(tunToggle);
+                /** @type {HTMLInputElement} */ (tunToggle).indeterminate = true;
+                tunToggle.dispatchEvent(new Event('tun-state-synced'));
+                expect(document.getElementById('dz-tun-sub').dataset.i18n).toBe('unknown');
+                /** @type {HTMLInputElement} */ (tunToggle).indeterminate = false;
+                tunToggle.dispatchEvent(new Event('tun-state-synced'));
+                expect(document.getElementById('dz-tun-sub').dataset.i18n).toBe(appStore.get('isTunEnabled') ? 'stateOn' : 'stateOff');
             } finally {
                 fresh.deactivateConsole();
+            }
+        });
+
+        it('keeps picker focus through a preserved diagnostic refresh and closes on replacement', async () => {
+            document.body.innerHTML = '<div data-page="console"></div><div data-page="home"></div>';
+            vi.resetModules();
+            const groups = await import('./proxy-groups.js');
+            const proxies = await import('./proxies.js');
+            const api = await import('../api.js');
+            const state = await import('./state.js');
+            const { Bus, Events } = await import('./events.js');
+            const snapshot = {
+                uiGroupName: 'Main', mainGroup: 'Main', current: 'A',
+                data: { proxies: {
+                    Main: { type: 'Selector', now: 'A', all: ['A', 'B'] },
+                    A: { name: 'A', type: 'Shadowsocks', history: [{ delay: 20 }] },
+                    B: { name: 'B', type: 'Shadowsocks', history: [{ delay: 30 }] },
+                } },
+            };
+            const read = vi.spyOn(groups, 'fetchProxyGroups').mockResolvedValue(/** @type {any} */ (snapshot));
+            const sync = vi.spyOn(proxies, 'syncCoreConfig').mockResolvedValue(undefined);
+            state.appStore.set({ uiGroupName: 'Main', currentOutboundMode: 'rule', isNetworkUpdating: false });
+            const fresh = await import('./console-home.js');
+            /** @type {((value: any) => void)|undefined} */
+            let finishRead;
+            vi.useFakeTimers();
+            try {
+                fresh.activateConsole();
+                await vi.advanceTimersByTimeAsync(0);
+                expect(document.querySelectorAll('#dz-picker-list [data-node]')).toHaveLength(2);
+                document.getElementById('dz-node-picker-btn')?.click();
+                const row = /** @type {HTMLElement} */ (document.querySelector('#dz-picker-list [data-node="B"]'));
+                row.focus();
+                read.mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve; }));
+                vi.mocked(api.switchProxyResult).mockClear();
+                Bus.emit(Events.DIAGNOSTICS_INVALIDATED, { rulesChanged: false, selectionsPreserved: true });
+                await vi.advanceTimersByTimeAsync(0);
+                expect(finishRead).toBeTypeOf('function');
+                expect(document.activeElement).toBe(row);
+                expect(row.getAttribute('aria-disabled')).toBe('true');
+                row.click();
+                await vi.advanceTimersByTimeAsync(0);
+                expect(api.switchProxyResult).not.toHaveBeenCalled();
+                expect(document.getElementById('dz-node-picker')?.classList.contains('dz-hidden')).toBe(false);
+                finishRead?.(snapshot);
+                await vi.advanceTimersByTimeAsync(0);
+                const refreshed = document.querySelector('#dz-picker-list [data-node="B"]');
+                expect(refreshed).not.toBe(row);
+                expect(document.activeElement).toBe(refreshed);
+                expect(refreshed?.getAttribute('aria-disabled')).not.toBe('true');
+                Bus.emit(Events.DIAGNOSTICS_INVALIDATED, { restoreRuntime: true });
+                expect(document.getElementById('dz-node-picker')?.classList.contains('dz-hidden')).toBe(true);
+                expect(document.activeElement).toBe(document.getElementById('dz-node-picker-btn'));
+                await vi.advanceTimersByTimeAsync(0);
+            } finally {
+                finishRead?.(snapshot);
+                fresh.deactivateConsole();
+                read.mockRestore(); sync.mockRestore();
+                vi.clearAllTimers(); vi.useRealTimers();
+                document.body.innerHTML = '';
             }
         });
     });
@@ -576,6 +648,38 @@ describe('Console Dashboard Width Threshold and Notification', () => {
             expect(cancelled).not.toHaveBeenCalled();
         });
 
+        it.each([false, true])('waits for the stopped download route before retrying (cancelled=%s)', async (cancelled) => {
+            /** @type {() => void} */
+            let changed = () => {};
+            /** @type {() => void} */
+            let release = () => {};
+            const running = vi.spyOn(speedTest, 'isSpeedTestBusy').mockReturnValue(true);
+            const listen = vi.spyOn(speedTest, 'onSpeedTestChange').mockImplementation((callback) => {
+                changed = callback;
+                return () => {};
+            });
+            const barrier = vi.spyOn(speedTest, 'withSpeedTestGroup').mockImplementation(() => new Promise((resolve) => {
+                release = () => resolve(undefined);
+            }));
+            try {
+                const run = vi.fn();
+                const stop = scheduleLatencyRetry(run);
+                running.mockReturnValue(false);
+                changed();
+                await Promise.resolve();
+                expect(run).not.toHaveBeenCalled();
+                if (cancelled) stop();
+                release();
+                await Promise.resolve(); await Promise.resolve();
+                expect(run).toHaveBeenCalledTimes(cancelled ? 0 : 1);
+                stop();
+            } finally {
+                running.mockRestore();
+                listen.mockRestore();
+                barrier.mockRestore();
+            }
+        });
+
         it('keeps a usable delay even if a stop lands right after it', async () => {
             const stop = new AbortController();
             vi.mocked(getLatencyTestSignal).mockReturnValue(stop.signal);
@@ -588,5 +692,179 @@ describe('Console Dashboard Width Threshold and Notification', () => {
             vi.mocked(testProxy).mockResolvedValueOnce(999999);
             expect(await measureLatency('JP')).toEqual({ delay: -1, cancelled: false });
         });
+
+        it('discards a positive delay when a newer pass replaced its controller', async () => {
+            const busy = vi.spyOn(speedTest, 'isSpeedTestBusy').mockReturnValue(false);
+            vi.mocked(testProxy).mockClear();
+            vi.mocked(getLatencyTestSignal).mockReturnValue(new AbortController().signal);
+            vi.mocked(testProxy).mockImplementationOnce(async () => {
+                vi.mocked(getLatencyTestSignal).mockReturnValue(new AbortController().signal);
+                return 42;
+            });
+            try {
+                const outcome = await measureLatency('JP');
+                expect(testProxy).toHaveBeenCalledWith('JP', 5000);
+                expect(outcome).toEqual({ delay: -1, cancelled: true });
+            } finally {
+                busy.mockRestore();
+            }
+        });
+    });
+});
+
+describe('node host click-to-copy feedback', () => {
+    /**
+     * Build the console page from a fresh module (the build runs once
+     * per module) and mock the clipboard, so the test drives the real
+     * click handler.
+     * @param {() => Promise<void>} writeTextImpl
+     */
+    async function setupHostCopy(writeTextImpl) {
+        document.body.innerHTML = '<div data-page="console"></div><div data-page="home"></div>';
+        vi.resetModules();
+        const fresh = await import('./console-home.js');
+        const originalClipboard = navigator.clipboard;
+        const writeText = vi.fn(writeTextImpl);
+        Object.defineProperty(navigator, 'clipboard', {
+            value: { writeText },
+            configurable: true,
+            writable: true,
+        });
+        vi.useFakeTimers();
+        fresh.activateConsole();
+        const hostEl = /** @type {HTMLElement} */ (document.getElementById('dz-node-host'));
+        expect(hostEl).not.toBeNull();
+        return { fresh, hostEl, originalClipboard };
+    }
+
+    /**
+     * Click the node host twice within the 1.2 s feedback window and
+     * expect the color to end back at idle. The shared double-click
+     * dance; the tests differ only in whether the copy succeeds and
+     * which feedback color that shows.
+     */
+    async function expectDoubleCopyRestoresIdle(writeTextImpl, expectedColor) {
+        const { fresh, hostEl, originalClipboard } = await setupHostCopy(writeTextImpl);
+        try {
+            hostEl.textContent = 'host.example:8080';
+            hostEl.click();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(hostEl.style.color).toBe(expectedColor);
+            // Second copy 500 ms later, inside the 1.2 s window.
+            await vi.advanceTimersByTimeAsync(500);
+            hostEl.textContent = 'host.example:8080';
+            hostEl.click();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(hostEl.style.color).toBe(expectedColor);
+            // Past both timers: the color must be back to idle.
+            await vi.advanceTimersByTimeAsync(1200);
+            expect(hostEl.style.color).toBe('');
+        } finally {
+            fresh.deactivateConsole();
+            Object.defineProperty(navigator, 'clipboard', {
+                value: originalClipboard,
+                configurable: true,
+                writable: true,
+            });
+        }
+    }
+
+    afterEach(() => {
+        vi.useRealTimers();
+        document.body.innerHTML = '';
+    });
+
+    it('does not leave the success color stuck after two quick copies', async () => {
+        await expectDoubleCopyRestoresIdle(async () => {}, 'var(--zephyr-color-success)');
+    });
+
+    it('does not leave the danger color stuck after two quick failures', async () => {
+        await expectDoubleCopyRestoresIdle(async () => {
+            throw new Error('denied');
+        }, 'var(--zephyr-color-danger)');
+    });
+
+    it('does not let an older failure replace a newer success', async () => {
+        // Two host copies in flight: the newer one succeeds while the
+        // older one is still pending, then the older one fails. The
+        // failure belongs to the older copy and must not replace the
+        // newer success feedback with danger.
+        const makeDeferred = () => {
+            let resolve;
+            let reject;
+            const promise = new Promise((res, rej) => {
+                resolve = res;
+                reject = rej;
+            });
+            return { promise, resolve, reject };
+        };
+        const first = makeDeferred();
+        const second = makeDeferred();
+        const writes = [first, second];
+        let call = 0;
+        const { fresh, hostEl, originalClipboard } = await setupHostCopy(() => writes[call++].promise);
+        try {
+            hostEl.textContent = 'host.example:8080';
+            hostEl.click();
+            hostEl.textContent = 'host.example:8080';
+            hostEl.click();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(hostEl.style.color).toBe('');
+            // The newer copy succeeds first.
+            second.resolve();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(hostEl.style.color).toBe('var(--zephyr-color-success)');
+            // The older copy fails after: the success feedback stays.
+            first.reject(new Error('denied'));
+            await vi.advanceTimersByTimeAsync(0);
+            expect(hostEl.style.color).toBe('var(--zephyr-color-success)');
+            // Past the feedback window: the color is back to idle.
+            await vi.advanceTimersByTimeAsync(1200);
+            expect(hostEl.style.color).toBe('');
+        } finally {
+            fresh.deactivateConsole();
+            Object.defineProperty(navigator, 'clipboard', {
+                value: originalClipboard,
+                configurable: true,
+                writable: true,
+            });
+        }
+    });
+
+    it('reports a hung host copy as a failure after the write timeout', async () => {
+        // A permission prompt left unanswered leaves `writeText`
+        // unsettled forever: without a timeout the host would stay
+        // silent with no feedback at all.
+        const { fresh, hostEl, originalClipboard } = await setupHostCopy(() => new Promise(() => {}));
+        try {
+            hostEl.textContent = 'host.example:8080';
+            hostEl.click();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(hostEl.style.color).toBe('');
+            // Past the 5 s write timeout: the copy is reported failed.
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(hostEl.style.color).toBe('var(--zephyr-color-danger)');
+            // Past the feedback window: the color is back to idle.
+            await vi.advanceTimersByTimeAsync(1200);
+            expect(hostEl.style.color).toBe('');
+        } finally {
+            fresh.deactivateConsole();
+            Object.defineProperty(navigator, 'clipboard', {
+                value: originalClipboard,
+                configurable: true,
+                writable: true,
+            });
+        }
+    });
+});
+
+describe('node host label', () => {
+    it('drops the colon when a node has no port and keeps a port range', async () => {
+        const { hostLabel } = await import('./console-home.js');
+        expect(hostLabel({ server: 'sg.example.com', port: 443 })).toBe('sg.example.com:443');
+        expect(hostLabel({ server: 'sg.example.com' })).toBe('sg.example.com');
+        expect(hostLabel({ server: 'sg.example.com', port: '20000-50000' })).toBe('sg.example.com:20000-50000');
+        expect(hostLabel({ server: '2001:db8::1', port: 443 })).toBe('[2001:db8::1]:443');
+        expect(hostLabel(undefined)).toBe('');
     });
 });

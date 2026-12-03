@@ -201,7 +201,7 @@ function buildCam() {
   const chip = F.minimal.probe.chip;
   K(T.prox - 0.42, [chip[0], chip[1]], wideS(MC).map((v, i) => v + ([chip[0], chip[1]][i] - MC[i]) * 1.2), 1.5, 'appleInOut');
   K(T.prox - 0.0001, [chip[0], chip[1]], [960, 540], 6.0, 'expoIn');
-  const hk = [888, 135], jp = F.proxies.probe.jp;
+  const hk = F.proxies.probe.hk, jp = F.proxies.probe.jp;
   K(T.prox + 0.0001, hk, [960, 540], 6.0, 'linear');
   wide(T.prox + 0.6, [541, 345], 'expoOut');
   hold(filmT('proxies', 1.35));
