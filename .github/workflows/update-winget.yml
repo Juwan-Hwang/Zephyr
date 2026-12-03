@@ -10,21 +10,119 @@ permissions:
 jobs:
   update-winget:
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout Zephyr
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Compute package version
-        id: package_version
+      - name: Compute package metadata
+        id: package_meta
         shell: bash
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "release_notes_url=${SERVER_URL}/${REPOSITORY}/releases/tag/${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Submit Winget Package Update
+        id: winget
         uses: vedantmgoyal2009/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         if: env.WINGET_TOKEN != ''
         env:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN || secrets.GH_PAT || secrets.RELEASE_TOKEN }}
         with:
           identifier: Juwan.Zephyr
-          version: ${{ steps.package_version.outputs.version }}
+          version: ${{ steps.package_meta.outputs.version }}
+          # Only publish full NSIS installers (x64 + arm64, user scope) so WinGet
+          # never fails validation with duplicate installer entries from lite/MSI variants.
+          installers-regex: '-setup-full\.exe$'
+          release-notes-url: ${{ steps.package_meta.outputs.release_notes_url }}
           token: ${{ secrets.WINGET_TOKEN || secrets.GH_PAT || secrets.RELEASE_TOKEN }}
+
+      - name: Remove stale ReleaseNotes from non-default locale manifests
+        if: steps.winget.outputs.pr-url != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN || secrets.GH_PAT || secrets.RELEASE_TOKEN }}
+          PR_URL: ${{ steps.winget.outputs.pr-url }}
+          PKG_VERSION: ${{ steps.package_meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          if ($env:PR_URL -notmatch '/microsoft/winget-pkgs/pull/(\d+)$') {
+            Write-Host "Unexpected PR URL format: $env:PR_URL; skipping locale cleanup."
+            exit 0
+          }
+          $prNum = $Matches[1]
+          $pr = gh api "repos/microsoft/winget-pkgs/pulls/$prNum" | ConvertFrom-Json
+          $forkRepo = $pr.head.repo.full_name
+          $branch = $pr.head.ref
+          $headSha = $pr.head.sha
+          if (-not $forkRepo -or -not $branch -or -not $headSha) {
+            throw "Failed to resolve PR #$prNum head repository metadata."
+          }
+
+          $encodedQueryRef = [uri]::EscapeDataString($branch)
+          $encodedPathRef = ($branch -split '/' | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
+          $dirPath = "manifests/j/Juwan/Zephyr/$($env:PKG_VERSION)"
+          $files = @(gh api "repos/$forkRepo/contents/${dirPath}?ref=$encodedQueryRef" | ConvertFrom-Json)
+
+          $treeItems = @()
+          foreach ($f in $files) {
+            if ($f.name -notmatch '^Juwan\.Zephyr\.locale\.(.+)\.yaml$' -or $Matches[1] -eq 'en-US') {
+              continue
+            }
+            $fileObj = gh api "repos/$forkRepo/contents/$($f.path)?ref=$encodedQueryRef" | ConvertFrom-Json
+            $content = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String(($fileObj.content -replace '\s', '')))
+            # komac copies non-default locale manifests from the previous version without
+            # updating ReleaseNotes; strip ReleaseNotes/ReleaseNotesUrl so WinGet inherits
+            # the freshly generated defaultLocale release notes on every release.
+            $updated = [regex]::Replace(
+              $content,
+              '(?m)^ReleaseNotes(?:Url)?:[^\r\n]*(?:\r?\n|$)(?:(?:[ \t]+[^\r\n]*(?:\r?\n|$))|(?:(?:[ \t]*\r?\n)+(?=[ \t]+)))*',
+              ''
+            )
+            if ($updated -ne $content) {
+              $blobPayload = @{
+                content  = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($updated))
+                encoding = 'base64'
+              } | ConvertTo-Json -Compress
+              $blob = $blobPayload | gh api -X POST "repos/$forkRepo/git/blobs" --input - | ConvertFrom-Json
+              $treeItems += @{
+                path = $f.path
+                mode = '100644'
+                type = 'blob'
+                sha  = $blob.sha
+              }
+            }
+          }
+
+          if ($treeItems.Count -eq 0) {
+            Write-Host "No stale ReleaseNotes found in non-default locale manifests."
+            exit 0
+          }
+
+          $headCommit = gh api "repos/$forkRepo/git/commits/$headSha" | ConvertFrom-Json
+          $treePayload = @{
+            base_tree = $headCommit.tree.sha
+            tree      = $treeItems
+          } | ConvertTo-Json -Depth 5 -Compress
+          $newTree = $treePayload | gh api -X POST "repos/$forkRepo/git/trees" --input - | ConvertFrom-Json
+
+          $commitPayload = @{
+            message = 'Remove stale ReleaseNotes from non-default locale manifests'
+            tree    = $newTree.sha
+            parents = @($headSha)
+          } | ConvertTo-Json -Compress
+          $newCommit = $commitPayload | gh api -X POST "repos/$forkRepo/git/commits" --input - | ConvertFrom-Json
+
+          $refPayload = @{
+            sha = $newCommit.sha
+          } | ConvertTo-Json -Compress
+          $refPayload | gh api -X PATCH "repos/$forkRepo/git/refs/heads/$encodedPathRef" --input - | Out-Null
+          Write-Host "Cleaned stale ReleaseNotes from $($treeItems.Count) non-default locale manifest(s) in commit $($newCommit.sha)."
