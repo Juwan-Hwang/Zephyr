@@ -21,11 +21,29 @@
    Windows 的 Segoe UI Emoji 不含国旗字形，区域指示符会显示成两个字母
    （如 "🇯🇵" → "JP"）。用 unicode-range 限定只接管区域指示符与
    subdivision 旗帜标签，其余字符继续走系统字体。
-   字形来自 Catrinity Flags（SIL OFL 1.1，按 OFL 要求子集改名），见 NOTICE。 */
+   字形来自 Catrinity Flags（SIL OFL 1.1，按 OFL 要求子集改名），见 NOTICE。
+   字体内置的圆形国旗实际字形边界为 yMin=-120、yMax=+1440（UPM=2048），
+   而字表声明了 ascent=1720、descent=-800、lineGap=200：
+   - 行内混排时过深的 descent 会撑高含国旗的文本行；
+   - 独立国旗槽位因 unicode-range 不含空格，行盒 strut 会回退到系统字体，
+     导致国旗明显偏下。
+   用精确的字形边界覆盖度量，并为独立国旗槽位提供不设 unicode-range 的同名
+   woff2 变体（浏览器复用同一缓存字体），让所有平台与缩放下国旗严格居中。 */
 @font-face {
   font-family: "Zephyr Country Flags";
   src: url("./fonts/ZephyrCountryFlags.woff2") format("woff2");
   unicode-range: U+1F1E6-1F1FF, U+1F3F4, U+E0062-E007F;
+  ascent-override: 70.3125%;
+  descent-override: 5.859375%;
+  line-gap-override: 0%;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Zephyr Country Flags Box";
+  src: url("./fonts/ZephyrCountryFlags.woff2") format("woff2");
+  ascent-override: 70.3125%;
+  descent-override: 5.859375%;
+  line-gap-override: 0%;
   font-display: swap;
 }
 
@@ -2627,7 +2645,7 @@ html:not(.dark) .nd-pop { background: rgba(255,255,255,.97); }
 .nd-empty { font-size: 12px; color: var(--text-secondary); }
 .nd-foot { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--zephyr-border-subtle); font-size: 11px; line-height: 15px; color: var(--text-tertiary); }
 @media (prefers-reduced-motion: reduce) { .nd-pop { animation: none; } }
-.home-flag { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 12px; display: flex; align-items: center; justify-content: center; font-family: 'Zephyr Country Flags', sans-serif; font-size: 20px; background: var(--zephyr-bg-muted); border: 1px solid var(--zephyr-border-subtle); }
+.home-flag { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 12px; display: flex; align-items: center; justify-content: center; font-family: "Zephyr Country Flags Box", sans-serif; font-size: 20px; line-height: normal; background: var(--zephyr-bg-muted); border: 1px solid var(--zephyr-border-subtle); }
 .home-flag.is-empty::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--text-tertiary); }
 .home-current-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 .home-node-name { display: block; font-size: 14px; font-weight: 600; line-height: 20px; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2648,7 +2666,7 @@ html:not(.dark) .nd-pop { background: rgba(255,255,255,.97); }
 .home-alt { flex: 1 1 180px; display: flex; align-items: center; gap: 8px; min-width: 0; height: 32px; padding: 0 10px; border-radius: 10px; background: var(--zephyr-bg-muted); border: 1px solid transparent; transition: border-color var(--zephyr-time-micro) var(--zephyr-easing-ease-out); }
 .home-alt:hover:not(:disabled) { border-color: var(--zephyr-border-default); }
 .home-alt[hidden] { display: none; }
-.home-alt-flag { font-family: 'Zephyr Country Flags', sans-serif; font-size: 14px; flex: 0 0 auto; }
+.home-alt-flag { display: inline-flex; align-items: center; font-family: "Zephyr Country Flags Box", sans-serif; font-size: 14px; line-height: normal; flex: 0 0 auto; }
 .home-alt-name { flex: 1 1 auto; min-width: 0; font-size: 12px; font-weight: 500; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: start; }
 .home-alt-ms { flex: 0 0 auto; font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .home-alts.is-disabled { opacity: .45; }
@@ -2667,7 +2685,7 @@ html:not(.dark) .home-node-picker { background: rgba(255,255,255,.97); }
 .home-picker-node { padding: 6px 8px; }
 .home-picker-node:focus { outline: none; }
 .home-picker-node:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: -2px; }
-.home-picker-flag { flex: 0 0 24px; width: 24px; height: 24px; border-radius: 7px; display: flex; align-items: center; justify-content: center; font-family: 'Zephyr Country Flags', sans-serif; font-size: 14px; background: var(--zephyr-bg-muted); }
+.home-picker-flag { flex: 0 0 24px; width: 24px; height: 24px; border-radius: 7px; display: flex; align-items: center; justify-content: center; font-family: "Zephyr Country Flags Box", sans-serif; font-size: 14px; line-height: normal; background: var(--zephyr-bg-muted); }
 .home-picker-flag.is-empty::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--text-tertiary); }
 .home-picker-name { flex: 1 1 auto; min-width: 0; }
 .home-picker-ms { flex: 0 0 auto; font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
@@ -3017,9 +3035,10 @@ html.dark .choice-card:is([aria-checked="true"], .is-selected):focus-visible {
 .toast-close {
   flex-shrink: 0; margin: -4px -6px 0 auto; width: 20px; height: 20px;
   display: inline-flex; align-items: center; justify-content: center;
-  border-radius: 6px; font-size: 15px; line-height: 1; color: var(--text-tertiary);
+  border-radius: 6px; color: var(--text-tertiary);
   cursor: pointer; transition: background-color var(--zephyr-time-standard), color var(--zephyr-time-standard);
 }
+.toast-close svg { width: 12px; height: 12px; }
 .toast-close:hover { color: var(--text-primary); background: color-mix(in srgb, var(--text-primary) 8%, transparent); }
 .toast {
   display: flex;
@@ -3509,9 +3528,10 @@ html:not(.dark) .ctx-menu-root.glass-card { background: rgb(252, 252, 253); }
 .group-mismatch-action:hover:not(.is-disabled) { background: color-mix(in srgb, var(--color-accent) 18%, transparent); }
 .group-mismatch-action.is-disabled { color: var(--text-tertiary); background: transparent; cursor: not-allowed; }
 .group-mismatch-close {
-  flex-shrink: 0; width: 22px; height: 22px; border-radius: 6px; font-size: 15px; line-height: 1;
+  flex-shrink: 0; width: 22px; height: 22px; border-radius: 6px;
   color: var(--text-tertiary); display: inline-flex; align-items: center; justify-content: center;
 }
+.group-mismatch-close svg { width: 12px; height: 12px; }
 .group-mismatch-close:hover { color: var(--text-primary); background: color-mix(in srgb, var(--text-primary) 8%, transparent); }
 
 /* Proxies: empty states (direct mode, no nodes) fill the list height and sit centred. */

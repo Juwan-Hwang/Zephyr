@@ -41,6 +41,8 @@ describe('showNotification capacity', () => {
         showNotification('Sticky error message', 'error');
         const closeBtn = document.querySelector('.toast-close');
         expect(closeBtn).not.toBeNull();
+        expect(closeBtn?.querySelector('svg[aria-hidden="true"] path')).not.toBeNull();
+        expect(closeBtn?.textContent).toBe('');
         expect(closeBtn?.getAttribute('aria-label')).toBe('Dismiss');
         expect(closeBtn?.getAttribute('title')).toBe('Dismiss');
         expect(closeBtn?.dataset.i18nTitle).toBe('dismiss');

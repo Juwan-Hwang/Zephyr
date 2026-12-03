@@ -115,7 +115,17 @@ export function showNotification(message, type = 'info', title = null, { log = t
         // in the old language.
         closeBtn.dataset.i18nTitle = 'dismiss';
         closeBtn.dataset.i18nAriaLabel = 'dismiss';
-        closeBtn.textContent = '×';
+        const closeIcon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        closeIcon.setAttribute('viewBox', '0 0 24 24');
+        closeIcon.setAttribute('fill', 'none');
+        closeIcon.setAttribute('stroke', 'currentColor');
+        closeIcon.setAttribute('stroke-width', '2.25');
+        closeIcon.setAttribute('stroke-linecap', 'round');
+        closeIcon.setAttribute('aria-hidden', 'true');
+        const closePath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        closePath.setAttribute('d', 'M18 6 6 18M6 6l12 12');
+        closeIcon.appendChild(closePath);
+        closeBtn.appendChild(closeIcon);
         closeBtn.addEventListener('click', () => dismiss());
         notif.appendChild(closeBtn);
     }

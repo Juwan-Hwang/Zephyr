@@ -2759,7 +2759,17 @@ function renderGroupExplanationBar(uiGroupName, effectiveGroupName, observedGrou
     const dismiss = document.createElement('button');
     dismiss.type = 'button';
     dismiss.className = 'group-mismatch-close';
-    dismiss.textContent = '\u00D7';
+    const dismissIcon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    dismissIcon.setAttribute('viewBox', '0 0 24 24');
+    dismissIcon.setAttribute('fill', 'none');
+    dismissIcon.setAttribute('stroke', 'currentColor');
+    dismissIcon.setAttribute('stroke-width', '2.25');
+    dismissIcon.setAttribute('stroke-linecap', 'round');
+    dismissIcon.setAttribute('aria-hidden', 'true');
+    const dismissPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    dismissPath.setAttribute('d', 'M18 6 6 18M6 6l12 12');
+    dismissIcon.appendChild(dismissPath);
+    dismiss.appendChild(dismissIcon);
     dismiss.title = t('dismiss');
     dismiss.setAttribute('aria-label', t('dismiss'));
     dismiss.onclick = () => {

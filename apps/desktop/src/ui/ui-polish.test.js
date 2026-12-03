@@ -552,4 +552,33 @@ describe('flag emoji with letter-spacing', () => {
     it('nothing else resets font-feature-settings in our stylesheet', () => {
         expect(css.match(/font-feature-settings\s*:/g) ?? []).toHaveLength(0);
     });
+
+    it('overrides flag font metrics to match the circular glyph bounds', () => {
+        const inlineFace = faces.find((face) =>
+            /font-family:\s*"Zephyr Country Flags"/.test(face)
+            && /unicode-range:[^;]*U\+1F1E6-1F1FF/.test(face),
+        );
+        const boxFace = faces.find((face) =>
+            /font-family:\s*"Zephyr Country Flags Box"/.test(face),
+        );
+        expect(inlineFace).toBeDefined();
+        expect(boxFace).toBeDefined();
+        // The box variant must omit unicode-range so standalone flag containers
+        // do not fall back to a system font for their inline strut.
+        expect(boxFace).not.toMatch(/unicode-range\s*:/);
+        for (const face of [inlineFace, boxFace]) {
+            expect(face).toMatch(/src:\s*url\("\.\/fonts\/ZephyrCountryFlags\.woff2"\)\s*format\("woff2"\)/);
+            expect(face).toMatch(/ascent-override:\s*70\.3125%/);
+            expect(face).toMatch(/descent-override:\s*5\.859375%/);
+            expect(face).toMatch(/line-gap-override:\s*0%/);
+        }
+    });
+
+    it('standalone flag slots use the metric-matched box face with normal line-height', () => {
+        for (const selector of ['.home-flag', '.home-alt-flag', '.home-picker-flag']) {
+            const rule = css.match(new RegExp(`\\${selector}\\s*\\{([^}]*)\\}`))?.[1] ?? '';
+            expect(rule).toMatch(/font-family:\s*"Zephyr Country Flags Box"/);
+            expect(rule).toMatch(/line-height:\s*normal/);
+        }
+    });
 });
