@@ -20,7 +20,7 @@ files:
 - **配置文件名**：`sanitize_config_file_name`；Prism 规则文件名用 `sanitize_filename`。
 - **文本大小**：节点名、分组名、KV 键等标识类字符串用 `check_name_size`；脚本、YAML 等大段文本用 `check_input_size`。
 - **URL**：只接受 `http`/`https` 并限制长度，覆写 URL 用 `validate_override_url`，更新器等安全边界要求 `https`。
-- **会写入 HTTP 头或设置的字符串**（如 User-Agent）：限制长度并拒绝 `\r`、`\n`、`\0`。
+- **会写入 HTTP 头或设置的字符串**（如 User-Agent）：用 `validate_user_agent` 或同等规则限制长度并拒绝 `\r`、`\n`、`\0`。
 - **会落盘或交给内核的 YAML**：持久化前必须去掉危险键（`script`、`external-controller-*`、`external-ui`、provider 的 `path`），即调用 `remove_dangerous_keys` / `remove_dangerous_keys_internal_pub`，或已有的封装 `sanitize_rule_yaml`、`sanitize_override_yaml`、`sanitize_config_content`。`create`/`update` 这类底层 CRUD 命令与 `import` 一样需要。
 
 修改已有校验函数时，不得放宽现有规则；收紧规则时要考虑已经存在于磁盘或旧备份里的数据是否仍能读取和删除。
