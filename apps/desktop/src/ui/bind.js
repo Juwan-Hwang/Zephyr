@@ -20,7 +20,7 @@
  * @param {StoreLike} store - Any store with get/subscribe (appStore, trayStore, etc.)
  * @param {HTMLElement & Record<string, any>} element
  * @param {string} storeKey - Key in store to watch
- * @param {'checked'|'textContent'|'disabled'|'className'|'hidden'|'innerHTML'} property
+ * @param {'checked'|'textContent'|'disabled'|'className'|'hidden'} property
  * @param {((value: any) => any)} [transform] - Optional value transform
  * @returns {Function} Unsubscribe function
  */
@@ -34,8 +34,6 @@ export function bind(store, element, storeKey, property, transform) {
             case 'disabled':    element.disabled = value; break;
             case 'className':   element.className = value; break;
             case 'hidden':      element.hidden = value; break;
-            // eslint-disable-next-line no-unsanitized/property -- caller-validated: store values are app-internal
-            case 'innerHTML':   element.innerHTML = value; break; // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
             default:            element.setAttribute(property, value); break;
         }
     };
@@ -51,7 +49,7 @@ export function bind(store, element, storeKey, property, transform) {
  * Bind multiple elements at once. Useful for init functions.
  *
  * @param {StoreLike} store
- * @param {Array<{element: HTMLElement & Record<string, any>, storeKey: string, property: 'checked'|'textContent'|'disabled'|'className'|'hidden'|'innerHTML', transform?: ((value: any) => any)}>} bindings
+ * @param {Array<{element: HTMLElement & Record<string, any>, storeKey: string, property: 'checked'|'textContent'|'disabled'|'className'|'hidden', transform?: ((value: any) => any)}>} bindings
  * @returns {Function} Combined unsubscribe function
  */
 export function bindAll(store, bindings) {
