@@ -12,7 +12,7 @@ import { generateDomId } from '../utils/dom-id.js';
  * @param {HTMLElement} container - Parent element to append the collapsible to
  * @param {Object} opts
  * @param {string} [opts.title=''] - Panel title text
- * @param {string} [opts.icon] - Optional SVG icon HTML
+ * @param {Element|null} [opts.icon] - Optional icon element (cloned, never parsed from HTML)
  * @param {boolean} [opts.defaultOpen=false] - Start expanded
  * @param {string} [opts.headerClass] - Additional CSS classes for the header
  * @param {string} [opts.contentClass] - Additional CSS classes for the content area
@@ -23,7 +23,7 @@ import { generateDomId } from '../utils/dom-id.js';
  */
 export function createCollapsible(container, {
     title = '',
-    icon = '',
+    icon = null,
     defaultOpen = false,
     headerClass = '',
     contentClass = 'border-t border-[var(--zephyr-border-subtle)] space-y-1 p-3',
@@ -58,13 +58,8 @@ export function createCollapsible(container, {
     arrow.appendChild(arrowPath);
     leftPart.appendChild(arrow);
 
-    if (icon) {
-        const iconWrapper = document.createElement('span');
-        // eslint-disable-next-line no-unsanitized/property -- caller-validated: icon param is always static SVG
-        iconWrapper.innerHTML = icon; // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
-        if (iconWrapper.firstElementChild) {
-            leftPart.appendChild(iconWrapper.firstElementChild);
-        }
+    if (icon instanceof Element) {
+        leftPart.appendChild(icon.cloneNode(true));
     }
 
     const titleSpan = document.createElement('span');
