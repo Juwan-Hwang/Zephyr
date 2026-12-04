@@ -22,7 +22,9 @@ files:
 - 用 `tokio::fs::File` 写入时，需要立刻得知失败或随后要删除文件的，写完要 `flush`（Windows 无法删除仍被打开的文件），参考 `write_download_chunk`。
 - 交给 `spawn_blocking` 的工作在调用方 future 被取消后仍会继续运行。临时文件的清理和回滚要放在阻塞任务内部完成，不要依赖 `.await` 之后的代码或调用方持有的 `Drop` 守卫。
 
-同步的 `fn` 不受此限制。
+同步的 Tauri 命令同样要遵守：没有 `async` 的 `#[tauri::command] fn` 在主线程上执行，阻塞 I/O 会直接卡住界面。新增或修改的同步命令如果直接或经由同步辅助函数（如 `write_file_secure`、`overrides_store::*`）读写磁盘或运行进程，要改成 `async fn` 并按上面的方式处理。只改成 `#[tauri::command(async)]` 不够：那样函数体会跑在 Tokio 工作线程上，同样适用上面的要求。
+
+其他同步 `fn`（在 `spawn_blocking`、`run_blocking` 或独立线程中运行的辅助函数，以及不做 I/O 的命令）不受此限制。
 
 ## 示例
 
