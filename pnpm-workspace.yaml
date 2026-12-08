@@ -31,7 +31,7 @@ overrides:
   fast-uri: 4.2.4
   # minimatch: DoS via globparts amplification; no fix on the 10.x line.
   # Transitive dep of eslint, glob and cdxgen.
-  minimatch: 11.0.9
+  minimatch: 11.0.10
   # glob 13 is built against minimatch 10 and silently matches nothing with
   # minimatch 11 (style-dictionary then writes empty token files); glob 14
   # is the line built on minimatch 11.
