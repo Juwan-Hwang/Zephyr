@@ -134,4 +134,79 @@ describe('logs page', () => {
         expect(count('log-line-count')).toMatch(/\b2 \/ 4\b/);
         destroyLogsPage();
     });
+
+    it('surfaces real core log read errors and clears them on recovery while ignoring not-started errors', async () => {
+        vi.resetModules();
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="logs"></div>';
+        const { readCoreLog } = await import('../api.js');
+        const mockRead = vi.mocked(readCoreLog);
+        mockRead.mockRejectedValueOnce(new Error('No log file available (core not started)'));
+        const { initLogsPage, destroyLogsPage } = await import('./logs.js');
+        try {
+            await initLogsPage();
+            const banner = document.getElementById('log-core-error');
+            expect(banner?.classList.contains('hidden')).toBe(true);
+
+            // Real I/O error must be surfaced instead of leaving a silent empty view.
+            mockRead.mockRejectedValueOnce(new Error('Failed to open log file: NotFound'));
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(banner?.classList.contains('hidden')).toBe(false);
+            expect(document.getElementById('log-core-error-detail')?.textContent).toContain('Failed to open log file');
+
+            // Subsequent successful read clears the error banner automatically.
+            mockRead.mockResolvedValueOnce({ lines: ['level=info msg=recovered'], next_offset: 25, file_size: 25, has_more: false, rotated: false });
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(banner?.classList.contains('hidden')).toBe(true);
+            expect(document.getElementById('log-line-count')?.textContent?.trim()).toMatch(/^1\b/);
+        } finally {
+            destroyLogsPage();
+            vi.useRealTimers();
+        }
+    });
+
+    it('advances offset past lines returned with rotated=true so next poll does not duplicate them', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="logs"></div>';
+        const { readCoreLog } = await import('../api.js');
+        const mockRead = vi.mocked(readCoreLog);
+        mockRead.mockResolvedValueOnce({
+            lines: ['level=info msg=before-rotation'],
+            next_offset: 100,
+            file_size: 100,
+            has_more: false,
+            rotated: false,
+        });
+        const { initLogsPage, destroyLogsPage } = await import('./logs.js');
+        try {
+            await initLogsPage();
+            mockRead.mockClear();
+
+            // Backend detects rotation and returns the first chunk of the new file (offset 0..18).
+            mockRead.mockResolvedValueOnce({
+                lines: ['level=info msg=new'],
+                next_offset: 18,
+                file_size: 18,
+                has_more: false,
+                rotated: true,
+            });
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(document.getElementById('log-line-count')?.textContent?.trim()).toMatch(/^1\b/);
+
+            // Next poll must request offset=18 (not 0) so the initial rotated lines are not duplicated.
+            mockRead.mockResolvedValueOnce({
+                lines: [],
+                next_offset: 18,
+                file_size: 18,
+                has_more: false,
+                rotated: false,
+            });
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(mockRead).toHaveBeenLastCalledWith(18, expect.any(Number));
+            expect(document.getElementById('log-line-count')?.textContent?.trim()).toMatch(/^1\b/);
+        } finally {
+            destroyLogsPage();
+            vi.useRealTimers();
+        }
+    });
 });

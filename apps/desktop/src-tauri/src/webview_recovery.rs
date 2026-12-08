@@ -69,9 +69,10 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenThread, QueryFullProcessImageNameW,
-    TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, THREAD_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, GetProcessIdOfThread, GetProcessTimes, OpenProcess, OpenThread,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    THREAD_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetWindowThreadProcessId, IsHungAppWindow, IsWindow, IsWindowVisible,
@@ -1076,14 +1077,24 @@ fn handle_watchdog_main_responsive(
         }
     }
 
-    let suspended_candidate = all_threads_suspended_count(target.pid).and_then(|threads| {
-        let confirmed = probe_tracked_browser_health(tracked, WATCHDOG_BROWSER_PROBE_TIMEOUT_MS);
-        matches!(
-            confirmed,
-            WebviewOsHealth::BrowserAllThreadsSuspended { .. }
-        )
-        .then_some((target, threads))
-    });
+    // Fast path: if any browser child HWND's UI thread (verified to still belong
+    // to `target.pid`) has `SuspendCount == 0`, the browser process cannot be
+    // all-threads-suspended. Checking one verified TID avoids taking a system-wide
+    // `TH32CS_SNAPTHREAD` kernel snapshot every 5 s while the browser is healthy.
+    let suspended_candidate =
+        if any_browser_child_thread_active(tracked.main_hwnd as HWND, target.pid) {
+            None
+        } else {
+            all_threads_suspended_count(target.pid).and_then(|threads| {
+                let confirmed =
+                    probe_tracked_browser_health(tracked, WATCHDOG_BROWSER_PROBE_TIMEOUT_MS);
+                matches!(
+                    confirmed,
+                    WebviewOsHealth::BrowserAllThreadsSuspended { .. }
+                )
+                .then_some((target, threads))
+            })
+        };
 
     if suspended_candidate.is_none()
         && is_browser_known_unhealthy()
@@ -1480,30 +1491,30 @@ fn is_msedgewebview2_image_path(path: &str) -> bool {
 
 struct ChildHwndCollector {
     browser_pid: u32,
-    hwnds: Vec<HWND>,
+    windows: Vec<(HWND, u32)>,
 }
 
-/// Callback for `EnumChildWindows` collecting child HWNDs belonging to `browser_pid`.
+/// Callback for `EnumChildWindows` collecting child `(HWND, owner_tid)` pairs belonging to `browser_pid`.
 unsafe extern "system" fn collect_child_hwnd_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if lparam == 0 {
         return 0;
     }
     // SAFETY: `lparam` points to the live `ChildHwndCollector` stack value owned by
-    // `collect_browser_child_hwnds` for the synchronous duration of `EnumChildWindows`.
+    // `collect_browser_child_windows` for the synchronous duration of `EnumChildWindows`.
     let collector = unsafe { &mut *(lparam as *mut ChildHwndCollector) };
     let mut pid: u32 = 0;
-    // SAFETY: `GetWindowThreadProcessId` writes the owner PID into `&mut pid`.
-    let _ = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    if pid == collector.browser_pid && !collector.hwnds.contains(&hwnd) {
-        collector.hwnds.push(hwnd);
-        if collector.hwnds.len() >= 8 {
+    // SAFETY: `GetWindowThreadProcessId` writes the owner PID into `&mut pid` and returns the owner TID.
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == collector.browser_pid && !collector.windows.iter().any(|&(h, _)| h == hwnd) {
+        collector.windows.push((hwnd, tid));
+        if collector.windows.len() >= 8 {
             return 0;
         }
     }
     1
 }
 
-fn collect_browser_child_hwnds(main_hwnd: HWND, browser_pid: u32) -> Vec<HWND> {
+fn collect_browser_child_windows(main_hwnd: HWND, browser_pid: u32) -> Vec<(HWND, u32)> {
     if main_hwnd.is_null() || browser_pid == 0 {
         return Vec::new();
     }
@@ -1513,13 +1524,48 @@ fn collect_browser_child_hwnds(main_hwnd: HWND, browser_pid: u32) -> Vec<HWND> {
     }
     let mut collector = ChildHwndCollector {
         browser_pid,
-        hwnds: Vec::new(),
+        windows: Vec::new(),
     };
     let lparam = std::ptr::from_mut(&mut collector) as LPARAM;
     // SAFETY: `EnumChildWindows` invokes `collect_child_hwnd_cb` synchronously on this
     // thread while `collector` remains alive on the stack.
     let _ = unsafe { EnumChildWindows(main_hwnd, Some(collect_child_hwnd_cb), lparam) };
-    collector.hwnds
+    collector.windows
+}
+
+fn collect_browser_child_hwnds(main_hwnd: HWND, browser_pid: u32) -> Vec<HWND> {
+    collect_browser_child_windows(main_hwnd, browser_pid)
+        .into_iter()
+        .map(|(hwnd, _)| hwnd)
+        .collect()
+}
+
+/// Fast O(1) check proving that `browser_pid` is NOT all-threads-suspended by
+/// inspecting the `SuspendCount` of the UI thread(s) owning its child HWND(s).
+///
+/// Returns `true` only when a child HWND's thread is verified via
+/// `GetProcessIdOfThread` to still belong to `browser_pid` AND has
+/// `SuspendCount == 0`. Returns `false` if no child windows exist or any query
+/// is inconclusive, letting the caller fall back to full thread enumeration.
+fn any_browser_child_thread_active(main_hwnd: HWND, browser_pid: u32) -> bool {
+    let Some(nt_query) = resolve_nt_query_information_thread() else {
+        return false;
+    };
+    let child_windows = collect_browser_child_windows(main_hwnd, browser_pid);
+    if child_windows.is_empty() {
+        return false;
+    }
+    let mut checked_tids: Vec<u32> = Vec::with_capacity(child_windows.len());
+    for (_, tid) in child_windows {
+        if tid == 0 || checked_tids.contains(&tid) {
+            continue;
+        }
+        checked_tids.push(tid);
+        if query_thread_suspended_for_pid(nt_query, tid, browser_pid) == Some(false) {
+            return true;
+        }
+    }
+    false
 }
 
 fn resolve_nt_query_information_thread() -> Option<NtQueryInformationThreadFn> {
@@ -1569,6 +1615,49 @@ const fn summarize_thread_suspension(
     }
 }
 
+/// Scan thread-snapshot entries for `pid`, stopping as soon as any thread is
+/// confirmed active (`query_suspended(tid) == Some(false)`).
+///
+/// Returns `(result, queried_count)` so unit tests can assert that scanning
+/// short-circuits on the first active thread rather than walking remaining threads.
+fn scan_thread_suspension_entries<I, F>(
+    entries: I,
+    pid: u32,
+    mut query_suspended: F,
+) -> (Option<(usize, usize)>, usize)
+where
+    I: IntoIterator<Item = (u32, u32)>,
+    F: FnMut(u32) -> Option<bool>,
+{
+    let mut seen_threads: usize = 0;
+    let mut queried: usize = 0;
+    let mut suspended: usize = 0;
+
+    for (owner_pid, tid) in entries {
+        if owner_pid != pid {
+            continue;
+        }
+        seen_threads += 1;
+        let Some(is_suspended) = query_suspended(tid) else {
+            return (None, queried);
+        };
+        queried += 1;
+        if is_suspended {
+            suspended += 1;
+        } else {
+            // At least one thread of `pid` is active (`SuspendCount == 0`), so
+            // the process is definitively NOT all-threads-suspended. Bail out
+            // early instead of walking the remaining system-wide snapshot entries.
+            return (Some((suspended, queried)), queried);
+        }
+    }
+
+    (
+        summarize_thread_suspension(seen_threads, queried, suspended),
+        queried,
+    )
+}
+
 /// Returns `Some((suspended_threads, total_queried_threads))` for `pid`, or `None`
 /// if `NtQueryInformationThread(ThreadSuspendCount)` is unavailable or any
 /// enumerated thread could not be queried.
@@ -1598,42 +1687,54 @@ fn check_process_threads_suspended(pid: u32) -> Option<(usize, usize)> {
     }
     // SAFETY: `snapshot` is valid and `entry.dwSize` is initialized to `size_of::<THREADENTRY32>()`.
     let mut has_next = unsafe { Thread32First(snapshot.as_raw(), &mut entry) } != 0;
-    let mut seen_threads: usize = 0;
-    let mut queried: usize = 0;
-    let mut suspended: usize = 0;
 
-    while has_next {
-        if entry.th32OwnerProcessID == pid {
-            seen_threads += 1;
-            let is_suspended = query_thread_suspended(nt_query, entry.th32ThreadID)?;
-            queried += 1;
-            if is_suspended {
-                suspended += 1;
-            }
+    let mut reached_end = false;
+    let mut snapshot_iter = std::iter::from_fn(|| {
+        if !has_next {
+            // Confirm enumeration reached the real end of the snapshot (`ERROR_NO_MORE_FILES`);
+            // treat any other `Thread32First`/`Thread32Next` failure as inconclusive.
+            // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
+            reached_end = unsafe { GetLastError() } == ERROR_NO_MORE_FILES;
+            return None;
         }
+        let pair = (entry.th32OwnerProcessID, entry.th32ThreadID);
         // SAFETY: `SetLastError` updates only the calling thread's last-error code.
         unsafe {
             SetLastError(0);
         }
         // SAFETY: `snapshot` is valid and `entry.dwSize` remains set.
         has_next = unsafe { Thread32Next(snapshot.as_raw(), &mut entry) } != 0;
-    }
+        Some(pair)
+    });
 
-    // Confirm enumeration reached the real end of the snapshot (`ERROR_NO_MORE_FILES`);
-    // treat any other `Thread32First`/`Thread32Next` failure as inconclusive so a
-    // partial scan of only-suspended threads never misclassifies the process.
-    // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
-    if unsafe { GetLastError() } != ERROR_NO_MORE_FILES {
-        return None;
-    }
+    let (result, _) = scan_thread_suspension_entries(&mut snapshot_iter, pid, |tid| {
+        query_thread_suspended_for_pid(nt_query, tid, pid)
+    });
 
-    summarize_thread_suspension(seen_threads, queried, suspended)
+    // If the scan short-circuited on an active thread (`suspended < total`), return immediately
+    // without requiring full traversal of the snapshot. Otherwise require `ERROR_NO_MORE_FILES`.
+    match result {
+        Some((suspended, total)) if suspended < total => Some((suspended, total)),
+        Some(all_suspended) if reached_end => Some(all_suspended),
+        _ => None,
+    }
 }
 
-fn query_thread_suspended(nt_query: NtQueryInformationThreadFn, tid: u32) -> Option<bool> {
+fn query_thread_suspended_for_pid(
+    nt_query: NtQueryInformationThreadFn,
+    tid: u32,
+    expected_pid: u32,
+) -> Option<bool> {
     // SAFETY: Read-only thread open; handle closed by `OwnedHandle`.
     let thread_handle =
         OwnedHandle::from_raw(unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid) })?;
+    // Verify the opened thread still belongs to `expected_pid` so a recycled TID
+    // can never be misattributed to the tracked browser process.
+    // SAFETY: `thread_handle` has `THREAD_QUERY_LIMITED_INFORMATION`.
+    let actual_pid = unsafe { GetProcessIdOfThread(thread_handle.as_raw()) };
+    if actual_pid != expected_pid {
+        return None;
+    }
     let mut suspend_count: u32 = 0;
     let mut ret_len: u32 = 0;
     let count_size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
@@ -2349,5 +2450,41 @@ mod tests {
         assert!(!tracker.claim_exited_recovery(1));
         // Advancing to a new generation restores the full per-generation budget.
         assert!(tracker.claim_exited_recovery(2));
+    }
+
+    #[test]
+    fn test_query_thread_suspended_verifies_pid_and_early_exits_for_active_process() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+        let nt_query = resolve_nt_query_information_thread()
+            .expect("NtQueryInformationThread must resolve on Windows");
+        // SAFETY: `GetCurrentProcessId` has no preconditions.
+        let self_pid = unsafe { GetCurrentProcessId() };
+        // SAFETY: `GetCurrentThreadId` has no preconditions.
+        let self_tid = unsafe { GetCurrentThreadId() };
+
+        // Current running thread belongs to `self_pid` and is NOT suspended.
+        assert_eq!(
+            query_thread_suspended_for_pid(nt_query, self_tid, self_pid),
+            Some(false)
+        );
+        // Mismatched PID must be rejected so a recycled TID cannot be misattributed.
+        assert_eq!(
+            query_thread_suspended_for_pid(nt_query, self_tid, self_pid.wrapping_add(1)),
+            None
+        );
+        // Current running process has an active thread, so `all_threads_suspended_count`
+        // must short-circuit and return `None`.
+        assert_eq!(all_threads_suspended_count(self_pid), None);
+
+        // Verify the scan helper stops immediately on the first active thread without
+        // querying subsequent threads of the same process.
+        let entries = [(9999, 1), (42, 10), (42, 11), (42, 12), (42, 13)];
+        let (res, queried) = scan_thread_suspension_entries(entries, 42, |tid| Some(tid == 10));
+        assert_eq!(res, Some((1, 2)));
+        assert_eq!(
+            queried, 2,
+            "scan must stop immediately after finding the first active thread (tid=11)"
+        );
     }
 }

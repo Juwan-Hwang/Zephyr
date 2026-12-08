@@ -1645,20 +1645,280 @@ async fn wait_for_port_free(port: u16) {
     }
 }
 
-/// Attach a log file to a `Command` for stdout/stderr redirection.
-fn attach_log_file(cmd: &mut Command, log_path: &Path) {
+/// Maximum number of previous ephemeral core logs kept inside `logs/core/runtime/`
+/// before creating a new one during the same app session.
+const MAX_RETAINED_RUNTIME_CORE_LOGS: usize = 4;
+
+/// Dedicated directory for ephemeral core logs when persistent core logging
+/// (`log_core_enabled`) is disabled. Keeping them under `app_data_dir` instead
+/// of the OS temp directory (`%TEMP%`) protects live logs from Windows Storage
+/// Sense and Disk Cleanup while keeping them isolated from `logs/core/YYYY-MM-DD.log`.
+#[must_use]
+#[cfg(test)]
+pub(crate) fn runtime_core_logs_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("logs").join("core").join("runtime")
+}
+
+/// Parse the owning process ID from a runtime core log filename of the form
+/// `zephyr-mihomo-<pid>-<timestamp>-<suffix>.log`.
+#[must_use]
+pub(crate) fn parse_runtime_log_pid(filename: &str) -> Option<u32> {
+    let rest = filename.strip_prefix("zephyr-mihomo-")?;
+    if !rest.ends_with(".log") {
+        return None;
+    }
+    let pid_part = rest.split('-').next()?;
+    pid_part.parse::<u32>().ok()
+}
+
+/// Best-effort liveness check for a process ID so runtime log cleanup and
+/// pruning never unlink a log file still actively written by another live
+/// Zephyr instance (e.g. a shared portable directory on Unix or a surviving
+/// predecessor process during elevation).
+#[must_use]
+pub(crate) fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: `kill(pid, 0)` sends no signal and only checks process existence/permission.
+        if unsafe { libc::kill(pid_t, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, FALSE,
+            INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
+        };
+
+        // SAFETY: Clears thread-local last error before `OpenProcess`.
+        unsafe { SetLastError(0) };
+        // SAFETY: Read-only process handle query.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                FALSE,
+                pid,
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            // SAFETY: Reads last error set by `OpenProcess`.
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        // SAFETY: `handle` has `PROCESS_SYNCHRONIZE`; 0 ms wait is non-blocking.
+        let status = unsafe { WaitForSingleObject(handle, 0) };
+        // SAFETY: Closes the owned handle returned by `OpenProcess`.
+        unsafe { CloseHandle(handle) };
+        status == WAIT_TIMEOUT
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        false
+    }
+}
+
+fn is_meta_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Resolve `logs/core/runtime` strictly beneath `app_data_dir`, rejecting any
+/// symlink, junction, or reparse-point component that could redirect writes or
+/// cleanup outside the application data directory.
+fn resolve_safe_runtime_dir(app_data_dir: &Path, create: bool) -> Option<PathBuf> {
+    let canon_base = std::fs::canonicalize(app_data_dir).ok()?;
+    let mut current = app_data_dir.to_path_buf();
+    for segment in ["logs", "core", "runtime"] {
+        current.push(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if is_meta_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return None;
+                }
+                std::fs::create_dir(&current).ok()?;
+                let meta = std::fs::symlink_metadata(&current).ok()?;
+                if is_meta_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let canon_dir = std::fs::canonicalize(&current).ok()?;
+    if !canon_dir.starts_with(&canon_base) {
+        return None;
+    }
+    Some(canon_dir)
+}
+
+fn cleanup_stale_runtime_core_logs_in_dir(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+            continue;
+        };
+        let Some(owner_pid) = parse_runtime_log_pid(name) else {
+            continue;
+        };
+        if is_pid_alive(owner_pid) {
+            continue;
+        }
+        if std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| !is_meta_symlink_or_reparse(&m) && m.is_file())
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Remove stale ephemeral core logs from previous sessions under `logs/core/runtime/`
+/// (and any legacy/fallback files left in the OS temp directory).
+///
+/// Skips symlink/reparse-point directories or entries and skips files owned by
+/// the current PID or any other live process so cleanup cannot traverse outside
+/// app data, race with an early `start_core`, or unlink a live sibling's log.
+/// On Windows, active files opened without `FILE_SHARE_DELETE` are also protected
+/// by the OS.
+pub fn cleanup_stale_runtime_core_logs(app_data_dir: &Path) {
+    if let Some(safe_runtime_dir) = resolve_safe_runtime_dir(app_data_dir, false) {
+        cleanup_stale_runtime_core_logs_in_dir(&safe_runtime_dir);
+    }
+    cleanup_stale_runtime_core_logs_in_dir(&std::env::temp_dir());
+}
+
+/// Keep at most `keep_newest` ephemeral `zephyr-mihomo-*.log` files in `dir`,
+/// skipping symlinks/reparse points and files owned by other live processes,
+/// and removing the oldest remaining ones best-effort.
+fn prune_runtime_core_logs(dir: &Path, keep_newest: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let current_pid = std::process::id();
+    let mut files: Vec<(std::time::SystemTime, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)?
+                .to_owned();
+            let owner_pid = parse_runtime_log_pid(&name)?;
+            // Never unlink a runtime log owned by a different live process.
+            if owner_pid != current_pid && is_pid_alive(owner_pid) {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if is_meta_symlink_or_reparse(&meta) || !meta.is_file() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, name, path))
+        })
+        .collect();
+    if files.len() <= keep_newest {
+        return;
+    }
+    // Sort newest first; break timestamp ties deterministically by filename.
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, stale_path) in files.into_iter().skip(keep_newest) {
+        let _ = std::fs::remove_file(stale_path);
+    }
+}
+
+/// Open a core log file for append redirection.
+///
+/// Rejects symlinks/reparse points and, on Windows, restricts sharing to
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE` (omitting Rust's default
+/// `FILE_SHARE_DELETE`) so Windows Storage Sense and external cleaners cannot
+/// unlink the file while `zephyr-mihomo.exe` is writing to it, while
+/// `read_core_log` and `export_logs` can still read it concurrently.
+pub(crate) fn open_log_file_for_append(log_path: &Path) -> std::io::Result<std::fs::File> {
+    if std::fs::symlink_metadata(log_path).is_ok_and(|m| is_meta_symlink_or_reparse(&m)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to open symlink or reparse point as core log",
+        ));
+    }
+
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt as _;
+    #[cfg(target_os = "windows")]
+    use std::os::windows::fs::OpenOptionsExt as _;
+    #[cfg(target_os = "windows")]
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     options.mode(0o600);
+    #[cfg(target_os = "windows")]
+    options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
 
-    let file_result = options.open(log_path);
-    if let Ok(log_file) = file_result {
-        let stderr_handle = log_file.try_clone();
-        cmd.stdout(std::process::Stdio::from(log_file));
+    options.open(log_path)
+}
+
+/// Exclusively create a fresh ephemeral core log file (`create_new(true)`) so
+/// pre-existing files or symlinks cannot be overwritten or followed.
+fn open_ephemeral_log_file_exclusive(log_path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+    #[cfg(target_os = "windows")]
+    use std::os::windows::fs::OpenOptionsExt as _;
+    #[cfg(target_os = "windows")]
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    #[cfg(target_os = "windows")]
+    options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+
+    options.open(log_path)
+}
+
+/// Attach an already-opened log file (if available) to a `Command` for
+/// stdout/stderr redirection, falling back to `Stdio::null()` on failure.
+fn attach_opened_log_file(cmd: &mut Command, log_file: Option<std::fs::File>) {
+    if let Some(file) = log_file {
+        let stderr_handle = file.try_clone();
+        cmd.stdout(std::process::Stdio::from(file));
         cmd.stderr(
             stderr_handle
                 .map(std::process::Stdio::from)
@@ -1667,6 +1927,119 @@ fn attach_log_file(cmd: &mut Command, log_path: &Path) {
     } else {
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
+    }
+}
+
+/// Choose and open the log file for one start attempt.
+///
+/// Returns `Some((file, path))` only when a file handle was genuinely opened,
+/// so the log viewer never receives a non-existent path. When persistent core
+/// logging is disabled, prefers a verified non-redirected `logs/core/runtime/`
+/// directory and falls back to the OS temp directory (with PID-aware pruning)
+/// if runtime directory validation or file creation fails.
+pub(crate) fn open_core_log_for_start(
+    app_data_dir: &Path,
+    log_suffix: &str,
+) -> Option<(std::fs::File, PathBuf)> {
+    open_core_log_for_start_with_mode(
+        app_data_dir,
+        log_suffix,
+        super::LOG_CORE_ENABLED.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn open_core_log_for_start_with_mode(
+    app_data_dir: &Path,
+    log_suffix: &str,
+    persistent_enabled: bool,
+) -> Option<(std::fs::File, PathBuf)> {
+    if persistent_enabled {
+        let path = persistent_core_log_path(app_data_dir);
+        return match open_log_file_for_append(&path) {
+            Ok(file) => Some((file, path)),
+            Err(e) => {
+                emit_warn!(
+                    Core,
+                    CORE_LOG_ROTATION_FAILED,
+                    "Failed to open persistent core log {path:?}: {e}"
+                );
+                None
+            }
+        };
+    }
+
+    static LOG_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = LOG_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let filename = format!(
+        "zephyr-mihomo-{}-{}-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+        seq,
+        log_suffix,
+    );
+    if let Some(safe_runtime_dir) = resolve_safe_runtime_dir(app_data_dir, true) {
+        prune_runtime_core_logs(&safe_runtime_dir, MAX_RETAINED_RUNTIME_CORE_LOGS);
+        let runtime_path = safe_runtime_dir.join(&filename);
+        if let Ok(file) = open_ephemeral_log_file_exclusive(&runtime_path) {
+            return Some((file, runtime_path));
+        }
+    }
+
+    let temp_dir = std::env::temp_dir();
+    prune_runtime_core_logs(&temp_dir, MAX_RETAINED_RUNTIME_CORE_LOGS);
+    let fallback_path = temp_dir.join(&filename);
+    match open_ephemeral_log_file_exclusive(&fallback_path) {
+        Ok(file) => Some((file, fallback_path)),
+        Err(e) => {
+            emit_warn!(
+                Core,
+                CORE_LOG_ROTATION_FAILED,
+                "Failed to open ephemeral core log in runtime dir or temp dir ({fallback_path:?}): {e}"
+            );
+            None
+        }
+    }
+}
+
+/// Dated (and size-rotated) log path under `logs/core` when persistent core
+/// logging is enabled. Blocking file calls; keep off async workers.
+fn persistent_core_log_path(app_data_dir: &Path) -> PathBuf {
+    let logs_dir = app_data_dir.join("logs").join("core");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let base_path = logs_dir.join(format!("{date}.log"));
+    let max_bytes =
+        super::LOG_MAX_FILE_MB.load(std::sync::atomic::Ordering::Relaxed) as u64 * 1024 * 1024;
+    match std::fs::metadata(&base_path) {
+        Ok(meta) if meta.len() >= max_bytes => {
+            #[allow(clippy::redundant_clone)]
+            let mut seq_path = base_path.clone();
+            for seq in 2..100 {
+                seq_path = logs_dir.join(format!("{date}-{seq}.log"));
+                match std::fs::metadata(&seq_path) {
+                    Ok(m) => {
+                        if m.len() < max_bytes {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        break;
+                    }
+                    Err(e) => {
+                        emit_warn!(
+                            Core,
+                            CORE_LOG_ROTATION_FAILED,
+                            "Failed to read metadata for {seq_path:?}: {e}"
+                        );
+                    }
+                }
+            }
+            seq_path
+        }
+        _ => base_path,
     }
 }
 
@@ -1687,59 +2060,6 @@ fn assign_core_to_job(child: &std::process::Child) {
     }
 }
 
-/// The log file for one start attempt: the dated (and size-rotated) file under
-/// `logs/core` when core logging is on, otherwise a unique temp file. Blocking
-/// file calls; keep it off the async workers.
-fn core_log_path(app_data_dir: &Path, log_suffix: &str) -> PathBuf {
-    if super::LOG_CORE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-        // Write to app data directory for persistence
-        let logs_dir = app_data_dir.join("logs").join("core");
-        let _ = std::fs::create_dir_all(&logs_dir);
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let base_path = logs_dir.join(format!("{date}.log"));
-        let max_bytes =
-            super::LOG_MAX_FILE_MB.load(std::sync::atomic::Ordering::Relaxed) as u64 * 1024 * 1024;
-        match std::fs::metadata(&base_path) {
-            Ok(meta) if meta.len() >= max_bytes => {
-                #[allow(clippy::redundant_clone)]
-                let mut seq_path = base_path.clone();
-                for seq in 2..100 {
-                    seq_path = logs_dir.join(format!("{date}-{seq}.log"));
-                    match std::fs::metadata(&seq_path) {
-                        Ok(m) => {
-                            if m.len() < max_bytes {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            break;
-                        }
-                        Err(e) => {
-                            emit_warn!(
-                                Core,
-                                CORE_LOG_ROTATION_FAILED,
-                                "Failed to read metadata for {seq_path:?}: {e}"
-                            );
-                        }
-                    }
-                }
-                seq_path
-            }
-            _ => base_path,
-        }
-    } else {
-        std::env::temp_dir().join(format!(
-            "zephyr-mihomo-{}-{}-{}.log",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
-            log_suffix,
-        ))
-    }
-}
-
 /// Spawn mihomo, detect immediate exit, and retry on cache lock issues.
 ///
 /// Returns the successfully spawned `Child` process and the log file path, or an error string.
@@ -1751,7 +2071,7 @@ async fn spawn_with_cache_retry(
     core_dir: &Path,
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
-) -> Result<(std::process::Child, PathBuf), String> {
+) -> Result<(std::process::Child, Option<PathBuf>), String> {
     let spawn_cmd = || -> Command {
         let mut cmd = Command::new(exe_path);
         #[cfg(target_os = "windows")]
@@ -1815,8 +2135,11 @@ async fn spawn_with_cache_retry(
         let data_dir = app_data_dir.to_path_buf();
         async move {
             tokio::task::spawn_blocking(move || {
-                let log_path = core_log_path(&data_dir, log_suffix);
-                attach_log_file(&mut cmd, &log_path);
+                let (log_file, log_path) = match open_core_log_for_start(&data_dir, log_suffix) {
+                    Some((file, path)) => (Some(file), Some(path)),
+                    None => (None, None),
+                };
+                attach_opened_log_file(&mut cmd, log_file);
                 (cmd, log_path)
             })
             .await
@@ -1825,7 +2148,7 @@ async fn spawn_with_cache_retry(
     };
 
     let (mut cmd, log_path) = attach_log(spawn_cmd(), "run").await?;
-    *attempted_log = Some(log_path.clone());
+    attempted_log.clone_from(&log_path);
 
     let mut child = cmd
         .spawn()
@@ -1840,9 +2163,10 @@ async fn spawn_with_cache_retry(
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     match child.try_wait() {
         Ok(Some(status)) => {
-            let log = tokio::fs::read_to_string(&log_path)
-                .await
-                .unwrap_or_default();
+            let log = match &log_path {
+                Some(path) => tokio::fs::read_to_string(path).await.unwrap_or_default(),
+                None => String::new(),
+            };
 
             if detect_cache_lock_issue(&log) {
                 emit_warn!(
@@ -1861,7 +2185,7 @@ async fn spawn_with_cache_retry(
                         assign_core_to_job(&retry_child);
                         // Only a retry that actually started has a log worth showing;
                         // otherwise the first attempt's log (with the lock error) stays.
-                        *attempted_log = Some(retry_log_path.clone());
+                        attempted_log.clone_from(&retry_log_path);
                         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                         match retry_child.try_wait() {
                             Ok(None) => {
@@ -1869,9 +2193,12 @@ async fn spawn_with_cache_retry(
                                 actual_log_path = retry_log_path;
                             }
                             Ok(Some(retry_status)) => {
-                                let retry_log = tokio::fs::read_to_string(&retry_log_path)
-                                    .await
-                                    .unwrap_or_default();
+                                let retry_log = match &retry_log_path {
+                                    Some(path) => {
+                                        tokio::fs::read_to_string(path).await.unwrap_or_default()
+                                    }
+                                    None => String::new(),
+                                };
                                 return Err(format!(
                                     "mihomo retry also failed: {retry_status:?}, log: {retry_log}"
                                 ));
@@ -2057,6 +2384,9 @@ async fn notify_core_started(app: &AppHandle) {
     if let Some(coordinator) =
         app.try_state::<crate::network_coordinator::NetworkCoordinatorHandle>()
     {
+        if coordinator.is_shutdown() {
+            return;
+        }
         // With the window open, the page's restart recovery rebuilds Prism and
         // reloads the core right after this start. The coordinator waits for
         // that rebuild instead of reloading the same rules again on its own
@@ -2069,7 +2399,7 @@ async fn notify_core_started(app: &AppHandle) {
             coordinator.notify(crate::network_coordinator::NetworkChangeReason::Manual),
         )
         .await;
-        if !matches!(result, Ok(Ok(()))) {
+        if !matches!(result, Ok(Ok(()))) && !coordinator.is_shutdown() {
             // The Manual event was dropped (timeout or closed channel) —
             // invalidate applied_state directly and reset the retry counters
             // so the next polling tick is not suppressed by the
@@ -2110,7 +2440,7 @@ fn store_child_in_core_state(
     safe_custom_args: Vec<String>,
     port: u16,
     proxy_endpoint: Option<ProxyEndpoint>,
-    log_path: &std::path::Path,
+    log_path: Option<&std::path::Path>,
     started_at: std::time::Instant,
 ) -> Result<(), (std::process::Child, String)> {
     let mut lock = match lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED) {
@@ -2125,7 +2455,7 @@ fn store_child_in_core_state(
     // `None` means the active configuration exposes no managed proxy endpoint;
     // storing an unmanaged default would point the OS proxy at a dead port.
     lock.set_last_proxy_endpoint(proxy_endpoint);
-    lock.set_last_log_path(Some(log_path.to_string_lossy().into_owned()));
+    lock.set_last_log_path(log_path.map(|p| p.to_string_lossy().into_owned()));
     lock.set_started_at(Some(started_at));
     drop(lock);
     Ok(())
@@ -3707,7 +4037,7 @@ async fn start_core_locked(
     // wrong core.
     if let Err(e) = authenticated_health_check(port, &resolved_secret).await {
         let _ = tokio::task::spawn_blocking(move || terminate_child_process(child)).await;
-        remember_failed_log(&state, Some(&log_path));
+        remember_failed_log(&state, log_path.as_deref());
         return Err(e);
     }
 
@@ -3722,7 +4052,7 @@ async fn start_core_locked(
         safe_custom_args,
         port,
         proxy_port,
-        &log_path,
+        log_path.as_deref(),
         started_at,
     ) {
         let _ = tokio::task::spawn_blocking(move || terminate_child_process(untracked_child)).await;
