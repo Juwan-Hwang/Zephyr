@@ -104,7 +104,7 @@ jobs:
         with:
           # Keep in sync with rust-toolchain.toml.
           toolchain: "1.100.1"
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-about@0.9.3
 
@@ -166,7 +166,7 @@ jobs:
         # Lint rules live in [workspace.lints] in the root Cargo.toml.
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-llvm-cov
 
