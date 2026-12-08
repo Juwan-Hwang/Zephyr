@@ -891,6 +891,15 @@ impl PrismHost for ZephyrPrismHost {
             );
         }
 
+        let is_shutting_down = || {
+            self.app
+                .try_state::<crate::network_coordinator::NetworkCoordinatorHandle>()
+                .is_some_and(|c| c.is_shutdown())
+        };
+        if is_shutting_down() {
+            return Err("Prism apply aborted: application is shutting down".to_owned());
+        }
+
         // A script may add an unauthenticated control surface (such as
         // `external-controller-unix`) to the config it hands back; the
         // strip in `prepare_runtime_config` never sees Prism output, so
@@ -1022,6 +1031,9 @@ impl PrismHost for ZephyrPrismHost {
                     .to_owned(),
             );
         }
+        if is_shutting_down() {
+            return Err("Prism apply aborted: application is shutting down".to_owned());
+        }
 
         // A known connection failure must leave the file untouched. In
         // particular, insert_rule updates its cached output only after this
@@ -1053,6 +1065,9 @@ impl PrismHost for ZephyrPrismHost {
         let mut compiled_sources = COMPILED_RULE_SOURCES
             .lock()
             .map_err(|error| format!("Compiled rule source lock poisoned: {error}"))?;
+        if is_shutting_down() {
+            return Err("Prism apply aborted: application is shutting down".to_owned());
+        }
         // Secure write (Unix 0600 / Windows DACL) through a temporary file:
         // a failed write leaves the config the core loaded intact.
         super::pipeline::write_runtime_candidate(&run_config_path, config_to_write)?;
@@ -1100,6 +1115,17 @@ impl PrismHost for ZephyrPrismHost {
         // Synchronous HTTP PUT --- apply_config is a sync trait method that may be
         // called from non-tokio threads (e.g. WebView2 COM callbacks). Using
         // std::net avoids the "no reactor running" panic from block_on().
+        if is_shutting_down() {
+            set_current_apply_http_status(None);
+            drop(sequence);
+            return Ok(ApplyStatus {
+                files_saved: true,
+                hot_reload_success: false,
+                message: "Config saved; reload skipped because application is shutting down"
+                    .to_owned(),
+                restarted: false,
+            });
+        }
         let mut confirmation_accepted = false;
         let http_status_code = if let Some((port, secret)) = &endpoint {
             let diagnostics = crate::speed_test::ReloadGuard::acquire();
@@ -1110,6 +1136,18 @@ impl PrismHost for ZephyrPrismHost {
                     .then(|| core.started_at())
                     .flatten()
             };
+            if is_shutting_down() {
+                drop(diagnostics);
+                set_current_apply_http_status(None);
+                drop(sequence);
+                return Ok(ApplyStatus {
+                    files_saved: true,
+                    hot_reload_success: false,
+                    message: "Config saved; reload skipped because application is shutting down"
+                        .to_owned(),
+                    restarted: false,
+                });
+            }
             let code = Self::http_put(connected_stream, *port, &body, secret);
             if code.is_some_and(crate::network_coordinator::is_http_success) {
                 confirmation_accepted = crate::speed_test::confirm_listener(

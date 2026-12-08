@@ -752,6 +752,11 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             if let Some(flag) = app.try_state::<crate::ExplicitExitFlag>() {
                 flag.0.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            if let Some(coordinator) =
+                app.try_state::<crate::network_coordinator::NetworkCoordinatorHandle>()
+            {
+                coordinator.shutdown();
+            }
             let state = app.state::<MihomoState>();
             let _user_stop = crate::core_manager::core::core_process::note_user_stop();
             let _ = crate::core_manager::stop_core_inner(app, &state);

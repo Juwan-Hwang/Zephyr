@@ -830,6 +830,13 @@ fn execute_override_write_locked(
                         }
                         log.reloaded = Some(reloaded);
                     }
+                    Err(error) if error.shutdown_skipped => {
+                        log.logs.push(LogEntry {
+                            level: "Info".to_owned(),
+                            message: error.message,
+                        });
+                        log.reloaded = Some(false);
+                    }
                     Err(error) => {
                         log.success = false;
                         log.reload_uncertain = (!error.rejected).then_some(true);
@@ -853,6 +860,12 @@ fn execute_override_write_locked(
         } else {
             match crate::prism::pipeline::reload_prepared_locked(&state.app) {
                 Ok(applied) => reloaded = applied,
+                Err(error) if error.shutdown_skipped => {
+                    result.logs.push(crate::prism::pipeline::LogEntry {
+                        level: "Info".to_owned(),
+                        message: error.message,
+                    });
+                }
                 Err(error) => {
                     result.success = false;
                     reload_uncertain = (!error.rejected).then_some(true);
@@ -1764,6 +1777,14 @@ fn override_apply_all_locked(
                 }
                 record_successful_final_reload(state, &mut all_logs, &live_prism_ids, reloaded);
             }
+            Err(error) if error.shutdown_skipped => {
+                record_shutdown_skipped_final_reload(
+                    state,
+                    &mut all_logs,
+                    &live_prism_ids,
+                    &error.message,
+                );
+            }
             Err(error) => {
                 let uncertain = !error.rejected
                     || all_logs
@@ -1847,6 +1868,26 @@ fn record_successful_final_reload(
     save_combined_logs(state, logs);
 }
 
+fn record_shutdown_skipped_final_reload(
+    state: &PrismState,
+    logs: &mut [OverrideLog],
+    live_prism_ids: &std::collections::HashSet<String>,
+    message: &str,
+) {
+    // Keep the saved candidate without reporting a reload failure, and leave
+    // `log.reloaded = None` so pending removals stay pending until a reload
+    // actually reaches the core.
+    for log in logs.iter_mut().filter(|log| {
+        log.success && log.config_modified && !live_prism_ids.contains(&log.script_id)
+    }) {
+        log.logs.push(LogEntry {
+            level: "Info".to_owned(),
+            message: message.to_owned(),
+        });
+    }
+    save_combined_logs(state, logs);
+}
+
 fn restore_override_selections(
     app: &tauri::AppHandle,
     selections: Option<&crate::runtime_dns::RebuildSelections>,
@@ -1861,6 +1902,7 @@ fn restore_override_selections(
             crate::prism::pipeline::ReloadError {
                 message: format!("Override selection restoration is unconfirmed: {error}"),
                 rejected: false,
+                shutdown_skipped: false,
             }
         })?;
     }

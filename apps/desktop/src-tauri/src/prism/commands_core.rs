@@ -720,14 +720,18 @@ pub async fn prism_rebuild(
                                 "Rebuild selection restoration is unconfirmed: {error}"
                             ),
                             rejected: false,
+                            shutdown_skipped: false,
                         });
                     }
                 }
             }
-            // A successful or stopped-core save keeps the complete candidate.
-            // An unknown outcome may already be live, while an explicit HTTP
+            // A successful, stopped-core, or shutdown-cancelled save keeps the complete
+            // candidate. An unknown outcome may already be live, while an explicit HTTP
             // rejection restores both the previous config and workspace patches.
-            if !outcome.as_ref().is_err_and(|error| error.rejected) {
+            if !outcome
+                .as_ref()
+                .is_err_and(|error| error.rejected && !error.shutdown_skipped)
+            {
                 rollback.disarm();
             }
             match outcome {
@@ -737,6 +741,7 @@ pub async fn prism_rebuild(
                     }
                     reloaded.then_some(true)
                 }
+                Err(error) if error.shutdown_skipped => None,
                 Err(error) => {
                     hot_reload_uncertain =
                         !error.rejected || crate::prism::runtime_reload_unconfirmed(&app);
