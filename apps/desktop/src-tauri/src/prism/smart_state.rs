@@ -6,15 +6,94 @@
 //! - 无定时器、无退出 flush
 //! - 完全兼容 `clash_prism_smart::NodeHistory`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clash_prism_smart::history::NodeHistory;
+use chrono::{DateTime, Utc};
+use clash_prism_smart::history::{LatencyRecord, NodeHistory};
 use dashmap::DashMap;
 use serde::ser::SerializeMap as _;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::mpsc;
+
+/// Deserialize a JSON number or `null` back to `f64` (`null` → `f64::NAN`).
+///
+/// `clash_prism_smart::NodeHistory` intentionally sets `p90_latency` and
+/// `latency_stddev` to `f64::NAN` when a node has no successful latency samples
+/// (and marks invalid/negative latency samples as `f64::NAN`). `serde_json`
+/// serializes non-finite `f64` values as JSON `null`, which standard `f64`
+/// deserialization rejects — causing the entire `smart_history.json` to fail
+/// parsing on restart. Mapping `null` back to `f64::NAN` preserves the exact
+/// in-memory representation expected by `SmartScorer::score_at()` (where `NaN`
+/// yields worst-case score `0.0`, unlike `0.0` ms which would score `100.0`).
+fn deserialize_f64_or_nan<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<f64>::deserialize(deserializer).map(|opt| opt.unwrap_or(f64::NAN))
+}
+
+/// Deserialize `success_rate` defensively: maps `null`/non-finite values to `0.0`
+/// and clamps finite values into `[0.0, 1.0]`.
+fn deserialize_success_rate<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<f64>::deserialize(deserializer).map(|opt| {
+        opt.filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, 1.0))
+    })
+}
+
+const fn default_max_records() -> usize {
+    1000
+}
+
+#[derive(Deserialize)]
+struct PersistedLatencyRecord {
+    timestamp: DateTime<Utc>,
+    #[serde(deserialize_with = "deserialize_f64_or_nan")]
+    latency_ms: f64,
+    success: bool,
+}
+
+#[derive(Deserialize)]
+struct PersistedNodeHistory {
+    name: String,
+    latency_records: VecDeque<PersistedLatencyRecord>,
+    #[serde(deserialize_with = "deserialize_success_rate")]
+    success_rate: f64,
+    #[serde(deserialize_with = "deserialize_f64_or_nan")]
+    p90_latency: f64,
+    #[serde(deserialize_with = "deserialize_f64_or_nan")]
+    latency_stddev: f64,
+    last_test: DateTime<Utc>,
+    #[serde(default = "default_max_records")]
+    max_records: usize,
+}
+
+impl From<PersistedNodeHistory> for NodeHistory {
+    fn from(value: PersistedNodeHistory) -> Self {
+        Self {
+            name: value.name,
+            latency_records: value
+                .latency_records
+                .into_iter()
+                .map(|r| LatencyRecord {
+                    timestamp: r.timestamp,
+                    latency_ms: r.latency_ms,
+                    success: r.success,
+                })
+                .collect(),
+            success_rate: value.success_rate,
+            p90_latency: value.p90_latency,
+            latency_stddev: value.latency_stddev,
+            last_test: value.last_test,
+            max_records: value.max_records,
+        }
+    }
+}
 
 // ═════════════════════════════════════════════════════════════════════════════
 // 1. WAL 记录格式
@@ -28,6 +107,7 @@ use tokio::sync::mpsc;
 pub enum ChangeRecord {
     Update {
         node_name: String,
+        #[serde(deserialize_with = "deserialize_f64_or_nan")]
         latency_ms: f64,
         success: bool,
         /// 用于去重和时序判断
@@ -119,14 +199,20 @@ impl SmartState {
                 .map_err(|e| format!("Failed to read data file: {e}"))?;
 
             let loaded: BTreeMap<String, NodeHistory> =
-                serde_json::from_str(&data).unwrap_or_else(|e| {
-                    emit_warn!(
-                        Smart,
-                        SMART_SELECT_FAILED,
-                        "[smart_state] Failed to parse smart_history.json: {e}, starting fresh"
-                    );
-                    BTreeMap::new()
-                });
+                serde_json::from_str::<BTreeMap<String, PersistedNodeHistory>>(&data)
+                    .map(|map| {
+                        map.into_iter()
+                            .map(|(k, v)| (k, NodeHistory::from(v)))
+                            .collect()
+                    })
+                    .unwrap_or_else(|e| {
+                        emit_warn!(
+                            Smart,
+                            SMART_SELECT_FAILED,
+                            "[smart_state] Failed to parse smart_history.json: {e}, starting fresh"
+                        );
+                        BTreeMap::new()
+                    });
 
             // 找出主文件中最新记录的时间戳，用于 WAL 去重
             // 优化：只检查每个节点的最后一条记录（记录按时间顺序追加）

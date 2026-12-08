@@ -1861,6 +1861,7 @@ fn restore_override_selections(
             crate::prism::pipeline::ReloadError {
                 message: format!("Override selection restoration is unconfirmed: {error}"),
                 rejected: false,
+                shutdown_skipped: false,
             }
         })?;
     }

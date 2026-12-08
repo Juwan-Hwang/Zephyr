@@ -720,6 +720,7 @@ pub async fn prism_rebuild(
                                 "Rebuild selection restoration is unconfirmed: {error}"
                             ),
                             rejected: false,
+                            shutdown_skipped: false,
                         });
                     }
                 }
