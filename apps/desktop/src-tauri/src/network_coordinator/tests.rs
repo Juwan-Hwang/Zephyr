@@ -746,3 +746,90 @@ fn announced_frontend_rebuild_is_pending_until_it_runs_and_finishes() {
         start + Duration::from_millis(20)
     ));
 }
+
+#[tokio::test]
+async fn shutdown_stops_real_actor_loop_and_rejects_new_notifications() {
+    use super::coordinator::{new_test_coordinator_parts, run_actor_loop_with};
+
+    let (handle, event_rx, shared) = new_test_coordinator_parts(8);
+    let actor = tokio::spawn(async move {
+        run_actor_loop_with(
+            event_rx,
+            shared,
+            Duration::from_secs(60),
+            || false,
+            || async { Some(NetworkState::default()) },
+            |_shared, _reason, _waited| async { None },
+        )
+        .await;
+    });
+
+    // Let the real actor enter its idle select!, then signal shutdown via the production handle.
+    tokio::task::yield_now().await;
+    assert!(!handle.is_shutdown());
+    handle.shutdown();
+    assert!(handle.is_shutdown());
+
+    // Notifications after shutdown must fail immediately rather than reporting Ok.
+    assert!(handle.try_notify(NetworkChangeReason::Manual).is_err());
+    assert!(handle.notify(NetworkChangeReason::Manual).await.is_err());
+
+    tokio::time::timeout(Duration::from_secs(2), actor)
+        .await
+        .expect("real coordinator actor must exit promptly on handle.shutdown()")
+        .expect("actor task must not panic");
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_debounce_deadline_is_not_starved_by_backlogged_events() {
+    use super::coordinator::{new_test_coordinator_parts, run_actor_loop_with};
+
+    let (handle, event_rx, shared) = new_test_coordinator_parts(32);
+    let stable_runs = Arc::new(AtomicU32::new(0));
+    let stable_runs_actor = Arc::clone(&stable_runs);
+
+    let actor = tokio::spawn(async move {
+        run_actor_loop_with(
+            event_rx,
+            shared,
+            Duration::from_secs(600),
+            || false,
+            || async { Some(NetworkState::default()) },
+            move |_shared, _reason, _waited| {
+                let counter = Arc::clone(&stable_runs_actor);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    None
+                }
+            },
+        )
+        .await;
+    });
+
+    // Enqueue an initial event so the debounce anchor/ceiling starts at t=0.
+    handle
+        .notify(NetworkChangeReason::NativeEvent("burst-0".to_owned()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Continuously flood the channel past the 10 s MAX_DEBOUNCE_WAIT ceiling.
+    for i in 1..=15 {
+        handle
+            .notify(NetworkChangeReason::NativeEvent(format!("burst-{i}")))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    assert!(
+        stable_runs.load(Ordering::SeqCst) >= 1,
+        "expired debounce deadline must execute despite a backlogged event channel"
+    );
+
+    handle.shutdown();
+    tokio::time::timeout(Duration::from_secs(2), actor)
+        .await
+        .expect("actor must exit on shutdown")
+        .expect("actor task must not panic");
+}

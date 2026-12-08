@@ -1645,20 +1645,192 @@ async fn wait_for_port_free(port: u16) {
     }
 }
 
-/// Attach a log file to a `Command` for stdout/stderr redirection.
-fn attach_log_file(cmd: &mut Command, log_path: &Path) {
+/// Maximum number of previous ephemeral core logs kept inside `logs/core/runtime/`
+/// before creating a new one during the same app session.
+const MAX_RETAINED_RUNTIME_CORE_LOGS: usize = 4;
+
+/// Dedicated directory for ephemeral core logs when persistent core logging
+/// (`log_core_enabled`) is disabled. Keeping them under `app_data_dir` instead
+/// of the OS temp directory (`%TEMP%`) protects live logs from Windows Storage
+/// Sense and Disk Cleanup while keeping them isolated from `logs/core/YYYY-MM-DD.log`.
+#[must_use]
+pub(crate) fn runtime_core_logs_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("logs").join("core").join("runtime")
+}
+
+/// Parse the owning process ID from a runtime core log filename of the form
+/// `zephyr-mihomo-<pid>-<timestamp>-<suffix>.log`.
+#[must_use]
+pub(crate) fn parse_runtime_log_pid(filename: &str) -> Option<u32> {
+    let rest = filename.strip_prefix("zephyr-mihomo-")?;
+    if !rest.ends_with(".log") {
+        return None;
+    }
+    let pid_part = rest.split('-').next()?;
+    pid_part.parse::<u32>().ok()
+}
+
+/// Best-effort liveness check for a process ID so runtime log cleanup and
+/// pruning never unlink a log file still actively written by another live
+/// Zephyr instance (e.g. a shared portable directory on Unix or a surviving
+/// predecessor process during elevation).
+#[must_use]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: `kill(pid, 0)` sends no signal and only checks process existence/permission.
+        if unsafe { libc::kill(pid_t, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, FALSE,
+            INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
+        };
+
+        // SAFETY: Clears thread-local last error before `OpenProcess`.
+        unsafe { SetLastError(0) };
+        // SAFETY: Read-only process handle query.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                FALSE,
+                pid,
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            // SAFETY: Reads last error set by `OpenProcess`.
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        // SAFETY: `handle` has `PROCESS_SYNCHRONIZE`; 0 ms wait is non-blocking.
+        let status = unsafe { WaitForSingleObject(handle, 0) };
+        // SAFETY: Closes the owned handle returned by `OpenProcess`.
+        unsafe { CloseHandle(handle) };
+        status == WAIT_TIMEOUT
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Remove stale ephemeral core logs from previous sessions under `logs/core/runtime/`.
+///
+/// Skips files owned by the current PID or any other live process so cleanup
+/// cannot race with an early `start_core` or unlink a live sibling instance's log.
+/// On Windows, active files opened without `FILE_SHARE_DELETE` are also protected
+/// by the OS.
+pub fn cleanup_stale_runtime_core_logs(app_data_dir: &Path) {
+    let runtime_dir = runtime_core_logs_dir(app_data_dir);
+    let Ok(entries) = std::fs::read_dir(&runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+            continue;
+        };
+        let Some(owner_pid) = parse_runtime_log_pid(name) else {
+            continue;
+        };
+        if is_pid_alive(owner_pid) {
+            continue;
+        }
+        if entry.metadata().is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Keep at most `keep_newest` ephemeral `zephyr-mihomo-*.log` files in `dir`,
+/// skipping files owned by other live processes and removing the oldest
+/// remaining ones best-effort.
+fn prune_runtime_core_logs(dir: &Path, keep_newest: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let current_pid = std::process::id();
+    let mut files: Vec<(std::time::SystemTime, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)?
+                .to_owned();
+            let owner_pid = parse_runtime_log_pid(&name)?;
+            // Never unlink a runtime log owned by a different live process.
+            if owner_pid != current_pid && is_pid_alive(owner_pid) {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, name, path))
+        })
+        .collect();
+    if files.len() <= keep_newest {
+        return;
+    }
+    // Sort newest first; break timestamp ties deterministically by filename.
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, stale_path) in files.into_iter().skip(keep_newest) {
+        let _ = std::fs::remove_file(stale_path);
+    }
+}
+
+/// Open a core log file for append redirection.
+///
+/// On Windows, explicitly restricts sharing to `FILE_SHARE_READ | FILE_SHARE_WRITE`
+/// (omitting Rust's default `FILE_SHARE_DELETE`) so Windows Storage Sense and
+/// external temp/disk cleaners cannot unlink the file while `zephyr-mihomo.exe`
+/// is actively writing to it, while `read_core_log` and `export_logs` can still
+/// open and read it concurrently.
+pub(crate) fn open_log_file_for_append(log_path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt as _;
+    #[cfg(target_os = "windows")]
+    use std::os::windows::fs::OpenOptionsExt as _;
+    #[cfg(target_os = "windows")]
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     options.mode(0o600);
+    #[cfg(target_os = "windows")]
+    options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
 
-    let file_result = options.open(log_path);
-    if let Ok(log_file) = file_result {
-        let stderr_handle = log_file.try_clone();
-        cmd.stdout(std::process::Stdio::from(log_file));
+    options.open(log_path)
+}
+
+/// Attach an already-opened log file (if available) to a `Command` for
+/// stdout/stderr redirection, falling back to `Stdio::null()` on failure.
+fn attach_opened_log_file(cmd: &mut Command, log_file: Option<std::fs::File>) {
+    if let Some(file) = log_file {
+        let stderr_handle = file.try_clone();
+        cmd.stdout(std::process::Stdio::from(file));
         cmd.stderr(
             stderr_handle
                 .map(std::process::Stdio::from)
@@ -1667,6 +1839,116 @@ fn attach_log_file(cmd: &mut Command, log_path: &Path) {
     } else {
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
+    }
+}
+
+/// Choose and open the log file for one start attempt.
+///
+/// When persistent core logging is disabled, prefers `logs/core/runtime/` and
+/// verifies that the append handle can actually be opened there; if directory
+/// creation or file opening fails (e.g. an existing read-only directory),
+/// falls back to opening in the OS temp directory so the viewer always receives
+/// the real path that was opened.
+pub(crate) fn open_core_log_for_start(
+    app_data_dir: &Path,
+    log_suffix: &str,
+) -> (Option<std::fs::File>, PathBuf) {
+    open_core_log_for_start_with_mode(
+        app_data_dir,
+        log_suffix,
+        super::LOG_CORE_ENABLED.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn open_core_log_for_start_with_mode(
+    app_data_dir: &Path,
+    log_suffix: &str,
+    persistent_enabled: bool,
+) -> (Option<std::fs::File>, PathBuf) {
+    if persistent_enabled {
+        let path = persistent_core_log_path(app_data_dir);
+        let file = match open_log_file_for_append(&path) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                emit_warn!(
+                    Core,
+                    CORE_LOG_ROTATION_FAILED,
+                    "Failed to open persistent core log {path:?}: {e}"
+                );
+                None
+            }
+        };
+        return (file, path);
+    }
+
+    let filename = format!(
+        "zephyr-mihomo-{}-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+        log_suffix,
+    );
+    let runtime_dir = runtime_core_logs_dir(app_data_dir);
+    if std::fs::create_dir_all(&runtime_dir).is_ok() {
+        prune_runtime_core_logs(&runtime_dir, MAX_RETAINED_RUNTIME_CORE_LOGS);
+        let runtime_path = runtime_dir.join(&filename);
+        if let Ok(file) = open_log_file_for_append(&runtime_path) {
+            return (Some(file), runtime_path);
+        }
+    }
+
+    let fallback_path = std::env::temp_dir().join(&filename);
+    match open_log_file_for_append(&fallback_path) {
+        Ok(file) => (Some(file), fallback_path),
+        Err(e) => {
+            emit_warn!(
+                Core,
+                CORE_LOG_ROTATION_FAILED,
+                "Failed to open ephemeral core log in runtime dir or temp dir ({fallback_path:?}): {e}"
+            );
+            (None, fallback_path)
+        }
+    }
+}
+
+/// Dated (and size-rotated) log path under `logs/core` when persistent core
+/// logging is enabled. Blocking file calls; keep off async workers.
+fn persistent_core_log_path(app_data_dir: &Path) -> PathBuf {
+    let logs_dir = app_data_dir.join("logs").join("core");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let base_path = logs_dir.join(format!("{date}.log"));
+    let max_bytes =
+        super::LOG_MAX_FILE_MB.load(std::sync::atomic::Ordering::Relaxed) as u64 * 1024 * 1024;
+    match std::fs::metadata(&base_path) {
+        Ok(meta) if meta.len() >= max_bytes => {
+            #[allow(clippy::redundant_clone)]
+            let mut seq_path = base_path.clone();
+            for seq in 2..100 {
+                seq_path = logs_dir.join(format!("{date}-{seq}.log"));
+                match std::fs::metadata(&seq_path) {
+                    Ok(m) => {
+                        if m.len() < max_bytes {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        break;
+                    }
+                    Err(e) => {
+                        emit_warn!(
+                            Core,
+                            CORE_LOG_ROTATION_FAILED,
+                            "Failed to read metadata for {seq_path:?}: {e}"
+                        );
+                    }
+                }
+            }
+            seq_path
+        }
+        _ => base_path,
     }
 }
 
@@ -1684,59 +1966,6 @@ fn assign_core_to_job(child: &std::process::Child) {
             CORE_START_FAILED,
             "Failed to assign mihomo to Job Object (auto-kill on exit disabled)"
         );
-    }
-}
-
-/// The log file for one start attempt: the dated (and size-rotated) file under
-/// `logs/core` when core logging is on, otherwise a unique temp file. Blocking
-/// file calls; keep it off the async workers.
-fn core_log_path(app_data_dir: &Path, log_suffix: &str) -> PathBuf {
-    if super::LOG_CORE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-        // Write to app data directory for persistence
-        let logs_dir = app_data_dir.join("logs").join("core");
-        let _ = std::fs::create_dir_all(&logs_dir);
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let base_path = logs_dir.join(format!("{date}.log"));
-        let max_bytes =
-            super::LOG_MAX_FILE_MB.load(std::sync::atomic::Ordering::Relaxed) as u64 * 1024 * 1024;
-        match std::fs::metadata(&base_path) {
-            Ok(meta) if meta.len() >= max_bytes => {
-                #[allow(clippy::redundant_clone)]
-                let mut seq_path = base_path.clone();
-                for seq in 2..100 {
-                    seq_path = logs_dir.join(format!("{date}-{seq}.log"));
-                    match std::fs::metadata(&seq_path) {
-                        Ok(m) => {
-                            if m.len() < max_bytes {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            break;
-                        }
-                        Err(e) => {
-                            emit_warn!(
-                                Core,
-                                CORE_LOG_ROTATION_FAILED,
-                                "Failed to read metadata for {seq_path:?}: {e}"
-                            );
-                        }
-                    }
-                }
-                seq_path
-            }
-            _ => base_path,
-        }
-    } else {
-        std::env::temp_dir().join(format!(
-            "zephyr-mihomo-{}-{}-{}.log",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
-            log_suffix,
-        ))
     }
 }
 
@@ -1815,8 +2044,8 @@ async fn spawn_with_cache_retry(
         let data_dir = app_data_dir.to_path_buf();
         async move {
             tokio::task::spawn_blocking(move || {
-                let log_path = core_log_path(&data_dir, log_suffix);
-                attach_log_file(&mut cmd, &log_path);
+                let (log_file, log_path) = open_core_log_for_start(&data_dir, log_suffix);
+                attach_opened_log_file(&mut cmd, log_file);
                 (cmd, log_path)
             })
             .await

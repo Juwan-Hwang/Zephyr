@@ -169,6 +169,8 @@ let _lastRenderedFilterHash = -1;
 let _initialized = false;
 /** @type {(() => void)|null} */
 let _cleanupUnregister = null;
+/** @type {string|null} Last real backend error while reading core log (null when healthy or core stopped) */
+let _coreReadError = null;
 
 // App logs state
 /** @type {boolean} Whether the App Logs tab is currently active */
@@ -282,6 +284,7 @@ function resetState(opts = {}) {
         _extSearchQuery = '';
     }
     _lastRenderedFilterHash = -1;
+    _coreReadError = null;
     _vs?.destroy();
     _vs = null;
     _extAutoScroll = true;
@@ -408,6 +411,10 @@ function buildPageHTML() {
         <!-- Core Logs Panel -->
         <div id="log-panel-core" class="flex-1 min-h-0 flex flex-col gap-4 relative z-10">
             ${filterBarHTML('log-search', 'log-line-count')}
+            <div id="log-core-error" role="status" class="hidden flex items-center gap-2 px-4 py-2 rounded-lg glass-card border border-[var(--zephyr-border-default)] text-xs text-warning relative z-10">
+                <span id="log-core-error-title" class="font-medium" data-i18n="coreLogReadError">${t('coreLogReadError')}</span>
+                <span id="log-core-error-detail" class="text-[var(--text-secondary)] font-mono [overflow-wrap:anywhere]"></span>
+            </div>
 
             <!-- Virtual scroll container -->
             <div id="log-content" class="flex-1 min-h-0 overflow-y-auto glass-card log-pane px-4 py-3 font-mono text-xs leading-relaxed tabular-nums relative z-10 custom-scrollbar">
@@ -674,6 +681,106 @@ let _inFlightGen = -1;
 /** Bumped by Clear: a read that was in flight keeps its offset but not its lines. */
 let _clearGen = 0;
 
+/**
+ * Extract a readable message from an unknown rejection value without
+ * producing `"[object Object]"`.
+ * @param {unknown} err
+ * @returns {string}
+ */
+function formatCoreLogError(err) {
+    if (err instanceof Error) return err.message.trim();
+    if (typeof err === 'string') return err.trim();
+    if (err && typeof err === 'object' && 'message' in err && typeof err.message === 'string') {
+        return err.message.trim();
+    }
+    return '';
+}
+
+/**
+ * Core not having started yet is a normal startup state and should not surface
+ * as a read failure banner.
+ * @param {string} msg
+ * @returns {boolean}
+ */
+function isBenignCoreNotStartedError(msg) {
+    return /no log file available|core not started/i.test(msg);
+}
+
+/**
+ * Show or hide the core log read error banner without redundant DOM writes.
+ * @param {string|null} detail
+ */
+function setCoreReadError(detail) {
+    if (detail === _coreReadError) return;
+    _coreReadError = detail;
+    const banner = _container?.querySelector('#log-core-error');
+    if (!(banner instanceof HTMLElement)) return;
+    const detailEl = banner.querySelector('#log-core-error-detail');
+    if (detail === null) {
+        banner.classList.add('hidden');
+        if (detailEl instanceof HTMLElement) detailEl.textContent = '';
+        return;
+    }
+    const titleEl = banner.querySelector('#log-core-error-title');
+    if (titleEl instanceof HTMLElement) titleEl.textContent = t('coreLogReadError');
+    if (detailEl instanceof HTMLElement) detailEl.textContent = detail;
+    banner.classList.remove('hidden');
+}
+
+/**
+ * Apply a non-empty backend log chunk to the ring buffer and refresh UI state.
+ * @param {{ lines: string[], next_offset: number, rotated?: boolean }} result
+ * @param {number} clearGen
+ */
+function applyCoreLogChunk(result, clearGen) {
+    // Detect log rotation via backend signal or offset regression
+    if (result.rotated || result.next_offset < _offset) {
+        _offset = 0;
+        _allLines = [];
+        _logLevelCache.clear();
+        _vs?.clearHeightCache();
+        invalidateFilter();
+    } else {
+        _offset = result.next_offset;
+    }
+    // Cleared while this read was pending: these lines are from before the clear.
+    if (clearGen !== _clearGen) return;
+
+    _allLines.push(...result.lines);
+    if (!_autoScroll) {
+        const lowerQuery = _searchQuery ? _searchQuery.toLowerCase() : '';
+        _newWhileAway += result.lines.filter((l) => lineMatchesFilter(l, lowerQuery)).length;
+        updateJumpPill();
+    }
+
+    // Ring buffer trim from head
+    if (_allLines.length > MAX_LINES) {
+        _allLines = _allLines.slice(_allLines.length - MAX_LINES);
+        _vs?.clearHeightCache();
+    }
+
+    // Skip rendering when extension tab is active to avoid virtual scroll clearing DOM
+    if (!_extLogTabActive) {
+        invalidateFilter();
+        updateLineCount();
+        render();
+    }
+}
+
+/**
+ * Handle a failed `readCoreLog` call, hiding benign not-started errors and
+ * surfacing genuine I/O failures.
+ * @param {unknown} err
+ */
+function handleFetchLogsError(err) {
+    const detail = formatCoreLogError(err);
+    if (isBenignCoreNotStartedError(detail)) {
+        setCoreReadError(null);
+    } else {
+        setCoreReadError(detail || t('coreLogReadError'));
+    }
+}
+
 async function fetchLogs() {
     if (_logsPaused) return;
     // setInterval keeps firing while a slow read is pending; skip the tick
@@ -684,51 +791,13 @@ async function fetchLogs() {
     const clearGen = _clearGen;
     try {
         const result = await readCoreLog(_offset, 500);
-        // The page was reset while this read was pending: its offset and
-        // lines belong to the old state.
-        if (gen !== _fetchGen) return;
-        // Paused while the read was pending: keep the offset, read it again on resume.
-        if (_logsPaused) return;
+        if (gen !== _fetchGen || _logsPaused) return;
+        setCoreReadError(null);
         if (!result || result.lines.length === 0) return;
-
-        // Detect log rotation via backend signal or offset regression
-        if (result.rotated || result.next_offset < _offset) {
-            _offset = 0;
-            _allLines = [];
-            _logLevelCache.clear();
-            _vs?.clearHeightCache();
-            // invalidateFilter() will rebuild indices and call _vs.invalidate()
-            invalidateFilter();
-        } else {
-            _offset = result.next_offset;
-        }
-        // Cleared while this read was pending: these lines are from before the clear.
-        if (clearGen !== _clearGen) return;
-
-        // Append new lines
-        _allLines.push(...result.lines);
-        if (!_autoScroll) {
-            const lowerQuery = _searchQuery ? _searchQuery.toLowerCase() : '';
-            _newWhileAway += result.lines.filter((l) => lineMatchesFilter(l, lowerQuery)).length;
-            updateJumpPill();
-        }
-
-        // Ring buffer trim from head
-        if (_allLines.length > MAX_LINES) {
-            const excess = _allLines.length - MAX_LINES;
-            _allLines = _allLines.slice(excess);
-            // Height cache indices shifted — invalidate to trigger full re-render
-            _vs?.clearHeightCache();
-        }
-
-        // Skip rendering when extension tab is active to avoid virtual scroll clearing DOM
-        if (!_extLogTabActive) {
-            invalidateFilter();
-            updateLineCount();
-            render();
-        }
-    } catch {
-        // Core not started yet or log file unavailable — ignore silently
+        applyCoreLogChunk(result, clearGen);
+    } catch (err) {
+        if (gen !== _fetchGen) return;
+        handleFetchLogsError(err);
     } finally {
         if (_inFlightGen === gen) _inFlightGen = -1;
     }

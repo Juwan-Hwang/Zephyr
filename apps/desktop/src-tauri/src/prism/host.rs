@@ -1101,7 +1101,13 @@ impl PrismHost for ZephyrPrismHost {
         // called from non-tokio threads (e.g. WebView2 COM callbacks). Using
         // std::net avoids the "no reactor running" panic from block_on().
         let mut confirmation_accepted = false;
-        let http_status_code = if let Some((port, secret)) = &endpoint {
+        let shutting_down = self
+            .app
+            .try_state::<crate::network_coordinator::NetworkCoordinatorHandle>()
+            .is_some_and(|c| c.is_shutdown());
+        let http_status_code = if shutting_down {
+            None
+        } else if let Some((port, secret)) = &endpoint {
             let diagnostics = crate::speed_test::ReloadGuard::acquire();
             let requested_instance = {
                 let state = self.app.state::<MihomoState>();
