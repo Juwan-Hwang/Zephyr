@@ -105,7 +105,7 @@ PRs will not be merged if any CI check fails.
 
 - **Rust** 1.100.1+ (see `rust-toolchain.toml`)
 - **Node.js** 22.13+ / 24 / 26+ (see `package.json` `engines.node`)
-- **pnpm** 12（仓库通过 packageManager 固定；需 Corepack 0.34.5+，Node 26+ 不再自带 Corepack，需先 `npm i -g corepack` 并 `corepack enable`，或直接安装 pnpm 12.23.0）
+- **pnpm** 12（仓库通过 packageManager 固定；需 Corepack 0.34.5+，Node 26+ 不再自带 Corepack，需先 `npm i -g corepack` 并 `corepack enable`，或直接安装 package.json 中 packageManager 指定的 pnpm 版本）
 
 ### Build Commands
 

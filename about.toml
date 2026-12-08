@@ -23,3 +23,58 @@ accepted = [
     "bzip2-1.0.6",
     "CDLA-Permissive-2.0",
 ]
+
+# aws-lc-rs and aws-lc-sys each ship one combined LICENSE file (several
+# license texts plus the copyright notices in prose), which cargo about
+# cannot split by itself: without these clarifications it falls back to
+# the SPDX template text, an ISC block reading "Copyright <year> <owner>".
+# Each checksum is the sha-256 of the extracted text; when a crate update
+# changes its LICENSE, cargo about ignores the stale clarification and
+# scripts/generate-licenses.sh then fails on the template placeholder,
+# so re-check the file and update the checksum.
+[aws-lc-rs.clarify]
+license = "ISC AND (Apache-2.0 OR ISC)"
+
+[[aws-lc-rs.clarify.files]]
+path = "LICENSE"
+license = "ISC"
+start = "ISC license"
+checksum = "545bfe039977ebc637009eb455e17a65d5be6c2a5bfa342fd5ea3032024a48e1"
+
+[[aws-lc-rs.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+start = "Apache 2.0 license"
+end = "END OF TERMS AND CONDITIONS"
+checksum = "b5f4692ccc2932100828d41c6b3049cf797c1f635f3d495821a4ceb487348811"
+
+# aws-lc-sys: the full LICENSE goes in as the ISC text, because the ISC
+# terms require the copyright notices, and those (Amazon, Google, and the
+# individual BoringSSL contributors) are listed only in the file's prose
+# part. The other texts are cut from the same file's "Full License Texts".
+[aws-lc-sys.clarify]
+license = "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)"
+
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+license = "ISC"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+start = "Apache License\nVersion 2.0, January 2004"
+end = "limitations under the License."
+checksum = "ab8d3d39e67a15d767b83f77557f821672c5399e8d6ffe63555b2e34dcbd128f"
+
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+license = "BSD-3-Clause"
+start = "BSD 3-Clause License"
+end = "POSSIBILITY OF SUCH DAMAGE."
+checksum = "636ab24d0ebae802ea87599d6ea0aa9466fff495c5be10be483860abba2f98c7"
+
+[[aws-lc-sys.clarify.files]]
+path = "aws-lc/third_party/fiat/LICENSE"
+license = "MIT"
+checksum = "43e358d7b6eb109d0f51f7b3a090fd82607965767c25fadee39e922475de2061"

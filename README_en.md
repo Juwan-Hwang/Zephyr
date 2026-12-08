@@ -210,7 +210,7 @@ Get the appropriate package from [GitHub Releases](https://github.com/Juwan-Hwan
 
 - Rust 1.95 or higher (the repository pins toolchain 1.100.1)
 - Node.js 22.13+, 24.x, or 26+
-- pnpm 12 (pinned via packageManager; needs Corepack 0.34.5+ — Node 26+ no longer bundles it, so run `npm i -g corepack` then `corepack enable`, or install pnpm 12.23.0 directly)
+- pnpm 12 (pinned via packageManager; needs Corepack 0.34.5+ — Node 26+ no longer bundles it, so run `npm i -g corepack` then `corepack enable`, or directly install the pnpm version that packageManager in package.json pins)
 - Platform-specific Tauri system dependencies
 
 ### Development Mode

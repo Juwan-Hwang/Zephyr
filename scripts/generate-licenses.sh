@@ -35,6 +35,14 @@ if ! grep -q -E -e '^  \* (Zephyr|zephyr-core|zephyr-core-ffi) ' "$TMP/rust-raw.
     echo "error: first-party crates not found in cargo-about output; its index format may have changed" >&2
     exit 1
 fi
+# The ISC terms require the copyright notice in every copy, so the SPDX
+# template text ("Copyright <year> <owner>") must never ship in place of a
+# crate's real notice. It shows up when a clarification in about.toml no
+# longer matches its crate's LICENSE (cargo about then ignores it).
+if grep -q -F -e 'Copyright <year> <owner> ' "$TMP/rust-raw.txt"; then
+    echo "error: generated Rust licenses contain the ISC template placeholder; update the clarifications in about.toml" >&2
+    exit 1
+fi
 grep -v -E -e '^  \* (Zephyr|zephyr-core|zephyr-core-ffi) [^ ]+' \
     "$TMP/rust-raw.txt" > "$TMP/rust.txt"
 if grep -q -E -e '^  \* (Zephyr|zephyr-core|zephyr-core-ffi) ' "$TMP/rust.txt"; then
