@@ -73,6 +73,9 @@ pub async fn notify_network_change(app: AppHandle, source: Option<String>) -> Re
             NetworkChangeReason::NativeEvent(sanitized)
         }
     };
+    if coordinator.is_shutdown() {
+        return Err("Network coordinator is shutting down".to_owned());
+    }
     // Manual and Resume both require forced reconciliation on failure.
     let needs_recovery = matches!(
         reason,
@@ -85,6 +88,9 @@ pub async fn notify_network_change(app: AppHandle, source: Option<String>) -> Re
     .await
     {
         Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) | Err(_) if coordinator.is_shutdown() => {
+            Err("Network coordinator is shutting down".to_owned())
+        }
         Ok(Err(_)) => {
             // If a Manual/Resume notification was dropped (channel closed),
             // recover by invalidating applied_state and resetting retry

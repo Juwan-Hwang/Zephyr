@@ -128,6 +128,11 @@ fn record_pipeline_reload(result: &mut PipelineResult, outcome: &Result<bool, Re
             uncertain: false,
             error: None,
         },
+        Err(error) if error.shutdown_skipped => PipelineReload {
+            reloaded: false,
+            uncertain: false,
+            error: None,
+        },
         Err(error) => PipelineReload {
             reloaded: false,
             uncertain: !error.rejected,
@@ -135,13 +140,20 @@ fn record_pipeline_reload(result: &mut PipelineResult, outcome: &Result<bool, Re
         },
     });
     if let Err(error) = outcome {
-        result.logs.push(LogEntry {
-            level: "Error".to_owned(),
-            message: format!(
-                "Script changes were saved; runtime confirmation was not completed: {}",
-                error.message
-            ),
-        });
+        if error.shutdown_skipped {
+            result.logs.push(LogEntry {
+                level: "Info".to_owned(),
+                message: error.message.clone(),
+            });
+        } else {
+            result.logs.push(LogEntry {
+                level: "Error".to_owned(),
+                message: format!(
+                    "Script changes were saved; runtime confirmation was not completed: {}",
+                    error.message
+                ),
+            });
+        }
     }
 }
 
@@ -217,6 +229,8 @@ pub(super) struct ReloadError {
     pub message: String,
     /// False only when a sent request has no trustworthy HTTP response.
     pub rejected: bool,
+    /// True when the reload was intentionally skipped because the app is shutting down.
+    pub shutdown_skipped: bool,
 }
 
 impl ReloadError {
@@ -224,6 +238,15 @@ impl ReloadError {
         Self {
             message,
             rejected: true,
+            shutdown_skipped: false,
+        }
+    }
+
+    fn shutdown_skipped() -> Self {
+        Self {
+            message: "Reload skipped: application is shutting down".to_owned(),
+            rejected: true,
+            shutdown_skipped: true,
         }
     }
 }
@@ -261,6 +284,13 @@ fn send_hot_reload(
             .then(|| core.started_at())
             .flatten()
     };
+    if app
+        .try_state::<crate::network_coordinator::NetworkCoordinatorHandle>()
+        .is_some_and(|c| c.is_shutdown())
+    {
+        drop(diagnostics);
+        return Err(ReloadError::shutdown_skipped());
+    }
     let sent = client
         .put(&url)
         .header("Authorization", format!("Bearer {secret}"))
@@ -284,6 +314,7 @@ fn send_hot_reload(
             return Err(ReloadError {
                 message: format!("Reload outcome unknown: {error}"),
                 rejected: false,
+                shutdown_skipped: false,
             });
         }
     };
@@ -297,6 +328,7 @@ fn send_hot_reload(
                 message: "Reload confirmation was retired or remains unconfirmed; check the current core before retrying"
                     .to_owned(),
                 rejected: false,
+                shutdown_skipped: false,
             });
         }
         log_info!("[hot-reload] Success: {}", resp.status());
@@ -429,12 +461,12 @@ pub fn trigger_hot_reload_and_reconcile_tun(state: &PrismState) -> Result<(), St
 /// selection must see the reloaded groups) or reports whether the core took it.
 pub async fn hot_reload_and_wait(state: &PrismState) -> Result<(), String> {
     let app = state.app.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let (result, shutdown_skipped) = tokio::task::spawn_blocking(move || {
         // Same lock scope as `trigger_hot_reload_and_reconcile_tun`: the
         // tray repaint runs after the lock is released, still on this
         // blocking thread (it can shell out and waits on the main thread,
         // so it must not tie up an async worker).
-        let (result, tray_refresh_needed) = {
+        let (result, tray_refresh_needed, shutdown_skipped) = {
             let _config = RUN_CONFIG_LOCK
                 .lock()
                 .map_err(|error| format!("Run config lock poisoned: {error}"))?;
@@ -443,12 +475,15 @@ pub async fn hot_reload_and_wait(state: &PrismState) -> Result<(), String> {
             // Read under the lock: a core restart while this waited for it
             // changes the port and secret.
             let target = hot_reload_target(&app);
-            let result = target.as_ref().map_err(Clone::clone).and_then(
-                |(port, secret, run_config_path)| {
+            let reload_outcome = target
+                .as_ref()
+                .map_err(|msg| (msg.clone(), false))
+                .and_then(|(port, secret, run_config_path)| {
                     send_hot_reload(&app, *port, secret, run_config_path)
-                        .map_err(|error| error.message)
-                },
-            );
+                        .map_err(|error| (error.message, error.shutdown_skipped))
+                });
+            let shutdown_skipped = matches!(&reload_outcome, Err((_, true)));
+            let result = reload_outcome.map_err(|(msg, _)| msg);
             let refresh = result.is_ok()
                 && target.as_ref().is_ok_and(|(port, secret, _)| {
                     confirmed_tun_enabled(*port, secret).is_some_and(|applied| {
@@ -457,17 +492,19 @@ pub async fn hot_reload_and_wait(state: &PrismState) -> Result<(), String> {
                         )
                     })
                 });
-            (result, refresh)
+            (result, refresh, shutdown_skipped)
         };
         if tray_refresh_needed {
             crate::core_manager::core::tun_manager::refresh_tray_after_reconcile(&app);
         }
-        result
+        Ok::<(Result<(), String>, bool), String>((result, shutdown_skipped))
     })
     .await
-    .map_err(|e| format!("Hot reload task failed: {e}"))?;
+    .map_err(|e| format!("Hot reload task failed: {e}"))??;
     result.inspect_err(|e| {
-        log_error!("[hot-reload] {e}");
+        if !shutdown_skipped {
+            log_error!("[hot-reload] {e}");
+        }
     })
 }
 

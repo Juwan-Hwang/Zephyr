@@ -746,3 +746,161 @@ fn announced_frontend_rebuild_is_pending_until_it_runs_and_finishes() {
         start + Duration::from_millis(20)
     ));
 }
+
+#[tokio::test]
+async fn shutdown_stops_real_actor_loop_and_rejects_new_notifications() {
+    use super::coordinator::{new_test_coordinator_parts, run_actor_loop_with};
+
+    let (handle, event_rx, shared) = new_test_coordinator_parts(8);
+    let actor = tokio::spawn(async move {
+        run_actor_loop_with(
+            event_rx,
+            shared,
+            Duration::from_secs(60),
+            || false,
+            || async { Some(NetworkState::default()) },
+            |_shared, _reason, _waited| async { None },
+        )
+        .await;
+    });
+
+    // Let the real actor enter its idle select!, then signal shutdown via the production handle.
+    tokio::task::yield_now().await;
+    assert!(!handle.is_shutdown());
+    handle.shutdown();
+    assert!(handle.is_shutdown());
+
+    // Notifications after shutdown must fail immediately rather than reporting Ok.
+    assert!(handle.try_notify(NetworkChangeReason::Manual).is_err());
+    assert!(handle.notify(NetworkChangeReason::Manual).await.is_err());
+
+    tokio::time::timeout(Duration::from_secs(2), actor)
+        .await
+        .expect("real coordinator actor must exit promptly on handle.shutdown()")
+        .expect("actor task must not panic");
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_debounce_deadline_is_not_starved_by_backlogged_events() {
+    use super::coordinator::{new_test_coordinator_parts, run_actor_loop_with};
+
+    let (handle, event_rx, shared) = new_test_coordinator_parts(32);
+    let poll_calls = Arc::new(AtomicU32::new(0));
+    let detect_entered = Arc::new(tokio::sync::Notify::new());
+    let release_detect = Arc::new(tokio::sync::Notify::new());
+    let stable_called = Arc::new(tokio::sync::Notify::new());
+    let events_seen_at_stable = Arc::new(AtomicU32::new(u32::MAX));
+
+    let poll_calls_actor = Arc::clone(&poll_calls);
+    let detect_entered_actor = Arc::clone(&detect_entered);
+    let release_detect_actor = Arc::clone(&release_detect);
+    let stable_called_actor = Arc::clone(&stable_called);
+    let events_seen_actor = Arc::clone(&events_seen_at_stable);
+
+    let actor = tokio::spawn(async move {
+        run_actor_loop_with(
+            event_rx,
+            shared,
+            Duration::from_millis(500),
+            || false,
+            move || {
+                let n = poll_calls_actor.fetch_add(1, Ordering::SeqCst);
+                let entered = Arc::clone(&detect_entered_actor);
+                let release = Arc::clone(&release_detect_actor);
+                async move {
+                    if n == 1 {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    None
+                }
+            },
+            move |shared_state, _reason, _waited| {
+                let seen_out = Arc::clone(&events_seen_actor);
+                let called = Arc::clone(&stable_called_actor);
+                async move {
+                    let received = shared_state.metrics_events_received();
+                    seen_out.store(received, Ordering::SeqCst);
+                    called.notify_one();
+                    None
+                }
+            },
+        )
+        .await;
+    });
+
+    // Enqueue 1 event so the actor sets `debounce_deadline = t + 2s` (events_received = 1).
+    handle
+        .notify(NetworkChangeReason::NativeEvent("burst-0".to_owned()))
+        .await
+        .unwrap();
+
+    // Advance to the 2nd poll tick (t = 500ms), pausing the actor inside `detect_fn`.
+    tokio::time::timeout(Duration::from_secs(2), detect_entered.notified())
+        .await
+        .expect("actor must reach second poll tick");
+
+    // Advance past the 2s debounce deadline while the actor is paused, then fill the
+    // channel with 20 backlogged events before releasing `detect_fn`.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for i in 1..=20 {
+        handle
+            .try_notify(NetworkChangeReason::NativeEvent(format!("backlog-{i}")))
+            .unwrap();
+    }
+    release_detect.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(2), stable_called.notified())
+        .await
+        .expect("expired debounce deadline must execute immediately");
+
+    assert_eq!(
+        events_seen_at_stable.load(Ordering::SeqCst),
+        1,
+        "expired debounce deadline must run before draining any of the 20 backlogged events"
+    );
+
+    handle.shutdown();
+    tokio::time::timeout(Duration::from_secs(2), actor)
+        .await
+        .expect("actor must exit on shutdown")
+        .expect("actor task must not panic");
+}
+
+#[tokio::test]
+async fn shutdown_aborts_pending_detection_immediately() {
+    use super::coordinator::{new_test_coordinator_parts, run_actor_loop_with};
+
+    let (handle, event_rx, shared) = new_test_coordinator_parts(8);
+    let detect_started = Arc::new(tokio::sync::Notify::new());
+    let detect_started_actor = Arc::clone(&detect_started);
+
+    let actor = tokio::spawn(async move {
+        run_actor_loop_with(
+            event_rx,
+            shared,
+            Duration::from_secs(60),
+            || false,
+            move || {
+                let started = Arc::clone(&detect_started_actor);
+                async move {
+                    started.notify_one();
+                    std::future::pending::<Option<NetworkState>>().await
+                }
+            },
+            |_shared, _reason, _waited| async { None },
+        )
+        .await;
+    });
+
+    // Wait until the initial poll tick enters the hanging `detect_fn`.
+    tokio::time::timeout(Duration::from_secs(2), detect_started.notified())
+        .await
+        .expect("actor must enter detect_fn on initial poll tick");
+
+    handle.shutdown();
+    tokio::time::timeout(Duration::from_millis(500), actor)
+        .await
+        .expect("shutdown must abort pending detection immediately")
+        .expect("actor task must not panic");
+}

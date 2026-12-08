@@ -865,14 +865,25 @@ pub async fn apply_runtime_dns(
 
 /// A lightweight-mode reload has no page to restore the saved DNS preference.
 pub(crate) async fn restore_saved_dns(app: tauri::AppHandle) -> Result<(), String> {
+    let is_shutting_down = || {
+        app.try_state::<crate::network_coordinator::NetworkCoordinatorHandle>()
+            .is_some_and(|c| c.is_shutdown())
+    };
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
+        if is_shutting_down() {
+            return Ok(());
+        }
         match restore_saved_dns_once(app.clone()).await {
+            Err(_) if is_shutting_down() => return Ok(()),
             Err(error) if retryable_dns_contention(&error) && Instant::now() < deadline => {
                 tokio::time::sleep(
                     Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now())),
                 )
                 .await;
+                if is_shutting_down() {
+                    return Ok(());
+                }
                 if Instant::now() >= deadline {
                     return Err(error);
                 }
@@ -940,6 +951,10 @@ async fn apply_runtime_dns_inner(
         // override removal. Keep both until live reads and reload finish.
         let _mode = mode_guard;
         let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))?;
+        let is_shutting_down = || {
+            app.try_state::<crate::network_coordinator::NetworkCoordinatorHandle>()
+                .is_some_and(|c| c.is_shutdown())
+        };
         if crate::speed_test::speed_test_generation() != admitted_generation {
             return Err(if background_only {
                 "DNS_READ_RETRY: core changed before DNS admission".to_owned()
@@ -949,7 +964,7 @@ async fn apply_runtime_dns_inner(
         }
         // A newly opened page owns current/unsaved choices. It performs its
         // startup restoration; a previously queued background restore yields.
-        if background_only && app.get_webview_window("main").is_some() {
+        if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
             return Ok(());
         }
         // Read saved intent only after admission. A page may have opened,
@@ -1069,7 +1084,7 @@ async fn apply_runtime_dns_inner(
         // DNS is an overlay. Preserve its pre-overlay base for disable/reapply;
         // a save-only disk candidate must never become this reload's source.
         route.confirmed_config = Some(source);
-        if background_only && app.get_webview_window("main").is_some() {
+        if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
             return Ok(());
         }
         let sent = client

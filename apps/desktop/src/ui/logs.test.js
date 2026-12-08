@@ -134,4 +134,302 @@ describe('logs page', () => {
         expect(count('log-line-count')).toMatch(/\b2 \/ 4\b/);
         destroyLogsPage();
     });
+
+    it('surfaces real core log read errors and clears them on recovery while ignoring not-started errors', async () => {
+        vi.resetModules();
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="logs"></div>';
+        const { readCoreLog } = await import('../api.js');
+        const mockRead = vi.mocked(readCoreLog);
+        mockRead.mockRejectedValueOnce(new Error('No log file available (core not started)'));
+        const { initLogsPage, destroyLogsPage } = await import('./logs.js');
+        try {
+            await initLogsPage();
+            const banner = document.getElementById('log-core-error');
+            expect(banner?.classList.contains('hidden')).toBe(true);
+
+            // Real I/O error must be surfaced instead of leaving a silent empty view.
+            mockRead.mockRejectedValueOnce(new Error('Failed to open log file: NotFound'));
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(banner?.classList.contains('hidden')).toBe(false);
+            expect(document.getElementById('log-core-error-detail')?.textContent).toContain('Failed to open log file');
+
+            // Subsequent successful read clears the error banner automatically.
+            mockRead.mockResolvedValueOnce({ lines: ['level=info msg=recovered'], next_offset: 25, file_size: 25, has_more: false, rotated: false });
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(banner?.classList.contains('hidden')).toBe(true);
+            expect(document.getElementById('log-line-count')?.textContent?.trim()).toMatch(/^1\b/);
+        } finally {
+            destroyLogsPage();
+            vi.useRealTimers();
+        }
+    });
+
+    it('advances offset past lines returned with rotated=true so next poll does not duplicate them', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="logs"></div>';
+        const { readCoreLog } = await import('../api.js');
+        const mockRead = vi.mocked(readCoreLog);
+        mockRead.mockResolvedValueOnce({
+            lines: ['level=info msg=before-rotation'],
+            next_offset: 100,
+            file_size: 100,
+            has_more: false,
+            rotated: false,
+        });
+        const { initLogsPage, destroyLogsPage } = await import('./logs.js');
+        try {
+            await initLogsPage();
+            mockRead.mockClear();
+
+            // Backend detects rotation and returns the first chunk of the new file (offset 0..18).
+            mockRead.mockResolvedValueOnce({
+                lines: ['level=info msg=new'],
+                next_offset: 18,
+                file_size: 18,
+                has_more: false,
+                rotated: true,
+            });
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(document.getElementById('log-line-count')?.textContent?.trim()).toMatch(/^1\b/);
+
+            // Next poll must request offset=18 (not 0) so the initial rotated lines are not duplicated.
+            mockRead.mockResolvedValueOnce({
+                lines: [],
+                next_offset: 18,
+                file_size: 18,
+                has_more: false,
+                rotated: false,
+            });
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(mockRead).toHaveBeenLastCalledWith(18, expect.any(Number));
+            expect(document.getElementById('log-line-count')?.textContent?.trim()).toMatch(/^1\b/);
+        } finally {
+            destroyLogsPage();
+            vi.useRealTimers();
+        }
+    });
+
+    it('keeps offset but drops lines when Clear is clicked during an in-flight read', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="logs"></div>';
+        const { readCoreLog } = await import('../api.js');
+        const mockRead = vi.mocked(readCoreLog);
+        mockRead.mockResolvedValueOnce({
+            lines: ['level=info msg=initial'],
+            next_offset: 50,
+            file_size: 50,
+            has_more: false,
+            rotated: false,
+        });
+        const { initLogsPage, destroyLogsPage } = await import('./logs.js');
+        try {
+            await initLogsPage();
+            mockRead.mockClear();
+
+            /** @type {(value: any) => void} */
+            let resolvePending = () => {};
+            mockRead.mockReturnValueOnce(
+                new Promise((resolve) => {
+                    resolvePending = resolve;
+                })
+            );
+
+            // Start a poll at offset 50, then click Clear before it resolves.
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(mockRead).toHaveBeenCalledWith(50, expect.any(Number));
+            const clearBtn = document.getElementById('log-clear-btn');
+            expect(clearBtn).not.toBeNull();
+            clearBtn?.click();
+
+            // Pending read resolves with bytes 50..120: lines must stay cleared, offset advances to 120.
+            resolvePending({
+                lines: ['level=info msg=in-flight'],
+                next_offset: 120,
+                file_size: 120,
+                has_more: false,
+                rotated: false,
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(document.getElementById('log-line-count')?.textContent?.trim()).toMatch(/^0\b/);
+
+            // Next poll must request offset=120 so cleared lines do not reappear.
+            mockRead.mockResolvedValueOnce({
+                lines: [],
+                next_offset: 120,
+                file_size: 120,
+                has_more: false,
+                rotated: false,
+            });
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(mockRead).toHaveBeenLastCalledWith(120, expect.any(Number));
+            expect(document.getElementById('log-line-count')?.textContent?.trim()).toMatch(/^0\b/);
+        } finally {
+            destroyLogsPage();
+            vi.useRealTimers();
+        }
+    });
+
+    it('ignores late read rejections after logs are paused', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="logs"></div>';
+        const { readCoreLog } = await import('../api.js');
+        const mockRead = vi.mocked(readCoreLog);
+        mockRead.mockResolvedValueOnce({
+            lines: [],
+            next_offset: 0,
+            file_size: 0,
+            has_more: false,
+            rotated: false,
+        });
+        const { initLogsPage, destroyLogsPage } = await import('./logs.js');
+        try {
+            await initLogsPage();
+            /** @type {(reason?: any) => void} */
+            let rejectPending = () => {};
+            mockRead.mockReturnValueOnce(
+                new Promise((_resolve, reject) => {
+                    rejectPending = reject;
+                })
+            );
+
+            await vi.advanceTimersByTimeAsync(1000);
+            const pauseBtn = document.getElementById('log-pause-btn');
+            expect(pauseBtn).not.toBeNull();
+            pauseBtn?.click();
+
+            rejectPending(new Error('Failed to open log file: transient'));
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(document.getElementById('log-core-error')?.classList.contains('hidden')).toBe(true);
+        } finally {
+            destroyLogsPage();
+            vi.useRealTimers();
+        }
+    });
+
+    it('resets unread jump badge when an empty rotated log replaces buffered lines while scrolled away', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="logs"></div>';
+        const { readCoreLog } = await import('../api.js');
+        const mockRead = vi.mocked(readCoreLog);
+        mockRead.mockResolvedValueOnce({
+            lines: ['level=info msg=initial'],
+            next_offset: 30,
+            file_size: 30,
+            has_more: false,
+            rotated: false,
+        });
+        const { initLogsPage, destroyLogsPage } = await import('./logs.js');
+        try {
+            await initLogsPage();
+            mockRead.mockClear();
+
+            // Simulate user scrolling away from the bottom to pause auto-scroll.
+            const contentEl = document.getElementById('log-content');
+            expect(contentEl).not.toBeNull();
+            if (contentEl) {
+                Object.defineProperty(contentEl, 'scrollHeight', { value: 1000, configurable: true });
+                Object.defineProperty(contentEl, 'clientHeight', { value: 200, configurable: true });
+                contentEl.scrollTop = 0;
+                contentEl.dispatchEvent(new Event('scroll'));
+            }
+
+            // New lines arrive while scrolled away: jump badge shows unread count.
+            mockRead.mockResolvedValueOnce({
+                lines: ['level=info msg=away-1', 'level=info msg=away-2'],
+                next_offset: 80,
+                file_size: 80,
+                has_more: false,
+                rotated: false,
+            });
+            await vi.advanceTimersByTimeAsync(1000);
+            const jumpNew = document.getElementById('log-jump-new');
+            expect(jumpNew?.classList.contains('hidden')).toBe(false);
+            expect(jumpNew?.textContent).toContain('2');
+
+            // Log rotates to an empty file: unread badge must be cleared instead of staying at 2.
+            mockRead.mockResolvedValueOnce({
+                lines: [],
+                next_offset: 0,
+                file_size: 0,
+                has_more: false,
+                rotated: true,
+            });
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(jumpNew?.classList.contains('hidden')).toBe(true);
+            expect(jumpNew?.textContent).toBe('');
+            expect(document.getElementById('log-line-count')?.textContent?.trim()).toMatch(/^0\b/);
+        } finally {
+            destroyLogsPage();
+            vi.useRealTimers();
+        }
+    });
+
+    it('advances offset across Pause + Clear so Resume does not re-fetch cleared in-flight lines', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="logs"></div>';
+        const { readCoreLog } = await import('../api.js');
+        const mockRead = vi.mocked(readCoreLog);
+        mockRead.mockResolvedValueOnce({
+            lines: ['level=info msg=initial'],
+            next_offset: 40,
+            file_size: 40,
+            has_more: false,
+            rotated: false,
+        });
+        const { initLogsPage, destroyLogsPage } = await import('./logs.js');
+        try {
+            await initLogsPage();
+            mockRead.mockClear();
+
+            /** @type {(value: any) => void} */
+            let resolvePending = () => {};
+            mockRead.mockReturnValueOnce(
+                new Promise((resolve) => {
+                    resolvePending = resolve;
+                })
+            );
+
+            // Start a poll at offset 40, then click Pause followed by Clear while it is in flight.
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(mockRead).toHaveBeenCalledWith(40, expect.any(Number));
+            const pauseBtn = document.getElementById('log-pause-btn');
+            const clearBtn = document.getElementById('log-clear-btn');
+            expect(pauseBtn).not.toBeNull();
+            expect(clearBtn).not.toBeNull();
+            pauseBtn?.click();
+            clearBtn?.click();
+
+            // Pending read finishes while paused: lines stay dropped, offset advances to 110.
+            resolvePending({
+                lines: ['level=info msg=cleared-while-paused'],
+                next_offset: 110,
+                file_size: 110,
+                has_more: false,
+                rotated: false,
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(document.getElementById('log-line-count')?.textContent?.trim()).toMatch(/^0\b/);
+
+            // Resume triggers fetchLogs: it must request offset=110 (not 40).
+            mockRead.mockResolvedValueOnce({
+                lines: [],
+                next_offset: 110,
+                file_size: 110,
+                has_more: false,
+                rotated: false,
+            });
+            pauseBtn?.click();
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(mockRead).toHaveBeenLastCalledWith(110, expect.any(Number));
+            expect(document.getElementById('log-line-count')?.textContent?.trim()).toMatch(/^0\b/);
+        } finally {
+            destroyLogsPage();
+            vi.useRealTimers();
+        }
+    });
 });

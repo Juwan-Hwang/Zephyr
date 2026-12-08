@@ -105,26 +105,465 @@ pub fn detect_network_state_uncached() -> NetworkState {
 }
 
 /// Platform-specific SSID detection without caching (Windows).
+///
+/// Uses Windows Native Wi-Fi API (`wlanapi.dll`, loaded dynamically from
+/// `System32` via `LoadLibraryExW`) instead of spawning `netsh.exe`.
+/// Avoiding subprocess creation eliminates:
+/// - `netsh.exe - Application Error (0xc0000142)` dialogs during Windows
+///   shutdown/sign-out while the desktop session is tearing down;
+/// - 5-second subprocess timeouts under memory/CPU pressure;
+/// - locale-dependent text parsing.
 #[cfg(target_os = "windows")]
 #[must_use]
 pub fn detect_ssid_uncached() -> Option<String> {
-    use std::os::windows::process::CommandExt as _;
-    let output = std::process::Command::new("netsh")
-        .args(["wlan", "show", "interfaces"])
-        .creation_flags(crate::core_manager::CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    win_wlan::detect_connected_ssid()
+}
+
+#[cfg(target_os = "windows")]
+mod win_wlan {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use windows_sys::core::{BOOL, GUID};
+    use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+
+    const WLAN_API_VERSION_2: u32 = 2;
+    const WLAN_INTERFACE_STATE_CONNECTED: i32 = 1;
+    const WLAN_INTF_OPCODE_CURRENT_CONNECTION: i32 = 7;
+    /// Throttle retries after a failed `wlanapi.dll` load so transient OS failures
+    /// can recover without repeatedly probing a genuinely absent DLL every 5 s.
+    const WLAN_LOAD_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct Dot11Ssid {
+        pub u_ssid_length: u32,
+        pub uc_ssid: [u8; 32],
     }
-    // Parse: "    SSID                   : MyWiFi"
-    // Skip:  "    BSSID                  : aa:bb:cc:dd:ee:ff"
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("SSID") && !line.starts_with("BSSID"))
-        .and_then(|line| line.split_once(':').map(|(_, v)| v.trim().to_owned()))
-        .filter(|s| !s.is_empty())
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct WlanInterfaceInfo {
+        pub interface_guid: GUID,
+        pub str_interface_description: [u16; 256],
+        pub is_state: i32,
+    }
+
+    #[repr(C)]
+    pub(super) struct WlanInterfaceInfoList {
+        pub dw_number_of_items: u32,
+        pub dw_index: u32,
+        pub interface_info: [WlanInterfaceInfo; 1],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct WlanAssociationAttributes {
+        pub dot11_ssid: Dot11Ssid,
+        pub dot11_bss_type: i32,
+        pub dot11_bssid: [u8; 6],
+        pub dot11_phy_type: i32,
+        pub u_dot11_phy_index: u32,
+        pub wlan_signal_quality: u32,
+        pub ul_rx_rate: u32,
+        pub ul_tx_rate: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct WlanSecurityAttributes {
+        pub b_security_enabled: BOOL,
+        pub b_one_x_enabled: BOOL,
+        pub dot11_auth_algorithm: i32,
+        pub dot11_cipher_algorithm: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct WlanConnectionAttributes {
+        pub is_state: i32,
+        pub wlan_connection_mode: i32,
+        pub str_profile_name: [u16; 256],
+        pub wlan_association_attributes: WlanAssociationAttributes,
+        pub wlan_security_attributes: WlanSecurityAttributes,
+    }
+
+    type WlanOpenHandleFn =
+        unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut HANDLE) -> u32;
+    type WlanCloseHandleFn = unsafe extern "system" fn(HANDLE, *const c_void) -> u32;
+    type WlanEnumInterfacesFn =
+        unsafe extern "system" fn(HANDLE, *const c_void, *mut *mut WlanInterfaceInfoList) -> u32;
+    type WlanQueryInterfaceFn = unsafe extern "system" fn(
+        HANDLE,
+        *const GUID,
+        i32,
+        *const c_void,
+        *mut u32,
+        *mut *mut c_void,
+        *mut i32,
+    ) -> u32;
+    type WlanFreeMemoryFn = unsafe extern "system" fn(*const c_void);
+
+    #[derive(Clone, Copy)]
+    struct WlanApi {
+        open_handle: WlanOpenHandleFn,
+        close_handle: WlanCloseHandleFn,
+        enum_interfaces: WlanEnumInterfacesFn,
+        query_interface: WlanQueryInterfaceFn,
+        free_memory: WlanFreeMemoryFn,
+    }
+
+    struct WlanClientHandle {
+        handle: HANDLE,
+        close_handle: WlanCloseHandleFn,
+    }
+
+    impl Drop for WlanClientHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.handle` was returned by `WlanOpenHandle` and is closed once here.
+            let _ = unsafe { (self.close_handle)(self.handle, std::ptr::null()) };
+        }
+    }
+
+    struct WlanMemory<T> {
+        ptr: *mut T,
+        free_memory: WlanFreeMemoryFn,
+    }
+
+    impl<T> Drop for WlanMemory<T> {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: `self.ptr` was allocated by `wlanapi.dll` (`WlanEnumInterfaces` or
+                // `WlanQueryInterface`) and is freed exactly once here via `WlanFreeMemory`.
+                unsafe { (self.free_memory)(self.ptr.cast::<c_void>()) };
+            }
+        }
+    }
+
+    enum WlanApiCache {
+        Unloaded,
+        Loaded(WlanApi),
+        FailedAt(Instant),
+    }
+
+    fn should_attempt_wlan_load(
+        last_failed_at: Option<Instant>,
+        now: Instant,
+        retry_interval: Duration,
+    ) -> bool {
+        last_failed_at.is_none_or(|prev| now.saturating_duration_since(prev) >= retry_interval)
+    }
+
+    fn try_load_wlan_api_uncached() -> Option<(WlanApi, HMODULE)> {
+        // UTF-16 NUL-terminated "wlanapi.dll". Loaded dynamically from System32 so
+        // Windows SKUs without Wireless LAN Service never fail at process startup.
+        const WLANAPI_DLL: &[u16] = &[
+            b'w' as u16,
+            b'l' as u16,
+            b'a' as u16,
+            b'n' as u16,
+            b'a' as u16,
+            b'p' as u16,
+            b'i' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        // SAFETY: `WLANAPI_DLL` is NUL-terminated UTF-16; `LOAD_LIBRARY_SEARCH_SYSTEM32`
+        // restricts resolution strictly to System32 to prevent DLL hijacking.
+        let module = unsafe {
+            LoadLibraryExW(
+                WLANAPI_DLL.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return None;
+        }
+
+        let resolved = (|| {
+            // SAFETY: `module` is a valid loaded handle to `wlanapi.dll` and the symbol name is NUL-terminated.
+            let open_raw = unsafe { GetProcAddress(module, c"WlanOpenHandle".as_ptr().cast()) }?;
+            // SAFETY: `module` is a valid loaded handle to `wlanapi.dll` and the symbol name is NUL-terminated.
+            let close_raw = unsafe { GetProcAddress(module, c"WlanCloseHandle".as_ptr().cast()) }?;
+            // SAFETY: `module` is a valid loaded handle to `wlanapi.dll` and the symbol name is NUL-terminated.
+            let enum_raw =
+                unsafe { GetProcAddress(module, c"WlanEnumInterfaces".as_ptr().cast()) }?;
+            // SAFETY: `module` is a valid loaded handle to `wlanapi.dll` and the symbol name is NUL-terminated.
+            let query_raw =
+                unsafe { GetProcAddress(module, c"WlanQueryInterface".as_ptr().cast()) }?;
+            // SAFETY: `module` is a valid loaded handle to `wlanapi.dll` and the symbol name is NUL-terminated.
+            let free_raw = unsafe { GetProcAddress(module, c"WlanFreeMemory".as_ptr().cast()) }?;
+
+            // SAFETY: Each exported symbol matches the documented Windows Native Wi-Fi ABI signature.
+            let open_handle: WlanOpenHandleFn = unsafe { std::mem::transmute(open_raw) };
+            // SAFETY: Each exported symbol matches the documented Windows Native Wi-Fi ABI signature.
+            let close_handle: WlanCloseHandleFn = unsafe { std::mem::transmute(close_raw) };
+            // SAFETY: Each exported symbol matches the documented Windows Native Wi-Fi ABI signature.
+            let enum_interfaces: WlanEnumInterfacesFn = unsafe { std::mem::transmute(enum_raw) };
+            // SAFETY: Each exported symbol matches the documented Windows Native Wi-Fi ABI signature.
+            let query_interface: WlanQueryInterfaceFn = unsafe { std::mem::transmute(query_raw) };
+            // SAFETY: Each exported symbol matches the documented Windows Native Wi-Fi ABI signature.
+            let free_memory: WlanFreeMemoryFn = unsafe { std::mem::transmute(free_raw) };
+
+            Some((
+                WlanApi {
+                    open_handle,
+                    close_handle,
+                    enum_interfaces,
+                    query_interface,
+                    free_memory,
+                },
+                module,
+            ))
+        })();
+
+        if resolved.is_none() {
+            // Release the module reference when symbol resolution fails so retries do not leak handles.
+            // SAFETY: `module` was returned by `LoadLibraryExW` above and is not cached on failure.
+            let _ = unsafe { FreeLibrary(module) };
+        }
+        resolved
+    }
+
+    fn load_wlan_api() -> Option<WlanApi> {
+        static API_CACHE: Mutex<WlanApiCache> = Mutex::new(WlanApiCache::Unloaded);
+
+        let now = Instant::now();
+        {
+            let guard = API_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match *guard {
+                WlanApiCache::Loaded(api) => return Some(api),
+                WlanApiCache::FailedAt(prev)
+                    if !should_attempt_wlan_load(Some(prev), now, WLAN_LOAD_RETRY_INTERVAL) =>
+                {
+                    return None;
+                }
+                WlanApiCache::Unloaded | WlanApiCache::FailedAt(_) => {}
+            }
+        }
+
+        let loaded = try_load_wlan_api_uncached();
+        let failed_at = Instant::now();
+        let (result, redundant_module) = {
+            let mut guard = API_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let outcome = match *guard {
+                WlanApiCache::Loaded(existing) => {
+                    (Some(existing), loaded.map(|(_, module)| module))
+                }
+                WlanApiCache::Unloaded | WlanApiCache::FailedAt(_) => {
+                    if let Some((api, _module)) = loaded {
+                        *guard = WlanApiCache::Loaded(api);
+                        (Some(api), None)
+                    } else {
+                        let latest_failure = match *guard {
+                            WlanApiCache::FailedAt(prev) => prev.max(failed_at),
+                            WlanApiCache::Unloaded | WlanApiCache::Loaded(_) => failed_at,
+                        };
+                        *guard = WlanApiCache::FailedAt(latest_failure);
+                        (None, None)
+                    }
+                }
+            };
+            drop(guard);
+            outcome
+        };
+        if let Some(module) = redundant_module {
+            // Another thread won the initialization race; release our extra DLL refcount.
+            // SAFETY: `module` was returned by `LoadLibraryExW` in this call and not stored.
+            let _ = unsafe { FreeLibrary(module) };
+        }
+        result
+    }
+
+    pub(super) fn decode_dot11_ssid(ssid_length: u32, raw_ssid: &[u8; 32]) -> Option<String> {
+        let len = usize::try_from(ssid_length).ok()?.min(raw_ssid.len());
+        if len == 0 {
+            return None;
+        }
+        let bytes = raw_ssid.get(..len)?;
+        let decoded = String::from_utf8_lossy(bytes);
+        let trimmed = decoded.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    pub(super) fn detect_connected_ssid() -> Option<String> {
+        let api = load_wlan_api()?;
+
+        let mut negotiated_version: u32 = 0;
+        let mut raw_handle: HANDLE = std::ptr::null_mut();
+        // SAFETY: Output pointers point to initialized stack variables.
+        let open_status = unsafe {
+            (api.open_handle)(
+                WLAN_API_VERSION_2,
+                std::ptr::null(),
+                &mut negotiated_version,
+                &mut raw_handle,
+            )
+        };
+        if open_status != 0 || raw_handle.is_null() {
+            return None;
+        }
+        let client = WlanClientHandle {
+            handle: raw_handle,
+            close_handle: api.close_handle,
+        };
+
+        let mut list_ptr: *mut WlanInterfaceInfoList = std::ptr::null_mut();
+        // SAFETY: `client.handle` is a valid open WLAN client handle; `list_ptr` receives
+        // an API-owned allocation freed on drop via `WlanMemory`.
+        let enum_status =
+            unsafe { (api.enum_interfaces)(client.handle, std::ptr::null(), &mut list_ptr) };
+        if enum_status != 0 || list_ptr.is_null() {
+            return None;
+        }
+        let list = WlanMemory {
+            ptr: list_ptr,
+            free_memory: api.free_memory,
+        };
+
+        // SAFETY: `list.ptr` is non-null and initialized by `WlanEnumInterfaces`.
+        let item_count = usize::try_from(unsafe { (*list.ptr).dw_number_of_items }).ok()?;
+        // SAFETY: `WlanEnumInterfaces` lays out `item_count` contiguous `WlanInterfaceInfo`
+        // entries starting at `interface_info`. Use `addr_of!` to avoid creating a 1-element
+        // slice reference over the flexible array member.
+        let items_base: *const WlanInterfaceInfo =
+            unsafe { std::ptr::addr_of!((*list.ptr).interface_info) }.cast::<WlanInterfaceInfo>();
+
+        for idx in 0..item_count {
+            // SAFETY: `idx < item_count`, so `items_base.add(idx)` points to a valid
+            // `WlanInterfaceInfo` entry inside the `WlanEnumInterfaces` allocation.
+            let entry_ptr = unsafe { items_base.add(idx) };
+            // SAFETY: `entry_ptr` points to an initialized `WlanInterfaceInfo` entry.
+            let iface = unsafe { *entry_ptr };
+            if iface.is_state != WLAN_INTERFACE_STATE_CONNECTED {
+                continue;
+            }
+            if let Some(ssid) = query_interface_ssid(api, client.handle, &iface.interface_guid) {
+                return Some(ssid);
+            }
+        }
+        None
+    }
+
+    fn query_interface_ssid(api: WlanApi, handle: HANDLE, guid: &GUID) -> Option<String> {
+        let mut data_size: u32 = 0;
+        let mut raw_data: *mut c_void = std::ptr::null_mut();
+        let mut value_type: i32 = 0;
+        // SAFETY: `handle` is open, `guid` references a valid `GUID`, and output pointers
+        // refer to initialized stack variables. Any returned buffer is wrapped in `WlanMemory`.
+        let status = unsafe {
+            (api.query_interface)(
+                handle,
+                guid,
+                WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+                std::ptr::null(),
+                &mut data_size,
+                &mut raw_data,
+                &mut value_type,
+            )
+        };
+        if status != 0 || raw_data.is_null() {
+            return None;
+        }
+        let data = WlanMemory {
+            ptr: raw_data,
+            free_memory: api.free_memory,
+        };
+        let actual_size = usize::try_from(data_size).ok()?;
+        if actual_size < std::mem::size_of::<WlanConnectionAttributes>() {
+            return None;
+        }
+        // SAFETY: `WlanQueryInterface(wlan_intf_opcode_current_connection)` returned a
+        // buffer of at least `size_of::<WlanConnectionAttributes>()` bytes allocated by
+        // `wlanapi.dll`; `read_unaligned` is safe regardless of allocator alignment.
+        let attrs = unsafe { data.ptr.cast::<WlanConnectionAttributes>().read_unaligned() };
+        if attrs.is_state != WLAN_INTERFACE_STATE_CONNECTED {
+            return None;
+        }
+        decode_dot11_ssid(
+            attrs.wlan_association_attributes.dot11_ssid.u_ssid_length,
+            &attrs.wlan_association_attributes.dot11_ssid.uc_ssid,
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn wlan_ffi_struct_sizes_match_windows_sdk() {
+            assert_eq!(std::mem::size_of::<Dot11Ssid>(), 36);
+            assert_eq!(std::mem::size_of::<WlanInterfaceInfo>(), 532);
+            assert_eq!(std::mem::size_of::<WlanAssociationAttributes>(), 68);
+            assert_eq!(std::mem::size_of::<WlanSecurityAttributes>(), 16);
+            assert_eq!(std::mem::size_of::<WlanConnectionAttributes>(), 604);
+        }
+
+        #[test]
+        fn decode_dot11_ssid_handles_ascii_utf8_whitespace_and_bounds() {
+            let mut raw = [0u8; 32];
+            raw[..8].copy_from_slice(b"Office5G");
+            assert_eq!(decode_dot11_ssid(8, &raw), Some("Office5G".to_owned()));
+
+            let zh = "咖啡馆WiFi".as_bytes();
+            let mut zh_raw = [0u8; 32];
+            zh_raw[..zh.len()].copy_from_slice(zh);
+            assert_eq!(
+                decode_dot11_ssid(u32::try_from(zh.len()).unwrap(), &zh_raw),
+                Some("咖啡馆WiFi".to_owned())
+            );
+
+            assert_eq!(decode_dot11_ssid(0, &raw), None);
+
+            let spaces = [b' '; 32];
+            assert_eq!(decode_dot11_ssid(5, &spaces), None);
+
+            // Oversized length must be clamped to 32 without panicking.
+            let full = [b'A'; 32];
+            assert_eq!(decode_dot11_ssid(99, &full), Some("A".repeat(32)));
+
+            // Invalid UTF-8 bytes are decoded lossily without panicking.
+            let mut invalid = [0u8; 32];
+            invalid[..4].copy_from_slice(&[b'W', 0xFF, b'F', b'i']);
+            assert!(decode_dot11_ssid(4, &invalid).is_some());
+        }
+
+        #[test]
+        fn detect_connected_ssid_smoke_does_not_panic() {
+            if let Some(ssid) = detect_connected_ssid() {
+                assert!(!ssid.trim().is_empty());
+                assert!(ssid.len() <= 32 * 4);
+            }
+        }
+
+        #[test]
+        fn wlan_load_retry_throttle_respects_interval() {
+            let t0 = Instant::now();
+            assert!(should_attempt_wlan_load(None, t0, WLAN_LOAD_RETRY_INTERVAL));
+            assert!(!should_attempt_wlan_load(
+                Some(t0),
+                t0 + Duration::from_secs(30),
+                WLAN_LOAD_RETRY_INTERVAL
+            ));
+            assert!(should_attempt_wlan_load(
+                Some(t0),
+                t0 + WLAN_LOAD_RETRY_INTERVAL,
+                WLAN_LOAD_RETRY_INTERVAL
+            ));
+        }
+    }
 }
 
 /// Platform-specific SSID detection without caching (macOS).
