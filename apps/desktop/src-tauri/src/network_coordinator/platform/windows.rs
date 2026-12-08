@@ -1,86 +1,345 @@
-//! Windows native network change listener using IP Helper API (`NotifyAddrChange`).
+//! Windows native network change listener using the Vista+ IP Helper callback API
+//! (`NotifyUnicastIpAddressChange` + `CancelMibChangeNotify2`) so shutdown
+//! synchronously cancels notifications and exits cleanly without overlapped stack
+//! lifetime hazards or blocking channel sends.
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::Sender;
-use windows_sys::Win32::NetworkManagement::IpHelper::NotifyAddrChange;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FALSE, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, TRUE,
+};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    CancelMibChangeNotify2, NotifyUnicastIpAddressChange, MIB_NOTIFICATION_TYPE,
+    MIB_UNICASTIPADDRESS_ROW,
+};
+use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
 use crate::network_coordinator::types::NetworkChangeReason;
 
 /// Prevents multiple watcher threads from being spawned if `start_windows_listener`
-/// is called more than once. The thread blocks indefinitely inside `NotifyAddrChange`
-/// and has no shutdown path, so accumulating threads would be a resource leak.
+/// is called more than once.
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Spawn a background thread that blocks on Windows `NotifyAddrChange` to detect IP / interface events.
+/// RAII wrapper around a Win32 manual-reset event `HANDLE` safe to share across threads.
+struct SharedWinEvent(HANDLE);
+
+// SAFETY: Win32 Event kernel handles are thread-safe kernel objects (`SetEvent`
+// and `WaitForSingleObject` synchronize internally in the Windows kernel).
+unsafe impl Send for SharedWinEvent {}
+// SAFETY: Same as `Send` above.
+unsafe impl Sync for SharedWinEvent {}
+
+impl SharedWinEvent {
+    fn create_manual_reset() -> Option<Self> {
+        // SAFETY: Standard Win32 `CreateEventW` creating an unnamed manual-reset event.
+        let raw = unsafe { CreateEventW(std::ptr::null(), TRUE, FALSE, std::ptr::null()) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    const fn as_raw(&self) -> HANDLE {
+        self.0
+    }
+
+    fn signal(&self) {
+        // SAFETY: `self.0` is a valid owned Win32 Event handle.
+        let _ = unsafe { SetEvent(self.0) };
+    }
+}
+
+impl Drop for SharedWinEvent {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid owned Win32 Event handle closed once on drop.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// Process-internal handle allowing `NetworkCoordinatorHandle::shutdown()` to
+/// wake the Windows network watcher thread immediately.
+#[derive(Clone)]
+pub struct WindowsShutdownSignal {
+    event: Option<Arc<SharedWinEvent>>,
+}
+
+impl WindowsShutdownSignal {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            event: SharedWinEvent::create_manual_reset().map(Arc::new),
+        }
+    }
+
+    pub fn signal(&self) {
+        if let Some(ev) = self.event.as_ref() {
+            ev.signal();
+        }
+    }
+
+    fn raw_handle(&self) -> Option<HANDLE> {
+        self.event.as_ref().map(|ev| ev.as_raw())
+    }
+}
+
+impl Default for WindowsShutdownSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Context passed to `NotifyUnicastIpAddressChange`.
 ///
-/// **Single-call invariant**: This function should be called at most once during the
-/// application lifetime. A static `AtomicBool` guard prevents duplicate spawns, but
-/// the blocked thread has no shutdown path — it lives for the process lifetime.
-pub fn start_windows_listener(event_tx: Sender<NetworkChangeReason>) {
+/// Kept alive on the heap until `CancelMibChangeNotify2` returns, which Windows
+/// guarantees is a synchronous barrier after which no callback can execute.
+struct CallbackContext {
+    event_tx: Sender<NetworkChangeReason>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_signal: WindowsShutdownSignal,
+}
+
+fn dispatch_native_ip_change(ctx: &CallbackContext) {
+    if ctx.shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    let reason = NetworkChangeReason::NativeEvent("windows_unicast_ip_change".to_owned());
+    match ctx.event_tx.try_send(reason) {
+        Ok(()) | Err(TrySendError::Full(_)) => {
+            // Non-blocking: when the channel is already full of pending events,
+            // the coordinator's debounce loop will reconcile after draining them.
+        }
+        Err(TrySendError::Closed(_)) => {
+            // Do not call `CancelMibChangeNotify2` from inside the callback itself;
+            // wake the owning watcher thread so it unregisters cleanly.
+            ctx.shutdown_signal.signal();
+        }
+    }
+}
+
+unsafe extern "system" fn unicast_ip_change_callback(
+    caller_context: *const c_void,
+    _row: *const MIB_UNICASTIPADDRESS_ROW,
+    _notification_type: MIB_NOTIFICATION_TYPE,
+) {
+    if caller_context.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `caller_context` points to the heap-allocated `CallbackContext`
+        // owned by `run_windows_watcher_loop` until `CancelMibChangeNotify2` returns.
+        let ctx = unsafe { &*caller_context.cast::<CallbackContext>() };
+        dispatch_native_ip_change(ctx);
+    }));
+}
+
+fn run_windows_watcher_loop(
+    event_tx: &Sender<NetworkChangeReason>,
+    shutdown: &Arc<AtomicBool>,
+    shutdown_signal: &WindowsShutdownSignal,
+) {
+    run_windows_watcher_loop_with_ready(event_tx, shutdown, shutdown_signal, None);
+}
+
+fn run_windows_watcher_loop_with_ready(
+    event_tx: &Sender<NetworkChangeReason>,
+    shutdown: &Arc<AtomicBool>,
+    shutdown_signal: &WindowsShutdownSignal,
+    ready_tx: Option<&std::sync::mpsc::SyncSender<()>>,
+) {
+    if shutdown.load(Ordering::Acquire) || event_tx.is_closed() {
+        return;
+    }
+    let Some(shutdown_handle) = shutdown_signal.raw_handle() else {
+        emit_warn!(
+            System,
+            SYS_NETWORK_COORDINATOR_ERROR,
+            "Windows shutdown event unavailable; native network watcher disabled (polling remains active)"
+        );
+        return;
+    };
+
+    let mut backoff_secs: u64 = 2;
+    while !shutdown.load(Ordering::Acquire) && !event_tx.is_closed() {
+        let ctx_ptr = Box::into_raw(Box::new(CallbackContext {
+            event_tx: event_tx.clone(),
+            shutdown: Arc::clone(shutdown),
+            shutdown_signal: shutdown_signal.clone(),
+        }));
+
+        let mut notify_handle: HANDLE = std::ptr::null_mut();
+        // SAFETY: `ctx_ptr` remains valid until `CancelMibChangeNotify2` returns below
+        // (or is immediately reclaimed on registration error).
+        let status = unsafe {
+            NotifyUnicastIpAddressChange(
+                AF_UNSPEC,
+                Some(unicast_ip_change_callback),
+                ctx_ptr.cast(),
+                false,
+                &mut notify_handle,
+            )
+        };
+
+        if status != NO_ERROR || notify_handle.is_null() {
+            // SAFETY: Registration failed so Windows holds no reference to `ctx_ptr`.
+            drop(unsafe { Box::from_raw(ctx_ptr) });
+            emit_warn!(
+                System,
+                SYS_NETWORK_COORDINATOR_ERROR,
+                "NotifyUnicastIpAddressChange failed (code {status}); retrying in {backoff_secs}s"
+            );
+            let wait_ms = u32::try_from(backoff_secs.saturating_mul(1000)).unwrap_or(u32::MAX);
+            // SAFETY: `shutdown_handle` is a valid manual-reset Event owned by `shutdown_signal`.
+            let wait_status = unsafe { WaitForSingleObject(shutdown_handle, wait_ms) };
+            if wait_status == windows_sys::Win32::Foundation::WAIT_OBJECT_0
+                || shutdown.load(Ordering::Acquire)
+                || event_tx.is_closed()
+            {
+                return;
+            }
+            backoff_secs = (backoff_secs * 2).min(30);
+            continue;
+        }
+
+        if let Some(ready) = ready_tx {
+            let _ = ready.try_send(());
+        }
+
+        // Wait on the shutdown event with a bounded 5 s slice so application
+        // shutdown wakes immediately while an unexpected receiver drop without
+        // explicit shutdown is still observed and cleaned up promptly.
+        while !shutdown.load(Ordering::Acquire) && !event_tx.is_closed() {
+            // SAFETY: `shutdown_handle` is a valid manual-reset Event owned by `shutdown_signal`.
+            let wait_status = unsafe { WaitForSingleObject(shutdown_handle, 5_000) };
+            if wait_status == windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
+                break;
+            }
+        }
+
+        // SAFETY: `notify_handle` was returned by `NotifyUnicastIpAddressChange` above.
+        // `CancelMibChangeNotify2` synchronously waits for any in-flight callback to finish.
+        let cancel_status = unsafe { CancelMibChangeNotify2(notify_handle) };
+        if cancel_status == NO_ERROR {
+            // SAFETY: Deregistration succeeded, so no callback can execute after this point.
+            drop(unsafe { Box::from_raw(ctx_ptr) });
+        } else {
+            // Conservatively retain `ctx_ptr` on unexpected cancellation failure rather
+            // than risking a use-after-free if Windows still invokes the callback.
+            emit_warn!(
+                System,
+                SYS_NETWORK_COORDINATOR_ERROR,
+                "CancelMibChangeNotify2 failed (code {cancel_status}); retaining callback context safely"
+            );
+        }
+        return;
+    }
+}
+
+/// Spawn a background thread that listens for Windows IPv4/IPv6 unicast address
+/// changes via `NotifyUnicastIpAddressChange` and unregisters synchronously on
+/// shutdown via `CancelMibChangeNotify2`.
+pub fn start_windows_listener(
+    event_tx: Sender<NetworkChangeReason>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_signal: WindowsShutdownSignal,
+) {
     if WATCHER_STARTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        // A watcher thread was already started — do not spawn another.
         return;
     }
     if let Err(e) = std::thread::Builder::new()
         .name("zephyr-win-net-watcher".to_owned())
         .spawn(move || {
-            let mut backoff_secs = 2;
-            loop {
-                let call_start = Instant::now();
-                // SAFETY: NotifyAddrChange with NULL overlapped operates in
-                // synchronous blocking mode — it does not return until an IP
-                // address change occurs.  When overlapped is NULL, the Handle
-                // parameter is ignored, so we pass null_mut() for both.
-                let ret = unsafe { NotifyAddrChange(std::ptr::null_mut(), std::ptr::null_mut()) };
-                if ret == 0 {
-                    // Reset backoff on success.
-                    backoff_secs = 2;
-                    // Floor delay: if NotifyAddrChange returns in under 1s
-                    // (e.g. driver/stack condition spinning), sleep the
-                    // remainder to prevent CPU spin and channel flooding.
-                    let elapsed = call_start.elapsed();
-                    if elapsed < Duration::from_secs(1) {
-                        std::thread::sleep(Duration::from_secs(1) - elapsed);
-                    }
-                    let reason =
-                        NetworkChangeReason::NativeEvent("windows_notify_addr_change".to_owned());
-                    if event_tx.blocking_send(reason).is_err() {
-                        // Channel closed, app is shutting down.
-                        // Reset the guard so a future coordinator can restart.
-                        WATCHER_STARTED.store(false, Ordering::SeqCst);
-                        break;
-                    }
-                } else {
-                    if event_tx.is_closed() {
-                        // Coordinator dropped the receiver; stop retrying.
-                        WATCHER_STARTED.store(false, Ordering::SeqCst);
-                        break;
-                    }
-                    emit_warn!(
-                        System,
-                        SYS_NETWORK_COORDINATOR_ERROR,
-                        "NotifyAddrChange failed (code {}), retrying in {}s",
-                        ret,
-                        backoff_secs
-                    );
-                    std::thread::sleep(Duration::from_secs(backoff_secs));
-                    // Exponential backoff: cap at 30s to avoid excessive delays.
-                    backoff_secs = (backoff_secs * 2).min(30);
-                }
-            }
+            run_windows_watcher_loop(&event_tx, &shutdown, &shutdown_signal);
+            WATCHER_STARTED.store(false, Ordering::SeqCst);
         })
     {
         emit_warn!(
             System,
             SYS_NETWORK_COORDINATOR_ERROR,
-            "Failed to spawn Windows network watcher thread: {}",
-            e
+            "Failed to spawn Windows network watcher thread: {e}"
         );
-        // Release the guard so a later call can retry the spawn.
         WATCHER_STARTED.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn windows_watcher_exits_promptly_when_shutdown_signaled() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<NetworkChangeReason>(4);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let signal = WindowsShutdownSignal::new();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let shutdown_bg = Arc::clone(&shutdown);
+        let signal_bg = signal.clone();
+        let handle = std::thread::spawn(move || {
+            run_windows_watcher_loop_with_ready(&tx, &shutdown_bg, &signal_bg, Some(&ready_tx));
+            let _ = done_tx.send(());
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watcher must register NotifyUnicastIpAddressChange before shutdown");
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "watcher must remain blocked waiting while shutdown has not been signaled"
+        );
+
+        let started = Instant::now();
+        shutdown.store(true, Ordering::SeqCst);
+        signal.signal();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watcher thread must unblock within 2s of shutdown signal");
+        handle.join().expect("watcher thread must not panic");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "watcher thread must unblock promptly on shutdown signal"
+        );
+    }
+
+    #[test]
+    fn callback_dispatch_is_nonblocking_on_full_channel_and_signals_on_closed() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<NetworkChangeReason>(1);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let signal = WindowsShutdownSignal::new();
+        let ctx = CallbackContext {
+            event_tx: tx,
+            shutdown: Arc::clone(&shutdown),
+            shutdown_signal: signal.clone(),
+        };
+
+        // First dispatch fills capacity 1; second dispatch on full channel must not block.
+        dispatch_native_ip_change(&ctx);
+        dispatch_native_ip_change(&ctx);
+
+        // Closing the receiver makes dispatch signal the shutdown event so the watcher exits.
+        drop(rx);
+        dispatch_native_ip_change(&ctx);
+        let raw = signal.raw_handle().expect("shutdown event must exist");
+        // SAFETY: `raw` is a valid Event handle owned by `signal`.
+        let wait_status = unsafe { WaitForSingleObject(raw, 0) };
+        assert_eq!(
+            wait_status,
+            windows_sys::Win32::Foundation::WAIT_OBJECT_0,
+            "closed receiver must signal shutdown event so watcher unregisters cleanly"
+        );
     }
 }

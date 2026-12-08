@@ -261,6 +261,15 @@ fn send_hot_reload(
             .then(|| core.started_at())
             .flatten()
     };
+    if app
+        .try_state::<crate::network_coordinator::NetworkCoordinatorHandle>()
+        .is_some_and(|c| c.is_shutdown())
+    {
+        drop(diagnostics);
+        return Err(ReloadError::not_applied(
+            "Reload skipped: application is shutting down".to_owned(),
+        ));
+    }
     let sent = client
         .put(&url)
         .header("Authorization", format!("Bearer {secret}"))

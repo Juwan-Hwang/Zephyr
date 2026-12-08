@@ -865,14 +865,28 @@ pub async fn apply_runtime_dns(
 
 /// A lightweight-mode reload has no page to restore the saved DNS preference.
 pub(crate) async fn restore_saved_dns(app: tauri::AppHandle) -> Result<(), String> {
+    let is_shutting_down = || {
+        app.try_state::<crate::network_coordinator::NetworkCoordinatorHandle>()
+            .is_some_and(|c| c.is_shutdown())
+    };
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
+        if is_shutting_down() {
+            return Ok(());
+        }
         match restore_saved_dns_once(app.clone()).await {
-            Err(error) if retryable_dns_contention(&error) && Instant::now() < deadline => {
+            Err(error)
+                if retryable_dns_contention(&error)
+                    && Instant::now() < deadline
+                    && !is_shutting_down() =>
+            {
                 tokio::time::sleep(
                     Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now())),
                 )
                 .await;
+                if is_shutting_down() {
+                    return Ok(());
+                }
                 if Instant::now() >= deadline {
                     return Err(error);
                 }

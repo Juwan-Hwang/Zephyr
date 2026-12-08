@@ -34,6 +34,8 @@ pub mod updater;
 pub mod uwp_loopback;
 #[cfg(target_os = "windows")]
 pub mod webview_recovery;
+#[cfg(target_os = "windows")]
+mod windows_window_guard;
 
 use config_manager::{read_config, update_config};
 use core_manager::core::subscription_scheduler::start_scheduler;
@@ -2576,6 +2578,7 @@ pub(crate) fn recreate_main_window(
     // generation mismatch and cannot overwrite this replacement's fresh heartbeat.
     #[cfg(target_os = "windows")]
     {
+        windows_window_guard::install_main_window_guard(&window);
         if let Err(e) = webview_recovery::arm_crash_recovery_with_state(&window, Some(arm_state)) {
             emit_warn!(
                 System,
@@ -3056,6 +3059,16 @@ pub fn run() {
                 core_manager::core::LOG_MAX_FILE_MB
                     .store(guard.log_max_file_mb, std::sync::atomic::Ordering::Relaxed);
             }
+            // Clean up ephemeral core logs left behind by previous sessions under
+            // `logs/core/runtime/` (skips files owned by the current PID).
+            {
+                let runtime_cleanup_root = config_dir;
+                std::thread::spawn(move || {
+                    core_manager::core::core_process::cleanup_stale_runtime_core_logs(
+                        &runtime_cleanup_root,
+                    );
+                });
+            }
             // The relaunch wait ran before logging existed: log what it did now.
             #[cfg(target_os = "windows")]
             crate::elevation::log_forced_replacement();
@@ -3148,7 +3161,9 @@ pub fn run() {
             // but the initial window bypasses that path.
             #[cfg(target_os = "windows")]
             {
+                windows_window_guard::install_session_shutdown_watcher(app.handle());
                 if let Some(window) = app.get_webview_window("main") {
+                    windows_window_guard::install_main_window_guard(&window);
                     if let Err(e) = webview_recovery::arm_crash_recovery(&window) {
                         emit_error!(
                             System,
@@ -3216,6 +3231,11 @@ pub fn run() {
                         // after this kill.
                         let _user_stop = core_manager::core::core_process::note_user_stop();
                         let app = window.app_handle();
+                        if let Some(coordinator) =
+                            app.try_state::<network_coordinator::NetworkCoordinatorHandle>()
+                        {
+                            coordinator.shutdown();
+                        }
                         core_manager::core::core_process::kill_cores_on_exit(app);
                         let _ = clear_sys_proxy(app);
                         app.cleanup_before_exit();
@@ -3684,11 +3704,16 @@ pub fn run() {
                 }
             }
             tauri::RunEvent::Exit => {
-                // Signal scheduler to shutdown gracefully
+                // Signal scheduler and network coordinator to shutdown gracefully
                 if let Some(scheduler_state) = handle
                     .try_state::<Arc<core_manager::core::subscription_scheduler::SchedulerState>>()
                 {
                     scheduler_state.shutdown();
+                }
+                if let Some(coordinator) =
+                    handle.try_state::<network_coordinator::NetworkCoordinatorHandle>()
+                {
+                    coordinator.shutdown();
                 }
                 // Quitting is a stop the user asked for, however the quit came
                 // (the tray and the window close count their own as well): a
@@ -3820,21 +3845,23 @@ async fn handle_system_resume(app: &tauri::AppHandle) {
     // Use try_notify (non-blocking) so a full channel cannot delay the
     // subsequent resume health check.
     if let Some(coordinator) = app.try_state::<network_coordinator::NetworkCoordinatorHandle>() {
-        if coordinator
-            .try_notify(network_coordinator::NetworkChangeReason::Resume)
-            .is_err()
-        {
-            // Channel full — the Resume event was dropped. Invalidate
-            // applied_state and reset retry counters locally so the next
-            // polling tick forces reconciliation, matching the coordinator's
-            // Resume handling.
-            coordinator.invalidate_applied_state();
-            coordinator.reset_retry_counters();
-            emit_warn!(
-                System,
-                SYS_NETWORK_COORDINATOR_ERROR,
-                "Coordinator channel full — Resume event dropped, applied_state invalidated"
-            );
+        if !coordinator.is_shutdown() {
+            if let Err(err) =
+                coordinator.try_notify(network_coordinator::NetworkChangeReason::Resume)
+            {
+                if !coordinator.is_shutdown() {
+                    // Channel full or unexpectedly closed — the Resume event was dropped.
+                    // Invalidate applied_state and reset retry counters locally so the next
+                    // polling tick forces reconciliation, matching Resume handling.
+                    coordinator.invalidate_applied_state();
+                    coordinator.reset_retry_counters();
+                    emit_warn!(
+                        System,
+                        SYS_NETWORK_COORDINATOR_ERROR,
+                        "Coordinator try_notify failed ({err}) — Resume event dropped, applied_state invalidated"
+                    );
+                }
+            }
         }
     }
 
