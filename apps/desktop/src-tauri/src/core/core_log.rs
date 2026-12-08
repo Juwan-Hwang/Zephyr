@@ -13,8 +13,9 @@ fn read_log_file(
 ) -> Result<ReadLogResult, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Failed to open log file: {e}"))?;
 
-    let metadata =
-        std::fs::metadata(path).map_err(|e| format!("Failed to read log metadata: {e}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("Failed to read log metadata: {e}"))?;
     let file_size = metadata.len();
 
     // Detect log rotation: if the requested offset exceeds the current file size,
@@ -69,7 +70,7 @@ fn read_log_file(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use std::io::Write as _;
@@ -162,6 +163,192 @@ mod tests {
         assert_eq!(result.lines.len(), 2000);
         assert!(result.has_more);
     }
+
+    #[test]
+    fn test_open_log_file_for_append_allows_concurrent_reads_and_blocks_windows_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zephyr-mihomo-test.log");
+
+        let mut writer = super::super::core_process::open_log_file_for_append(&path).unwrap();
+        writeln!(writer, "level=info msg=\"core started\"").unwrap();
+        writer.flush().unwrap();
+
+        // Concurrent reader must succeed while the writer holds the append handle.
+        let read_res = read_log_file(&path, 0, 100).unwrap();
+        assert_eq!(read_res.lines.len(), 1);
+        assert!(read_res.lines[0].contains("core started"));
+
+        // On Windows, omitting FILE_SHARE_DELETE prevents Storage Sense / external
+        // cleaners from unlinking the active core log while mihomo is writing.
+        #[cfg(target_os = "windows")]
+        {
+            assert!(
+                std::fs::remove_file(&path).is_err(),
+                "active Windows core log handle must block external deletion"
+            );
+        }
+
+        drop(writer);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    fn find_dead_pid() -> u32 {
+        use super::super::core_process::is_pid_alive;
+        // Start from a high PID well above typical OS process tables and verify
+        // it is not alive so the test is deterministic across environments.
+        let mut candidate = 2_000_000_000u32;
+        while is_pid_alive(candidate) {
+            candidate = candidate.saturating_sub(1);
+        }
+        candidate
+    }
+
+    #[test]
+    fn test_ephemeral_core_log_uses_runtime_dir_and_cleans_stale_sessions() {
+        use super::super::core_process::{
+            cleanup_stale_runtime_core_logs, open_core_log_for_start_with_mode,
+            parse_runtime_log_pid, runtime_core_logs_dir,
+        };
+
+        assert_eq!(
+            parse_runtime_log_pid("zephyr-mihomo-12345-1700000-0-run.log"),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_runtime_log_pid("zephyr-mihomo-12345-1700000-retry.log"),
+            Some(12345)
+        );
+        assert_eq!(parse_runtime_log_pid("2026-12-08.log"), None);
+        assert_eq!(parse_runtime_log_pid("zephyr-mihomo-abc-1-run.log"), None);
+        assert_eq!(parse_runtime_log_pid("zephyr-mihomo-12345-notes.log"), None);
+        assert_eq!(
+            parse_runtime_log_pid("zephyr-mihomo-12345-1700000-other.log"),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = runtime_core_logs_dir(dir.path());
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        let dead_pid = find_dead_pid();
+        let stale = runtime_dir.join(format!("zephyr-mihomo-{dead_pid}-1000-0-run.log"));
+        let current = runtime_dir.join(format!(
+            "zephyr-mihomo-{}-2000-0-run.log",
+            std::process::id()
+        ));
+        let unrelated = runtime_dir.join("notes.txt");
+        std::fs::write(&stale, "old").unwrap();
+        std::fs::write(&current, "live").unwrap();
+        std::fs::write(&unrelated, "keep").unwrap();
+
+        cleanup_stale_runtime_core_logs(dir.path());
+
+        assert!(!stale.exists(), "stale session log should be removed");
+        assert!(
+            current.exists(),
+            "live process runtime log must not be deleted by startup cleanup"
+        );
+        assert!(unrelated.exists(), "unrelated files must not be touched");
+
+        // Verify ephemeral start log opens inside canonical logs/core/runtime (not %TEMP%).
+        let (file, generated) =
+            open_core_log_for_start_with_mode(dir.path(), "run", false).expect("log must open");
+        let canon_runtime = std::fs::canonicalize(&runtime_dir).unwrap();
+        assert_eq!(generated.parent(), Some(canon_runtime.as_path()));
+        drop(file);
+
+        // If `logs/core/runtime` cannot be created/opened (e.g. a regular file blocks the
+        // directory path), opening must fall back to the OS temp directory and return the
+        // actual opened file path.
+        let blocked_dir = tempfile::tempdir().unwrap();
+        let logs_core = blocked_dir.path().join("logs").join("core");
+        std::fs::create_dir_all(&logs_core).unwrap();
+        std::fs::write(logs_core.join("runtime"), "blocker").unwrap();
+
+        let (fallback_file, fallback_path) =
+            open_core_log_for_start_with_mode(blocked_dir.path(), "run", false)
+                .expect("fallback to temp dir must open a valid log handle");
+        assert_eq!(fallback_path.parent(), Some(std::env::temp_dir().as_path()));
+        drop(fallback_file);
+        let _ = std::fs::remove_file(&fallback_path);
+    }
+
+    #[test]
+    fn test_redirected_runtime_dir_is_not_written_or_cleaned() {
+        use super::super::core_process::{
+            cleanup_stale_runtime_core_logs, open_core_log_for_start_with_mode,
+        };
+
+        let app_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let logs_core = app_dir.path().join("logs").join("core");
+        std::fs::create_dir_all(&logs_core).unwrap();
+        let redirected = logs_core.join("runtime");
+
+        let dead_pid = find_dead_pid();
+        let outside_file = outside_dir
+            .path()
+            .join(format!("zephyr-mihomo-{dead_pid}-1000-0-run.log"));
+        std::fs::write(&outside_file, "outside").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside_dir.path(), &redirected).unwrap();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&redirected)
+                .arg(outside_dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J must succeed");
+        }
+
+        // Startup cleanup must NOT delete files through the redirected directory.
+        cleanup_stale_runtime_core_logs(app_dir.path());
+        assert!(
+            outside_file.exists(),
+            "cleanup must not delete files inside a redirected runtime directory"
+        );
+
+        // Opening an ephemeral log must reject the redirected directory and fall back to temp dir.
+        let (file, opened_path) = open_core_log_for_start_with_mode(app_dir.path(), "run", false)
+            .expect("fallback log must open");
+        assert_eq!(opened_path.parent(), Some(std::env::temp_dir().as_path()));
+        drop(file);
+        let _ = std::fs::remove_file(&opened_path);
+    }
+
+    #[test]
+    fn test_resolve_core_log_path_distinguishes_idle_from_open_failure() {
+        assert_eq!(
+            resolve_core_log_path_for_read(Some("/tmp/core.log"), true),
+            Ok("/tmp/core.log")
+        );
+        let idle_err = resolve_core_log_path_for_read(None, false).unwrap_err();
+        assert!(
+            idle_err.contains("core not started"),
+            "idle core should report benign not-started error: {idle_err}"
+        );
+        let running_err = resolve_core_log_path_for_read(None, true).unwrap_err();
+        assert!(
+            !running_err.contains("core not started") && !running_err.contains("No log file"),
+            "running core without log handle must surface a real open failure: {running_err}"
+        );
+    }
+}
+
+const fn resolve_core_log_path_for_read(
+    last_log_path: Option<&str>,
+    core_started: bool,
+) -> Result<&str, &'static str> {
+    match last_log_path {
+        Some(path) => Ok(path),
+        None if core_started => Err("Core is running, but the core log file could not be opened"),
+        None => Err("No log file available (core not started)"),
+    }
 }
 
 #[tauri::command]
@@ -172,10 +359,10 @@ pub fn read_core_log(
     limit: Option<usize>,
 ) -> Result<ReadLogResult, String> {
     let lock = state.0.lock().map_err(|e| e.to_string())?;
-    let log_path = lock
-        .last_log_path()
-        .ok_or("No log file available (core not started)")?;
-    let log_path_owned = log_path.to_owned();
+    let log_path_owned =
+        resolve_core_log_path_for_read(lock.last_log_path(), lock.started_at().is_some())
+            .map(str::to_owned)
+            .map_err(str::to_owned)?;
     drop(lock);
 
     read_log_file(
