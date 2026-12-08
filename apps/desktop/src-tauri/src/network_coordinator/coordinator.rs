@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager as _};
 use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 /// Maximum time to wait for a Prism apply (compile + HTTP PUT /configs) before giving up.
@@ -118,7 +119,8 @@ use super::types::{CoordinatorMetrics, CoreApplyResult, NetworkChangeReason, Net
 
 /// Shared coordinator state passed to the actor loop and helper functions.
 /// Bundles the Arc handles to avoid exceeding clippy's argument count limit.
-struct CoordinatorShared {
+#[derive(Clone)]
+pub(super) struct CoordinatorShared {
     observed_state: Arc<Mutex<NetworkState>>,
     applied_state: Arc<Mutex<Option<NetworkState>>>,
     is_applying: Arc<AtomicBool>,
@@ -128,6 +130,20 @@ struct CoordinatorShared {
     /// Whether the coordinator has completed at least one network detection.
     has_detected: Arc<AtomicBool>,
     metrics: Arc<Mutex<CoordinatorMetrics>>,
+    /// Set during application or OS shutdown to halt polling, native events,
+    /// and pending rule reconciliations immediately.
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+}
+
+#[cfg(test)]
+impl CoordinatorShared {
+    pub(super) fn metrics_events_received(&self) -> u32 {
+        self.metrics
+            .lock()
+            .map(|m| u32::try_from(m.events_received).unwrap_or(u32::MAX))
+            .unwrap_or(0)
+    }
 }
 
 /// Handle to the active `NetworkCoordinator`.
@@ -140,17 +156,24 @@ pub struct NetworkCoordinatorHandle {
     consecutive_deferred: Arc<AtomicU32>,
     has_detected: Arc<AtomicBool>,
     metrics: Arc<Mutex<CoordinatorMetrics>>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+    #[cfg(target_os = "windows")]
+    windows_shutdown_signal: super::platform::windows::WindowsShutdownSignal,
 }
 
 impl NetworkCoordinatorHandle {
     /// Send a notification trigger to the coordinator.
     ///
-    /// Returns `Err` if the coordinator actor has terminated (channel closed).
+    /// Returns `Err` if the coordinator is shutting down or has terminated.
     /// Callers should handle this to avoid silently dropping events.
     pub async fn notify(
         &self,
         reason: NetworkChangeReason,
     ) -> Result<(), tokio::sync::mpsc::error::SendError<NetworkChangeReason>> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(tokio::sync::mpsc::error::SendError(reason));
+        }
         self.event_tx.send(reason).await
     }
 
@@ -158,17 +181,20 @@ impl NetworkCoordinatorHandle {
     /// Use this from latency-sensitive paths (e.g. system resume) where
     /// blocking on a full channel would delay subsequent health checks.
     ///
-    /// Returns `Err` if the channel is closed or full.
+    /// Returns `Err` if the coordinator is shutting down, closed, or full.
     pub fn try_notify(
         &self,
         reason: NetworkChangeReason,
     ) -> Result<(), tokio::sync::mpsc::error::TrySendError<NetworkChangeReason>> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(tokio::sync::mpsc::error::TrySendError::Closed(reason));
+        }
         self.event_tx.try_send(reason)
     }
 
     /// Synchronously send a notification trigger (for non-async contexts).
     ///
-    /// Returns `Err` if the coordinator actor has terminated (channel closed).
+    /// Returns `Err` if the coordinator is shutting down or has terminated.
     ///
     /// # Panics
     ///
@@ -179,6 +205,9 @@ impl NetworkCoordinatorHandle {
         &self,
         reason: NetworkChangeReason,
     ) -> Result<(), tokio::sync::mpsc::error::SendError<NetworkChangeReason>> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(tokio::sync::mpsc::error::SendError(reason));
+        }
         self.event_tx.blocking_send(reason)
     }
 
@@ -240,6 +269,75 @@ impl NetworkCoordinatorHandle {
             *g = Some(state);
         }
     }
+
+    /// Signal the coordinator actor and native listener to stop all background
+    /// network detection and rule reconciliation (e.g. on app exit or OS shutdown).
+    /// Idempotent and safe to call from any thread, including Win32 `WM_ENDSESSION`.
+    pub fn shutdown(&self) {
+        if !self.shutdown.swap(true, Ordering::SeqCst) {
+            self.shutdown_notify.notify_waiters();
+            #[cfg(target_os = "windows")]
+            self.windows_shutdown_signal.signal();
+        }
+    }
+
+    /// Returns `true` after [`Self::shutdown`] has been invoked.
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+}
+
+/// Construct a coordinated `(handle, event_rx, shared)` triple for unit tests
+/// that drive [`run_actor_loop_with`] directly without requiring a Tauri `AppHandle`.
+#[cfg(test)]
+pub(super) fn new_test_coordinator_parts(
+    capacity: usize,
+) -> (
+    NetworkCoordinatorHandle,
+    Receiver<NetworkChangeReason>,
+    CoordinatorShared,
+) {
+    let observed_state = Arc::new(Mutex::new(NetworkState::default()));
+    let applied_state = Arc::new(Mutex::new(None));
+    let metrics = Arc::new(Mutex::new(CoordinatorMetrics::default()));
+    let (event_tx, event_rx) = mpsc::channel::<NetworkChangeReason>(capacity);
+    let is_applying = Arc::new(AtomicBool::new(false));
+    let pending_rerun = Arc::new(AtomicBool::new(false));
+    let consecutive_failures = Arc::new(AtomicU32::new(0));
+    let consecutive_deferred = Arc::new(AtomicU32::new(0));
+    let has_detected = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_notify = Arc::new(Notify::new());
+    #[cfg(target_os = "windows")]
+    let windows_shutdown_signal = super::platform::windows::WindowsShutdownSignal::new();
+
+    let handle = NetworkCoordinatorHandle {
+        event_tx,
+        observed_state: Arc::clone(&observed_state),
+        applied_state: Arc::clone(&applied_state),
+        consecutive_failures: Arc::clone(&consecutive_failures),
+        consecutive_deferred: Arc::clone(&consecutive_deferred),
+        has_detected: Arc::clone(&has_detected),
+        metrics: Arc::clone(&metrics),
+        shutdown: Arc::clone(&shutdown),
+        shutdown_notify: Arc::clone(&shutdown_notify),
+        #[cfg(target_os = "windows")]
+        windows_shutdown_signal,
+    };
+    let shared = CoordinatorShared {
+        observed_state,
+        applied_state,
+        is_applying,
+        pending_rerun,
+        consecutive_failures,
+        consecutive_deferred,
+        has_detected,
+        metrics,
+        shutdown,
+        shutdown_notify,
+    };
+    (handle, event_rx, shared)
 }
 
 /// Start the `NetworkChangeCoordinator` background actor.
@@ -264,6 +362,10 @@ pub fn start_coordinator(app: &AppHandle) -> NetworkCoordinatorHandle {
     let consecutive_failures = Arc::new(AtomicU32::new(0));
     let consecutive_deferred = Arc::new(AtomicU32::new(0));
     let has_detected = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_notify = Arc::new(Notify::new());
+    #[cfg(target_os = "windows")]
+    let windows_shutdown_signal = super::platform::windows::WindowsShutdownSignal::new();
 
     let handle = NetworkCoordinatorHandle {
         event_tx: event_tx.clone(),
@@ -273,6 +375,10 @@ pub fn start_coordinator(app: &AppHandle) -> NetworkCoordinatorHandle {
         consecutive_deferred: Arc::clone(&consecutive_deferred),
         has_detected: Arc::clone(&has_detected),
         metrics: Arc::clone(&metrics),
+        shutdown: Arc::clone(&shutdown),
+        shutdown_notify: Arc::clone(&shutdown_notify),
+        #[cfg(target_os = "windows")]
+        windows_shutdown_signal: windows_shutdown_signal.clone(),
     };
 
     // Spawn the coordinator actor in Tauri's async runtime
@@ -286,6 +392,8 @@ pub fn start_coordinator(app: &AppHandle) -> NetworkCoordinatorHandle {
         consecutive_deferred: Arc::clone(&consecutive_deferred),
         has_detected: Arc::clone(&has_detected),
         metrics: Arc::clone(&metrics),
+        shutdown: Arc::clone(&shutdown),
+        shutdown_notify: Arc::clone(&shutdown_notify),
     };
 
     tauri::async_runtime::spawn(async move {
@@ -293,7 +401,12 @@ pub fn start_coordinator(app: &AppHandle) -> NetworkCoordinatorHandle {
     });
 
     // Start native OS event listener
-    super::platform::start_native_listener(event_tx);
+    super::platform::start_native_listener(
+        event_tx,
+        shutdown,
+        #[cfg(target_os = "windows")]
+        windows_shutdown_signal,
+    );
 
     handle
 }
@@ -301,184 +414,281 @@ pub fn start_coordinator(app: &AppHandle) -> NetworkCoordinatorHandle {
 /// Main async actor loop for network event aggregation and debounce.
 async fn coordinator_actor_loop(
     app: AppHandle,
-    mut event_rx: Receiver<NetworkChangeReason>,
+    event_rx: Receiver<NetworkChangeReason>,
     shared: CoordinatorShared,
 ) {
-    let mut debounce_deadline: Option<Instant> = None;
-    let mut debounce_anchor: Option<Instant> = None;
-    let mut last_reason: Option<NetworkChangeReason> = None;
-    let mut last_deferred_deadline: Option<Instant> = None;
-    let mut external_wait_started: Option<Instant> = None;
-    // 5-second polling interval for robust fallback without excessive CPU overhead
-    let mut polling_interval = tokio::time::interval(Duration::from_secs(5));
-    polling_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    run_actor_loop_with(
+        event_rx,
+        shared,
+        Duration::from_secs(5),
+        external_apply_pending,
+        || async { detect_via_spawn_blocking(detect_network_state).await },
+        move |shared_clone, reason, waited_since| {
+            let app_ref = app.clone();
+            async move {
+                handle_stable_network_check(&app_ref, &shared_clone, reason, waited_since).await
+            }
+        },
+    )
+    .await;
+}
 
-    loop {
+enum ActorSelectStep {
+    Shutdown,
+    Inbound(Option<NetworkChangeReason>),
+    PollTick,
+    DebounceExpired,
+}
+
+#[derive(Default)]
+struct ActorLoopState {
+    debounce_deadline: Option<Instant>,
+    debounce_anchor: Option<Instant>,
+    last_reason: Option<NetworkChangeReason>,
+    last_deferred_deadline: Option<Instant>,
+    external_wait_started: Option<Instant>,
+}
+
+/// Await `fut` unless coordinator shutdown fires first, returning `None` on shutdown.
+async fn await_or_shutdown<F, T>(shared: &CoordinatorShared, fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if shared.shutdown.load(Ordering::Acquire) {
+        return None;
+    }
+    let shutdown_notified = shared.shutdown_notify.notified();
+    tokio::pin!(shutdown_notified);
+    shutdown_notified.as_mut().enable();
+    if shared.shutdown.load(Ordering::Acquire) {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = &mut shutdown_notified => None,
+        out = fut => Some(out),
+    }
+}
+
+async fn select_next_actor_step(
+    shared: &CoordinatorShared,
+    event_rx: &mut Receiver<NetworkChangeReason>,
+    polling_interval: &mut tokio::time::Interval,
+    debounce_deadline: Option<Instant>,
+) -> ActorSelectStep {
+    if shared.shutdown.load(Ordering::Acquire) {
+        return ActorSelectStep::Shutdown;
+    }
+    // Deterministically service an already-expired debounce deadline before
+    // draining more events so a backlogged `event_rx` can never starve
+    // reconciliation or defeat `MAX_DEBOUNCE_WAIT`.
+    if debounce_deadline.is_some_and(|d| Instant::now() >= d) {
+        return ActorSelectStep::DebounceExpired;
+    }
+
+    // Outer `await_or_shutdown` prioritizes shutdown; inner select stays fair
+    // across inbound events, periodic polling, and debounce expiration.
+    let work = async {
         tokio::select! {
-            // 1. Inbound event from OS listener, resume, online, or manual trigger.
-            //    None means all Senders have been dropped — terminate gracefully.
-            recv_result = event_rx.recv() => {
-                if let Some(reason) = recv_result {
-                    if let Ok(mut m) = shared.metrics.lock() {
-                        m.events_received += 1;
-                    }
-
-                    let debounce_ms = match &reason {
-                        NetworkChangeReason::Resume => {
-                            // Force reconciliation after sleep — even if the
-                            // network snapshot is unchanged, the core may have
-                            // restarted and Prism rules need re-application.
-                            if let Ok(mut guard) = shared.applied_state.lock() {
-                                *guard = None;
-                            }
-                            2500 // Longer window for Wi-Fi reconnect on system wake
-                        }
-                        NetworkChangeReason::NativeEvent(_)
-                        | NetworkChangeReason::Polling
-                        | NetworkChangeReason::OnlineEvent
-                        | NetworkChangeReason::Manual => 2000,
-                    };
-
-                    emit_info!(
-                        System,
-                        SYS_NETWORK_STATE_CHANGED,
-                        "[NetworkCoordinator] Network event received: {reason}. Resetting debounce timer ({debounce_ms}ms)."
-                    );
-
-                    // Invalidate SSID cache so upcoming check gets fresh hardware status
-                    invalidate_ssid_cache();
-                    // Manual trigger (e.g. after core restart) resets failure/deferred
-                    // counters because the context has changed (new process). Other
-                    // events do NOT reset — if apply is persistently failing, the
-                    // MAX_CONSECUTIVE_FAILURES cap must still engage to back off.
-                    if reason == NetworkChangeReason::Manual {
-                        shared.consecutive_failures.store(0, Ordering::SeqCst);
-                        shared.consecutive_deferred.store(0, Ordering::SeqCst);
-                        last_deferred_deadline = None;
-                        // Clear applied_state so the coordinator re-applies rules
-                        // even if the network hasn't changed.
-                        if let Ok(mut g) = shared.applied_state.lock() {
-                            *g = None;
-                        }
-                    }
-                    last_reason = Some(reason);
-                    let now = Instant::now();
-                    let anchor = *debounce_anchor.get_or_insert(now);
-                    let ceiling = anchor + MAX_DEBOUNCE_WAIT;
-                    debounce_deadline =
-                        Some((now + Duration::from_millis(debounce_ms)).min(ceiling));
-                } else {
-                    emit_info!(
-                        System,
-                        SYS_NETWORK_STATE_CHANGED,
-                        "[NetworkCoordinator] Event channel closed. Shutting down coordinator actor."
-                    );
-                    break;
-                }
-            }
-
-            // 2. Periodic polling fallback check (5s)
-            _ = polling_interval.tick() => {
-                // Offload blocking detection to the blocking pool to avoid
-                // stalling the async actor thread with subprocess calls.
-                // If the task panics, skip this tick rather than fabricating
-                // a "disconnected" state that would trigger false transitions.
-                let Some(sampled) = detect_via_spawn_blocking(detect_network_state).await
-                else {
-                    continue;
-                };
-                let last_observed = shared.observed_state
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                let last_applied = shared.applied_state
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone());
-
-                // Two distinct triggers:
-                //   a) `state_changed` — the network genuinely changed (sampled != observed).
-                //      This must ALWAYS trigger reconciliation, even if the failure cap
-                //      was reached, because it is a new transition, not a retry.
-                //   b) `needs_retry` — the state is the same but hasn't been applied yet.
-                //      Suppress after too many consecutive failures to avoid unbounded
-                //      recompile loops; an explicit event will reset the counter.
-                let state_changed = sampled != last_observed;
-                let needs_retry = needs_reconciliation(&last_applied, &sampled);
-                let failures = shared.consecutive_failures.load(Ordering::SeqCst);
-                let deferred = shared.consecutive_deferred.load(Ordering::SeqCst);
-
-                // For deferred (core not running): apply exponential backoff to avoid
-                // churning detect→debounce→spawn→log every cycle while the core is stopped.
-                // 2^deferred seconds, capped at 60s. Real state changes are ALWAYS exempt
-                // — a genuine network transition must not be delayed by up to 60 seconds.
-                let deferred_backoff = Duration::from_secs(
-                    1u64
-                        .checked_shl(deferred)
-                        .unwrap_or(64)
-                        .min(60),
-                );
-                let deferred_eligible = state_changed
-                    || deferred == 0
-                    || last_deferred_deadline
-                        .map(|d| Instant::now() >= d)
-                        .unwrap_or(true);
-
-                // state_changed bypasses BOTH the failure cap AND the deferred backoff.
-                let should_trigger = (state_changed || (needs_retry && failures < MAX_CONSECUTIVE_FAILURES))
-                    && deferred_eligible
-                    && debounce_deadline.is_none();
-
-                if should_trigger {
-                    // If this is a retry driven by deferral, set the next deferred deadline.
-                    if deferred > 0 && !state_changed {
-                        last_deferred_deadline =
-                            Some(Instant::now() + deferred_backoff);
-                    }
-                    let reason = NetworkChangeReason::Polling;
-                    emit_info!(
-                        System,
-                        SYS_NETWORK_STATE_CHANGED,
-                        "[NetworkCoordinator] State discrepancy or unaligned applied state detected via polling (sampled: {}, observed: {}, applied: {:?}). Starting debounce (1.5s).",
-                        sampled.masked(),
-                        last_observed.masked(),
-                        last_applied.as_ref().map(NetworkState::masked)
-                    );
-                    invalidate_ssid_cache();
-                    last_reason = Some(reason);
-                    let now = Instant::now();
-                    debounce_anchor.get_or_insert(now);
-                    debounce_deadline = Some(now + Duration::from_millis(1500));
-                }
-            }
-
-            // 3. Debounce timer expired — network is now considered stable
-            _ = async {
+            recv_result = event_rx.recv() => ActorSelectStep::Inbound(recv_result),
+            _ = polling_interval.tick() => ActorSelectStep::PollTick,
+            () = async {
                 match debounce_deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
                     None => std::future::pending().await,
                 }
-            }, if debounce_deadline.is_some() => {
-                // A page rebuild after a core start reloads these rules
-                // itself: wait for it, then re-check (usually a no-op).
-                let waited_since = *external_wait_started.get_or_insert_with(Instant::now);
-                if should_wait_for_external_apply(external_apply_pending(), waited_since.elapsed()) {
-                    debounce_deadline = Some(Instant::now() + EXTERNAL_APPLY_POLL);
+            }, if debounce_deadline.is_some() => ActorSelectStep::DebounceExpired,
+        }
+    };
+
+    await_or_shutdown(shared, work)
+        .await
+        .unwrap_or(ActorSelectStep::Shutdown)
+}
+
+fn handle_inbound_event(
+    shared: &CoordinatorShared,
+    state: &mut ActorLoopState,
+    reason: NetworkChangeReason,
+) {
+    if let Ok(mut m) = shared.metrics.lock() {
+        m.events_received += 1;
+    }
+
+    let debounce_ms = match &reason {
+        NetworkChangeReason::Resume => {
+            // Force reconciliation after sleep — even if the network snapshot
+            // is unchanged, the core may have restarted and Prism rules need re-application.
+            if let Ok(mut guard) = shared.applied_state.lock() {
+                *guard = None;
+            }
+            2500 // Longer window for Wi-Fi reconnect on system wake
+        }
+        NetworkChangeReason::NativeEvent(_)
+        | NetworkChangeReason::Polling
+        | NetworkChangeReason::OnlineEvent
+        | NetworkChangeReason::Manual => 2000,
+    };
+
+    emit_info!(
+        System,
+        SYS_NETWORK_STATE_CHANGED,
+        "[NetworkCoordinator] Network event received: {reason}. Resetting debounce timer ({debounce_ms}ms)."
+    );
+
+    // Invalidate SSID cache so upcoming check gets fresh hardware status.
+    invalidate_ssid_cache();
+    // Manual trigger (e.g. after core restart) resets failure/deferred counters
+    // because the context has changed (new process). Other events do NOT reset.
+    if reason == NetworkChangeReason::Manual {
+        shared.consecutive_failures.store(0, Ordering::SeqCst);
+        shared.consecutive_deferred.store(0, Ordering::SeqCst);
+        state.last_deferred_deadline = None;
+        if let Ok(mut g) = shared.applied_state.lock() {
+            *g = None;
+        }
+    }
+    state.last_reason = Some(reason);
+    let now = Instant::now();
+    let anchor = *state.debounce_anchor.get_or_insert(now);
+    let ceiling = anchor + MAX_DEBOUNCE_WAIT;
+    state.debounce_deadline = Some((now + Duration::from_millis(debounce_ms)).min(ceiling));
+}
+
+fn handle_poll_sample(
+    shared: &CoordinatorShared,
+    state: &mut ActorLoopState,
+    sampled: &NetworkState,
+) {
+    let last_observed = shared
+        .observed_state
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let last_applied = shared.applied_state.lock().ok().and_then(|g| g.clone());
+
+    let state_changed = *sampled != last_observed;
+    let needs_retry = needs_reconciliation(&last_applied, sampled);
+    let failures = shared.consecutive_failures.load(Ordering::SeqCst);
+    let deferred = shared.consecutive_deferred.load(Ordering::SeqCst);
+
+    let deferred_backoff = Duration::from_secs(1u64.checked_shl(deferred).unwrap_or(64).min(60));
+    let deferred_eligible = state_changed
+        || deferred == 0
+        || state
+            .last_deferred_deadline
+            .is_none_or(|d| Instant::now() >= d);
+
+    let should_trigger = (state_changed || (needs_retry && failures < MAX_CONSECUTIVE_FAILURES))
+        && deferred_eligible
+        && state.debounce_deadline.is_none();
+
+    if !should_trigger {
+        return;
+    }
+
+    if deferred > 0 && !state_changed {
+        state.last_deferred_deadline = Some(Instant::now() + deferred_backoff);
+    }
+    emit_info!(
+        System,
+        SYS_NETWORK_STATE_CHANGED,
+        "[NetworkCoordinator] State discrepancy or unaligned applied state detected via polling (sampled: {}, observed: {}, applied: {:?}). Starting debounce (1.5s).",
+        sampled.masked(),
+        last_observed.masked(),
+        last_applied.as_ref().map(NetworkState::masked)
+    );
+    invalidate_ssid_cache();
+    state.last_reason = Some(NetworkChangeReason::Polling);
+    let now = Instant::now();
+    state.debounce_anchor.get_or_insert(now);
+    state.debounce_deadline = Some(now + Duration::from_millis(1500));
+}
+
+/// Core actor event/debounce/polling loop parameterized over `external_pending_fn`,
+/// `detect_fn`, and `on_stable_fn` so production shutdown, fairness, and
+/// debounce-ceiling behavior can be verified directly in unit tests without
+/// duplicating loop logic or depending on process-global state.
+pub(super) async fn run_actor_loop_with<FE, FD, FutD, FS, FutS>(
+    mut event_rx: Receiver<NetworkChangeReason>,
+    shared: CoordinatorShared,
+    poll_period: Duration,
+    mut external_pending_fn: FE,
+    mut detect_fn: FD,
+    mut on_stable_fn: FS,
+) where
+    FE: FnMut() -> bool,
+    FD: FnMut() -> FutD,
+    FutD: std::future::Future<Output = Option<NetworkState>>,
+    FS: FnMut(CoordinatorShared, NetworkChangeReason, Instant) -> FutS,
+    FutS: std::future::Future<Output = Option<NetworkChangeReason>>,
+{
+    let mut state = ActorLoopState::default();
+    let mut polling_interval = tokio::time::interval(poll_period);
+    polling_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        match select_next_actor_step(
+            &shared,
+            &mut event_rx,
+            &mut polling_interval,
+            state.debounce_deadline,
+        )
+        .await
+        {
+            ActorSelectStep::Shutdown => {
+                emit_info!(
+                    System,
+                    SYS_NETWORK_STATE_CHANGED,
+                    "[NetworkCoordinator] Shutdown requested. Stopping coordinator actor."
+                );
+                break;
+            }
+            ActorSelectStep::Inbound(Some(reason)) => {
+                handle_inbound_event(&shared, &mut state, reason);
+            }
+            ActorSelectStep::Inbound(None) => {
+                emit_info!(
+                    System,
+                    SYS_NETWORK_STATE_CHANGED,
+                    "[NetworkCoordinator] Event channel closed. Shutting down coordinator actor."
+                );
+                break;
+            }
+            ActorSelectStep::PollTick => {
+                let Some(maybe_sampled) = await_or_shutdown(&shared, detect_fn()).await else {
+                    break;
+                };
+                if let Some(sampled) = maybe_sampled {
+                    handle_poll_sample(&shared, &mut state, &sampled);
+                }
+            }
+            ActorSelectStep::DebounceExpired => {
+                let waited_since = *state.external_wait_started.get_or_insert_with(Instant::now);
+                if should_wait_for_external_apply(external_pending_fn(), waited_since.elapsed()) {
+                    state.debounce_deadline = Some(Instant::now() + EXTERNAL_APPLY_POLL);
                     continue;
                 }
-                debounce_deadline = None;
-                debounce_anchor = None;
+                state.debounce_deadline = None;
+                state.debounce_anchor = None;
                 if let Ok(mut m) = shared.metrics.lock() {
                     m.debounce_expirations += 1;
                 }
-                let reason = last_reason.take().unwrap_or(NetworkChangeReason::Polling);
-                if let Some(deferred) =
-                    handle_stable_network_check(&app, &shared, reason, waited_since).await
-                {
-                    last_reason = Some(deferred);
-                    debounce_deadline = Some(Instant::now() + EXTERNAL_APPLY_POLL);
+                let reason = state
+                    .last_reason
+                    .take()
+                    .unwrap_or(NetworkChangeReason::Polling);
+                let Some(deferred) =
+                    await_or_shutdown(&shared, on_stable_fn(shared.clone(), reason, waited_since))
+                        .await
+                else {
+                    break;
+                };
+                if let Some(deferred_reason) = deferred {
+                    state.last_reason = Some(deferred_reason);
+                    state.debounce_deadline = Some(Instant::now() + EXTERNAL_APPLY_POLL);
                 } else {
-                    external_wait_started = None;
+                    state.external_wait_started = None;
                 }
             }
         }
@@ -538,11 +748,17 @@ async fn handle_stable_network_check(
     reason: NetworkChangeReason,
     waited_since: Instant,
 ) -> Option<NetworkChangeReason> {
+    if shared.shutdown.load(Ordering::Acquire) {
+        return None;
+    }
     let fresh_state =
         match detect_via_spawn_blocking(super::detector::detect_network_state_uncached).await {
             Some(s) => s,
             None => return None,
         };
+    if shared.shutdown.load(Ordering::Acquire) {
+        return None;
+    }
 
     // Mark that the coordinator has completed at least one detection,
     // so `get_network_state` can trust the cached observed_state.
@@ -651,6 +867,9 @@ fn trigger_single_flight_apply(
     reason: NetworkChangeReason,
     target_state: NetworkState,
 ) {
+    if shared.shutdown.load(Ordering::Acquire) {
+        return;
+    }
     if shared
         .is_applying
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -691,16 +910,47 @@ fn trigger_single_flight_apply(
     let consecutive_failures_clone = Arc::clone(&shared.consecutive_failures);
     let consecutive_deferred_clone = Arc::clone(&shared.consecutive_deferred);
     let metrics_clone = Arc::clone(&shared.metrics);
+    let shutdown_clone = Arc::clone(&shared.shutdown);
+    let shutdown_notify_clone = Arc::clone(&shared.shutdown_notify);
 
     let worker_handle = tauri::async_runtime::spawn(async move {
         let mut current_reason = reason;
         let mut active_target = target_state;
         loop {
+            if shutdown_clone.load(Ordering::Acquire) {
+                is_applying_clone.store(false, Ordering::SeqCst);
+                return;
+            }
             if let Ok(mut m) = metrics_clone.lock() {
                 m.apply_started += 1;
             }
 
-            let outcome = run_prism_apply_task(&app_clone, &current_reason, &active_target).await;
+            let shutdown_wait = shutdown_notify_clone.notified();
+            tokio::pin!(shutdown_wait);
+            shutdown_wait.as_mut().enable();
+            if shutdown_clone.load(Ordering::Acquire) {
+                is_applying_clone.store(false, Ordering::SeqCst);
+                return;
+            }
+
+            let outcome = tokio::select! {
+                biased;
+                () = &mut shutdown_wait => {
+                    is_applying_clone.store(false, Ordering::SeqCst);
+                    return;
+                }
+                res = run_prism_apply_task(
+                    &app_clone,
+                    &current_reason,
+                    &active_target,
+                    Arc::clone(&shutdown_clone),
+                ) => res,
+            };
+
+            if shutdown_clone.load(Ordering::Acquire) {
+                is_applying_clone.store(false, Ordering::SeqCst);
+                return;
+            }
 
             match outcome {
                 ApplyOutcome::Applied => {
@@ -735,6 +985,11 @@ fn trigger_single_flight_apply(
                 }
             }
 
+            if shutdown_clone.load(Ordering::Acquire) {
+                is_applying_clone.store(false, Ordering::SeqCst);
+                return;
+            }
+
             if pending_rerun_clone.swap(false, Ordering::SeqCst) {
                 // Re-sample latest ground-truth network state before rerun
                 let Some(latest) =
@@ -759,7 +1014,9 @@ fn trigger_single_flight_apply(
             // but the supervisor task below detects the panic via
             // `JoinHandle::await` returning `Err` and clears `is_applying`.
             is_applying_clone.store(false, Ordering::SeqCst);
-            if !pending_rerun_clone.swap(false, Ordering::SeqCst) {
+            if shutdown_clone.load(Ordering::Acquire)
+                || !pending_rerun_clone.swap(false, Ordering::SeqCst)
+            {
                 return;
             }
             // Re-acquire ownership; if another worker already took it, that
@@ -864,6 +1121,7 @@ async fn run_prism_apply_task(
     app: &AppHandle,
     reason: &NetworkChangeReason,
     target_state: &NetworkState,
+    shutdown: Arc<AtomicBool>,
 ) -> ApplyOutcome {
     // Check if Mihomo core is running.
     //
@@ -922,7 +1180,12 @@ async fn run_prism_apply_task(
         return ApplyOutcome::Failed;
     };
 
-    match tokio::time::timeout(APPLY_TIMEOUT, prism_state.apply_internal(None, true)).await {
+    match tokio::time::timeout(
+        APPLY_TIMEOUT,
+        prism_state.apply_internal_cancellable(None, true, Some(shutdown)),
+    )
+    .await
+    {
         Ok(Ok((outcome, _))) => {
             let apply_ok = verify_core_apply_success(&outcome);
 

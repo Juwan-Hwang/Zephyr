@@ -202,10 +202,35 @@ impl PrismState {
         ),
         String,
     > {
+        self.apply_internal_cancellable(options, restore_runtime_dns, None)
+            .await
+    }
+
+    /// Like [`Self::apply_internal`], optionally checking a cooperative `cancel`
+    /// flag after lock acquisition so shutdown aborts queued background applies
+    /// before compiling rules or sending a Mihomo reload request.
+    pub async fn apply_internal_cancellable(
+        &self,
+        options: Option<clash_prism_extension::ApplyOptions>,
+        restore_runtime_dns: bool,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<
+        (
+            crate::network_coordinator::CoreApplyResult,
+            serde_json::Value,
+        ),
+        String,
+    > {
         let opts = options.unwrap_or_default();
         let inner = Arc::clone(&self.inner);
         let app = self.app.clone();
         tokio::task::spawn_blocking(move || {
+            if cancel
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Err("Prism apply cancelled due to shutdown".to_owned());
+            }
             // RAII Scope Guard: Guarantees TLS is cleared before execution and on early exit/Drop
             let guard = host::HttpStatusGuard::enter();
 
@@ -222,9 +247,21 @@ impl PrismState {
             let run_config_guard = crate::prism::pipeline::RUN_CONFIG_LOCK
                 .lock()
                 .map_err(|e| format!("Run config lock poisoned: {e}"))?;
+            if cancel
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Err("Prism apply cancelled due to shutdown".to_owned());
+            }
             let runtime_epoch = crate::prism::pipeline::RuntimeWriteEpoch::enter();
 
             let mut lock = lock_critical(&inner, BackendModule::Prism, codes::PRISM_LOCK_FAILED)?;
+            if cancel
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Err("Prism apply cancelled due to shutdown".to_owned());
+            }
             let ext = lock
                 .extension
                 .as_ref()
