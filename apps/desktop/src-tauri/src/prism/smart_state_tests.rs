@@ -336,6 +336,116 @@ mod tests {
                 assert_eq!(history.latency_records.len(), 20);
             }
         }
+
+        #[tokio::test]
+        async fn all_failed_node_nan_stats_round_trip_through_json_without_wiping_history() {
+            let (temp_dir, config) = create_temp_config();
+            let state = SmartState::init(config)
+                .await
+                .expect("Failed to init state");
+
+            // One node with only failures (triggers p90_latency=NaN, latency_stddev=NaN,
+            // serialized by serde_json as `null`), plus a healthy sibling node.
+            for _ in 0..6 {
+                state
+                    .record("dead-node", 999_999.0, false)
+                    .expect("Record failed");
+            }
+            for i in 1..=6 {
+                state
+                    .record("healthy-node", f64::from(i) * 20.0, true)
+                    .expect("Record failed");
+            }
+
+            let data_path = temp_dir.path().join("smart_history.json");
+            for _ in 0..100 {
+                if data_path.exists() {
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+            }
+            assert!(data_path.exists(), "smart_history.json should be flushed");
+            let raw = std::fs::read_to_string(&data_path).expect("read smart_history.json");
+            assert!(
+                raw.contains("\"p90_latency\":null"),
+                "expected serde_json to emit null for NaN p90_latency"
+            );
+
+            // Copy the flushed snapshot into a fresh directory with no active writer
+            // so recovery tests pure snapshot deserialization without racing WAL rotation.
+            let reload_dir = TempDir::new().expect("Failed to create reload temp dir");
+            std::fs::copy(&data_path, reload_dir.path().join("smart_history.json"))
+                .expect("copy smart_history.json");
+
+            // Restart and recover: both nodes must survive, and NaN stats must remain NaN
+            // (not coerced to 0.0, which SmartScorer would misread as 0 ms excellent latency).
+            let reloaded = SmartState::init(SmartStateConfig::new(reload_dir.path()))
+                .await
+                .expect("Failed to recover smart_history.json with null NaN fields");
+
+            let dead = reloaded
+                .get_history("dead-node")
+                .expect("dead-node history must be recovered");
+            assert_eq!(dead.latency_records.len(), 6);
+            assert!((dead.success_rate - 0.0).abs() < f64::EPSILON);
+            assert!(dead.p90_latency.is_nan());
+            assert!(dead.latency_stddev.is_nan());
+            assert!(
+                clash_prism_smart::SmartScorer::new().score(&dead) < 0.01,
+                "all-failed node must still score ~0 after reload"
+            );
+
+            let healthy = reloaded
+                .get_history("healthy-node")
+                .expect("healthy-node history must not be wiped by sibling NaN fields");
+            assert_eq!(healthy.latency_records.len(), 6);
+            assert!(healthy.p90_latency.is_finite());
+            assert!(healthy.p90_latency > 0.0);
+        }
+
+        #[tokio::test]
+        async fn wal_replay_recovers_nan_latency_entries() {
+            let (temp_dir, config) = create_temp_config();
+            let wal_path = config.wal_path.clone();
+            let state = SmartState::init(config)
+                .await
+                .expect("Failed to init state");
+
+            // NaN latency is serialized as `null` in WAL.
+            state
+                .record("nan-node", f64::NAN, false)
+                .expect("Record failed");
+            state.record("ok-node", 42.0, true).expect("Record failed");
+
+            for _ in 0..100 {
+                let lines = std::fs::read_to_string(&wal_path)
+                    .map(|s| s.matches('\n').count())
+                    .unwrap_or(0);
+                if lines >= 2 {
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+            }
+
+            let reloaded = SmartState::init(SmartStateConfig::new(temp_dir.path()))
+                .await
+                .expect("WAL replay with NaN latency must succeed");
+            let nan_node = reloaded
+                .get_history("nan-node")
+                .expect("nan-node must be replayed from WAL");
+            assert_eq!(nan_node.latency_records.len(), 1);
+            assert!(
+                nan_node
+                    .latency_records
+                    .front()
+                    .expect("record must exist")
+                    .latency_ms
+                    .is_nan(),
+                "WAL replay must preserve NaN latency_ms rather than coercing null to 0.0"
+            );
+            assert!(nan_node.p90_latency.is_nan());
+            assert!(reloaded.get_history("ok-node").is_some());
+        }
     }
 
     // =========================================================================

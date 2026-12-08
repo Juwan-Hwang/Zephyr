@@ -830,6 +830,13 @@ fn execute_override_write_locked(
                         }
                         log.reloaded = Some(reloaded);
                     }
+                    Err(error) if error.shutdown_skipped => {
+                        log.logs.push(LogEntry {
+                            level: "Info".to_owned(),
+                            message: error.message,
+                        });
+                        log.reloaded = Some(false);
+                    }
                     Err(error) => {
                         log.success = false;
                         log.reload_uncertain = (!error.rejected).then_some(true);
@@ -853,6 +860,12 @@ fn execute_override_write_locked(
         } else {
             match crate::prism::pipeline::reload_prepared_locked(&state.app) {
                 Ok(applied) => reloaded = applied,
+                Err(error) if error.shutdown_skipped => {
+                    result.logs.push(crate::prism::pipeline::LogEntry {
+                        level: "Info".to_owned(),
+                        message: error.message,
+                    });
+                }
                 Err(error) => {
                     result.success = false;
                     reload_uncertain = (!error.rejected).then_some(true);
@@ -1764,6 +1777,9 @@ fn override_apply_all_locked(
                 }
                 record_successful_final_reload(state, &mut all_logs, &live_prism_ids, reloaded);
             }
+            Err(error) if error.shutdown_skipped => {
+                record_successful_final_reload(state, &mut all_logs, &live_prism_ids, false);
+            }
             Err(error) => {
                 let uncertain = !error.rejected
                     || all_logs
@@ -1861,6 +1877,7 @@ fn restore_override_selections(
             crate::prism::pipeline::ReloadError {
                 message: format!("Override selection restoration is unconfirmed: {error}"),
                 rejected: false,
+                shutdown_skipped: false,
             }
         })?;
     }
