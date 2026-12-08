@@ -211,7 +211,7 @@ Zephyr 采用纵深防御策略：
 
 - Rust 1.95 或更高版本（仓库固定工具链 1.100.1）
 - Node.js 22.13+、24.x 或 26+
-- pnpm 12（仓库通过 packageManager 固定；需 Corepack 0.34.5+，Node 26+ 不再自带 Corepack，需先 `npm i -g corepack` 并 `corepack enable`，或直接安装 pnpm 12.23.0）
+- pnpm 12（仓库通过 packageManager 固定；需 Corepack 0.34.5+，Node 26+ 不再自带 Corepack，需先 `npm i -g corepack` 并 `corepack enable`，或直接安装 package.json 中 packageManager 指定的 pnpm 版本）
 - 对应平台的 Tauri 系统依赖
 
 ### 开发模式

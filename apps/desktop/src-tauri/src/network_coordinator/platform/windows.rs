@@ -182,7 +182,7 @@ fn run_windows_watcher_loop_with_ready(
                 AF_UNSPEC,
                 Some(unicast_ip_change_callback),
                 ctx_ptr.cast(),
-                false,
+                0, // InitialNotification = FALSE (BOOLEAN is u8)
                 &mut notify_handle,
             )
         };

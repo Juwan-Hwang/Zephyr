@@ -198,7 +198,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
           # No cache: pnpm — this signing-privileged job holds SIGNPATH_API_TOKEN
@@ -237,9 +237,9 @@ jobs:
         run: pnpm install --ignore-scripts && pnpm rebuild esbuild @parcel/watcher
 
       - name: Install cargo-about
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-about@0.9.2
+          tool: cargo-about@0.9.3
 
       # The bundled license file must match this build's lockfiles exactly,
       # regardless of whether the committed copy was regenerated beforehand.
@@ -642,7 +642,7 @@ jobs:
       # ── SBOM 现在单独生成（避免每个 matrix leg 重复）见下方 generate-sbom-for-release 任务──
 
       - name: Upload All Release Assets
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -671,7 +671,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
           # No cache: pnpm — this job holds contents:write to attach SBOM
@@ -738,7 +738,7 @@ jobs:
           retention-days: 90
 
       - name: Attach SBOM to Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
