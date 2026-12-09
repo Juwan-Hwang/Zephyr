@@ -184,7 +184,7 @@ fn claimed_tray_icon() -> (u64, String) {
 ///
 /// - macOS: a pure-black template image. The system tints template images
 ///   to match the menu bar, so it must be applied with
-///   `set_icon_as_template(true)`.
+///   `set_icon_templated`.
 /// - Windows: a plain glyph on transparency — ink for light taskbars, white
 ///   for dark ones. The taskbar follows the *system* colour mode
 ///   (`SystemUsesLightTheme` in the registry), which Windows keeps separate
@@ -289,19 +289,16 @@ fn apply_tray_icon_now(app: &AppHandle, mode: &str) -> Result<(), String> {
 
     let image = Image::from_bytes(icon_bytes).map_err(|e| format!("Failed to load icon: {e}"))?;
 
-    tray.set_icon(Some(image))
-        .map_err(|e| format!("Failed to set icon: {e}"))?;
-
-    // Template images only exist on macOS. The coloured state icons must
-    // explicitly leave template mode again, otherwise the system would
-    // tint them monochrome.
-    #[cfg(target_os = "macos")]
-    tray.set_icon_as_template(as_template)
-        .map_err(|e| format!("Failed to set icon template mode: {e}"))?;
-    #[cfg(not(target_os = "macos"))]
-    let _ = as_template;
-
-    Ok(())
+    // Template images only exist on macOS: `set_icon_templated` sets the
+    // icon and its template flag in one call, and plain `set_icon` clears
+    // the flag, so the coloured state icons are never tinted monochrome.
+    // Elsewhere `set_icon_templated` is the same as `set_icon`.
+    if as_template {
+        tray.set_icon_templated(Some(image))
+    } else {
+        tray.set_icon(Some(image))
+    }
+    .map_err(|e| format!("Failed to set icon: {e}"))
 }
 
 /// Re-read the proxy status and re-apply the tray icon for it, unless a
