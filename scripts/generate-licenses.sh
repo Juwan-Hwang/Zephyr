@@ -11,7 +11,9 @@
 #
 # Prerequisites: cargo-about on PATH (https://github.com/EmbarkStudios/
 # cargo-about), a Rust toolchain, Node.js and pnpm, and `pnpm install`
-# already run for the workspace.
+# already run for the workspace. Network access: about.toml fetches the
+# license texts of a few crates published without one from their
+# repositories (raw.githubusercontent.com).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -19,34 +21,28 @@ OUT="apps/desktop/src-tauri/THIRD-PARTY-LICENSES.txt"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-cargo about generate --fail about.hbs -o "$TMP/rust-raw.txt"
+# about.toml points a few clarifications at license texts kept in this
+# repository (scripts/licenses/) as "@REPO_ROOT@/...": cargo about joins
+# clarification paths onto each crate's own directory, so they must be
+# absolute. `pwd -W` gives the native path under Git Bash on Windows.
+ROOT="$(pwd -W 2>/dev/null || pwd)"
+sed "s|@REPO_ROOT@|$ROOT|g" about.toml > "$TMP/about.toml"
+cargo about generate --fail -c "$TMP/about.toml" about.hbs -o "$TMP/rust.txt"
 node scripts/generate-licenses-js.mjs > "$TMP/js.txt"
 
-# cargo about also gathers the workspace's own crates. They are not
-# third-party components, so drop their index lines; fail loudly if the
-# rendered format ever changes and the lines stop matching. Match the
-# crates by name only: the release workflow rewrites the desktop crate's
-# version to the release tag before this script runs, so a filter pinned
-# to one version would stop matching and fail every release.
-# The format check must run on the raw output: checking the filtered
-# file could never trip, because the filter already removed the very
-# lines it looks for.
-if ! grep -q -E -e '^  \* (Zephyr|zephyr-core|zephyr-core-ffi) ' "$TMP/rust-raw.txt"; then
-    echo "error: first-party crates not found in cargo-about output; its index format may have changed" >&2
+# The workspace's own crates are not third-party components. They carry
+# `publish = false`, and about.toml's `private = { ignore = true }` keeps
+# cargo about from listing them; fail loudly if one ever shows up (such
+# as a new workspace crate added without `publish = false`).
+WORKSPACE_CRATES="$(cargo metadata --no-deps --format-version 1 --locked |
+    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>
+        console.log(JSON.parse(s).packages.map(p=>p.name).join("|")))')"
+if [ -z "$WORKSPACE_CRATES" ]; then
+    echo "error: could not list the workspace crates" >&2
     exit 1
 fi
-# The ISC terms require the copyright notice in every copy, so the SPDX
-# template text ("Copyright <year> <owner>") must never ship in place of a
-# crate's real notice. It shows up when a clarification in about.toml no
-# longer matches its crate's LICENSE (cargo about then ignores it).
-if grep -q -F -e 'Copyright <year> <owner> ' "$TMP/rust-raw.txt"; then
-    echo "error: generated Rust licenses contain the ISC template placeholder; update the clarifications in about.toml" >&2
-    exit 1
-fi
-grep -v -E -e '^  \* (Zephyr|zephyr-core|zephyr-core-ffi) [^ ]+' \
-    "$TMP/rust-raw.txt" > "$TMP/rust.txt"
-if grep -q -E -e '^  \* (Zephyr|zephyr-core|zephyr-core-ffi) ' "$TMP/rust.txt"; then
-    echo "error: first-party crates still present in generated licenses" >&2
+if grep -q -E -e "^  \* ($WORKSPACE_CRATES) " "$TMP/rust.txt"; then
+    echo "error: workspace crates listed in the generated licenses; give each publish = false" >&2
     exit 1
 fi
 
@@ -91,6 +87,29 @@ HEADER
     echo
     cat scripts/third-party-assets-licenses.txt
 } > "$TMP/assembled.txt"
+
+# MIT, BSD, ISC, Zlib, MIT-0 and the like require each component's own
+# copyright notice in every copy. cargo about falls back to the bare
+# SPDX template text when it finds no license file it can match for a
+# crate, and that template's copyright line is a placeholder
+# ("Copyright (c) <year> <copyright holders>", "<year> <owner>",
+# "<COPYRIGHT HOLDER>"), which must never ship in place of the real
+# notice. Check the whole assembled file, so a placeholder from any
+# part trips it, and name the license blocks it sits in.
+# (The GPL's own "How to Apply These Terms" appendix, in Part 3, uses
+# "<year>  <name of author>" as an example for other programs: that is
+# part of the license text and does not match.)
+PLACEHOLDER='<(owner|copyright holders?)>'
+if grep -q -i -E -e "$PLACEHOLDER" "$TMP/assembled.txt"; then
+    echo "error: generated licenses contain a license template's copyright placeholder:" >&2
+    awk -v pat="$PLACEHOLDER" '
+        /\(SPDX: [^)]*\)$/ { block = $0 }
+        tolower($0) ~ pat { printf "  line %d, in \"%s\": %s\n", NR, block, $0 }
+    ' "$TMP/assembled.txt" >&2
+    echo "Find the crates that use it in the component index and give them a" >&2
+    echo "clarification in about.toml (see the notes there)." >&2
+    exit 1
+fi
 
 # Some upstream license files use CRLF endings. Normalize to LF so the
 # generated file is byte-identical on every platform (and matches the

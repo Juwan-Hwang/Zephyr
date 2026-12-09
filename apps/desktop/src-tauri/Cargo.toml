@@ -3,6 +3,7 @@ name = "Zephyr"
 version = "1.2.0"
 description = "A modern Mihomo GUI client"
 license = "MIT"
+publish = false
 authors = ["Zephyr Team"]
 edition = "2021"
 rust-version = "1.95"
