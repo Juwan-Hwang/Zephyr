@@ -24,6 +24,10 @@ accepted = [
     "CDLA-Permissive-2.0",
 ]
 
+# The workspace's own crates (publish = false) are not third-party
+# components: leave them out of the generated notices entirely.
+private = { ignore = true }
+
 # aws-lc-rs and aws-lc-sys each ship one combined LICENSE file (several
 # license texts plus the copyright notices in prose), which cargo about
 # cannot split by itself: without these clarifications it falls back to
@@ -78,3 +82,973 @@ checksum = "636ab24d0ebae802ea87599d6ea0aa9466fff495c5be10be483860abba2f98c7"
 path = "aws-lc/third_party/fiat/LICENSE"
 license = "MIT"
 checksum = "43e358d7b6eb109d0f51f7b3a090fd82607965767c25fadee39e922475de2061"
+
+# ---------------------------------------------------------------------
+# Real license texts for crates that cargo about would otherwise fill in
+# with the bare SPDX template ("Copyright (c) <year> <copyright holders>").
+# It does that whenever it finds no file whose text matches the license
+# it picked for a crate. scripts/generate-licenses.sh now fails on any
+# such placeholder, so when it trips, one of these happened:
+#   * a crate update changed a file listed here: its checksum no longer
+#     matches, so cargo about drops the whole clarification. Re-check the
+#     file and update the checksum.
+#   * a new dependency ships no license text cargo about can find: add an
+#     entry for it below, following the closest existing case.
+# Get a checksum with `cargo about clarify <file> path <crate source dir>`
+# (or `sha256sum` of the exact text, start/end subsection included).
+# ---------------------------------------------------------------------
+
+# Licensed under a choice of licenses, but the package carries the text
+# (with its notice) of only one of them: elect that one, since cargo
+# about otherwise picks by the global `accepted` order above and then
+# finds no text for its pick.
+
+[brotli-decompressor.clarify]
+license = "BSD-3-Clause"
+
+[[brotli-decompressor.clarify.files]]
+path = "LICENSE"
+license = "BSD-3-Clause"
+checksum = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+
+[dunce.clarify]
+license = "CC0-1.0"
+
+[[dunce.clarify.files]]
+path = "LICENSE"
+license = "CC0-1.0"
+checksum = "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
+
+[cargo_toml.clarify]
+license = "Apache-2.0"
+
+[[cargo_toml.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "ee874098519e956c23a3c5c7e20581f8e9b1d70aa05eb178f983be9775090a2f"
+
+# cesu8 ships no license text (nor does its repository), only the Rust
+# project's copyright and dual-licensing statement. That statement ships
+# for it, together with the MIT terms it refers to
+# (scripts/licenses/cesu8-MIT.txt, copyright line from the crate's source
+# headers), since MIT requires its permission notice in every copy.
+# "@REPO_ROOT@": see the objc2 notes below.
+
+[cesu8.clarify]
+license = "MIT OR Apache-2.0"
+
+[[cesu8.clarify.files]]
+path = "COPYRIGHT-RUST.txt"
+checksum = "5ca77347e58205d3b543c04a9c5bdd11d20a9f3108a7b246640edffa999b5f35"
+
+[[cesu8.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/cesu8-MIT.txt"
+license = "MIT"
+checksum = "133ad5982549260d2a34a957049c6bdb87264b79cad3b6245d4a32d114fed5d0"
+
+# Published without license files, and without a usable `repository`
+# for a remote fetch (none at all for libappindicator-sys; rquickjs-core's
+# ends in `.git`, which cargo about cannot fetch from). The same text is
+# in the sibling crate from the same repository and release, unpacked
+# next to it in the cargo registry; the path names that release, so bump
+# it together with the crates.
+
+[libappindicator-sys.clarify]
+license = "Apache-2.0 OR MIT"
+
+[[libappindicator-sys.clarify.files]]
+path = "../libappindicator-0.10.0/LICENSE-MIT"
+license = "MIT"
+checksum = "eb227437252b2a7a9c1fc342c93ade1f3d7ce38cc6dd754f613db07d53ceff0b"
+
+[rquickjs-core.clarify]
+license = "MIT"
+
+[[rquickjs-core.clarify.files]]
+path = "../rquickjs-0.11.0/LICENSE"
+license = "MIT"
+checksum = "0517c7f76916dcc6557b3c0e1c077f14dd05bfe8e0d7d2a2fa298fe0d49a790a"
+
+# r-efi publishes no license files; its AUTHORS file holds the licensing
+# statement, the MIT text and the copyright holders. It changes between
+# releases, so both locked versions read it from the 6.0.0 commit (a
+# superset of the 5.3.0 holders) rather than each from its own.
+
+[r-efi.clarify]
+license = "MIT OR Apache-2.0 OR LGPL-2.1-or-later"
+override-git-commit = "7e1b0322d31d625f81a5656096330934f9cd835d"
+
+[[r-efi.clarify.git]]
+path = "AUTHORS"
+license = "MIT"
+checksum = "d027e91dbc9cdbb2f1190068e498bd6b61cff022b6a032b191021ba658d96111"
+
+# These ship their license texts under file names cargo about's file scan
+# skips (windows-rs `license-mit`, the tauri plugins workspace
+# `LICENSE_MIT`), or in a shape it cannot match on its own (re-wrapped
+# lines, several licenses in one file): point it at the real files.
+
+[tauri-plugin-autostart.clarify]
+license = "Apache-2.0 OR MIT"
+
+[[tauri-plugin-autostart.clarify.files]]
+path = "LICENSE_MIT"
+license = "MIT"
+checksum = "89ff9689dcf9dd53968785d05a26f7898bb169dbfcada8d032b3e68cf0d55607"
+
+[[tauri-plugin-autostart.clarify.files]]
+path = "LICENSE_APACHE-2.0"
+license = "Apache-2.0"
+checksum = "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9"
+
+[tauri-plugin-dialog.clarify]
+license = "Apache-2.0 OR MIT"
+
+[[tauri-plugin-dialog.clarify.files]]
+path = "LICENSE_MIT"
+license = "MIT"
+checksum = "89ff9689dcf9dd53968785d05a26f7898bb169dbfcada8d032b3e68cf0d55607"
+
+[[tauri-plugin-dialog.clarify.files]]
+path = "LICENSE_APACHE-2.0"
+license = "Apache-2.0"
+checksum = "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9"
+
+[tauri-plugin-fs.clarify]
+license = "Apache-2.0 OR MIT"
+
+[[tauri-plugin-fs.clarify.files]]
+path = "LICENSE_MIT"
+license = "MIT"
+checksum = "89ff9689dcf9dd53968785d05a26f7898bb169dbfcada8d032b3e68cf0d55607"
+
+[[tauri-plugin-fs.clarify.files]]
+path = "LICENSE_APACHE-2.0"
+license = "Apache-2.0"
+checksum = "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9"
+
+[tauri-plugin-global-shortcut.clarify]
+license = "Apache-2.0 OR MIT"
+
+[[tauri-plugin-global-shortcut.clarify.files]]
+path = "LICENSE_MIT"
+license = "MIT"
+checksum = "89ff9689dcf9dd53968785d05a26f7898bb169dbfcada8d032b3e68cf0d55607"
+
+[[tauri-plugin-global-shortcut.clarify.files]]
+path = "LICENSE_APACHE-2.0"
+license = "Apache-2.0"
+checksum = "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9"
+
+[tauri-plugin-notification.clarify]
+license = "Apache-2.0 OR MIT"
+
+[[tauri-plugin-notification.clarify.files]]
+path = "LICENSE_MIT"
+license = "MIT"
+checksum = "89ff9689dcf9dd53968785d05a26f7898bb169dbfcada8d032b3e68cf0d55607"
+
+[[tauri-plugin-notification.clarify.files]]
+path = "LICENSE_APACHE-2.0"
+license = "Apache-2.0"
+checksum = "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9"
+
+[tauri-plugin-opener.clarify]
+license = "Apache-2.0 OR MIT"
+
+[[tauri-plugin-opener.clarify.files]]
+path = "LICENSE_MIT"
+license = "MIT"
+checksum = "89ff9689dcf9dd53968785d05a26f7898bb169dbfcada8d032b3e68cf0d55607"
+
+[[tauri-plugin-opener.clarify.files]]
+path = "LICENSE_APACHE-2.0"
+license = "Apache-2.0"
+checksum = "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9"
+
+[tauri-plugin-single-instance.clarify]
+license = "Apache-2.0 OR MIT"
+
+[[tauri-plugin-single-instance.clarify.files]]
+path = "LICENSE_MIT"
+license = "MIT"
+checksum = "b7f455413bfe5f9d7da501a4468d4c5f866a432c325947e98cc9535e8b26cd6d"
+
+[[tauri-plugin-single-instance.clarify.files]]
+path = "LICENSE_APACHE-2.0"
+license = "Apache-2.0"
+checksum = "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9"
+
+[tauri-plugin-window-state.clarify]
+license = "Apache-2.0 OR MIT"
+
+[[tauri-plugin-window-state.clarify.files]]
+path = "LICENSE_MIT"
+license = "MIT"
+checksum = "89ff9689dcf9dd53968785d05a26f7898bb169dbfcada8d032b3e68cf0d55607"
+
+[[tauri-plugin-window-state.clarify.files]]
+path = "LICENSE_APACHE-2.0"
+license = "Apache-2.0"
+checksum = "0cec06e0e55fbc3dc5cee4fca9b607f66cb8f4e4dbcf3b3c013594dd156732e9"
+
+[tauri-winrt-notification.clarify]
+license = "MIT OR Apache-2.0"
+
+[[tauri-winrt-notification.clarify.files]]
+path = "LICENSE_MIT"
+license = "MIT"
+checksum = "9dd42ea92cff2ede5cd477cbfcce051b2d0115c0ac7f368ee88cb545055dff1d"
+
+[[tauri-winrt-notification.clarify.files]]
+path = "LICENSE_APACHE-2.0"
+license = "Apache-2.0"
+checksum = "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+
+[windows.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-collections.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-collections.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-collections.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-core.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-core.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-core.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-future.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-future.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-future.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-implement.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-implement.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-implement.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-interface.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-interface.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-interface.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-link.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-link.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-link.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-numerics.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-numerics.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-numerics.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-registry.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-registry.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-registry.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-result.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-result.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-result.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-strings.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-strings.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-strings.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-sys.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-sys.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-sys.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-targets.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-targets.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-targets.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-threading.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-threading.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-threading.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows-version.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows-version.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows-version.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows_aarch64_gnullvm.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows_aarch64_gnullvm.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows_aarch64_gnullvm.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows_aarch64_msvc.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows_aarch64_msvc.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows_aarch64_msvc.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows_i686_gnu.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows_i686_gnu.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows_i686_gnu.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows_i686_gnullvm.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows_i686_gnullvm.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows_i686_gnullvm.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows_i686_msvc.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows_i686_msvc.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows_i686_msvc.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows_x86_64_gnu.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows_x86_64_gnu.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows_x86_64_gnu.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows_x86_64_gnullvm.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows_x86_64_gnullvm.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows_x86_64_gnullvm.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[windows_x86_64_msvc.clarify]
+license = "MIT OR Apache-2.0"
+
+[[windows_x86_64_msvc.clarify.files]]
+path = "license-mit"
+license = "MIT"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[[windows_x86_64_msvc.clarify.files]]
+path = "license-apache-2.0"
+license = "Apache-2.0"
+checksum = "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b"
+
+[minisign.clarify]
+license = "MIT"
+
+[[minisign.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "a8ca4b79ec95d6754bd5da0b1ff400de47c40d965f15563a6f958d2c04534d71"
+
+[dpi.clarify]
+license = "Apache-2.0 AND MIT"
+
+[[dpi.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a"
+
+[[dpi.clarify.files]]
+path = "LICENSE-LIBM-MIT"
+license = "MIT"
+checksum = "9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997"
+
+[chrono.clarify]
+license = "MIT OR Apache-2.0"
+
+[[chrono.clarify.files]]
+path = "LICENSE.txt"
+license = "MIT"
+start = "The MIT License (MIT)"
+end = "THE SOFTWARE."
+checksum = "332b974a713ff4e5536be4732fbffd1026694d4a1cbe8d832c969625d991f22c"
+
+# Published without any license file: fetched from the crate's
+# repository at the commit it was published from (.cargo_vcs_info.json,
+# or override-git-commit where the package carries none), so
+# `cargo about generate` needs network access. objc2's repository keeps
+# no per-license files: its LICENSE.md, the project's own licensing
+# statement, ships for its crates, together with the MIT terms that
+# statement refers to (scripts/licenses/objc2-MIT.txt, copyright holder
+# from the crates' `authors`), since MIT requires its permission notice
+# in every copy. "@REPO_ROOT@" in a path is replaced with the repository
+# root by scripts/generate-licenses.sh, which is how cargo about reads a
+# file kept in this repository rather than in the crate.
+
+[block2.clarify]
+license = "MIT"
+
+[[block2.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[block2.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[dispatch2.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[dispatch2.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[dispatch2.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2.clarify]
+license = "MIT"
+
+[[objc2.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-app-kit.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-app-kit.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-app-kit.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-cloud-kit.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-cloud-kit.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-cloud-kit.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-core-data.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-core-data.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-core-data.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-core-foundation.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-core-foundation.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-core-foundation.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-core-graphics.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-core-graphics.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-core-graphics.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-core-image.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-core-image.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-core-image.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-core-location.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-core-location.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-core-location.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-core-text.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-core-text.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-core-text.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-encode.clarify]
+license = "MIT"
+
+[[objc2-encode.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-encode.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-exception-helper.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-exception-helper.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-exception-helper.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-foundation.clarify]
+license = "MIT"
+
+[[objc2-foundation.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-foundation.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-quartz-core.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-quartz-core.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-quartz-core.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-security.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-security.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-security.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-service-management.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-service-management.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-service-management.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-ui-kit.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-ui-kit.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-ui-kit.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-uniform-type-identifiers.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-uniform-type-identifiers.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-uniform-type-identifiers.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-user-notifications.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-user-notifications.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-user-notifications.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-web-kit.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-web-kit.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-web-kit.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[alloc-stdlib.clarify]
+license = "BSD-3-Clause"
+
+[[alloc-stdlib.clarify.git]]
+path = "LICENSE"
+license = "BSD-3-Clause"
+checksum = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+
+[codspeed-divan-compat.clarify]
+license = "MIT OR Apache-2.0"
+
+[[codspeed-divan-compat.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "8bdf389981158ed3e82ec001461023c14a91b802e964caaba3e1f5e82f3097fc"
+
+[codspeed-divan-compat-macros.clarify]
+license = "MIT OR Apache-2.0"
+
+[[codspeed-divan-compat-macros.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "8bdf389981158ed3e82ec001461023c14a91b802e964caaba3e1f5e82f3097fc"
+
+[jni.clarify]
+license = "MIT OR Apache-2.0"
+
+[[jni.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960"
+
+[jni-macros.clarify]
+license = "MIT OR Apache-2.0"
+
+[[jni-macros.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960"
+
+[jni-sys-macros.clarify]
+license = "MIT OR Apache-2.0"
+
+[[jni-sys-macros.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "1d85bd754b04ceec93e98e890edd1fa3c6a22e81bcb32135806beeccefa51cd1"
+
+[mac-notification-sys.clarify]
+license = "MIT OR Apache-2.0"
+
+[[mac-notification-sys.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "1299b4d9d15e9d67e4ac0e7d47ae9404887ca3cf0764aadeec7588d5a6e8e0cc"
+
+[ndk.clarify]
+license = "MIT OR Apache-2.0"
+
+[[ndk.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1"
+
+[ndk-sys.clarify]
+license = "MIT OR Apache-2.0"
+
+[[ndk-sys.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1"
+
+[ndk-context.clarify]
+license = "MIT OR Apache-2.0"
+
+[[ndk-context.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1"
+
+[rustls-platform-verifier-android.clarify]
+license = "MIT OR Apache-2.0"
+
+[[rustls-platform-verifier-android.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "1c7cf76689c837a68ed8d704994e52a0f2940c087958f860d17f3186afbdcc0c"
+
+[tauri-plugin.clarify]
+license = "Apache-2.0 OR MIT"
+
+[[tauri-plugin.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "9dd42ea92cff2ede5cd477cbfcce051b2d0115c0ac7f368ee88cb545055dff1d"
+
+[dlopen2.clarify]
+license = "MIT"
+
+[[dlopen2.clarify.git]]
+path = "LICENSE"
+license = "MIT"
+checksum = "39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2"
+
+[dlopen2_derive.clarify]
+license = "MIT"
+
+[[dlopen2_derive.clarify.git]]
+path = "LICENSE"
+license = "MIT"
+checksum = "39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2"
+
+[webview2-com.clarify]
+license = "MIT"
+
+[[webview2-com.clarify.git]]
+path = "LICENSE"
+license = "MIT"
+checksum = "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+
+[webview2-com-macros.clarify]
+license = "MIT"
+
+[[webview2-com-macros.clarify.git]]
+path = "LICENSE"
+license = "MIT"
+checksum = "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+
+[webview2-com-sys.clarify]
+license = "MIT"
+
+[[webview2-com-sys.clarify.git]]
+path = "LICENSE"
+license = "MIT"
+checksum = "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+
+[winapi-i686-pc-windows-gnu.clarify]
+license = "MIT OR Apache-2.0"
+override-git-commit = "5b1829956ef645f3c2f8236ba18bb198ca4c2468"
+
+[[winapi-i686-pc-windows-gnu.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b"
+
+[winapi-x86_64-pc-windows-gnu.clarify]
+license = "MIT OR Apache-2.0"
+override-git-commit = "5b1829956ef645f3c2f8236ba18bb198ca4c2468"
+
+[[winapi-x86_64-pc-windows-gnu.clarify.git]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b"
