@@ -2317,56 +2317,96 @@ html:not(.dark) .home-hero-chart { opacity: .6; }
   text-shadow: 0 1px 12px color-mix(in srgb, var(--zephyr-bg-elevated, #000) 35%, transparent);
 }
 
-/* Settings segmented controls (theme, UI scale, home-page mode; ui/seg-control.js):
-   one sliding thumb behind the buttons, so every control has the same shape and motion.
-   --seg-count on the container sets the number of equal columns. */
+/* Segmented controls: one design everywhere. A 32px pill track (the app's one
+   control height) with a raised pill thumb that slides to the selected segment.
+   - .seg-control (settings: theme, UI scale, home-page mode; ui/seg-control.js):
+     equal columns, --seg-count sets how many, CSS places the thumb.
+   - .seg-tabs (logs, connections, rule library, log export, speed test, tunnel
+     protocol; ui/seg-tabs.js): segments as wide as their labels; the script adds
+     the thumb, measures the selected tab and reserves each label's bold width
+     so the heavier selected weight never shifts the row.
+   Track and thumb are both pills, so their curves stay concentric at any size. */
+.seg-control,
+.seg-tabs {
+  position: relative;
+  height: 2rem;
+  padding: 3px;
+  border-radius: var(--radius-full);
+  background: var(--zephyr-bg-muted);
+  border: 1px solid var(--zephyr-border-subtle);
+}
 .seg-control {
   --seg-count: 2;
-  position: relative;
   display: grid;
   grid-template-columns: repeat(var(--seg-count), minmax(0, 1fr));
   align-items: stretch;
-  height: 2.25rem;
-  padding: 0.25rem;
-  background: var(--zephyr-bg-muted);
-  border: 1px solid var(--zephyr-border-subtle);
-  border-radius: var(--radius-lg);
 }
+.seg-tabs {
+  display: inline-flex;
+  align-self: flex-start;
+  flex-shrink: 0;
+  align-items: stretch;
+  gap: 2px;
+}
+/* Full-width tabs inside dialogs get a roomier 40px track */
+.seg-tabs.seg-tabs-lg { height: 40px; padding: 4px; }
 .seg-thumb {
   position: absolute;
-  top: 0.25rem;
-  bottom: 0.25rem;
-  inset-inline-start: 0.25rem;
-  width: calc((100% - 0.5rem) / var(--seg-count));
+  top: 3px;
+  bottom: 3px;
+  inset-inline-start: 3px;
+  width: calc((100% - 6px) / var(--seg-count));
   background: var(--zephyr-bg-muted);
   border: 1px solid var(--zephyr-border-default);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-full);
   box-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
+  pointer-events: none;
   /* No will-change: a permanent compositor layer inside a backdrop-filter card
      made WebView2 redraw the card's blur around the control on every hover
      repaint (a white halo in the dark theme). The transform transition still
      promotes the thumb for the length of the slide. */
-  transition: transform var(--zephyr-time-standard) ease-out, opacity var(--zephyr-time-standard) ease-out;
+  transition: transform var(--zephyr-time-standard) var(--zephyr-easing-ease-out),
+    width var(--zephyr-time-standard) var(--zephyr-easing-ease-out),
+    opacity var(--zephyr-time-standard) var(--zephyr-easing-ease-out);
 }
+/* .seg-tabs place the thumb from its measured offset (physical px, so RTL needs
+   no sign flip). */
+.seg-tabs > .seg-thumb { inset-inline-start: auto; left: 0; width: 0; }
+.seg-tabs-lg > .seg-thumb { top: 4px; bottom: 4px; }
 .seg-thumb.is-hidden { opacity: 0; }
-.seg-btn {
+.seg-btn,
+.seg-tab {
   position: relative;
-  z-index: 10;
-  display: flex;
+  z-index: 1;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   min-width: 0;
-  height: 100%;
-  padding: 0 0.375rem;
-  font-size: 0.75rem;
-  font-weight: 600;
+  border: 1px solid transparent;
+  border-radius: var(--radius-full);
+  font-size: 12px;
+  font-weight: 500;
   line-height: 1;
-  text-align: center;
+  white-space: nowrap;
   color: var(--text-secondary);
-  transition: color var(--zephyr-time-standard) ease-out;
+  cursor: pointer;
+  transition: color var(--zephyr-time-standard) var(--zephyr-easing-ease-out);
 }
-.seg-btn:hover, .seg-btn[aria-pressed="true"] { color: var(--text-primary); }
-@media (prefers-reduced-motion: reduce) { .seg-thumb { transition: none; } }
+.seg-btn { height: 100%; padding: 0 0.375rem; }
+.seg-tab { padding: 0 14px; }
+.seg-tabs-lg .seg-tab { font-size: 13px; }
+.seg-btn:hover, .seg-tab:hover,
+.seg-btn[aria-pressed="true"], .seg-tab:is(.active, [aria-selected="true"], [aria-checked="true"]) { color: var(--text-primary); }
+.seg-btn[aria-pressed="true"], .seg-tab:is(.active, [aria-selected="true"], [aria-checked="true"]) { font-weight: 600; }
+/* Before ui/seg-tabs.js adds a thumb (and in markup it never reaches), the
+   selected tab paints the thumb's look itself. */
+.seg-tabs:not(.has-thumb) .seg-tab:is(.active, [aria-selected="true"], [aria-checked="true"]) {
+  background: var(--zephyr-bg-muted);
+  border-color: var(--zephyr-border-default);
+  box-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
+}
+html:not(.dark) .seg-tabs:not(.has-thumb) .seg-tab:is(.active, [aria-selected="true"], [aria-checked="true"]) { background: rgba(255, 255, 255, 0.9); }
+@media (prefers-reduced-motion: reduce) { .seg-thumb, .seg-btn, .seg-tab { transition: none; } }
 
 /* Subscription card: days left until expiry */
 .sub-expiry { font-variant-numeric: tabular-nums; }
@@ -2870,46 +2910,6 @@ html:not(.dark) .btn-ghost.active { color: var(--accent-ink); }
 /* A setting this build cannot use: kept in place, dimmed. */
 #row-client-update.is-disabled { opacity: .5; }
 
-/* Segmented tabs (logs, rule library): one 32px pill track, raised thumb —
-   the same selected look as the settings segmented controls */
-.seg-tabs {
-  display: inline-flex;
-  align-self: flex-start;
-  flex-shrink: 0;
-  align-items: stretch;
-  gap: 2px;
-  height: 32px;
-  padding: 3px;
-  border-radius: var(--radius-full);
-  background: var(--zephyr-bg-muted);
-  border: 1px solid var(--zephyr-border-subtle);
-}
-.seg-tab {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 14px;
-  border-radius: var(--radius-full);
-  border: 1px solid transparent;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition: color var(--zephyr-time-micro) var(--zephyr-easing-ease-out), background-color var(--zephyr-time-micro) var(--zephyr-easing-ease-out), box-shadow var(--zephyr-time-micro) var(--zephyr-easing-ease-out);
-}
-.seg-tab:hover { color: var(--text-primary); }
-.seg-tab.active {
-  color: var(--text-primary);
-  font-weight: 600;
-  background: var(--zephyr-bg-muted);
-  border-color: var(--zephyr-border-default);
-  box-shadow: var(--zephyr-shadow-sm);
-}
-html:not(.dark) .seg-tab.active { background: rgba(255, 255, 255, 0.9); }
-/* Full-width tabs inside dialogs get a roomier 40px track */
-.seg-tabs.seg-tabs-lg { height: 40px; padding: 4px; }
-.seg-tabs-lg .seg-tab { font-size: 13px; }
 
 /* Choice cards: single choice among a few options that each need a short
    explanation line (a name + one line of detail). Use segmented tabs when the
@@ -3726,7 +3726,7 @@ header:not(.is-compact) #sort-btn { min-width: 112px; }
 /* Dark mode details (settings, advanced, their dialogs) */
 /* Selected thumbs were white-5% on a white-5% track: only a hairline told them apart. */
 html.dark .seg-thumb,
-html.dark .seg-tab.active { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.14); }
+html.dark .seg-tabs:not(.has-thumb) .seg-tab:is(.active, [aria-selected="true"], [aria-checked="true"]) { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.14); }
 /* Row descriptions: #71717a on the dark glass sat near 4:1 at 11px. */
 html.dark :is([data-page="settings"], [data-page="advanced"], #log-settings-modal, #log-export-modal, #smart-config-modal, #port-config-modal, #update-dialog) { --text-muted: #8e8e98; }
 /* Row dividers a touch firmer so cards keep their rhythm on the dark glass. */
