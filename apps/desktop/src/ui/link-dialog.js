@@ -14,6 +14,7 @@ import { pasteWithFeedback, renderPasteButtonHtml } from '../utils/clipboard.js'
 import { createFocusTrap } from '../utils/focus-trap.js';
 import { validateHttpUrl } from '../utils/url-validate.js';
 import { showNotification } from './notifications.js';
+import { dialogLeave } from './dialog-motion.js';
 
 const ANIMATION_MS = 300;
 const LIVE_CHECK_DELAY_MS = 350;
@@ -74,11 +75,11 @@ export function showLinkDialog(opts) {
 
         // eslint-disable-next-line no-unsanitized/property -- values escaped via escapeHtml()/escapeAttr() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
         modal.innerHTML = `
-        <div class="glass-card w-[440px] p-6 space-y-5" style="opacity:0;transform:scale(0.95);transition:opacity ${ANIMATION_MS}ms cubic-bezier(0.16,1,0.3,1),transform ${ANIMATION_MS}ms cubic-bezier(0.16,1,0.3,1)">
+        <div class="glass-card dialog-card w-[440px] p-6 space-y-5">
             <div class="flex items-center justify-between">
                 <h3 id="link-dialog-title" class="dialog-title">${escapeHtml(opts.title)}</h3>
-                <button id="link-dialog-close" type="button" class="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors" aria-label="${escapeAttr(t.closeDialog || 'Close')}">
-                    <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                <button id="link-dialog-close" type="button" class="dialog-close" aria-label="${escapeAttr(t.closeDialog || 'Close')}">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
                 </button>
             </div>
             <div class="space-y-4">
@@ -113,8 +114,6 @@ export function showLinkDialog(opts) {
         requestAnimationFrame(() => requestAnimationFrame(() => {
             if (!modal.isConnected || closing) return;
             modal.classList.remove('opacity-0');
-            panel.style.opacity = '1';
-            panel.style.transform = 'scale(1)';
         }));
 
         /** @type {ReturnType<typeof setTimeout> | null} */
@@ -152,8 +151,7 @@ export function showLinkDialog(opts) {
             if (_closeOpen === close) _closeOpen = null;
             if (liveTimer) clearTimeout(liveTimer);
             trap.deactivate();
-            panel.style.opacity = '0';
-            panel.style.transform = 'scale(0.95)';
+            dialogLeave(panel);
             modal.classList.add('opacity-0', 'pointer-events-none');
             setTimeout(() => modal.remove(), ANIMATION_MS);
             resolve(val);

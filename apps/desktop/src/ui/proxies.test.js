@@ -62,7 +62,7 @@ vi.mock('../i18n.js', () => ({
     t: Object.assign(vi.fn((key) => key), { loadingNodes: 'Loading…', noGroupsFound: 'No groups', providerPollExhausted: 'Exhausted', retry: 'Retry' }),
 }));
 vi.mock('./notifications.js', () => ({ showNotification: vi.fn(), showConfirmModal: vi.fn() }));
-vi.mock('./icons.js', () => ({ SVG_ICONS: { loading: '' } }));
+vi.mock('./icons.js', () => ({ SVG_ICONS: { loading: '', loadingSmall: '<svg class="animate-spin"></svg>' }, svgElement: () => document.createElementNS('http://www.w3.org/2000/svg', 'svg') }));
 vi.mock('./3d-effect.js', () => ({ setup3DEffect: vi.fn() }));
 vi.mock('../utils/roving-tabindex.js', () => ({ createRovingTabindex: vi.fn(() => ({ destroy: vi.fn() })), setItemTabStop: vi.fn() }));
 vi.mock('@zephyr/shared', () => ({ COMMANDS: { GET_SETTINGS: 'get_settings', GET_SYS_PROXY: 'get_sys_proxy', GET_CORE_INSTANCE_REVISION: 'get_core_instance_revision' } }));
@@ -224,6 +224,23 @@ describe('proxy configuration readiness', () => {
         }
     });
 
+    it('hides the search clear button on Esc at once, before the redraw runs', async () => {
+        document.body.innerHTML = '<section data-page="proxies"><input id="proxy-search"><button id="proxy-search-clear" class="hidden"></button><button id="test-all-btn"></button><button id="speed-test-btn"><span id="speed-test-label"></span></button><div id="proxies-list"></div></section>';
+        initProxyControls();
+        const input = /** @type {HTMLInputElement} */ (document.getElementById('proxy-search'));
+        const clear = document.getElementById('proxy-search-clear');
+        try {
+            input.value = 'hk';
+            input.dispatchEvent(new Event('input'));
+            expect(clear.classList.contains('hidden')).toBe(false);
+            input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            expect(input.value).toBe('');
+            expect(clear.classList.contains('hidden')).toBe(true);
+        } finally {
+            await renderProxies().catch(() => {});
+            stopProviderPoll(); document.body.innerHTML = '';
+        }
+    });
     it('shows nothing of the download speed test while it is off, and all of it once on', async () => {
         const { sortBySpeed, speedOf } = await import('./speed-test.js');
         const values = new Map([['uiGroupName', 'Main'], ['currentOutboundMode', 'rule'], ['currentSortMode', 'speed'], ['speedTestEnabled', false]]);
