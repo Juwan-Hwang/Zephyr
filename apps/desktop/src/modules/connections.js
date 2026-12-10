@@ -27,6 +27,9 @@ import { connectionsLogger } from '../utils/logger.js';
 import { Bus, Events } from '../ui/events.js';
 import { reconcileKeyedList, resetKeyedList } from '../utils/keyed-list.js';
 import { toError } from '../types/guards.js';
+import { dialogLeave } from '../ui/dialog-motion.js';
+import { reserveLabelWidth, setReservedLabel } from '../ui/reserve-width.js';
+import { setPauseGlyph, setSvgContent } from '../ui/icons.js';
 
 // ============================================
 // State
@@ -37,6 +40,8 @@ let connectionsPollTimer = null;
 let connectionsSearchQuery = '';
 /** @type {any[]} */
 let cachedConnections = [];
+/** Whether a poll has answered yet: before it, an empty active list is unknown, not empty. */
+let activeLoaded = false;
 /** @type {any[]} */
 let closedConnections = [];
 let currentConnTab = 'active'; // 'active' | 'closed'
@@ -102,17 +107,13 @@ const PAGE_HTML = `
     </div>
     <div class="flex items-center gap-3">
         <!-- Search -->
-        <div class="relative group flex items-center">
-            <div class="absolute inset-y-0 start-0 ps-4 flex items-center pointer-events-none">
-                <svg class="h-4 w-4 text-[var(--text-secondary)] group-focus-within:text-[var(--text-primary)] transition-colors duration-[var(--zephyr-time-standard)]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                </svg>
-            </div>
-            <input type="text" id="connections-search-input" placeholder="Search connections..." data-i18n-placeholder="searchConnections" aria-label="Search connections..." data-i18n-aria-label="searchConnections" class="bg-[var(--zephyr-bg-muted)] border border-[var(--zephyr-border-default)] rounded-full h-8 py-0 px-5 ps-11 text-[var(--text-primary)] text-xs w-52 transition-all duration-[var(--zephyr-time-standard)] focus:outline-none focus:border-[var(--zephyr-border-strong)] focus:bg-[var(--zephyr-bg-input)] focus:w-72 placeholder:text-[var(--text-secondary)] shadow-inner pe-9">
-            <button id="connections-search-clear" type="button" class="conn-search-clear hidden" data-i18n-title="clearSearch" data-i18n-aria-label="clearSearch" title="Clear search" aria-label="Clear search">
-                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        <label class="search-field conn-search" for="connections-search-input">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input type="search" id="connections-search-input" autocomplete="off" spellcheck="false" placeholder="Search connections…" data-i18n-placeholder="searchConnections" aria-label="Search connections…" data-i18n-aria-label="searchConnections">
+            <button id="connections-search-clear" type="button" class="search-field-clear hidden" data-i18n-title="clearSearch" data-i18n-aria-label="clearSearch" title="Clear search" aria-label="Clear search">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
             </button>
-        </div>
+        </label>
         <!-- Close All / Clear All Button -->
         <button id="close-all-conns-btn" class="btn-danger">
             <svg id="action-btn-icon" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -134,7 +135,7 @@ const PAGE_HTML = `
         <div class="flex items-center px-4 pt-4 pb-1 gap-2">
             <div class="seg-tabs" role="tablist">
                 <button type="button" id="conn-tab-active" role="tab" aria-selected="true" class="conn-tab seg-tab active" data-i18n="activeTab">Active</button>
-                <button type="button" id="conn-tab-closed" role="tab" aria-selected="false" class="conn-tab seg-tab"><span data-i18n="closedTab">Closed</span><span id="conn-tab-closed-count"></span></button>
+                <button type="button" id="conn-tab-closed" role="tab" aria-selected="false" class="conn-tab seg-tab"><span data-i18n="closedTab">Closed</span><span id="conn-tab-closed-count" class="tabular-nums"></span></button>
             </div>
             <div class="flex-1"></div>
             <!-- One quiet line instead of the old 4-card stats bar: count · ↓ total · ↑ total -->
@@ -166,17 +167,18 @@ const PAGE_HTML = `
     </div>
     <!-- List Body -->
     <div id="connections-list" class="flex-1 overflow-y-auto custom-scrollbar py-1 pb-1 space-y-0.5 px-2">
-        <!-- Empty State (Active) -->
-        <div id="connections-empty" class="empty-state">
-            <svg class="w-12 h-12 text-[var(--text-tertiary)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="17" r="4"/><path d="M4 17l6-6-6-6"/><path d="M13 11h8"/></svg>
-            <p class="text-sm font-medium text-[var(--text-secondary)]" data-i18n="noConnections">No active connections</p>
-            <p class="text-xs text-[var(--text-muted)] max-w-xs" data-i18n="noConnectionsHint">Connections will appear here as traffic flows through the proxy</p>
+        <!-- Empty State (Active): hidden until the first poll answers, so an
+             unloaded list never flashes "No active connections". -->
+        <div id="connections-empty" class="empty-state hidden">
+            <div class="empty-state-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l6-6-6-6"/><path d="M12 19h8"/></svg></div>
+            <p class="empty-state-title" data-i18n="noConnections">No active connections</p>
+            <p class="empty-state-detail" data-i18n="noConnectionsHint">Connections will appear here as traffic flows through the proxy</p>
         </div>
         <!-- Empty State (Closed) -->
         <div id="connections-closed-empty" class="empty-state hidden">
-            <svg class="w-12 h-12 text-[var(--text-tertiary)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-            <p class="text-sm font-medium text-[var(--text-secondary)]" data-i18n="noClosedConns">No closed connections yet</p>
-            <p class="text-xs text-[var(--text-muted)] max-w-xs" data-i18n="noClosedConnsHint">Closed connections will appear here after you close them</p>
+            <div class="empty-state-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></div>
+            <p class="empty-state-title" data-i18n="noClosedConns">No closed connections yet</p>
+            <p class="empty-state-detail" data-i18n="noClosedConnsHint">Closed connections will appear here after you close them</p>
         </div>
     </div>
 </div>
@@ -200,6 +202,16 @@ export function initConnectionsPage() {
         container.innerHTML = PAGE_HTML; // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
         // Apply i18n translations to newly injected DOM elements
         applyTranslations();
+        // The header unfolded (ui/header-fit.js): a bulk-action label that
+        // was clipped while folded can be measured and its width reserved now,
+        // even while the list is paused and no poll re-syncs it.
+        container.querySelector(':scope > header')?.addEventListener('headerfit', () => {
+            const slot = /** @type {HTMLElement | null} */ (document.getElementById('action-btn-text'));
+            if (!slot?.dataset.reservedFor?.startsWith('folded\u0000')) return;
+            delete slot.dataset.reservedFor;
+            const list = currentConnTab === 'active' ? cachedConnections : closedConnections;
+            syncCloseMatchingButton(filterConnsBySearch(list).length);
+        });
     }
 
     // Clear any existing poll
@@ -209,9 +221,19 @@ export function initConnectionsPage() {
     }
     _pollGeneration++;
     _pageOpen = true;
+    // What the last visit polled is stale: until this visit's first answer,
+    // an empty active list is unknown, not "no active connections".
+    activeLoaded = false;
 
     bindConnectionsEvents();
     bindConnTabEvents();
+    // The page keeps its DOM across visits: redraw what it shows for this
+    // visit now, so a "no active connections" left by the last one does not
+    // stay up until the first poll answers.
+    renderConnectionList(
+        currentConnTab === 'active' ? cachedConnections : closedConnections,
+        currentConnTab,
+    );
     void fetchAndRenderConnections();
 
     // Re-apply sort arrows when i18n/theme changes wipe header text.
@@ -219,7 +241,14 @@ export function initConnectionsPage() {
     // subscriptions first instead of stacking a new pair each time.
     if (_unsubI18n) { _unsubI18n(); _unsubI18n = null; }
     if (_unsubTheme) { _unsubTheme(); _unsubTheme = null; }
-    _unsubI18n = Bus.on(Events.I18N_APPLIED, () => updateSortIndicators());
+    _unsubI18n = Bus.on(Events.I18N_APPLIED, () => {
+        updateSortIndicators();
+        // The counted "Close N matching" label is not translated by the
+        // i18n pass (no data-i18n); rebuild it now rather than at the next
+        // poll, which never comes while the list is paused.
+        const list = currentConnTab === 'active' ? cachedConnections : closedConnections;
+        syncCloseMatchingButton(filterConnsBySearch(list).length);
+    });
     _unsubTheme = Bus.on(Events.THEME_MODE_CHANGED, () => updateSortIndicators());
 
     // Auto-refresh: 2s when core is reachable, 15s when unreachable
@@ -328,8 +357,17 @@ function switchConnTab(tab) {
         if (actionBtn instanceof HTMLButtonElement) {
             actionBtn.className = 'btn-danger';
             actionBtn.disabled = false;
+            actionBtn.removeAttribute('aria-busy');
             if (actionIcon) { actionIcon.classList.remove('animate-spin'); actionIcon.innerHTML = '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>'; }
-            if (actionText) { actionText.textContent = t.closeAll || 'Close All'; actionText.setAttribute('data-i18n', 'closeAll'); }
+            if (actionText) {
+                actionText.textContent = t.closeAll || 'Close All';
+                actionText.setAttribute('data-i18n', 'closeAll');
+                delete actionText.dataset.idleI18n;
+                reserveLabelWidth(actionText, [actionText.textContent, t.closing || 'Closing…']);
+            }
+            // Back on Active while its Close All still runs: keep it busy, as
+            // clicks are ignored until that close ends.
+            if (_bulkCloseInFlight) setButtonLoading(actionBtn, t, 'closing');
         }
     } else {
         closedTab?.classList.add('active');
@@ -340,8 +378,14 @@ function switchConnTab(tab) {
         if (actionBtn instanceof HTMLButtonElement) {
             actionBtn.className = 'btn-warning';
             actionBtn.disabled = false;
+            actionBtn.removeAttribute('aria-busy');
             if (actionIcon) { actionIcon.classList.remove('animate-spin'); actionIcon.innerHTML = '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>'; }
-            if (actionText) { actionText.textContent = t.clearAll || 'Clear All'; actionText.setAttribute('data-i18n', 'clearAll'); }
+            if (actionText) {
+                actionText.textContent = t.clearAll || 'Clear All';
+                actionText.setAttribute('data-i18n', 'clearAll');
+                delete actionText.dataset.idleI18n;
+                reserveLabelWidth(actionText, [actionText.textContent, t.clearing || 'Clearing…']);
+            }
         }
     }
 
@@ -389,8 +433,10 @@ function bindConnectionsEvents() {
             const label = document.getElementById('pause-conns-text');
             if (label) {
                 label.dataset.i18n = _connPaused ? 'resume' : 'pause';
-                label.textContent = _connPaused ? (t.resume || 'Resume') : (t.pause || 'Pause');
+                setReservedLabel(label, _connPaused ? (t.resume || 'Resume') : (t.pause || 'Pause'), [t.pause || 'Pause', t.resume || 'Resume']);
             }
+            // The glyph says what a click does: play while paused, pause while live.
+            setPauseGlyph(pauseBtn.querySelector(':scope > svg'), _connPaused);
         };
         // Re-entering the page starts live again; the kept button must say so too.
         _connPaused = false;
@@ -594,6 +640,7 @@ async function fetchAndRenderOnce(generation) {
         for (const conn of incomingConns) updateAccumulator(conn, now);
 
         cachedConnections = incomingConns;
+        activeLoaded = true;
 
         // ── Phase 3: Update UI ──
         _coreTotals = coreTotalsOf(data);
@@ -758,24 +805,31 @@ function syncCloseMatchingButton(/** @type {number} */ count) {
     const text = document.getElementById('action-btn-text');
     if (!btn || !text) return;
     const t = /** @type {any} */ (translations)[currentLang] ?? {};
-    if (currentConnTab === 'closed') {
-        // While searching, Clear removes only what the search shows: say so.
-        if (connectionsSearchQuery) {
-            text.textContent = (t.clearMatchingConns || 'Clear @@count@@ matching').replace('@@count@@', String(count));
-            btn.disabled = count === 0;
-        } else {
-            text.textContent = t.clearAll || 'Clear All';
-            btn.disabled = false;
-        }
-        return;
-    }
-    if (currentConnTab !== 'active' || _bulkCloseInFlight) return;
-    if (connectionsSearchQuery) {
-        text.textContent = (t.closeMatchingConns || 'Close @@count@@ matching').replace('@@count@@', String(count));
-        btn.disabled = count === 0;
-    } else {
-        text.textContent = t.closeAll || 'Close All';
-        btn.disabled = false;
+    const closed = currentConnTab === 'closed';
+    if (!closed && (currentConnTab !== 'active' || _bulkCloseInFlight)) return;
+    const allKey = closed ? 'clearAll' : 'closeAll';
+    const all = t[allKey] || (closed ? 'Clear All' : 'Close All');
+    const busy = closed ? (t.clearing || 'Clearing…') : (t.closing || 'Closing…');
+    // While searching, the action only touches what the search shows: say so.
+    const label = connectionsSearchQuery
+        ? (closed ? (t.clearMatchingConns || 'Clear @@count@@ matching') : (t.closeMatchingConns || 'Close @@count@@ matching')).replace('@@count@@', String(count))
+        : all;
+    btn.disabled = connectionsSearchQuery ? count === 0 : false;
+    // The counted label is rebuilt by the next poll, not by a translation pass.
+    if (connectionsSearchQuery) text.removeAttribute('data-i18n');
+    else text.setAttribute('data-i18n', allKey);
+    // Re-measure only when the words change (polls repeat the same label):
+    // the reservation covers the label and the busy label the action shows.
+    // Keyed on both, so the template's first label and a language change
+    // (which also changes the busy label) are measured too.
+    // A folded header clips the label to 1px, so nothing is measured: that
+    // is remembered as "folded" (not re-measured every poll) and retried when
+    // the header unfolds (the headerfit listener in initConnectionsPage).
+    const reserveKey = `${label}\u0000${busy}`;
+    const folded = `folded\u0000${reserveKey}`;
+    const reserved = text.dataset.reservedFor;
+    if (text.textContent !== label || (reserved !== reserveKey && reserved !== folded)) {
+        text.dataset.reservedFor = setReservedLabel(text, label, [label, busy]) ? reserveKey : folded;
     }
 }
 
@@ -807,13 +861,13 @@ function buildSearchEmptyState() {
     wrap.className = 'empty-state conn-search-empty';
     wrap.dataset.query = connectionsSearchQuery;
     wrap.dataset.lang = currentLang;
-    wrap.insertAdjacentHTML('beforeend', '<svg class="w-12 h-12 text-[var(--text-tertiary)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>');
+    wrap.insertAdjacentHTML('beforeend', '<div class="empty-state-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg></div>');
     const title = document.createElement('p');
-    title.className = 'conn-search-empty-title';
+    title.className = 'empty-state-title conn-search-empty-title';
     title.textContent = (t.connSearchNoMatch || 'No connections match “@@query@@”').replace('@@query@@', connectionsSearchQuery);
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'btn-ghost';
+    btn.className = 'btn-ghost empty-state-action';
     btn.textContent = t.clearSearch || 'Clear search';
     btn.addEventListener('click', clearConnectionsSearch);
     wrap.append(title, btn);
@@ -836,6 +890,9 @@ function renderConnectionList(connections, mode) {
     const emptyState = emptyTemplates.active;
     const closedEmptyState = emptyTemplates.closed;
     if (!container) return;
+    // Which tab the list's current content was rendered for.
+    const shownMode = container.dataset.mode;
+    container.dataset.mode = mode;
 
     const filtered = filterConnsBySearch(connections);
     if (mode === 'active' || mode === 'closed') syncCloseMatchingButton(filtered.length);
@@ -861,6 +918,22 @@ function renderConnectionList(connections, mode) {
         resetKeyedList(container);
         container.appendChild(buildSearchEmptyState());
         focusTabIfLost();
+        return;
+    }
+
+    // Nothing fetched yet (a search, a sort or the Active tab before the
+    // first answer): keep the list as it is instead of claiming it is empty.
+    // The Closed tab's content (its rows or "no closed connections") must not
+    // stay on screen under Active meanwhile, though.
+    // Nor may rows of connections closed since (the list is empty now) or an
+    // empty state of an earlier visit: only the hidden templates stay.
+    if (mode === 'active' && !activeLoaded && connections.length === 0) {
+        const stale = (shownMode && shownMode !== 'active')
+            || Array.from(container.children).some((el) => !el.classList.contains('hidden'));
+        if (stale) {
+            container.replaceChildren();
+            resetKeyedList(container);
+        }
         return;
     }
 
@@ -1491,19 +1564,19 @@ function showConnDetail(conn, mode, openerRow = null) {
     const closeBtnHtml = mode === 'active'
         ? `<button id="detail-close-btn" type="button" class="btn-danger mt-5 w-full justify-center">
              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-             <span>${t.closeConn || 'Close Connection'}</span>
+             <span data-i18n="closeConn">${t.closeConn || 'Close Connection'}</span>
            </button>`
         : '';
 
     const panelHtml = `
-    <div class="glass-card w-full max-w-lg p-6 relative" id="conn-detail-panel" role="dialog" aria-modal="true" aria-labelledby="conn-detail-title">
+    <div class="glass-card dialog-card w-full max-w-lg p-6 relative" id="conn-detail-panel" role="dialog" aria-modal="true" aria-labelledby="conn-detail-title">
         <!-- Header -->
         <div class="flex items-start justify-between mb-5">
             <div class="min-w-0 flex-1 pe-4">
                 <h3 class="dialog-title truncate" id="conn-detail-title">${host}</h3>
             </div>
-            <button id="detail-dismiss-btn" aria-label="${escapeHtml(t.dismiss || 'Close')}" class="shrink-0 w-8 h-8 rounded-full bg-[var(--zephyr-bg-muted)] border border-[var(--zephyr-border-default)] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--zephyr-bg-input)] transition-colors">
-                <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            <button id="detail-dismiss-btn" type="button" aria-label="${escapeHtml(t.dismiss || 'Close')}" data-i18n-aria-label="dismiss" class="dialog-close">
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
             </button>
         </div>
 
@@ -1557,7 +1630,7 @@ function showConnDetail(conn, mode, openerRow = null) {
     if (!bg) {
         bg = document.createElement('div');
         bg.id = 'conn-detail-bg';
-        bg.className = 'fixed inset-0 z-[105] hidden items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md transition-all duration-[var(--zephyr-time-micro)] opacity-0';
+        bg.className = 'fixed inset-0 z-[var(--z-modal)] hidden items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md transition-all duration-[var(--zephyr-time-micro)] opacity-0';
         document.body.appendChild(bg);
     }
 
@@ -1581,19 +1654,10 @@ function showConnDetail(conn, mode, openerRow = null) {
     activeDetailConnId = conn.id;
     activeDetailMode = mode;
 
-    // Animate in
+    // Animate in: the overlay fades, the card plays the shared dialog entrance.
+    // Closed before this frame (Escape at once): leave its fade-out alone.
     requestAnimationFrame(() => {
-        bg.classList.remove('opacity-0');
-        const panel = document.getElementById('conn-detail-panel');
-        if (panel) {
-            panel.style.transform = 'scale(0.96)';
-            panel.style.opacity = '0';
-            requestAnimationFrame(() => {
-                panel.style.transition = 'all 0.25s cubic-bezier(0.16, 1, 0.3, 1)';
-                panel.style.transform = 'scale(1)';
-                panel.style.opacity = '1';
-            });
-        }
+        if (detailToken === connDetailToken && activeDetailConnId === conn.id) bg.classList.remove('opacity-0');
     });
 
     // Dismiss handler
@@ -1602,11 +1666,7 @@ function showConnDetail(conn, mode, openerRow = null) {
         activeDetailMode = null;
         bg.classList.add('opacity-0');
         const panel = document.getElementById('conn-detail-panel');
-        if (panel) {
-            panel.style.transition = 'all 0.15s ease-in';
-            panel.style.transform = 'scale(0.96)';
-            panel.style.opacity = '0';
-        }
+        dialogLeave(panel);
         clearTimeout(connDetailHideTimer);
         connDetailHideTimer = setTimeout(() => {
             connDetailHideTimer = undefined;
@@ -1698,8 +1758,10 @@ function showConnDetail(conn, mode, openerRow = null) {
                 const active = document.activeElement;
                 if (!active || active === document.body || !active.isConnected) restoreDetailFocus(null, conn.id);
             } catch {
-                showNotification(t.closeConnFailed || 'Failed to close connection', 'error');
-                resetButton(closeBtn, '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>', t.closeConn || 'Close Connection');
+                // The language may have changed while the close was pending: read it now.
+                const tNow = /** @type {any} */ (translations)[currentLang] ?? t;
+                showNotification(tNow.closeConnFailed || 'Failed to close connection', 'error');
+                resetButton(closeBtn, '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>', tNow.closeConn || 'Close Connection');
             }
         });
     }
@@ -1964,7 +2026,9 @@ function updateClosedBadge() {
     // language change (which rewrites [data-i18n] text) keeps it.
     const count = document.getElementById('conn-tab-closed-count');
     if (!count) return;
-    count.textContent = ` · ${closedConnections.length}`;
+    // Only on a change: each write is a mutation the tab thumb re-measures for.
+    const text = ` · ${closedConnections.length}`;
+    if (count.textContent !== text) count.textContent = text;
 }
 
 // Removed: updateMetaLine — connections-meta line deleted from UI
@@ -1994,39 +2058,66 @@ function bindOnce(el) {
  * @param {object} t - i18n translations
  * @param {string} loadingText - translation key or fallback text
  */
+/** The spinner arc (icons.js loading) drawn inside a button's own <svg>. */
+const SPINNER_ARC = '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>';
+
 /**
+ * Put a button (Close All / Clear All, the detail dialog's Close Connection)
+ * into its working state: disabled and busy, its icon turned into the spinner,
+ * its label saying what is happening, at an unchanged width.
  * @param {HTMLElement} btn
  * @param {any} t
- * @param {string} loadingText
+ * @param {string} loadingText - translation key or fallback text
  */
 function setButtonLoading(btn, t, loadingText) {
     if (!btn) return;
     /** @type {HTMLButtonElement} */ (btn).disabled = true;
-    const icon = btn.querySelector('#action-btn-icon');
-    const text = btn.querySelector('#action-btn-text');
+    btn.setAttribute('aria-busy', 'true');
+    const icon = btn.querySelector(':scope > svg');
+    const text = /** @type {HTMLElement | null} */ (btn.querySelector(':scope > span'));
     if (icon) {
         icon.classList.add('animate-spin');
-        icon.innerHTML = '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>'; // nosemgrep: js-innerhtml-assignment — static HTML
+        setSvgContent(icon, SPINNER_ARC);
     }
-    if (text) text.textContent = t[loadingText] || loadingText;
+    if (text) {
+        setReservedLabel(text, t[loadingText] || loadingText, [text.textContent || '']);
+        // A language switch mid-action must translate the busy label, not
+        // put the idle one back (resetButton / switchConnTab restore it).
+        if (t[loadingText]) {
+            // Remember the idle key, or that there was none ('' = remove it
+            // again on reset), unless an earlier busy state already did.
+            const idleKey = text.getAttribute('data-i18n');
+            if (!('idleI18n' in text.dataset)) text.dataset.idleI18n = idleKey && idleKey !== loadingText ? idleKey : '';
+            text.setAttribute('data-i18n', loadingText);
+        }
+    }
 }
 
 /**
- * Reset a disabled button back to enabled state with original icon/text.
+ * Give a button back its idle icon and label. Its own <svg> and <span> (and
+ * their ids) stay in place; only their content changes.
  * @param {HTMLElement} btn
- * @param {string} iconSvg - innerHTML for the <svg> element
+ * @param {string} iconSvg - inner markup of the idle icon
  * @param {string} text - button label text
- */
-/**
- * @param {HTMLElement} btn
- * @param {string} iconSvg
- * @param {string} text
  */
 function resetButton(btn, iconSvg, text) {
     if (!btn) return;
     /** @type {HTMLButtonElement} */ (btn).disabled = false;
-    // eslint-disable-next-line no-unsanitized/property -- caller-validated: iconSvg/text are hardcoded SVG + i18n // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
-    btn.innerHTML = `<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">${iconSvg}</svg><span>${text}</span>`;
+    btn.removeAttribute('aria-busy');
+    const icon = btn.querySelector(':scope > svg');
+    const label = btn.querySelector(':scope > span');
+    if (icon) {
+        icon.classList.remove('animate-spin');
+        setSvgContent(icon, iconSvg);
+    }
+    if (label instanceof HTMLElement) {
+        label.textContent = text;
+        if ('idleI18n' in label.dataset) {
+            if (label.dataset.idleI18n) label.setAttribute('data-i18n', label.dataset.idleI18n);
+            else label.removeAttribute('data-i18n');
+            delete label.dataset.idleI18n;
+        }
+    }
 }
 
 /**

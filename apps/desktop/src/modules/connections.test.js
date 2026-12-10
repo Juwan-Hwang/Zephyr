@@ -168,12 +168,147 @@ describe('connections page list rendering', () => {
         expect(list().querySelector('#connections-empty')).toBeNull();
     });
 
+    it('does not leave the Closed tab\'s content under Active before the first answer', async () => {
+        mockedGetConnections.mockReturnValue(new Promise(() => {}));
+        initConnectionsPage();
+        await flush();
+        /** @type {HTMLElement} */ (document.getElementById('conn-tab-closed')).click();
+        expect(list().querySelector('#connections-closed-empty')).not.toBeNull();
+        /** @type {HTMLElement} */ (document.getElementById('conn-tab-active')).click();
+        expect(list().querySelector('#connections-closed-empty')).toBeNull();
+        // Nor does it claim there are no active connections yet.
+        expect(list().querySelector('#connections-empty')).toBeNull();
+    });
+
+    it('a failed close from the detail dialog gives its button back its own label key', async () => {
+        mockedGetConnections.mockResolvedValue({ connections: [conn('1', 'a.example', 0)] });
+        initConnectionsPage();
+        await flush();
+        openFirstRow();
+        vi.mocked(closeConnection).mockRejectedValueOnce(new Error('nope'));
+        const btn = /** @type {HTMLElement} */ (document.getElementById('detail-close-btn'));
+        btn.click();
+        await flush();
+        const label = /** @type {HTMLElement} */ (btn.querySelector(':scope > span'));
+        expect(label.getAttribute('data-i18n')).toBe('closeConn');
+        expect(label.textContent).toBe('Close Connection');
+    });
+
+    it('a translated busy label shows while closing and gives the idle key back when the close fails', async () => {
+        const i18n = /** @type {any} */ (await import('../i18n.js'));
+        i18n.translations.en.closing = 'Closing…';
+        i18n.translations.en.closeConn = 'Close Connection';
+        try {
+            mockedGetConnections.mockResolvedValue({ connections: [conn('1', 'a.example', 0)] });
+            initConnectionsPage();
+            await flush();
+            openFirstRow();
+            /** @type {(reason?: any) => void} */
+            let failClose = () => {};
+            vi.mocked(closeConnection).mockImplementationOnce(() => new Promise((_, reject) => { failClose = reject; }));
+            const btn = /** @type {HTMLElement} */ (document.getElementById('detail-close-btn'));
+            btn.click();
+            await flush();
+            const label = /** @type {HTMLElement} */ (btn.querySelector(':scope > span'));
+            expect(label.getAttribute('data-i18n')).toBe('closing');
+            expect(label.textContent).toBe('Closing…');
+            failClose(new Error('nope'));
+            await flush();
+            expect(label.getAttribute('data-i18n')).toBe('closeConn');
+            expect(label.textContent).toBe('Close Connection');
+        } finally {
+            delete i18n.translations.en.closing;
+            delete i18n.translations.en.closeConn;
+        }
+    });
+
+    it('a revisit does not claim there are no active connections before its first answer', async () => {
+        mockedGetConnections.mockResolvedValue({ connections: [] });
+        initConnectionsPage();
+        await flush();
+        expect(list().querySelector('#connections-empty')).not.toBeNull();
+        destroyConnectionsPage();
+
+        mockedGetConnections.mockReturnValue(new Promise(() => {}));
+        initConnectionsPage();
+        await flush();
+        /** @type {HTMLElement} */ (document.getElementById('conn-tab-closed')).click();
+        /** @type {HTMLElement} */ (document.getElementById('conn-tab-active')).click();
+        expect(list().querySelector('#connections-empty')).toBeNull();
+    });
+
+    it('a revisit hides the last visit\'s empty state before its first answer, without a tab change', async () => {
+        mockedGetConnections.mockResolvedValue({ connections: [] });
+        initConnectionsPage();
+        await flush();
+        expect(list().querySelector('#connections-empty:not(.hidden)')).not.toBeNull();
+        destroyConnectionsPage();
+
+        mockedGetConnections.mockReturnValue(new Promise(() => {}));
+        initConnectionsPage();
+        await flush();
+        expect(list().querySelector('#connections-empty:not(.hidden)')).toBeNull();
+    });
+
+    it('a row closed on a revisit before its first answer leaves the list, without an empty state', async () => {
+        mockedGetConnections.mockResolvedValue({ connections: [conn('1', 'a.example', 0)] });
+        initConnectionsPage();
+        await flush();
+        destroyConnectionsPage();
+
+        mockedGetConnections.mockReturnValue(new Promise(() => {}));
+        initConnectionsPage();
+        await flush();
+        expect(rows().map(hostOf)).toEqual(['a.example']);
+        /** @type {HTMLElement} */ (rows()[0].querySelector('[data-close-conn]')).click();
+        await flush();
+        expect(rows()).toHaveLength(0);
+        expect(list().querySelector('#connections-empty:not(.hidden)')).toBeNull();
+    });
+
+    it('Close All stays busy when the user leaves its tab and comes back while it runs', async () => {
+        mockedGetConnections.mockResolvedValue({ connections: [conn('1', 'a.example', 0)] });
+        initConnectionsPage();
+        await flush();
+        const finishClose = await holdClose(closeAllConnections, 'close-all-conns-btn');
+        /** @type {HTMLElement} */ (document.getElementById('conn-tab-closed')).click();
+        /** @type {HTMLElement} */ (document.getElementById('conn-tab-active')).click();
+        const btn = /** @type {HTMLButtonElement} */ (document.getElementById('close-all-conns-btn'));
+        expect(btn.disabled).toBe(true);
+        expect(btn.getAttribute('aria-busy')).toBe('true');
+        finishClose(undefined);
+        await flush();
+        await flush();
+        expect(btn.getAttribute('aria-busy')).toBeNull();
+    });
+
+    it('reserves the bulk-action width once a folded header unfolds', async () => {
+        mockedGetConnections.mockResolvedValue({ connections: [conn('1', 'a.example', 0)] });
+        initConnectionsPage();
+        await flush();
+        // jsdom lays nothing out: every label measures 0, as a folded one does.
+        const text = /** @type {HTMLElement} */ (document.getElementById('action-btn-text'));
+        expect(text.dataset.reservedFor?.startsWith('folded\u0000')).toBe(true);
+        expect(text.style.minWidth).toBe('');
+
+        const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+            .mockImplementation(function () { return /** @type {DOMRect} */ ({ width: 8 * (this.textContent || '').length }); });
+        try {
+            const header = /** @type {HTMLElement} */ (document.querySelector('[data-page="connections"] > header'));
+            header.dispatchEvent(new CustomEvent('headerfit', { detail: { applied: 0 } }));
+            expect(text.style.minWidth).not.toBe('');
+            expect(text.dataset.reservedFor?.startsWith('folded\u0000')).toBe(false);
+        } finally {
+            rect.mockRestore();
+        }
+    });
+
     it('has proper aria-label and data-i18n-aria-label attributes on search input', async () => {
         mockedGetConnections.mockResolvedValue({ connections: [] });
         initConnectionsPage();
         await flush();
         const input = /** @type {HTMLInputElement} */ (document.getElementById('connections-search-input'));
-        expect(input.getAttribute('aria-label')).toBe('Search connections...');
+        expect(input.getAttribute('aria-label')).toBe('Search connections…');
         expect(input.getAttribute('data-i18n-aria-label')).toBe('searchConnections');
         const actionIcon = document.getElementById('action-btn-icon');
         expect(actionIcon?.getAttribute('aria-hidden')).toBe('true');
