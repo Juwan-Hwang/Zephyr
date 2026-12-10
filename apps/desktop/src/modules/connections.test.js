@@ -168,12 +168,38 @@ describe('connections page list rendering', () => {
         expect(list().querySelector('#connections-empty')).toBeNull();
     });
 
+    it('does not leave the Closed tab\'s content under Active before the first answer', async () => {
+        mockedGetConnections.mockReturnValue(new Promise(() => {}));
+        initConnectionsPage();
+        await flush();
+        /** @type {HTMLElement} */ (document.getElementById('conn-tab-closed')).click();
+        expect(list().querySelector('#connections-closed-empty')).not.toBeNull();
+        /** @type {HTMLElement} */ (document.getElementById('conn-tab-active')).click();
+        expect(list().querySelector('#connections-closed-empty')).toBeNull();
+        // Nor does it claim there are no active connections yet.
+        expect(list().querySelector('#connections-empty')).toBeNull();
+    });
+
+    it('a failed close from the detail dialog gives its button back its own label key', async () => {
+        mockedGetConnections.mockResolvedValue({ connections: [conn('1', 'a.example', 0)] });
+        initConnectionsPage();
+        await flush();
+        openFirstRow();
+        vi.mocked(closeConnection).mockRejectedValueOnce(new Error('nope'));
+        const btn = /** @type {HTMLElement} */ (document.getElementById('detail-close-btn'));
+        btn.click();
+        await flush();
+        const label = /** @type {HTMLElement} */ (btn.querySelector(':scope > span'));
+        expect(label.getAttribute('data-i18n')).toBe('closeConn');
+        expect(label.textContent).toBe('Close Connection');
+    });
+
     it('has proper aria-label and data-i18n-aria-label attributes on search input', async () => {
         mockedGetConnections.mockResolvedValue({ connections: [] });
         initConnectionsPage();
         await flush();
         const input = /** @type {HTMLInputElement} */ (document.getElementById('connections-search-input'));
-        expect(input.getAttribute('aria-label')).toBe('Search connections...');
+        expect(input.getAttribute('aria-label')).toBe('Search connections…');
         expect(input.getAttribute('data-i18n-aria-label')).toBe('searchConnections');
         const actionIcon = document.getElementById('action-btn-icon');
         expect(actionIcon?.getAttribute('aria-hidden')).toBe('true');

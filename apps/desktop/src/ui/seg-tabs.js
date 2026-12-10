@@ -21,6 +21,8 @@
  * @module ui/seg-tabs
  */
 
+import { layoutWidth } from './reserve-width.js';
+
 const SELECTED = '.seg-tab.active, .seg-tab[aria-selected="true"], .seg-tab[aria-checked="true"]';
 const SELECTED_WEIGHT = '600';
 
@@ -50,7 +52,7 @@ function reserveBoldWidth(tabs) {
         if (tab.classList.contains('flex-1')) continue; // stretched tabs already share the track evenly
         const prev = tab.style.fontWeight;
         tab.style.fontWeight = SELECTED_WEIGHT;
-        const bold = tab.getBoundingClientRect().width;
+        const bold = layoutWidth(tab); // layout px, not the --ui-scale'd rectangle
         tab.style.fontWeight = prev;
         if (bold > 0) tab.style.minWidth = `${Math.ceil(bold)}px`;
     }
@@ -90,6 +92,18 @@ export function syncSegTabs(track, { animate = true } = {}) {
     }
 }
 
+/**
+ * Stop watching a track that left the document (a closed dialog, a page that
+ * re-rendered): the ResizeObserver would otherwise keep it, and everything
+ * inside it, alive. Re-inserted later, it is picked up again as new.
+ * @param {HTMLElement} track
+ */
+function forget(track) {
+    resizeObserver?.unobserve(track);
+    known.delete(track);
+    pending.delete(track);
+}
+
 /** @param {HTMLElement} track @param {boolean} animate */
 function schedule(track, animate) {
     if (!animate) known.delete(track);
@@ -100,7 +114,7 @@ function schedule(track, animate) {
         const tracks = Array.from(pending);
         pending.clear();
         for (const t of tracks) {
-            if (!t.isConnected) continue;
+            if (!t.isConnected) { forget(t); continue; }
             const first = !known.has(t);
             if (first) {
                 known.add(t);
@@ -109,6 +123,19 @@ function schedule(track, animate) {
             syncSegTabs(t, { animate: !first });
         }
     });
+}
+
+/**
+ * The `.seg-tabs` tracks in `n` (itself included). A leaf (a log line's text,
+ * a table cell) is answered without a subtree scan: list pages add and drop
+ * such nodes constantly.
+ * @param {HTMLElement} n
+ * @returns {HTMLElement[]}
+ */
+function tracksIn(n) {
+    if (n.matches('.seg-tabs')) return [n];
+    if (!n.firstElementChild) return [];
+    return /** @type {HTMLElement[]} */ (Array.from(n.querySelectorAll('.seg-tabs')));
 }
 
 /**
@@ -126,10 +153,13 @@ export function initSegTabs(root = document.body) {
             const target = r.target instanceof Element ? r.target : r.target.parentElement;
             if (!target || target.classList.contains('seg-thumb')) continue;
             if (r.type === 'childList') {
+                r.removedNodes.forEach((n) => {
+                    if (!(n instanceof HTMLElement) || n.isConnected) return;
+                    tracksIn(n).forEach((t) => forget(t));
+                });
                 r.addedNodes.forEach((n) => {
                     if (!(n instanceof HTMLElement)) return;
-                    if (n.matches('.seg-tabs')) schedule(n, false);
-                    n.querySelectorAll('.seg-tabs').forEach((t) => schedule(/** @type {HTMLElement} */ (t), false));
+                    tracksIn(n).forEach((t) => schedule(t, false));
                 });
             }
             const track = /** @type {HTMLElement | null} */ (target.closest('.seg-tabs'));
@@ -147,5 +177,8 @@ export function initSegTabs(root = document.body) {
         mo.disconnect();
         resizeObserver?.disconnect();
         resizeObserver = null;
+        if (frame) cancelAnimationFrame(frame);
+        frame = 0;
+        pending.clear();
     };
 }
