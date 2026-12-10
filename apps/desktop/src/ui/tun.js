@@ -81,6 +81,12 @@ export function mirrorTunToggle(toggle) {
         toggle.indeterminate = home()?.indeterminate === true;
         toggle.dispatchEvent(new Event('tun-state-synced'));
     };
+    // Mounted while a switch is already in flight: the subscription below
+    // only reports changes, so start from the current state.
+    if (appStore.get('isNetworkUpdating')) {
+        toggle.disabled = true;
+        toggle.setAttribute('aria-busy', 'true');
+    }
     const unsubs = [
         // A store change carries the new state (tray, Restore Defaults) even
         // before the home toggle has caught up.
@@ -88,6 +94,8 @@ export function mirrorTunToggle(toggle) {
         // No second click while a switch is in flight; re-read when it settles.
         appStore.subscribe('isNetworkUpdating', (/** @type {boolean} */ busy) => {
             toggle.disabled = !!busy;
+            if (busy) toggle.setAttribute('aria-busy', 'true');
+            else toggle.removeAttribute('aria-busy');
             if (!busy) sync();
         }),
     ];
