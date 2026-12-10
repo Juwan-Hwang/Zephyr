@@ -11,7 +11,7 @@ vi.mock('../api.js', () => ({
     isIpcAvailable: vi.fn().mockReturnValue(true),
 }));
 
-const { showNotification } = await import('./notifications.js');
+const { showNotification, showModal } = await import('./notifications.js');
 const { setLanguage } = await import('../i18n.js');
 
 describe('showNotification capacity', () => {
@@ -53,4 +53,54 @@ describe('showNotification capacity', () => {
         expect(closeBtn?.getAttribute('aria-label')).toBe('关闭');
         expect(closeBtn?.getAttribute('title')).toBe('关闭');
     });
+});
+
+describe('showModal exit', () => {
+    it('stays closed when Enter submits before its first frame', async () => {
+        vi.useFakeTimers();
+        try {
+            document.body.innerHTML = `<div id="modal-bg" class="hidden opacity-0"><div id="modal-container">
+                <h3 id="modal-title"></h3><div id="modal-content-area"></div><button id="modal-cancel"></button><button id="modal-confirm"></button>
+            </div></div>`;
+            const bg = /** @type {HTMLElement} */ (document.getElementById('modal-bg'));
+            const result = showModal('Rename', 'Name', 'abc');
+            const input = /** @type {HTMLInputElement} */ (document.getElementById('modal-input'));
+            expect(input).not.toBeNull();
+            input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+            await vi.advanceTimersByTimeAsync(20);
+            // The entrance frame must not bring the fading dialog back.
+            expect(bg.classList.contains('opacity-0')).toBe(true);
+            await vi.advanceTimersByTimeAsync(300);
+            await expect(result).resolves.toBe('abc');
+            expect(bg.classList.contains('hidden')).toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('takes the dialog out of reach while it fades, and back in when reopened', async () => {
+        vi.useFakeTimers();
+        try {
+            document.body.innerHTML = `<div id="modal-bg" class="hidden opacity-0"><div id="modal-container">
+                <h3 id="modal-title"></h3><div id="modal-content-area"></div><button id="modal-cancel"></button><button id="modal-confirm"></button>
+            </div></div>`;
+            const container = /** @type {HTMLElement} */ (document.getElementById('modal-container'));
+            /** @type {(v: null) => void} */
+            let closeFn = () => {};
+            const first = showModal('Import', '', '', true, '<button id="go">Go</button>', (_area, close) => { closeFn = close; });
+            await vi.advanceTimersByTimeAsync(20);
+            expect(container.inert).toBe(false);
+            closeFn(null);
+            // Backdrop / Escape close: the custom content cannot be used during the fade.
+            expect(container.inert).toBe(true);
+            await vi.advanceTimersByTimeAsync(300);
+            await first;
+            void showModal('Again');
+            expect(container.inert).toBe(false);
+            expect(container.classList.contains('is-leaving')).toBe(false);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
 });

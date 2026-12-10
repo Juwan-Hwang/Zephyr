@@ -2642,7 +2642,12 @@ async fn rate_limited_register_shortcut(
     action: String,
     accelerator: String,
 ) -> Result<(), String> {
-    rate_limit!(rate_limiter, "register_shortcut", 500);
+    // Per action: registering several shortcuts in a row (start-up, turning
+    // shortcuts back on, moving a key to another action) is not spam. Only a
+    // supported action gets a bucket, so made-up names cannot dodge the limit.
+    let known = global_shortcut::known_action(&action)
+        .ok_or_else(|| format!("Unknown shortcut action '{action}'"))?;
+    rate_limit!(rate_limiter, &format!("register_shortcut:{known}"), 500);
     global_shortcut::register_shortcut(app, shortcut_state, action, accelerator)
 }
 
@@ -2653,7 +2658,9 @@ async fn rate_limited_unregister_shortcut(
     shortcut_state: tauri::State<'_, global_shortcut::ShortcutRegistry>,
     action: String,
 ) -> Result<(), String> {
-    rate_limit!(rate_limiter, "unregister_shortcut", 500);
+    let known = global_shortcut::known_action(&action)
+        .ok_or_else(|| format!("Unknown shortcut action '{action}'"))?;
+    rate_limit!(rate_limiter, &format!("unregister_shortcut:{known}"), 500);
     global_shortcut::unregister_shortcut(app, shortcut_state, action)
 }
 

@@ -11,6 +11,7 @@
 import { t } from '../i18n.js';
 import { readCoreLog } from '../api.js';
 import { appStore } from './state.js';
+import { reserveLabelWidth, setReservedLabel } from './reserve-width.js';
 
 const LOG_TAIL_LINES = 40;
 
@@ -152,12 +153,12 @@ export function showCoreStartError(message) {
 
     const retry = document.createElement('button');
     retry.type = 'button';
-    retry.className = 'core-error-retry';
+    retry.className = 'btn-accent core-error-retry';
     retry.textContent = t('retry');
 
     const logsBtn = document.createElement('button');
     logsBtn.type = 'button';
-    logsBtn.className = 'core-error-retry is-secondary';
+    logsBtn.className = 'btn-ghost core-error-retry is-secondary';
     logsBtn.textContent = t('coreErrorViewLog');
     logsBtn.setAttribute('aria-expanded', 'false');
 
@@ -193,6 +194,8 @@ export function showCoreStartError(message) {
     text.append(title, sub, detail);
     card.append(icon, text, actions, log);
     placeCard(card);
+    // Retry → Loading… at one width from the start, not from the first press.
+    reserveLabelWidth(retry, [t('retry'), t('loading')]);
     const mainEl = document.getElementById('app-main-container');
     mainEl?.classList.add(DOWN_CLASS);
     // The dimming blocks the mouse only; inert keeps keyboard users out as well.
@@ -226,7 +229,8 @@ export function showCoreStartError(message) {
     return new Promise((resolve) => {
         retry.addEventListener('click', () => {
             retry.disabled = true;
-            retry.textContent = t('loading');
+            retry.setAttribute('aria-busy', 'true');
+            setReservedLabel(retry, t('loading'), [t('retry')]);
             resolve();
         }, { once: true });
     });

@@ -69,6 +69,8 @@ import { createFocusTrap } from '../utils/focus-trap.js';
 const _modalTraps = new WeakMap();
 /** Shortest automatic latency-test interval the smart settings accept (seconds). */
 const SMART_MIN_TEST_INTERVAL_SECS = 60;
+/** Bumped by each click on the smart settings button; only the newest builds its dialog. */
+let smartConfigOpenSeq = 0;
 /** Remove a still-open dialog by id, releasing its focus trap first. @param {string} id */
 function dropOpenModal(id) {
     const el = document.getElementById(id);
@@ -105,6 +107,7 @@ import { createClientVersionFetcher, DEFAULT_MAX_ATTEMPTS, isValidClientVersions
 import { uaTripleFromBackendUA, createUaEditTracker, trimLikeRust } from './settings/ua-triple.js';
 import { configUpdateOutcome, configUpdateIsCurrent, configUpdateRevision, updateConfigThenSync } from './config-update.js';
 import { readRunningProfile } from './running-profile.js';
+import { dialogEnter, dialogLeave } from './dialog-motion.js';
 
 /** The privacy policy (Settings › About). */
 export const PRIVACY_POLICY_URL = 'https://github.com/Juwan-Hwang/Zephyr/blob/main/PRIVACY.md';
@@ -1125,11 +1128,11 @@ function initLogSettingsModal() {
         modal.className = 'fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md';
         // eslint-disable-next-line no-unsanitized/property -- i18n translation keys escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
         modal.innerHTML = `
-            <div class="glass-card w-[420px] p-6 space-y-5" role="dialog" aria-modal="true" aria-labelledby="log-modal-title">
+            <div class="glass-card dialog-card w-[420px] p-6 space-y-5" role="dialog" aria-modal="true" aria-labelledby="log-modal-title">
                 <div class="flex items-center justify-between">
                     <h3 id="log-modal-title" class="dialog-title">${escapeHtml(t.logSettingsTitle || 'Log Settings')}</h3>
-                    <button type="button" id="log-modal-close" class="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors" aria-label="${escapeHtml(t.close || 'Close')}">
-                        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                    <button type="button" id="log-modal-close" class="dialog-close" aria-label="${escapeHtml(t.close || 'Close')}">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
                     </button>
                 </div>
 
@@ -1178,28 +1181,14 @@ function initLogSettingsModal() {
         document.body.appendChild(modal);
         document.body.style.overflow = 'hidden';
 
-        // Animate in
-        requestAnimationFrame(() => {
-            const panel = modal.querySelector('.glass-card');
-            if (panel instanceof HTMLElement) {
-                panel.style.transform = 'scale(0.96)';
-                panel.style.opacity = '0';
-                requestAnimationFrame(() => {
-                    panel.style.transition = 'all 0.25s cubic-bezier(0.16, 1, 0.3, 1)';
-                    panel.style.transform = 'scale(1)';
-                    panel.style.opacity = '1';
-                });
-            }
-        });
+        dialogEnter(modal.querySelector('.glass-card'));
 
         const closeModal = () => {
             logTrap.deactivate();
             document.body.style.overflow = '';
             const panel = modal.querySelector('.glass-card');
             if (panel instanceof HTMLElement) {
-                panel.style.transition = 'all 0.15s ease-in';
-                panel.style.transform = 'scale(0.96)';
-                panel.style.opacity = '0';
+                dialogLeave(panel);
                 setTimeout(() => modal.remove(), 150);
             } else {
                 modal.remove();
@@ -1323,11 +1312,11 @@ function initLogSettingsModal() {
         modal.className = 'fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md';
         // eslint-disable-next-line no-unsanitized/property -- i18n translation keys escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
         modal.innerHTML = `
-            <div class="glass-card w-[480px] p-6 space-y-4" role="dialog" aria-modal="true" aria-labelledby="log-export-title">
+            <div class="glass-card dialog-card w-[480px] p-6 space-y-4" role="dialog" aria-modal="true" aria-labelledby="log-export-title">
                 <div class="flex items-center justify-between">
                     <h3 id="log-export-title" class="dialog-title">${escapeHtml(t.logExportTitle || 'Export Logs')}</h3>
-                    <button type="button" id="log-export-modal-close" class="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors" aria-label="${escapeHtml(t.close || 'Close')}">
-                        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                    <button type="button" id="log-export-modal-close" class="dialog-close" aria-label="${escapeHtml(t.close || 'Close')}">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
                     </button>
                 </div>
 
@@ -1390,28 +1379,14 @@ function initLogSettingsModal() {
         document.body.appendChild(modal);
         document.body.style.overflow = 'hidden';
 
-        // Animate in
-        requestAnimationFrame(() => {
-            const panel = modal.querySelector('.glass-card');
-            if (panel instanceof HTMLElement) {
-                panel.style.transform = 'scale(0.96)';
-                panel.style.opacity = '0';
-                requestAnimationFrame(() => {
-                    panel.style.transition = 'all 0.25s cubic-bezier(0.16, 1, 0.3, 1)';
-                    panel.style.transform = 'scale(1)';
-                    panel.style.opacity = '1';
-                });
-            }
-        });
+        dialogEnter(modal.querySelector('.glass-card'));
 
         const closeModal = () => {
             exportTrap.deactivate();
             document.body.style.overflow = '';
             const panel = modal.querySelector('.glass-card');
             if (panel instanceof HTMLElement) {
-                panel.style.transition = 'all 0.15s ease-in';
-                panel.style.transform = 'scale(0.96)';
-                panel.style.opacity = '0';
+                dialogLeave(panel);
                 setTimeout(() => modal.remove(), 150);
             } else {
                 modal.remove();
@@ -1519,11 +1494,11 @@ function initLicensesModal() {
         modal.className = 'fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md p-4';
         // eslint-disable-next-line no-unsanitized/property -- title/close labels escaped via escapeHtml(); the license body is set via textContent, never innerHTML // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
         modal.innerHTML = `
-            <div class="glass-card flex max-h-full w-[min(760px,92vw)] flex-col gap-4 p-6" role="dialog" aria-modal="true" aria-labelledby="licenses-modal-title">
+            <div class="glass-card dialog-card flex max-h-full w-[min(760px,92vw)] flex-col gap-4 p-6" role="dialog" aria-modal="true" aria-labelledby="licenses-modal-title">
                 <div class="flex shrink-0 items-center justify-between">
                     <h3 id="licenses-modal-title" class="dialog-title">${escapeHtml(t.thirdPartyLicenses || 'Third-party Licenses')}</h3>
-                    <button type="button" id="licenses-modal-close" class="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors" aria-label="${escapeHtml(t.close || 'Close')}">
-                        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                    <button type="button" id="licenses-modal-close" class="dialog-close" aria-label="${escapeHtml(t.close || 'Close')}">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
                     </button>
                 </div>
                 <pre id="licenses-modal-body" tabindex="0" aria-labelledby="licenses-modal-title" class="select-text max-h-[65vh] min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-[var(--text-secondary)]"></pre>
@@ -1536,28 +1511,14 @@ function initLicensesModal() {
         document.body.appendChild(modal);
         document.body.style.overflow = 'hidden';
 
-        // Animate in (same pattern as the log settings dialog)
-        requestAnimationFrame(() => {
-            const panel = modal.querySelector('.glass-card');
-            if (panel instanceof HTMLElement) {
-                panel.style.transform = 'scale(0.96)';
-                panel.style.opacity = '0';
-                requestAnimationFrame(() => {
-                    panel.style.transition = 'all 0.25s cubic-bezier(0.16, 1, 0.3, 1)';
-                    panel.style.transform = 'scale(1)';
-                    panel.style.opacity = '1';
-                });
-            }
-        });
+        dialogEnter(modal.querySelector('.glass-card'));
 
         const closeModal = () => {
             trap.deactivate();
             document.body.style.overflow = '';
             const panel = modal.querySelector('.glass-card');
             if (panel instanceof HTMLElement) {
-                panel.style.transition = 'all 0.15s ease-in';
-                panel.style.transform = 'scale(0.96)';
-                panel.style.opacity = '0';
+                dialogLeave(panel);
                 setTimeout(() => modal.remove(), 150);
             } else {
                 modal.remove();
@@ -3425,26 +3386,21 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             return;
         }
         if (portModal) {
+            // Reopened inside the close's fade: drop its pending hide, or it
+            // hides this dialog while its focus trap is active.
+            clearTimeout(portModalHideTimer);
+            portModalHideTimer = undefined;
             portModal.classList.remove('hidden');
             portModal.classList.add('flex');
-            // Animate in
-            requestAnimationFrame(() => {
-                const inner = portModal.querySelector('.glass-card');
-                if (inner instanceof HTMLElement) {
-                    inner.style.transform = 'scale(0.96)';
-                    inner.style.opacity = '0';
-                    requestAnimationFrame(() => {
-                        inner.style.transition = 'all 0.25s cubic-bezier(0.16, 1, 0.3, 1)';
-                        inner.style.transform = 'scale(1)';
-                        inner.style.opacity = '1';
-                    });
-                }
-            });
+            dialogEnter(portModal.querySelector('.glass-card'));
             if (portFocusTrap) portFocusTrap.destroy();
             portFocusTrap = createFocusTrap(portModal, { onEscape: closePortModal });
             portFocusTrap.activate();
         }
     }
+
+    /** @type {ReturnType<typeof setTimeout> | undefined} Pending hide of the closing port modal. */
+    let portModalHideTimer;
 
     /**
      * Close the port config modal.
@@ -3456,10 +3412,10 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
         }
         const inner = portModal.querySelector('.glass-card');
         if (inner instanceof HTMLElement) {
-            inner.style.transition = 'all 0.15s ease-in';
-            inner.style.transform = 'scale(0.96)';
-            inner.style.opacity = '0';
-            setTimeout(() => {
+            dialogLeave(inner);
+            clearTimeout(portModalHideTimer);
+            portModalHideTimer = setTimeout(() => {
+                portModalHideTimer = undefined;
                 portModal.classList.add('hidden');
                 portModal.classList.remove('flex');
             }, 150);
@@ -4367,6 +4323,9 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
         smartConfigBtn.onclick = async () => {
             // Remove existing modal if any
             dropOpenModal('smart-config-modal');
+            // Clicks made while the config loads open one dialog: the last
+            // click's, built after its own load.
+            const openSeq = ++smartConfigOpenSeq;
 
             /** @type {Record<string, any>} */
             const t = /** @type {any} */ (translations)[appStore.get('currentLang')] ?? {};
@@ -4379,6 +4338,8 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             } catch (err) {
                 settingsLogger.error('[smart] Failed to load config:', err);
             }
+            if (openSeq !== smartConfigOpenSeq) return;
+            dropOpenModal('smart-config-modal');
 
             // smart.toml keeps these nested (score.weights, score.decay, scheduler).
             const score0 = /** @type {any} */ (config)?.score || {};
@@ -4404,11 +4365,11 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             // here; it would produce visible "&amp;" artifacts in the number inputs.
             // eslint-disable-next-line no-unsanitized/property -- i18n translation keys escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
             modal.innerHTML = `
-                <div class="glass-card w-[460px] p-6 space-y-5" role="dialog" aria-modal="true" aria-labelledby="smart-modal-title">
+                <div class="glass-card dialog-card w-[460px] p-6 space-y-5" role="dialog" aria-modal="true" aria-labelledby="smart-modal-title">
                     <div class="flex items-center justify-between">
                         <h3 id="smart-modal-title" class="dialog-title">${escapeHtml(t.smartProxyConfigTitle || 'Node Scoring Parameters')}</h3>
-                        <button type="button" id="smart-modal-close" class="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors" aria-label="${escapeHtml(t.close || 'Close')}">
-                            <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                        <button type="button" id="smart-modal-close" class="dialog-close" aria-label="${escapeHtml(t.close || 'Close')}">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
                         </button>
                     </div>
                     <fieldset class="space-y-2" aria-labelledby="smart-weights-legend">
@@ -4457,27 +4418,13 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
 
             document.body.appendChild(modal);
 
-            // Animate in
-            requestAnimationFrame(() => {
-                const panel = modal.querySelector('.glass-card');
-                if (panel instanceof HTMLElement) {
-                    panel.style.transform = 'scale(0.96)';
-                    panel.style.opacity = '0';
-                    requestAnimationFrame(() => {
-                        panel.style.transition = 'all 0.25s cubic-bezier(0.16, 1, 0.3, 1)';
-                        panel.style.transform = 'scale(1)';
-                        panel.style.opacity = '1';
-                    });
-                }
-            });
+            dialogEnter(modal.querySelector('.glass-card'));
 
             const closeModal = () => {
                 smartTrap.deactivate();
                 const panel = modal.querySelector('.glass-card');
                 if (panel instanceof HTMLElement) {
-                    panel.style.transition = 'all 0.15s ease-in';
-                    panel.style.transform = 'scale(0.96)';
-                    panel.style.opacity = '0';
+                    dialogLeave(panel);
                     setTimeout(() => modal.remove(), 150);
                 } else {
                     modal.remove();
