@@ -21,13 +21,21 @@
  * @module ui/seg-tabs
  */
 
+import { layoutWidth } from './reserve-width.js';
+
 const SELECTED = '.seg-tab.active, .seg-tab[aria-selected="true"], .seg-tab[aria-checked="true"]';
 const SELECTED_WEIGHT = '600';
 
 /** @type {WeakSet<Element>} */
 const known = new WeakSet();
-/** @type {Set<HTMLElement>} */
-const pending = new Set();
+/**
+ * Tracks to sync next frame. `animate`: a selection moved (slide to it);
+ * `remeasure`: a label or the size changed (measure the tabs again). Both can
+ * land in one frame (a poll rewriting a count while a tab is clicked): the
+ * thumb then still slides, to the remeasured tab.
+ * @type {Map<HTMLElement, { animate: boolean, remeasure: boolean }>}
+ */
+const pending = new Map();
 let frame = 0;
 /** @type {ResizeObserver | null} */
 let resizeObserver = null;
@@ -50,7 +58,7 @@ function reserveBoldWidth(tabs) {
         if (tab.classList.contains('flex-1')) continue; // stretched tabs already share the track evenly
         const prev = tab.style.fontWeight;
         tab.style.fontWeight = SELECTED_WEIGHT;
-        const bold = tab.getBoundingClientRect().width;
+        const bold = layoutWidth(tab); // layout px, not the --ui-scale'd rectangle
         tab.style.fontWeight = prev;
         if (bold > 0) tab.style.minWidth = `${Math.ceil(bold)}px`;
     }
@@ -59,10 +67,12 @@ function reserveBoldWidth(tabs) {
 /**
  * Place the track's thumb under its selected tab.
  * @param {HTMLElement} track - A `.seg-tabs` element.
- * @param {{ animate?: boolean }} [opts] - `animate: false` jumps without sliding
- *   (first placement, a track that just became visible, a resize).
+ * @param {{ animate?: boolean, remeasure?: boolean }} [opts] - `animate: false`
+ *   jumps without sliding (first placement, a track that just became visible,
+ *   a resize). `remeasure` (default: when not animating) reserves the tabs'
+ *   bold widths again.
  */
-export function syncSegTabs(track, { animate = true } = {}) {
+export function syncSegTabs(track, { animate = true, remeasure = !animate } = {}) {
     let thumb = /** @type {HTMLElement | null} */ (track.querySelector(':scope > .seg-thumb'));
     if (!thumb) {
         thumb = document.createElement('span');
@@ -73,7 +83,7 @@ export function syncSegTabs(track, { animate = true } = {}) {
         animate = false;
     }
     const tabs = tabsOf(track);
-    if (!animate) reserveBoldWidth(tabs);
+    if (remeasure || !animate) reserveBoldWidth(tabs);
     const selected = /** @type {HTMLElement | null} */ (tabs.find((t) => t.matches(SELECTED)) || null);
     if (!selected || selected.offsetWidth === 0) {
         thumb.classList.add('is-hidden');
@@ -90,25 +100,53 @@ export function syncSegTabs(track, { animate = true } = {}) {
     }
 }
 
+/**
+ * Stop watching a track that left the document (a closed dialog, a page that
+ * re-rendered): the ResizeObserver would otherwise keep it, and everything
+ * inside it, alive. Re-inserted later, it is picked up again as new.
+ * @param {HTMLElement} track
+ */
+function forget(track) {
+    resizeObserver?.unobserve(track);
+    known.delete(track);
+    pending.delete(track);
+}
+
 /** @param {HTMLElement} track @param {boolean} animate */
 function schedule(track, animate) {
-    if (!animate) known.delete(track);
-    pending.add(track);
+    const prev = pending.get(track);
+    pending.set(track, {
+        animate: (prev?.animate ?? false) || animate,
+        remeasure: (prev?.remeasure ?? false) || !animate,
+    });
     if (frame) return;
     frame = requestAnimationFrame(() => {
         frame = 0;
         const tracks = Array.from(pending);
         pending.clear();
-        for (const t of tracks) {
-            if (!t.isConnected) continue;
+        for (const [t, want] of tracks) {
+            if (!t.isConnected) { forget(t); continue; }
             const first = !known.has(t);
             if (first) {
                 known.add(t);
                 resizeObserver?.observe(t);
             }
-            syncSegTabs(t, { animate: !first });
+            syncSegTabs(t, { animate: want.animate && !first, remeasure: first || want.remeasure });
         }
     });
+}
+
+/**
+ * The `.seg-tabs` tracks in `n` (itself included). A leaf (a log line's text,
+ * a table cell) is answered without a subtree scan: list pages add and drop
+ * such nodes constantly.
+ * @param {HTMLElement} n
+ * @returns {HTMLElement[]}
+ */
+function tracksIn(n) {
+    if (n.matches('.seg-tabs')) return [n];
+    if (!n.firstElementChild) return [];
+    return /** @type {HTMLElement[]} */ (Array.from(n.querySelectorAll('.seg-tabs')));
 }
 
 /**
@@ -120,16 +158,20 @@ export function initSegTabs(root = document.body) {
     resizeObserver = typeof ResizeObserver === 'function'
         ? new ResizeObserver((entries) => entries.forEach((e) => schedule(/** @type {HTMLElement} */ (e.target), false)))
         : null;
-    root.querySelectorAll('.seg-tabs').forEach((t) => schedule(/** @type {HTMLElement} */ (t), false));
+    // tracksIn() includes `root` itself when it is a track.
+    tracksIn(root).forEach((t) => schedule(t, false));
     const mo = new MutationObserver((records) => {
         for (const r of records) {
             const target = r.target instanceof Element ? r.target : r.target.parentElement;
             if (!target || target.classList.contains('seg-thumb')) continue;
             if (r.type === 'childList') {
+                r.removedNodes.forEach((n) => {
+                    if (!(n instanceof HTMLElement) || n.isConnected) return;
+                    tracksIn(n).forEach((t) => forget(t));
+                });
                 r.addedNodes.forEach((n) => {
                     if (!(n instanceof HTMLElement)) return;
-                    if (n.matches('.seg-tabs')) schedule(n, false);
-                    n.querySelectorAll('.seg-tabs').forEach((t) => schedule(/** @type {HTMLElement} */ (t), false));
+                    tracksIn(n).forEach((t) => schedule(t, false));
                 });
             }
             const track = /** @type {HTMLElement | null} */ (target.closest('.seg-tabs'));
@@ -147,5 +189,8 @@ export function initSegTabs(root = document.body) {
         mo.disconnect();
         resizeObserver?.disconnect();
         resizeObserver = null;
+        if (frame) cancelAnimationFrame(frame);
+        frame = 0;
+        pending.clear();
     };
 }
