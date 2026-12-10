@@ -1478,12 +1478,14 @@ function renderPicker() {
         if (sub.file === focusedSub) focusTarget = btn;
         btn.className = 'dz-picker-sub' + (sub.active ? ' active' : '');
         btn.textContent = sub.active ? `${sub.name} · ${pickerNodes.length}` : sub.name;
+        btn.title = sub.name; // long names end in an ellipsis
         if (!sub.active) {
             btn.addEventListener('click', async () => {
                 if (appStore.get('isNetworkUpdating')) return;
                 appStore.set('isNetworkUpdating', true);
                 btn.disabled = true;
-                btn.textContent = sub.name + ' …';
+                // Busy: a spinner in place of the label, at the same width.
+                btn.setAttribute('aria-busy', 'true');
                 const switchingOpening = pickerOpening;
                 pickerProfileSwitch = switchingOpening;
                 try {
@@ -1504,8 +1506,8 @@ function renderPicker() {
                 } catch (e) {
                     consoleLogger.warn('Failed to switch subscription', e);
                     btn.disabled = false;
-                    btn.textContent = sub.name;
                 } finally {
+                    btn.removeAttribute('aria-busy');
                     if (pickerProfileSwitch === switchingOpening) pickerProfileSwitch = -1;
                     appStore.set('isNetworkUpdating', false);
                 }
@@ -2277,14 +2279,14 @@ const TEMPLATE = `
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
                     <span data-i18n="consoleSubUpdateNow">Update Now</span>
                 </button>
-                <button class="dz-mini-btn" id="dz-sub-manage-btn" data-i18n="consoleSubManage">Manage</button>
+                <button class="dz-mini-btn" id="dz-sub-manage-btn"><span data-i18n="consoleSubManage">Manage</span></button>
             </div>
         </div>
 
         <div class="glass-card dz-card-pad" style="display:flex;flex-direction:column;min-height:0;">
             <div class="dz-card-head">
                 <div class="dz-card-title"><span class="dot"></span><span data-i18n="consoleRecentEvents">Recent Events</span></div>
-                <button class="dz-mini-btn" id="dz-all-logs-btn" style="flex:0;padding:4px 10px;" data-i18n="consoleAllLogs">All Logs</button>
+                <button class="dz-mini-btn" id="dz-all-logs-btn" style="flex:0 0 auto;padding:4px 10px;" data-i18n="consoleAllLogs">All Logs</button>
             </div>
             <div class="dz-log-list custom-scrollbar" id="dz-log-list"></div>
         </div>
@@ -2855,12 +2857,18 @@ function _buildConsoleHome(container) {
         svg.setAttribute('stroke', 'currentColor');
         svg.setAttribute('stroke-width', '2.5');
         svg.setAttribute('style', 'width:12px;height:12px;');
-        const p1 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        p1.setAttribute('d', 'M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8');
-        const p2 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        p2.setAttribute('d', 'M21 3v5h-5');
-        svg.append(p1, p2);
+        // Loading: the app's one spinner arc (icons.js loading) in place of the refresh glyph.
+        const paths = loading
+            ? ['M21 12a9 9 0 1 1-6.219-8.56']
+            : ['M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8', 'M21 3v5h-5'];
+        if (loading) svg.setAttribute('stroke-linecap', 'round');
+        for (const d of paths) {
+            const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+            p.setAttribute('d', d);
+            svg.append(p);
+        }
         const span = document.createElement('span');
+        span.dataset.i18n = loading ? 'consoleSubUpdating' : 'consoleSubUpdateNow';
         span.textContent = loading ? t('consoleSubUpdating') : t('consoleSubUpdateNow');
         btn.append(svg, span);
     };

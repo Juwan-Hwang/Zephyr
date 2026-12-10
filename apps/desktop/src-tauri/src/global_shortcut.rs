@@ -22,6 +22,23 @@ impl Default for ShortcutRegistry {
     }
 }
 
+/// The actions the frontend can bind (`SUPPORTED_ACTIONS` in
+/// `src/ui/global-shortcut.js`).
+const KNOWN_ACTIONS: [&str; 6] = [
+    "toggle-window",
+    "toggle-proxy",
+    "toggle-tun",
+    "mode-rule",
+    "mode-global",
+    "mode-direct",
+];
+
+/// The supported action named `action`, or `None` for anything else.
+#[must_use]
+pub fn known_action(action: &str) -> Option<&'static str> {
+    KNOWN_ACTIONS.iter().copied().find(|known| *known == action)
+}
+
 /// Register a global shortcut.
 ///
 /// `action` is a human-readable identifier (e.g. "toggle-window").
