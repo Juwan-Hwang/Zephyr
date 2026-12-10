@@ -27,13 +27,14 @@ import { formatFileSize } from '../../utils/format.js';
 import { escapeHtml, escapeAttr } from '../../utils/sanitize.js';
 import { removeContextMenu, createContextMenuContainer, attachContextMenuCloseHandlers } from '../../utils/context-menu.js';
 import { generateDomId } from '../../utils/dom-id.js';
-import { SVG_ICONS } from '../icons.js';
+import { SVG_ICONS, svgElement } from '../icons.js';
 import { pasteWithFeedback, renderPasteButtonHtml } from '../../utils/clipboard.js';
 import { initCustomDropdown } from '../dropdown.js';
 import { createFocusTrap } from '../../utils/focus-trap.js';
 import { showLinkDialog } from '../link-dialog.js';
 import { validateHttpUrl } from '../../utils/url-validate.js';
 import * as prism from '../prism.js';
+import { dialogLeave } from '../dialog-motion.js';
 import { queueSmartConfigWrite } from './auto-switch.js';
 import { subDownloadSlot } from './sub-download-gate.js';
 import { classifyRuleBinding, setRuleBinding } from './profile-rule-binding.js';
@@ -581,11 +582,11 @@ async function showEditPanel(configInfo) {
     // Escape all translation strings for XSS safety
     // eslint-disable-next-line no-unsanitized/property -- values escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
     modal.innerHTML = `
-        <div class="glass-card w-[440px] p-6 space-y-5" style="opacity:0;transform:scale(0.95);transition:opacity ${ANIMATION_DURATION}ms cubic-bezier(0.16,1,0.3,1),transform ${ANIMATION_DURATION}ms cubic-bezier(0.16,1,0.3,1)">
+        <div class="glass-card dialog-card w-[440px] p-6 space-y-5">
             <div class="flex items-center justify-between">
                 <h3 class="dialog-title">${escapeHtml(t.editSubscription || 'Edit Subscription')}</h3>
-                <button id="edit-modal-close" class="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors" aria-label="${escapeHtml(t.close || 'Close')}">
-                    <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                <button id="edit-modal-close" class="dialog-close" aria-label="${escapeHtml(t.close || 'Close')}">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
                 </button>
             </div>
             <div class="space-y-4">
@@ -652,15 +653,12 @@ async function showEditPanel(configInfo) {
     // Cache panel reference for animations
     const panel = /** @type {HTMLElement | null} */ (modal.querySelector('.glass-card'));
 
-    // Trigger enter animation (double rAF ensures browser paints initial state first)
+    // Fade the overlay in (double rAF so the transparent state paints first);
+    // the card plays the shared dialog entrance (.dialog-card) on its own.
     requestAnimationFrame(() => {
         requestAnimationFrame(() => {
             if (!modal.isConnected || isClosing) return;
             modal.classList.remove('opacity-0');
-            if (panel) {
-                panel.style.opacity = '1';
-                panel.style.transform = 'scale(1)';
-            }
         });
     });
 
@@ -730,10 +728,7 @@ async function showEditPanel(configInfo) {
         uaDropdown?.dispose();
         activeEditDropdown = null;
         activeEditUADropdown = null;
-        if (panel) {
-            panel.style.opacity = '0';
-            panel.style.transform = 'scale(0.95)';
-        }
+        dialogLeave(panel);
         modal.classList.add('opacity-0', 'pointer-events-none');
         trap.deactivate();
         setTimeout(() => modal.remove(), ANIMATION_DURATION);
@@ -1030,7 +1025,8 @@ export function initSubscriptionSettings({
             const pending = document.createElement('div');
             pending.className = 'glass-card sub-card-pending p-4 flex items-center gap-3';
             const spin = document.createElement('span');
-            spin.className = 'w-3.5 h-3.5 border-2 border-[var(--zephyr-border-default)] border-t-accent rounded-full animate-spin';
+            spin.className = 'inline-flex shrink-0 text-accent';
+            spin.appendChild(svgElement(SVG_ICONS.loadingSmall2));
             const pendingText = document.createElement('span');
             pendingText.className = 'text-xs text-[var(--text-secondary)]';
             pendingText.textContent = t2.notifDownloadingSub || 'Downloading subscription...';
@@ -1987,21 +1983,24 @@ export function initSubscriptionSettings({
             item.tabIndex = 0;
 
             const row = document.createElement('div');
-            row.className = "flex items-center justify-between";
+            row.className = "flex items-center justify-between gap-3";
 
+            // Long names end in an ellipsis; the dot, the in-use tag and the actions never shrink.
             const left = document.createElement('div');
-            left.className = 'flex items-center gap-3 pointer-events-none';
+            left.className = 'flex flex-1 min-w-0 items-center gap-3 pointer-events-none';
 
             const dot = document.createElement('div');
-            dot.className = `w-2 h-2 rounded-full ${isCurrent ? 'bg-accent shadow-[0_0_8px_var(--accent-glow)]' : 'bg-[var(--text-tertiary)]'}`;
+            dot.className = `w-2 h-2 shrink-0 rounded-full ${isCurrent ? 'bg-accent shadow-[0_0_8px_var(--accent-glow)]' : 'bg-[var(--text-tertiary)]'}`;
 
             const label = document.createElement('span');
-            label.className = `sub-card-name transition-colors ${isCurrent ? 'font-bold text-[var(--text-primary)]' : 'text-[var(--text-secondary)]'}`;
+            label.className = `sub-card-name min-w-0 truncate transition-colors ${isCurrent ? 'font-bold text-[var(--text-primary)]' : 'text-[var(--text-secondary)]'}`;
             const displayName = name.replace(/\.(yaml|yml)$/i, '');
             label.textContent = displayName;
+            // The card shows the full name on hover (the label sits under pointer-events-none).
+            item.title = displayName;
 
             const handle = document.createElement('span');
-            handle.className = 'sub-drag-handle';
+            handle.className = 'sub-drag-handle shrink-0';
             // eslint-disable-next-line no-unsanitized/property -- static SVG constant
             handle.innerHTML = GRIP_ICON; // nosemgrep: js-innerhtml-assignment — static markup
             handle.title = t.subDragHandle || 'Drag to reorder (Alt+↑/↓)';
@@ -2013,7 +2012,7 @@ export function initSubscriptionSettings({
             left.appendChild(label);
             if (isCurrent) {
                 const inUse = document.createElement('span');
-                inUse.className = 'sub-in-use';
+                inUse.className = 'sub-in-use shrink-0';
                 inUse.textContent = t.subInUse || 'In use';
                 left.appendChild(inUse);
             }
@@ -2021,7 +2020,7 @@ export function initSubscriptionSettings({
             const actions = document.createElement('div');
             // Edit / update / delete always visible at full strength (they used to sit at 40%
             // and read as disabled; edit was only reachable through the context menu).
-            actions.className = 'sub-actions flex items-center gap-1';
+            actions.className = 'sub-actions flex shrink-0 items-center gap-1';
 
             const editBtn = document.createElement('button');
             editBtn.type = 'button';
