@@ -4692,37 +4692,6 @@ DEALINGS IN THE SOFTWARE.
 MIT License (SPDX: MIT)
 ----------------------------------------------------------------------
 
-Copyright (c) 2016-2020 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-----------------------------------------------------------------------
-MIT License (SPDX: MIT)
-----------------------------------------------------------------------
-
 Copyright (c) 2016-2025 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
@@ -5925,37 +5894,6 @@ DEALINGS IN THE SOFTWARE.
 MIT License (SPDX: MIT)
 ----------------------------------------------------------------------
 
-Copyright (c) 2019 Eric McCorkle
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-----------------------------------------------------------------------
-MIT License (SPDX: MIT)
-----------------------------------------------------------------------
-
 Copyright (c) 2019 Ivan Molodetskikh
 
 Permission is hereby granted, free of charge, to any
@@ -6142,7 +6080,38 @@ DEALINGS IN THE SOFTWARE.
 MIT License (SPDX: MIT)
 ----------------------------------------------------------------------
 
-Copyright (c) 2019-2025 Frank Denis
+Copyright (c) 2019-2025 RustCrypto Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+----------------------------------------------------------------------
+MIT License (SPDX: MIT)
+----------------------------------------------------------------------
+
+Copyright (c) 2019-2026 Frank Denis
 Copyright (c) 2017 Daniel Rangel
 
 Permission is hereby granted, free of charge, to any
@@ -6208,37 +6177,6 @@ DEALINGS IN THE SOFTWARE.
 MIT License (SPDX: MIT)
 ----------------------------------------------------------------------
 
-Copyright (c) 2019-2025 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-----------------------------------------------------------------------
-MIT License (SPDX: MIT)
-----------------------------------------------------------------------
-
 Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors
 
 Permission is hereby granted, free of charge, to any
@@ -6271,6 +6209,38 @@ MIT License (SPDX: MIT)
 ----------------------------------------------------------------------
 
 Copyright (c) 2019-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+----------------------------------------------------------------------
+MIT License (SPDX: MIT)
+----------------------------------------------------------------------
+
+Copyright (c) 2019-2026 The RustCrypto Project Developers
+Copyright (c) 2019 Eric McCorkle
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -6488,37 +6458,6 @@ DEALINGS IN THE SOFTWARE.
 MIT License (SPDX: MIT)
 ----------------------------------------------------------------------
 
-Copyright (c) 2021-2023 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-----------------------------------------------------------------------
-MIT License (SPDX: MIT)
-----------------------------------------------------------------------
-
 Copyright (c) 2021-2026 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
@@ -6550,8 +6489,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (SPDX: MIT)
 ----------------------------------------------------------------------
 
-Copyright (c) 2022 The RustCrypto Project Developers
-Copyright (c) 2022 Artyom Pavlov
+Copyright (c) 2021-2026 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -12752,9 +12690,6 @@ MIT License (SPDX: MIT):
   * scopeguard 1.2.0 — https://github.com/bluss/scopeguard
 
 MIT License (SPDX: MIT):
-  * cipher 0.4.4 — https://github.com/RustCrypto/traits
-
-MIT License (SPDX: MIT):
   * cipher 0.5.2 — https://github.com/RustCrypto/traits
 
 MIT License (SPDX: MIT):
@@ -12766,11 +12701,9 @@ MIT License (SPDX: MIT):
 
 MIT License (SPDX: MIT):
   * digest 0.10.7 — https://github.com/RustCrypto/traits
-  * hmac 0.12.1 — https://github.com/RustCrypto/MACs
   * hmac 0.13.0 — https://github.com/RustCrypto/MACs
 
 MIT License (SPDX: MIT):
-  * pbkdf2 0.12.2 — https://github.com/RustCrypto/password-hashes/tree/master/pbkdf2
   * pbkdf2 0.13.0 — https://github.com/RustCrypto/password-hashes
 
 MIT License (SPDX: MIT):
@@ -12885,9 +12818,6 @@ MIT License (SPDX: MIT):
   * cfg-expr 0.17.2 — https://github.com/EmbarkStudios/cfg-expr
 
 MIT License (SPDX: MIT):
-  * salsa20 0.10.2 — https://github.com/RustCrypto/stream-ciphers
-
-MIT License (SPDX: MIT):
   * wl-clipboard-rs 0.9.5 — https://github.com/YaLTeR/wl-clipboard-rs
 
 MIT License (SPDX: MIT):
@@ -12910,10 +12840,10 @@ MIT License (SPDX: MIT):
   * tower-http 0.6.11 — https://github.com/tower-rs/tower-http
 
 MIT License (SPDX: MIT):
-  * minisign 0.10.0 — https://github.com/jedisct1/rust-minisign
+  * universal-hash 0.6.1 — https://github.com/RustCrypto/traits
 
 MIT License (SPDX: MIT):
-  * universal-hash 0.6.1 — https://github.com/RustCrypto/traits
+  * minisign 0.11.0 — https://github.com/jedisct1/rust-minisign
 
 MIT License (SPDX: MIT):
   * http-body-util 0.1.5 — https://github.com/hyperium/http-body
@@ -12925,6 +12855,9 @@ MIT License (SPDX: MIT):
   * ghash 0.6.0 — https://github.com/RustCrypto/universal-hashes
   * polyval 0.7.3 — https://github.com/RustCrypto/universal-hashes
   * zeroize_derive 1.5.0 — https://github.com/RustCrypto/utils
+
+MIT License (SPDX: MIT):
+  * salsa20 0.11.0 — https://github.com/RustCrypto/stream-ciphers
 
 MIT License (SPDX: MIT):
   * aead 0.6.1 — https://github.com/RustCrypto/traits
@@ -12947,13 +12880,10 @@ MIT License (SPDX: MIT):
   * crypto-common 0.1.7 — https://github.com/RustCrypto/traits
 
 MIT License (SPDX: MIT):
-  * scrypt 0.11.0 — https://github.com/RustCrypto/password-hashes/tree/master/scrypt
-
-MIT License (SPDX: MIT):
   * crypto-common 0.2.2 — https://github.com/RustCrypto/traits
 
 MIT License (SPDX: MIT):
-  * inout 0.1.4 — https://github.com/RustCrypto/utils
+  * scrypt 0.12.0 — https://github.com/RustCrypto/password-hashes
 
 MIT License (SPDX: MIT):
   * xkeysym 0.2.1 — https://github.com/notgull/xkeysym
@@ -13053,7 +12983,7 @@ MIT License (SPDX: MIT):
   * ipnet 2.12.3 — https://github.com/krisprice/ipnet
 
 MIT License (SPDX: MIT):
-  * rand 0.10.4 — https://github.com/rust-random/rand
+  * rand 0.10.5 — https://github.com/rust-random/rand
   * rand 0.8.8 — https://github.com/rust-random/rand
   * rand_chacha 0.3.1 — https://github.com/rust-random/rand
   * rand_core 0.6.4 — https://github.com/rust-random/rand
@@ -13477,7 +13407,7 @@ MIT License (SPDX: MIT):
   * typenum 1.20.1 — https://github.com/paholg/typenum
 
 MIT License (SPDX: MIT):
-  * chrono 0.4.45 — https://github.com/chronotope/chrono
+  * chrono 0.4.46 — https://github.com/chronotope/chrono
 
 MIT License (SPDX: MIT):
   * phf 0.14.0 — https://github.com/rust-phf/rust-phf
