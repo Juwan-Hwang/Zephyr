@@ -82,6 +82,39 @@ describe('default theme', () => {
         }
     });
 
+    it('lifts dark custom accents for accent text on dark surfaces', async () => {
+        const { applyTheme } = await import('./theme.js');
+        const css = readFileSync(resolve(SRC, 'styles.css'), 'utf8');
+        expect(css).toContain('html.dark .badge--accent { --badge-ink: var(--accent-text-dark, var(--badge-tone)); }');
+        for (const accent of ['#000', '#000080', '#3a0000', '#007aff', '#ffffff']) {
+            applyTheme(accent);
+            const color = document.documentElement.style.getPropertyValue('--accent-text-dark');
+            const channels = (color.match(/\d+/g) || []).map(Number);
+            expect(channels).toHaveLength(3);
+            const linear = channels.map((c) => c / 255 <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4);
+            const luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+            expect(luminance).toBeGreaterThanOrEqual(0.26);
+        }
+        applyTheme('#ffffff');
+        expect(document.documentElement.style.getPropertyValue('--accent-text-dark')).toBe('rgb(255, 255, 255)');
+    });
+
+    it('keeps dark accent text at 4.5:1 on the accent badge tint, gray accents included', async () => {
+        const { applyTheme } = await import('./theme.js');
+        /** @param {number[]} ch */
+        const lum = (ch) => {
+            const l = ch.map((c) => c / 255 <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4);
+            return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2];
+        };
+        for (const accent of ['#808080', '#8c8c8c', '#999999', '#007aff', '#3a0000', '#ffffff']) {
+            applyTheme(accent);
+            const ink = (document.documentElement.style.getPropertyValue('--accent-text-dark').match(/\d+/g) || []).map(Number);
+            const rgb = [1, 3, 5].map((i) => parseInt(accent.slice(i, i + 2), 16));
+            const tint = rgb.map((c, i) => c * 0.14 + [24, 24, 27][i] * 0.86);
+            expect((lum(ink) + 0.05) / (lum(tint) + 0.05)).toBeGreaterThanOrEqual(4.5);
+        }
+    });
+
     it('app store migrates a persisted purple theme to blue and writes it back', async () => {
         localStorage.setItem('zephyr.app', JSON.stringify({ currentTheme: 'purple' }));
         localStorage.setItem('appTheme', 'purple');

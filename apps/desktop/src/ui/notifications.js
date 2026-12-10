@@ -5,6 +5,7 @@
  */
 
 import { createFocusTrap } from '../utils/focus-trap.js';
+import { dialogEnter, dialogLeave } from './dialog-motion.js';
 import { sanitizeHtml } from '../utils/sanitize.js';
 import { translations } from '../i18n.js';
 import { appStore } from './state.js';
@@ -314,7 +315,9 @@ export function showModal(/** @type {string} */ title, placeholder = '', default
             if (closed || !canClose()) return;
             closed = true;
             bg.classList.add('opacity-0');
-            container.classList.add('scale-95');
+            // Fading out: its content takes no click or key (an action
+            // pressed now would run on a dialog that was dismissed).
+            dialogLeave(container);
             unlockScroll();
             trap.deactivate();
             setTimeout(() => {
@@ -335,6 +338,7 @@ export function showModal(/** @type {string} */ title, placeholder = '', default
             }, 300);
         };
 
+        dialogEnter(container);
         bg.classList.remove('hidden');
         lockScroll();
 
@@ -350,8 +354,10 @@ export function showModal(/** @type {string} */ title, placeholder = '', default
         }
 
         requestAnimationFrame(() => {
+            // Closed before its first frame (Enter in the focused field):
+            // the fading dialog must not come back or trap the keys.
+            if (closed) return;
             bg.classList.remove('opacity-0');
-            container.classList.remove('scale-95');
             trap.activate();
             // Call onReady after modal is visible, so callers can wire up events
             // on the custom content while the modal is still open.
@@ -498,7 +504,9 @@ function openConfirmModal(title, message = '', options = {}) {
             if (closed) return;
             closed = true;
             bg.classList.add('opacity-0');
-            container.classList.add('scale-95');
+            // Fading out: its content takes no click or key (an action
+            // pressed now would run on a dialog that was dismissed).
+            dialogLeave(container);
             unlockScroll();
             trap.deactivate();
             setTimeout(() => {
@@ -513,11 +521,14 @@ function openConfirmModal(title, message = '', options = {}) {
             }, 300);
         };
 
+        dialogEnter(container);
         bg.classList.remove('hidden');
         lockScroll();
         requestAnimationFrame(() => {
+            // Closed before its first frame (Enter in the focused field):
+            // the fading dialog must not come back or trap the keys.
+            if (closed) return;
             bg.classList.remove('opacity-0');
-            container.classList.remove('scale-95');
             trap.activate();
         });
 
