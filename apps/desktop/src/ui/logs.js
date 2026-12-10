@@ -39,6 +39,8 @@ import { createVirtualScroll } from '../utils/virtual-scroll.js';
 import { renderLogLineHtml, parseCoreLogLine, renderStructuredLogHtml } from './log-highlight.js';
 import { getExtLogEvents, subscribeToEvents, unsubscribeFromEvents } from '../modules/backend-events.js';
 import { appLogLabel, formatAppLogMessage, appLogLevel } from './app-log-format.js';
+import { reserveLabelWidth, setReservedLabel } from './reserve-width.js';
+import { setPauseGlyph } from './icons.js';
 
 /** @typedef {import('./app-log-format.js').AppLogEntry} AppLogEntry */
 
@@ -244,13 +246,20 @@ export function destroyLogsPage() {
     logPageEntry++;
     _fetchGen++;
     stopPolling();
+    // A search typed (or cleared) just before leaving has not reached its
+    // debounce yet: keep what the field shows, or re-entry would put the
+    // previous query back into it.
     if (_debounceTimer) {
         clearTimeout(_debounceTimer);
         _debounceTimer = null;
+        const input = /** @type {HTMLInputElement|null} */ (_container?.querySelector('#log-search') ?? null);
+        if (input) _searchQuery = input.value.trim();
     }
     if (_extDebounceTimer) {
         clearTimeout(_extDebounceTimer);
         _extDebounceTimer = null;
+        const input = /** @type {HTMLInputElement|null} */ (_container?.querySelector('#log-ext-search') ?? null);
+        if (input) _extSearchQuery = input.value.trim();
     }
     _vs?.destroy();
     _vs = null;
@@ -355,14 +364,13 @@ function filterBarHTML(searchId, countId) {
                 <div class="seg-tabs" role="group" aria-label="${t('logFilterLevel')}" data-i18n-aria-label="logFilterLevel">${steps}</div>
                 <span id="${countId}" class="ms-2 text-xs text-[var(--text-muted)] tabular-nums">0 ${t('logLines')}</span>
                 <div class="flex-1"></div>
-                <div class="relative group flex items-center">
-                    <div class="absolute inset-y-0 start-0 ps-4 flex items-center pointer-events-none">
-                        <svg class="h-4 w-4 text-[var(--text-secondary)] group-focus-within:text-[var(--text-primary)] transition-colors duration-[var(--zephyr-time-standard)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                        </svg>
-                    </div>
-                    <input id="${searchId}" type="text" placeholder="${t('searchLogs')}" data-i18n-placeholder="searchLogs" aria-label="${t('searchLogs')}" data-i18n-aria-label="searchLogs" class="bg-[var(--zephyr-bg-muted)] border border-[var(--zephyr-border-default)] rounded-full h-8 py-0 px-5 ps-11 text-[var(--text-primary)] text-xs w-52 transition-all duration-[var(--zephyr-time-standard)] focus:outline-none focus:border-[var(--zephyr-border-strong)] focus:bg-[var(--zephyr-bg-input)] focus:w-72 placeholder:text-[var(--text-secondary)] shadow-inner">
-                </div>
+                <label class="search-field log-search" for="${searchId}">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                    <input id="${searchId}" type="search" autocomplete="off" spellcheck="false" placeholder="${t('searchLogs')}" data-i18n-placeholder="searchLogs" aria-label="${t('searchLogs')}" data-i18n-aria-label="searchLogs">
+                    <button type="button" class="search-field-clear hidden" data-i18n-title="clearSearch" data-i18n-aria-label="clearSearch" title="${t('clearSearch')}" aria-label="${t('clearSearch')}">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                    </button>
+                </label>
             </div>`;
 }
 
@@ -433,9 +441,9 @@ function buildPageHTML() {
         <div id="log-panel-ext" class="hidden flex-1 min-h-0 flex flex-col gap-4 relative z-10">
             ${filterBarHTML('log-ext-search', 'log-ext-line-count')}
             <div id="log-ext-content" class="flex-1 min-h-0 overflow-y-auto glass-card log-pane px-4 py-3 font-mono text-xs leading-relaxed tabular-nums custom-scrollbar">
-                <div id="log-ext-empty" class="empty-state font-sans text-[var(--text-muted)]">
-                    <svg class="w-10 h-10 text-[var(--text-tertiary)] opacity-60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-                    <span data-i18n="ruleLibraryLogEmpty">${t('ruleLibraryLogEmpty')}</span>
+                <div id="log-ext-empty" class="empty-state font-sans">
+                    <div class="empty-state-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></div>
+                    <span class="empty-state-title" data-i18n="ruleLibraryLogEmpty">${t('ruleLibraryLogEmpty')}</span>
                 </div>
                 <div id="log-ext-list" class="space-y-1"></div>
             </div>
@@ -501,16 +509,20 @@ function bindEvents() {
     // Rebuild ext-log DOM from accumulated events (if any)
     rebuildExtLogDOM();
 
-    // Pause / resume reading
+    // Pause / resume reading. Reserve the wider of the two labels now, so the
+    // first click does not widen the button either.
     const pauseBtn = _container?.querySelector('#log-pause-btn');
+    const pauseLabel = _container?.querySelector('#log-pause-text');
+    if (pauseLabel instanceof HTMLElement) reserveLabelWidth(pauseLabel, [t('pause'), t('resume')]);
     pauseBtn?.addEventListener('click', () => {
         _logsPaused = !_logsPaused;
         pauseBtn.setAttribute('aria-pressed', String(_logsPaused));
         const label = _container?.querySelector('#log-pause-text');
         if (label instanceof HTMLElement) {
             label.dataset.i18n = _logsPaused ? 'resume' : 'pause';
-            label.textContent = t(_logsPaused ? 'resume' : 'pause');
+            setReservedLabel(label, t(_logsPaused ? 'resume' : 'pause'), [t('pause'), t('resume')]);
         }
+        setPauseGlyph(pauseBtn.querySelector(':scope > svg'), _logsPaused);
         if (!_logsPaused) {
             void fetchLogs();
             // App events kept arriving in the buffer while paused: show them now.
@@ -585,6 +597,24 @@ function bindEvents() {
         });
     });
 
+    // Each search field's ✕ shows while it has text and empties it (the same
+    // field as Connections and Settings).
+    _container.querySelectorAll('.log-search').forEach((field) => {
+        const input = field.querySelector('input');
+        const clear = field.querySelector('.search-field-clear');
+        if (!input || !clear) return;
+        const sync = () => clear.classList.toggle('hidden', input.value === '');
+        input.addEventListener('input', sync);
+        clear.addEventListener('click', (e) => {
+            e.preventDefault(); // inside the <label>: do not re-dispatch to the input
+            input.value = '';
+            sync();
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.focus();
+        });
+        sync();
+    });
+
     // Search input — debounced
     const searchInput = /** @type {HTMLInputElement|null} */ (_container.querySelector('#log-search'));
     searchInput?.addEventListener('input', () => {
@@ -630,6 +660,9 @@ function restoreFilterUI() {
     if (search) search.value = _searchQuery;
     const extSearch = /** @type {HTMLInputElement|null} */ (_container.querySelector('#log-ext-search'));
     if (extSearch) extSearch.value = _extSearchQuery;
+    for (const input of [search, extSearch]) {
+        input?.parentElement?.querySelector('.search-field-clear')?.classList.toggle('hidden', !input.value);
+    }
     if (_extLogTabActive) {
         /** @type {HTMLElement|null} */ (_container.querySelector('#log-tab-ext'))?.click();
     }
@@ -1097,7 +1130,17 @@ function rebuildExtLogDOM() {
 
     if (events.length === 0) {
         const emptyEl = _container?.querySelector('#log-ext-empty');
-        if (emptyEl instanceof HTMLElement) emptyEl.style.display = 'flex';
+        if (emptyEl instanceof HTMLElement) {
+            emptyEl.style.display = 'flex';
+            // Events exist but the level or search hides them all: say so,
+            // not "no app events yet". data-i18n keeps it on a language switch.
+            const title = emptyEl.querySelector('.empty-state-title');
+            const key = visibleExtEvents().length > 0 ? 'ruleLibraryLogNoMatch' : 'ruleLibraryLogEmpty';
+            if (title instanceof HTMLElement) {
+                title.dataset.i18n = key;
+                title.textContent = t(key);
+            }
+        }
         if (_extLogTabActive) updateExtLineCount();
         return;
     }

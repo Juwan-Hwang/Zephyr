@@ -11,6 +11,7 @@ import { showNotification } from './notifications.js';
 import { sendOSNotification } from './os-notification.js';
 import { translations } from '../i18n.js';
 import { escapeHtml } from '../utils/sanitize.js';
+import { createFocusTrap } from '../utils/focus-trap.js';
 import { toggleSysProxy } from './sysproxy.js';
 import { updateTrayStatus, updateTrayMenu } from './tray.js';
 import { applyMode } from './modes.js';
@@ -46,6 +47,26 @@ function formatAccelerator(accel) {
 }
 
 /**
+ * Stop recording (the recorder's blur puts the shortcut back) and leave
+ * keyboard focus in the same row, not on the page behind the dialog: on its
+ * Save button when a new key was just recorded (the next step), otherwise on
+ * its action picker.
+ * @param {HTMLInputElement} input
+ * @param {{ toSave?: boolean }} [opts]
+ */
+function stopRecording(input, { toSave = false } = {}) {
+    const row = input.closest('.shortcut-row');
+    const picker = /** @type {HTMLElement | null} */ (row?.querySelector('button.select-common') ?? null);
+    input.blur();
+    const save = /** @type {HTMLElement | null} */ (row?.querySelector('[data-shortcut-save]') ?? null);
+    if (toSave && save && save.style.display !== 'none') save.focus();
+    else picker?.focus();
+}
+
+/** KeyboardEvent.key values that only modify another key. */
+const MODIFIER_KEYS = ['Control', 'Shift', 'Alt', 'Meta'];
+
+/**
  * Build a Tauri accelerator from a KeyboardEvent.
  * Uses CmdOrCtrl for cross-platform compatibility.
  * @param {KeyboardEvent} e
@@ -57,7 +78,7 @@ function buildAccelerator(e) {
     if (e.shiftKey) parts.push('Shift');
     if (e.altKey) parts.push('Alt');
     const key = e.key;
-    if (!['Control', 'Shift', 'Alt', 'Meta'].includes(key)) {
+    if (!MODIFIER_KEYS.includes(key)) {
         const keyMap = /** @type {Record<string, string>} */ ({ ' ': 'Space', 'ArrowUp': 'Up', 'ArrowDown': 'Down', 'ArrowLeft': 'Left', 'ArrowRight': 'Right' });
         parts.push(keyMap[key] || key.toUpperCase());
     }
@@ -191,14 +212,14 @@ function openShortcutModal() {
 
     const modal = document.createElement('div');
     modal.id = 'shortcut-modal';
-    modal.className = 'fixed inset-0 z-50 flex items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md';
+    modal.className = 'fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md';
     // eslint-disable-next-line no-unsanitized/property -- i18n translation keys escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
     modal.innerHTML = `
-        <div class="glass-card p-6 w-full max-w-md mx-4 space-y-4">
+        <div class="glass-card dialog-card p-6 w-full max-w-md mx-4 space-y-4" role="dialog" aria-modal="true" aria-labelledby="shortcut-modal-title">
             <div class="flex items-center justify-between">
-                <h3 class="dialog-title">${escapeHtml(t.globalShortcut || 'Global Shortcuts')}</h3>
-                <button id="shortcut-modal-close" class="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors" aria-label="${escapeHtml(t.close || 'Close')}">
-                    <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                <h3 id="shortcut-modal-title" class="dialog-title">${escapeHtml(t.globalShortcut || 'Global Shortcuts')}</h3>
+                <button id="shortcut-modal-close" class="dialog-close" aria-label="${escapeHtml(t.close || 'Close')}">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
                 </button>
             </div>
             <div class="flex items-center justify-between py-2">
@@ -234,9 +255,37 @@ function openShortcutModal() {
 
     /** Clean up event listeners and remove modal */
     function closeModal() {
+        trap.deactivate();
         if (/** @type {any} */ (modal)._cleanup) /** @type {any} */ (modal)._cleanup();
         modal.remove();
     }
+    // Esc steps back one layer: stops recording a key, then closes an open
+    // action menu, then the dialog. Tab stays inside.
+    // A focused key recorder is the only text input in this dialog.
+    const recorder = () => {
+        const active = document.activeElement;
+        return active instanceof HTMLInputElement && modal.contains(active) && active.matches('.select-common') ? active : null;
+    };
+    const trap = createFocusTrap(modal, {
+        // Shift+Esc, Ctrl+Esc… are shortcuts to record, not "back out".
+        passEscape: (e) => !!recorder() && (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey),
+        onEscape: () => {
+            const input = recorder();
+            const open = modal.querySelectorAll('.shortcut-dropdown-menu:not(.hidden)');
+            if (input) stopRecording(input);
+            else if (open.length) {
+                // A focused option is about to be hidden: give focus back
+                // to that menu's picker so the row keeps it.
+                const active = document.activeElement;
+                open.forEach((m) => {
+                    const owned = !!active && m.contains(active);
+                    m.classList.add('hidden');
+                    if (owned) /** @type {HTMLElement | null} */ (m.parentElement?.querySelector('button.select-common') ?? null)?.focus();
+                });
+            } else closeModal();
+        },
+    });
+    trap.activate();
 
     document.getElementById('shortcut-modal-close')?.addEventListener('click', () => closeModal());
     modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
@@ -244,16 +293,32 @@ function openShortcutModal() {
 
     const enableToggle = /** @type {HTMLInputElement|null} */ (document.getElementById('shortcut-enable-toggle'));
     const shortcutList = document.getElementById('shortcut-list');
+    const addBtn = /** @type {HTMLButtonElement | null} */ (document.getElementById('shortcut-add-btn'));
     if (enableToggle && shortcutList) {
-        enableToggle.addEventListener('change', async () => {
-            await setShortcutsEnabled(enableToggle.checked);
-            shortcutList.style.opacity = enableToggle.checked ? '1' : '0.4';
-            shortcutList.style.pointerEvents = enableToggle.checked ? 'auto' : 'none';
+        // Off: the list is dimmed and out of reach for the mouse and the
+        // keyboard alike (inert also takes its rows out of the Tab order).
+        /** @param {boolean} on */
+        const applyEnabled = (on) => {
+            shortcutList.style.opacity = on ? '1' : '0.4';
+            shortcutList.style.pointerEvents = on ? 'auto' : 'none';
+            shortcutList.inert = !on;
+            // Add would only append rows nobody can reach while off.
+            if (addBtn) addBtn.disabled = !on;
+        };
+        // Turning on replays the saved keys one by one: the rows open only
+        // once that is done, or a key saved meanwhile could be overwritten by
+        // the older one the replay reaches later. Quick flips run in order.
+        /** @type {Promise<void>} */
+        let toggling = Promise.resolve();
+        enableToggle.addEventListener('change', () => {
+            const on = enableToggle.checked;
+            if (!on) applyEnabled(false);
+            toggling = toggling
+                .then(() => setShortcutsEnabled(on))
+                .catch((err) => apiLogger.warn('[GlobalShortcut] Failed to switch shortcuts:', err))
+                .then(() => { if (on && enableToggle.checked) applyEnabled(true); });
         });
-        if (!enabled) {
-            shortcutList.style.opacity = '0.4';
-            shortcutList.style.pointerEvents = 'none';
-        }
+        if (!enabled) applyEnabled(false);
     }
 
     renderShortcutList(t);
@@ -298,8 +363,10 @@ function addShortcutRow(t, actionId, existingAccelerator) {
     if (!list) return;
 
     const row = document.createElement('div');
-    row.className = 'flex items-center gap-3';
+    row.className = 'shortcut-row flex items-center gap-3';
     row.dataset.action = actionId;
+    // The action this row's key is saved under (what Delete releases).
+    row.dataset.saved = actionId;
 
     // Track original state to detect modifications
     let originalAction = actionId;
@@ -311,6 +378,7 @@ function addShortcutRow(t, actionId, existingAccelerator) {
 
     // --- Save button (hidden by default, shown only when changed) ---
     const saveBtn = document.createElement('button');
+    saveBtn.dataset.shortcutSave = '';
     saveBtn.className = 'btn-ghost text-xs px-2 py-1.5';
     saveBtn.textContent = t.save || 'Save';
     saveBtn.style.display = 'none';
@@ -343,14 +411,10 @@ function addShortcutRow(t, actionId, existingAccelerator) {
     const menuScroll = document.createElement('div');
     menuScroll.className = 'menu-scroll max-h-[200px]';
 
-    // Populate options: filter out already-bound actions when adding new row
-    const currentShortcuts = loadShortcuts();
-    const boundActions = new Set(Object.keys(currentShortcuts).filter(a => currentShortcuts[a]));
-    const availableActions = actionId
-        ? SUPPORTED_ACTIONS
-        : SUPPORTED_ACTIONS.filter(a => !boundActions.has(a.id));
-
-    for (const actionDef of availableActions) {
+    // Every action is an option; the ones another row holds (saved or
+    // picked there) are hidden each time the menu opens, so one action never
+    // ends up on two rows with two different keys.
+    for (const actionDef of SUPPORTED_ACTIONS) {
         const opt = document.createElement('button');
         opt.type = 'button';
         opt.dataset.value = actionDef.id;
@@ -375,6 +439,17 @@ function addShortcutRow(t, actionId, existingAccelerator) {
         list.querySelectorAll('.shortcut-dropdown-menu').forEach(m => {
             if (m !== dropdownMenu) m.classList.add('hidden');
         });
+        if (dropdownMenu.classList.contains('hidden')) {
+            const taken = new Set();
+            list.querySelectorAll('.shortcut-row').forEach((r) => {
+                if (r === row || !(r instanceof HTMLElement)) return;
+                if (r.dataset.action) taken.add(r.dataset.action);
+                if (r.dataset.saved) taken.add(r.dataset.saved);
+            });
+            menuScroll.querySelectorAll('.dropdown-option').forEach((o) => {
+                if (o instanceof HTMLElement) o.hidden = taken.has(o.dataset.value || '');
+            });
+        }
         dropdownMenu.classList.toggle('hidden');
     });
 
@@ -389,8 +464,9 @@ function addShortcutRow(t, actionId, existingAccelerator) {
     keyInput.placeholder = t.clickToRecord || 'Click to record';
     keyInput.value = existingAccelerator ? formatAccelerator(existingAccelerator) : '';
 
+    // Focus only clears the display: the draft (a key recorded but not yet
+    // saved) stays, and blur shows it again when nothing new was pressed.
     keyInput.addEventListener('focus', () => {
-        rawAccelerator = existingAccelerator || rawAccelerator;
         keyInput.value = '';
         keyInput.placeholder = t.pressKeys || 'Press keys...';
     });
@@ -404,43 +480,87 @@ function addShortcutRow(t, actionId, existingAccelerator) {
     });
 
     keyInput.addEventListener('keydown', (e) => {
+        // Tab and Shift+Tab move on (the dialog's focus trap handles them):
+        // a keyboard user must be able to leave the recorder for Save.
+        if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) return;
         e.preventDefault();
         e.stopPropagation();
         const accel = buildAccelerator(e);
+        // Modifiers alone (Ctrl, then Shift on the way to Ctrl+Shift+P) are
+        // not a shortcut yet: keep recording until a real key comes.
+        if (MODIFIER_KEYS.includes(e.key)) return;
         if (accel.split('+').length >= 2) {
             rawAccelerator = accel;
             keyInput.value = formatAccelerator(accel);
             keyInput.placeholder = '';
-            keyInput.blur();
+            stopRecording(keyInput, { toSave: true });
         }
     });
 
+    // Recording ends on keydown and moves focus here: a combination still
+    // held (Shift+Enter) must not autorepeat into a Save click.
+    saveBtn.addEventListener('keydown', (e) => {
+        if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault();
+    });
+
     // --- Save button click handler ---
+    /** A save is talking to the OS: a second click waits for it. */
+    let saving = false;
     saveBtn.addEventListener('click', async () => {
+        if (saving) return;
         const currentAction = /** @type {string} */ (row.dataset.action);
         if (!currentAction) {
             showNotification(t.shortcutSelectAction || 'Please select an action', 'error');
             return;
         }
-        if (!rawAccelerator) {
-            try { await invoke(COMMANDS.SHORTCUTS.UNREGISTER_SHORTCUT, { action: currentAction }); } catch { /* ignore */ }
+        // What this click saves: a key recorded while it runs is a new draft.
+        const accelerator = rawAccelerator;
+        if (!accelerator) {
+            const target = originalAction || currentAction;
+            try { await invoke(COMMANDS.SHORTCUTS.UNREGISTER_SHORTCUT, { action: target }); } catch { /* ignore */ }
             const sc = loadShortcuts();
-            sc[currentAction] = '';
+            sc[target] = '';
             localStorage.setItem('custom_shortcuts', JSON.stringify(sc));
             showNotification(t.shortcutCleared || 'Shortcut cleared', 'success');
             row.remove();
             return;
         }
+        saving = true;
         try {
-            await invoke(COMMANDS.SHORTCUTS.REGISTER_SHORTCUT, { action: currentAction, accelerator: rawAccelerator });
-            saveShortcuts(currentAction, rawAccelerator);
+            // While shortcuts are off nothing is bound with the OS: the
+            // binding is stored and registered when they are turned on.
+            // The row moved to another action: the one it held lets go of its
+            // key first (both would stay bound, and the same key could not be
+            // registered twice); it gets it back if the new binding fails.
+            const moved = !!originalAction && originalAction !== currentAction;
+            const enabledNow = isShortcutsEnabled();
+            if (moved && enabledNow) {
+                try { await invoke(COMMANDS.SHORTCUTS.UNREGISTER_SHORTCUT, { action: originalAction }); } catch { /* not registered */ }
+            }
+            if (enabledNow) {
+                try {
+                    await invoke(COMMANDS.SHORTCUTS.REGISTER_SHORTCUT, { action: currentAction, accelerator });
+                } catch (err) {
+                    if (moved && originalAccelerator) {
+                        try { await invoke(COMMANDS.SHORTCUTS.REGISTER_SHORTCUT, { action: originalAction, accelerator: originalAccelerator }); } catch { /* keep the error below */ }
+                    }
+                    throw err;
+                }
+            }
+            if (moved) saveShortcuts(originalAction, '');
+            saveShortcuts(currentAction, accelerator);
             originalAction = currentAction;
-            originalAccelerator = rawAccelerator;
-            hasChanged = false;
-            saveBtn.style.display = 'none';
+            originalAccelerator = accelerator;
+            row.dataset.saved = currentAction;
+            // Save vanishes unless the row changed again meanwhile: keep the
+            // row's focus on its picker.
+            if (document.activeElement === saveBtn && row.dataset.action === currentAction && rawAccelerator === accelerator) selectBtn.focus();
+            checkChanged();
             showNotification(t.shortcutSaved || 'Shortcut saved', 'success');
         } catch (err) {
             showNotification(`${t.shortcutFailed || 'Failed'}: ${err}`, 'error');
+        } finally {
+            saving = false;
         }
     });
 
@@ -450,17 +570,20 @@ function addShortcutRow(t, actionId, existingAccelerator) {
     clearBtn.title = t.delete || 'Delete';
     clearBtn.innerHTML = '<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>'; // nosemgrep: js-innerhtml-assignment — static HTML
     clearBtn.addEventListener('click', async () => {
-        const currentAction = row.dataset.action;
-        if (!currentAction) return;
+        // Delete releases the key this row saved, under the action it was
+        // saved for: an action picked but not saved owns nothing yet (it may
+        // even be another row's). A row never saved just goes.
+        const savedAction = originalAction;
         keyInput.value = '';
         rawAccelerator = '';
+        if (!savedAction) { row.remove(); return; }
         // Directly invoke unregister to ensure it completes before removing UI
         try {
-            await invoke(COMMANDS.SHORTCUTS.UNREGISTER_SHORTCUT, { action: currentAction });
+            await invoke(COMMANDS.SHORTCUTS.UNREGISTER_SHORTCUT, { action: savedAction });
         } catch { /* may fail if not registered */ }
         // Update localStorage
         const shortcuts = loadShortcuts();
-        shortcuts[currentAction] = '';
+        shortcuts[savedAction] = '';
         localStorage.setItem('custom_shortcuts', JSON.stringify(shortcuts));
         row.remove();
     });

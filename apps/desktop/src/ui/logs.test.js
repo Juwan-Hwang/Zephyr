@@ -100,7 +100,13 @@ describe('logs page', () => {
         expect(steps(ext)).toEqual(steps(core));
         expect(steps(core)).toEqual(['all:logLevelAll', 'info:logLevelInfoUp', 'warn:logLevelWarnUp', 'error:logLevelErrorOnly']);
         expect(document.querySelectorAll('.log-level-btn').length).toBe(0);
-        const shape = (/** @type {Element|null} */ el) => el?.outerHTML.replace(/id="[^"]*"/g, '').replace(/ active/g, '').replace(/aria-pressed="\w+"/g, '').replace(/>[^<]*\d[^<]*</g, '><');
+        // Each panel's search label points at its own input (ids differ by panel).
+        for (const el of [core, ext]) {
+            const input = el?.querySelector('input[type="search"]');
+            expect(input?.id).toBeTruthy();
+            expect(el?.querySelector('label.search-field')?.getAttribute('for')).toBe(input?.id);
+        }
+        const shape = (/** @type {Element|null} */ el) => el?.outerHTML.replace(/(id|for)="[^"]*"/g, '').replace(/ (active|hidden)/g, '').replace(/aria-pressed="\w+"/g, '').replace(/>[^<]*\d[^<]*</g, '><');
         expect(shape(ext)).toBe(shape(core));
         destroyLogsPage();
     });
