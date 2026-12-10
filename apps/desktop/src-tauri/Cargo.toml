@@ -62,7 +62,7 @@ clash-prism-smart = "0.1.1"
 chrono = { version = "0.4", features = ["serde"] }
 toml = "1.1"
 dashmap = "6.0"
-minisign = "0.10"
+minisign = "0.11"
 arboard = "3.3"
 unicode-normalization = "0.1"
 

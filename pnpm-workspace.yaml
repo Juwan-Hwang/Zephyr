@@ -9,7 +9,7 @@ allowBuilds:
 overrides:
   vite: 8.4.1
   # CVE-2024-4068: brace-expansion ReDoS — fix not backported to 1.x/2.x.
-  brace-expansion: 5.1.2
+  brace-expansion: 5.1.4
   # CVE-2024-37890: ws DoS via overly long headers.
   ws: 8.23.1
   # postcss (pulled in by vite) still declares nanoid ^3 and loads it with
@@ -22,7 +22,7 @@ overrides:
   # (CVE-2026-16728).  Transitive dep of @cyclonedx/cdxgen & cheerio.
   undici: 8.14.1
   # tar: uncontrolled recursion, UnpackSync hang and path-reservation DoS (8.0.2+).
-  tar: 8.1.3
+  tar: 8.1.4
   # fast-uri: scheme spoofing, host confusion, path equivalence and scheme
   # injection in URI normalization.  Transitive dep of ajv (via cdxgen).
   fast-uri: 4.2.4
@@ -32,7 +32,7 @@ overrides:
   # glob 13 is built against minimatch 10 and silently matches nothing with
   # minimatch 11 (style-dictionary then writes empty token files); glob 14
   # is the line built on minimatch 11.
-  glob@13: 14.0.7
+  glob@13: 14.0.8
   # One copy of each Lezer core package: CodeMirror matches syntax-tree props
   # and highlight tags by identity, so a second copy bundled for
   # lang-yaml/lang-javascript breaks their folding and highlighting.
