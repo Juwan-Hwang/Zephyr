@@ -57,6 +57,17 @@ describe('focus trap modality', () => {
         trap.destroy();
     });
 
+    it('skips controls inside an inert part of the dialog', async () => {
+        document.body.innerHTML = '<button id="opener">Open</button><div id="dlg"><div inert><button id="off">Off</button></div><button id="a">A</button><button id="b">B</button></div>';
+        const trap = createFocusTrap(/** @type {HTMLElement} */ (document.getElementById('dlg')));
+        trap.activate();
+        await nextFrame();
+        document.getElementById('opener')?.focus();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+        expect(document.activeElement?.id).toBe('a');
+        trap.destroy();
+    });
+
     it('a nested trap owns tab handling while it is on top', async () => {
         document.body.innerHTML = '<div id="outer"><button id="outer-first">O1</button><button id="outer-last">O2</button></div><div id="inner"><button id="inner-first">I1</button><button id="inner-last">I2</button></div>';
         const outer = createFocusTrap(/** @type {HTMLElement} */ (document.getElementById('outer')));
@@ -317,5 +328,43 @@ describe('focus trap restore', () => {
         await nextFrame();
         trap.deactivate();
         expect(document.activeElement?.id).toBe('old');
+    });
+});
+
+describe('focus trap Escape', () => {
+    beforeEach(() => { document.body.innerHTML = ''; });
+
+    it('lets passEscape see the key event, so Shift+Esc can reach a key recorder', () => {
+        document.body.innerHTML = '<div id="top"><input id="rec"></div>';
+        let escapes = 0;
+        /** @type {string[]} */
+        const reached = [];
+        const top = /** @type {HTMLElement} */ (document.getElementById('top'));
+        const trap = createFocusTrap(top, {
+            passEscape: (e) => e.shiftKey,
+            onEscape: () => { escapes += 1; },
+        });
+        trap.activate();
+        const rec = /** @type {HTMLInputElement} */ (document.getElementById('rec'));
+        rec.addEventListener('keydown', (e) => reached.push(`${e.shiftKey ? 'Shift+' : ''}${e.key}`));
+        rec.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', shiftKey: true, bubbles: true }));
+        rec.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        expect(reached).toEqual(['Shift+Escape']);
+        expect(escapes).toBe(1);
+        trap.deactivate();
+    });
+    it('steps back once for a held Escape: its auto-repeat is swallowed', () => {
+        document.body.innerHTML = '<div id="top"><button>x</button></div>';
+        let escapes = 0;
+        const top = /** @type {HTMLElement} */ (document.getElementById('top'));
+        const trap = createFocusTrap(top, { onEscape: () => { escapes += 1; } });
+        trap.activate();
+        const held = new KeyboardEvent('keydown', { key: 'Escape', repeat: true, bubbles: true, cancelable: true });
+        document.dispatchEvent(held);
+        expect(escapes).toBe(0);
+        expect(held.defaultPrevented).toBe(true);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        expect(escapes).toBe(1);
+        trap.deactivate();
     });
 });

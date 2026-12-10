@@ -15,7 +15,7 @@ import { buildLatencyPriorityQueue } from '../utils/array.js';
 import { debounce } from '../utils/debounce.js';
 import { translations, currentLang, t, t as tFmt, getDirection } from '../i18n.js';
 import { showNotification, showConfirmModal } from './notifications.js';
-import { SVG_ICONS } from './icons.js';
+import { SVG_ICONS, svgElement } from './icons.js';
 import { setup3DEffect } from './3d-effect.js';
 import { createRovingTabindex, setItemTabStop } from '../utils/roving-tabindex.js';
 import { COMMANDS } from '@zephyr/shared';
@@ -29,11 +29,12 @@ import { knownSelectionRevision, knownSelectionChangedSince } from './known-sele
 import { invalidateRunConfigCache } from './run-config-cache.js';
 import { queueSmartConfigWrite, syncSmartShown, readAutoTestEnabled } from './settings/auto-switch.js';
 import { postRestartRecovery, restartedProfile, withPageBusy } from './lifecycle.js';
-import { activeProfile, currentProfile } from './active-profile.js';
+import { activeProfile, currentProfile, runningProfileSwitches } from './active-profile.js';
 import { readRunningProfile } from './running-profile.js';
 import { startObservedGroupWatcher, stopObservedGroupWatcher, resetObservedGroup } from './observed-group.js';
 import { renderTunStatus } from './tun-status.js';
 import { syncTunMirrors } from './tun.js';
+import { holdWidth, holdWidthSoon, releaseWidth } from './reserve-width.js';
 import { updateModeUI } from './modes.js';
 import { onSpeedTestChange, speedOf, reconcileSpeedResults, isSpeedTestRunning, isSpeedTestBusy, speedTestProgress, speedTestFraction, startSpeedTest, stopSpeedTest, sortBySpeed, readSpeedTestSettings, maxTrafficBytes } from './speed-test.js';
 
@@ -96,6 +97,21 @@ async function closeConnsAfterSwitch() {
     } catch (err) {
         proxyLogger.warn('Failed to close connections after proxy switch', err);
     }
+}
+
+/**
+ * Where a menu that has just been shown will sit once its entrance animation
+ * (shifted and scaled down) has played: measured with the animation held off
+ * for the read, which then starts from its beginning as usual.
+ * @param {HTMLElement} el
+ * @returns {DOMRect}
+ */
+function settledRect(el) {
+    const prev = el.style.animation;
+    el.style.animation = 'none';
+    const rect = el.getBoundingClientRect();
+    el.style.animation = prev;
+    return rect;
 }
 
 /**
@@ -845,6 +861,7 @@ async function finishLatencyPass({ testBtn, icon, iconMarkup, testLabel, testLab
     testBtn.removeAttribute('aria-busy');
     testBtn.style.removeProperty('--test-progress');
     if (testLabel) testLabel.textContent = /** @type {any} */ (translations)[currentLang]?.testLatency || 'Test Latency';
+    releaseWidth(testLabel);
     if (testLabel && testLabelKey) testLabel.dataset.i18n = testLabelKey;
     testBtn.title = /** @type {any} */ (translations)[currentLang]?.testLatency || 'Test Latency';
     if (testBtnTitleKey) testBtn.dataset.i18nTitle = testBtnTitleKey;
@@ -921,15 +938,29 @@ export function initProxyControls() {
             searchInput.dataset.wired = '1';
             /** @type {ReturnType<typeof setTimeout> | undefined} */
             let searchTimer;
+            // ✕ empties the search, as in the other lists' search fields.
+            // ✕ and Esc share one path: cancel the pending filter, empty the
+            // field and hide the ✕ now (a render can return early while the
+            // group's provider loads), then redraw.
+            const clearSearch = () => {
+                clearTimeout(searchTimer);
+                emptyProxySearch();
+                renderProxies().catch(() => {});
+            };
+            document.getElementById('proxy-search-clear')?.addEventListener('click', (e) => {
+                e.preventDefault();
+                clearSearch();
+                searchInput.focus();
+            });
             searchInput.addEventListener('input', () => {
+                document.getElementById('proxy-search-clear')?.classList.toggle('hidden', searchInput.value === '');
                 clearTimeout(searchTimer);
                 searchTimer = setTimeout(() => { renderProxies().catch(() => {}); }, 120);
             });
             searchInput.addEventListener('keydown', (e) => {
                 if (e.key === 'Escape' && searchInput.value) {
                     e.stopPropagation();
-                    searchInput.value = '';
-                    renderProxies().catch(() => {});
+                    clearSearch();
                 }
             });
         }
@@ -961,6 +992,8 @@ export function initProxyControls() {
             // putting the static "Test Latency" back over it (restored in finally).
             const testLabelKey = testLabel?.dataset.i18n;
             if (testLabel && testLabelKey) delete testLabel.dataset.i18n;
+            // Start from the idle label's width, so Stop · 1/50 is never narrower.
+            holdWidth(testLabel);
             // The tooltip must describe the Stop action while testing: keep a
             // language change from putting "Test Latency" back over it
             // (restored in finally).
@@ -972,7 +1005,12 @@ export function initProxyControls() {
             let totalCount = 0;
             const showProgress = () => {
                 const tr = /** @type {any} */ (translations)[currentLang] || {};
-                if (testLabel) testLabel.textContent = totalCount > 0 ? `${tr.latencyStop || 'Stop'} · ${testedCount}/${totalCount}` : (tr.latencyStop || 'Stop');
+                if (testLabel) {
+                    testLabel.textContent = totalCount > 0 ? `${tr.latencyStop || 'Stop'} · ${testedCount}/${totalCount}` : (tr.latencyStop || 'Stop');
+                    // The count ticks: the button only grows during a run, never jitters.
+                    // Measured once per frame, not after every result.
+                    holdWidthSoon(testLabel);
+                }
                 // Keep the tooltip in sync with language changes during the test.
                 testBtn.title = tr.latencyStop || 'Stop';
                 testBtn.style.setProperty('--test-progress', totalCount > 0 ? `${Math.round((testedCount / totalCount) * 100)}%` : '0%');
@@ -980,6 +1018,9 @@ export function initProxyControls() {
             testBtn.classList.add('is-testing');
             testBtn.setAttribute('aria-busy', 'true');
             showProgress();
+            // The label's translation key is set aside while testing: redraw
+            // the progress in the new language when the language changes.
+            const offI18n = Bus.on(Events.I18N_APPLIED, showProgress);
 
             let hideTimeoutEnabled = false;
             const setupStopped = () => {
@@ -991,7 +1032,7 @@ export function initProxyControls() {
             };
             activeLatencyPass = {
                 signal: passSignal,
-                finish: () => finishLatencyPass({ testBtn, icon, iconMarkup, testLabel, testLabelKey, testBtnTitleKey, hideTimeoutEnabled, passSignal }),
+                finish: () => { offI18n(); return finishLatencyPass({ testBtn, icon, iconMarkup, testLabel, testLabelKey, testBtnTitleKey, hideTimeoutEnabled, passSignal }); },
             };
 
             try {
@@ -1141,6 +1182,7 @@ export function initProxyControls() {
                     'error'
                 );
             } finally {
+                offI18n();
                 await finishLatencyPass({ testBtn, icon, iconMarkup, testLabel, testLabelKey, testBtnTitleKey, hideTimeoutEnabled, passSignal });
             }
         };
@@ -1823,13 +1865,19 @@ function paintSpeedTest(progressNode) {
             delete btn.dataset.i18nTitle;
             const text = `${t('speedTestStop')} ${p.done}/${p.total}`;
             // Unchanged on most ticks: rewriting it would only re-run the header fit.
-            if (label.textContent !== text) label.textContent = text;
+            if (label.textContent !== text) {
+                // The count ticks: from the idle label's width, grow only, never jitter.
+                holdWidth(label);
+                label.textContent = text;
+                holdWidth(label);
+            }
             if (btn.title !== text) btn.title = text;
             btn.setAttribute('aria-keyshortcuts', 'Escape');
         } else {
             label.dataset.i18n = 'speedTestAll';
             btn.dataset.i18nTitle = 'speedTestAll';
             label.textContent = t('speedTestAll');
+            releaseWidth(label);
             btn.title = t('speedTestAll');
             btn.removeAttribute('aria-keyshortcuts');
         }
@@ -2500,7 +2548,7 @@ function toggleSortMenu(sortBtn, sortLabel) {
     }
     sortBtn.parentElement?.appendChild(menu);
     // Open under the button; flip to its end edge when that would leave the window.
-    const box = menu.getBoundingClientRect();
+    const box = settledRect(menu);
     if (box.right > window.innerWidth - 8 || box.left < 8) menu.classList.add('is-end');
     _sortMenu = menu;
     sortBtn.setAttribute('aria-expanded', 'true');
@@ -2610,27 +2658,27 @@ function setProxyToolsHidden(/** @type {boolean} */ hidden) {
  */
 function buildProxiesEmptyState({ icon, title, detail, tone, card, actionLabel, onAction }) {
     const wrap = document.createElement('div');
-    wrap.className = tone === 'danger' ? 'proxies-empty-state is-danger' : 'proxies-empty-state';
+    wrap.className = tone === 'danger' ? 'empty-state proxies-empty-state is-danger' : 'empty-state proxies-empty-state';
     if (card) wrap.classList.add('is-card');
     const ic = document.createElement('div');
-    ic.className = 'proxies-empty-icon';
+    ic.className = 'empty-state-icon';
     ic.setAttribute('aria-hidden', 'true');
     // eslint-disable-next-line no-unsanitized/property -- static icon markup from SVG_ICONS // nosemgrep: js-innerhtml-assignment
     ic.innerHTML = icon;
     const h = document.createElement('h3');
-    h.className = 'proxies-empty-title';
+    h.className = 'empty-state-title';
     h.textContent = title;
     wrap.append(ic, h);
     if (detail && detail !== title) {
         const p = document.createElement('p');
-        p.className = 'proxies-empty-detail';
+        p.className = 'empty-state-detail';
         p.textContent = detail;
         wrap.appendChild(p);
     }
     if (actionLabel && onAction) {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = card ? 'btn-accent proxies-empty-action' : 'btn-primary proxies-empty-action';
+        btn.className = card ? 'btn-accent empty-state-action proxies-empty-action' : 'btn-primary empty-state-action proxies-empty-action';
         btn.textContent = actionLabel;
         btn.addEventListener('click', () => onAction(btn));
         wrap.appendChild(btn);
@@ -3009,17 +3057,16 @@ function renderGroupSelector(groups, currentGroup, proxyMap = {}) {
                 const startItem = menuScroll.querySelector('[role="menuitemradio"][aria-checked="true"]') || menuScroll.querySelector('[role="menuitemradio"]');
                 if (startItem instanceof HTMLElement) startItem.focus();
 
-                // Viewport overflow correction (mirrors context-menu.js logic)
-                requestAnimationFrame(() => {
-                    const menuRect = menu.getBoundingClientRect();
-                    if (isRTL ? menuRect.left < 0 : menuRect.right > window.innerWidth) {
-                        menu.style.insetInlineStart = 'auto';
-                        menu.style.insetInlineEnd = (8 / uiScale) + 'px';
-                    }
-                    if (menuRect.bottom > window.innerHeight) {
-                        menu.style.top = ((window.innerHeight - menuRect.height - 8) / uiScale) + 'px';
-                    }
-                });
+                // Viewport overflow correction (mirrors context-menu.js logic),
+                // on the box the menu settles at, not its smaller entrance frame.
+                const menuRect = settledRect(menu);
+                if (isRTL ? menuRect.left < 0 : menuRect.right > window.innerWidth) {
+                    menu.style.insetInlineStart = 'auto';
+                    menu.style.insetInlineEnd = (8 / uiScale) + 'px';
+                }
+                if (menuRect.bottom > window.innerHeight) {
+                    menu.style.top = ((window.innerHeight - menuRect.height - 8) / uiScale) + 'px';
+                }
             } else {
                 hideGroupMenu();
             }
@@ -3220,10 +3267,8 @@ function renderProxiesLoading(container, loadingText) {
     const span = document.createElement('span');
     span.dataset.i18n = 'loadingNodes';
     span.textContent = loadingText;
-    const spinner = document.createElement('div');
-    spinner.className = 'w-6 h-6 border-2 border-[var(--zephyr-border-default)] border-t-accent rounded-full animate-spin';
     loading.appendChild(span);
-    loading.appendChild(spinner);
+    loading.appendChild(svgElement(SVG_ICONS.loading.replace('h-3 w-3 text-accent/50 inline-block', 'w-6 h-6 text-accent')));
     container.appendChild(loading);
 
     _loadingTimeout = setTimeout(() => {
@@ -3891,6 +3936,22 @@ export function renderProxies() {
     return rendered;
 }
 
+/**
+ * Empty the node search and hide its ✕ and match count at once. Setting
+ * .value fires no input event, and the render that would sync them can
+ * return early (a group still loading, or empty).
+ */
+function emptyProxySearch() {
+    const input = /** @type {HTMLInputElement|null} */ (document.getElementById('proxy-search'));
+    if (input) input.value = '';
+    document.getElementById('proxy-search-clear')?.classList.add('hidden');
+    const count = document.getElementById('proxy-search-count');
+    if (count) count.textContent = '';
+    // The cached read-out must forget the count too, or the hidden-chip
+    // timer would write it back next to the empty box.
+    if (_lastHeaderMeta) _lastHeaderMeta = { ..._lastHeaderMeta, matched: null };
+}
+
 async function renderProxiesNow() {
     const coreAtRender = coreReplacements();
     const container = document.getElementById('proxies-list');
@@ -4056,6 +4117,26 @@ async function renderProxiesNow() {
     // Use the resolved uiGroupName for node list rendering
     const uiGroupName = proxyGroupsResult.uiGroupName || mainGroup;
     const effectiveGroupName = proxyGroupsResult.effectiveGroupName;
+    // Group switched: the search and a temporary "show hidden" apply to one
+    // group only. Reset here, before the empty/loading branches return, so a
+    // group visited on the way (no nodes yet) still counts as a switch.
+    // The first group shown is no switch: a search typed while the nodes
+    // were still loading stays.
+    // Keyed by profile switch too: another profile's same-named group
+    // (PROXY) is another group, its nodes not the ones the search was typed
+    // for, also after a switch away and back; a rename is no switch.
+    const searchKey = `${runningProfileSwitches()}\u0000${uiGroupName || ''}`;
+    if (_searchGroup !== searchKey) {
+        const firstGroup = !_searchGroup;
+        _searchGroup = searchKey;
+        if (!firstGroup) {
+            _showHiddenTimeouts = false;
+            emptyProxySearch();
+            // The old group's read-out (its hidden count and its "show
+            // hidden" button) is not this one's: take it off screen too.
+            setProxyHeaderMeta(null);
+        }
+    }
 
     // Render group selector dropdown
     renderGroupSelector(proxyGroupsResult.groups || [], uiGroupName || '', /** @type {Record<string, any>} */ (data?.proxies || {}));
@@ -4182,13 +4263,6 @@ async function renderProxiesNow() {
     // Filter out unavailable (timeout) proxies if setting is enabled
     // Re-read after await: user may have switched language during settings fetch.
     t = /** @type {any} */ (translations)[currentLang] || {};
-    // Group switched: the search and a temporary "show hidden" apply to one group only.
-    if (_searchGroup !== uiGroupName) {
-        _searchGroup = uiGroupName;
-        _showHiddenTimeouts = false;
-        const searchEl = /** @type {HTMLInputElement|null} */ (document.getElementById('proxy-search'));
-        if (searchEl) searchEl.value = '';
-    }
     const groupTotal = proxies.length;
     paintSpeedTest();
     let hiddenTimeoutCount = 0;
@@ -4213,7 +4287,10 @@ async function renderProxiesNow() {
         hiddenTimeoutCount = preFilterCount - proxies.length;
     }
 
-    const query = (/** @type {HTMLInputElement|null} */ (document.getElementById('proxy-search'))?.value || '').trim().toLowerCase();
+    const searchValue = (/** @type {HTMLInputElement|null} */ (document.getElementById('proxy-search'))?.value || '');
+    // The value is also emptied in code (Esc, a group switch): follow it.
+    document.getElementById('proxy-search-clear')?.classList.toggle('hidden', searchValue === '');
+    const query = searchValue.trim().toLowerCase();
     const beforeSearch = proxies.length;
     if (query) proxies = proxies.filter((/** @type {string} */ name) => name.toLowerCase().includes(query));
     setProxyHeaderMeta({
