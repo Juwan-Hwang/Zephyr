@@ -119,6 +119,20 @@ path = "LICENSE"
 license = "CC0-1.0"
 checksum = "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
 
+# notify's LICENSE-CC0 is the SPDX list's template rather than the license
+# itself: it keeps the template's markup (`<<beginOptional;...>>`,
+# `<<endOptional>>`) in the text. scripts/licenses/notify-CC0.txt is the
+# official text (creativecommons.org/publicdomain/zero/1.0/legalcode.txt),
+# byte-identical to the LICENSE dunce ships.
+
+[notify.clarify]
+license = "CC0-1.0"
+
+[[notify.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/notify-CC0.txt"
+license = "CC0-1.0"
+checksum = "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
+
 [cargo_toml.clarify]
 license = "Apache-2.0"
 
