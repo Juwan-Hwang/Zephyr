@@ -12,6 +12,7 @@ import { t } from '../i18n.js';
 import { appStore } from './state.js';
 import { navigateTo } from './navigation.js';
 import { Bus, Events } from './events.js';
+import { svgElement } from './icons.js';
 
 /** Hosts that get the empty state: [host element id, empty-state element id]. */
 const HOSTS = /** @type {const} */ ([
@@ -45,24 +46,24 @@ function renderInto(hostId, emptyId, on) {
 
     const box = document.createElement('div');
     box.id = emptyId;
-    box.className = 'home-empty-state';
+    box.className = 'empty-state is-compact home-empty-state';
 
     const icon = document.createElement('div');
-    icon.className = 'home-empty-icon';
+    icon.className = 'empty-state-icon';
     icon.setAttribute('aria-hidden', 'true');
-    icon.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
+    icon.append(svgElement('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>'));
 
     const title = document.createElement('h3');
-    title.className = 'home-empty-title';
+    title.className = 'empty-state-title';
     title.textContent = t('noSubscriptionTitle');
 
     const sub = document.createElement('p');
-    sub.className = 'home-empty-sub';
+    sub.className = 'empty-state-detail';
     sub.textContent = t('noSubscriptionSub');
 
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'home-empty-btn';
+    btn.className = 'btn-accent empty-state-action home-empty-btn';
     btn.textContent = t('addSubscription');
     btn.addEventListener('click', openAddSubscription);
 

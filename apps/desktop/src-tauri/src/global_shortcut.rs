@@ -22,6 +22,23 @@ impl Default for ShortcutRegistry {
     }
 }
 
+/// The actions the frontend can bind (`SUPPORTED_ACTIONS` in
+/// `src/ui/global-shortcut.js`).
+const KNOWN_ACTIONS: [&str; 6] = [
+    "toggle-window",
+    "toggle-proxy",
+    "toggle-tun",
+    "mode-rule",
+    "mode-global",
+    "mode-direct",
+];
+
+/// The supported action named `action`, or `None` for anything else.
+#[must_use]
+pub fn known_action(action: &str) -> Option<&'static str> {
+    KNOWN_ACTIONS.iter().copied().find(|known| *known == action)
+}
+
 /// Register a global shortcut.
 ///
 /// `action` is a human-readable identifier (e.g. "toggle-window").
@@ -64,12 +81,27 @@ pub fn register_shortcut(
         .parse::<Shortcut>()
         .map_err(|e| format!("Invalid shortcut: {e}"))?;
 
-    // Unregister previous binding for this action if any
-    if let Ok(map) = state.0.lock() {
-        if let Some(old_accel) = map.get(&action).cloned() {
-            if let Ok(old_shortcut) = old_accel.parse::<Shortcut>() {
-                let _ = app.global_shortcut().unregister(old_shortcut);
-            }
+    // Release the previous binding for this action first. If the OS keeps
+    // it, stop here: replacing the entry would leave that key live but
+    // untracked, so nothing could release it later.
+    let old_accel = state
+        .0
+        .lock()
+        .map_err(|e| format!("Failed to lock state: {e}"))?
+        .get(&action)
+        .cloned();
+    if let Some(old_accel) = old_accel {
+        if let Ok(old_shortcut) = old_accel.parse::<Shortcut>() {
+            release(&app, old_shortcut)?;
+        }
+        // The old key is gone: drop its entry now, so a failed registration
+        // below leaves the registry matching what the OS holds.
+        let mut registry = state
+            .0
+            .lock()
+            .map_err(|e| format!("Failed to lock state: {e}"))?;
+        if registry.get(&action) == Some(&old_accel) {
+            registry.remove(&action);
         }
     }
 
@@ -104,20 +136,44 @@ pub fn unregister_shortcut(
     state: State<'_, ShortcutRegistry>,
     action: String,
 ) -> Result<(), String> {
+    // The entry stays until the OS has let go of the key: a failed release
+    // can then be retried (turning shortcuts off releases every entry).
     let accelerator = state
         .0
         .lock()
         .map_err(|e| format!("Failed to lock state: {e}"))?
-        .remove(&action)
+        .get(&action)
+        .cloned()
         .ok_or_else(|| format!("Shortcut '{action}' not registered"))?;
 
     let shortcut: Shortcut = accelerator
         .parse()
         .map_err(|e| format!("Invalid shortcut: {e}"))?;
 
-    app.global_shortcut()
-        .unregister(shortcut)
-        .map_err(|e| format!("Failed to unregister shortcut: {e}"))?;
+    release(&app, shortcut)?;
+
+    // Only the entry released here: a registration in between keeps its own.
+    {
+        let mut registry = state
+            .0
+            .lock()
+            .map_err(|e| format!("Failed to lock state: {e}"))?;
+        if registry.get(&action) == Some(&accelerator) {
+            registry.remove(&action);
+        }
+    }
 
     Ok(())
+}
+
+/// Release `shortcut` from the OS. A key the plugin no longer holds counts as
+/// released, so an entry whose key an earlier call already let go of can
+/// still be cleared instead of failing forever.
+fn release(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
+    let manager = app.global_shortcut();
+    match manager.unregister(shortcut) {
+        Ok(()) => Ok(()),
+        Err(_) if !manager.is_registered(shortcut) => Ok(()),
+        Err(e) => Err(format!("Failed to unregister shortcut: {e}")),
+    }
 }
