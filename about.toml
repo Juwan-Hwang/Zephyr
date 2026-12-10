@@ -610,7 +610,7 @@ license = "MIT"
 [[minisign.clarify.files]]
 path = "LICENSE"
 license = "MIT"
-checksum = "a8ca4b79ec95d6754bd5da0b1ff400de47c40d965f15563a6f958d2c04534d71"
+checksum = "88216bae612ba176b185164594a498ebb4d22e1270d9a17ef813b90cf0bf5fc7"
 
 [dpi.clarify]
 license = "Apache-2.0 AND MIT"
