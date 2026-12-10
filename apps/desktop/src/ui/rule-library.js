@@ -357,12 +357,12 @@ function renderRuleSets(container) {
         // eslint-disable-next-line no-unsanitized/property -- values escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
         container.innerHTML = `
             <div class="empty-state">
-                <svg class="w-12 h-12 text-[var(--text-tertiary)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+                <div class="empty-state-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>
-                </svg>
-                <p class="text-[var(--text-muted)] text-sm">${escapeHtml(t.ruleLibraryEmpty || 'No extension rules yet')}</p>
-                <p class="text-[var(--text-secondary)] text-xs max-w-sm text-center">${escapeHtml(t.ruleLibraryEmptyHint || '')}</p>
-                <div class="flex flex-wrap items-center justify-center gap-2 mt-2">
+                </svg></div>
+                <p class="empty-state-title">${escapeHtml(t.ruleLibraryEmpty || 'No extension rules yet')}</p>
+                ${t.ruleLibraryEmptyHint ? `<p class="empty-state-detail">${escapeHtml(t.ruleLibraryEmptyHint)}</p>` : ''}
+                <div class="empty-state-actions">
                     <button type="button" id="rl-btn-extract" class="btn-ghost">
                         ${escapeHtml(t.ruleLibraryExtract || 'Extract from Subscription')}
                     </button>
@@ -535,7 +535,7 @@ function buildFileCard(file, _fileMap) {
                 <span class="rl-file-name text-sm text-[var(--text-primary)] font-medium truncate">${escapeHtml(displayName)}</span>
                 <span class="text-xs text-[var(--text-muted)]">${escapeHtml(countText)}${enabled ? '' : ` · ${escapeHtml(t.ruleLibraryOff || 'Off')}`}</span>
             </div>
-            <span class="rl-pill text-2xs font-medium px-2 py-0.5 rounded-full shrink-0 ${sourceBadge.cls}">${escapeHtml(sourceBadge.label)}</span>
+            <span class="rl-pill ${sourceBadge.cls}">${escapeHtml(sourceBadge.label)}</span>
         </div>
         <div class="rl-file-actions">
             <label class="ios-switch" for="${switchId}" title="${escapeAttr(enabled ? (t.ruleLibraryOn || 'On') : (t.ruleLibraryOff || 'Off'))}">
@@ -638,8 +638,8 @@ function getSourceBadge(source) {
     // The backend reports the file's *format* (clash / surge / unknown / empty), not where it
     // came from — so every file used to read "Manual". Show the format, or nothing.
     const s = (source || '').toLowerCase();
-    if (s === 'clash') return { cls: 'bg-[var(--zephyr-bg-muted)] text-[var(--text-muted)]', label: t.ruleFormatClash || 'Clash format' };
-    if (s === 'surge') return { cls: 'bg-[var(--zephyr-bg-muted)] text-[var(--text-muted)]', label: t.ruleFormatSurge || 'Surge format' };
+    if (s === 'clash') return { cls: 'badge badge--neutral', label: t.ruleFormatClash || 'Clash format' };
+    if (s === 'surge') return { cls: 'badge badge--neutral', label: t.ruleFormatSurge || 'Surge format' };
     return { cls: 'hidden', label: '' };
 }
 
@@ -840,12 +840,12 @@ function renderActiveRules(container) {
         header.addEventListener('keydown', (e) => { if (e.target === header && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); header.click(); } });
         // eslint-disable-next-line no-unsanitized/property -- values escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
         header.innerHTML = `
-            <div class="flex items-center gap-3">
+            <div class="rl-gh-main flex items-center gap-3">
                 <svg class="w-3 h-3 text-[var(--text-muted)] collapse-arrow transition-transform duration-[var(--zephyr-time-micro)] ${isCollapsed ? 'rotate-[-90deg]' : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
-                <span class="rl-pill text-xs px-2 py-0.5 rounded-full ${badgeColor}">${escapeHtml(label)}</span>
+                <span class="rl-pill badge badge--lg ${badgeColor}" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
                 <span class="text-2xs tabular-nums text-[var(--text-muted)]">${ruleCount} ${escapeHtml(tNow.ruleLibraryRules || 'rules')}</span>
             </div>
-            <div class="flex items-center gap-2">
+            <div class="rl-gh-state flex items-center gap-2">
                 <span class="text-2xs tabular-nums ${enabled ? 'text-emerald-500' : 'text-[var(--text-muted)]'}">${escapeHtml(enabled ? (tNow.ruleLibraryOn || 'On') : (tNow.ruleLibraryOff || 'Off'))}</span>
             </div>
         `;
@@ -899,7 +899,7 @@ function renderActiveRules(container) {
         el.innerHTML = `
             <div class="flex items-center gap-4 flex-1 min-w-0">
                 <span class="text-xs text-[var(--text-tertiary)] w-6 shrink-0">${localIndex}</span>
-                <div class="type-badge text-[var(--text-muted)] shrink-0">${escapeHtml(type)}</div>
+                <div class="type-badge">${escapeHtml(type)}</div>
                 <div class="text-xs text-[var(--text-secondary)] font-mono truncate max-w-[300px]" title="${escapeAttr(value)}">${escapeHtml(value)}</div>
             </div>
             <div class="flex items-center gap-2 shrink-0">
@@ -937,22 +937,22 @@ function renderActiveRules(container) {
 
 /**
  * 根据分组标签名称生成柔和的徽章样式类。
- * 使用字符串哈希映射到预定义的 Tailwind 色彩组合。
+ * 使用字符串哈希映射到 styles.css 的徽标色调（.badge--*，含浅色主题加深）。
  * @param {string} label
- * @returns {string} Tailwind CSS 类名
+ * @returns {string} 徽标色调类名
  */
 function getGroupBadgeColor(label) {
     // 预定义的柔和色彩方案（bg + text）
     const palette = [
-        'bg-blue-500/15 text-blue-400',
-        'bg-accent/15 text-accent',
-        'bg-emerald-500/15 text-emerald-400',
-        'bg-amber-500/15 text-amber-400',
-        'bg-rose-500/15 text-rose-400',
-        'bg-teal-500/15 text-teal-400',
-        'bg-orange/15 text-orange',
-        'bg-blue-500/15 text-blue-400',
-        'bg-pink/15 text-pink',
+        'badge--blue',
+        'badge--accent',
+        'badge--emerald',
+        'badge--amber',
+        'badge--rose',
+        'badge--teal',
+        'badge--orange',
+        'badge--blue',
+        'badge--pink',
     ];
     // 简单哈希：取字符串 charCode 之和取模
     let hash = 0;
@@ -1829,7 +1829,7 @@ async function handleEditRule(filename, draftContent = null, openedContent = nul
             // eslint-disable-next-line no-unsanitized/property -- values escaped via escapeHtml/escapeAttr // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
             item.innerHTML = `
                 <span class="rl-rule-num cursor-grab active:cursor-grabbing select-none" title="${escapeAttr(t.ruleLibraryDragToReorder || 'Drag to reorder')}">${index + 1}</span>
-                ${isRaw ? '' : `<span class="type-badge text-[var(--text-muted)] shrink-0">${escapeHtml(type)}</span>`}
+                ${isRaw ? '' : `<span class="type-badge">${escapeHtml(type)}</span>`}
                 <span class="rl-rule-value font-mono truncate" title="${escapeAttr(isRaw ? rule : value)}">${escapeHtml(isRaw ? rule : value)}</span>
                 <span class="rl-rule-policy text-xs font-semibold truncate ${getPolicyColor(policy)}">${escapeHtml(policy)}</span>
                 <span class="rl-rule-actions">

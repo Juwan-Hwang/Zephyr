@@ -64,6 +64,13 @@ export function fitHeader(header) {
         applied++;
     }
     syncTitles(header, applied > 0);
+    // Tell the page when the fold changed: labels measured while folded
+    // (clipped to 1px) can be measured now.
+    const was = header.dataset.fitApplied || '0';
+    if (String(applied) !== was) {
+        header.dataset.fitApplied = String(applied);
+        header.dispatchEvent(new CustomEvent('headerfit', { detail: { applied } }));
+    }
     return applied;
 }
 

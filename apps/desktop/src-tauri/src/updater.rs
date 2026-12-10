@@ -198,12 +198,19 @@ impl UpdateClients {
             Ok(response) => format!("direct request returned {}", response.status()),
             Err(e) => format!("direct request failed: {}", error_chain(&e)),
         };
-        core_client.get(url).send().await.map_err(|core_err| {
+        let response = core_client.get(url).send().await.map_err(|core_err| {
             format!(
                 "{direct_failure}; via managed core: {}",
                 error_chain(&core_err)
             )
-        })
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        // Both routes failed: keep the direct route's cause next to the core's
+        // status, or a DNS/TLS failure would surface as a bare "HTTP 403".
+        Err(format!("{direct_failure}; via managed core returned {status}"))
     }
 
     /// Re-issue a request through the managed core after a body transfer failed

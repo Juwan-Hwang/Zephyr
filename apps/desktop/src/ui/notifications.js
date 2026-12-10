@@ -314,7 +314,7 @@ export function showModal(/** @type {string} */ title, placeholder = '', default
             if (closed || !canClose()) return;
             closed = true;
             bg.classList.add('opacity-0');
-            container.classList.add('scale-95');
+            container.classList.add('is-leaving');
             unlockScroll();
             trap.deactivate();
             setTimeout(() => {
@@ -335,6 +335,7 @@ export function showModal(/** @type {string} */ title, placeholder = '', default
             }, 300);
         };
 
+        container.classList.remove('is-leaving');
         bg.classList.remove('hidden');
         lockScroll();
 
@@ -351,7 +352,6 @@ export function showModal(/** @type {string} */ title, placeholder = '', default
 
         requestAnimationFrame(() => {
             bg.classList.remove('opacity-0');
-            container.classList.remove('scale-95');
             trap.activate();
             // Call onReady after modal is visible, so callers can wire up events
             // on the custom content while the modal is still open.
@@ -498,7 +498,7 @@ function openConfirmModal(title, message = '', options = {}) {
             if (closed) return;
             closed = true;
             bg.classList.add('opacity-0');
-            container.classList.add('scale-95');
+            container.classList.add('is-leaving');
             unlockScroll();
             trap.deactivate();
             setTimeout(() => {
@@ -513,11 +513,11 @@ function openConfirmModal(title, message = '', options = {}) {
             }, 300);
         };
 
+        container.classList.remove('is-leaving');
         bg.classList.remove('hidden');
         lockScroll();
         requestAnimationFrame(() => {
             bg.classList.remove('opacity-0');
-            container.classList.remove('scale-95');
             trap.activate();
         });
 
