@@ -85,12 +85,74 @@ describe('initSegTabs', () => {
         expect(t.querySelector('.seg-thumb').style.transform).toBe('translateX(63px)');
     });
 
+    it('still slides when a label is rewritten in the same frame as the selection moves', async () => {
+        document.body.innerHTML = `<div class="seg-tabs" id="t">
+            <button class="seg-tab active">A</button><button class="seg-tab">B<span id="n"> · 1</span></button>
+        </div>`;
+        const t = document.getElementById('t');
+        fakeLayout(t);
+        stop = initSegTabs(document.body);
+        await new Promise((r) => setTimeout(r, 5));
+        const thumb = t.querySelector('.seg-thumb');
+        // Every style the thumb passes through: a jump would set transition: none.
+        /** @type {string[]} */
+        const styles = [];
+        const mo = new MutationObserver((rs) => rs.forEach((r) => styles.push(r.oldValue || '')));
+        mo.observe(thumb, { attributes: true, attributeFilter: ['style'], attributeOldValue: true });
+        const [a, b] = t.querySelectorAll('.seg-tab');
+        a.classList.remove('active');
+        b.classList.add('active');
+        document.getElementById('n').textContent = ' · 2';
+        await new Promise((r) => setTimeout(r, 5));
+        mo.disconnect();
+        styles.push(thumb.getAttribute('style') || '');
+        expect(thumb.style.transform).toBe('translateX(63px)');
+        expect(styles.some((v) => /transition:\s*none/.test(v))).toBe(false);
+    });
+
     it('gives tracks rendered later a thumb', async () => {
         document.body.innerHTML = '<div id="host"></div>';
         stop = initSegTabs(document.body);
         document.getElementById('host').innerHTML = '<div class="seg-tabs"><button class="seg-tab active">A</button></div>';
         await new Promise((r) => setTimeout(r, 5));
         expect(document.querySelectorAll('.seg-tabs > .seg-thumb').length).toBe(1);
+    });
+});
+
+describe('initSegTabs lets go of removed tracks', () => {
+    let stop;
+    /** @type {Set<Element>} */
+    let observed;
+    beforeEach(() => {
+        observed = new Set();
+        vi.stubGlobal('requestAnimationFrame', (cb) => setTimeout(cb, 0));
+        vi.stubGlobal('ResizeObserver', class {
+            observe(/** @type {Element} */ el) { observed.add(el); }
+            unobserve(/** @type {Element} */ el) { observed.delete(el); }
+            disconnect() { observed.clear(); }
+        });
+    });
+    afterEach(() => {
+        stop?.();
+        vi.unstubAllGlobals();
+    });
+
+    it('unobserves a closed dialog\'s track and picks it up again when re-inserted', async () => {
+        document.body.innerHTML = '<div id="host"></div>';
+        stop = initSegTabs(document.body);
+        const host = /** @type {HTMLElement} */ (document.getElementById('host'));
+        const dialog = document.createElement('div');
+        dialog.innerHTML = '<div class="seg-tabs"><button class="seg-tab active">A</button></div>';
+        const track = /** @type {Element} */ (dialog.querySelector('.seg-tabs'));
+        host.append(dialog);
+        await new Promise((r) => setTimeout(r, 5));
+        expect(observed.has(track)).toBe(true);
+        dialog.remove();
+        await new Promise((r) => setTimeout(r, 5));
+        expect(observed.has(track)).toBe(false);
+        host.append(dialog);
+        await new Promise((r) => setTimeout(r, 5));
+        expect(observed.has(track)).toBe(true);
     });
 });
 
