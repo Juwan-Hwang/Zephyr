@@ -538,7 +538,7 @@ async function runInstall() {
 // ── Rendering ──────────────────────────────────────────────────────────────
 
 const ICONS = {
-    spinner: '<svg class="upd-spin w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></svg>',
+    spinner: '<svg class="animate-spin w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>',
     check: '<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
     arrow: '<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>',
     alert: '<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>',
@@ -790,11 +790,11 @@ function buildDialog() {
     el.className = 'fixed inset-0 flex items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md';
     // eslint-disable-next-line no-unsanitized/property -- static markup, title escaped
     el.innerHTML = `
-        <div class="upd-card glass-card" role="dialog" aria-modal="true" aria-labelledby="upd-dialog-title">
+        <div class="upd-card glass-card dialog-card" role="dialog" aria-modal="true" aria-labelledby="upd-dialog-title">
             <div class="flex items-center justify-between">
                 <h3 id="upd-dialog-title" class="dialog-title">${escapeHtml(t('checkUpdate', 'Check for Updates'))}</h3>
-                <button type="button" id="upd-x" class="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors" aria-label="${escapeHtml(t('close', 'Close'))}">
-                    <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                <button type="button" id="upd-x" class="dialog-close" aria-label="${escapeHtml(t('close', 'Close'))}">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
                 </button>
             </div>
             <p id="upd-status" class="sr-only" aria-live="polite"></p>

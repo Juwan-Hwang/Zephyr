@@ -202,6 +202,16 @@ async function countProxyGroups(waitMs) {
 }
 import { escapeHtml, escapeAttr } from '../utils/sanitize.js';
 import { EditorView, StateEffect } from '../cm6.bundle.js';
+import { dialogEnter, dialogLeave } from './dialog-motion.js';
+import { reserveLabelWidth, setReservedLabel } from './reserve-width.js';
+
+/**
+ * The JS / Prism tag next to a script's name (panel breadcrumb and fullscreen editor).
+ * @param {boolean} isJs
+ */
+export function scriptTypeBadgeClass(isJs) {
+    return `badge ${isJs ? 'badge--js' : 'badge--prism'}`;
+}
 
 // ═══════════════════════════════════════════════════════════════════════
 //  Internal helpers
@@ -332,6 +342,21 @@ let fullscreenTrap = null;
 let isFullscreenEditorOpen = false;
 /** Bumped each time the fullscreen editor opens: its status and output line belong to that session. */
 let _fullscreenGen = 0;
+/** The fullscreen editor's close animation still running, and the work it ends with. */
+/** @type {ReturnType<typeof setTimeout> | null} */
+let _fullscreenCloseTimer = null;
+/** @type {(() => void) | null} */
+let _fullscreenCloseFinish = null;
+
+/** Finish a running close now (sync the text back, tear the editor down). */
+function flushFullscreenClose() {
+    if (!_fullscreenCloseTimer) return;
+    clearTimeout(_fullscreenCloseTimer);
+    const finish = _fullscreenCloseFinish;
+    _fullscreenCloseTimer = null;
+    _fullscreenCloseFinish = null;
+    finish?.();
+}
 
 // ═══════════════════════════════════════════════════════════════════════
 //  Public entry point
@@ -379,22 +404,16 @@ export function initPlugins() {
         // Nested dialogs and the editor's autocomplete close themselves on Esc.
         passEscape: () => isNestedDialogOpen() || !!document.querySelector('.cm-tooltip-autocomplete'),
     });
+    /** @type {ReturnType<typeof setTimeout> | undefined} Pending hide of the closing panel. */
+    let panelHideTimer;
     openBtn?.addEventListener('click', () => {
+        // Reopened inside the close's fade: drop its pending hide, or it
+        // hides the panel while its focus trap is active.
+        clearTimeout(panelHideTimer);
+        panelHideTimer = undefined;
         panel.classList.remove('hidden');
         requestAnimationFrame(() => panelTrap.activate());
-        // Animate in
-        requestAnimationFrame(() => {
-            const inner = panel.querySelector('.plugin-panel');
-            if (inner instanceof HTMLElement) {
-                inner.style.transform = 'scale(0.96)';
-                inner.style.opacity = '0';
-                requestAnimationFrame(() => {
-                    inner.style.transition = 'all 0.25s cubic-bezier(0.16, 1, 0.3, 1)';
-                    inner.style.transform = 'scale(1)';
-                    inner.style.opacity = '1';
-                });
-            }
-        });
+        dialogEnter(panel.querySelector('.plugin-panel'));
         void loadOverrides();
     });
 
@@ -413,10 +432,12 @@ export function initPlugins() {
         panelTrap.deactivate();
         const inner = panel.querySelector('.plugin-panel');
         if (inner instanceof HTMLElement) {
-            inner.style.transition = 'all 0.15s ease-in';
-            inner.style.transform = 'scale(0.96)';
-            inner.style.opacity = '0';
-            setTimeout(() => panel.classList.add('hidden'), 150);
+            dialogLeave(inner);
+            clearTimeout(panelHideTimer);
+            panelHideTimer = setTimeout(() => {
+                panelHideTimer = undefined;
+                panel.classList.add('hidden');
+            }, 150);
         } else {
             panel.classList.add('hidden');
         }
@@ -842,7 +863,7 @@ function openScopeEditor(overrideId, currentGlobal, currentProfileIds) {
     const closeScope = () => { scopeTrap.deactivate(); overlay.remove(); };
 
     const card = document.createElement('div');
-    card.className = 'glass-card p-6 flex flex-col gap-4 w-[400px] max-w-[calc(100vw-48px)] max-h-[70vh] shadow-2xl';
+    card.className = 'glass-card dialog-card p-6 flex flex-col gap-4 w-[400px] max-w-[calc(100vw-48px)] max-h-[70vh]';
     card.setAttribute('role', 'dialog');
     card.setAttribute('aria-modal', 'true');
 
@@ -1612,7 +1633,7 @@ async function openEditor(id, name, ext) {
     if (typeBadge) {
         const isJs = ext === 'js';
         typeBadge.textContent = isJs ? 'JS' : 'Prism';
-        typeBadge.className = `text-2xs font-semibold px-1.5 py-0.5 rounded-sm shrink-0 ${isJs ? 'bg-blue-500/20 text-blue-400' : 'bg-teal-500/20 text-teal-400'}`;
+        typeBadge.className = scriptTypeBadgeClass(isJs);
     }
     // Last run outcome, as the backend remembers it.
     const item = overrideItems.find(o => o.id === id);
@@ -1873,9 +1894,13 @@ function initFullscreenEditor() {
     // and refresh the cached idle label, so the timer restores the
     // new-language text rather than the pre-switch one.
     Bus.on(Events.I18N_APPLIED, () => {
-        if (!copyOutputBtn?.dataset._copyTimeout) return;
-        copyOutputBtn.textContent = t('overrideCopied') || 'Copied';
-        copyOutputBtn.dataset._copyIdleText = t('overrideCopy') || 'Copy';
+        if (!copyOutputBtn) return;
+        const copy = t('overrideCopy') || 'Copy';
+        const copied = t('overrideCopied') || 'Copied';
+        // Re-measure in the new language (a hidden editor keeps its reservation).
+        if (!copyOutputBtn.dataset._copyTimeout) { reserveLabelWidth(copyOutputBtn, [copy, copied]); return; }
+        setReservedLabel(copyOutputBtn, copied, [copy]);
+        copyOutputBtn.dataset._copyIdleText = copy;
     });
 
     // Close on backdrop click
@@ -1910,6 +1935,10 @@ function initFullscreenEditor() {
  * Open fullscreen editor with current override content.
  */
 function openFullscreenEditor() {
+    // Reopened during the close animation: the closing editor's text goes back
+    // to the inline editor first (it is what this one opens with), and the
+    // close's pending teardown must not hide the new one.
+    flushFullscreenClose();
     if (!activeOverrideId || !scriptEditorView) return;
 
     const overlay = document.getElementById('fullscreen-editor-overlay');
@@ -1924,11 +1953,14 @@ function openFullscreenEditor() {
     const content = getEditorContent(scriptEditorView);
 
     // Show overlay with animation
+    overlay.querySelector('#fullscreen-editor-container')?.classList.remove('is-leaving');
     overlay.classList.remove('hidden');
+    // Copy → Copied at one width from the start: Clear beside it never moves.
+    const copyOutputBtn = /** @type {HTMLElement | null} */ (document.getElementById('fullscreen-editor-copy-output-btn'));
+    if (copyOutputBtn && !copyOutputBtn.dataset._copyTimeout) reserveLabelWidth(copyOutputBtn, [t('overrideCopy') || 'Copy', t('overrideCopied') || 'Copied']);
     // Trigger reflow
     void overlay.offsetWidth;
     overlay.classList.remove('opacity-0', 'pointer-events-none');
-    overlay.querySelector('#fullscreen-editor-container')?.classList.remove('scale-95');
     isFullscreenEditorOpen = true;
     _fullscreenGen++;
 
@@ -1939,7 +1971,7 @@ function openFullscreenEditor() {
     const isJs = activeOverrideExt === 'js';
     if (typeBadge) {
         typeBadge.textContent = isJs ? 'JS' : 'Prism';
-        typeBadge.className = `text-2xs px-2 py-0.5 rounded-sm ${isJs ? 'bg-blue-500/20 text-blue-400' : 'bg-teal-500/20 text-teal-400'}`;
+        typeBadge.className = scriptTypeBadgeClass(isJs);
     }
 
     // Create fullscreen editor
@@ -1979,7 +2011,7 @@ function openFullscreenEditor() {
  * Close fullscreen editor and sync content back to small editor.
  */
 function closeFullscreenEditor() {
-    if (!isFullscreenEditorOpen) return;
+    if (!isFullscreenEditorOpen || _fullscreenCloseTimer) return;
     // Closing the panel (or opening another override) bumps the generation: the
     // fullscreen text then belongs to an editor that is gone and must not be synced.
     const openGen = _editorOpenGen;
@@ -1991,10 +2023,10 @@ function closeFullscreenEditor() {
 
     // Animate out
     overlay?.classList.add('opacity-0', 'pointer-events-none');
-    container?.classList.add('scale-95');
+    container?.classList.add('is-leaving');
 
     // Wait for animation to finish before hiding
-    setTimeout(() => {
+    _fullscreenCloseFinish = () => {
         // Sync content back to small editor if it exists
         const sameEditor = openGen === _editorOpenGen;
         if (sameEditor && fullscreenEditorView && scriptEditorView) {
@@ -2031,6 +2063,12 @@ function closeFullscreenEditor() {
             if (scriptEditorView) (/** @type {{focus: () => void}} */ (/** @type {unknown} */ (scriptEditorView))).focus();
             else document.getElementById('plugin-script-fullscreen-btn')?.focus();
         }
+    };
+    _fullscreenCloseTimer = setTimeout(() => {
+        const finish = _fullscreenCloseFinish;
+        _fullscreenCloseTimer = null;
+        _fullscreenCloseFinish = null;
+        finish?.();
     }, 300);
 }
 
@@ -2279,7 +2317,8 @@ function showFullscreenCopied(copyBtn) {
     } else {
         copyBtn.dataset._copyIdleText = copyBtn.textContent ?? '';
     }
-    copyBtn.textContent = t('overrideCopied') || 'Copied';
+    // Same width for Copy and Copied: the Clear button beside it never moves.
+    setReservedLabel(copyBtn, t('overrideCopied') || 'Copied', [copyBtn.dataset._copyIdleText ?? '']);
     copyBtn.style.color = 'var(--accent-primary, #007AFF)';
     const timeoutId = setTimeout(() => {
         copyBtn.textContent = copyBtn.dataset._copyIdleText ?? '';
