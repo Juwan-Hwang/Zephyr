@@ -9,6 +9,9 @@ import { Bus, Events } from './events.js';
 
 /** @type {string|null} */
 let unsaved = null;
+/** The profile the core was last reported running (null: minimal config, or not reported yet). */
+/** @type {string|null} */
+let lastRunning = null;
 /** The core runs the built-in minimal config: no profile to save choices under. */
 let minimal = false;
 
@@ -31,7 +34,17 @@ export function noteActiveProfile(name, saved) {
  */
 export function noteRunningProfile(running) {
     minimal = running === null;
+    lastRunning = typeof running === 'string' && running ? running : null;
     unsaved = typeof running === 'string' && running ? running : null;
+}
+
+/**
+ * The profile the core was last reported running at startup or a restart,
+ * whether or not it is the stored one ('' when unknown or minimal).
+ * @returns {string}
+ */
+export function runningProfileName() {
+    return lastRunning || '';
 }
 
 /**
@@ -41,6 +54,7 @@ export function noteRunningProfile(running) {
  */
 export function noteProfileRenamed(oldName, newName) {
     if (unsaved && unsaved === oldName && newName) unsaved = newName;
+    if (lastRunning && lastRunning === oldName && newName) lastRunning = newName;
 }
 
 /**

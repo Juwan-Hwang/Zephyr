@@ -22,6 +22,23 @@ impl Default for ShortcutRegistry {
     }
 }
 
+/// The actions the frontend can bind (`SUPPORTED_ACTIONS` in
+/// `src/ui/global-shortcut.js`).
+const KNOWN_ACTIONS: [&str; 6] = [
+    "toggle-window",
+    "toggle-proxy",
+    "toggle-tun",
+    "mode-rule",
+    "mode-global",
+    "mode-direct",
+];
+
+/// The supported action named `action`, or `None` for anything else.
+#[must_use]
+pub fn known_action(action: &str) -> Option<&'static str> {
+    KNOWN_ACTIONS.iter().copied().find(|known| *known == action)
+}
+
 /// Register a global shortcut.
 ///
 /// `action` is a human-readable identifier (e.g. "toggle-window").
@@ -104,11 +121,14 @@ pub fn unregister_shortcut(
     state: State<'_, ShortcutRegistry>,
     action: String,
 ) -> Result<(), String> {
+    // The entry stays until the OS has let go of the key: a failed release
+    // can then be retried (turning shortcuts off releases every entry).
     let accelerator = state
         .0
         .lock()
         .map_err(|e| format!("Failed to lock state: {e}"))?
-        .remove(&action)
+        .get(&action)
+        .cloned()
         .ok_or_else(|| format!("Shortcut '{action}' not registered"))?;
 
     let shortcut: Shortcut = accelerator
@@ -118,6 +138,17 @@ pub fn unregister_shortcut(
     app.global_shortcut()
         .unregister(shortcut)
         .map_err(|e| format!("Failed to unregister shortcut: {e}"))?;
+
+    // Only the entry released here: a registration in between keeps its own.
+    {
+        let mut registry = state
+            .0
+            .lock()
+            .map_err(|e| format!("Failed to lock state: {e}"))?;
+        if registry.get(&action) == Some(&accelerator) {
+            registry.remove(&action);
+        }
+    }
 
     Ok(())
 }
