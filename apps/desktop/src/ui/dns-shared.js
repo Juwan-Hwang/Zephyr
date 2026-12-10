@@ -21,6 +21,7 @@ import { getSetting, saveSettingChecked, saveSettingsChecked } from './settings-
 import { pasteWithFeedback } from '../utils/clipboard.js';
 import { queueSmartConfigWrite } from './settings/auto-switch.js';
 import { createSerialQueue } from '../utils/sequential.js';
+import { dialogEnter, dialogLeave } from './dialog-motion.js';
 
 // ---------------------------------------------------------------------------
 //  DNS bootstrap constants
@@ -1084,19 +1085,7 @@ export async function initDnsRewriteToggle() {
                 }
                 modal.classList.remove('hidden');
                 modal.classList.add('flex');
-                // Animate in
-                requestAnimationFrame(() => {
-                    const inner = modal.querySelector('.glass-card');
-                    if (inner instanceof HTMLElement) {
-                        inner.style.transform = 'scale(0.96)';
-                        inner.style.opacity = '0';
-                        requestAnimationFrame(() => {
-                            inner.style.transition = 'all 0.25s cubic-bezier(0.16, 1, 0.3, 1)';
-                            inner.style.transform = 'scale(1)';
-                            inner.style.opacity = '1';
-                        });
-                    }
-                });
+                dialogEnter(modal.querySelector('.glass-card'));
                 modalTrap ??= createFocusTrap(modal, { onEscape: closeModal });
                 modalTrap.activate();
             }
@@ -1115,9 +1104,7 @@ export async function initDnsRewriteToggle() {
         modalTrap?.deactivate();
         const inner = modal.querySelector('.glass-card');
         if (inner instanceof HTMLElement) {
-            inner.style.transition = 'all 0.15s ease-in';
-            inner.style.transform = 'scale(0.96)';
-            inner.style.opacity = '0';
+            dialogLeave(inner);
             hideTimer = setTimeout(() => {
                 hideTimer = null;
                 modal.classList.add('hidden');

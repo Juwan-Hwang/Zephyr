@@ -49,6 +49,34 @@ function shadedAccent(rgb, shade, maxLuminance = 0.175) {
     return `rgb(${channels.join(', ')})`;
 }
 
+/** Lighten an accent toward white until it reaches the requested luminance, keeping its hue.
+ * @param {number[]} rgb
+ * @param {number} minLuminance
+ */
+function liftedAccent(rgb, minLuminance) {
+    let mix = 0;
+    let channels = rgb;
+    while (mix < 1 && 0.2126 * linearChannel(channels[0]) + 0.7152 * linearChannel(channels[1]) + 0.0722 * linearChannel(channels[2]) < minLuminance) {
+        mix = Math.min(1, mix + 0.01);
+        channels = rgb.map((c) => Math.round(c + (255 - c) * mix));
+    }
+    return `rgb(${channels.join(', ')})`;
+}
+
+/** Dark page the accent badge tint sits on (html.dark #app-main-container). */
+const DARK_PAGE = [24, 24, 27];
+
+/**
+ * Luminance accent text needs for 4.5:1 on dark surfaces: on the page itself
+ * and on the accent badge, whose 14% accent tint lightens the page under it.
+ * @param {number[]} rgb
+ */
+function darkInkFloor(rgb) {
+    const tint = rgb.map((c, i) => c * 0.14 + DARK_PAGE[i] * 0.86);
+    const tintLum = 0.2126 * linearChannel(tint[0]) + 0.7152 * linearChannel(tint[1]) + 0.0722 * linearChannel(tint[2]);
+    return Math.max(0.26, 4.5 * (tintLum + 0.05) - 0.05);
+}
+
 /** @param {string} accent */
 function applyButtonContrast(accent) {
     let hex = HEX_THEME_RE.test(accent) ? accent.slice(1) : '007aff';
@@ -60,6 +88,9 @@ function applyButtonContrast(accent) {
     style.setProperty('--accent-button-hover-dark', shadedAccent(rgb, 0.90));
     // Light surfaces may also carry a subtle accent tint: leave more contrast than white requires.
     style.setProperty('--accent-text-light', shadedAccent(rgb, 0.72, 0.1));
+    // A custom accent can be as dark as black: on dark surfaces accent text is lifted to 4.5:1,
+    // measured against the accent badge's own tint (14% accent over the dark page).
+    style.setProperty('--accent-text-dark', liftedAccent(rgb, darkInkFloor(rgb)));
 }
 
 /**

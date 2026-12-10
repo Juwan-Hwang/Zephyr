@@ -5,6 +5,7 @@
  */
 
 import { createFocusTrap } from '../utils/focus-trap.js';
+import { dialogEnter, dialogLeave } from './dialog-motion.js';
 import { sanitizeHtml } from '../utils/sanitize.js';
 import { translations } from '../i18n.js';
 import { appStore } from './state.js';
@@ -269,6 +270,10 @@ export function showModal(/** @type {string} */ title, placeholder = '', default
             return;
         }
 
+        // Where focus goes back to if the dialog closes before its trap is armed.
+        const opener = document.activeElement instanceof HTMLElement && !bg.contains(document.activeElement)
+            ? document.activeElement
+            : null;
         titleEl.textContent = title;
         // Custom content may relabel the confirm button; put it back before the
         // modal is released, so a queued confirmation keeps its own label.
@@ -310,13 +315,22 @@ export function showModal(/** @type {string} */ title, placeholder = '', default
         const trap = createFocusTrap(bg, { onEscape: () => close(null) });
 
         let closed = false;
+        let trapArmed = false;
         const close = (/** @type {string|HTMLElement|null} */ val) => {
             if (closed || !canClose()) return;
             closed = true;
             bg.classList.add('opacity-0');
-            container.classList.add('scale-95');
+            // Fading out: its content takes no click or key (an action
+            // pressed now would run on a dialog that was dismissed).
+            dialogLeave(container);
             unlockScroll();
-            trap.deactivate();
+            if (trapArmed) {
+                trap.deactivate();
+            } else if (opener?.isConnected && bg.contains(document.activeElement)) {
+                // Closed before its first frame: no trap to hand focus back,
+                // so return it from the now-inert field to the opener.
+                opener.focus();
+            }
             setTimeout(() => {
                 // Restore classes AFTER animation completes to avoid visual glitch
                 if (isCustomContent) {
@@ -335,6 +349,7 @@ export function showModal(/** @type {string} */ title, placeholder = '', default
             }, 300);
         };
 
+        dialogEnter(container);
         bg.classList.remove('hidden');
         lockScroll();
 
@@ -350,9 +365,12 @@ export function showModal(/** @type {string} */ title, placeholder = '', default
         }
 
         requestAnimationFrame(() => {
+            // Closed before its first frame (Enter in the focused field):
+            // the fading dialog must not come back or trap the keys.
+            if (closed) return;
             bg.classList.remove('opacity-0');
-            container.classList.remove('scale-95');
             trap.activate();
+            trapArmed = true;
             // Call onReady after modal is visible, so callers can wire up events
             // on the custom content while the modal is still open.
             if (isCustomContent && onReady) {
@@ -498,7 +516,9 @@ function openConfirmModal(title, message = '', options = {}) {
             if (closed) return;
             closed = true;
             bg.classList.add('opacity-0');
-            container.classList.add('scale-95');
+            // Fading out: its content takes no click or key (an action
+            // pressed now would run on a dialog that was dismissed).
+            dialogLeave(container);
             unlockScroll();
             trap.deactivate();
             setTimeout(() => {
@@ -513,11 +533,14 @@ function openConfirmModal(title, message = '', options = {}) {
             }, 300);
         };
 
+        dialogEnter(container);
         bg.classList.remove('hidden');
         lockScroll();
         requestAnimationFrame(() => {
+            // Closed before its first frame (Enter in the focused field):
+            // the fading dialog must not come back or trap the keys.
+            if (closed) return;
             bg.classList.remove('opacity-0');
-            container.classList.remove('scale-95');
             trap.activate();
         });
 
