@@ -82,6 +82,23 @@ describe('default theme', () => {
         }
     });
 
+    it('lifts dark custom accents for accent text on dark surfaces', async () => {
+        const { applyTheme } = await import('./theme.js');
+        const css = readFileSync(resolve(SRC, 'styles.css'), 'utf8');
+        expect(css).toContain('html.dark .badge--accent { --badge-ink: var(--accent-text-dark, var(--badge-tone)); }');
+        for (const accent of ['#000', '#000080', '#3a0000', '#007aff', '#ffffff']) {
+            applyTheme(accent);
+            const color = document.documentElement.style.getPropertyValue('--accent-text-dark');
+            const channels = (color.match(/\d+/g) || []).map(Number);
+            expect(channels).toHaveLength(3);
+            const linear = channels.map((c) => c / 255 <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4);
+            const luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+            expect(luminance).toBeGreaterThanOrEqual(0.26);
+        }
+        applyTheme('#ffffff');
+        expect(document.documentElement.style.getPropertyValue('--accent-text-dark')).toBe('rgb(255, 255, 255)');
+    });
+
     it('app store migrates a persisted purple theme to blue and writes it back', async () => {
         localStorage.setItem('zephyr.app', JSON.stringify({ currentTheme: 'purple' }));
         localStorage.setItem('appTheme', 'purple');

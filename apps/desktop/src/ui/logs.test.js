@@ -5,10 +5,12 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 let coreLines = [];
 /** @type {any[]} */
 let extEvents = [];
+/** @type {((entry: any) => void) | null} */
+let extSubscriber = null;
 vi.mock('../api.js', () => ({ readCoreLog: vi.fn(async (/** @type {number} */ offset) => (offset > 0 ? { lines: [], next_offset: offset } : { lines: coreLines, next_offset: coreLines.length ? 100 : 0 })) }));
 vi.mock('../modules/backend-events.js', () => ({
     getExtLogEvents: () => extEvents,
-    subscribeToEvents: () => () => {},
+    subscribeToEvents: (/** @type {(entry: any) => void} */ cb) => { extSubscriber = cb; return () => {}; },
     unsubscribeFromEvents: () => {},
 }));
 
@@ -100,8 +102,30 @@ describe('logs page', () => {
         expect(steps(ext)).toEqual(steps(core));
         expect(steps(core)).toEqual(['all:logLevelAll', 'info:logLevelInfoUp', 'warn:logLevelWarnUp', 'error:logLevelErrorOnly']);
         expect(document.querySelectorAll('.log-level-btn').length).toBe(0);
-        const shape = (/** @type {Element|null} */ el) => el?.outerHTML.replace(/id="[^"]*"/g, '').replace(/ active/g, '').replace(/aria-pressed="\w+"/g, '').replace(/>[^<]*\d[^<]*</g, '><');
+        // Each panel's search label points at its own input (ids differ by panel).
+        for (const el of [core, ext]) {
+            const input = el?.querySelector('input[type="search"]');
+            expect(input?.id).toBeTruthy();
+            expect(el?.querySelector('label.search-field')?.getAttribute('for')).toBe(input?.id);
+        }
+        const shape = (/** @type {Element|null} */ el) => el?.outerHTML.replace(/(id|for)="[^"]*"/g, '').replace(/ (active|hidden)/g, '').replace(/aria-pressed="\w+"/g, '').replace(/>[^<]*\d[^<]*</g, '><');
         expect(shape(ext)).toBe(shape(core));
+        destroyLogsPage();
+    });
+
+    it('a live app event the filter hides turns "no events yet" into "no match"', async () => {
+        vi.resetModules();
+        document.body.innerHTML = '<div data-page="logs"></div>';
+        const { initLogsPage, destroyLogsPage } = await import('./logs.js');
+        await initLogsPage();
+        /** @type {HTMLElement} */ (document.getElementById('log-tab-ext')).click();
+        /** @type {HTMLElement} */ (document.querySelector('#log-panel-ext .log-level-seg[data-level="error"]')).click();
+        const title = () => document.querySelector('#log-ext-empty .empty-state-title')?.getAttribute('data-i18n');
+        expect(title()).toBe('ruleLibraryLogEmpty');
+        const entry = { source: 'backend', type: 'info', message: 'm', timestamp: 'Wed 2026-10-21 8:00 AM CST (UTC+08:00)' };
+        extEvents.push(entry);
+        extSubscriber?.(entry);
+        expect(title()).toBe('ruleLibraryLogNoMatch');
         destroyLogsPage();
     });
 

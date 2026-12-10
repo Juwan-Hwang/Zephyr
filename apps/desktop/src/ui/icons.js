@@ -5,9 +5,10 @@
  */
 
 export const SVG_ICONS = {
-    loading: `<svg class="animate-spin h-3 w-3 text-accent/50 inline-block" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>`,
-    loadingSmall: '<svg class="w-3 h-3 animate-spin text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>',
-    loadingSmall2: '<svg class="w-3.5 h-3.5 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 12a9 9 0 1 1-6.21-8.58"/></svg>',
+    // One loading spinner everywhere: an open arc, .9s per turn (styles.css: .animate-spin).
+    loading: `<svg class="animate-spin h-3 w-3 text-accent/50 inline-block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`,
+    loadingSmall: '<svg class="animate-spin w-3 h-3 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>',
+    loadingSmall2: '<svg class="animate-spin w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>',
     plus: '<svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14m-7-7h14"/></svg>',
     arrowUp: '<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5M5 12l7-7 7 7"/></svg>',
     arrowDown: '<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>',
@@ -18,3 +19,41 @@ collapseArrow: '<svg class="w-3 h-3 text-[var(--text-muted)] transition-transfor
 collapseArrowSmall: '<svg class="w-2.5 h-2.5 text-[var(--text-muted)] transition-transform duration-[var(--zephyr-time-micro)] ease-[var(--motion-ease-out)] collapse-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>',
     clipboard: '<svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>',
 };
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/**
+ * Parse static SVG markup (one of the constants in this module) into a node,
+ * without an HTML sink.
+ * @param {string} markup - A complete <svg>…</svg> string.
+ * @returns {SVGElement}
+ */
+export function svgElement(markup) {
+    const doc = new DOMParser().parseFromString(markup.includes('xmlns=') ? markup : markup.replace('<svg', `<svg xmlns="${SVG_NS}"`), 'image/svg+xml');
+    return /** @type {SVGElement} */ (/** @type {unknown} */ (document.importNode(doc.documentElement, true)));
+}
+
+/**
+ * Replace the children of an existing <svg> with static inner markup.
+ * @param {Element} svg
+ * @param {string} inner - Inner SVG markup (paths, rects…).
+ */
+export function setSvgContent(svg, inner) {
+    const parsed = svgElement(`<svg>${inner}</svg>`);
+    svg.replaceChildren(...parsed.childNodes);
+}
+
+/** Inner markup of the filled pause / play glyphs (24×24, fill="currentColor"). */
+export const PAUSE_GLYPH = '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>';
+export const PLAY_GLYPH = '<path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/>';
+
+/**
+ * Pause / Resume buttons (Connections, Logs): the glyph shows what a click
+ * does, play while paused and pause while live.
+ * @param {Element | null | undefined} icon - The button's <svg>.
+ * @param {boolean} paused
+ */
+export function setPauseGlyph(icon, paused) {
+    if (!icon) return;
+    setSvgContent(icon, paused ? PLAY_GLYPH : PAUSE_GLYPH);
+}
