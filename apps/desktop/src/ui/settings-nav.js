@@ -132,8 +132,8 @@ function initSettingsSearch(page, sections, railButtons) {
     title.replaceWith(row);
     title.classList.remove('mb-6');
     const box = document.createElement('label');
-    box.className = 'settings-search';
-    box.innerHTML = '<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>'; // nosemgrep: js-innerhtml-assignment — static markup
+    box.className = 'search-field settings-search';
+    box.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>'; // nosemgrep: js-innerhtml-assignment — static markup
     const input = document.createElement('input');
     input.type = 'search';
     input.id = 'settings-search';
@@ -141,7 +141,7 @@ function initSettingsSearch(page, sections, railButtons) {
     input.spellcheck = false;
     const clear = document.createElement('button');
     clear.type = 'button';
-    clear.className = 'settings-search-clear hidden';
+    clear.className = 'search-field-clear settings-search-clear hidden';
     clear.setAttribute('aria-label', t('clearSearch'));
     clear.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>'; // nosemgrep: js-innerhtml-assignment — static markup
     box.append(input, clear);

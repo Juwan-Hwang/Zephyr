@@ -94,6 +94,43 @@ describe('initSegTabs', () => {
     });
 });
 
+describe('initSegTabs lets go of removed tracks', () => {
+    let stop;
+    /** @type {Set<Element>} */
+    let observed;
+    beforeEach(() => {
+        observed = new Set();
+        vi.stubGlobal('requestAnimationFrame', (cb) => setTimeout(cb, 0));
+        vi.stubGlobal('ResizeObserver', class {
+            observe(/** @type {Element} */ el) { observed.add(el); }
+            unobserve(/** @type {Element} */ el) { observed.delete(el); }
+            disconnect() { observed.clear(); }
+        });
+    });
+    afterEach(() => {
+        stop?.();
+        vi.unstubAllGlobals();
+    });
+
+    it('unobserves a closed dialog\'s track and picks it up again when re-inserted', async () => {
+        document.body.innerHTML = '<div id="host"></div>';
+        stop = initSegTabs(document.body);
+        const host = /** @type {HTMLElement} */ (document.getElementById('host'));
+        const dialog = document.createElement('div');
+        dialog.innerHTML = '<div class="seg-tabs"><button class="seg-tab active">A</button></div>';
+        const track = /** @type {Element} */ (dialog.querySelector('.seg-tabs'));
+        host.append(dialog);
+        await new Promise((r) => setTimeout(r, 5));
+        expect(observed.has(track)).toBe(true);
+        dialog.remove();
+        await new Promise((r) => setTimeout(r, 5));
+        expect(observed.has(track)).toBe(false);
+        host.append(dialog);
+        await new Promise((r) => setTimeout(r, 5));
+        expect(observed.has(track)).toBe(true);
+    });
+});
+
 describe('segmented controls share one look', () => {
     it('tracks and thumbs are pills at the 32px control height', () => {
         expect(css).toMatch(/\.seg-control,\s*\.seg-tabs \{[^}]*height: 2rem;[^}]*border-radius: var\(--radius-full\)/);

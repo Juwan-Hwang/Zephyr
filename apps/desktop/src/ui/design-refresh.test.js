@@ -123,7 +123,7 @@ describe('node card latency slot', () => {
         expect(src).not.toMatch(/(bottom|right)\.className = '[^']*items-end/);
         // A fixed line height: the row does not grow when the buttons enter the flow.
         expect(css).toMatch(/\.node-card-foot \{ height: 20px; margin-bottom: -2px; \}/);
-        expect(css).toMatch(/\.node-card-actions > \[id\^="latency-"\] \{ display: inline-flex; align-items: center; height: 100%; \}/);
+        expect(css).toMatch(/\.node-card-actions > \[id\^="latency-"\] \{ display: inline-flex; align-items: center; justify-content: flex-end; min-width: 4\.5ch; height: 100%; \}/);
     });
 
     it('labels the download test switch like its neighbours', () => {

@@ -62,7 +62,7 @@ vi.mock('../i18n.js', () => ({
     t: Object.assign(vi.fn((key) => key), { loadingNodes: 'Loading…', noGroupsFound: 'No groups', providerPollExhausted: 'Exhausted', retry: 'Retry' }),
 }));
 vi.mock('./notifications.js', () => ({ showNotification: vi.fn(), showConfirmModal: vi.fn() }));
-vi.mock('./icons.js', () => ({ SVG_ICONS: { loading: '' } }));
+vi.mock('./icons.js', () => ({ SVG_ICONS: { loading: '' }, svgElement: () => document.createElementNS('http://www.w3.org/2000/svg', 'svg') }));
 vi.mock('./3d-effect.js', () => ({ setup3DEffect: vi.fn() }));
 vi.mock('../utils/roving-tabindex.js', () => ({ createRovingTabindex: vi.fn(() => ({ destroy: vi.fn() })), setItemTabStop: vi.fn() }));
 vi.mock('@zephyr/shared', () => ({ COMMANDS: { GET_SETTINGS: 'get_settings', GET_SYS_PROXY: 'get_sys_proxy', GET_CORE_INSTANCE_REVISION: 'get_core_instance_revision' } }));
