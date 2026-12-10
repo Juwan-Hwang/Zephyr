@@ -173,7 +173,7 @@ describe('connections page list rendering', () => {
         initConnectionsPage();
         await flush();
         const input = /** @type {HTMLInputElement} */ (document.getElementById('connections-search-input'));
-        expect(input.getAttribute('aria-label')).toBe('Search connections...');
+        expect(input.getAttribute('aria-label')).toBe('Search connections…');
         expect(input.getAttribute('data-i18n-aria-label')).toBe('searchConnections');
         const actionIcon = document.getElementById('action-btn-icon');
         expect(actionIcon?.getAttribute('aria-hidden')).toBe('true');

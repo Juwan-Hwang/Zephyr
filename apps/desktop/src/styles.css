@@ -89,6 +89,10 @@
   --radius-switch: var(--zephyr-switch-radius);
 }
 
+/* Scrolling lists reserve the scrollbar's room up front, so content never
+   shifts sideways when a list grows long enough to scroll. */
+.custom-scrollbar { scrollbar-gutter: stable; }
+
 /* Thin scrollbar - visible on hover */
 ::-webkit-scrollbar {
   width: 6px;
@@ -227,7 +231,7 @@ html.is-mac .rl-pill {
   padding-top: 3px;
   padding-bottom: 1px;
 }
-html.is-mac :is(#proxy-group-trigger, .home-tun-status, .seg-btn, .seg-tab, #rl-status, .conn-detail-closed-tag, .sub-in-use, .proxy-hidden-chip, .latency-result, .core-error-retry, .home-empty-btn, .row-action, .update-source-pill, .env-format-chip, .log-jump-latest) {
+html.is-mac :is(#proxy-group-trigger, .home-tun-status, .seg-btn, .seg-tab, #rl-status, .conn-detail-closed-tag, .sub-in-use, .proxy-hidden-chip, .latency-result, .row-action, .update-source-pill, .env-format-chip, .log-jump-latest) {
   /* fixed-height flex capsules: 2px of extra top padding moves the centred
      content down exactly 1px */
   padding-top: 2px;
@@ -389,10 +393,14 @@ html.is-mac .dz-mode-seg button {
   border: 2px solid currentcolor;
   border-inline-end-color: transparent;
   border-radius: 50%;
-  animation: btn-spin 0.6s linear infinite;
+  animation: spin var(--spin-duration) linear infinite;
   flex-shrink: 0;
 }
-@keyframes btn-spin { to { transform: rotate(360deg); } }
+/* One spinner speed for every loading indicator (icons.js loading arc,
+   busy buttons, latency placeholders); kept running under reduced motion. */
+:root { --spin-duration: .9s; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.animate-spin { animation: spin var(--spin-duration) linear infinite; }
 
 /* 极简滚动动画 */
 @keyframes node-marquee {
@@ -614,10 +622,15 @@ input:checked + .switch-slider {
     outline: 2px solid var(--color-accent, #0A84FF);
     outline-offset: 2px;
 }
-/* Busy (system proxy being applied): not clickable, slightly faded. */
+/* Disabled: the same fade and cursor as every other control. Busy (a switch
+   being applied, aria-busy): the progress cursor, only then. */
 .ios-switch input:disabled + .switch-slider {
+    cursor: not-allowed;
+    opacity: 0.4;
+}
+.ios-switch input[aria-busy="true"] + .switch-slider {
     cursor: progress;
-    opacity: 0.6;
+    opacity: 0.7;
 }
 
 /* Default size: 40x24 */
@@ -750,12 +763,6 @@ html:not(.dark) .glass-card:is(.cursor-pointer, [role="button"], [role="option"]
   box-shadow: 0 1px 2px rgba(30, 50, 80, 0.06), 0 14px 28px -12px rgba(30, 64, 110, 0.2);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-}
-
-html:not(.dark) #setting-lang-menu {
-  background-color: rgba(255, 255, 255, 0.92);
-  border-color: rgba(30, 41, 59, 0.16);
-  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.12);
 }
 
 /* ============================================
@@ -903,51 +910,47 @@ html:not(.dark) #setting-lang-menu {
   margin-bottom: var(--zephyr-space-3);
 }
 
-/* --- Badge System --- */
-.badge {
+/* --- Badge System ---
+   One pill for every tag: script type (JS / Prism), rule format, rule group,
+   rule / node / protocol type. A tone tints it (`--badge-tone`); light theme
+   darkens the ink so tinted text keeps its contrast on white.
+   `.type-badge` is the neutral, uppercase code tag (kept as a class name). */
+.badge, .type-badge {
+  --badge-tone: var(--text-muted);
+  display: inline-flex; align-items: center; flex-shrink: 0; white-space: nowrap;
   font-size: var(--zephyr-badge-font-size);
   line-height: 1.4;
-  font-weight: 700;
+  font-weight: 600;
   padding: var(--zephyr-badge-padding);
   border-radius: var(--radius-badge);
-  border: 1px solid;
-  text-transform: uppercase;
-  flex-shrink: 0;
+  border: 1px solid color-mix(in srgb, var(--badge-tone) 22%, transparent);
+  background-color: color-mix(in srgb, var(--badge-tone) 14%, transparent);
+  color: var(--badge-ink, var(--badge-tone));
 }
-.badge--default {
-  background-color: var(--zephyr-bg-input);
+html:not(.dark) :is(.badge, .type-badge) { --badge-ink: color-mix(in srgb, var(--badge-tone) 72%, #000); }
+/* Neutral: no tint, muted ink (rule format, rule / node / protocol type). */
+.badge.badge--neutral, .badge.badge--default, .type-badge {
   color: var(--zephyr-text-badge);
+  background-color: var(--zephyr-bg-input);
   border-color: var(--zephyr-border-subtle);
 }
-.badge--success {
-  background-color: color-mix(in srgb, var(--zephyr-color-success) 15%, transparent);
-  color: var(--zephyr-color-success);
-  border-color: color-mix(in srgb, var(--zephyr-color-success) 20%, transparent);
-}
-.badge--warning {
-  background-color: color-mix(in srgb, var(--zephyr-color-warning) 15%, transparent);
-  color: var(--zephyr-color-warning);
-  border-color: color-mix(in srgb, var(--zephyr-color-warning) 20%, transparent);
-}
-.badge--danger {
-  background-color: color-mix(in srgb, var(--zephyr-color-danger) 15%, transparent);
-  color: var(--zephyr-color-danger);
-  border-color: color-mix(in srgb, var(--zephyr-color-danger) 20%, transparent);
-}
+.type-badge { font-weight: 700; text-transform: uppercase; }
+.badge--success { --badge-tone: var(--zephyr-color-success); }
+.badge--warning { --badge-tone: var(--zephyr-color-warning); }
+.badge--danger  { --badge-tone: var(--zephyr-color-danger); }
+.badge--accent  { --badge-tone: var(--color-accent); }
+.badge--blue, .badge--js { --badge-tone: #3b82f6; }
+.badge--teal, .badge--prism { --badge-tone: #14b8a6; }
+.badge--emerald { --badge-tone: #10b981; }
+.badge--amber   { --badge-tone: #f59e0b; }
+.badge--rose    { --badge-tone: #f43f5e; }
+.badge--orange  { --badge-tone: #f97316; }
+.badge--pink    { --badge-tone: #ec4899; }
+/* Script type tags read as code: uppercase, like the type tags. */
+.badge--js, .badge--prism { font-weight: 700; text-transform: uppercase; letter-spacing: .02em; }
+/* Larger tag for user-named labels (rule groups): sentence case, 12px. */
+.badge.badge--lg { font-size: 12px; font-weight: 500; padding: 1px 8px; border-radius: 999px; }
 
-/* --- Type Badge (legacy alias) --- */
-.type-badge {
-  font-size: var(--zephyr-badge-font-size);
-  line-height: 1.4;
-  font-weight: 700;
-  padding: var(--zephyr-badge-padding);
-  border-radius: var(--radius-badge);
-  background-color: var(--zephyr-bg-input);
-  color: var(--zephyr-text-badge);
-  border: 1px solid var(--zephyr-border-subtle);
-  text-transform: uppercase;
-  flex-shrink: 0;
-}
 
 /* --- Proxy node cards (dense 96px cards: compact radius, selection, delay tier) --- */
 .proxy-card.glass-card {
@@ -1119,9 +1122,25 @@ html:not(.dark) .script-output {
   cursor: pointer;
 }
 
-/* --- Dropdown Panel System --- */
+/* --- Dropdown Panel System ---
+   Every menu and popover (select menus, context menus, the group / sort menus,
+   node pickers, plugin menus) shares one surface (--menu-surface: the elevated
+   token, opaque in dark so busy content never shows through), one option
+   hover (--zephyr-bg-muted) and one entrance (popover-in). */
+:root { --menu-surface: var(--zephyr-bg-elevated); }
+html.dark { --menu-surface: rgb(24, 24, 27); }
+@keyframes popover-in {
+  from { opacity: 0; transform: translateY(var(--popover-shift, -4px)) scale(.98); }
+  to { opacity: 1; transform: none; }
+}
+:is([id$="-menu"], .dropdown-panel, .shortcut-dropdown-menu, .proxy-group-menu, .ctx-menu-root, .nd-pop, .home-node-picker, .dz-node-picker) {
+  animation: popover-in var(--motion-fast) var(--motion-ease-out);
+}
+@media (prefers-reduced-motion: reduce) {
+  :is([id$="-menu"], .dropdown-panel, .shortcut-dropdown-menu, .proxy-group-menu, .ctx-menu-root, .nd-pop, .home-node-picker, .dz-node-picker) { animation: none; }
+}
 .dropdown-panel {
-  background-color: var(--zephyr-bg-elevated);
+  background-color: var(--menu-surface);
   border: 1px solid var(--zephyr-border-default);
   border-radius: var(--radius-dropdown);
   box-shadow: var(--zephyr-shadow-dropdown);
@@ -1129,7 +1148,7 @@ html:not(.dark) .script-output {
   padding: var(--zephyr-dropdown-padding);
 }
 [id$="-menu"] {
-  background-color: var(--zephyr-bg-elevated);
+  background-color: var(--menu-surface);
   border: 1px solid var(--zephyr-border-default);
   border-radius: var(--radius-dropdown);
   box-shadow: var(--zephyr-shadow-dropdown);
@@ -1157,7 +1176,7 @@ html:not(.dark) .script-output {
 }
 .dropdown-item:hover,
 [id$="-menu"] button:hover {
-  background: var(--zephyr-bg-subtle);
+  background: var(--zephyr-bg-muted);
 }
 .dropdown-item.active,
 [id$="-menu"] button.active {
@@ -1166,7 +1185,7 @@ html:not(.dark) .script-output {
 
 /* Shortcut dropdown menu */
 .shortcut-dropdown-menu {
-  background-color: var(--zephyr-bg-elevated);
+  background-color: var(--menu-surface);
   border: 1px solid var(--zephyr-border-default);
   backdrop-filter: blur(24px);
   box-shadow: var(--zephyr-shadow-md);
@@ -1175,7 +1194,7 @@ html:not(.dark) .script-output {
   color: var(--zephyr-text-primary);
 }
 .shortcut-dropdown-menu button:hover {
-  background: var(--zephyr-bg-subtle);
+  background: var(--zephyr-bg-muted);
 }
 .shortcut-dropdown-menu button.active {
   background: var(--zephyr-bg-muted);
@@ -1234,15 +1253,6 @@ html:not(.dark) .form-control:focus {
   scroll-behavior: smooth;
 }
 
-/* Empty state icon subtle pulse */
-#connections-empty svg {
-  animation: gentle-pulse 3s ease-in-out infinite;
-}
-
-@keyframes gentle-pulse {
-  0%, 100% { opacity: 0.4; }
-  50% { opacity: 0.7; }
-}
 
 /* ============================================
    Sidebar — Luxury Micro-Animations
@@ -1440,7 +1450,11 @@ html:not(.dark) .form-control:focus {
 }
 .conn-head {
   align-items: start;
-  padding: 8px 20px 8px 20px;
+  /* Columns line up with the rows below: list padding 8px + row border 1px +
+     row padding 12px = 21px, and the same stable scrollbar gutter as the list. */
+  padding: 8px 21px;
+  overflow: hidden;
+  scrollbar-gutter: stable;
   user-select: none;
   border-bottom: 1px solid var(--zephyr-border-subtle);
 }
@@ -1648,9 +1662,15 @@ button:focus-visible:not(:disabled, [disabled]),
     scroll-behavior: auto !important;
   }
 
-  /* Exempt essential progress indicators (WCAG 2.2.2) */
-  .btn[aria-busy="true"]::after {
-    animation-duration: 1s !important;
+  /* Exempt essential progress indicators (WCAG 2.2.2): every spinner keeps
+     turning at the one speed. */
+  .btn[aria-busy="true"]::after,
+  .animate-spin,
+  .dz-lat-num.is-pending::before,
+  .nd-pop[aria-busy="true"] .nd-head .nd-icon-btn svg,
+  .dz-picker-sub[aria-busy="true"]::after,
+  .node-retest-btn.is-spinning svg {
+    animation-duration: var(--spin-duration) !important;
   }
   .sr-turn.sr-spinning {
     animation-duration: 2s !important;
@@ -1659,6 +1679,11 @@ button:focus-visible:not(:disabled, [disabled]),
     animation-duration: 2.5s !important;
   }
   .btn[aria-busy="true"]::after,
+  .animate-spin,
+  .dz-lat-num.is-pending::before,
+  .nd-pop[aria-busy="true"] .nd-head .nd-icon-btn svg,
+  .node-retest-btn.is-spinning svg,
+  .dz-picker-sub[aria-busy="true"]::after,
   .sr-turn.sr-spinning,
   .sr-fill.sr-dashing {
     animation-iteration-count: infinite !important;
@@ -1669,8 +1694,7 @@ button:focus-visible:not(:disabled, [disabled]),
   .nav-btn .icon,
   .p-draw, .p-shaft, .p-prompt, .p-check, .p-head, .p-fold, .p-book, .p-cursor,
   .c-node, .gear,
-  .node-name-text,
-  #connections-empty svg {
+  .node-name-text {
     animation: none !important;
   }
 }
@@ -1722,11 +1746,28 @@ button:focus-visible:not(:disabled, [disabled]),
 }
 
 /* ============================================
-   Dialog Composite Shadow
+   Dialogs: one card design
+   Every dialog card (.dialog-card) enters the same way (fade + scale .96 -> 1,
+   --motion-base) each time its overlay is shown, and carries the same shadow.
+   Overlays sit on --z-modal. Exits keep their own JS fade (scale .96, fast).
+   `backwards` (not `both`) so the JS exit's inline styles are never held off.
+   The doubled class outranks the per-surface glass shadows in both themes.
    ============================================ */
-#modal-container,
-#dns-config-modal > .glass-card {
+@keyframes dialog-in {
+  from { opacity: 0; transform: scale(.96); }
+  to { opacity: 1; transform: none; }
+}
+html .dialog-card.dialog-card {
   box-shadow: var(--shadow-dialog);
+  animation: dialog-in var(--motion-base) var(--motion-ease-out) backwards;
+}
+/* Exit for dialogs that close by class (shared confirm/prompt, fullscreen editor). */
+html .dialog-card.dialog-card.is-leaving {
+  opacity: 0; transform: scale(.96);
+  transition: opacity var(--motion-fast) ease-in, transform var(--motion-fast) ease-in;
+}
+@media (prefers-reduced-motion: reduce) {
+  html .dialog-card.dialog-card { animation: none; }
 }
 
 /* ============================================
@@ -1991,10 +2032,8 @@ html.dark #fullscreen-editor-output {
 /* Latency read-out states (see renderLatency): no dash while a first measurement runs */
 [data-lat-state]:not([data-lat-state="value"]) .dz-lat-unit { display: none; }
 .latency-badge[hidden] { display: none; }
-.dz-lat-num.is-pending::before { content: ''; display: inline-block; width: .5em; height: .5em; border: 2px solid currentColor; border-inline-end-color: transparent; border-radius: 50%; opacity: .35; vertical-align: middle; animation: dz-lat-spin .9s linear infinite; }
+.dz-lat-num.is-pending::before { content: ''; display: inline-block; width: .5em; height: .5em; border: 2px solid currentColor; border-inline-end-color: transparent; border-radius: 50%; opacity: .35; vertical-align: middle; animation: spin var(--spin-duration) linear infinite; }
 .dz-lat-num.is-text { font-size: 15px; font-weight: 600; letter-spacing: 0; color: var(--zephyr-color-danger); }
-@keyframes dz-lat-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .dz-lat-num.is-pending::before { animation: none; } }
 .dz-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 .dz-test-btn { margin-inline-start: auto; padding: 5px 12px; }
 
@@ -2008,11 +2047,19 @@ html.dark #fullscreen-editor-output {
 .dz-switch-node-btn.open svg { transform: rotate(180deg); }
 
 /* Node picker panel */
-.dz-node-picker { position: absolute; top: calc(100% + 8px); inset-inline: 0; z-index: 40; display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: var(--zephyr-radius-md); background: var(--zephyr-bg-elevated); border: 1px solid var(--zephyr-border-default); box-shadow: var(--zephyr-shadow-dialog); animation: dz-pop var(--motion-base) var(--motion-ease-out); }
+.dz-node-picker { position: absolute; top: calc(100% + 8px); inset-inline: 0; z-index: 40; display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: var(--zephyr-radius-md); background: var(--menu-surface); border: 1px solid var(--zephyr-border-default); box-shadow: var(--zephyr-shadow-dialog); }
 html:not(.dark) .dz-node-picker { background: rgba(255,255,255,.97); }
-@keyframes dz-pop { from { opacity: 0; transform: translateY(-6px) scale(.98); } to { opacity: 1; transform: none; } }
 .dz-picker-subs { display: flex; flex-wrap: wrap; gap: 6px; }
 .dz-picker-sub { padding: 5px 12px; border-radius: var(--zephyr-radius-full); font-size: 10.5px; font-weight: 600; color: var(--zephyr-text-secondary); background: var(--zephyr-bg-muted); border: 1px solid var(--zephyr-border-subtle); cursor: pointer; transition: color var(--motion-base) var(--motion-ease-out), background-color var(--motion-base) var(--motion-ease-out), border-color var(--motion-base) var(--motion-ease-out), box-shadow var(--motion-base) var(--motion-ease-out); white-space: nowrap; }
+/* Long subscription names end in an ellipsis instead of widening the picker. */
+.dz-picker-sub { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+/* Switching to it: a spinner where the label was, at the same width. */
+.dz-picker-sub[aria-busy="true"] { position: relative; color: transparent !important; opacity: 1; cursor: progress !important; }
+.dz-picker-sub[aria-busy="true"]::after {
+  content: ''; position: absolute; inset: 0; margin: auto; width: 10px; height: 10px;
+  border: 2px solid var(--zephyr-text-secondary); border-inline-end-color: transparent; border-radius: 50%;
+  animation: spin var(--spin-duration) linear infinite;
+}
 .dz-picker-sub.active { color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 12%, transparent); border-color: color-mix(in srgb, var(--color-accent) 25%, transparent); }
 .dz-picker-list { display: flex; flex-direction: column; max-height: 216px; overflow-y: auto; }
 .dz-picker-node { display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: var(--zephyr-radius-control); cursor: pointer; transition: background var(--motion-fast) var(--motion-ease-out); }
@@ -2034,14 +2081,7 @@ html:not(.dark) .dz-node-picker { background: rgba(255,255,255,.97); }
 .dz-chain-direct { color: var(--zephyr-color-success); }
 .dz-chain-proxy { color: var(--color-accent); }
 
-/* Keyboard focus */
-.dz-mode-seg button:focus-visible,
-.dz-sort-btn:focus-visible, .dz-mini-btn:focus-visible,
-.dz-switch-node-btn:focus-visible, .dz-picker-sub:focus-visible,
-.dz-picker-node:focus-visible,
-.dz-node-sub span[role="button"]:focus-visible {
-    outline: 2px solid var(--color-accent); outline-offset: 1px;
-}
+/* Keyboard focus: the console controls use the app-wide ring (Focus Visibility). */
 
 /* Reduced motion */
 @media (prefers-reduced-motion: reduce) {
@@ -2069,7 +2109,8 @@ html:not(.dark) #mode-slider { background: #fff; }
 .dz-grid-bottom > .glass-card { min-width: 0; overflow: hidden; }
 
 /* Active connections */
-.dz-conn-list { display: flex; flex-direction: column; overflow-y: auto; overflow-x: hidden; min-height: 0; min-width: 0; margin: 0 -6px; padding: 0 6px; }
+/* Rows bleed 6px past the card's content edge at the start; at the end the stable gutter takes that room. */
+.dz-conn-list { display: flex; flex-direction: column; overflow-y: auto; overflow-x: hidden; min-height: 0; min-width: 0; margin-inline: -6px; padding-inline: 6px 0; scrollbar-gutter: stable; }
 .dz-conn-row { display: flex; align-items: center; gap: 10px; padding: 8px 8px; border-radius: var(--zephyr-radius-control); transition: background var(--motion-fast) var(--motion-ease-out); min-width: 0; }
 .dz-conn-row:hover { background: var(--zephyr-bg-subtle); }
 .dz-conn-proc { width: 26px; height: 26px; border-radius: 7px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
@@ -2100,6 +2141,9 @@ html:not(.dark) #mode-slider { background: #fff; }
 .dz-mini-btn:hover { background: color-mix(in srgb, var(--color-accent) 15%, transparent); }
 .dz-mini-btn.accent { color: var(--color-accent); border-color: color-mix(in srgb, var(--color-accent) 25%, transparent); background: color-mix(in srgb, var(--color-accent) 15%, transparent); }
 .dz-mini-btn svg { width: 12px; height: 12px; flex-shrink: 0; }
+/* A long translation ends in an ellipsis instead of pushing its pair out of the card. */
+.dz-mini-btn { min-width: 0; padding-inline: 8px; }
+.dz-mini-btn > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 /* Log stream */
 .dz-log-list { display: flex; flex-direction: column; overflow-y: auto; overflow-x: auto; min-height: 0; min-width: 0; font-family: var(--font-mono); }
@@ -2666,16 +2710,13 @@ button.home-alt:focus-visible { outline: 2px solid var(--accent-primary); outlin
 .home-ip-btn:focus-visible { outline-offset: -2px; }
 .home-node-sub > .home-ip-btn { flex-shrink: 1; }
 /* Node details card (opens from the IP line) */
-.nd-pop { position: fixed; z-index: 9999; width: 300px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow-y: auto; padding: 12px 12px 10px; border-radius: var(--zephyr-radius-md); background: var(--zephyr-bg-elevated); border: 1px solid var(--zephyr-border-default); box-shadow: var(--zephyr-shadow-dialog); animation: home-picker-pop var(--motion-base) var(--motion-ease-out); }
-html:not(.dark) .nd-pop { background: rgba(255,255,255,.97); }
+.nd-pop { position: fixed; z-index: 9999; width: 300px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow-y: auto; padding: 12px 12px 10px; border-radius: var(--zephyr-radius-md); background: var(--menu-surface); border: 1px solid var(--zephyr-border-default); box-shadow: var(--zephyr-shadow-dialog); }
 .nd-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .nd-title { font-size: 13px; font-weight: 600; color: var(--text-primary); }
 .nd-icon-btn { flex: 0 0 auto; width: 24px; height: 24px; display: inline-grid; place-items: center; border-radius: 6px; color: var(--text-muted); }
 .nd-icon-btn svg { width: 14px; height: 14px; }
 .nd-icon-btn:hover:not(:disabled) { background: var(--zephyr-bg-muted); color: var(--text-primary); }
-.nd-icon-btn:disabled { opacity: .5; }
-.nd-icon-btn:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
-.nd-pop[aria-busy="true"] .nd-head .nd-icon-btn svg { animation: btn-spin 1s linear infinite; }
+.nd-pop[aria-busy="true"] .nd-head .nd-icon-btn svg { animation: spin var(--spin-duration) linear infinite; }
 .nd-rows { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 12px; row-gap: 6px; margin: 0; font-size: 12px; line-height: 18px; }
 .nd-rows dt { color: var(--text-muted); white-space: nowrap; }
 .nd-rows dd { margin: 0; display: flex; align-items: flex-start; gap: 4px; min-width: 0; color: var(--text-primary); }
@@ -2684,7 +2725,6 @@ html:not(.dark) .nd-pop { background: rgba(255,255,255,.97); }
 .nd-rows dd .nd-icon-btn svg { width: 12px; height: 12px; }
 .nd-empty { font-size: 12px; color: var(--text-secondary); }
 .nd-foot { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--zephyr-border-subtle); font-size: 11px; line-height: 15px; color: var(--text-tertiary); }
-@media (prefers-reduced-motion: reduce) { .nd-pop { animation: none; } }
 .home-flag { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 12px; display: flex; align-items: center; justify-content: center; font-family: "Zephyr Country Flags Box", sans-serif; font-size: 20px; line-height: normal; background: var(--zephyr-bg-muted); border: 1px solid var(--zephyr-border-subtle); }
 .home-flag.is-empty::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--text-tertiary); }
 .home-current-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
@@ -2718,9 +2758,10 @@ html:not(.dark) .nd-pop { background: rgba(255,255,255,.97); }
   .home-total { margin-top: 6px; }
 }
 /* The node list opens upward from the node bar (it sits at the bottom of the page); same rows as the console's picker. */
-.home-node-picker { position: absolute; bottom: calc(100% + 8px); inset-inline-start: 0; z-index: 40; width: 340px; max-width: calc(100vw - 48px); padding: 6px; border-radius: var(--zephyr-radius-md); background: var(--zephyr-bg-elevated); border: 1px solid var(--zephyr-border-default); box-shadow: var(--zephyr-shadow-dialog); animation: home-picker-pop var(--motion-base) var(--motion-ease-out); }
+.home-node-picker { position: absolute; bottom: calc(100% + 8px); inset-inline-start: 0; z-index: 40; width: 340px; max-width: calc(100vw - 48px); padding: 6px; border-radius: var(--zephyr-radius-md); background: var(--menu-surface); border: 1px solid var(--zephyr-border-default); box-shadow: var(--zephyr-shadow-dialog); }
 html:not(.dark) .home-node-picker { background: rgba(255,255,255,.97); }
-@keyframes home-picker-pop { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
+/* Opens upward: the shared popover entrance rises into place. */
+.home-node-picker { --popover-shift: 4px; }
 .home-picker-list { max-height: min(296px, calc(100vh - 340px)); min-height: 44px; gap: 2px; }
 .home-picker-node { padding: 6px 8px; }
 .home-picker-node:focus { outline: none; }
@@ -2997,9 +3038,18 @@ html.dark .choice-card:is([aria-checked="true"], .is-selected):focus-visible {
   transition: opacity var(--zephyr-time-standard) var(--zephyr-easing-ease-out), background-color var(--zephyr-time-micro) var(--zephyr-easing-ease-out);
 }
 .rl-group-header > div { min-width: 0; }
+/* Group header in a rule file: a long group label ends in an ellipsis; the
+   arrow, the rule count and On/Off always stay in view. */
+.rl-gh-main { flex: 1 1 auto; min-width: 0; }
+.rl-gh-main > svg, .rl-gh-main > .rl-pill + span, .rl-gh-state { flex-shrink: 0; }
+.rl-gh-main > .rl-pill { display: block; flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rl-gh-state { margin-inline-start: 8px; }
 .rl-group-header:hover { background: var(--zephyr-bg-muted); }
 
-/* Empty states: centred in the space they have, one rhythm everywhere */
+/* Empty states: one design everywhere (Proxies, Connections, Logs, Rule
+   Library, Home). A tinted icon tile, a title, one muted line, an optional
+   action, centred in the space they have. `.is-danger` tints the tile red;
+   `.is-compact` is the same design sized for a card (Home). */
 .empty-state {
   flex: 1;
   min-height: 240px;
@@ -3008,16 +3058,50 @@ html.dark .choice-card:is([aria-checked="true"], .is-selected):focus-visible {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  gap: 8px;
   padding: 32px 16px;
   text-align: center;
 }
 .empty-state.hidden { display: none; }
+.empty-state-icon {
+  width: 56px; height: 56px; border-radius: 16px; margin-bottom: 6px; flex-shrink: 0;
+  display: flex; align-items: center; justify-content: center; color: var(--color-accent);
+  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-accent) 18%, transparent);
+}
+.empty-state-icon svg { width: 24px; height: 24px; }
+.empty-state.is-danger .empty-state-icon {
+  color: var(--zephyr-color-danger);
+  background: color-mix(in srgb, var(--zephyr-color-danger) 10%, transparent);
+  border-color: color-mix(in srgb, var(--zephyr-color-danger) 18%, transparent);
+}
+.empty-state-title { font-size: 15px; font-weight: 600; line-height: 22px; color: var(--text-primary); }
+.empty-state-detail { max-width: 360px; font-size: 13px; line-height: 20px; color: var(--text-secondary); }
+.empty-state-action { margin-top: 8px; }
+.empty-state-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 8px; }
+.empty-state.is-compact { gap: 6px; }
+.empty-state.is-compact .empty-state-icon { width: 40px; height: 40px; border-radius: 12px; margin-bottom: 4px; }
+.empty-state.is-compact .empty-state-icon svg { width: 18px; height: 18px; }
+.empty-state.is-compact .empty-state-detail { font-size: 12px; line-height: 18px; }
 
 /* Nested panel inside a settings card: 16px radius (24 outer − 8) */
 #fake-client-options .glass-card { border-radius: var(--radius-md); }
 
 /* Dialogs: one title style everywhere (was 20px light / 14px bold depending on the dialog) */
+/* A label holding a reserved width (ui/reserve-width.js) keeps its text centred in it. */
+.label-reserve { text-align: center; }
+
+/* Dialog close (×): one quiet icon button in every dialog's title row. The
+   negative margin keeps the glyph where the old bare 20px icon sat. */
+.dialog-close {
+  flex-shrink: 0; width: 28px; height: 28px; margin: -4px; display: inline-grid; place-items: center;
+  border-radius: var(--radius-button, 8px); color: var(--text-secondary); background: transparent; cursor: pointer;
+  transition: color var(--motion-fast) var(--motion-ease-out), background-color var(--motion-fast) var(--motion-ease-out);
+}
+.dialog-close svg { width: 18px; height: 18px; }
+.dialog-close:hover { color: var(--text-primary); background: color-mix(in srgb, var(--text-primary) 8%, transparent); }
+.dialog-close:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--zephyr-focus-ring); }
+@media (forced-colors: active) { .dialog-close:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; } }
 .dialog-title {
   font-size: 17px;
   line-height: 24px;
@@ -3076,6 +3160,7 @@ header.is-compact :is(.btn-ghost, .btn-accent, .btn-danger, .btn-primary):has(> 
 header.fit-latency #test-all-btn > span {
   position: absolute;
   width: 1px;
+  min-width: 0 !important; /* a label holding its width (ui/reserve-width.js) still folds away */
   height: 1px;
   margin: -1px;
   padding: 0;
@@ -3090,8 +3175,9 @@ header.fit-latency #test-all-btn { padding-inline: 8px; min-width: 2rem; }
 header.is-compact-2 :is(#log-line-count, #rl-stats) { display: none; }
 
 /* Proxy group pill: one line, long group names end in an ellipsis */
-#proxy-group-trigger { white-space: nowrap; max-width: 16rem; }
-#proxy-group-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#proxy-group-trigger { white-space: nowrap; min-width: 0; max-width: 16rem; }
+#proxy-group-trigger > svg { flex-shrink: 0; }
+#proxy-group-label { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 /* Last step of the header fit: the group pill gives up width (label ellipsized)
    so a long group name cannot push the search and buttons past the page edge. */
 [data-page="proxies"] > header.is-compact-2 > div:first-child,
@@ -3150,14 +3236,6 @@ button[data-home-mode] {
 }
 
 /* Connections: search with no matches. */
-.conn-search-empty-title { font-size: 14px; font-weight: 500; color: var(--text-primary); }
-.conn-search-clear {
-  position: absolute; inset-inline-end: 8px; top: 50%; transform: translateY(-50%);
-  display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 999px;
-  color: var(--text-secondary); background: transparent; border: 0; cursor: pointer;
-}
-.conn-search-clear:hover { color: var(--text-primary); background: color-mix(in srgb, var(--text-primary) 8%, transparent); }
-.conn-search-clear.hidden { display: none; }
 .conn-summary { display: inline-flex; align-items: center; gap: 12px; padding-inline-end: 4px; font-size: 12px; color: var(--text-secondary); }
 /* `hidden` swaps the summary and the load error: the inline-flex above would override it. */
 .conn-summary[hidden] { display: none; }
@@ -3186,6 +3264,7 @@ button[data-home-mode] {
   position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 20;
   display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 999px;
   font-size: 12px; font-weight: 600; color: #fff; background: var(--color-accent); box-shadow: var(--zephyr-shadow-sm);
+  font-variant-numeric: tabular-nums; /* the new-line count ticks without the pill jittering */
 }
 .log-jump-latest.hidden { display: none; }
 
@@ -3240,7 +3319,6 @@ button[data-home-mode] {
 .rl-icon-btn.is-danger:hover:not(:disabled) { color: var(--zephyr-color-danger); }
 .rl-icon-btn.is-ok { color: var(--zephyr-color-success); }
 .rl-icon-btn.is-round { border-radius: 999px; border: 1px solid var(--zephyr-border-subtle); }
-.rl-icon-btn:disabled { opacity: 0.4; cursor: default; }
 
 /* Rule library file card: switch, edit and ⋯ always visible */
 .rl-file-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px; }
@@ -3312,19 +3390,8 @@ button[data-home-mode] {
   /* The whole reason stays readable: wrap, and scroll past five lines. */
   white-space: pre-wrap; overflow-wrap: anywhere; max-height: 90px; overflow-y: auto;
 }
-.core-error-retry {
-  margin-top: 8px; height: 28px; padding: 0 18px; border-radius: 999px; cursor: pointer;
-  font-size: 12px; font-weight: 600; color: var(--accent-primary, #007AFF);
-  background: color-mix(in srgb, var(--accent-primary, #007AFF) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent-primary, #007AFF) 30%, transparent);
-  outline: none;
-}
-.core-error-actions { display: flex; gap: 8px; margin-top: 8px; }
-.core-error-actions .core-error-retry { margin-top: 0; }
-.core-error-retry.is-secondary {
-  color: var(--text-secondary); background: var(--zephyr-bg-muted);
-  border-color: var(--zephyr-border-strong, transparent);
-}
+/* Retry / View log are the standard accent and ghost buttons; only the spacing is local. */
+.core-error-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 8px; }
 .core-error-card.has-log { justify-content: flex-start; padding-top: 20px; }
 .core-error-log {
   width: min(640px, 100%); flex: 1 1 auto; min-height: 60px; margin-top: 8px; padding: 8px 10px;
@@ -3332,8 +3399,6 @@ button[data-home-mode] {
   font: 11px/16px var(--font-mono, ui-monospace, monospace); color: var(--text-secondary);
   background: var(--zephyr-bg-muted); border-radius: var(--radius-md, 8px); user-select: text;
 }
-.core-error-retry:focus-visible { box-shadow: 0 0 0 2px var(--accent-primary, #007AFF); }
-.core-error-retry:disabled { opacity: .6; cursor: default; }
 #app-main-container.core-down [data-page="home"] > :not(#home-node, #core-error-state),
 #app-main-container.core-down [data-page="console"] .dz-content > :not(#core-error-state) {
   opacity: .45; pointer-events: none; filter: saturate(.6);
@@ -3379,26 +3444,10 @@ button[data-home-mode] {
 .home-hero.is-empty .home-hero-body { visibility: hidden; }
 .dz-traffic-card { position: relative; }
 .dz-traffic-card.is-empty > :not(.home-empty-state) { visibility: hidden; }
-.home-empty-state {
-  position: absolute; inset: 0; z-index: 2;
-  display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 6px; text-align: center; padding: 0 24px;
+.home-empty-state.empty-state {
+  position: absolute; inset: 0; z-index: 2; min-height: 0; height: auto; padding: 0 24px;
 }
 .home-hero > .home-empty-state { bottom: var(--home-stats-h, 0px); }
-.home-empty-icon {
-  width: 36px; height: 36px; border-radius: 10px; margin-bottom: 6px;
-  display: flex; align-items: center; justify-content: center;
-  color: var(--accent-primary, #007AFF); background: color-mix(in srgb, var(--accent-primary, #007AFF) 12%, transparent);
-}
-.home-empty-title { font-size: 15px; font-weight: 600; color: var(--text-primary); }
-.home-empty-sub { font-size: 12px; color: var(--text-secondary); }
-.home-empty-btn {
-  margin-top: 10px; height: 28px; padding: 0 18px; border-radius: 999px; cursor: pointer; outline: none;
-  font-size: 12px; font-weight: 600; color: var(--accent-primary, #007AFF);
-  background: color-mix(in srgb, var(--accent-primary, #007AFF) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent-primary, #007AFF) 30%, transparent);
-}
-.home-empty-btn:focus-visible { box-shadow: 0 0 0 2px var(--accent-primary, #007AFF); }
 /* Edit subscription: current link shown read-only until "Change"; tall controls throughout. */
 .edit-url-current {
   display: flex; align-items: center; gap: 8px; min-height: 42px; padding-block: 0; padding-inline: 14px 6px;
@@ -3457,8 +3506,7 @@ html.dark {
 .sub-card-flash { box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 55%, transparent); transition: box-shadow 0.6s; }
 
 /* Context menus: opaque so the card underneath (traffic bars) doesn't show through. */
-html.dark .ctx-menu-root.glass-card { background: rgb(30, 30, 34); }
-html:not(.dark) .ctx-menu-root.glass-card { background: rgb(252, 252, 253); }
+html .ctx-menu-root.glass-card.glass-card { background: var(--menu-surface); }
 /* Context menus (utils/context-menu.js, the subscription menu): options are inset rounded
    pills like the sort and group menus, never full-bleed squares against the rounded menu. */
 .ctx-menu-root > .menu-scroll { padding: 4px; }
@@ -3473,7 +3521,6 @@ html:not(.dark) .ctx-menu-root.glass-card { background: rgb(252, 252, 253); }
 .link-dialog-error:empty { min-height: 0; }
 #link-dialog input[aria-invalid="true"] { border-color: color-mix(in srgb, var(--zephyr-color-danger) 70%, transparent); }
 .link-dialog-optional { margin-inline-start: 4px; font-weight: 400; color: var(--text-tertiary); }
-#link-dialog .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* Subscription cards: drag handle (drag starts only here) and keyboard focus (Alt+↑/↓ moves). */
 .sub-drag-handle {
@@ -3536,28 +3583,14 @@ html:not(.dark) .ctx-menu-root.glass-card { background: rgb(252, 252, 253); }
 
 /* Proxies: empty states (direct mode, no nodes) fill the list height and sit centred. */
 #proxies-list:has(> .proxies-empty-state) { flex: 1 1 auto; grid-template-rows: 1fr; }
-.proxies-empty-state {
-  grid-column: 1 / -1; min-height: 100%; align-self: stretch;
-  display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 10px; padding: 48px 24px 15vh; text-align: center;
+.proxies-empty-state.empty-state {
+  grid-column: 1 / -1; min-height: 100%; height: auto; align-self: stretch;
+  gap: 10px; padding: 48px 24px 15vh;
 }
-.proxies-empty-icon {
-  width: 56px; height: 56px; border-radius: 16px; margin-bottom: 6px;
-  display: flex; align-items: center; justify-content: center; color: var(--color-accent);
-  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--color-accent) 18%, transparent);
-}
-.proxies-empty-icon svg { width: 24px; height: 24px; }
-.proxies-empty-state.is-danger .proxies-empty-icon {
-  color: var(--zephyr-color-danger);
-  background: color-mix(in srgb, var(--zephyr-color-danger) 10%, transparent);
-  border-color: color-mix(in srgb, var(--zephyr-color-danger) 18%, transparent);
-}
-.proxies-empty-title { font-size: 16px; font-weight: 600; color: var(--text-primary); }
-.proxies-empty-detail { max-width: 360px; font-size: 13px; line-height: 20px; color: var(--text-secondary); }
-.proxies-empty-action { margin-top: 10px; min-width: 140px; }
+.proxies-empty-action { min-width: 140px; }
 
 /* Latency test running: the button fills left to right as nodes finish. */
+#speed-test-btn.is-running { font-variant-numeric: tabular-nums; }
 #test-all-btn.is-testing {
   background-image: linear-gradient(to right,
     color-mix(in srgb, var(--color-accent) 22%, transparent) var(--test-progress, 0%),
@@ -3566,16 +3599,29 @@ html:not(.dark) .ctx-menu-root.glass-card { background: rgb(252, 252, 253); }
 }
 
 /* Proxies header: node search, node count, hidden-timeout chip. */
-.proxy-search {
-  display: inline-flex; align-items: center; gap: 6px; height: 32px; width: clamp(120px, 16vw, 168px); padding: 0 10px;
+/* Search field: one design for every page (Proxies, Settings, Connections, Logs).
+   Fixed width (no grow-on-focus), 14px icon, one 20px clear button, accent focus ring. */
+.search-field {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; width: 200px; padding: 0 6px 0 10px;
   border-radius: var(--radius-button, 8px); color: var(--text-tertiary);
-  background: var(--zephyr-bg-input); border: 1px solid var(--zephyr-border-subtle);
-  transition: border-color var(--zephyr-time-standard), box-shadow var(--zephyr-time-standard);
+  background: var(--zephyr-bg-input, var(--zephyr-surface-input)); border: 1px solid var(--zephyr-border-subtle);
+  transition: border-color var(--zephyr-time-standard), box-shadow var(--zephyr-time-standard), color var(--zephyr-time-standard);
 }
-.proxy-search:focus-within { border-color: color-mix(in srgb, var(--color-accent) 50%, transparent); box-shadow: 0 0 0 3px var(--zephyr-focus-ring); }
-.proxy-search input { flex: 1; min-width: 0; height: 100%; font-size: 12px; color: var(--text-primary); background: transparent; outline: none; }
-.proxy-search input::-webkit-search-cancel-button { display: none; }
-.proxy-search input::placeholder { color: var(--text-tertiary); }
+.search-field > svg { width: 14px; height: 14px; flex-shrink: 0; }
+.search-field:focus-within { color: var(--text-secondary); border-color: color-mix(in srgb, var(--color-accent) 50%, transparent); box-shadow: 0 0 0 3px var(--zephyr-focus-ring); }
+.search-field input { flex: 1; min-width: 0; height: 100%; padding: 0; font-size: 12px; color: var(--text-primary); background: transparent; border: 0; outline: none; box-shadow: none; }
+.search-field input::-webkit-search-cancel-button { display: none; }
+.search-field input::placeholder { color: var(--text-tertiary); }
+.search-field-clear {
+  width: 20px; height: 20px; flex-shrink: 0; display: inline-grid; place-items: center; border-radius: 50%;
+  color: var(--text-tertiary); background: transparent; border: 0; cursor: pointer;
+  transition: color var(--zephyr-time-micro, 120ms), background-color var(--zephyr-time-micro, 120ms);
+}
+.search-field-clear svg { width: 10px; height: 10px; }
+.search-field-clear:hover { color: var(--text-primary); background: color-mix(in srgb, var(--text-primary) 8%, transparent); }
+.search-field-clear.hidden { display: none; }
+/* Proxies keeps a fluid width so the header can fold (ui/header-fit.js); its count sits where the clear button would. */
+.proxy-search { width: clamp(120px, 16vw, 168px); padding-inline-end: 10px; }
 .proxy-search-count { flex-shrink: 0; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--text-tertiary); }
 .proxy-hidden-chip {
   display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px;
@@ -3615,14 +3661,13 @@ html:not(.dark) .ctx-menu-root.glass-card { background: rgb(252, 252, 253); }
 .node-card-foot { height: 20px; margin-bottom: -2px; }
 .node-card-foot .proxy-meta { line-height: 20px; }
 .node-card-actions { height: 100%; }
-.node-card-actions > [id^="latency-"] { display: inline-flex; align-items: center; height: 100%; }
+/* Fixed slot (fits "999ms"), value at its end: spinner -> 85ms -> 120ms never moves the re-test button. */
+.node-card-actions > [id^="latency-"] { display: inline-flex; align-items: center; justify-content: flex-end; min-width: 4.5ch; height: 100%; }
 .node-retest-btn:hover { color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 12%, transparent); }
-.node-retest-btn.is-spinning svg { animation: spin 0.9s linear infinite; }
-@media (prefers-reduced-motion: reduce) { .node-retest-btn.is-spinning svg { animation: none; } }
+.node-retest-btn.is-spinning svg { animation: spin var(--spin-duration) linear infinite; }
 
 /* Proxies: group menu — opaque (dark 0.97 let the 3D cards show through), current group ticked, route on the right. */
-html.dark .proxy-group-menu { background: rgb(30, 30, 34); -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); }
-html:not(.dark) .proxy-group-menu { background: rgb(252, 252, 253); }
+html .proxy-group-menu { background: var(--menu-surface); }
 .proxy-group-menu { min-width: 320px; }
 .proxy-group-option { display: flex; align-items: center; gap: 8px; }
 .proxy-group-check { width: 12px; height: 12px; flex-shrink: 0; display: grid; place-items: center; color: var(--color-accent); }
@@ -3673,15 +3718,15 @@ header:not(.is-compact) #sort-btn { min-width: 112px; }
 .latency-result-action:hover, .latency-result-action:focus-visible { background: color-mix(in srgb, var(--accent-primary) 10%, transparent); outline: none; }
 
 /* Direct mode: one panel filling the list area, content centred, so the page isn't half empty. */
-.proxies-empty-state.is-card {
+.proxies-empty-state.empty-state.is-card {
   min-height: 100%; align-self: stretch; padding: 36px 32px 40px; gap: 8px;
   border-radius: var(--radius-card, 20px);
   background: var(--zephyr-bg-elevated);
   border: 1px solid var(--zephyr-border-subtle, var(--zephyr-border-default));
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.03), 0 8px 24px rgb(0 0 0 / 0.04);
 }
-.proxies-empty-state.is-card .proxies-empty-detail { max-width: 340px; line-height: 1.6; }
-.proxies-empty-state.is-card .proxies-empty-action { min-width: 0; margin-top: 8px; }
+.proxies-empty-state.is-card .empty-state-detail { max-width: 340px; line-height: 1.6; }
+.proxies-empty-state.is-card .proxies-empty-action { min-width: 0; }
 /* Settings: accent swatch in use gets a ring and a tick. */
 .theme-swatch { position: relative; }
 .theme-swatch.is-selected { box-shadow: 0 0 0 2px var(--zephyr-bg-elevated), 0 0 0 4px var(--color-accent); }
@@ -3748,7 +3793,7 @@ html:not(.dark) .seg-thumb { background: rgba(255, 255, 255, 0.9); }
 }
 .settings-rail-item {
   display: flex; align-items: center; justify-content: flex-end; gap: 8px; height: 18px;
-  padding: 0 2px 0 8px; border-radius: 9px; cursor: pointer; background: transparent;
+  padding-block: 0; padding-inline: 8px 2px; border-radius: 9px; cursor: pointer; background: transparent;
   transition: background-color var(--zephyr-time-standard) var(--zephyr-easing-ease-out);
 }
 .settings-rail-mark {
@@ -3760,12 +3805,14 @@ html:not(.dark) .seg-thumb { background: rgba(255, 255, 255, 0.9); }
 .settings-rail-item:hover .settings-rail-mark { opacity: 0.9; }
 .settings-rail-label {
   font-size: 11px; font-weight: 500; white-space: nowrap; color: var(--text-secondary);
-  opacity: 0; transform: translateX(6px); pointer-events: none;
+  /* Slides in from the rail's edge: toward the start in either direction (RTL mirrors it). */
+  opacity: 0; transform: translateX(calc(var(--rtl-sign, 1) * 6px)); pointer-events: none;
   /* Collapsed: no width, so the folded rail covers only its marks, never the controls beside it. */
   max-width: 0; overflow: hidden;
   transition: max-width var(--zephyr-time-standard) var(--zephyr-easing-ease-out), opacity var(--zephyr-time-standard) var(--zephyr-easing-ease-out), transform var(--zephyr-time-standard) var(--zephyr-easing-ease-out);
 }
-.settings-rail-item.active .settings-rail-label { color: var(--text-primary); font-weight: 600; }
+/* Current section: colour only, so the label never changes width as the page scrolls. */
+.settings-rail-item.active .settings-rail-label { color: var(--text-primary); }
 .settings-rail:is(:hover, :focus-within) .settings-rail-label { opacity: 1; transform: none; max-width: 240px; }
 .settings-rail:is(:hover, :focus-within) {
   padding-inline-start: 4px; border-radius: 14px;
@@ -3781,20 +3828,6 @@ html.dark .settings-rail:is(:hover, :focus-within) { background: rgba(36, 36, 40
 
 /* Settings search (ui/settings-nav.js): same field as the Proxies node search, right of the title. */
 [data-page="settings"] .settings-title-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 24px; position: relative; z-index: 10; }
-.settings-search {
-  display: inline-flex; align-items: center; gap: 6px; height: 32px; width: 200px; padding: 0 6px 0 10px;
-  border-radius: var(--radius-button, 8px); color: var(--text-tertiary);
-  background: var(--zephyr-bg-input, var(--zephyr-surface-input)); border: 1px solid var(--zephyr-border-subtle);
-  transition: border-color var(--zephyr-time-standard), box-shadow var(--zephyr-time-standard);
-}
-.settings-search:focus-within { border-color: color-mix(in srgb, var(--color-accent) 50%, transparent); box-shadow: 0 0 0 3px var(--zephyr-focus-ring); }
-.settings-search input { flex: 1; min-width: 0; height: 100%; font-size: 12px; color: var(--text-primary); background: transparent; outline: none; }
-.settings-search input::-webkit-search-cancel-button { display: none; }
-.settings-search input::placeholder { color: var(--text-tertiary); }
-.settings-search-clear { width: 20px; height: 20px; flex-shrink: 0; display: inline-grid; place-items: center; border-radius: 50%; color: var(--text-tertiary); }
-.settings-search-clear svg { width: 10px; height: 10px; }
-.settings-search-clear:hover { color: var(--text-primary); background: color-mix(in srgb, var(--text-primary) 8%, transparent); }
-.settings-search-clear.hidden { display: none; }
 [data-page="settings"] .search-miss { display: none !important; }
 [data-page="settings"].is-searching .glass-card > .h-px { display: none; }
 .settings-search-empty { padding: 48px 0; text-align: center; font-size: 13px; color: var(--text-muted); }
@@ -3809,7 +3842,7 @@ html:not(.kb-nav) :is(.form-control, .select-common):focus {
   box-shadow: none;
   border-color: var(--zephyr-border-strong, var(--zephyr-border-subtle));
 }
-html:not(.kb-nav) :is(.proxy-search, .settings-search):focus-within {
+html:not(.kb-nav) .search-field:focus-within {
   box-shadow: none;
   border-color: var(--zephyr-border-strong, var(--zephyr-border-subtle));
 }
@@ -3865,8 +3898,6 @@ html:not(.kb-nav) :is(.proxy-search, .settings-search):focus-within {
   padding: 8px 12px; border-radius: var(--radius-md); background: var(--zephyr-bg-muted); max-height: 96px; overflow-y: auto;
 }
 .upd-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-.upd-spin { animation: upd-spin 0.9s linear infinite; }
-@keyframes upd-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .upd-progress-bar { transition: none; } }
 
 /* ============================================
@@ -3879,7 +3910,7 @@ html:not(.kb-nav) :is(.proxy-search, .settings-search):focus-within {
    ============================================ */
 /* Theme application keeps white button text readable, including bright custom accents. */
 :root:not(.dark) .btn-primary { background-color: var(--accent-button-bg, #0066d6); }
-:root:not(.dark) .btn-primary:hover { background-color: var(--accent-button-hover-light, #005abd); }
+:root:not(.dark) .btn-primary:hover:not(:disabled, [disabled], [aria-disabled="true"]) { background-color: var(--accent-button-hover-light, #005abd); }
 :root:not(.dark) .btn-ghost.active, :root:not(.dark) .btn-accent span, :root:not(.dark) .sub-in-use,
 :root:not(.dark) .choice-card:is([aria-checked='true'], .is-selected) .choice-card-title { color: var(--accent-text-light, var(--text-primary)); }
 :root:not(.dark) .btn-danger span { color: #b91c1c; }
@@ -3888,7 +3919,7 @@ html:not(.kb-nav) :is(.proxy-search, .settings-search):focus-within {
 :root:not(.dark) .proxy-card .text-emerald-400 { color: #065f46; }
 :root:not(.dark) .settings-section-desc { color: var(--zephyr-text-muted); }
 html.dark .btn-primary { background-color: var(--accent-button-bg, #0066d6); }
-html.dark .btn-primary:hover { background-color: var(--accent-button-hover-dark, #006de5); }
+html.dark .btn-primary:hover:not(:disabled, [disabled], [aria-disabled="true"]) { background-color: var(--accent-button-hover-dark, #006de5); }
 html.dark .btn-accent span, html.dark .sub-in-use, html.dark .row-action, html.dark .row-action span,
 html.dark .choice-card:is([aria-checked='true'], .is-selected) .choice-card-title { color: var(--text-primary); }
 html.dark .text-download { color: #4da3ff; }
@@ -3905,7 +3936,7 @@ html.dark .btn-danger span, html.dark .text-\[var\(--zephyr-color-danger\)\] { c
    Test Latency keeps its label, 3 the search box narrows, 4 Test Latency
    icon-only too. Test Latency carries .fit-keep-label for step 2. */
 header.fit-speed #speed-test-btn > span {
-  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+  position: absolute; width: 1px; min-width: 0 !important; height: 1px; margin: -1px; padding: 0;
   overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
 }
 header.fit-speed #speed-test-btn { padding-inline: 8px; min-width: 2rem; }

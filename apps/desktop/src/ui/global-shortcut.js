@@ -11,6 +11,7 @@ import { showNotification } from './notifications.js';
 import { sendOSNotification } from './os-notification.js';
 import { translations } from '../i18n.js';
 import { escapeHtml } from '../utils/sanitize.js';
+import { createFocusTrap } from '../utils/focus-trap.js';
 import { toggleSysProxy } from './sysproxy.js';
 import { updateTrayStatus, updateTrayMenu } from './tray.js';
 import { applyMode } from './modes.js';
@@ -43,6 +44,18 @@ function formatAccelerator(accel) {
         .replace(/\bDown\b/gi, '↓')
         .replace(/\bLeft\b/gi, '←')
         .replace(/\bRight\b/gi, '→');
+}
+
+/**
+ * Stop recording (the recorder's blur puts the saved shortcut back) and leave
+ * keyboard focus on the same row's action picker, not on the page behind the
+ * dialog.
+ * @param {HTMLInputElement} input
+ */
+function stopRecording(input) {
+    const picker = /** @type {HTMLElement | null} */ (input.closest('.shortcut-row')?.querySelector('button.select-common') ?? null);
+    input.blur();
+    picker?.focus();
 }
 
 /**
@@ -191,14 +204,14 @@ function openShortcutModal() {
 
     const modal = document.createElement('div');
     modal.id = 'shortcut-modal';
-    modal.className = 'fixed inset-0 z-50 flex items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md';
+    modal.className = 'fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md';
     // eslint-disable-next-line no-unsanitized/property -- i18n translation keys escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
     modal.innerHTML = `
-        <div class="glass-card p-6 w-full max-w-md mx-4 space-y-4">
+        <div class="glass-card dialog-card p-6 w-full max-w-md mx-4 space-y-4" role="dialog" aria-modal="true" aria-labelledby="shortcut-modal-title">
             <div class="flex items-center justify-between">
-                <h3 class="dialog-title">${escapeHtml(t.globalShortcut || 'Global Shortcuts')}</h3>
-                <button id="shortcut-modal-close" class="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors" aria-label="${escapeHtml(t.close || 'Close')}">
-                    <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                <h3 id="shortcut-modal-title" class="dialog-title">${escapeHtml(t.globalShortcut || 'Global Shortcuts')}</h3>
+                <button id="shortcut-modal-close" class="dialog-close" aria-label="${escapeHtml(t.close || 'Close')}">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
                 </button>
             </div>
             <div class="flex items-center justify-between py-2">
@@ -234,9 +247,29 @@ function openShortcutModal() {
 
     /** Clean up event listeners and remove modal */
     function closeModal() {
+        trap.deactivate();
         if (/** @type {any} */ (modal)._cleanup) /** @type {any} */ (modal)._cleanup();
         modal.remove();
     }
+    // Esc steps back one layer: stops recording a key, then closes an open
+    // action menu, then the dialog. Tab stays inside.
+    // A focused key recorder is the only text input in this dialog.
+    const recorder = () => {
+        const active = document.activeElement;
+        return active instanceof HTMLInputElement && modal.contains(active) && active.matches('.select-common') ? active : null;
+    };
+    const trap = createFocusTrap(modal, {
+        // Shift+Esc, Ctrl+Esc… are shortcuts to record, not "back out".
+        passEscape: (e) => !!recorder() && (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey),
+        onEscape: () => {
+            const input = recorder();
+            const open = modal.querySelectorAll('.shortcut-dropdown-menu:not(.hidden)');
+            if (input) stopRecording(input);
+            else if (open.length) open.forEach((m) => m.classList.add('hidden'));
+            else closeModal();
+        },
+    });
+    trap.activate();
 
     document.getElementById('shortcut-modal-close')?.addEventListener('click', () => closeModal());
     modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
@@ -298,7 +331,7 @@ function addShortcutRow(t, actionId, existingAccelerator) {
     if (!list) return;
 
     const row = document.createElement('div');
-    row.className = 'flex items-center gap-3';
+    row.className = 'shortcut-row flex items-center gap-3';
     row.dataset.action = actionId;
 
     // Track original state to detect modifications
@@ -411,7 +444,7 @@ function addShortcutRow(t, actionId, existingAccelerator) {
             rawAccelerator = accel;
             keyInput.value = formatAccelerator(accel);
             keyInput.placeholder = '';
-            keyInput.blur();
+            stopRecording(keyInput);
         }
     });
 

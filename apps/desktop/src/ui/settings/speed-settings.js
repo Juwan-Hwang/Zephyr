@@ -19,6 +19,7 @@ import { DEFAULT_LATENCY_TEST_URL, normalizeLatencyTestUrl } from '../../latency
 import { t } from '../../i18n.js';
 import { escapeHtml } from '../../utils/sanitize.js';
 import { createFocusTrap } from '../../utils/focus-trap.js';
+import { dialogLeave } from '../dialog-motion.js';
 import { getSettingsCached } from '../cache.js';
 import { saveSettingsChecked } from '../settings-helpers.js';
 import { showNotification } from '../notifications.js';
@@ -31,6 +32,9 @@ import {
 } from '../speed-test.js';
 
 /** Common latency test addresses; the first is the built-in default. */
+/** Exit of the settings dialogs, the shared fast motion (--motion-fast). */
+const LEAVE_MS = 120;
+
 export const LATENCY_PRESETS = Object.freeze([
     { id: 'google', labelKey: 'latencyPresetGoogle', label: 'Google', host: 'www.gstatic.com', url: DEFAULT_LATENCY_TEST_URL },
     { id: 'cloudflare', labelKey: '', label: 'Cloudflare', host: 'cp.cloudflare.com', url: 'https://cp.cloudflare.com/generate_204' },
@@ -117,7 +121,7 @@ function openDialog({ id, title, sub = '', body, onReady, onSave }) {
     modal.className = 'fixed inset-0 z-[var(--z-modal)] flex items-center justify-center bg-[var(--zephyr-bg-overlay)] backdrop-blur-md';
     // eslint-disable-next-line no-unsanitized/property -- every dynamic part is escaped by the callers
     modal.innerHTML = `
-        <div class="glass-card speed-dialog-panel w-[440px] max-w-[90vw] p-6" role="dialog" aria-modal="true" aria-labelledby="${id}-title">
+        <div class="glass-card dialog-card speed-dialog-panel w-[440px] max-w-[90vw] p-6" role="dialog" aria-modal="true" aria-labelledby="${id}-title">
             <h3 id="${id}-title" class="dialog-title mb-1">${escapeHtml(title)}</h3>
             ${sub ? `<p class="text-xs text-[var(--text-secondary)] mb-5">${escapeHtml(sub)}</p>` : '<div class="mb-4"></div>'}
             ${body}
@@ -127,10 +131,22 @@ function openDialog({ id, title, sub = '', body, onReady, onSave }) {
             </div>
         </div>`; // nosemgrep: js-innerhtml-assignment — escaped above
     document.body.appendChild(modal);
+    let closing = false;
     const close = () => {
+        if (closing) return;
+        closing = true;
         if (openDialogs.get(id) === close) openDialogs.delete(id);
         trap.deactivate();
-        modal.remove();
+        // The shared dialog exit: the card fades and shrinks, the backdrop
+        // fades. It is no longer this dialog (a reopen builds a new one)
+        // and takes no input while it goes.
+        modal.removeAttribute('id');
+        modal.inert = true;
+        dialogLeave(modal.querySelector('.dialog-card'));
+        modal.style.pointerEvents = 'none';
+        modal.style.transition = `opacity ${LEAVE_MS}ms ease-in`;
+        modal.style.opacity = '0';
+        setTimeout(() => modal.remove(), LEAVE_MS);
     };
     openDialogs.set(id, close);
     // The checked choice takes focus first, so arrow keys start from it.

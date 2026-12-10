@@ -319,3 +319,27 @@ describe('focus trap restore', () => {
         expect(document.activeElement?.id).toBe('old');
     });
 });
+
+describe('focus trap Escape', () => {
+    beforeEach(() => { document.body.innerHTML = ''; });
+
+    it('lets passEscape see the key event, so Shift+Esc can reach a key recorder', () => {
+        document.body.innerHTML = '<div id="top"><input id="rec"></div>';
+        let escapes = 0;
+        /** @type {string[]} */
+        const reached = [];
+        const top = /** @type {HTMLElement} */ (document.getElementById('top'));
+        const trap = createFocusTrap(top, {
+            passEscape: (e) => e.shiftKey,
+            onEscape: () => { escapes += 1; },
+        });
+        trap.activate();
+        const rec = /** @type {HTMLInputElement} */ (document.getElementById('rec'));
+        rec.addEventListener('keydown', (e) => reached.push(`${e.shiftKey ? 'Shift+' : ''}${e.key}`));
+        rec.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', shiftKey: true, bubbles: true }));
+        rec.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        expect(reached).toEqual(['Shift+Escape']);
+        expect(escapes).toBe(1);
+        trap.deactivate();
+    });
+});

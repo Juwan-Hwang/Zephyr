@@ -149,8 +149,9 @@ const trapAdopters = new WeakMap();
  * @param {HTMLElement} container
  * @param {Object} [options]
  * @param {() => void} [options.onEscape] Called when Escape is pressed.
- * @param {() => boolean} [options.passEscape] When it returns true, Escape is left to whatever
- *   sits above the trap (a nested dialog, an editor popup) instead of being handled here.
+ * @param {(e: KeyboardEvent) => boolean} [options.passEscape] When it returns true, Escape is left to whatever
+ *   sits above the trap (a nested dialog, an editor popup, a key recorder taking Shift+Esc)
+ *   instead of being handled here.
  * @param {HTMLElement} [options.initialFocus] Element to focus on activate (default: first focusable).
  * @returns {FocusTrapHandle}
  */
@@ -179,7 +180,7 @@ export function createFocusTrap(container, options = {}) {
         }
 
         if (e.key === 'Escape') {
-            if (options.passEscape?.()) return;
+            if (options.passEscape?.(e)) return;
             e.preventDefault();
             e.stopPropagation();
             options.onEscape?.();
