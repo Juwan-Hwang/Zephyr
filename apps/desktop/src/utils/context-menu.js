@@ -82,7 +82,16 @@ export function attachContextMenuCloseHandlers(menu, keyboardAnchor = null) {
     // Viewport overflow correction
     requestAnimationFrame(() => {
         const uiScale = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-scale')) || 1;
-        const rect = menu.getBoundingClientRect();
+        // The settled box, not getBoundingClientRect(): the menu is still
+        // playing its entrance (shifted up and scaled to .98), so its
+        // rectangle now is smaller than where it ends up. Position and size
+        // are layout pixels (body space); scale them to the viewport.
+        const cs = getComputedStyle(menu);
+        const left = (parseFloat(cs.left) || 0) * uiScale;
+        const top = (parseFloat(cs.top) || 0) * uiScale;
+        const width = menu.offsetWidth * uiScale;
+        const height = menu.offsetHeight * uiScale;
+        const rect = { left, right: left + width, bottom: top + height, height };
         const isRTL = getDirection() === 'rtl';
         if (isRTL ? rect.left < 0 : rect.right > window.innerWidth) {
             menu.style.insetInlineStart = 'auto';

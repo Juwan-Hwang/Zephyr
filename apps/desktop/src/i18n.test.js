@@ -318,12 +318,12 @@ describe('mapStatusMessage', () => {
 
     it('maps "Downloading core from GitHub..."', () => {
         const result = mapStatusMessage('Downloading core from GitHub...');
-        expect(result).toBe('Downloading core from GitHub...');
+        expect(result).toBe('Downloading core from GitHub…');
     });
 
     it('maps "Preparing to update Mihomo core..."', () => {
         const result = mapStatusMessage('Preparing to update Mihomo core...');
-        expect(result).toBe('Preparing to update Mihomo core...');
+        expect(result).toBe('Preparing to update Mihomo core…');
     });
 
     it('maps "Geo database update complete"', () => {
@@ -333,7 +333,7 @@ describe('mapStatusMessage', () => {
 
     it('maps "Verifying file integrity..."', () => {
         const result = mapStatusMessage('Verifying file integrity...');
-        expect(result).toBe('Verifying file integrity...');
+        expect(result).toBe('Verifying file integrity…');
     });
 });
 
