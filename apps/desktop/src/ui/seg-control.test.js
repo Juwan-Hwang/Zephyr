@@ -56,4 +56,36 @@ describe('settings segmented controls share one implementation', () => {
             el.querySelectorAll('*').forEach((n) => expect(n.className).not.toMatch(/rounded-|bg-\[|shadow-/));
         }
     });
+
+    it('labels sit on the thumb centre line: no per-control line height overrides .seg-btn', () => {
+        // .seg-btn is a block box whose line height must equal its inner height
+        // (2rem track - 2px track border - 6px padding - 2px button border).
+        const rule = css.match(/^\.seg-btn \{[^}]*\}/m);
+        expect(rule).not.toBeNull();
+        expect(rule[0]).toMatch(/line-height:\s*22px;/);
+        expect(css).toMatch(/\.seg-control,\s*\.seg-tabs \{[^}]*height:\s*2rem;[^}]*padding:\s*3px;/);
+        // A stale selector for the theme / home buttons once set 26px (sized for
+        // the old 36px track) and dropped their labels below centre.
+        expect(css).not.toMatch(/button\[data-(theme|home)-mode\]/);
+        // macOS keeps its 2px top-padding nudge, so its line box is 20px.
+        expect(css).toMatch(/html\.is-mac \.seg-btn \{ line-height: 20px; \}/);
+    });
+
+    it('focusing the Logs search never wraps it: the basis stays 208px, only max-width grows', () => {
+        expect(css).toMatch(/^\.search-field\.log-search \{[^}]*flex: 1000 1 208px;[^}]*max-width: 208px;/m);
+        expect(css).toMatch(/^\.search-field\.log-search:focus-within \{ max-width: 288px; \}/m);
+        expect(css).not.toMatch(/log-search[^{]*:focus-within \{[^}]*(?<![\w-])width:/);
+    });
+
+    it('the Connections header group may shrink, so the search gives up width before the buttons overflow', () => {
+        // Overrides the shared `[data-page] > header > * { flex-shrink: 0; }`.
+        expect(css).toMatch(/^\[data-page\] > header > \.conn-actions \{ flex-shrink: 1; min-width: 0; \}/m);
+        // The search shrinks, but keeps a floor so ui/header-fit.js still goes icon-only.
+        expect(css).toMatch(/^\.search-field\.conn-search \{[^}]*flex-shrink: 1;[^}]*min-width: 160px;/m);
+    });
+
+    it('reduced motion stops the Connections / Logs search width animation', () => {
+        // Exact selector list: a suffix scoped to some other class must not pass.
+        expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\) \{ \.search-field, \.search-field:is\(\.conn-search, \.log-search\) \{ transition: none; \} \}/);
+    });
 });

@@ -105,7 +105,9 @@ const PAGE_HTML = `
     <div>
         <h2 class="text-2xl font-light text-[var(--text-primary)]" data-i18n="connectionsTitle">Connections</h2>
     </div>
-    <div class="flex items-center gap-3">
+    <!-- conn-actions: in a narrow window (or at a large UI scale) the group may shrink
+         (styles.css), so the search field gives up width instead of pushing the buttons past the edge -->
+    <div class="conn-actions flex items-center gap-3">
         <!-- Search -->
         <label class="search-field conn-search" for="connections-search-input">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
