@@ -106,6 +106,14 @@ describe('connections page list rendering', () => {
         vi.useRealTimers();
     });
 
+    it('lets the header search give up width rather than push its buttons off the page', async () => {
+        mockedGetConnections.mockResolvedValue({ connections: [] });
+        initConnectionsPage();
+        await flush();
+        const group = /** @type {HTMLElement} */ (document.querySelector('.conn-search')?.parentElement);
+        expect(group.classList.contains('min-w-0')).toBe(true);
+    });
+
     it('reuses row nodes across polls and patches only the traffic cells', async () => {
         mockedGetConnections.mockResolvedValue({ connections: [conn('1', 'a.example', 100), conn('2', 'b.example', 100)] });
         initConnectionsPage();
