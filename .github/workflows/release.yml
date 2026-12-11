@@ -126,7 +126,8 @@ jobs:
           # Extract mihomo
           case "$MIHOMO_EXT" in
             zip)
-              unzip -q "mihomo.zip"
+              # windows-latest Git Bash no longer ships unzip; 7-Zip is preinstalled.
+              7z x -y -bso0 -bsp0 "mihomo.zip"
               mv mihomo-windows-*.exe apps/desktop/src-tauri/bundled/zephyr-mihomo.exe
               rm -f mihomo.zip
               ;;
@@ -613,7 +614,7 @@ jobs:
           elif [ "$RUNNER_OS" = "Windows" ]; then
             curl -sL --proto =https https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-win64.zip -o minisign-win.zip
             echo "37b600344e20c19314b2e82813db2bfdcc408b77b876f7727889dbd46d539479  minisign-win.zip" | sha256sum -c -
-            unzip minisign-win.zip -d minisign-win
+            7z x -y -bso0 -bsp0 minisign-win.zip -ominisign-win
             mv minisign-win/minisign-win64/x86_64/minisign.exe "$USERPROFILE/.cargo/bin/"
             rm -rf minisign-win.zip minisign-win
           fi
