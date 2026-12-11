@@ -2449,7 +2449,23 @@ html:not(.dark) .home-hero-chart { opacity: .6; }
   cursor: pointer;
   transition: color var(--zephyr-time-standard) var(--zephyr-easing-ease-out);
 }
-.seg-btn { height: 100%; padding: 0 0.375rem; }
+/* A label too long for its column ends in an ellipsis, which needs a block box;
+   its line height is the button's inner height (2rem track − 2×1px track border
+   − 2×3px padding − 2×1px button border = 22px), so the text sits on the
+   thumb's centre line exactly as the flex-centred .seg-tab labels do. */
+.seg-btn {
+  display: block;
+  height: 100%;
+  padding: 0 0.375rem;
+  line-height: 22px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+}
+/* macOS: the shared 2px top-padding nudge (see html.is-mac above) is meant to
+   move a label down 1px; in this block box the line box starts below that
+   padding, so shrink it to the remaining 20px to keep the 1px nudge. */
+html.is-mac .seg-btn { line-height: 20px; }
 .seg-tab { padding: 0 14px; }
 .seg-tabs-lg .seg-tab { font-size: 13px; }
 .seg-btn:hover, .seg-tab:hover,
@@ -3219,11 +3235,10 @@ header.is-compact-2 :is(#log-line-count, #rl-stats) { display: none; }
    instead of running into the next one */
 .conn-head .sortable { max-width: 100%; }
 
-/* Segmented controls (proxy mode, theme, home mode): a label that does not fit
-   its third ends in an ellipsis rather than touching its neighbour */
-#mode-selector-container > button,
-button[data-theme-mode],
-button[data-home-mode] {
+/* Proxy-mode segments: a label that does not fit its third ends in an
+   ellipsis rather than touching its neighbour (the settings .seg-btn do the
+   same in their own rule). */
+#mode-selector-container > button {
   display: block;
   line-height: 26px;
   overflow: hidden;
@@ -3614,7 +3629,9 @@ html .ctx-menu-root.glass-card.glass-card { background: var(--menu-surface); }
 
 /* Proxies header: node search, node count, hidden-timeout chip. */
 /* Search field: one design for every page (Proxies, Settings, Connections, Logs).
-   Fixed width (no grow-on-focus), 14px icon, one 20px clear button, accent focus ring. */
+   14px icon, one 20px clear button, accent focus ring. The Connections and Logs
+   fields grow on focus (208 → 288px); Proxies keeps the fluid width its header
+   folding measures. */
 .search-field {
   display: inline-flex; align-items: center; gap: 6px; height: 32px; width: 200px; padding-block: 0; padding-inline: 10px 6px;
   border-radius: var(--radius-button, 8px); color: var(--text-tertiary);
@@ -3634,6 +3651,14 @@ html .ctx-menu-root.glass-card.glass-card { background: var(--menu-surface); }
 .search-field-clear svg { width: 10px; height: 10px; }
 .search-field-clear:hover { color: var(--text-primary); background: color-mix(in srgb, var(--text-primary) 8%, transparent); }
 .search-field-clear.hidden { display: none; }
+.search-field:is(.conn-search, .log-search) {
+  width: 208px;
+  flex-shrink: 1;
+  min-width: 0;
+  transition: width var(--zephyr-time-standard) var(--zephyr-easing-ease-out), border-color var(--zephyr-time-standard), box-shadow var(--zephyr-time-standard), color var(--zephyr-time-standard);
+}
+.search-field:is(.conn-search, .log-search):focus-within { width: 288px; }
+@media (prefers-reduced-motion: reduce) { .search-field, .search-field:is(.conn-search, .log-search) { transition: none; } }
 /* Proxies keeps a fluid width so the header can fold (ui/header-fit.js); its count sits where the clear button would. */
 .proxy-search { width: clamp(120px, 16vw, 168px); padding-inline-end: 10px; }
 .proxy-search-count { flex-shrink: 0; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--text-tertiary); }
