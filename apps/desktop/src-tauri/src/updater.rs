@@ -131,6 +131,16 @@ fn current_platform_tags() -> Result<(&'static str, &'static str), String> {
     Ok((os_tag, arch_tag))
 }
 
+/// A reqwest error with its whole source chain.
+///
+/// reqwest's own message is only the outermost layer ("error sending request
+/// for url (...)"), which says nothing about *why*: the DNS failure, refused
+/// connection, TLS error or timeout underneath is in `source()`. Update errors
+/// are shown to the user verbatim, so they carry the full chain.
+fn error_chain(e: &reqwest::Error) -> String {
+    core_manager::core::fetch_util::format_error_chain(e)
+}
+
 /// The HTTP clients used for update traffic.
 ///
 /// Two routes, tried in order:
@@ -174,7 +184,7 @@ impl UpdateClients {
     async fn get(&self, url: &str) -> Result<reqwest::Response, String> {
         let direct = self.direct.get(url).send().await;
         let Some(core_client) = &self.via_core else {
-            return direct.map_err(|e| e.to_string());
+            return direct.map_err(|e| error_chain(&e));
         };
         let direct_failure = match direct {
             Ok(response)
@@ -186,13 +196,21 @@ impl UpdateClients {
                 return Ok(response);
             }
             Ok(response) => format!("direct request returned {}", response.status()),
-            Err(e) => format!("direct request failed: {e}"),
+            Err(e) => format!("direct request failed: {}", error_chain(&e)),
         };
-        core_client
-            .get(url)
-            .send()
-            .await
-            .map_err(|core_err| format!("{direct_failure}; via managed core: {core_err}"))
+        let response = core_client.get(url).send().await.map_err(|core_err| {
+            format!(
+                "{direct_failure}; via managed core: {}",
+                error_chain(&core_err)
+            )
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        // Both routes failed: keep the direct route's cause next to the core's
+        // status, or a DNS/TLS failure would surface as a bare "HTTP 403".
+        Err(format!("{direct_failure}; via managed core returned {status}"))
     }
 
     /// Re-issue a request through the managed core after a body transfer failed
@@ -211,7 +229,7 @@ impl UpdateClients {
             .get(url)
             .send()
             .await
-            .map_err(|e| format!("retry via managed core failed: {e}"))
+            .map_err(|e| format!("retry via managed core failed: {}", error_chain(&e)))
     }
 
     /// Fetch a URL and read the whole body, retrying once through the core if
@@ -296,7 +314,7 @@ async fn read_text_capped(
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(next) = stream.next().await {
-        let chunk = next.map_err(|e| BodyError::Transfer(e.to_string()))?;
+        let chunk = next.map_err(|e| BodyError::Transfer(error_chain(&e)))?;
         if body.len() + chunk.len() > max_bytes {
             return Err(too_large());
         }
@@ -372,7 +390,7 @@ async fn stream_asset_to_file(
             let chunk = match item {
                 Ok(c) => c,
                 Err(e) => {
-                    stream_error = Some(e.to_string());
+                    stream_error = Some(error_chain(&e));
                     break;
                 }
             };

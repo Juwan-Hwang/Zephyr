@@ -137,6 +137,24 @@ if grep -q -i -E -e "$PLACEHOLDER" "$TMP/assembled.txt"; then
     exit 1
 fi
 
+# SPDX license-list templates mark optional and variable parts with
+# `<<beginOptional...>>`, `<<endOptional>>` and `<<var;...>>`. A crate that
+# copies such a template as its license file ships that markup; it is not
+# part of any license text, so it must never reach the shipped file.
+SPDX_MARKUP='<<(beginOptional|endOptional|var;)'
+if grep -q -E -e "$SPDX_MARKUP" "$TMP/assembled.txt"; then
+    echo "error: generated licenses contain SPDX template markup:" >&2
+    awk -v pat="$SPDX_MARKUP" '
+        /^PART [0-9]/ { part = $0; block = "(part header)" }
+        prev ~ /^-{70}$/ && $0 !~ /^-*$/ { block = $0 }
+        $0 ~ pat { printf "  line %d, %s, in \"%s\": %.120s\n", NR, part, block, $0 }
+        { prev = $0 }
+    ' "$TMP/assembled.txt" >&2
+    echo "Give the crate a clarification in about.toml pointing at a clean text" >&2
+    echo "(see notify in about.toml, texts kept in scripts/licenses/)." >&2
+    exit 1
+fi
+
 # Some upstream license files use CRLF endings. Normalize to LF so the
 # generated file is byte-identical on every platform (and matches the
 # repository's line-ending rules), whichever machine regenerates it.

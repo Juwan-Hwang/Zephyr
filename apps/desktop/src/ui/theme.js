@@ -49,6 +49,20 @@ function shadedAccent(rgb, shade, maxLuminance = 0.175) {
     return `rgb(${channels.join(', ')})`;
 }
 
+/** Lighten an accent toward white until it reaches the requested luminance, keeping its hue.
+ * @param {number[]} rgb
+ * @param {number} minLuminance
+ */
+function liftedAccent(rgb, minLuminance) {
+    let mix = 0;
+    let channels = rgb;
+    while (mix < 1 && 0.2126 * linearChannel(channels[0]) + 0.7152 * linearChannel(channels[1]) + 0.0722 * linearChannel(channels[2]) < minLuminance) {
+        mix = Math.min(1, mix + 0.01);
+        channels = rgb.map((c) => Math.round(c + (255 - c) * mix));
+    }
+    return `rgb(${channels.join(', ')})`;
+}
+
 /** @param {string} accent */
 function applyButtonContrast(accent) {
     let hex = HEX_THEME_RE.test(accent) ? accent.slice(1) : '007aff';
@@ -60,6 +74,8 @@ function applyButtonContrast(accent) {
     style.setProperty('--accent-button-hover-dark', shadedAccent(rgb, 0.90));
     // Light surfaces may also carry a subtle accent tint: leave more contrast than white requires.
     style.setProperty('--accent-text-light', shadedAccent(rgb, 0.72, 0.1));
+    // A custom accent can be as dark as black: on dark surfaces accent text is lifted to 4.5:1.
+    style.setProperty('--accent-text-dark', liftedAccent(rgb, 0.26));
 }
 
 /**

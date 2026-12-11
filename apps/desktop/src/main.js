@@ -85,6 +85,7 @@ import { initHomeStats } from './ui/home-stats.js';
 import { initHomeProfile } from './ui/home-profile.js';
 import { initHeaderFit } from './ui/header-fit.js';
 import { initTablistKeys } from './ui/tablist-keys.js';
+import { initSegTabs } from './ui/seg-tabs.js';
 import {
   initTrayEventListeners,
   startUnifiedSync,
@@ -664,6 +665,7 @@ async function initApp() {
   registerCleanup(initHomeStats({ switchNode: switchNodeFromHome, openConnections: () => navigateTo('connections') }));
   registerCleanup(initHeaderFit());
   registerCleanup(initTablistKeys());
+  registerCleanup(initSegTabs());
   initShortcutSettings();
   coreUiReady = true;
   const visiblePage = document.querySelector('[data-page]:not(.hidden)')?.getAttribute('data-page');
