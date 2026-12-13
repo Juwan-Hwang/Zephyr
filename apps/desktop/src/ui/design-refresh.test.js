@@ -149,3 +149,36 @@ describe('dark glass cards', () => {
         expect(css()).toMatch(/\.dz-chart-meta \{[^}]*flex-shrink:\s*0/);
     });
 });
+
+describe('main window recreated from lightweight mode', () => {
+    it('is built from the same tauri.conf.json window definition as the first window', () => {
+        const conf = JSON.parse(fs.readFileSync(path.join(SRC, '../src-tauri/tauri.conf.json'), 'utf8'));
+        const main = conf.app.windows.find((/** @type {{ label: string }} */ w) => w.label === 'main');
+        // Without this Windows draws a square 1px frame and shadow around the rounded window.
+        expect(main.shadow).toBe(false);
+        expect(main.transparent).toBe(true);
+        const lib = fs.readFileSync(path.join(SRC, '../src-tauri/src/lib.rs'), 'utf8');
+        const body = lib.match(/pub\(crate\) fn recreate_main_window\([\s\S]*?\n\}\n/)?.[0] ?? '';
+        // The settings read from tauri.conf.json must be the ones handed to the builder.
+        const cfgVar = body.match(/let (\w+) = main_window_config\(app\);/)?.[1];
+        expect(cfgVar).toBeTruthy();
+        expect(body).toContain(`WebviewWindowBuilder::from_config(app, &${cfgVar})?`);
+        expect(body.match(/let \w+ = main_window_config\(app\);/g)).toHaveLength(1);
+        expect(body).not.toMatch(/WebviewWindowBuilder::new\(/);
+        // Nothing in the builder chain may override the configured window settings
+        // (a later `.shadow(true)` would bring the frame back): only the page-load hook is added.
+        const chain = body.slice(body.indexOf('WebviewWindowBuilder::from_config('), body.indexOf('.build()?'));
+        const chained = [...chain.matchAll(/^\s*\.(\w+)\(/gm)].map((m) => m[1]);
+        expect(chained).toEqual(['on_page_load']);
+        expect(body).not.toMatch(/\.set_shadow\(/);
+        const helper = lib.match(/fn main_window_config\([\s\S]*?\n\}\n/)?.[0] ?? '';
+        expect(helper).toMatch(/\.find\(\|(\w+)\| \1\.label == "main"\)/);
+        expect(helper).toMatch(/shadow: false,/);
+        // The configured definition is handed on untouched apart from starting hidden.
+        const helperVar = helper.match(/let mut (\w+) = app/)?.[1];
+        expect(helperVar).toBeTruthy();
+        const assigned = [...helper.matchAll(new RegExp(`^\\s*${helperVar}\\.(\\w+)\\s*=`, 'gm'))].map((m) => m[1]);
+        expect(assigned).toEqual(['visible']);
+        expect(helper).toMatch(new RegExp(`${helperVar}\\.visible = false;`));
+    });
+});
