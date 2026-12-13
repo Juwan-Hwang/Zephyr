@@ -149,3 +149,25 @@ describe('dark glass cards', () => {
         expect(css()).toMatch(/\.dz-chart-meta \{[^}]*flex-shrink:\s*0/);
     });
 });
+
+describe('main window recreated from lightweight mode', () => {
+    it('is built from the same tauri.conf.json window definition as the first window', () => {
+        const conf = JSON.parse(fs.readFileSync(path.join(SRC, '../src-tauri/tauri.conf.json'), 'utf8'));
+        const main = conf.app.windows.find((/** @type {{ label: string }} */ w) => w.label === 'main');
+        // Without this Windows draws a square 1px frame and shadow around the rounded window.
+        expect(main.shadow).toBe(false);
+        expect(main.transparent).toBe(true);
+        const lib = fs.readFileSync(path.join(SRC, '../src-tauri/src/lib.rs'), 'utf8');
+        const body = lib.match(/pub\(crate\) fn recreate_main_window\([\s\S]*?\n\}\n/)?.[0] ?? '';
+        // The settings read from tauri.conf.json must be the ones handed to the builder.
+        const cfgVar = body.match(/let (\w+) = main_window_config\(app\);/)?.[1];
+        expect(cfgVar).toBeTruthy();
+        expect(body).toContain(`WebviewWindowBuilder::from_config(app, &${cfgVar})?`);
+        expect(body.match(/let \w+ = main_window_config\(app\);/g)).toHaveLength(1);
+        expect(body).not.toMatch(/WebviewWindowBuilder::new\(/);
+        const helper = lib.match(/fn main_window_config\([\s\S]*?\n\}\n/)?.[0] ?? '';
+        expect(helper).toMatch(/\.find\(\|window\| window\.label == "main"\)/);
+        expect(helper).toMatch(/shadow: false,/);
+        expect(helper).toMatch(/config\.visible = false;/);
+    });
+});
