@@ -2522,9 +2522,42 @@ fn show_main_window(app: tauri::AppHandle, from_startup: Option<bool>) {
     show_or_recreate_main_window(&app);
 }
 
-/// Recreate the main window with the same configuration as `tauri.conf.json`.
-/// Dimensions and properties mirror the config-defined window so that the
-/// recreated window is visually identical to the original.
+/// The `"main"` window definition from `tauri.conf.json`, kept hidden so the
+/// caller can restore the saved position and size before showing it. The
+/// config always carries it; the fallback only mirrors its key properties in
+/// case it is ever missing.
+fn main_window_config(app: &tauri::AppHandle) -> tauri::utils::config::WindowConfig {
+    let mut config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .cloned()
+        .unwrap_or_else(|| tauri::utils::config::WindowConfig {
+            label: "main".into(),
+            title: "Zephyr".into(),
+            width: 860.0,
+            height: 620.0,
+            min_width: Some(720.0),
+            min_height: Some(540.0),
+            decorations: false,
+            transparent: true,
+            shadow: false,
+            center: true,
+            ..tauri::utils::config::WindowConfig::default()
+        });
+    config.visible = false;
+    config
+}
+
+/// Recreate the main window from the very `"main"` window definition in
+/// `tauri.conf.json` that built the first window, so the recreated window is
+/// identical to it. A hand-written builder drifted: it left out
+/// `"shadow": false`, and because Tauri defaults the shadow on, Windows drew a
+/// rectangular 1px frame and drop shadow around the rounded, transparent
+/// window every time it was reopened from lightweight mode. It also dropped
+/// `additionalBrowserArgs`.
 ///
 /// On Windows, crash recovery (`ProcessFailed` + `BrowserProcessId` tracking)
 /// is armed right after `build()` succeeds, with `on_page_load` as fallback
@@ -2537,38 +2570,28 @@ pub(crate) fn recreate_main_window(
     #[cfg(target_os = "windows")]
     let arm_state_on_load = std::sync::Arc::clone(&arm_state);
 
-    let window_builder =
-        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
-            .title("Zephyr")
-            .inner_size(860.0, 620.0)
-            .min_inner_size(720.0, 540.0)
-            .center()
-            .decorations(false)
-            .visible(false)
-            .on_page_load(move |webview_window, payload| {
-                if payload.event() == tauri::webview::PageLoadEvent::Finished {
-                    #[cfg(target_os = "windows")]
-                    {
-                        if let Err(e) = webview_recovery::arm_crash_recovery_with_state(
-                            &webview_window,
-                            Some(std::sync::Arc::clone(&arm_state_on_load)),
-                        ) {
-                            emit_error!(
-                                System,
-                                SYS_CRASH_RECOVERY_ARM_FAILED,
-                                "Failed to arm crash recovery: {e}"
-                            );
-                        }
+    let window_config = main_window_config(app);
+    let window_builder = tauri::WebviewWindowBuilder::from_config(app, &window_config)?
+        .on_page_load(move |webview_window, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                #[cfg(target_os = "windows")]
+                {
+                    if let Err(e) = webview_recovery::arm_crash_recovery_with_state(
+                        &webview_window,
+                        Some(std::sync::Arc::clone(&arm_state_on_load)),
+                    ) {
+                        emit_error!(
+                            System,
+                            SYS_CRASH_RECOVERY_ARM_FAILED,
+                            "Failed to arm crash recovery: {e}"
+                        );
                     }
-                    // Reset heartbeat timestamp so Layer 2 doesn't falsely
-                    // detect the fresh webview as dead during initialisation.
-                    touch_heartbeat(webview_window.app_handle());
                 }
-            });
-
-    #[cfg(not(target_os = "macos"))]
-    #[allow(clippy::shadow_reuse)]
-    let window_builder = window_builder.transparent(true);
+                // Reset heartbeat timestamp so Layer 2 doesn't falsely
+                // detect the fresh webview as dead during initialisation.
+                touch_heartbeat(webview_window.app_handle());
+            }
+        });
 
     let window = window_builder.build()?;
 
