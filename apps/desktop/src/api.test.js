@@ -503,15 +503,26 @@ describe('switchProxy', () => {
         await expect(api.isAutoStartEnabled()).resolves.toBe(false);
     });
 
-    it('disableAutoStart still disables when the state cannot be read', async () => {
-        const invokeSpy = vi.fn((cmd) => (cmd === 'plugin:autostart|is_enabled'
-            ? Promise.reject(new Error('registry unavailable'))
-            : Promise.resolve(null)));
+    it('disableAutoStart sends the disable without reading the state first', async () => {
+        // A read first would let a slow check hold this disable back behind
+        // an enable clicked after it.
+        const invokeSpy = vi.fn(() => Promise.resolve(null));
         vi.stubGlobal('__TAURI_INTERNALS__', { invoke: invokeSpy, transformCallback: vi.fn() });
         vi.resetModules();
         const api = await import('./api.js');
         await expect(api.disableAutoStart()).resolves.toBe(true);
-        expect(invokeSpy.mock.calls.map(([cmd]) => cmd)).toContain('plugin:autostart|disable');
+        expect(invokeSpy.mock.calls.map(([cmd]) => cmd)).toEqual(['autostart_disable']);
+    });
+
+    it('disableAutoStart surfaces a not-found error from the disable', async () => {
+        // e.g. schtasks.exe could not be started: the task may still be there.
+        const invokeSpy = vi.fn((cmd) => (cmd === 'autostart_disable'
+            ? Promise.reject(new Error('program not found (os error 2)'))
+            : Promise.resolve(true)));
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke: invokeSpy, transformCallback: vi.fn() });
+        vi.resetModules();
+        const api = await import('./api.js');
+        await expect(api.disableAutoStart()).rejects.toThrow('os error 2');
     });
 
     it('reports a rejected backend GLOBAL switch as false', async () => {

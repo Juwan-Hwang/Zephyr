@@ -16,7 +16,6 @@ import {
     openUrl,
     restartCore,
     abortLatencyTests,
-    isAutoStartEnabled,
     readAutoStartEnabled,
     enableAutoStart,
     disableAutoStart,
@@ -2322,7 +2321,21 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     if (autoUpdateClientToggle) autoUpdateClientToggle.checked = settings.auto_update_client || false;
     // After the stored value is shown, so the Flatpak state wins over it.
     if (isFlatpak) applyFlatpakUpdateUi();
-    if (autostartToggle && !isPortable) autostartToggle.checked = await isAutoStartEnabled();
+    // Counts the switch's clicks and resets; a state read is shown only if
+    // none came after it was sent.
+    let autostartChanges = 0;
+    if (autostartToggle && !isPortable) {
+        // The saved choice first, then what is registered once it is read:
+        // the read can wait on the startup migration and Task Scheduler, and
+        // the rest of Settings must not wait with it. A state that cannot be
+        // read keeps the saved choice, so saving an unrelated setting never
+        // turns off the startup repair.
+        autostartToggle.checked = !!settings.autostart;
+        const sentAt = autostartChanges;
+        readAutoStartEnabled().then((enabled) => {
+            if (autostartChanges === sentAt) autostartToggle.checked = enabled;
+        }, () => { /* unreadable: keep the saved choice */ });
+    }
     if (hideTimeoutToggle) hideTimeoutToggle.checked = settings.hide_timeout_nodes || false;
     if (encryptConfigsToggle) encryptConfigsToggle.checked = settings.encrypt_configs || false;
     appStore.set('failoverEnabled', settings.failover_enabled || false);
@@ -2543,6 +2556,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 }
 
                 if (autostartToggle) {
+                    autostartChanges++;
                     autostartToggle.checked = false;
                     resetTo('autostart', false);
                     // Portable builds have no autostart plugin (the control is
@@ -3160,6 +3174,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     if (!isPortable) {
         autostartToggle?.addEventListener('change', async () => {
             if (!autostartToggle) return;
+            autostartChanges++;
             const enabled = autostartToggle.checked;
             try {
                 if (enabled) {
