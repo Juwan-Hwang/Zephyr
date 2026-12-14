@@ -56,4 +56,12 @@ describe('settings page save', () => {
         expect(line).toBeDefined();
         expect(line).toContain('!isPortable');
     });
+
+    it('saves the autostart choice, not what the switch shows from a pending or failed read', () => {
+        // A save of another setting while the state read is pending, or after
+        // it read off because the startup repair failed, must not store off.
+        const line = saveNowBody().split('\n').find((l) => l.includes('patch.autostart'));
+        expect(line).toContain('settings.autostart');
+        expect(line).not.toContain('autostartToggle.checked');
+    });
 });
