@@ -16,7 +16,6 @@ import {
     openUrl,
     restartCore,
     abortLatencyTests,
-    isAutoStartEnabled,
     readAutoStartEnabled,
     enableAutoStart,
     disableAutoStart,
@@ -2322,7 +2321,28 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     if (autoUpdateClientToggle) autoUpdateClientToggle.checked = settings.auto_update_client || false;
     // After the stored value is shown, so the Flatpak state wins over it.
     if (isFlatpak) applyFlatpakUpdateUi();
-    if (autostartToggle && !isPortable) autostartToggle.checked = await isAutoStartEnabled();
+    // Counts the switch's clicks and resets; a state read is shown only if
+    // none came after it was sent.
+    let autostartChanges = 0;
+    // What the last change that went through left registered, superseded
+    // ones included: a newer change that fails puts the choice back to it.
+    let autostartConfirmed = !!settings.autostart;
+    if (autostartToggle && !isPortable) {
+        // The saved choice first, then what is registered once it is read:
+        // the read can wait on the startup migration and Task Scheduler, and
+        // the rest of Settings must not wait with it. Saves of other settings
+        // write settings.autostart, not the switch: only a click or a reset
+        // changes the choice, so a registration the startup repair could not
+        // make (read as off) or a save while the read is pending never turns
+        // the repair off. A registration read as on is adopted as the choice.
+        autostartToggle.checked = !!settings.autostart;
+        const sentAt = autostartChanges;
+        readAutoStartEnabled().then((enabled) => {
+            if (autostartChanges !== sentAt) return;
+            autostartToggle.checked = enabled;
+            if (enabled) settings.autostart = autostartConfirmed = true;
+        }, () => { /* unreadable: keep the saved choice */ });
+    }
     if (hideTimeoutToggle) hideTimeoutToggle.checked = settings.hide_timeout_nodes || false;
     if (encryptConfigsToggle) encryptConfigsToggle.checked = settings.encrypt_configs || false;
     appStore.set('failoverEnabled', settings.failover_enabled || false);
@@ -2543,19 +2563,24 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 }
 
                 if (autostartToggle) {
+                    const change = ++autostartChanges;
                     autostartToggle.checked = false;
                     resetTo('autostart', false);
                     // Portable builds have no autostart plugin (the control is
                     // hidden): nothing is registered, so there is nothing to undo.
                     if (!isPortable && !await trackResult('autostart', async () => {
                         await disableAutoStart();
+                        autostartConfirmed = false;
                     })) {
                         // Still registered with the OS: show and save what is in
                         // effect, as the switch itself does when this fails.
                         let still = !!resetBase.autostart;
                         try { still = await readAutoStartEnabled(); } catch { /* unreadable: keep the setting */ }
-                        autostartToggle.checked = still;
-                        settings.autostart = still;
+                        // A click after the reset decides the switch and the choice.
+                        if (autostartChanges === change) {
+                            autostartToggle.checked = still;
+                            settings.autostart = autostartConfirmed = still;
+                        }
                     }
                 }
 
@@ -3074,8 +3099,10 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             // nothing about the stored preference either.
             if (autoUpdateClientToggle && !isFlatpak) patch.auto_update_client = autoUpdateClientToggle.checked;
             // Portable builds never read or set autostart: the switch's
-            // state there says nothing about the stored preference.
-            if (autostartToggle && !isPortable) patch.autostart = autostartToggle.checked;
+            // state there says nothing about the stored preference. Elsewhere
+            // the choice, not the switch: the switch may show a registration
+            // read that a click or reset has not confirmed.
+            if (autostartToggle && !isPortable) patch.autostart = !!settings.autostart;
             if (hideTimeoutToggle) patch.hide_timeout_nodes = hideTimeoutToggle.checked;
             // Owned by the auto-switch switch (applyFailover keeps the store current; the
             // switch may show off only because the Prism page turned the policy off).
@@ -3157,9 +3184,14 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             }
         })();
     });
+    const notifySaveFailed = () => {
+        const t = /** @type {any} */ (translations)[appStore.get('currentLang')] ?? {};
+        showNotification(t.failedSaveSettings || 'Failed to save settings', 'error');
+    };
     if (!isPortable) {
         autostartToggle?.addEventListener('change', async () => {
             if (!autostartToggle) return;
+            const change = ++autostartChanges;
             const enabled = autostartToggle.checked;
             try {
                 if (enabled) {
@@ -3167,10 +3199,23 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                 } else {
                     await disableAutoStart();
                 }
-                await save();
+                autostartConfirmed = enabled;
+                // A later click or reset was queued after this one and decides
+                // the choice: this one finishing late must not overwrite it.
+                if (autostartChanges !== change) return;
+                settings.autostart = enabled;
+                if (!(await save())) notifySaveFailed();
             } catch (err) {
                 const error = toError(err);
-                autostartToggle.checked = !enabled;
+                if (autostartChanges === change) {
+                    autostartToggle.checked = !enabled;
+                    // An earlier change this one superseded may have gone
+                    // through: the choice follows what it left registered.
+                    if (!!settings.autostart !== autostartConfirmed) {
+                        settings.autostart = autostartConfirmed;
+                        if (!(await save())) notifySaveFailed();
+                    }
+                }
                 showNotification(error.toString(), 'error');
             }
         });
