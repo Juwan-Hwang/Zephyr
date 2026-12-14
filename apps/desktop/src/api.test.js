@@ -504,14 +504,36 @@ describe('switchProxy', () => {
     });
 
     it('disableAutoStart still disables when the state cannot be read', async () => {
-        const invokeSpy = vi.fn((cmd) => (cmd === 'plugin:autostart|is_enabled'
+        const invokeSpy = vi.fn((cmd) => (cmd === 'autostart_is_enabled'
             ? Promise.reject(new Error('registry unavailable'))
             : Promise.resolve(null)));
         vi.stubGlobal('__TAURI_INTERNALS__', { invoke: invokeSpy, transformCallback: vi.fn() });
         vi.resetModules();
         const api = await import('./api.js');
         await expect(api.disableAutoStart()).resolves.toBe(true);
-        expect(invokeSpy.mock.calls.map(([cmd]) => cmd)).toContain('plugin:autostart|disable');
+        expect(invokeSpy.mock.calls.map(([cmd]) => cmd)).toContain('autostart_disable');
+    });
+
+    it('disableAutoStart still sends the disable when the state reads off', async () => {
+        // The backend disable also stops a pending startup migration from
+        // registering again after a reset.
+        const invokeSpy = vi.fn((cmd) => Promise.resolve(cmd === 'autostart_is_enabled' ? false : null));
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke: invokeSpy, transformCallback: vi.fn() });
+        vi.resetModules();
+        const api = await import('./api.js');
+        await expect(api.disableAutoStart()).resolves.toBe(false);
+        expect(invokeSpy.mock.calls.map(([cmd]) => cmd)).toContain('autostart_disable');
+    });
+
+    it('disableAutoStart surfaces a not-found error from the disable', async () => {
+        // e.g. schtasks.exe could not be started: the task may still be there.
+        const invokeSpy = vi.fn((cmd) => (cmd === 'autostart_disable'
+            ? Promise.reject(new Error('program not found (os error 2)'))
+            : Promise.resolve(true)));
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke: invokeSpy, transformCallback: vi.fn() });
+        vi.resetModules();
+        const api = await import('./api.js');
+        await expect(api.disableAutoStart()).rejects.toThrow('os error 2');
     });
 
     it('reports a rejected backend GLOBAL switch as false', async () => {
