@@ -1564,12 +1564,12 @@ export async function testProxy(name, customTimeout = 5000, signal = undefined, 
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /**
- * 启用系统开机自启动
+ * 启用系统开机自启动（Windows 为登录触发的计划任务，其他平台为 tauri-plugin-autostart）
  * @returns {Promise<boolean>} 是否成功
  * @throws {Error}
  */
 export async function enableAutoStart() {
-  await invoke('plugin:autostart|enable');
+  await invoke(COMMANDS.AUTOSTART_ENABLE);
   return true;
 }
 
@@ -1587,12 +1587,12 @@ export async function disableAutoStart() {
     // never saves autostart as off while the system still starts the app.
     let enabled = true;
     try {
-      enabled = await invoke('plugin:autostart|is_enabled');
+      enabled = await invoke(COMMANDS.AUTOSTART_IS_ENABLED);
     } catch (err) {
       apiLogger.debug('autostart state unknown, disabling anyway:', err);
     }
     if (!enabled) return false;
-    await invoke('plugin:autostart|disable');
+    await invoke(COMMANDS.AUTOSTART_DISABLE);
     return true;
   } catch (err) {
     if (isMissingAutostartEntryError(err)) return false;
@@ -1601,12 +1601,13 @@ export async function disableAutoStart() {
 }
 
 /**
- * 查询系统开机自启动是否已启用；读取失败时抛出，而不是当作未启用。
+ * 查询系统开机自启动是否已启用（读系统注册的任务或启动项，不读 settings.json）；
+ * 读取失败时抛出，而不是当作未启用。
  * @returns {Promise<boolean>}
  * @throws {Error}
  */
 export async function readAutoStartEnabled() {
-  return Boolean(await invoke('plugin:autostart|is_enabled'));
+  return Boolean(await invoke(COMMANDS.AUTOSTART_IS_ENABLED));
 }
 
 /**
@@ -1615,7 +1616,7 @@ export async function readAutoStartEnabled() {
  */
 export async function isAutoStartEnabled() {
   try {
-    return await invoke('plugin:autostart|is_enabled');
+    return await invoke(COMMANDS.AUTOSTART_IS_ENABLED);
   } catch (err) {
     apiLogger.debug('isAutoStartEnabled failed:', err);
     return false;

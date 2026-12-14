@@ -504,14 +504,14 @@ describe('switchProxy', () => {
     });
 
     it('disableAutoStart still disables when the state cannot be read', async () => {
-        const invokeSpy = vi.fn((cmd) => (cmd === 'plugin:autostart|is_enabled'
+        const invokeSpy = vi.fn((cmd) => (cmd === 'autostart_is_enabled'
             ? Promise.reject(new Error('registry unavailable'))
             : Promise.resolve(null)));
         vi.stubGlobal('__TAURI_INTERNALS__', { invoke: invokeSpy, transformCallback: vi.fn() });
         vi.resetModules();
         const api = await import('./api.js');
         await expect(api.disableAutoStart()).resolves.toBe(true);
-        expect(invokeSpy.mock.calls.map(([cmd]) => cmd)).toContain('plugin:autostart|disable');
+        expect(invokeSpy.mock.calls.map(([cmd]) => cmd)).toContain('autostart_disable');
     });
 
     it('reports a rejected backend GLOBAL switch as false', async () => {
