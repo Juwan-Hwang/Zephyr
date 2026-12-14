@@ -238,7 +238,7 @@ jobs:
         run: pnpm install --ignore-scripts && pnpm rebuild esbuild @parcel/watcher
 
       - name: Install cargo-about
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-about@0.9.3
 
@@ -643,7 +643,7 @@ jobs:
       # ── SBOM 现在单独生成（避免每个 matrix leg 重复）见下方 generate-sbom-for-release 任务──
 
       - name: Upload All Release Assets
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -739,7 +739,7 @@ jobs:
           retention-days: 90
 
       - name: Attach SBOM to Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
