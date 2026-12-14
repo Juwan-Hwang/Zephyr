@@ -342,6 +342,8 @@ pub mod codes {
     pub const SYS_WEBVIEW_BROWSER_FROZEN: u16 = 6027;
     /// Repeated `WebView2` GPU process exits escalated to full window recreation.
     pub const SYS_WEBVIEW_GPU_CRASH_LOOP: u16 = 6028;
+    /// Start at sign-in could not use its logon task (Windows).
+    pub const SYS_AUTOSTART_TASK_FAILED: u16 = 6029;
 
     // Updater: 7000-7999
     pub const UPDATE_CHECK_FAILED: u16 = 7001;
