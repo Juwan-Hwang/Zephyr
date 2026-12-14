@@ -58,6 +58,7 @@
     "windows": {
       "nsis": {
         "installerIcon": "icons/icon.ico",
+        "installerHooks": "./windows/hooks.nsh",
         "headerImage": "icons/Header.bmp",
         "sidebarImage": "icons/Sidebar.bmp",
         "languages": ["SimpChinese", "English"],

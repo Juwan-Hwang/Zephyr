@@ -89,7 +89,7 @@
 - **Deep Link** — `clash://` protocol association for subscription import
 - **UWP Loopback Exemption** — Allow Windows Store apps to access local proxy (with user confirmation + cooldown)
 - **Auto-update** — Mihomo core, GeoIP/GeoSite databases, Zephyr client; dual-source race check, download progress reporting, atomic binary replacement; Windows binaries Authenticode-signed via SignPath
-- **Auto-start** — Launch on system startup via `tauri-plugin-autostart`
+- **Auto-start** — Launch at sign-in: a per-user Task Scheduler logon task on Windows (not throttled behind other startup apps; falls back to the per-user Run entry, listed in Startup Apps, when the task cannot be created), `tauri-plugin-autostart` on macOS and Linux
 - **OS Notifications** — System-level notifications with correct app identity (AUMID)
 - **File Manager Integration** — Open config/Prism folders in system file manager
 
