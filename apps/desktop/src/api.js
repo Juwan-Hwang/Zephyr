@@ -399,22 +399,6 @@ function getHeaders() {
   return headers;
 }
 
-/**
- * 判断是否为"自启动注册表项不存在"的系统错误。
- * Windows 上表现为 os error 2 或中文/英文找不到文件的提示。
- *
- * @param {*} err
- * @returns {boolean}
- */
-function isMissingAutostartEntryError(err) {
-  const message = String(err || '').toLowerCase();
-  return (
-    message.includes('os error 2') ||
-    message.includes('系统找不到指定的文件') ||
-    message.includes('cannot find the file specified')
-  );
-}
-
 // ═══════════════════════════════════════════════════════════════════════════════
 //  REST API — Proxies
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1564,49 +1548,45 @@ export async function testProxy(name, customTimeout = 5000, signal = undefined, 
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /**
- * 启用系统开机自启动
+ * 启用系统开机自启动（Windows 为登录触发的计划任务，其他平台为 tauri-plugin-autostart）
  * @returns {Promise<boolean>} 是否成功
  * @throws {Error}
  */
 export async function enableAutoStart() {
-  await invoke('plugin:autostart|enable');
+  await invoke(COMMANDS.AUTOSTART_ENABLE);
   return true;
 }
 
 /**
  * 禁用系统开机自启动。
- * 若当前未启用或注册表项不存在，直接返回 false 而不抛异常。
+ * 总是交给后端清理（后端对不存在的注册是幂等的，并与启动迁移串行）；
+ * 返回禁用前是否处于启用状态。
  *
- * @returns {Promise<boolean>} 是否成功禁用
+ * @returns {Promise<boolean>} 禁用前是否已启用
  * @throws {Error}
  */
 export async function disableAutoStart() {
+  // Read here rather than through isAutoStartEnabled, which reports a failed
+  // check as off: an unknown state counts as on. The disable is sent either
+  // way, so a pending startup migration never re-registers after a reset.
+  let enabled = true;
   try {
-    // Read here rather than through isAutoStartEnabled, which reports a
-    // failed check as off: an unknown state is disabled anyway, so a reset
-    // never saves autostart as off while the system still starts the app.
-    let enabled = true;
-    try {
-      enabled = await invoke('plugin:autostart|is_enabled');
-    } catch (err) {
-      apiLogger.debug('autostart state unknown, disabling anyway:', err);
-    }
-    if (!enabled) return false;
-    await invoke('plugin:autostart|disable');
-    return true;
+    enabled = Boolean(await invoke(COMMANDS.AUTOSTART_IS_ENABLED));
   } catch (err) {
-    if (isMissingAutostartEntryError(err)) return false;
-    throw err;
+    apiLogger.debug('autostart state unknown, disabling anyway:', err);
   }
+  await invoke(COMMANDS.AUTOSTART_DISABLE);
+  return enabled;
 }
 
 /**
- * 查询系统开机自启动是否已启用；读取失败时抛出，而不是当作未启用。
+ * 查询系统开机自启动是否已启用（读系统注册的任务或启动项，不读 settings.json）；
+ * 读取失败时抛出，而不是当作未启用。
  * @returns {Promise<boolean>}
  * @throws {Error}
  */
 export async function readAutoStartEnabled() {
-  return Boolean(await invoke('plugin:autostart|is_enabled'));
+  return Boolean(await invoke(COMMANDS.AUTOSTART_IS_ENABLED));
 }
 
 /**
@@ -1615,7 +1595,7 @@ export async function readAutoStartEnabled() {
  */
 export async function isAutoStartEnabled() {
   try {
-    return await invoke('plugin:autostart|is_enabled');
+    return await invoke(COMMANDS.AUTOSTART_IS_ENABLED);
   } catch (err) {
     apiLogger.debug('isAutoStartEnabled failed:', err);
     return false;
