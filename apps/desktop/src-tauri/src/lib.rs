@@ -12,6 +12,7 @@
     )
 )]
 
+pub mod autostart;
 #[macro_use]
 pub mod backend_event;
 pub mod backup;
@@ -3052,6 +3053,20 @@ pub fn run() {
 
             app.manage(SettingsState(Arc::new(Mutex::new(migrated_settings))));
 
+            // Move an older install's Run entry onto the logon task.
+            #[cfg(target_os = "windows")]
+            {
+                if !crate::core_manager::core::core_process::is_portable_mode() {
+                    let autostart_setting = app
+                        .state::<SettingsState>()
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .autostart;
+                    autostart::migrate_at_startup(app.handle(), autostart_setting);
+                }
+            }
+
             // Initialize app log writer if log persistence is enabled
             {
                 let settings_state = app.state::<SettingsState>();
@@ -3504,6 +3519,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_third_party_licenses,
+            autostart::autostart_enable,
+            autostart::autostart_disable,
+            autostart::autostart_is_enabled,
             runtime_dns::apply_runtime_dns,
             runtime_dns::runtime_dns_ready,
             runtime_dns::read_confirmed_tunnels,
