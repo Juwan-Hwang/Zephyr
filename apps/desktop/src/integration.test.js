@@ -727,9 +727,6 @@ describe('Tauri plugin permission contract', () => {
         'plugin:window|set_focus',
         'plugin:window|is_maximized',
         'plugin:window|start_resize_dragging',
-        'plugin:autostart|enable',
-        'plugin:autostart|disable',
-        'plugin:autostart|is_enabled',
     ];
 
     // Permissions declared in capabilities/default.json, read from the file
@@ -756,7 +753,6 @@ describe('Tauri plugin permission contract', () => {
             'event': 'core:event',
             'window': 'core:window',
             'opener': 'opener',
-            'autostart': 'autostart',
         };
         const prefix = prefixMap[plugin] || `${plugin}`;
         // Convert underscores to hyphens for permission naming
