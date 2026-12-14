@@ -56,4 +56,27 @@ describe('settings page save', () => {
         expect(line).toBeDefined();
         expect(line).toContain('!isPortable');
     });
+
+    it('saves the autostart choice, not what the switch shows from a pending or failed read', () => {
+        // A save of another setting while the state read is pending, or after
+        // it read off because the startup repair failed, must not store off.
+        const line = saveNowBody().split('\n').find((l) => l.includes('patch.autostart'));
+        expect(line).toContain('settings.autostart');
+        expect(line).not.toContain('autostartToggle.checked');
+    });
+
+    it('lets a later click or reset decide the autostart choice when an earlier change finishes late', () => {
+        const start = settingsSource.indexOf("autostartToggle?.addEventListener('change'");
+        expect(start).toBeGreaterThan(-1);
+        const handler = settingsSource.slice(start, settingsSource.indexOf('\n        });\n', start));
+        expect(handler).toMatch(/const change = \+\+autostartChanges;/);
+        // Checked after the registration call, before the choice is written.
+        const guard = handler.indexOf('if (autostartChanges !== change) return;');
+        expect(guard).toBeGreaterThan(handler.indexOf('await disableAutoStart()'));
+        expect(guard).toBeLessThan(handler.indexOf('settings.autostart = enabled'));
+        // A failed save is reported, not shown as saved.
+        expect(handler).toMatch(/if \(!\(await save\(\)\)\)/);
+        // Restore Defaults counts as a later change.
+        expect(settingsSource).toMatch(/autostartChanges\+\+;\s*autostartToggle\.checked = false;/);
+    });
 });

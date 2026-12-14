@@ -158,6 +158,9 @@ export const SETTINGS = Object.freeze({
     PATCH_SETTINGS: "patch_settings",
     SET_UI_SCALE: "set_ui_scale",
     GET_THIRD_PARTY_LICENSES: "get_third_party_licenses",
+    AUTOSTART_ENABLE: "autostart_enable",
+    AUTOSTART_DISABLE: "autostart_disable",
+    AUTOSTART_IS_ENABLED: "autostart_is_enabled",
 });
 
 // ---------------------------------------------------------------------------
