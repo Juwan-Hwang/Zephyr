@@ -1,0 +1,27 @@
+[package]
+name = "zephyr-unlock"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "AI and streaming availability checks that read each service's own verdict"
+
+[lib]
+crate-type = ["rlib"]
+
+# The CLI (checks and `drift`) is a plain target, so `clippy --all-targets`
+# and `cargo test --workspace` build and lint it with the library.
+[[bin]]
+name = "zephyr-unlock"
+path = "src/bin/zephyr-unlock.rs"
+
+[dependencies]
+reqwest = { version = "0.13", features = ["gzip", "brotli", "deflate", "socks"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "net"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+
+[lints]
+workspace = true
