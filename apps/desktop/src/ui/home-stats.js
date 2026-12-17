@@ -635,6 +635,15 @@ async function pollNode(instance) {
         invalidateExitIpNode(leafName);
         forgetExitIp();
     }
+    // The unlock results are kept only while they were saved under the
+    // adapter this record names (a record without an id names none); a
+    // queued check keeps its place. The record may predate a run's own
+    // confirmation: a node shown with another adapter is read again before
+    // anything is dropped. Every poll hands the record over, so a re-read
+    // that failed is tried again on the next one (the runner reads only
+    // while the record differs from what it holds, one read at a time).
+    void import('./unlock/runner.js').then((m) => m.reconcileUnlockResults({ [leafName]: leaf }, { cached: true }))
+        .catch((e) => logger.debug('unlock reset failed', e));
     const altGroup = group && proxies[group] ? altsGroup(proxies, group) : '';
     nodeState = {
         key: nodeKey,
