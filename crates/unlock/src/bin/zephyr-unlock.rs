@@ -1,0 +1,367 @@
+//! Command-line runner, for testing the checks outside the app and for the
+//! scheduled drift check.
+//!
+//! ```text
+//! zephyr-unlock [--proxy URL] [--only id,id] [--json] [--list]
+//! zephyr-unlock drift [--proxy URL] [--only id,id] [--json] [--skip-lists] [--skip-rules]
+//!                     [--report-json FILE] [--report-md FILE] [--regions-out FILE]
+//! ```
+//!
+//! `drift` prints the Markdown report (or the JSON with `--json`). Finding
+//! drift never changes the exit status; read `drift` in the JSON to decide.
+//! Exit 2: bad arguments (an unknown `--only` id, also with `--list`, a
+//! missing value, an invalid `--proxy` or environment proxy). Exit 1: the HTTP client could not be built, or an output file
+//! could not be written or a stale `--regions-out` removed.
+//! `--regions-out` holds a file only when this run proposes a patch.
+//! The proxy is `--proxy`, else `HTTPS_PROXY` / `ALL_PROXY`; `NO_PROXY` is
+//! not honoured.
+
+use std::time::Duration;
+
+use zephyr_unlock::{drift, rules, run, Probe, Verdict};
+
+const USAGE: &str = "usage: zephyr-unlock [--proxy URL] [--only id,id] [--json] [--list]\n       zephyr-unlock drift [--proxy URL] [--only id,id] [--json] [--skip-lists] [--skip-rules] [--report-json FILE] [--report-md FILE] [--regions-out FILE]";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
+    std::process::exit(2);
+}
+
+#[derive(Default)]
+struct Args {
+    drift: bool,
+    proxy: Option<String>,
+    only: Vec<String>,
+    json: bool,
+    list: bool,
+    skip_lists: bool,
+    skip_rules: bool,
+    report_json: Option<String>,
+    report_md: Option<String>,
+    regions_out: Option<String>,
+}
+
+/// The value after a flag; another flag in its place is a missing value.
+fn val(args: &mut impl Iterator<Item = String>) -> String {
+    match args.next() {
+        Some(v) if !v.starts_with("--") => v,
+        _ => usage(),
+    }
+}
+
+/// Every `--only` id must name something the command runs.
+fn check_only(only: &[String], known: &[&str], what: &str) {
+    let unknown: Vec<&str> = only
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !known.contains(id))
+        .collect();
+    if !unknown.is_empty() {
+        eprintln!(
+            "unknown {what} for --only: {} (known: {})",
+            unknown.join(", "),
+            known.join(", ")
+        );
+        std::process::exit(2);
+    }
+}
+
+fn parse() -> Args {
+    let mut a = Args::default();
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("drift") {
+        a.drift = true;
+        args.next();
+    }
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--proxy" => a.proxy = Some(val(&mut args)),
+            "--only" => {
+                a.only = val(&mut args)
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if a.only.is_empty() {
+                    usage();
+                }
+            }
+            "--json" => a.json = true,
+            "--list" if !a.drift => a.list = true,
+            "--skip-lists" if a.drift => a.skip_lists = true,
+            "--skip-rules" if a.drift => a.skip_rules = true,
+            "--report-json" if a.drift => a.report_json = Some(val(&mut args)),
+            "--report-md" if a.drift => a.report_md = Some(val(&mut args)),
+            "--regions-out" if a.drift => a.regions_out = Some(val(&mut args)),
+            _ => usage(),
+        }
+    }
+    a
+}
+
+/// The HTTPS proxy the environment names (`HTTPS_PROXY`, then `ALL_PROXY`,
+/// either case), if any.
+fn env_proxy() -> Option<String> {
+    ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+}
+
+fn write(path: &str, text: &str) {
+    if let Err(e) = std::fs::write(path, text) {
+        eprintln!("write {path}: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn main() {
+    let a = parse();
+    if a.list {
+        // `--only` with `--list` is still checked: an unknown id is a bad
+        // argument whatever else was asked.
+        let catalog = zephyr_unlock::catalog();
+        let ids: Vec<&str> = catalog.iter().map(|s| s.id).collect();
+        check_only(&a.only, &ids, "check");
+        for s in zephyr_unlock::catalog() {
+            println!("{:16} {}", s.id, s.name);
+        }
+        return;
+    }
+    if let Some(p) = overlapping_output(&a) {
+        // One file named twice would be written over (or removed as a stale
+        // patch) by the other output.
+        eprintln!("{p} is named by more than one of --report-json, --report-md, --regions-out");
+        std::process::exit(2);
+    }
+    if a.drift {
+        let ids: Vec<&str> = rules::RULES.iter().map(|r| r.id).collect();
+        check_only(&a.only, &ids, "rule");
+    } else {
+        let catalog = zephyr_unlock::catalog();
+        let ids: Vec<&str> = catalog.iter().map(|s| s.id).collect();
+        check_only(&a.only, &ids, "check");
+    }
+    // The proxy: --proxy, or else the one the environment names for HTTPS
+    // (every check is HTTPS, so HTTP_PROXY alone leaves the run direct).
+    // It is applied to every request: NO_PROXY is not honoured, since a name
+    // it exempts would be connected to directly through the system resolver,
+    // which the public-address filter does not cover.
+    let (raw_proxy, from) = match a.proxy.clone() {
+        Some(p) => (Some(p), "--proxy"),
+        None => (env_proxy(), "proxy in the environment"),
+    };
+    let route = match raw_proxy
+        .as_deref()
+        .map(|p| {
+            if p.contains("://") {
+                reqwest::Proxy::all(p)
+            } else {
+                reqwest::Proxy::all(format!("http://{p}"))
+            }
+        })
+        .transpose()
+    {
+        Ok(route) => route,
+        Err(e) => {
+            eprintln!("bad {from}: {e}");
+            std::process::exit(2);
+        }
+    };
+    // One thread is enough: the checks are I/O and run as concurrent futures.
+    // Files are written after the runtime has finished, never from it.
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+    // Run directly, the client connects only to public addresses, whatever
+    // a name resolves to. Through a proxy, every request goes to the proxy,
+    // which resolves names on its side.
+    let probe = match Probe::new(|| match &route {
+        Some(p) => reqwest::Client::builder().no_proxy().proxy(p.clone()),
+        None => reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(zephyr_unlock::PublicDns),
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("client: {e}");
+            std::process::exit(1);
+        }
+    };
+    if a.drift {
+        let opts = drift::Options {
+            skip_lists: a.skip_lists,
+            skip_rules: a.skip_rules,
+            only: a.only,
+        };
+        let report = runtime.block_on(drift::run(&probe, &opts));
+        let json = serde_json::to_string_pretty(&report).unwrap_or_default();
+        let md = report.markdown();
+        if let Some(p) = &a.report_json {
+            write(p, &json);
+        }
+        if let Some(p) = &a.report_md {
+            write(p, &md);
+        }
+        if let Some(p) = &a.regions_out {
+            match drift::regions_patch(&report.lists, &report.generated_at) {
+                Some(patched) => write(p, &patched),
+                // No proposal this run: a patch left at the path by an
+                // earlier run must not pass for this one's.
+                None => match std::fs::remove_file(p) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        eprintln!("remove stale {p}: {e}");
+                        std::process::exit(1);
+                    }
+                },
+            }
+        }
+        println!("{}", if a.json { json } else { md });
+        return;
+    }
+    let results = runtime.block_on(run(&probe, &a.only, Duration::from_secs(45)));
+    if a.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&results).unwrap_or_default()
+        );
+        return;
+    }
+    for r in &results {
+        let v = match r.verdict {
+            Verdict::Available => "available",
+            Verdict::Restricted => "restricted",
+            Verdict::Partial => "partial",
+            Verdict::Undetermined => "undetermined",
+        };
+        println!(
+            "{:22} {:12} {:4} {:16} {}{}",
+            r.name,
+            v,
+            r.region.as_deref().unwrap_or("-"),
+            format!("{:?}", r.basis),
+            r.reason.as_deref().unwrap_or(""),
+            if r.rule_stale {
+                format!(" [rule older than {} days]", rules::STALE_AFTER_DAYS)
+            } else {
+                String::new()
+            }
+        );
+    }
+}
+
+/// An output path named by more than one drift output flag.
+fn overlapping_output(a: &Args) -> Option<String> {
+    let named: Vec<&String> = [&a.report_json, &a.report_md, &a.regions_out]
+        .into_iter()
+        .flatten()
+        .collect();
+    named.iter().enumerate().find_map(|(i, p)| {
+        named
+            .iter()
+            .skip(i + 1)
+            .any(|q| same_file(p, q))
+            .then(|| (*p).clone())
+    })
+}
+
+/// The path as the filesystem resolves it: the file itself when it exists,
+/// else its existing parent directory joined with its name, so `sub/..`
+/// and symbolic links name what they lead to. A symbolic link whose target
+/// does not exist yet names that target, which the write would create.
+fn resolved(p: &str) -> std::path::PathBuf {
+    let mut hop = std::path::PathBuf::from(p);
+    // Follow dangling links by hand (canonicalize fails on them); a bounded
+    // number of hops, like the system's own limit on link chains.
+    for _ in 0..40 {
+        if std::fs::canonicalize(&hop).is_ok() {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&hop) else {
+            break;
+        };
+        hop = match hop.parent() {
+            Some(dir) if target.is_relative() => dir.join(target),
+            _ => target,
+        };
+    }
+    let path = hop.as_path();
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let parent = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    match (std::fs::canonicalize(parent), path.file_name()) {
+        (Ok(dir), Some(name)) => dir.join(name),
+        _ => std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+    }
+}
+
+/// Two output paths that write the same file: the same resolved path, the
+/// same name up to case in the same directory (one file on a case-
+/// insensitive file system, and too close to tell apart anywhere), or (for
+/// files that exist) the same file under two names, such as a hard link.
+fn same_file(a: &str, b: &str) -> bool {
+    let (x, y) = (resolved(a), resolved(b));
+    if x == y {
+        return true;
+    }
+    let folded = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    if x.parent() == y.parent() && folded(&x).is_some() && folded(&x) == folded(&y) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::same_file;
+
+    #[test]
+    fn output_paths_are_compared_as_files() {
+        let dir = std::env::temp_dir().join(format!("zephyr-unlock-paths-{}", std::process::id()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let report = dir.join("report.json");
+        let detour = sub.join("..").join("report.json");
+        // Neither exists yet: `sub/..` still names the same file.
+        assert!(same_file(&s(&report), &s(&detour)));
+        assert!(!same_file(&s(&report), &s(&dir.join("report.md"))));
+        // Names that differ only in case are one file on Windows and macOS.
+        assert!(same_file(&s(&report), &s(&dir.join("Report.JSON"))));
+        std::fs::write(&report, "{}").unwrap();
+        assert!(same_file(&s(&report), &s(&detour)));
+        #[cfg(unix)]
+        {
+            let link = dir.join("hard.json");
+            std::fs::hard_link(&report, &link).unwrap();
+            assert!(same_file(&s(&report), &s(&link)));
+            // A dangling link names its (missing) target.
+            let dangling = dir.join("b.md");
+            std::os::unix::fs::symlink("a.json", &dangling).unwrap();
+            assert!(same_file(&s(&dir.join("a.json")), &s(&dangling)));
+            assert!(!same_file(&s(&report), &s(&dangling)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
