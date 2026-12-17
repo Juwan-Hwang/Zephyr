@@ -634,6 +634,11 @@ async function pollNode(instance) {
         && (nodeState.nodeId || nodeId)) {
         invalidateExitIpNode(leafName);
         forgetExitIp();
+        // The unlock results are kept only while they were saved under the
+        // adapter this record names (a record without an id names none); a
+        // queued check keeps its place.
+        void import('./unlock/runner.js').then((m) => m.reconcileUnlockResults({ [leafName]: leaf }))
+            .catch((e) => logger.debug('unlock reset failed', e));
     }
     const altGroup = group && proxies[group] ? altsGroup(proxies, group) : '';
     nodeState = {
