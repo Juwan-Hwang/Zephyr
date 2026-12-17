@@ -299,6 +299,18 @@ html.is-mac .dz-mode-seg button {
   background-color: color-mix(in srgb, var(--zephyr-color-danger) 88%, #000);
 }
 
+/* Keep tall confirmation/prompt modals scrollable at minimum height and high UI scale. */
+#modal-bg {
+  overflow-y: auto;
+  padding: 1rem;
+  align-items: safe center;
+}
+#modal-container {
+  max-height: 100%;
+  max-width: 100%;
+  overflow-y: auto;
+  margin-block: auto;
+}
 /* Destructive confirms spell out what goes away (and what stays), so they get a wider card. */
 #modal-container.is-danger {
   width: min(540px, calc(100vw - 2rem));
@@ -617,6 +629,9 @@ input[type=number] {
 input:checked + .switch-slider {
     background-color: var(--color-accent);
 }
+.ios-switch input:indeterminate + .switch-slider {
+    background-color: color-mix(in srgb, var(--zephyr-color-warning) 72%, #000);
+}
 /* The real checkbox is 0x0, so draw the keyboard focus ring on the visible track. */
 .ios-switch input:focus-visible + .switch-slider {
     outline: 2px solid var(--color-accent, #0A84FF);
@@ -637,6 +652,9 @@ input:checked + .switch-slider {
 input:checked + .switch-slider:before {
     transform: translateX(calc(var(--rtl-sign, 1) * 16px));
 }
+.ios-switch input:indeterminate + .switch-slider:before {
+    transform: translateX(calc(var(--rtl-sign, 1) * 8px));
+}
 
 /* Large size: 48x28 */
 .ios-switch.switch-lg {
@@ -652,6 +670,9 @@ input:checked + .switch-slider:before {
 .ios-switch.switch-lg input:checked + .switch-slider:before {
     transform: translateX(calc(var(--rtl-sign, 1) * 20px));
 }
+.ios-switch.switch-lg input:indeterminate + .switch-slider:before {
+    transform: translateX(calc(var(--rtl-sign, 1) * 10px));
+}
 
 /* Small size: 32x18 */
 .ios-switch.switch-sm {
@@ -666,6 +687,9 @@ input:checked + .switch-slider:before {
 }
 .ios-switch.switch-sm input:checked + .switch-slider:before {
     transform: translateX(calc(var(--rtl-sign, 1) * 14px));
+}
+.ios-switch.switch-sm input:indeterminate + .switch-slider:before {
+    transform: translateX(calc(var(--rtl-sign, 1) * 7px));
 }
 
 /* UI Scale — applied on body to avoid conflicting with #app-main-container transitions.
