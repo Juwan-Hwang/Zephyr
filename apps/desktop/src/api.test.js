@@ -1085,6 +1085,26 @@ describe('switchProxy', () => {
         } finally { vi.unstubAllGlobals(); }
     });
 
+    it('calls the unlock commands by their names and argument keys', async () => {
+        const invokeSpy = vi.fn(async () => []);
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke: invokeSpy, transformCallback: vi.fn() });
+        vi.resetModules();
+        const api = await import('./api.js');
+        try {
+            await api.unlockCheck(51000, 'node-a', 17, ['chatgpt'], 4);
+            expect(invokeSpy).toHaveBeenCalledWith('unlock_check', { port: 51000, leaf: 'node-a', generation: 17, only: ['chatgpt'], unlockGeneration: 4 });
+            await api.unlockCheck(51000, 'node-a', 17);
+            expect(invokeSpy).toHaveBeenCalledWith('unlock_check', { port: 51000, leaf: 'node-a', generation: 17, only: null, unlockGeneration: null });
+            await api.unlockCheckGeneration();
+            expect(invokeSpy.mock.calls.some((c) => /** @type {unknown[]} */ (c)[0] === 'unlock_check_generation')).toBe(true);
+            await api.cancelUnlockChecks();
+            expect(invokeSpy.mock.calls.some((c) => /** @type {unknown[]} */ (c)[0] === 'unlock_check_cancel')).toBe(true);
+            // Nothing running is not an error.
+            invokeSpy.mockRejectedValueOnce(new Error('none'));
+            await expect(api.cancelUnlockChecks()).resolves.toBeUndefined();
+        } finally { vi.unstubAllGlobals(); }
+    });
+
     it('an older accepted switch stays outdated after many refused switches of the group', async () => {
         vi.resetModules();
         const api = await import('./api.js');

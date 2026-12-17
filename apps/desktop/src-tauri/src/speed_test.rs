@@ -1925,6 +1925,102 @@ async fn lookup_cancelled_wait(gen: u64) {
     }
 }
 
+/// Bumped by [`unlock_check_cancel`]: the unlock checks in flight stop.
+/// Separate from [`LOOKUP_GEN`], so stopping an unlock run never cancels an
+/// exit-address lookup; an unlock run still stops on every lookup cancel
+/// (core restart, reload, selection change).
+static UNLOCK_GEN: AtomicU64 = AtomicU64::new(0);
+static UNLOCK_CANCELLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Stop the unlock checks running now (the user pressed Stop).
+#[tauri::command]
+pub fn unlock_check_cancel() {
+    UNLOCK_GEN.fetch_add(1, Ordering::SeqCst);
+    UNLOCK_CANCELLED.notify_waiters();
+}
+
+/// The current unlock-cancel generation: a run reads it once when it starts
+/// and passes it to every `unlock_check`, so a Stop pressed before a check
+/// reaches the backend still stops it.
+#[tauri::command]
+pub fn unlock_check_generation() -> u64 {
+    UNLOCK_GEN.load(Ordering::SeqCst)
+}
+
+/// Resolves once the unlock checks started at `gen` were stopped.
+async fn unlock_cancelled_wait(gen: u64) {
+    loop {
+        let notified = UNLOCK_CANCELLED.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if UNLOCK_GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// AI and streaming availability through the speed-test listener on `port`,
+/// with `leaf` selected. Same guards as `lookup_exit_ip`: only the pinned
+/// listener, the selection confirmed before and after, cancelled with the
+/// lookups (and by [`unlock_check_cancel`]). Each check reads the service's
+/// own verdict; see `zephyr-unlock`.
+#[tauri::command]
+pub async fn unlock_check(
+    app: tauri::AppHandle,
+    port: u16,
+    leaf: String,
+    generation: u64,
+    only: Option<Vec<String>>,
+    unlock_generation: Option<u64>,
+) -> Result<Vec<zephyr_unlock::CheckResult>, String> {
+    if port == 0 {
+        return Err("no proxy port".to_owned());
+    }
+    let gen = LOOKUP_GEN.load(Ordering::SeqCst);
+    // The run's own generation when it gave one: a Stop since the run
+    // started cancels this check even though it arrived after the Stop.
+    let unlock_gen = unlock_generation.unwrap_or_else(|| UNLOCK_GEN.load(Ordering::SeqCst));
+    if UNLOCK_GEN.load(Ordering::SeqCst) != unlock_gen {
+        return Err("cancelled".to_owned());
+    }
+    if speed_test_ready_generation()? != generation {
+        return Err("the diagnostic selection generation changed".to_owned());
+    }
+    let listener = running_listener(&app)
+        .filter(|l| l.port == port)
+        .ok_or("the speed-test listener changed")?;
+    let proxy = listener_proxy(&listener)?;
+    // Stop reaches every step, the controller confirmations included: a slow
+    // controller must not keep the diagnostic group after Stop.
+    unlock_step(gen, unlock_gen, confirm_selected_leaf(&app, &leaf, gen)).await??;
+    let probe = zephyr_unlock::Probe::new(|| reqwest::Client::builder().proxy(proxy.clone()))?;
+    let ids = only.unwrap_or_default();
+    let results = unlock_step(
+        gen,
+        unlock_gen,
+        zephyr_unlock::run(&probe, &ids, Duration::from_secs(45)),
+    )
+    .await?;
+    // A selection that moved during the run makes every result suspect.
+    unlock_step(gen, unlock_gen, confirm_selected_leaf(&app, &leaf, gen)).await??;
+    Ok(results)
+}
+
+/// `step`, unless the lookups or the unlock checks are cancelled first.
+async fn unlock_step<T>(
+    gen: u64,
+    unlock_gen: u64,
+    step: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        () = lookup_cancelled_wait(gen) => Err("cancelled".to_owned()),
+        () = unlock_cancelled_wait(unlock_gen) => Err("cancelled".to_owned()),
+        r = step => Ok(r),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
