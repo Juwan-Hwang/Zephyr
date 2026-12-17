@@ -1,0 +1,94 @@
+[
+  {
+    "id": "openai_api",
+    "name": "OpenAI API",
+    "category": "ai",
+    "surface": "api",
+    "verdict": "available",
+    "basis": "service_response",
+    "region": "JP",
+    "reason": null,
+    "note": null,
+    "note_key": null,
+    "evidence": [
+      { "request": "GET api.openai.com/cdn-cgi/trace", "observed": "ip=2001:db8:1::1 loc=JP warp=off" },
+      { "request": "GET api.openai.com/v1/models", "observed": "401 {\"error\":{\"type\":\"invalid_request_error\"}}" }
+    ],
+    "elapsed_ms": 812,
+    "verification": "verified",
+    "verified_at": "2026-12-15",
+    "rule_stale": false
+  },
+  {
+    "id": "claude",
+    "name": "Claude",
+    "category": "ai",
+    "surface": "web",
+    "verdict": "restricted",
+    "basis": "service_response",
+    "region": "HK",
+    "reason": "app-unavailable-in-region",
+    "note": null,
+    "note_key": null,
+    "evidence": [
+      { "request": "GET claude.ai/", "observed": "302 location=https://claude.ai/app-unavailable-in-region cf-mitigated=-" }
+    ],
+    "elapsed_ms": 640,
+    "verification": "verified",
+    "verified_at": "2026-12-15",
+    "rule_stale": false
+  },
+  {
+    "id": "netflix",
+    "name": "Netflix",
+    "category": "streaming",
+    "surface": "stream",
+    "verdict": "partial",
+    "basis": "service_response",
+    "region": "US",
+    "reason": "originals_only",
+    "note": null,
+    "note_key": null,
+    "evidence": [],
+    "elapsed_ms": 2310,
+    "verification": "verified",
+    "verified_at": "2026-12-15",
+    "rule_stale": false
+  },
+  {
+    "id": "codex",
+    "name": "Codex CLI",
+    "category": "ai",
+    "surface": "cli",
+    "verdict": "available",
+    "basis": "inferred",
+    "region": "JP",
+    "reason": null,
+    "note": "Uses the OpenAI API's network verdict; the account's region is decided separately.",
+    "note_key": "codex_inherits_api",
+    "evidence": [],
+    "elapsed_ms": 790,
+    "verification": "verified",
+    "verified_at": "2026-12-15",
+    "rule_stale": true
+  },
+  {
+    "id": "gemini",
+    "name": "Gemini",
+    "category": "ai",
+    "surface": "web",
+    "verdict": "undetermined",
+    "basis": "none",
+    "region": null,
+    "reason": "google_sorry",
+    "note": null,
+    "note_key": null,
+    "evidence": [
+      { "request": "GET gemini.google.com/app", "observed": "302 → google.com/sorry" }
+    ],
+    "elapsed_ms": 1500,
+    "verification": "list_only",
+    "verified_at": "2026-12-15",
+    "rule_stale": false
+  }
+]
