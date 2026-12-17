@@ -1,0 +1,338 @@
+# ============================================================
+# Unlock rule drift
+# Daily read-only check that the answers the unlock checks rely on
+# (crates/unlock) are still what the services send: the official
+# supported-region lists and each rule's response fingerprints.
+# When something changed it opens, or updates, one tracking report labelled
+# `unlock-drift`; it is closed once a run reads every item it reports clean
+# again. Only runs of the default branch touch that report. See crates/unlock/DRIFT.md. GitHub-hosted runners exit from the US:
+# only the refusals recorded from the US (BBC iPlayer, Bilibili, Viu) are
+# replayed; access failures are reported as inconclusive, not drift.
+# Actions are pinned to the same commit SHAs as ci.yml.
+# ============================================================
+
+name: Unlock rule drift
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # daily, 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unlock-drift
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  drift:
+    name: Check unlock rules for drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          # Keep in sync with rust-toolchain.toml.
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: . -> target
+          shared-key: unlock-drift
+
+      - name: Build the unlock CLI
+        run: cargo build -p zephyr-unlock --locked --release
+
+      - name: Run the drift check
+        run: |
+          mkdir -p drift
+          ./target/release/zephyr-unlock drift \
+            --report-json drift/report.json \
+            --report-md drift/report.md \
+            --regions-out drift/regions.json > /dev/null
+          cat drift/report.md >> "$GITHUB_STEP_SUMMARY"
+          echo "drift=$(jq -r '.drift' drift/report.json)" >> "$GITHUB_OUTPUT"
+          # A clean report only clears an open tracking report when the run actually
+          # read something: at least one list and one rule not inconclusive.
+          echo "conclusive=$(jq -r '([.lists[] | select(.status != "inconclusive")] | length) > 0 and ([.rules[] | select(.status != "inconclusive")] | length) > 0' drift/report.json)" >> "$GITHUB_OUTPUT"
+        id: check
+
+      - name: Upload the report and the proposed list patch
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # One artifact per attempt: a re-run never collides with, or is
+          # mistaken for, an earlier attempt's files.
+          name: unlock-drift-${{ github.run_id }}-${{ github.run_attempt }}
+          path: drift/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Items still to clear
+        id: pending
+        # Only a run of the default branch's current catalogue touches the
+        # tracking report: an older revision may lack a rule it tracks.
+        if: ${{ !cancelled() && steps.check.outcome == 'success' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Unlock rules may be out of date
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_SHA: ${{ github.sha }}
+          DRIFT: ${{ steps.check.outputs.drift }}
+          CONCLUSIVE: ${{ steps.check.outputs.conclusive }}
+        run: |
+          set -euo pipefail
+          # A re-run keeps its original commit: only a run of the branch's
+          # current tip may change the report (an older catalogue may lack an
+          # item the report tracks, and would read it as removed).
+          tip=$(gh api "repos/$GH_REPO/commits/$DEFAULT_BRANCH" --jq '.sha')
+          if [ "$tip" != "$RUN_SHA" ]; then
+            echo "::notice::run of $RUN_SHA, branch tip is $tip: the tracking report is left as it is"
+            echo "tip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The workflow's own report: the label, its title and the hidden
+          # marker recording what it reported. An item stays recorded until a
+          # run reads it clean: a list unchanged, a rule ok and not overdue.
+          # An item missing from this run's report (a list or rule renamed or
+          # removed) was not read, so it is not clear: it stays tracked until
+          # a maintainer confirms it and drops it from the marker.
+          # Every open labelled report is searched (paged), not only the
+          # newest ones, so an older report is found instead of duplicated.
+          number=$(gh api --paginate "repos/$GH_REPO/issues?labels=unlock-drift&state=open&per_page=100" \
+            --jq '.[] | select((.pull_request | not) and .title == env.TITLE and ((.body // "") | contains("<!-- unlock-drift-items:"))) | .number' \
+            | sort -n | head -n 1)
+          # The marker is read only from the body's last line, where this
+          # workflow writes it: text from a service quoted higher up in the
+          # report can never stand in for it.
+          marker_of() { printf '%s\n' "$1" | tr -d '\r' | sed '/^[[:space:]]*$/d' | tail -n 1 | sed -n 's/^<!-- unlock-drift-items: \(.*\) -->$/\1/p'; }
+          # Whether the last line is a well-formed marker (its item set may be
+          # empty): a note added below it, or a broken marker, is not an
+          # empty set, and the report is then left for a maintainer.
+          has_marker() { printf '%s\n' "$1" | tr -d '\r' | sed '/^[[:space:]]*$/d' | tail -n 1 | grep -q '^<!-- unlock-drift-items: .* -->$'; }
+          recorded=""
+          body=""
+          if [ -n "$number" ]; then
+            body=$(gh issue view "$number" --json body --jq '.body')
+            if ! has_marker "$body"; then
+              echo "::warning::report #$number has no marker on its last line; left as it is until it is restored"
+              echo "tip=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            recorded=$(marker_of "$body")
+          fi
+          current=$(jq -r '[(.lists[] | select(.status != "unchanged" and .status != "inconclusive") | "list:" + .list), (.rules[] | select(.status == "stale" or .overdue) | "rule:" + .id)] | join(" ")' drift/report.json)
+          pending=""
+          for item in $recorded; do
+            id=${item#*:}
+            case "$item" in
+              list:*) clear=$(jq --arg id "$id" '[.lists[] | select(.list == $id)] | length > 0 and .[0].status == "unchanged"' drift/report.json) ;;
+              # Every allowed-side fingerprint read ok: one only skipped this
+              # run (the service gave the other side's answer) is not read clean.
+              rule:*) clear=$(jq --arg id "$id" '[.rules[] | select(.id == $id)] | length > 0 and (.[0].status == "ok" and (.[0].overdue | not) and all(.[0].fingerprints[]; .status == "ok" or (.side == "refused" and .status == "skipped")))' drift/report.json) ;;
+              *) clear=false ;;
+            esac
+            [ "$clear" = true ] || pending="$pending $item"
+          done
+          items=$( (printf '%s\n' $current $pending) | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ *$//')
+          # A pending item no longer in the catalogue (renamed or removed)
+          # needs its note in the report, even when nothing else changed:
+          # the report is rewritten until it says so.
+          orphan_note=false
+          for item in $pending; do
+            case "$item" in
+              list:*) known=$(jq --arg id "${item#*:}" '[.lists[] | select(.list == $id)] | length > 0' drift/report.json) ;;
+              rule:*) known=$(jq --arg id "${item#*:}" '[.rules[] | select(.id == $id)] | length > 0' drift/report.json) ;;
+              *) known=false ;;
+            esac
+            if [ "$known" != true ] && ! printf '%s' "$body" | grep -qF -- "\`$item\` (no longer in the catalogue"; then
+              orphan_note=true
+            fi
+          done
+          # Rewrite the report when there is drift, or when items cleared but
+          # the report cannot close yet (another item is still unread): the
+          # marker must not keep what was already read clean.
+          closing=false
+          if [ "$DRIFT" = false ] && [ "$CONCLUSIVE" = true ] && [ -z "$(echo $pending)" ]; then closing=true; fi
+          update=false
+          if [ "$DRIFT" = true ]; then update=true
+          elif [ -n "$number" ] && [ "$closing" = false ] && [ "$items" != "$recorded" ]; then update=true
+          elif [ -n "$number" ] && [ "$orphan_note" = true ]; then update=true
+          fi
+          {
+            echo "tip=true"
+            echo "update=$update"
+            echo "number=$number"
+            echo "recorded=$recorded"
+            echo "pending=$(echo $pending)"
+            echo "items=$items"
+            # The whole body this decision was made from: a write is skipped
+            # when the report changed in any way since (a maintainer's note
+            # above the marker included), not only when its marker did.
+            echo "body_sha=$(printf '%s' "$body" | sha256sum | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Open or update the drift report
+        if: ${{ !cancelled() && steps.pending.outcome == 'success' && steps.pending.outputs.tip == 'true' && steps.pending.outputs.update == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ARTIFACT: unlock-drift-${{ github.run_id }}-${{ github.run_attempt }}
+          UPLOADED: ${{ steps.upload.outcome == 'success' && steps.upload.outputs.artifact-id != '' }}
+          BODY_SHA: ${{ steps.pending.outputs.body_sha }}
+          NUMBER: ${{ steps.pending.outputs.number }}
+          RECORDED: ${{ steps.pending.outputs.recorded }}
+          ITEMS: ${{ steps.pending.outputs.items }}
+          PENDING: ${{ steps.pending.outputs.pending }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_SHA: ${{ github.sha }}
+          TITLE: Unlock rules may be out of date
+        run: |
+          set -euo pipefail
+          # The branch may have moved since the pending step: only a run of
+          # the current tip writes the report.
+          tip=$(gh api "repos/$GH_REPO/commits/$DEFAULT_BRANCH" --jq '.sha')
+          if [ "$tip" != "$RUN_SHA" ]; then
+            echo "::notice::branch tip moved to $tip during the run: the tracking report is left as it is"
+            exit 0
+          fi
+          marker_of() { printf '%s\n' "$1" | tr -d '\r' | sed '/^[[:space:]]*$/d' | tail -n 1 | sed -n 's/^<!-- unlock-drift-items: \(.*\) -->$/\1/p'; }
+          # Whether the last line is a well-formed marker (its item set may be
+          # empty): a note added below it, or a broken marker, is not an
+          # empty set, and the report is then left for a maintainer.
+          has_marker() { printf '%s\n' "$1" | tr -d '\r' | sed '/^[[:space:]]*$/d' | tail -n 1 | grep -q '^<!-- unlock-drift-items: .* -->$'; }
+          # The report is written only if it is still open, still the
+          # workflow's, and exactly the body the pending step decided from
+          # (any edit since, a note or a marker change, leaves it alone), and
+          # only while this run is still the branch tip, checked again right
+          # before the write to keep the window as short as the API allows.
+          unchanged_since_read() {
+            local state body
+            state=$(gh issue view "$NUMBER" --json state --jq '.state')
+            body=$(gh issue view "$NUMBER" --json body --jq '.body')
+            [ "$state" = OPEN ] || return 1
+            has_marker "$body" || return 1
+            [ "$(marker_of "$body")" = "$RECORDED" ] || return 1
+            [ "$(printf '%s' "$body" | sha256sum | cut -d' ' -f1)" = "$BODY_SHA" ] || return 1
+            [ "$(gh api "repos/$GH_REPO/commits/$DEFAULT_BRANCH" --jq '.sha')" = "$RUN_SHA" ] || return 1
+          }
+          label=unlock-drift
+          gh label create "$label" --color D93F0B \
+            --description "Unlock check rules may be out of date" 2>/dev/null || true
+          {
+            cat drift/report.md
+            if [ -n "$PENDING" ]; then
+              # Items an earlier run reported that this run could not read
+              # clean: they stay visible until they clear, with their last
+              # finding in this report's edit history.
+              echo
+              echo "### Still tracked from earlier runs"
+              echo
+              echo "Not read clean in this run, so the earlier finding stands (see this report's edit history):"
+              echo
+              for item in $PENDING; do
+                case "$item" in
+                  list:*) known=$(jq --arg id "${item#*:}" '[.lists[] | select(.list == $id)] | length > 0' drift/report.json) ;;
+                  rule:*) known=$(jq --arg id "${item#*:}" '[.rules[] | select(.id == $id)] | length > 0' drift/report.json) ;;
+                  *) known=false ;;
+                esac
+                if [ "$known" = true ]; then echo "- \`$item\`"
+                else echo "- \`$item\` (no longer in the catalogue: confirm, then remove it from the marker below)"; fi
+              done
+            fi
+            echo
+            echo "---"
+            if [ "$UPLOADED" = true ]; then
+              echo "Run: $RUN_URL. The report JSON and any proposed \`data/regions.json\` are in the run's artifact \`$ARTIFACT\`; review a list change against the official page before applying it."
+            else
+              # The report never names evidence that was not published.
+              echo "Run: $RUN_URL. Uploading this run's evidence failed, so it has no artifact: re-run the workflow to collect the report JSON and any proposed \`data/regions.json\`."
+            fi
+            echo
+            echo "<!-- unlock-drift-items: $ITEMS -->"
+          } > drift/issue.md
+          if [ -n "$NUMBER" ]; then
+            # The report read in the previous step, only if it is still open
+            # with the same marker: otherwise the pending state is not its own.
+            if ! unchanged_since_read; then
+              echo "::warning::report #$NUMBER changed during the run; left as it is"
+              exit 0
+            fi
+            # One report, kept current: the body is replaced, no daily comments.
+            gh issue edit "$NUMBER" --body-file drift/issue.md
+          else
+            gh issue create --title "$TITLE" --label "$label" --body-file drift/issue.md
+          fi
+
+      - name: Close the drift report after a clean run
+        # Closed only when every item the report recorded was read clean again.
+        if: ${{ !cancelled() && steps.pending.outcome == 'success' && steps.pending.outputs.tip == 'true' && steps.pending.outputs.number != '' && steps.check.outputs.drift == 'false' && steps.check.outputs.conclusive == 'true' && steps.pending.outputs.pending == '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NUMBER: ${{ steps.pending.outputs.number }}
+          RECORDED: ${{ steps.pending.outputs.recorded }}
+          BODY_SHA: ${{ steps.pending.outputs.body_sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Closed only by a run of the branch's current tip, checked at the
+          # write: a newer catalogue may track what this one does not.
+          tip=$(gh api "repos/$GH_REPO/commits/$DEFAULT_BRANCH" --jq '.sha')
+          if [ "$tip" != "$RUN_SHA" ]; then
+            echo "::notice::branch tip moved to $tip during the run: the tracking report is left as it is"
+            exit 0
+          fi
+          marker_of() { printf '%s\n' "$1" | tr -d '\r' | sed '/^[[:space:]]*$/d' | tail -n 1 | sed -n 's/^<!-- unlock-drift-items: \(.*\) -->$/\1/p'; }
+          # Whether the last line is a well-formed marker (its item set may be
+          # empty): a note added below it, or a broken marker, is not an
+          # empty set, and the report is then left for a maintainer.
+          has_marker() { printf '%s\n' "$1" | tr -d '\r' | sed '/^[[:space:]]*$/d' | tail -n 1 | grep -q '^<!-- unlock-drift-items: .* -->$'; }
+          # The report is written only if it is still open, still the
+          # workflow's, and exactly the body the pending step decided from
+          # (any edit since, a note or a marker change, leaves it alone), and
+          # only while this run is still the branch tip, checked again right
+          # before the write to keep the window as short as the API allows.
+          unchanged_since_read() {
+            local state body
+            state=$(gh issue view "$NUMBER" --json state --jq '.state')
+            body=$(gh issue view "$NUMBER" --json body --jq '.body')
+            [ "$state" = OPEN ] || return 1
+            has_marker "$body" || return 1
+            [ "$(marker_of "$body")" = "$RECORDED" ] || return 1
+            [ "$(printf '%s' "$body" | sha256sum | cut -d' ' -f1)" = "$BODY_SHA" ] || return 1
+            [ "$(gh api "repos/$GH_REPO/commits/$DEFAULT_BRANCH" --jq '.sha')" = "$RUN_SHA" ] || return 1
+          }
+          if ! unchanged_since_read; then
+            echo "::warning::report #$NUMBER changed during the run; left as it is"
+            exit 0
+          fi
+          {
+            cat drift/report.md
+            echo
+            echo "---"
+            echo "No drift in $RUN_URL."
+            echo
+            # An empty marker keeps the report the workflow's own: reopened
+            # by hand, it is found and updated instead of duplicated.
+            echo "<!-- unlock-drift-items:  -->"
+          } > drift/issue.md
+          # Body and state in one request: a failure leaves the report open
+          # with its marker, never open without it.
+          jq -n --rawfile body drift/issue.md '{body: $body, state: "closed", state_reason: "completed"}' \
+            | gh api -X PATCH "repos/$GH_REPO/issues/$NUMBER" --input - > /dev/null
