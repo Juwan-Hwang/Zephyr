@@ -1041,6 +1041,7 @@ pub async fn speed_test_select_node(
     name: String,
     generation: u64,
     run: Option<String>,
+    unlock_generation: Option<u64>,
 ) -> Result<(), String> {
     validate_run_id(run.as_deref())?;
     if name.is_empty() || matches!(name.as_str(), "DIRECT" | "REJECT" | "PASS" | "COMPATIBLE") {
@@ -1048,13 +1049,30 @@ pub async fn speed_test_select_node(
     }
     tokio::task::spawn_blocking(move || {
         use tauri::Manager as _;
-        let _config = crate::prism::pipeline::RUN_CONFIG_LOCK
-            .lock()
-            .map_err(|error| format!("Run config lock poisoned: {error}"))?;
+        // An unlock run's selection also stops for its Stop: one pressed while
+        // this waits for the config lock ends the wait and never sends the PUT.
         let cancelled = || {
             diagnostics_in_transition()
                 || CANCEL_GEN.load(Ordering::SeqCst) != generation
                 || run_cancelled(run.as_deref())
+                || unlock_generation.is_some_and(|g| UNLOCK_GEN.load(Ordering::SeqCst) != g)
+        };
+        // The lock is held from here through the PUT, so a config
+        // replacement cannot redirect the write; while a writer holds it, the
+        // wait is polled so a Stop or cancel ends it.
+        let _config = loop {
+            match crate::prism::pipeline::RUN_CONFIG_LOCK.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if cancelled() {
+                        return Err("diagnostic selection cancelled".to_owned());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(std::sync::TryLockError::Poisoned(error)) => {
+                    return Err(format!("Run config lock poisoned: {error}"));
+                }
+            }
         };
         if cancelled() {
             return Err("diagnostic selection cancelled".to_owned());
@@ -1069,7 +1087,7 @@ pub async fn speed_test_select_node(
                 return Err("diagnostic route is not confirmed".to_owned());
             }
             (
-                core.last_port().ok_or("core is stopped")?,
+                core.last_port().ok_or(CORE_STOPPED)?,
                 core.last_secret().to_owned(),
             )
         };
@@ -1571,12 +1589,54 @@ const fn worth_retrying(status: Option<u16>) -> bool {
     matches!(status, None | Some(503 | 504))
 }
 
-/// Stop every exit-IP lookup that is running now (the user turned the setting
-/// off, or the core restarted): no retry and no fallback request is sent after.
-#[tauri::command]
+/// The diagnostic route changed (the core restarted or reloaded, the
+/// listener or selection was reset, the window is torn down): every exit-IP
+/// lookup and every unlock check in flight is stopped, and no retry or
+/// fallback request is sent after.
 pub fn lookup_exit_ip_cancel() {
+    cancel_lookups_only();
+    ROUTE_GEN.fetch_add(1, Ordering::SeqCst);
+    ROUTE_CHANGED.notify_waiters();
+}
+
+/// Stop the exit-IP lookups running now, and nothing else.
+fn cancel_lookups_only() {
     LOOKUP_GEN.fetch_add(1, Ordering::SeqCst);
     LOOKUP_CANCELLED.notify_waiters();
+}
+
+/// Commands the frontend calls by these names.
+pub mod commands {
+    /// Stop every exit-IP lookup that is running now (the user turned the
+    /// setting off, or the frontend reset its exit address). Unlock checks
+    /// in flight are not touched: the diagnostic route is unchanged.
+    #[tauri::command]
+    pub fn lookup_exit_ip_cancel() {
+        super::cancel_lookups_only();
+    }
+}
+
+/// Bumped with every route change ([`lookup_exit_ip_cancel`]), never by the
+/// frontend's lookup-only cancel, so turning the exit-IP display off stops
+/// exit-IP lookups without failing unlock checks that are in flight.
+static ROUTE_GEN: AtomicU64 = AtomicU64::new(0);
+static ROUTE_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+fn route_changed(gen: u64) -> bool {
+    ROUTE_GEN.load(Ordering::SeqCst) != gen
+}
+
+/// Resolves once the route the unlock check started on changed.
+async fn route_changed_wait(gen: u64) {
+    loop {
+        let notified = ROUTE_CHANGED.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if route_changed(gen) {
+            return;
+        }
+        notified.await;
+    }
 }
 
 /// Full config reloads can reset the hidden selection. Invalidate before the
@@ -1751,7 +1811,7 @@ async fn confirm_proxy_leaf(
     cancelled: impl Fn() -> bool + Send + Sync,
 ) -> Result<(), String> {
     use tauri::Manager as _;
-    let expected_listener = running_listener(app).ok_or("diagnostic core is unavailable")?;
+    let expected_listener = running_listener(app).ok_or(CORE_UNAVAILABLE)?;
     let (port, secret) = {
         let state = app.state::<crate::core_manager::MihomoState>();
         let core = state
@@ -1759,7 +1819,7 @@ async fn confirm_proxy_leaf(
             .lock()
             .map_err(|error| format!("core state unavailable: {error}"))?;
         let endpoint = (
-            core.last_port().ok_or("core is stopped")?,
+            core.last_port().ok_or(CORE_STOPPED)?,
             core.last_secret().to_owned(),
         );
         drop(core);
@@ -1778,7 +1838,7 @@ async fn confirm_proxy_leaf(
         .get("now")
         .and_then(serde_json::Value::as_str)
         .filter(|name| !name.is_empty())
-        .ok_or("no proxy leaf selected")?;
+        .ok_or(NO_LEAF_SELECTED)?;
     if matches!(leaf, "DIRECT" | "REJECT" | "PASS" | "COMPATIBLE")
         || expected.is_some_and(|name| name != leaf)
         || !group
@@ -1792,20 +1852,24 @@ async fn confirm_proxy_leaf(
                     == 1
             })
     {
-        return Err("the selected proxy changed".to_owned());
+        return Err(SELECTION_CHANGED.to_owned());
     }
     if cancelled() {
         return Err("cancelled".to_owned());
     }
     let proxy = controller_proxy(&client, port, &secret, leaf, &cancelled).await?;
     if !is_proxy_leaf(&proxy) {
-        return Err("the selected adapter is not a proxy leaf".to_owned());
+        return Err(NOT_A_LEAF.to_owned());
     }
     if cancelled() {
         return Err("cancelled".to_owned());
     }
     if running_listener(app).as_ref() != Some(&expected_listener) {
-        return Err("the diagnostic core or listener changed".to_owned());
+        return Err(LISTENER_CHANGED.to_owned());
+    }
+    // A route change while the listener was compared is not missed.
+    if cancelled() {
+        return Err("cancelled".to_owned());
     }
     Ok(())
 }
@@ -1922,6 +1986,155 @@ async fn lookup_cancelled_wait(gen: u64) {
             return;
         }
         notified.await;
+    }
+}
+
+/// Bumped by [`unlock_check_cancel`]: the unlock checks in flight stop.
+/// Separate from [`LOOKUP_GEN`], so stopping an unlock run never cancels an
+/// exit-address lookup; an unlock run still stops when the diagnostic route
+/// changes ([`ROUTE_GEN`]: core restart, reload, selection change).
+static UNLOCK_GEN: AtomicU64 = AtomicU64::new(0);
+static UNLOCK_CANCELLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Stop the unlock checks running now (the user pressed Stop).
+#[tauri::command]
+pub fn unlock_check_cancel() {
+    UNLOCK_GEN.fetch_add(1, Ordering::SeqCst);
+    UNLOCK_CANCELLED.notify_waiters();
+}
+
+/// The current unlock-cancel generation: a run reads it once when it starts
+/// and passes it to every `unlock_check`, so a Stop pressed before a check
+/// reaches the backend still stops it.
+#[tauri::command]
+pub fn unlock_check_generation() -> u64 {
+    UNLOCK_GEN.load(Ordering::SeqCst)
+}
+
+/// Resolves once the unlock checks started at `gen` were stopped.
+async fn unlock_cancelled_wait(gen: u64) {
+    loop {
+        let notified = UNLOCK_CANCELLED.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if UNLOCK_GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// AI and streaming availability through the speed-test listener on `port`,
+/// with `leaf` selected. Same guards as `lookup_exit_ip`: only the pinned
+/// listener, the selection confirmed before and after. Stopped by
+/// [`unlock_check_cancel`], and while in flight by a change of the
+/// diagnostic route (a call that arrives after one is not: a core restart
+/// or reload resets the run on the frontend instead). A lookup-only cancel
+/// (the exit-IP display setting) does not touch it. Each check reads the service's own verdict; see
+/// `zephyr-unlock`.
+#[tauri::command]
+pub async fn unlock_check(
+    app: tauri::AppHandle,
+    port: u16,
+    leaf: String,
+    generation: u64,
+    only: Option<Vec<String>>,
+    unlock_generation: Option<u64>,
+) -> Result<Vec<zephyr_unlock::CheckResult>, String> {
+    if port == 0 {
+        return Err("no proxy port".to_owned());
+    }
+    let gen = ROUTE_GEN.load(Ordering::SeqCst);
+    // The run's own generation when it gave one: a Stop since the run
+    // started cancels this check even though it arrived after the Stop.
+    // Without one, a Stop that came before this call cannot be seen.
+    let unlock_gen = unlock_generation.ok_or("no unlock generation")?;
+    if UNLOCK_GEN.load(Ordering::SeqCst) != unlock_gen {
+        return Err("cancelled".to_owned());
+    }
+    // A route in transition (a reload under way) has moved as surely as one
+    // whose generation changed: the run stops either way.
+    if speed_test_ready_generation().ok() != Some(generation) {
+        return Err(UNLOCK_ROUTE_MOVED.to_owned());
+    }
+    let listener = running_listener(&app)
+        .filter(|l| l.port == port)
+        .ok_or(UNLOCK_ROUTE_MOVED)?;
+    let proxy = listener_proxy(&listener)?;
+    // Stop reaches every step, the controller confirmations included: a slow
+    // controller must not keep the diagnostic group after Stop.
+    unlock_step(gen, unlock_gen, confirm_unlock_leaf(&app, &leaf, gen)).await??;
+    let probe = zephyr_unlock::Probe::new(|| reqwest::Client::builder().proxy(proxy.clone()))?;
+    let ids = only.unwrap_or_default();
+    let results = unlock_step(
+        gen,
+        unlock_gen,
+        zephyr_unlock::run(&probe, &ids, Duration::from_secs(45)),
+    )
+    .await?;
+    // A selection that moved during the run makes every result suspect.
+    unlock_step(gen, unlock_gen, confirm_unlock_leaf(&app, &leaf, gen)).await??;
+    Ok(results)
+}
+
+/// The selection check for an unlock run: stopped by a route change, not by
+/// a lookup-only cancel.
+/// A selection or listener that no longer matches the run, or a core that
+/// is gone, is the route moving, so the run stops; a controller that cannot
+/// be reached stays an ordinary failure. Exit-IP lookups keep their own
+/// errors.
+async fn confirm_unlock_leaf(app: &tauri::AppHandle, leaf: &str, gen: u64) -> Result<(), String> {
+    confirm_proxy_leaf(app, Some(leaf), || route_changed(gen))
+        .await
+        .map_err(|error| {
+            if [
+                SELECTION_CHANGED,
+                LISTENER_CHANGED,
+                CORE_UNAVAILABLE,
+                CORE_STOPPED,
+                NO_LEAF_SELECTED,
+                NOT_A_LEAF,
+            ]
+            .contains(&error.as_str())
+            {
+                UNLOCK_ROUTE_MOVED.to_owned()
+            } else {
+                error
+            }
+        })
+}
+
+/// `confirm_proxy_leaf`'s answer when the group no longer selects the leaf.
+const SELECTION_CHANGED: &str = "the selected proxy changed";
+/// `confirm_proxy_leaf`'s answer when the diagnostic group selects nothing.
+const NO_LEAF_SELECTED: &str = "no proxy leaf selected";
+/// `confirm_proxy_leaf`'s answer when the selected name no longer names a
+/// proxy leaf (a provider refresh made it a group or a built-in).
+const NOT_A_LEAF: &str = "the selected adapter is not a proxy leaf";
+/// `confirm_proxy_leaf`'s answer when the diagnostic listener was replaced.
+const LISTENER_CHANGED: &str = "the diagnostic core or listener changed";
+/// `confirm_proxy_leaf`'s answer when no diagnostic core is running.
+const CORE_UNAVAILABLE: &str = "diagnostic core is unavailable";
+/// `confirm_proxy_leaf`'s answer when the core has stopped.
+const CORE_STOPPED: &str = "core is stopped";
+
+/// The error an unlock check returns when the route or the diagnostic
+/// selection moved under it (a reload, even one the core rejected): not an
+/// answer of the service, so the page stops the run instead of failing the
+/// rest of its services. A Stop answers `cancelled`.
+pub const UNLOCK_ROUTE_MOVED: &str = "route_moved";
+
+/// `step`, unless the route changes or the unlock checks are stopped first.
+async fn unlock_step<T>(
+    gen: u64,
+    unlock_gen: u64,
+    step: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        () = route_changed_wait(gen) => Err(UNLOCK_ROUTE_MOVED.to_owned()),
+        () = unlock_cancelled_wait(unlock_gen) => Err("cancelled".to_owned()),
+        r = step => Ok(r),
     }
 }
 
