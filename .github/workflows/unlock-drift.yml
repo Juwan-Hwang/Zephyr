@@ -1,0 +1,119 @@
+# ============================================================
+# Unlock rule drift
+# Daily read-only check that the answers the unlock checks rely on
+# (crates/unlock) are still what the services send: the official
+# supported-region lists and each rule's response fingerprints.
+# When something changed it opens, or updates, one issue labelled
+# `unlock-drift`; a later clean run closes it. See crates/unlock/DRIFT.md.
+# GitHub-hosted runners exit from the US, so refusal wording is not
+# verified here; access failures are reported as inconclusive, not drift.
+# Actions are pinned to the same commit SHAs as ci.yml.
+# ============================================================
+
+name: Unlock rule drift
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # daily, 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unlock-drift
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  drift:
+    name: Check unlock rules for drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          # Keep in sync with rust-toolchain.toml.
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: . -> target
+          shared-key: unlock-drift
+
+      - name: Build the unlock CLI
+        run: cargo build -p zephyr-unlock --locked --release
+
+      - name: Run the drift check
+        run: |
+          mkdir -p drift
+          ./target/release/zephyr-unlock drift \
+            --report-json drift/report.json \
+            --report-md drift/report.md \
+            --regions-out drift/regions.json > /dev/null
+          cat drift/report.md >> "$GITHUB_STEP_SUMMARY"
+          echo "drift=$(jq -r '.drift' drift/report.json)" >> "$GITHUB_OUTPUT"
+          # A clean report only clears an open issue when the run actually
+          # read something: at least one list and one rule not inconclusive.
+          echo "conclusive=$(jq -r '([.lists[] | select(.status != "inconclusive")] | length) > 0 and ([.rules[] | select(.status != "inconclusive")] | length) > 0' drift/report.json)" >> "$GITHUB_OUTPUT"
+        id: check
+
+      - name: Upload the report and the proposed list patch
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unlock-drift-${{ github.run_id }}
+          path: drift/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Open or update the drift issue
+        if: steps.check.outputs.drift == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          label=unlock-drift
+          gh label create "$label" --color D93F0B \
+            --description "Unlock check rules may be out of date" 2>/dev/null || true
+          {
+            cat drift/report.md
+            echo
+            echo "---"
+            echo "Run: $RUN_URL. The report JSON and any proposed \`data/regions.json\` are in the run's artifact; review a list change against the official page before applying it."
+          } > drift/issue.md
+          number=$(gh issue list --label "$label" --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            # One issue, kept current: the body is replaced, no daily comments.
+            gh issue edit "$number" --body-file drift/issue.md
+          else
+            gh issue create --title "Unlock rules may be out of date" \
+              --label "$label" --body-file drift/issue.md
+          fi
+
+      - name: Close the drift issue after a clean run
+        if: steps.check.outputs.drift == 'false' && steps.check.outputs.conclusive == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          number=$(gh issue list --label unlock-drift --state open --limit 1 --json number --jq '.[0].number // empty')
+          [ -n "$number" ] || exit 0
+          {
+            cat drift/report.md
+            echo
+            echo "---"
+            echo "Run: $RUN_URL"
+          } > drift/issue.md
+          gh issue edit "$number" --body-file drift/issue.md
+          gh issue close "$number" --comment "No drift in $RUN_URL."
