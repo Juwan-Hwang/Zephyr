@@ -54,6 +54,7 @@ dependencies = [
  "windows-sys 0.101.0",
  "winreg",
  "zephyr-core",
+ "zephyr-unlock",
  "zip",
 ]
 
@@ -7491,6 +7492,18 @@ version = "0.1.0"
 dependencies = [
  "uniffi",
  "zephyr-core",
+]
+
+[[package]]
+name = "zephyr-unlock"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
