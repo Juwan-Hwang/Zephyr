@@ -36,6 +36,8 @@ import { renderTunStatus } from './tun-status.js';
 import { syncTunMirrors } from './tun.js';
 import { holdWidth, holdWidthSoon, releaseWidth } from './reserve-width.js';
 import { updateModeUI } from './modes.js';
+import { openUnlockForNode, openUnlockCompare, UNLOCK_ACTION_ICON } from './unlock/entry.js';
+import { reconcileUnlockResults } from './unlock/runner.js';
 import { onSpeedTestChange, speedOf, reconcileSpeedResults, isSpeedTestRunning, isSpeedTestBusy, speedTestProgress, speedTestFraction, startSpeedTest, stopSpeedTest, sortBySpeed, readSpeedTestSettings, maxTrafficBytes } from './speed-test.js';
 
 /**
@@ -332,6 +334,37 @@ let _rovingInstance = null;
 
 /** Maps container elements to their virtual proxy data (replaces container._virtData) */
 const _virtState = new Map();
+
+/**
+ * The leaf nodes of the group the Proxies page shows, and the one it routes to,
+ * for the unlock check (groups have no exit of their own).
+ * @returns {{ nodes: Array<{ name: string, type: string }>, current: string }}
+ */
+function unlockCandidates() {
+    const container = document.getElementById('proxies-list');
+    const st = container ? _virtState.get(container) : null;
+    // The list can be showing another group (loading, or switched) while the
+    // last render's snapshot is still kept: only the shown group's nodes count.
+    const shown = appStore.get('uiGroupName') || '';
+    // A search that matches nothing still leaves the group's nodes.
+    // The search marker counts only for the snapshot it was taken from, as
+    // the list's own marker does (invalidation retires both).
+    const marked = container?.dataset.proxyGroup === shown
+        || (st?.searchEmpty === shown && st?.revision === _diagnosticConfigRevision);
+    if (!container || !st || st.mainGroup !== shown || !marked || !(st.all || st.proxies || []).length) {
+        return { nodes: [], current: '' };
+    }
+    const proxies = /** @type {Record<string, any>} */ (st.data?.proxies || {});
+    // The whole group, as the speed test takes it: not only the nodes the
+    // search box or the timeout filter leaves on screen.
+    const nodes = (/** @type {string[]} */ (st.all || st.proxies || []))
+        // No latency prerequisite: the check selects the node by JSON and
+        // reads its record through the collection, so any real name works.
+        .filter((name) => proxies[name]?.type && isRealOutboundNode(name, proxies[name]))
+        .map((name) => ({ name, type: String(proxies[name].type) }));
+    const current = resolveLeafNode(st.current || '', proxies) || st.current || '';
+    return { nodes, current };
+}
 
 // --- Sorting ---
 
@@ -908,6 +941,29 @@ async function finishLatencyPass({ testBtn, icon, iconMarkup, testLabel, testLab
  */
 export function initProxyControls() {
     const testBtn = document.getElementById('test-all-btn');
+    const unlockBtn = document.getElementById('unlock-check-btn');
+    if (unlockBtn && !unlockBtn.dataset.wired) {
+        unlockBtn.dataset.wired = '1';
+        unlockBtn.addEventListener('click', async () => {
+            // Same guard as the per-node actions: a download test holds the
+            // diagnostic group.
+            const blocked = () => /** @type {HTMLButtonElement} */ (unlockBtn).disabled || isSpeedTestRunning();
+            if (blocked()) return;
+            // A refresh still rendering (the page reopened after the node
+            // changed on Home) would leave the old current node: the
+            // comparison defaults wait for it, then the guard is read again.
+            await waitForProxyRender();
+            if (blocked()) return;
+            const { nodes, current } = unlockCandidates();
+            // The group is still loading, or has nothing to check: a
+            // comparison with no node to pick could not run.
+            if (!nodes.length) {
+                showNotification(t('notifNoNodesForSelection'), 'info');
+                return;
+            }
+            openUnlockCompare(nodes, current);
+        });
+    }
     const sortBtn = document.getElementById('sort-btn');
     const sortLabel = document.getElementById('sort-label');
 
@@ -1789,6 +1845,9 @@ function paintCardSpeed(card, name) {
     if (latencyAction) latencyAction.disabled = pending || isSpeedTestBusy() || latencyAction.classList.contains('is-spinning');
     const action = /** @type {HTMLButtonElement|null} */ (card.querySelector('.node-speed-btn'));
     if (action) action.disabled = pending || isSpeedTestRunning() || !!appStore.get('isTestingLatency') || _retestsInFlight.size > 0;
+    // The unlock check goes through the same diagnostic group: not while a download test holds it.
+    const unlockAction = /** @type {HTMLButtonElement|null} */ (card.querySelector('.node-unlock-btn'));
+    if (unlockAction) unlockAction.disabled = pending || isSpeedTestRunning();
     const meta = /** @type {HTMLElement|null} */ (card.querySelector('.proxy-meta'));
     if (!meta || meta.dataset.groupNow === '1') return;
     // Turned off: no live state, bar or result on the card (results are being cleared).
@@ -1845,6 +1904,8 @@ function paintCardSpeed(card, name) {
  */
 function paintSpeedTest(progressNode) {
     paintFocusedSpeedAction();
+    const headerUnlock = /** @type {HTMLButtonElement|null} */ (document.getElementById('unlock-check-btn'));
+    if (headerUnlock) headerUnlock.disabled = isSpeedTestRunning();
     const cards = typeof progressNode === 'string'
         ? document.querySelectorAll(`#proxies-list [data-name="${CSS.escape(progressNode)}"]`)
         : progressNode === null ? [] : document.querySelectorAll('#proxies-list [data-name]');
@@ -2019,6 +2080,27 @@ function paintFocusedSpeedAction() {
     button.setAttribute('aria-disabled', String(!valid || button.disabled));
     const label = `${t('speedTestNode')}: ${_focusedSpeedNode}`;
     if (button.textContent !== label) button.textContent = label;
+    paintFocusedUnlockAction();
+}
+/** The focused card's unlock check, reachable by keyboard like its speed test. */
+function paintFocusedUnlockAction() {
+    const button = /** @type {HTMLButtonElement|null} */ (document.getElementById('focused-node-unlock'));
+    if (!button) return;
+    const list = document.getElementById('proxies-list');
+    const present = !!_focusedSpeedNode && !!list?.querySelector(`[data-name="${CSS.escape(_focusedSpeedNode)}"]`);
+    const valid = present && unlockCandidates().nodes.some((node) => node.name === _focusedSpeedNode);
+    // A speed test disables it: focus does not stay on a dead button.
+    if ((!valid || isSpeedTestRunning()) && document.activeElement === button) {
+        // The same place the speed-test action falls back to (the search box
+        // is not shown while the proxy tools are hidden).
+        const fallback = _proxyToolsHidden ? document.querySelector('[data-nav="proxies"]')
+            : document.getElementById('proxy-search') || document.querySelector('#proxies-list [tabindex="0"]');
+        if (fallback instanceof HTMLElement) fallback.focus();
+    }
+    button.hidden = !valid;
+    button.disabled = isSpeedTestRunning();
+    const label = `${t('unlockNodeAction')}: ${_focusedSpeedNode}`;
+    if (button.textContent !== label) button.textContent = label;
 }
 function clearSpeedTestCandidates(checking = false) {
     _checkingSpeedGroup = checking ? (appStore.get('uiGroupName') || '') : null;
@@ -2036,6 +2118,18 @@ function initFocusedSpeedAction() {
     button.className = 'btn-ghost proxy-focused-speed-action';
     button.hidden = true;
     list.insertAdjacentElement('afterend', button);
+    const unlock = document.createElement('button');
+    unlock.id = 'focused-node-unlock';
+    unlock.type = 'button';
+    unlock.className = 'btn-ghost proxy-focused-speed-action';
+    unlock.hidden = true;
+    button.insertAdjacentElement('afterend', unlock);
+    unlock.addEventListener('click', () => {
+        if (unlock.disabled || isSpeedTestRunning()) return;
+        const candidates = unlockCandidates().nodes;
+        if (!candidates.some((node) => node.name === _focusedSpeedNode)) return;
+        openUnlockForNode(_focusedSpeedNode, candidates);
+    });
     list.addEventListener('focusin', (event) => {
         const node = event.target instanceof Element ? /** @type {HTMLElement|null} */ (event.target.closest('[data-name]')) : null;
         _focusedSpeedNode = node?.dataset.name || '';
@@ -2076,7 +2170,10 @@ function initSpeedTestButton() {
         document.querySelectorAll('#proxies-list [data-name] .node-retest-btn').forEach((el) => {
             const button = /** @type {HTMLButtonElement} */ (el);
             const name = /** @type {HTMLElement|null} */ (button.closest('[data-name]'))?.dataset.name || '';
-            const label = t(button.classList.contains('node-speed-btn') ? 'speedTestNode' : 'retestNode');
+            let key = 'retestNode';
+            if (button.classList.contains('node-unlock-btn')) key = 'unlockNodeAction';
+            else if (button.classList.contains('node-speed-btn')) key = 'speedTestNode';
+            const label = t(key);
             button.title = label;
             button.setAttribute('aria-label', `${label}: ${name}`);
         });
@@ -3252,6 +3349,21 @@ async function handleCoreRestart(btn, context) {
 }
 
 /**
+ * The list no longer shows a settled group: neither the list's own marker
+ * nor a search-empty snapshot vouches for the old nodes (the unlock header
+ * action reads both).
+ * @param {HTMLElement} container
+ */
+function retireListMarkers(container) {
+    delete container.dataset.proxyGroup;
+    const st = _virtState.get(container);
+    if (st) st.searchEmpty = undefined;
+    // The focused card's unlock action read those markers: repaint it now,
+    // so it hides (and hands focus on) instead of staying as a dead button.
+    paintFocusedUnlockAction();
+}
+
+/**
  * Show loading state in the proxy container.
  * After 8s, a "Taking longer than usual" hint and a "Restart Core" button appear below the spinner.
  * @param {HTMLElement} container
@@ -3259,6 +3371,7 @@ async function handleCoreRestart(btn, context) {
  */
 function renderProxiesLoading(container, loadingText) {
     clearSpeedTestCandidates();
+    retireListMarkers(container);
     clearLoadingTimeout();
     container.replaceChildren();
     const loading = document.createElement('div');
@@ -3303,6 +3416,7 @@ function renderProxiesLoading(container, loadingText) {
  */
 function renderProviderPollExhausted(container, tObj) {
     clearSpeedTestCandidates();
+    retireListMarkers(container);
     clearLoadingTimeout();
     container.replaceChildren();
     const wrap = document.createElement('div');
@@ -3395,6 +3509,9 @@ function startProviderPoll(preferredGroupName, exhaustionKey, attempt = 0) {
                 && providerMembersPending(result.proxies || [], data?.proxies);
             if (result && !result.providerLoading && !_hasMissingDetails && !_stillWaiting) {
                 reconcileSpeedResults(data.proxies);
+                // Read before the awaits above: a node shown with another
+                // adapter is read again before its results are dropped.
+                reconcileUnlockResults(data.proxies, { cached: true });
                 // Nodes have arrived — invalidate cache + re-render
                 invalidateProxiesCache();
                 void refreshProxies();
@@ -3455,12 +3572,14 @@ async function updateProxiesInPlace(container, proxies, data, current) {
     const existingNames = new Set(existingWrappers.map(w => (/** @type {HTMLElement} */ (w)).dataset.name));
     const newNames = new Set(proxies);
     // A same-named entry that changed between node and group (or DIRECT-like)
-    // gains or loses its download button and speed line: draw it anew. So does
-    // every card when the download speed test is turned on or off.
+    // gains or loses its download and unlock buttons and speed line: draw it
+    // anew. So does every card when the download speed test is turned on or off.
     const sameKinds = existingWrappers.every((w) => {
         const name = /** @type {string} */ ((/** @type {HTMLElement} */ (w)).dataset.name);
         const node = (/** @type {any} */ (data)).proxies?.[name];
-        return !!w.querySelector('.node-speed-btn') === (speedTestOn() && !!node?.type && isRealOutboundNode(name, node) && canProbeProxyName(name));
+        const real = !!node?.type && isRealOutboundNode(name, node);
+        return !!w.querySelector('.node-speed-btn') === (speedTestOn() && real && canProbeProxyName(name))
+            && !!w.querySelector('.node-unlock-btn') === real;
     });
     const canUpdateInPlace = existingWrappers.length > 0 &&
         existingWrappers.length === proxies.length &&
@@ -3713,6 +3832,27 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
             });
             right.appendChild(speedBtn);
         }
+        // Unlock check for this node (leaf nodes only), next to the speed test.
+        if (proxy?.type && isRealOutboundNode(name, proxy)) {
+            const unlockBtn = document.createElement('button');
+            unlockBtn.type = 'button';
+            unlockBtn.className = 'node-retest-btn node-unlock-btn';
+            unlockBtn.tabIndex = -1;
+            unlockBtn.disabled = isSpeedTestRunning();
+            unlockBtn.title = t('unlockNodeAction');
+            unlockBtn.setAttribute('aria-label', `${t('unlockNodeAction')}: ${name}`);
+            // eslint-disable-next-line no-unsanitized/property -- static SVG constant
+            unlockBtn.innerHTML = UNLOCK_ACTION_ICON; // nosemgrep: js-innerhtml-assignment — static markup
+            unlockBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (isSpeedTestRunning()) return;
+                // A card left from the previous group (mid-switch) checks nothing.
+                const candidates = unlockCandidates().nodes;
+                if (!candidates.some((node) => node.name === name)) return;
+                openUnlockForNode(name, candidates);
+            });
+            right.appendChild(unlockBtn);
+        }
         right.appendChild(latVal);
 
         bottom.appendChild(left);
@@ -3796,7 +3936,13 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
                     // Nor for a switch a later one replaced, nor on a card a redraw
                     // took off the page.
                     if (coreReplacements() === coreAtClick && isLatestSwitch(mainGroup, switchSeq)
-                        && card.isConnected) setActiveNode(card, container);
+                        && card.isConnected) {
+                        setActiveNode(card, container);
+                        // The snapshot the unlock check reads its default node
+                        // from follows the switch too.
+                        const snap = _virtState.get(container);
+                        if (snap && snap.mainGroup === mainGroup) snap.current = name;
+                    }
 
                     // Save the selection for the profile it was clicked under.
                     // Saves run one at a time and only for the newest switch the
@@ -4014,6 +4160,8 @@ async function renderProxiesNow() {
             _configurationWait = { core: coreAtRender, started: performance.now() };
         }
         clearSpeedTestCandidates(true);
+        // The disabled cards are no settled group until the core confirms it.
+        retireListMarkers(container);
         container.setAttribute('aria-busy', 'true');
         container.classList.add('opacity-50');
         container.querySelectorAll('[data-name]').forEach((card) => card.setAttribute('aria-disabled', 'true'));
@@ -4057,6 +4205,7 @@ async function renderProxiesNow() {
 
     if (!data || !data.proxies) {
         setProxyToolsHidden(true);
+        retireListMarkers(container);
         suppressGroupExplanationBar();
         setProxyHeaderMeta(null);
         container.replaceChildren();
@@ -4073,6 +4222,7 @@ async function renderProxiesNow() {
     const isDirect = config?.mode?.toLowerCase() === 'direct';
     setProxyToolsHidden(isDirect);
     if (isDirect) {
+        retireListMarkers(container);
         suppressGroupExplanationBar();
         setProxyHeaderMeta(null);
         container.replaceChildren();
@@ -4101,6 +4251,7 @@ async function renderProxiesNow() {
     t = /** @type {any} */ (translations)[currentLang] || {};
     if (!proxyGroupsResult) {
         setProxyToolsHidden(true);
+        retireListMarkers(container);
         suppressGroupExplanationBar();
         setProxyHeaderMeta(null);
         container.replaceChildren();
@@ -4145,6 +4296,7 @@ async function renderProxiesNow() {
     // rendering actionable buttons that would fail on PUT /proxies/{group}
     if (!proxyGroupsResult.uiGroupName) {
         setProxyToolsHidden(true);
+        retireListMarkers(container);
         suppressGroupExplanationBar();
         setProxyHeaderMeta(null);
         container.replaceChildren();
@@ -4176,6 +4328,7 @@ async function renderProxiesNow() {
     // Once that poll gave up, the members it has are shown so one can still be picked.)
     if (!proxyGroupsResult.providerLoading && onlySpecialMembers && !showMembersAfterPoll) {
         setProxyToolsHidden(true);
+        retireListMarkers(container);
         setProxyHeaderMeta(null);
         suppressGroupExplanationBar();
         container.replaceChildren();
@@ -4245,6 +4398,12 @@ async function renderProxiesNow() {
     // a confirmation cannot compare itself with an older provider snapshot.
     _checkingSpeedGroup = null;
     reconcileSpeedResults(data?.proxies || {});
+    // The collection may come from the cache, older than a check that just
+    // confirmed its node: a node it shows another adapter for is read again
+    // before anything is dropped.
+    reconcileUnlockResults(data?.proxies || {}, { cached: true });
+    /** Every member of the group, before the timeout filter and the search. */
+    const groupNames = [...new Set(/** @type {string[]} */ (proxies))];
     _speedTestCandidates = {
         group: uiGroupName || '',
         names: [...new Set(proxies)].filter((name) => data?.proxies?.[name]?.type && isRealOutboundNode(name, data.proxies[name]) && canProbeProxyName(name)),
@@ -4308,6 +4467,11 @@ async function renderProxiesNow() {
         sortLabelEl.textContent = (/** @type {any} */ (sortLabels))[sortMode] || sortLabels['default'];
     }
     if (query && proxies.length === 0) {
+        // The group itself is unchanged: its membership stays readable (the
+        // unlock check takes the whole group, not what the search shows).
+        // `searchEmpty` vouches for the group in place of the list's marker,
+        // which only a rendered list carries (the empty state holds no cards).
+        _virtState.set(container, { proxies, all: groupNames, data, current, isTestingLatency: appStore.get('isTestingLatency'), mainGroup: uiGroupName, searchEmpty: uiGroupName || '', revision: _diagnosticConfigRevision });
         const restoreSearchFocus = container.contains(document.activeElement);
         container.replaceChildren();
         container.appendChild(buildProxiesEmptyState({ icon: SEARCH_ICON, title: t.noSearchMatches || 'No matching nodes' }));
@@ -4325,7 +4489,7 @@ async function renderProxiesNow() {
     }
 
     // Store virtual data for lazy card creation
-    _virtState.set(container, { proxies, data, current, isTestingLatency: appStore.get('isTestingLatency'), mainGroup: uiGroupName });
+    _virtState.set(container, { proxies, all: groupNames, data, current, isTestingLatency: appStore.get('isTestingLatency'), mainGroup: uiGroupName });
 
     // --- In-place update path ---
     const updatedInPlace = container.dataset.proxyGroup === uiGroupName
