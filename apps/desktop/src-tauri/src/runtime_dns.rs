@@ -61,6 +61,35 @@ fn preserve_selector_choices(
     preserve_selector_choices_inner(candidate, live, false)
 }
 
+fn live_proxy_choice<'a>(
+    proxies: &'a serde_json::Map<String, JsonValue>,
+    name: &str,
+    allow_new_groups: bool,
+) -> Result<Option<&'a str>, String> {
+    let Some(proxy) = proxies.get(name) else {
+        if allow_new_groups {
+            return Ok(None);
+        }
+        return Err(format!("Live proxy group '{name}' is missing"));
+    };
+    let kind = proxy.get("type").and_then(JsonValue::as_str);
+    if matches!(kind, Some("URLTest" | "Fallback")) {
+        return Ok(proxy
+            .get("fixed")
+            .and_then(JsonValue::as_str)
+            .filter(|selected| !selected.is_empty()));
+    }
+    if kind != Some("Selector") {
+        return Ok(None);
+    }
+    proxy
+        .get("now")
+        .and_then(JsonValue::as_str)
+        .filter(|selected| !selected.is_empty())
+        .map(Some)
+        .ok_or_else(|| format!("Live proxy group '{name}' has no selected node"))
+}
+
 fn preserve_selector_choices_inner(
     candidate: &mut YamlValue,
     live: &JsonValue,
@@ -70,30 +99,6 @@ fn preserve_selector_choices_inner(
         .get("proxies")
         .and_then(JsonValue::as_object)
         .ok_or("Core returned an invalid proxy snapshot")?;
-    let choice = |name: &str| -> Result<Option<&str>, String> {
-        let Some(proxy) = proxies.get(name) else {
-            if allow_new_groups {
-                return Ok(None);
-            }
-            return Err(format!("Live proxy group '{name}' is missing"));
-        };
-        let kind = proxy.get("type").and_then(JsonValue::as_str);
-        if matches!(kind, Some("URLTest" | "Fallback")) {
-            return Ok(proxy
-                .get("fixed")
-                .and_then(JsonValue::as_str)
-                .filter(|selected| !selected.is_empty()));
-        }
-        if kind != Some("Selector") {
-            return Ok(None);
-        }
-        proxy
-            .get("now")
-            .and_then(JsonValue::as_str)
-            .filter(|selected| !selected.is_empty())
-            .map(Some)
-            .ok_or_else(|| format!("Live proxy group '{name}' has no selected node"))
-    };
     let map = candidate
         .as_mapping_mut()
         .ok_or("Runtime config must be a mapping")?;
@@ -125,7 +130,7 @@ fn preserve_selector_choices_inner(
                 // Its old `now` is not evidence of an explicit automatic pin.
                 continue;
             }
-            let Some(selected) = choice(name)? else {
+            let Some(selected) = live_proxy_choice(proxies, name, allow_new_groups)? else {
                 if allow_new_groups || group_type != Some("select") {
                     continue;
                 }
@@ -147,7 +152,7 @@ fn preserve_selector_choices_inner(
     // The core synthesizes GLOBAL outside proxy-groups, with no configurable
     // default-selected. Restore it after reload while still holding mode lock.
     if !selections.iter().any(|(name, _)| name == "GLOBAL") {
-        if let Some(selected) = choice("GLOBAL")? {
+        if let Some(selected) = live_proxy_choice(proxies, "GLOBAL", allow_new_groups)? {
             selections.push(("GLOBAL".to_owned(), selected.to_owned()));
         }
     }
@@ -625,20 +630,64 @@ pub async fn switch_proxy_node(
     .map_err(|error| format!("{PROXY_SWITCH_UNCONFIRMED}: {error}"))?
 }
 
+#[cfg(test)]
 fn dns_candidate(
     source: &str,
     live: &JsonValue,
     enabled: bool,
     dns: Option<&JsonValue>,
 ) -> Result<YamlValue, String> {
+    dns_candidate_with_context(source, live, enabled, dns, false, None)
+}
+
+#[cfg(test)]
+fn dns_candidate_with_geosite(
+    source: &str,
+    live: &JsonValue,
+    enabled: bool,
+    dns: Option<&JsonValue>,
+    has_geosite: bool,
+) -> Result<YamlValue, String> {
+    dns_candidate_with_context(source, live, enabled, dns, has_geosite, None)
+}
+
+fn dns_candidate_with_context(
+    source: &str,
+    live: &JsonValue,
+    enabled: bool,
+    dns: Option<&JsonValue>,
+    has_geosite: bool,
+    live_proxies: Option<&JsonValue>,
+) -> Result<YamlValue, String> {
     let mut candidate: YamlValue =
         serde_yaml::from_str(source).map_err(|error| format!("Invalid runtime config: {error}"))?;
-    let map = candidate
-        .as_mapping_mut()
-        .ok_or("Runtime config must be a mapping")?;
+    if !candidate.is_mapping() {
+        return Err("Runtime config must be a mapping".to_owned());
+    }
     if !live.is_object() {
         return Err("Core returned an invalid general config".to_owned());
     }
+    let split_anti_leak = enabled
+        && dns.is_some_and(|value| {
+            has_non_empty_json_string_array(value, "nameserver")
+                && has_non_empty_json_string_array(value, "fallback")
+        });
+    let overseas_requires_udp =
+        split_anti_leak && dns.is_some_and(|value| dns_json_list_requires_udp(value, "fallback"));
+    let match_target = split_anti_leak
+        .then(|| effective_match_rule_target(&candidate))
+        .flatten();
+    let match_routes_to_proxy = match_target.as_deref().is_some_and(|target| {
+        target_resolves_to_proxy(&candidate, target, live_proxies, overseas_requires_udp)
+    });
+    let fallback_proxy_group = if split_anti_leak && !match_routes_to_proxy {
+        fallback_proxy_group_for_dns(&candidate, live_proxies, overseas_requires_udp)
+    } else {
+        None
+    };
+    let map = candidate
+        .as_mapping_mut()
+        .ok_or("Runtime config must be a mapping")?;
     // GET /configs is only the general section. Preserve its mutable fields,
     // while rules, providers, credentials and DNS come from the confirmed base.
     // Its authentication list contains usernames only, so never copy it over
@@ -705,7 +754,13 @@ fn dns_candidate(
             .cloned();
         let mut overlay = serde_yaml::to_value(requested).map_err(|error| error.to_string())?;
         if let Some(overlay_map) = overlay.as_mapping_mut() {
-            keep_profile_dns_routing(overlay_map, profile_dns.as_ref());
+            keep_profile_dns_routing(
+                overlay_map,
+                profile_dns.as_ref(),
+                match_routes_to_proxy,
+                fallback_proxy_group.as_deref(),
+                has_geosite,
+            );
         }
         remove_keys_resolved(map, &["dns"]);
         map.insert(YamlValue::String("dns".to_owned()), overlay);
@@ -727,9 +782,9 @@ fn dns_candidate(
     Ok(candidate)
 }
 
-/// DNS keys that route resolution rather than choose its servers. The
-/// overlay's `nameserver`/`fallback` replace the profile's, but these keep
-/// the profile's choice when the overlay itself does not set them.
+/// DNS keys that route resolution rather than choose its servers.
+/// In single-list mode (no overseas `fallback` servers), all of these are
+/// inherited from the profile when absent in the overlay.
 const PROFILE_DNS_ROUTING_KEYS: [&str; 8] = [
     "proxy-server-nameserver",
     "proxy-server-nameserver-policy",
@@ -741,48 +796,881 @@ const PROFILE_DNS_ROUTING_KEYS: [&str; 8] = [
     "use-hosts",
 ];
 
-/// Complete the overlay's `dns` section from the profile's.
-///
-/// Mihomo resolves proxy server names with `proxy-server-nameserver`, and
-/// without one with the main resolver. The overlay always sets `fallback`
-/// (foreign `DoH`) and never `fallback-filter`, so mihomo's default filter
-/// (`GeoIP` CN) sends every name that resolves outside China — most node
-/// servers — to the fallback servers. Where those are unreachable, every
-/// node fails to resolve and every latency test times out. v2.5.0 sent the
-/// overlay through `PATCH /configs`, which ignores `dns`, so this never
-/// happened before the overlay became a full reload.
-///
-/// The profile's own routing keys are kept, and node servers resolve with
-/// the overlay's `nameserver` list when neither the overlay nor the profile
-/// names a `proxy-server-nameserver`.
-fn keep_profile_dns_routing(
-    overlay: &mut serde_yaml::Mapping,
-    profile: Option<&serde_yaml::Mapping>,
-) {
-    if let Some(profile_dns) = profile {
-        for name in PROFILE_DNS_ROUTING_KEYS {
-            if merged_mapping_get(overlay, name, 0).is_some() {
-                continue;
+/// Subset of profile DNS routing keys inherited in anti-leak split mode.
+/// `fallback-filter` and `respect-rules` are intentionally excluded because
+/// anti-leak mode promotes the overseas `DoH` list to `nameserver` with
+/// `respect-rules: true` and removes `fallback` / `fallback-filter`.
+const ANTI_LEAK_INHERITED_DNS_KEYS: [&str; 5] = [
+    "proxy-server-nameserver",
+    "proxy-server-nameserver-policy",
+    "direct-nameserver",
+    "direct-nameserver-follow-policy",
+    "use-hosts",
+];
+
+/// Pure suffix/wildcard policies used when `geosite.dat` is absent from the
+/// core directory so mihomo never blocks reload attempting an unproxied
+/// `GeoSite.dat` download.
+const FALLBACK_DOMESTIC_POLICY_PATTERNS: [&str; 8] = [
+    "+.cn",
+    "+.xn--fiqs8s",
+    "+.xn--fiqz9s",
+    "*.lan",
+    "*.local",
+    "*.localhost",
+    "*.localdomain",
+    "*.arpa",
+];
+
+fn core_has_geosite(core_dir: &std::path::Path) -> bool {
+    ["geosite.dat", "GeoSite.dat"].into_iter().any(|name| {
+        std::fs::metadata(core_dir.join(name)).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    })
+}
+
+fn has_non_empty_json_string_array(obj: &JsonValue, key: &str) -> bool {
+    obj.get(key)
+        .and_then(JsonValue::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .any(|entry| !entry.trim().is_empty())
+        })
+}
+
+fn dns_server_requires_udp(server: &str) -> bool {
+    let trimmed = server.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("system")
+        || starts_with_ignore_ascii_case(trimmed, "dhcp://")
+        || starts_with_ignore_ascii_case(trimmed, "rcode:")
+    {
+        return false;
+    }
+    let (raw_base, fragment) = trimmed.split_once('#').unwrap_or((trimmed, ""));
+    let base = raw_base.trim();
+    if starts_with_ignore_ascii_case(base, "https://") {
+        // DoH uses TCP unless `#h3=true` forces HTTP/3 (QUIC/UDP).
+        return fragment
+            .split('&')
+            .map(str::trim)
+            .any(|part| part.eq_ignore_ascii_case("h3=true"));
+    }
+    if starts_with_ignore_ascii_case(base, "tls://")
+        || starts_with_ignore_ascii_case(base, "tcp://")
+    {
+        return false;
+    }
+    // `udp://`, `quic://`, `h3://`, and plain IP/host:port resolvers use UDP in Mihomo.
+    true
+}
+
+fn dns_json_list_requires_udp(obj: &JsonValue, key: &str) -> bool {
+    obj.get(key)
+        .and_then(JsonValue::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .any(dns_server_requires_udp)
+        })
+}
+
+fn non_empty_yaml_string_list(mapping: &serde_yaml::Mapping, key: &str) -> Option<Vec<String>> {
+    let items: Vec<String> = merged_mapping_get(mapping, key, 0)?
+        .as_sequence()?
+        .iter()
+        .filter_map(YamlValue::as_str)
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+fn yaml_string_sequence(values: &[String]) -> YamlValue {
+    YamlValue::Sequence(
+        values
+            .iter()
+            .map(|item| YamlValue::String(item.clone()))
+            .collect(),
+    )
+}
+
+fn is_builtin_non_proxy_target(target: &str) -> bool {
+    matches!(
+        target.trim().to_ascii_uppercase().as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+    )
+}
+
+fn effective_match_rule_target(candidate: &YamlValue) -> Option<String> {
+    let rules = crate::prism::host::effective_runtime_rules(candidate).ok()?;
+    for rule in rules.as_sequence()? {
+        let Some(raw) = rule.as_str() else {
+            continue;
+        };
+        let mut parts = raw.split(',');
+        let kind = parts.next().map_or("", str::trim);
+        if kind.eq_ignore_ascii_case("MATCH") || kind.eq_ignore_ascii_case("FINAL") {
+            return parts
+                .next()
+                .map(str::trim)
+                .filter(|target| !target.is_empty())
+                .map(ToOwned::to_owned);
+        }
+    }
+    None
+}
+
+const WEBRTC_STUN_UDP_PORTS: [u16; 2] = [3478, 19302];
+
+fn is_safe_mihomo_dns_fragment(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && !name
+            .chars()
+            .any(|ch| matches!(ch, '#' | '&' | '=' | '?') || ch.is_control())
+}
+
+fn is_valid_mihomo_rule_target(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && !name.contains(',')
+        && !name.chars().any(char::is_control)
+}
+
+fn lookup_proxy_group<'a>(candidate: &'a YamlValue, name: &str) -> Option<&'a serde_yaml::Mapping> {
+    let groups = merged_mapping_get(candidate.as_mapping()?, "proxy-groups", 0)?.as_sequence()?;
+    groups
+        .iter()
+        .filter_map(YamlValue::as_mapping)
+        .find(|group| {
+            merged_mapping_get(group, "name", 0).and_then(YamlValue::as_str) == Some(name)
+        })
+}
+
+fn lookup_proxy_node<'a>(candidate: &'a YamlValue, name: &str) -> Option<&'a serde_yaml::Mapping> {
+    let proxies = merged_mapping_get(candidate.as_mapping()?, "proxies", 0)?.as_sequence()?;
+    proxies
+        .iter()
+        .filter_map(YamlValue::as_mapping)
+        .find(|proxy| {
+            merged_mapping_get(proxy, "name", 0).and_then(YamlValue::as_str) == Some(name)
+        })
+}
+
+fn group_has_dynamic_proxies(group: &serde_yaml::Mapping) -> bool {
+    let has_providers = merged_mapping_get(group, "use", 0)
+        .and_then(YamlValue::as_sequence)
+        .is_some_and(|list| !list.is_empty());
+    if has_providers {
+        return true;
+    }
+    [
+        "include-all",
+        "include-all-proxies",
+        "include-all-providers",
+    ]
+    .into_iter()
+    .any(|key| merged_mapping_get(group, key, 0).and_then(YamlValue::as_bool) == Some(true))
+}
+
+fn live_group_selection<'a>(live_proxies: &'a JsonValue, name: &str) -> Option<&'a str> {
+    live_proxies
+        .get("proxies")?
+        .get(name)?
+        .get("now")?
+        .as_str()
+        .filter(|value| !value.is_empty())
+}
+
+fn proxy_node_supports_udp(proxy: &serde_yaml::Mapping) -> bool {
+    let proxy_type = merged_mapping_get(proxy, "type", 0).and_then(YamlValue::as_str);
+    let explicit_udp = merged_mapping_get(proxy, "udp", 0).and_then(YamlValue::as_bool);
+    match proxy_type.map(str::to_ascii_lowercase).as_deref() {
+        Some("http" | "ssh") => false,
+        Some("ss" | "ssr" | "vmess" | "vless" | "trojan" | "socks5" | "snell") => {
+            explicit_udp == Some(true)
+        }
+        _ => explicit_udp != Some(false),
+    }
+}
+
+fn group_resolves_to_proxy<'a>(
+    candidate: &'a YamlValue,
+    group_name: &'a str,
+    group: &'a serde_yaml::Mapping,
+    live_proxies: Option<&'a JsonValue>,
+    require_udp: bool,
+    visited: &mut std::collections::HashSet<&'a str>,
+) -> bool {
+    if require_udp
+        && merged_mapping_get(group, "disable-udp", 0).and_then(YamlValue::as_bool) == Some(true)
+    {
+        return false;
+    }
+    if let Some(now) = live_proxies.and_then(|live| live_group_selection(live, group_name)) {
+        return target_resolves_to_proxy_inner(candidate, now, live_proxies, require_udp, visited);
+    }
+    let group_type = merged_mapping_get(group, "type", 0).and_then(YamlValue::as_str);
+    let members = merged_mapping_get(group, "proxies", 0).and_then(YamlValue::as_sequence);
+    if group_type == Some("select") {
+        // Prefer `default-selected` (including preserved live selections written
+        // during rebuild) before falling back to the first listed member.
+        if let Some(selected) = merged_mapping_get(group, "default-selected", 0)
+            .and_then(YamlValue::as_str)
+            .filter(|value| !value.is_empty())
+            .or_else(|| members.and_then(|list| list.iter().find_map(YamlValue::as_str)))
+        {
+            return target_resolves_to_proxy_inner(
+                candidate,
+                selected,
+                live_proxies,
+                require_udp,
+                visited,
+            );
+        }
+        return group_has_dynamic_proxies(group);
+    }
+    if group_has_dynamic_proxies(group) {
+        return true;
+    }
+    members.is_some_and(|list| {
+        if require_udp
+            && list.iter().filter_map(YamlValue::as_str).any(|member| {
+                matches!(
+                    member.trim().to_ascii_uppercase().as_str(),
+                    "DIRECT" | "PASS" | "COMPATIBLE"
+                ) || lookup_proxy_node(candidate, member).is_some_and(|node| {
+                    merged_mapping_get(node, "type", 0).and_then(YamlValue::as_str)
+                        == Some("direct")
+                })
+            })
+        {
+            return false;
+        }
+        list.iter().filter_map(YamlValue::as_str).any(|member| {
+            target_resolves_to_proxy_inner(candidate, member, live_proxies, require_udp, visited)
+        })
+    })
+}
+
+fn target_resolves_to_proxy_inner<'a>(
+    candidate: &'a YamlValue,
+    target: &'a str,
+    live_proxies: Option<&'a JsonValue>,
+    require_udp: bool,
+    visited: &mut std::collections::HashSet<&'a str>,
+) -> bool {
+    if target.eq_ignore_ascii_case("GLOBAL") {
+        if !visited.insert("GLOBAL") {
+            return false;
+        }
+        return live_proxies
+            .and_then(|live| live_group_selection(live, "GLOBAL"))
+            .is_some_and(|now| {
+                target_resolves_to_proxy_inner(candidate, now, live_proxies, require_udp, visited)
+            });
+    }
+    if target.is_empty()
+        || target == crate::speed_test::SPEED_TEST_GROUP
+        || is_builtin_non_proxy_target(target)
+        || !visited.insert(target)
+    {
+        return false;
+    }
+    if let Some(group) = lookup_proxy_group(candidate, target) {
+        return group_resolves_to_proxy(
+            candidate,
+            target,
+            group,
+            live_proxies,
+            require_udp,
+            visited,
+        );
+    }
+    if let Some(proxy) = lookup_proxy_node(candidate, target) {
+        let proxy_type = merged_mapping_get(proxy, "type", 0).and_then(YamlValue::as_str);
+        if proxy_type.is_some_and(|kind| matches!(kind, "direct" | "reject" | "dns")) {
+            return false;
+        }
+        if require_udp && !proxy_node_supports_udp(proxy) {
+            return false;
+        }
+        return true;
+    }
+    true
+}
+
+fn target_resolves_to_proxy(
+    candidate: &YamlValue,
+    target: &str,
+    live_proxies: Option<&JsonValue>,
+    require_udp: bool,
+) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    target_resolves_to_proxy_inner(candidate, target, live_proxies, require_udp, &mut visited)
+}
+
+fn find_proxy_group_by_types(
+    candidate: &YamlValue,
+    groups: &[YamlValue],
+    allowed_types: &[&str],
+    name_allowed: fn(&str) -> bool,
+    live_proxies: Option<&JsonValue>,
+    require_udp: bool,
+) -> Option<String> {
+    for entry in groups {
+        let Some(group) = entry.as_mapping() else {
+            continue;
+        };
+        let group_type = merged_mapping_get(group, "type", 0).and_then(YamlValue::as_str);
+        if !group_type.is_some_and(|kind| allowed_types.contains(&kind)) {
+            continue;
+        }
+        if merged_mapping_get(group, "hidden", 0).and_then(YamlValue::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(name) = merged_mapping_get(group, "name", 0).and_then(YamlValue::as_str) else {
+            continue;
+        };
+        if name == crate::speed_test::SPEED_TEST_GROUP
+            || name.eq_ignore_ascii_case("GLOBAL")
+            || is_builtin_non_proxy_target(name)
+            || !name_allowed(name)
+        {
+            continue;
+        }
+        if target_resolves_to_proxy(candidate, name, live_proxies, require_udp) {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+fn fallback_proxy_target(
+    candidate: &YamlValue,
+    name_allowed: fn(&str) -> bool,
+    live_proxies: Option<&JsonValue>,
+    require_udp: bool,
+) -> Option<String> {
+    let map = candidate.as_mapping()?;
+    if let Some(groups) =
+        merged_mapping_get(map, "proxy-groups", 0).and_then(YamlValue::as_sequence)
+    {
+        if let Some(select_group) = find_proxy_group_by_types(
+            candidate,
+            groups,
+            &["select"],
+            name_allowed,
+            live_proxies,
+            require_udp,
+        ) {
+            return Some(select_group);
+        }
+        if let Some(auto_group) = find_proxy_group_by_types(
+            candidate,
+            groups,
+            &["url-test", "fallback", "load-balance"],
+            name_allowed,
+            live_proxies,
+            require_udp,
+        ) {
+            return Some(auto_group);
+        }
+    }
+    let proxies = merged_mapping_get(map, "proxies", 0)?.as_sequence()?;
+    for entry in proxies {
+        let Some(proxy) = entry.as_mapping() else {
+            continue;
+        };
+        let proxy_type = merged_mapping_get(proxy, "type", 0).and_then(YamlValue::as_str);
+        if proxy_type.is_some_and(|kind| matches!(kind, "direct" | "reject" | "dns")) {
+            continue;
+        }
+        if require_udp && !proxy_node_supports_udp(proxy) {
+            continue;
+        }
+        let Some(name) = merged_mapping_get(proxy, "name", 0).and_then(YamlValue::as_str) else {
+            continue;
+        };
+        if name != crate::speed_test::SPEED_TEST_GROUP
+            && !name.eq_ignore_ascii_case("GLOBAL")
+            && !is_builtin_non_proxy_target(name)
+            && name_allowed(name)
+        {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+fn fallback_proxy_group_for_dns(
+    candidate: &YamlValue,
+    live_proxies: Option<&JsonValue>,
+    require_udp: bool,
+) -> Option<String> {
+    fallback_proxy_target(
+        candidate,
+        is_safe_mihomo_dns_fragment,
+        live_proxies,
+        require_udp,
+    )
+}
+
+fn proxy_target_for_webrtc_rules(candidate: &YamlValue) -> Option<String> {
+    effective_match_rule_target(candidate)
+        .filter(|target| {
+            is_valid_mihomo_rule_target(target)
+                && (lookup_proxy_group(candidate, target).is_some()
+                    || lookup_proxy_node(candidate, target).is_some())
+                && target_resolves_to_proxy(candidate, target, None, true)
+        })
+        .or_else(|| fallback_proxy_target(candidate, is_valid_mihomo_rule_target, None, true))
+}
+
+fn normalize_rule_tokens(rule: &str) -> String {
+    rule.chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+fn protected_stun_udp_port(candidate: &YamlValue, rule: &str) -> Option<u16> {
+    let normalized = normalize_rule_tokens(rule);
+    for port in WEBRTC_STUN_UDP_PORTS {
+        let port_prefix = format!("AND,((NETWORK,UDP),(DST-PORT,{port})),");
+        let reversed_prefix = format!("AND,((DST-PORT,{port}),(NETWORK,UDP)),");
+        let Some(rest) = normalized
+            .strip_prefix(&port_prefix)
+            .or_else(|| normalized.strip_prefix(&reversed_prefix))
+        else {
+            continue;
+        };
+        let raw_target = rule
+            .rsplit_once(")),")
+            .and_then(|(_, tail)| tail.split(',').next())
+            .map_or("", str::trim);
+        let target_upper = rest.split(',').next().unwrap_or("");
+        if target_upper.is_empty() || matches!(target_upper, "DIRECT" | "PASS" | "COMPATIBLE") {
+            return None;
+        }
+        if matches!(target_upper, "REJECT" | "REJECT-DROP")
+            || target_resolves_to_proxy(candidate, raw_target, None, true)
+        {
+            return Some(port);
+        }
+        return None;
+    }
+    None
+}
+
+fn leading_protected_stun_ports(candidate: &YamlValue, existing_rules: &[YamlValue]) -> Vec<u16> {
+    let mut already_protected = Vec::new();
+    for entry in existing_rules {
+        let Some(port) = entry
+            .as_str()
+            .and_then(|rule| protected_stun_udp_port(candidate, rule))
+        else {
+            break;
+        };
+        already_protected.push(port);
+    }
+    already_protected
+}
+
+/// Returns `true` when the compiled runtime config has unshadowed protective
+/// STUN UDP rules for all monitored ports at the very top of `rules`.
+pub(crate) fn rules_protect_webrtc(candidate: &YamlValue) -> bool {
+    let Ok(YamlValue::Sequence(existing_rules)) =
+        crate::prism::host::effective_runtime_rules(candidate)
+    else {
+        return false;
+    };
+    let protected = leading_protected_stun_ports(candidate, &existing_rules);
+    WEBRTC_STUN_UDP_PORTS
+        .iter()
+        .all(|port| protected.contains(port))
+}
+
+/// Prepend STUN UDP rules (`3478`, `19302`) routing through the profile's
+/// active proxy target so rule-mode WebRTC probes do not bypass to `DIRECT`
+/// via direct-routed STUN servers while keeping voice/video calls usable.
+pub(crate) fn inject_webrtc_leak_protection_rules(candidate: &mut YamlValue) {
+    let Some(target) = proxy_target_for_webrtc_rules(candidate) else {
+        return;
+    };
+    let existing_rules = match crate::prism::host::effective_runtime_rules(candidate) {
+        Ok(YamlValue::Sequence(rules)) => rules,
+        Ok(YamlValue::Null) => Vec::new(),
+        _ => return,
+    };
+    // Only treat a port as already protected when a protective STUN rule sits
+    // at the very top of `rules` before any unrelated or DIRECT rule.
+    let already_protected = leading_protected_stun_ports(candidate, &existing_rules);
+    let mut prepended = Vec::with_capacity(WEBRTC_STUN_UDP_PORTS.len());
+    for port in WEBRTC_STUN_UDP_PORTS {
+        if !already_protected.contains(&port) {
+            prepended.push(YamlValue::String(format!(
+                "AND,((NETWORK,UDP),(DST-PORT,{port})),{target}"
+            )));
+        }
+    }
+    if prepended.is_empty() {
+        return;
+    }
+    prepended.extend(existing_rules);
+    if let Some(map) = candidate.as_mapping_mut() {
+        remove_keys_resolved(map, &["rules"]);
+        map.insert(
+            YamlValue::String("rules".to_owned()),
+            YamlValue::Sequence(prepended),
+        );
+    }
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn format_dns_base(base: &str) -> String {
+    if !base.contains("://") && !base.starts_with('[') && base.matches(':').count() >= 2 {
+        format!("[{base}]")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn encode_mihomo_dns_dialer(dialer: &str) -> String {
+    let mut encoded = String::with_capacity(dialer.len());
+    for ch in dialer.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            ' ' => encoded.push_str("%20"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded
+}
+
+fn tag_dns_server_with_dialer(server: &str, dialer: &str) -> String {
+    let trimmed = server.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("system")
+        || starts_with_ignore_ascii_case(trimmed, "dhcp://")
+        || starts_with_ignore_ascii_case(trimmed, "rcode:")
+    {
+        return trimmed.to_owned();
+    }
+    let encoded_dialer = encode_mihomo_dns_dialer(dialer);
+    if let Some((base, fragment)) = trimmed.split_once('#') {
+        let parts: Vec<&str> = fragment
+            .split('&')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        // A fragment segment without `=` is an explicit Mihomo dialer/proxy;
+        // preserve it. Segments with `=` are options (e.g. `h3=false`,
+        // `disable-ipv6=true`), so prepend the selected dialer alongside them.
+        if parts.iter().any(|part| !part.contains('=')) {
+            return trimmed.to_owned();
+        }
+        let formatted_base = format_dns_base(base);
+        return if parts.is_empty() {
+            format!("{formatted_base}#{encoded_dialer}")
+        } else {
+            format!("{formatted_base}#{encoded_dialer}&{}", parts.join("&"))
+        };
+    }
+    format!("{}#{encoded_dialer}", format_dns_base(trimmed))
+}
+
+fn tag_policy_value_with_dialer(value: &YamlValue, dialer: &str) -> YamlValue {
+    match value {
+        YamlValue::String(server) => YamlValue::String(tag_dns_server_with_dialer(server, dialer)),
+        YamlValue::Sequence(items) => YamlValue::Sequence(
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str().map_or_else(
+                        || item.clone(),
+                        |server| YamlValue::String(tag_dns_server_with_dialer(server, dialer)),
+                    )
+                })
+                .collect(),
+        ),
+        YamlValue::Null
+        | YamlValue::Bool(_)
+        | YamlValue::Number(_)
+        | YamlValue::Mapping(_)
+        | YamlValue::Tagged(_) => value.clone(),
+    }
+}
+
+fn policy_key_uses_geosite(raw: &str) -> bool {
+    raw.split(',').any(|part| {
+        part.split_once(':')
+            .is_some_and(|(prefix, _)| prefix.trim().eq_ignore_ascii_case("geosite"))
+    })
+}
+
+fn policy_contains_geosite_category(policy: &serde_yaml::Mapping, category: &str) -> bool {
+    policy.keys().any(|key| {
+        key.as_str().is_some_and(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.split_once(':').is_some_and(|(prefix, rest)| {
+                prefix.trim().eq_ignore_ascii_case("geosite")
+                    && rest
+                        .split(',')
+                        .any(|item| item.trim().eq_ignore_ascii_case(category))
+            }) {
+                return true;
             }
-            if let Some(value) = merged_mapping_get(profile_dns, name, 0) {
-                overlay.insert(YamlValue::String(name.to_owned()), value.clone());
+            trimmed.split(',').any(|part| {
+                part.split_once(':').is_some_and(|(prefix, value)| {
+                    prefix.trim().eq_ignore_ascii_case("geosite")
+                        && value.trim().eq_ignore_ascii_case(category)
+                })
+            })
+        })
+    })
+}
+
+fn insert_filtered_policy_entries(
+    target: &mut serde_yaml::Mapping,
+    entries: &serde_yaml::Mapping,
+    has_geosite: bool,
+    default_dialer: Option<&str>,
+) {
+    for (key, value) in entries {
+        if !has_geosite && key.as_str().is_some_and(policy_key_uses_geosite) {
+            continue;
+        }
+        let next_value = default_dialer.map_or_else(
+            || value.clone(),
+            |dialer| tag_policy_value_with_dialer(value, dialer),
+        );
+        target.insert(key.clone(), next_value);
+    }
+}
+
+fn build_anti_leak_nameserver_policy(
+    domestic_servers: &[String],
+    profile_policy: Option<&serde_yaml::Mapping>,
+    explicit_overlay_policy: Option<&serde_yaml::Mapping>,
+    has_geosite: bool,
+    profile_default_dialer: Option<&str>,
+) -> serde_yaml::Mapping {
+    let domestic_direct: Vec<String> = domestic_servers
+        .iter()
+        .map(|server| tag_dns_server_with_dialer(server, "DIRECT"))
+        .collect();
+    let domestic_seq = yaml_string_sequence(&domestic_direct);
+    let mut policy = serde_yaml::Mapping::new();
+    // Place explicit profile and overlay policies ahead of generated defaults
+    // so split-horizon or domain-specific overrides take precedence.
+    if let Some(profile_entries) = profile_policy {
+        insert_filtered_policy_entries(
+            &mut policy,
+            profile_entries,
+            has_geosite,
+            profile_default_dialer,
+        );
+    }
+    if let Some(overlay_entries) = explicit_overlay_policy {
+        insert_filtered_policy_entries(&mut policy, overlay_entries, has_geosite, None);
+    }
+    if has_geosite {
+        if !policy_contains_geosite_category(&policy, "cn") {
+            policy.insert(
+                YamlValue::String("geosite:cn".to_owned()),
+                domestic_seq.clone(),
+            );
+        }
+        if !policy_contains_geosite_category(&policy, "private") {
+            policy.insert(
+                YamlValue::String("geosite:private".to_owned()),
+                domestic_seq,
+            );
+        }
+    } else {
+        for pattern in FALLBACK_DOMESTIC_POLICY_PATTERNS {
+            let key = YamlValue::String(pattern.to_owned());
+            if !policy.contains_key(&key) {
+                policy.insert(key, domestic_seq.clone());
             }
         }
     }
-    let has_proxy_servers = merged_mapping_get(overlay, "proxy-server-nameserver", 0)
-        .and_then(YamlValue::as_sequence)
-        .is_some_and(|servers| !servers.is_empty());
-    if !has_proxy_servers {
-        if let Some(servers) = merged_mapping_get(overlay, "nameserver", 0)
-            .filter(|value| value.as_sequence().is_some_and(|list| !list.is_empty()))
-            .cloned()
-        {
-            remove_keys_resolved(overlay, &["proxy-server-nameserver"]);
-            overlay.insert(
-                YamlValue::String("proxy-server-nameserver".to_owned()),
-                servers,
-            );
+    policy
+}
+
+fn ensure_non_empty_dns_list(
+    overlay: &mut serde_yaml::Mapping,
+    key: &str,
+    fallback_servers: &[String],
+) -> bool {
+    if non_empty_yaml_string_list(overlay, key).is_none() {
+        remove_keys_resolved(overlay, &[key]);
+        overlay.insert(
+            YamlValue::String(key.to_owned()),
+            yaml_string_sequence(fallback_servers),
+        );
+        return true;
+    }
+    false
+}
+
+fn inherit_dns_keys(
+    overlay: &mut serde_yaml::Mapping,
+    profile: Option<&serde_yaml::Mapping>,
+    keys: &[&str],
+) {
+    let Some(profile_dns) = profile else {
+        return;
+    };
+    for name in keys {
+        if merged_mapping_get(overlay, name, 0).is_some() {
+            continue;
         }
+        if let Some(value) = merged_mapping_get(profile_dns, name, 0) {
+            overlay.insert(YamlValue::String((*name).to_owned()), value.clone());
+        }
+    }
+}
+
+fn strip_geosite_from_policy_key(overlay: &mut serde_yaml::Mapping, key: &str) {
+    let Some(entries) = merged_mapping_get(overlay, key, 0)
+        .and_then(YamlValue::as_mapping)
+        .cloned()
+    else {
+        return;
+    };
+    let mut filtered = serde_yaml::Mapping::new();
+    insert_filtered_policy_entries(&mut filtered, &entries, false, None);
+    remove_keys_resolved(overlay, &[key]);
+    if !filtered.is_empty() {
+        overlay.insert(
+            YamlValue::String(key.to_owned()),
+            YamlValue::Mapping(filtered),
+        );
+    }
+}
+
+fn apply_split_anti_leak_dns(
+    overlay: &mut serde_yaml::Mapping,
+    profile: Option<&serde_yaml::Mapping>,
+    domestic: &[String],
+    overseas: Vec<String>,
+    match_routes_to_proxy: bool,
+    fallback_proxy_group: Option<&str>,
+    has_geosite: bool,
+) {
+    inherit_dns_keys(overlay, profile, &ANTI_LEAK_INHERITED_DNS_KEYS);
+    if !has_geosite {
+        strip_geosite_from_policy_key(overlay, "proxy-server-nameserver-policy");
+    }
+    ensure_non_empty_dns_list(overlay, "proxy-server-nameserver", domestic);
+    let synthesized_direct = ensure_non_empty_dns_list(overlay, "direct-nameserver", domestic);
+    if synthesized_direct
+        && merged_mapping_get(overlay, "direct-nameserver-follow-policy", 0).is_none()
+    {
+        overlay.insert(
+            YamlValue::String("direct-nameserver-follow-policy".to_owned()),
+            YamlValue::Bool(true),
+        );
+    }
+    remove_keys_resolved(overlay, &["respect-rules", "fallback", "fallback-filter"]);
+    overlay.insert(
+        YamlValue::String("respect-rules".to_owned()),
+        YamlValue::Bool(true),
+    );
+    let remote_nameservers: Vec<String> = if match_routes_to_proxy {
+        overseas
+    } else if let Some(group) = fallback_proxy_group {
+        overseas
+            .iter()
+            .map(|server| tag_dns_server_with_dialer(server, group))
+            .collect()
+    } else {
+        overseas
+    };
+    remove_keys_resolved(overlay, &["nameserver"]);
+    overlay.insert(
+        YamlValue::String("nameserver".to_owned()),
+        yaml_string_sequence(&remote_nameservers),
+    );
+    let profile_had_respect_rules = profile
+        .and_then(|profile_dns| merged_mapping_get(profile_dns, "respect-rules", 0))
+        .and_then(YamlValue::as_bool)
+        == Some(true);
+    let profile_policy = profile
+        .and_then(|profile_dns| merged_mapping_get(profile_dns, "nameserver-policy", 0))
+        .and_then(YamlValue::as_mapping);
+    let explicit_overlay_policy = merged_mapping_get(overlay, "nameserver-policy", 0)
+        .and_then(YamlValue::as_mapping)
+        .cloned();
+    let merged_policy = build_anti_leak_nameserver_policy(
+        domestic,
+        profile_policy,
+        explicit_overlay_policy.as_ref(),
+        has_geosite,
+        (!profile_had_respect_rules).then_some("DIRECT"),
+    );
+    remove_keys_resolved(overlay, &["nameserver-policy"]);
+    overlay.insert(
+        YamlValue::String("nameserver-policy".to_owned()),
+        YamlValue::Mapping(merged_policy),
+    );
+}
+
+/// Complete the overlay's `dns` section from the profile's.
+///
+/// When both domestic (`nameserver`) and remote anti-leak (`fallback`) servers
+/// are configured, anti-leak split routing is applied so rule mode never leaks
+/// unknown or international lookups (such as `GEOIP,CN` checks) to domestic
+/// resolvers and `DIRECT` rules never stall on blocked direct overseas `DoH`:
+/// - `nameserver` uses the remote anti-leak servers routed via proxy
+///   (`respect-rules: true`, or tagged `#<group>` on `MATCH,DIRECT` profiles).
+/// - `nameserver-policy` keeps explicit profile/overlay policies first, then
+///   appends domestic/private defaults (`geosite:cn` / `geosite:private` when
+///   `geosite.dat` is present, or suffix patterns otherwise) tagged `#DIRECT`.
+/// - `proxy-server-nameserver` and `direct-nameserver` inherit non-empty
+///   profile lists or default to the domestic servers, enabling
+///   `direct-nameserver-follow-policy` when `direct-nameserver` is synthesized
+///   (unless explicitly set) so split-horizon `DIRECT` policies keep working.
+/// - `fallback` and `fallback-filter` are removed so domestic resolvers are
+///   never queried before remote resolvers.
+fn keep_profile_dns_routing(
+    overlay: &mut serde_yaml::Mapping,
+    profile: Option<&serde_yaml::Mapping>,
+    match_routes_to_proxy: bool,
+    fallback_proxy_group: Option<&str>,
+    has_geosite: bool,
+) {
+    let domestic_servers = non_empty_yaml_string_list(overlay, "nameserver");
+    let overseas_servers = non_empty_yaml_string_list(overlay, "fallback");
+
+    if let (Some(domestic), Some(overseas)) = (domestic_servers, overseas_servers) {
+        if match_routes_to_proxy || fallback_proxy_group.is_some() {
+            apply_split_anti_leak_dns(
+                overlay,
+                profile,
+                &domestic,
+                overseas,
+                match_routes_to_proxy,
+                fallback_proxy_group,
+                has_geosite,
+            );
+            return;
+        }
+    }
+
+    inherit_dns_keys(overlay, profile, &PROFILE_DNS_ROUTING_KEYS);
+    if let Some(servers) = non_empty_yaml_string_list(overlay, "nameserver") {
+        ensure_non_empty_dns_list(overlay, "proxy-server-nameserver", &servers);
     }
 }
 
@@ -1069,8 +1957,18 @@ async fn apply_runtime_dns_inner(
             .map_err(read_error)?;
         let proxies = read_controller_json(proxy_response, "live proxy snapshot", background_only)
             .map_err(current_error)?;
-        let mut candidate = dns_candidate(&source, &live, requested_enabled, requested_dns.as_ref())
-            .map_err(current_error)?;
+        let has_geosite = crate::core_manager::resolve_app_paths(&app)
+            .ok()
+            .is_some_and(|paths| core_has_geosite(&paths.core_dir));
+        let mut candidate = dns_candidate_with_context(
+            &source,
+            &live,
+            requested_enabled,
+            requested_dns.as_ref(),
+            has_geosite,
+            Some(&proxies),
+        )
+        .map_err(current_error)?;
         let selections =
             preserve_selector_choices(&mut candidate, &proxies).map_err(current_error)?;
         let payload = serde_yaml::to_string(&candidate)
@@ -1441,27 +2339,294 @@ mod tests {
 
     #[test]
     fn dns_overlay_keeps_the_profile_dns_routing() {
-        let source = "dns:\n  enable: true\n  nameserver: [192.0.2.1]\n  proxy-server-nameserver: [192.0.2.53]\n  fallback-filter: {geoip: false}\n  nameserver-policy: {'+.lan': 192.0.2.9}\n";
+        let source = "dns:\n  enable: true\n  nameserver: [192.0.2.1]\n  proxy-server-nameserver: [192.0.2.53]\n  fallback-filter: {geoip: false}\n  nameserver-policy: {'+.lan': 192.0.2.9}\nrules:\n  - MATCH,Proxy\n";
         let dns = serde_json::json!({
             "enable": true,
             "nameserver": ["https://doh.pub/dns-query"],
             "fallback": ["https://dns.google/dns-query"],
         });
-        let candidate = dns_candidate(source, &serde_json::json!({}), true, Some(&dns)).unwrap();
+        let candidate =
+            dns_candidate_with_geosite(source, &serde_json::json!({}), true, Some(&dns), true)
+                .unwrap();
         let out = &candidate["dns"];
         assert_eq!(
             out["proxy-server-nameserver"][0].as_str(),
             Some("192.0.2.53")
         );
-        assert_eq!(out["fallback-filter"]["geoip"].as_bool(), Some(false));
+        assert_eq!(
+            out["direct-nameserver"][0].as_str(),
+            Some("https://doh.pub/dns-query")
+        );
+        assert_eq!(out["respect-rules"].as_bool(), Some(true));
+        assert!(out.get("fallback").is_none());
+        assert!(out.get("fallback-filter").is_none());
+        assert_eq!(
+            out["nameserver"][0].as_str(),
+            Some("https://dns.google/dns-query")
+        );
         assert_eq!(
             out["nameserver-policy"]["+.lan"].as_str(),
-            Some("192.0.2.9")
+            Some("192.0.2.9#DIRECT")
         );
+        assert_eq!(
+            out["nameserver-policy"]["geosite:cn"][0].as_str(),
+            Some("https://doh.pub/dns-query#DIRECT")
+        );
+        assert_eq!(
+            out["nameserver-policy"]["geosite:private"][0].as_str(),
+            Some("https://doh.pub/dns-query#DIRECT")
+        );
+    }
+
+    #[test]
+    fn dns_overlay_fixes_respect_rules_false_and_empty_direct_nameserver() {
+        let source = "\
+dns:
+  enable: true
+  respect-rules: false
+  fallback: []
+  fallback-filter: {geoip: true, geoip-code: CN}
+  proxy-server-nameserver: [119.29.29.29, 'https://dns.alidns.com/dns-query']
+  direct-nameserver: []
+rules:
+  - PROCESS-NAME,Spotify.exe,DIRECT
+  - GEOIP,CN,DIRECT
+  - MATCH,YKKCLOUD
+";
+        let dns = saved_dns_payload(None, None);
+        let candidate =
+            dns_candidate_with_geosite(source, &serde_json::json!({}), true, Some(&dns), true)
+                .unwrap();
+        let out = &candidate["dns"];
+        assert_eq!(out["respect-rules"].as_bool(), Some(true));
+        assert!(out.get("fallback").is_none());
+        assert!(out.get("fallback-filter").is_none());
+        assert_eq!(
+            out["nameserver"],
+            serde_yaml::from_str::<YamlValue>(
+                "[https://dns.cloudflare.com/dns-query, https://dns.google/dns-query]"
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            out["proxy-server-nameserver"][0].as_str(),
+            Some("119.29.29.29")
+        );
+        assert_eq!(
+            out["direct-nameserver"],
+            serde_yaml::from_str::<YamlValue>(
+                "[https://doh.pub/dns-query, https://dns.alidns.com/dns-query]"
+            )
+            .unwrap()
+        );
+        assert_eq!(out["direct-nameserver-follow-policy"].as_bool(), Some(true));
+        assert_eq!(
+            out["nameserver-policy"]["geosite:cn"],
+            serde_yaml::from_str::<YamlValue>(
+                "[https://doh.pub/dns-query#DIRECT, https://dns.alidns.com/dns-query#DIRECT]"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn dns_overlay_without_geosite_uses_suffix_policies_without_geosite_keys() {
+        let source = "dns: {enable: true}\nrules: ['GEOIP,CN,DIRECT', 'MATCH,Proxy']\n";
+        let dns = saved_dns_payload(None, None);
+        let candidate =
+            dns_candidate_with_geosite(source, &serde_json::json!({}), true, Some(&dns), false)
+                .unwrap();
+        let policy = candidate["dns"]["nameserver-policy"].as_mapping().unwrap();
+        assert!(
+            policy
+                .keys()
+                .all(|key| !key.as_str().unwrap_or("").starts_with("geosite:")),
+            "must not emit geosite: keys when geosite.dat is absent"
+        );
+        assert_eq!(
+            policy[YamlValue::String("+.cn".to_owned())][0].as_str(),
+            Some("https://doh.pub/dns-query#DIRECT")
+        );
+        assert_eq!(
+            policy[YamlValue::String("*.lan".to_owned())][0].as_str(),
+            Some("https://doh.pub/dns-query#DIRECT")
+        );
+    }
+
+    #[test]
+    fn dns_overlay_match_direct_tags_remote_dns_with_primary_proxy_group() {
+        let source = "\
+proxy-groups:
+  - {name: AdBlock, type: select, proxies: [REJECT, DIRECT]}
+  - {name: ZEPHYR-SPEED-TEST, type: select, proxies: [HK-01]}
+  - {name: '🚀 Proxy', type: select, proxies: [HK-01, DIRECT]}
+proxies:
+  - {name: HK-01, type: socks5, server: 192.0.2.10, port: 1080}
+rules:
+  - DOMAIN-SUFFIX,google.com,'🚀 Proxy'
+  - GEOIP,CN,DIRECT
+  - MATCH,DIRECT
+";
+        let dns = saved_dns_payload(None, None);
+        let candidate =
+            dns_candidate_with_geosite(source, &serde_json::json!({}), true, Some(&dns), true)
+                .unwrap();
+        let out = &candidate["dns"];
+        assert_eq!(
+            out["nameserver"][0].as_str(),
+            Some("https://dns.cloudflare.com/dns-query#🚀%20Proxy")
+        );
+        assert_eq!(
+            out["nameserver"][1].as_str(),
+            Some("https://dns.google/dns-query#🚀%20Proxy")
+        );
+        assert_eq!(
+            out["proxy-server-nameserver"][0].as_str(),
+            Some("https://doh.pub/dns-query")
+        );
+        assert_eq!(
+            out["direct-nameserver"][0].as_str(),
+            Some("https://doh.pub/dns-query")
+        );
+    }
+
+    #[test]
+    fn dns_overlay_preserves_profile_geosite_and_non_empty_direct_nameserver() {
+        let source = "\
+dns:
+  enable: true
+  direct-nameserver: [223.6.6.6]
+  nameserver-policy:
+    'geosite:cn,private': [114.114.114.114]
+    '+.corp.lan': 10.0.0.53
+rules:
+  - MATCH,Proxy
+";
+        let dns = saved_dns_payload(None, None);
+        let candidate =
+            dns_candidate_with_geosite(source, &serde_json::json!({}), true, Some(&dns), true)
+                .unwrap();
+        let out = &candidate["dns"];
+        assert_eq!(out["direct-nameserver"][0].as_str(), Some("223.6.6.6"));
+        let policy = out["nameserver-policy"].as_mapping().unwrap();
+        assert!(policy
+            .get(YamlValue::String("geosite:cn".to_owned()))
+            .is_none());
+        assert!(policy
+            .get(YamlValue::String("geosite:private".to_owned()))
+            .is_none());
+        assert_eq!(
+            policy[YamlValue::String("geosite:cn,private".to_owned())][0].as_str(),
+            Some("114.114.114.114#DIRECT")
+        );
+        assert_eq!(
+            policy[YamlValue::String("+.corp.lan".to_owned())].as_str(),
+            Some("10.0.0.53#DIRECT")
+        );
+    }
+
+    #[test]
+    fn dns_overlay_single_list_mode_keeps_profile_fallback_filter() {
+        let source = "\
+dns:
+  enable: true
+  nameserver: [192.0.2.1]
+  fallback-filter: {geoip: false}
+  direct-nameserver: []
+";
+        let dns = serde_json::json!({
+            "enable": true,
+            "nameserver": ["https://doh.pub/dns-query"],
+            "fallback": [],
+        });
+        let candidate =
+            dns_candidate_with_geosite(source, &serde_json::json!({}), true, Some(&dns), true)
+                .unwrap();
+        let out = &candidate["dns"];
         assert_eq!(
             out["nameserver"][0].as_str(),
             Some("https://doh.pub/dns-query")
         );
+        assert_eq!(out["fallback-filter"]["geoip"].as_bool(), Some(false));
+        assert_eq!(
+            out["direct-nameserver"],
+            serde_yaml::from_str::<YamlValue>("[]").unwrap(),
+            "single-list mode must not synthesize direct-nameserver"
+        );
+        assert_eq!(
+            out["proxy-server-nameserver"][0].as_str(),
+            Some("https://doh.pub/dns-query")
+        );
+    }
+
+    #[test]
+    fn tag_dns_server_with_dialer_handles_uri_and_special_forms() {
+        assert_eq!(
+            tag_dns_server_with_dialer("https://doh.pub/dns-query", "DIRECT"),
+            "https://doh.pub/dns-query#DIRECT"
+        );
+        assert_eq!(
+            tag_dns_server_with_dialer("tls://223.5.5.5", "DIRECT"),
+            "tls://223.5.5.5#DIRECT"
+        );
+        assert_eq!(
+            tag_dns_server_with_dialer("223.5.5.5", "DIRECT"),
+            "223.5.5.5#DIRECT"
+        );
+        assert_eq!(
+            tag_dns_server_with_dialer("[2400:3200::1]", "DIRECT"),
+            "[2400:3200::1]#DIRECT"
+        );
+        assert_eq!(
+            tag_dns_server_with_dialer("2400:3200::1", "DIRECT"),
+            "[2400:3200::1]#DIRECT"
+        );
+        assert_eq!(
+            tag_dns_server_with_dialer("https://doh.pub/dns-query#Custom", "DIRECT"),
+            "https://doh.pub/dns-query#Custom"
+        );
+        assert_eq!(
+            tag_dns_server_with_dialer("https://dns.google/dns-query#h3=false", "Proxy"),
+            "https://dns.google/dns-query#Proxy&h3=false"
+        );
+        assert_eq!(
+            tag_dns_server_with_dialer(
+                "https://dns.google/dns-query#disable-ipv6=true&h3=false",
+                "Proxy"
+            ),
+            "https://dns.google/dns-query#Proxy&disable-ipv6=true&h3=false"
+        );
+        assert_eq!(
+            tag_dns_server_with_dialer("https://dns.google/dns-query#Custom&h3=false", "Proxy"),
+            "https://dns.google/dns-query#Custom&h3=false"
+        );
+        assert_eq!(
+            tag_dns_server_with_dialer("https://dns.google/dns-query", "50% Proxy"),
+            "https://dns.google/dns-query#50%25%20Proxy"
+        );
+        assert_eq!(
+            tag_dns_server_with_dialer("https://dns.google/dns-query#h3=false", "100%20off"),
+            "https://dns.google/dns-query#100%2520off&h3=false"
+        );
+        assert_eq!(tag_dns_server_with_dialer("system", "DIRECT"), "system");
+        assert_eq!(
+            tag_dns_server_with_dialer("dhcp://en0", "DIRECT"),
+            "dhcp://en0"
+        );
+        assert_eq!(
+            tag_dns_server_with_dialer("rcode:refused", "DIRECT"),
+            "rcode:refused"
+        );
+    }
+
+    #[test]
+    fn core_has_geosite_requires_non_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!core_has_geosite(dir.path()));
+        std::fs::write(dir.path().join("geosite.dat"), b"").unwrap();
+        assert!(!core_has_geosite(dir.path()));
+        std::fs::write(dir.path().join("geosite.dat"), b"data").unwrap();
+        assert!(core_has_geosite(dir.path()));
     }
 
     #[test]
@@ -1833,5 +2998,581 @@ mod tests {
         assert_eq!(disabled["rules"], enabled["rules"]);
         let unauthenticated = dns_candidate("rules: []\n", &live, false, None).unwrap();
         assert!(unauthenticated.get("authentication").is_none());
+    }
+
+    #[test]
+    fn webrtc_rules_prepend_using_match_proxy_target() {
+        let mut yaml: YamlValue = serde_yaml::from_str(concat!(
+            "mode: rule\n",
+            "proxy-groups:\n",
+            "  - name: YKKCLOUD\n",
+            "    type: select\n",
+            "    proxies: [JP-01]\n",
+            "rules:\n",
+            "  - DOMAIN-SUFFIX,bilibili.com,DIRECT\n",
+            "  - GEOIP,CN,DIRECT\n",
+            "  - MATCH,YKKCLOUD\n",
+        ))
+        .unwrap();
+        inject_webrtc_leak_protection_rules(&mut yaml);
+        let rules: Vec<&str> = yaml["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "AND,((NETWORK,UDP),(DST-PORT,3478)),YKKCLOUD",
+                "AND,((NETWORK,UDP),(DST-PORT,19302)),YKKCLOUD",
+                "DOMAIN-SUFFIX,bilibili.com,DIRECT",
+                "GEOIP,CN,DIRECT",
+                "MATCH,YKKCLOUD",
+            ]
+        );
+    }
+
+    #[test]
+    fn webrtc_rules_fall_back_to_primary_proxy_group_when_match_is_direct() {
+        let mut yaml: YamlValue = serde_yaml::from_str(concat!(
+            "mode: rule\n",
+            "proxy-groups:\n",
+            "  - name: AdBlock\n",
+            "    type: select\n",
+            "    proxies: [REJECT, DIRECT]\n",
+            "  - name: '🚀 节点选择'\n",
+            "    type: select\n",
+            "    proxies: [JP-01, DIRECT]\n",
+            "rules:\n",
+            "  - DOMAIN-SUFFIX,google.com,🚀 节点选择\n",
+            "  - MATCH,DIRECT\n",
+        ))
+        .unwrap();
+        inject_webrtc_leak_protection_rules(&mut yaml);
+        let rules: Vec<&str> = yaml["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(rules[0], "AND,((NETWORK,UDP),(DST-PORT,3478)),🚀 节点选择");
+        assert_eq!(rules[1], "AND,((NETWORK,UDP),(DST-PORT,19302)),🚀 节点选择");
+    }
+
+    #[test]
+    fn webrtc_rules_are_idempotent_and_respect_existing_port_rules() {
+        let mut yaml: YamlValue = serde_yaml::from_str(concat!(
+            "mode: rule\n",
+            "proxy-groups:\n",
+            "  - name: Proxy\n",
+            "    type: select\n",
+            "    proxies: [JP-01]\n",
+            "rules:\n",
+            "  - AND,((DST-PORT,3478),(NETWORK,UDP)),REJECT\n",
+            "  - MATCH,Proxy\n",
+        ))
+        .unwrap();
+        inject_webrtc_leak_protection_rules(&mut yaml);
+        inject_webrtc_leak_protection_rules(&mut yaml);
+        let rules: Vec<&str> = yaml["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "AND,((NETWORK,UDP),(DST-PORT,19302)),Proxy",
+                "AND,((DST-PORT,3478),(NETWORK,UDP)),REJECT",
+                "MATCH,Proxy",
+            ]
+        );
+    }
+
+    #[test]
+    fn webrtc_rules_resolve_merge_keys_and_skip_when_no_proxy_target_exists() {
+        let mut merged: YamlValue = serde_yaml::from_str(concat!(
+            "base: &base\n",
+            "  rules:\n",
+            "    - DOMAIN-SUFFIX,miwifi.com,DIRECT\n",
+            "    - MATCH,Proxy\n",
+            "<<: *base\n",
+            "proxy-groups:\n",
+            "  - name: Proxy\n",
+            "    type: select\n",
+            "    proxies: [JP-01]\n",
+        ))
+        .unwrap();
+        inject_webrtc_leak_protection_rules(&mut merged);
+        let rules: Vec<&str> = merged["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "AND,((NETWORK,UDP),(DST-PORT,3478)),Proxy",
+                "AND,((NETWORK,UDP),(DST-PORT,19302)),Proxy",
+                "DOMAIN-SUFFIX,miwifi.com,DIRECT",
+                "MATCH,Proxy",
+            ]
+        );
+
+        let mut direct_only: YamlValue =
+            serde_yaml::from_str("mode: rule\nrules:\n  - MATCH,DIRECT\n").unwrap();
+        inject_webrtc_leak_protection_rules(&mut direct_only);
+        assert_eq!(
+            direct_only["rules"].as_sequence().unwrap().len(),
+            1,
+            "minimal direct-only profile must not receive broken proxy rules"
+        );
+    }
+
+    #[test]
+    fn webrtc_rules_skip_comma_group_names() {
+        let mut yaml: YamlValue = serde_yaml::from_str(concat!(
+            "mode: rule\n",
+            "proxy-groups:\n",
+            "  - name: 'Bad,Group'\n",
+            "    type: select\n",
+            "    proxies: [JP-01]\n",
+            "  - name: CleanProxy\n",
+            "    type: select\n",
+            "    proxies: [JP-01]\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        ))
+        .unwrap();
+        inject_webrtc_leak_protection_rules(&mut yaml);
+        let rules: Vec<&str> = yaml["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(rules[0], "AND,((NETWORK,UDP),(DST-PORT,3478)),CleanProxy");
+    }
+
+    #[test]
+    fn dns_policy_keeps_explicit_entries_first_and_strips_geosite_when_missing() {
+        let source = "\
+dns:
+  enable: true
+  direct-nameserver-follow-policy: false
+  nameserver-policy:
+    '+.corp.cn': 10.0.0.53
+    'geosite:cn': [114.114.114.114]
+rules:
+  - MATCH,Proxy
+";
+        let dns = saved_dns_payload(None, None);
+        let with_geo =
+            dns_candidate_with_geosite(source, &serde_json::json!({}), true, Some(&dns), true)
+                .unwrap();
+        // Profile explicitly set direct-nameserver-follow-policy: false — must be respected.
+        assert_eq!(
+            with_geo["dns"]["direct-nameserver-follow-policy"].as_bool(),
+            Some(false)
+        );
+        let keys_with_geo: Vec<&str> = with_geo["dns"]["nameserver-policy"]
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(keys_with_geo[0], "+.corp.cn");
+        assert_eq!(keys_with_geo[1], "geosite:cn");
+        assert_eq!(keys_with_geo[2], "geosite:private");
+
+        let without_geo =
+            dns_candidate_with_geosite(source, &serde_json::json!({}), true, Some(&dns), false)
+                .unwrap();
+        let keys_without_geo: Vec<&str> = without_geo["dns"]["nameserver-policy"]
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(keys_without_geo[0], "+.corp.cn");
+        assert!(
+            keys_without_geo.iter().all(|k| !k.contains("geosite:")),
+            "profile geosite: entries must be filtered when geosite.dat is absent"
+        );
+    }
+
+    #[test]
+    fn dns_and_webrtc_skip_direct_first_utility_groups_and_live_direct_selectors() {
+        let source = "\
+proxy-groups:
+  - {name: AdBlock, type: select, proxies: [REJECT, DIRECT, MainProxy]}
+  - {name: LocalOnly, type: select, proxies: [DIRECT]}
+  - {name: MainProxy, type: select, proxies: [JP-01, DIRECT]}
+  - {name: AutoProxy, type: url-test, proxies: [JP-01]}
+proxies:
+  - {name: JP-01, type: socks5, server: 192.0.2.10, port: 1080, udp: true}
+rules:
+  - MATCH,LocalOnly
+";
+        let mut yaml: YamlValue = serde_yaml::from_str(source).unwrap();
+        inject_webrtc_leak_protection_rules(&mut yaml);
+        let rules: Vec<&str> = yaml["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(rules[0], "AND,((NETWORK,UDP),(DST-PORT,3478)),MainProxy");
+        assert_eq!(rules[1], "AND,((NETWORK,UDP),(DST-PORT,19302)),MainProxy");
+
+        // When live /proxies reports MainProxy currently selected to DIRECT,
+        // DNS fallback must skip MainProxy and select AutoProxy instead.
+        let live_proxies = serde_json::json!({
+            "proxies": {
+                "LocalOnly": { "now": "DIRECT" },
+                "MainProxy": { "now": "DIRECT" },
+                "AutoProxy": { "now": "JP-01" },
+            }
+        });
+        let dns = saved_dns_payload(None, None);
+        let candidate = dns_candidate_with_context(
+            source,
+            &serde_json::json!({}),
+            true,
+            Some(&dns),
+            true,
+            Some(&live_proxies),
+        )
+        .unwrap();
+        assert_eq!(
+            candidate["dns"]["nameserver"][0].as_str(),
+            Some("https://dns.cloudflare.com/dns-query#AutoProxy")
+        );
+    }
+
+    #[test]
+    fn webrtc_rules_override_direct_and_shadowed_stun_rules() {
+        let mut with_direct: YamlValue = serde_yaml::from_str(concat!(
+            "mode: rule\n",
+            "proxy-groups:\n",
+            "  - {name: Proxy, type: select, proxies: [JP-01]}\n",
+            "rules:\n",
+            "  - AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT\n",
+            "  - GEOIP,CN,DIRECT\n",
+            "  - AND,((NETWORK,UDP),(DST-PORT,19302)),Proxy\n",
+            "  - MATCH,Proxy\n",
+        ))
+        .unwrap();
+        inject_webrtc_leak_protection_rules(&mut with_direct);
+        let rules: Vec<&str> = with_direct["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(rules[0], "AND,((NETWORK,UDP),(DST-PORT,3478)),Proxy");
+        assert_eq!(rules[1], "AND,((NETWORK,UDP),(DST-PORT,19302)),Proxy");
+        assert_eq!(rules[2], "AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT");
+
+        // Second call must be idempotent now that protective rules sit at the top.
+        inject_webrtc_leak_protection_rules(&mut with_direct);
+        assert_eq!(with_direct["rules"].as_sequence().unwrap().len(), 6);
+        assert!(rules_protect_webrtc(&with_direct));
+    }
+
+    #[test]
+    fn profile_nameserver_policy_preserves_direct_only_when_respect_rules_was_off() {
+        let with_respect_rules = "\
+dns:
+  enable: true
+  respect-rules: true
+  nameserver-policy:
+    '+.corp.lan': 10.0.0.53
+    '+.proxy.example': 'https://dns.example/dns-query#CustomProxy'
+rules:
+  - MATCH,Proxy
+";
+        let dns = saved_dns_payload(None, None);
+        let preserved = dns_candidate_with_geosite(
+            with_respect_rules,
+            &serde_json::json!({}),
+            true,
+            Some(&dns),
+            true,
+        )
+        .unwrap();
+        let preserved_policy = preserved["dns"]["nameserver-policy"].as_mapping().unwrap();
+        assert_eq!(
+            preserved_policy[YamlValue::String("+.corp.lan".to_owned())].as_str(),
+            Some("10.0.0.53"),
+            "profile already using respect-rules: true must keep policy servers untagged"
+        );
+        assert_eq!(
+            preserved_policy[YamlValue::String("+.proxy.example".to_owned())].as_str(),
+            Some("https://dns.example/dns-query#CustomProxy")
+        );
+
+        let without_respect_rules = "\
+dns:
+  enable: true
+  nameserver-policy:
+    '+.corp.lan': 10.0.0.53
+    '+.opt.lan': 'https://corp.dns/dns-query#h3=false'
+    '+.proxy.example': 'https://dns.example/dns-query#CustomProxy'
+rules:
+  - MATCH,Proxy
+";
+        let tagged = dns_candidate_with_geosite(
+            without_respect_rules,
+            &serde_json::json!({}),
+            true,
+            Some(&dns),
+            true,
+        )
+        .unwrap();
+        let tagged_policy = tagged["dns"]["nameserver-policy"].as_mapping().unwrap();
+        assert_eq!(
+            tagged_policy[YamlValue::String("+.corp.lan".to_owned())].as_str(),
+            Some("10.0.0.53#DIRECT")
+        );
+        assert_eq!(
+            tagged_policy[YamlValue::String("+.opt.lan".to_owned())].as_str(),
+            Some("https://corp.dns/dns-query#DIRECT&h3=false")
+        );
+        assert_eq!(
+            tagged_policy[YamlValue::String("+.proxy.example".to_owned())].as_str(),
+            Some("https://dns.example/dns-query#CustomProxy")
+        );
+    }
+
+    #[test]
+    fn webrtc_rules_skip_udp_disabled_groups_and_nodes_and_report_active_status() {
+        let mut yaml: YamlValue = serde_yaml::from_str(concat!(
+            "mode: rule\n",
+            "proxy-groups:\n",
+            "  - {name: NoUdpGroup, type: select, disable-udp: true, proxies: [UdpNode]}\n",
+            "  - {name: TcpOnlyGroup, type: select, proxies: [TcpOnlyNode]}\n",
+            "  - {name: GoodUdpGroup, type: select, proxies: [UdpNode]}\n",
+            "proxies:\n",
+            "  - {name: TcpOnlyNode, type: ss, server: 192.0.2.10, port: 443, udp: false}\n",
+            "  - {name: UdpNode, type: hysteria2, server: 192.0.2.11, port: 443}\n",
+            "rules:\n",
+            "  - MATCH,NoUdpGroup\n",
+        ))
+        .unwrap();
+        assert!(!rules_protect_webrtc(&yaml));
+        inject_webrtc_leak_protection_rules(&mut yaml);
+        let rules: Vec<&str> = yaml["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(rules[0], "AND,((NETWORK,UDP),(DST-PORT,3478)),GoodUdpGroup");
+        assert_eq!(
+            rules[1],
+            "AND,((NETWORK,UDP),(DST-PORT,19302)),GoodUdpGroup"
+        );
+        assert!(rules_protect_webrtc(&yaml));
+
+        let mut no_udp_anywhere: YamlValue = serde_yaml::from_str(concat!(
+            "mode: rule\n",
+            "proxy-groups:\n",
+            "  - {name: TcpOnlyGroup, type: select, disable-udp: true, proxies: [TcpOnlyNode]}\n",
+            "  - {name: HttpGroup, type: select, proxies: [HttpNode]}\n",
+            "  - {name: TrojanNoUdp, type: select, proxies: [TrojanNode]}\n",
+            "proxies:\n",
+            "  - {name: TcpOnlyNode, type: ss, server: 192.0.2.10, port: 443, udp: false}\n",
+            "  - {name: HttpNode, type: http, server: 192.0.2.12, port: 8080}\n",
+            "  - {name: TrojanNode, type: trojan, server: 192.0.2.13, port: 443}\n",
+            "rules:\n",
+            "  - MATCH,TcpOnlyGroup\n",
+        ))
+        .unwrap();
+        inject_webrtc_leak_protection_rules(&mut no_udp_anywhere);
+        assert_eq!(no_udp_anywhere["rules"].as_sequence().unwrap().len(), 1);
+        assert!(!rules_protect_webrtc(&no_udp_anywhere));
+    }
+
+    #[test]
+    fn webrtc_rules_respect_default_selected_direct_on_selectors() {
+        let mut yaml: YamlValue = serde_yaml::from_str(concat!(
+            "mode: rule\n",
+            "proxy-groups:\n",
+            "  - {name: Proxy, type: select, default-selected: DIRECT, proxies: [UdpNode, DIRECT]}\n",
+            "proxies:\n",
+            "  - {name: UdpNode, type: hysteria2, server: 192.0.2.11, port: 443}\n",
+            "rules:\n",
+            "  - AND,((NETWORK,UDP),(DST-PORT,3478)),Proxy\n",
+            "  - AND,((NETWORK,UDP),(DST-PORT,19302)),Proxy\n",
+            "  - MATCH,Proxy\n",
+        ))
+        .unwrap();
+        // `Proxy` has `default-selected: DIRECT`, so rules targeting it must not
+        // be reported as active WebRTC protection.
+        assert!(!rules_protect_webrtc(&yaml));
+
+        // Switching `default-selected` back to a UDP-capable node makes it active.
+        yaml["proxy-groups"][0]["default-selected"] = YamlValue::String("UdpNode".to_owned());
+        assert!(rules_protect_webrtc(&yaml));
+    }
+
+    #[test]
+    fn split_dns_skips_promotion_without_proxy_and_strips_proxy_policy_geosite() {
+        let reject_only = "\
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+rules:
+  - MATCH,REJECT
+";
+        let dns = saved_dns_payload(None, None);
+        let unchanged =
+            dns_candidate_with_geosite(reject_only, &serde_json::json!({}), true, Some(&dns), true)
+                .unwrap();
+        assert_eq!(
+            unchanged["dns"]["nameserver"][0].as_str(),
+            Some("https://doh.pub/dns-query"),
+            "without any proxy target, domestic nameserver must remain intact"
+        );
+        assert!(
+            unchanged["dns"].get("fallback").is_some(),
+            "without any proxy target, fallback list must remain intact"
+        );
+        assert!(unchanged["dns"].get("respect-rules").is_none());
+
+        let with_proxy_policy = "\
+dns:
+  enable: true
+  proxy-server-nameserver-policy:
+    'geosite:cn': [223.5.5.5]
+    '+.example.org': [119.29.29.29]
+rules:
+  - MATCH,Proxy
+";
+        let stripped = dns_candidate_with_geosite(
+            with_proxy_policy,
+            &serde_json::json!({}),
+            true,
+            Some(&dns),
+            false,
+        )
+        .unwrap();
+        let proxy_policy = stripped["dns"]["proxy-server-nameserver-policy"]
+            .as_mapping()
+            .unwrap();
+        assert!(proxy_policy
+            .get(YamlValue::String("geosite:cn".to_owned()))
+            .is_none());
+        assert!(proxy_policy
+            .get(YamlValue::String("+.example.org".to_owned()))
+            .is_some());
+    }
+
+    #[test]
+    fn split_dns_requires_udp_for_plain_ip_remote_and_handles_live_global_match() {
+        let http_only = "\
+proxy-groups:
+  - {name: HttpGroup, type: select, proxies: [HttpNode]}
+proxies:
+  - {name: HttpNode, type: http, server: 192.0.2.20, port: 8080}
+rules:
+  - MATCH,DIRECT
+";
+        // Plain-IP remote resolver needs UDP; HTTP-only proxy cannot carry it,
+        // so split promotion must stay on the compatibility path.
+        let plain_ip_dns = serde_json::json!({
+            "enable": true,
+            "nameserver": ["https://doh.pub/dns-query"],
+            "fallback": ["1.1.1.1"],
+        });
+        let plain_out = dns_candidate_with_geosite(
+            http_only,
+            &serde_json::json!({}),
+            true,
+            Some(&plain_ip_dns),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            plain_out["dns"]["nameserver"][0].as_str(),
+            Some("https://doh.pub/dns-query")
+        );
+        assert!(plain_out["dns"].get("fallback").is_some());
+
+        // TCP-based DoH remote resolver works cleanly over HTTP proxies.
+        let doh_dns = saved_dns_payload(None, None);
+        let doh_out = dns_candidate_with_geosite(
+            http_only,
+            &serde_json::json!({}),
+            true,
+            Some(&doh_dns),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            doh_out["dns"]["nameserver"][0].as_str(),
+            Some("https://dns.cloudflare.com/dns-query#HttpGroup")
+        );
+
+        // `MATCH,GLOBAL` with live `GLOBAL` pointing to a proxy must be treated
+        // as proxy-routed rather than tagging an unrelated fallback group.
+        let global_match = "\
+proxy-groups:
+  - {name: FirstGroup, type: select, proxies: [UdpNode]}
+  - {name: GlobalTarget, type: select, proxies: [UdpNode]}
+proxies:
+  - {name: UdpNode, type: hysteria2, server: 192.0.2.21, port: 443}
+rules:
+  - MATCH,GLOBAL
+";
+        let live_proxies = serde_json::json!({
+            "proxies": {
+                "GLOBAL": { "now": "GlobalTarget" },
+                "GlobalTarget": { "now": "UdpNode" },
+                "FirstGroup": { "now": "UdpNode" },
+            }
+        });
+        let global_out = dns_candidate_with_context(
+            global_match,
+            &serde_json::json!({}),
+            true,
+            Some(&doh_dns),
+            true,
+            Some(&live_proxies),
+        )
+        .unwrap();
+        assert_eq!(
+            global_out["dns"]["nameserver"][0].as_str(),
+            Some("https://dns.cloudflare.com/dns-query"),
+            "MATCH,GLOBAL routing to a live proxy must stay untagged to follow GLOBAL"
+        );
+    }
+
+    #[test]
+    fn webrtc_rules_reject_automatic_groups_containing_direct_member() {
+        let mut yaml: YamlValue = serde_yaml::from_str(concat!(
+            "mode: rule\n",
+            "proxy-groups:\n",
+            "  - {name: MixedAuto, type: fallback, proxies: [DIRECT, UdpNode]}\n",
+            "  - {name: PureAuto, type: fallback, proxies: [UdpNode]}\n",
+            "proxies:\n",
+            "  - {name: UdpNode, type: hysteria2, server: 192.0.2.11, port: 443}\n",
+            "rules:\n",
+            "  - MATCH,MixedAuto\n",
+        ))
+        .unwrap();
+        inject_webrtc_leak_protection_rules(&mut yaml);
+        let rules: Vec<&str> = yaml["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(rules[0], "AND,((NETWORK,UDP),(DST-PORT,3478)),PureAuto");
+        assert_eq!(rules[1], "AND,((NETWORK,UDP),(DST-PORT,19302)),PureAuto");
     }
 }
