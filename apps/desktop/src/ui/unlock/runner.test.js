@@ -1,0 +1,299 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+let speedTestRunning = false;
+/** @type {(port: number, leaf: string, gen: number, only: string[], unlockGen: number | null) => Promise<any>} */
+let check = async (_p, leaf, _g, only) => [{ id: only[0], name: only[0], verdict: 'available', leaf }];
+/** @type {() => Promise<void>} */
+let select = async () => {};
+let adapter = 'adapter-1';
+
+vi.mock('../../api.js', () => ({
+    unlockCheck: vi.fn((...a) => check(...a)),
+    unlockCheckGeneration: vi.fn(async () => 7),
+    cancelUnlockChecks: vi.fn(async () => {}),
+    speedTestPort: vi.fn(async () => 51000),
+    speedTestReadyGeneration: vi.fn(async () => 3),
+    selectSpeedTestNode: vi.fn(() => select()),
+    getProxyRecord: vi.fn(async () => ({ id: adapter })),
+    SPECIAL_PROXY_NAMES: new Set(['DIRECT', 'REJECT']),
+}));
+/** @type {Set<() => void>} */
+const speedListeners = new Set();
+vi.mock('../speed-test.js', () => ({
+    withSpeedTestGroup: (/** @type {() => Promise<void>} */ fn) => fn(),
+    isSpeedTestRunning: () => speedTestRunning,
+    onSpeedTestChange: (/** @type {() => void} */ fn) => { speedListeners.add(fn); return () => speedListeners.delete(fn); },
+}));
+
+const runner = await import('./runner.js');
+const api = await import('../../api.js');
+
+/** Resolves once the runner has nothing left to do (a hang fails the test by its timeout). */
+async function settle() {
+    await new Promise((r) => setTimeout(r, 0));
+    while (runner.isUnlockBusy()) await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+}
+
+beforeEach(() => {
+    runner._resetForTests();
+    speedTestRunning = false;
+    adapter = 'adapter-1';
+    select = async () => {};
+    check = async (_p, leaf, _g, only) => [{ id: only[0], name: only[0], verdict: 'available', leaf }];
+    vi.mocked(api.unlockCheck).mockClear();
+    vi.mocked(api.speedTestPort).mockImplementation(async () => 51000);
+    vi.mocked(api.unlockCheckGeneration).mockImplementation(async () => 7);
+    vi.mocked(api.getProxyRecord).mockImplementation(async () => ({ id: adapter }));
+    vi.mocked(api.cancelUnlockChecks).mockClear();
+    speedListeners.clear();
+});
+
+describe('unlock runner', () => {
+    it('passes the run\'s cancel generation to every check', async () => {
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt', 'claude'] });
+        await settle();
+        expect(vi.mocked(api.unlockCheck).mock.calls.map((c) => c[4])).toEqual([7, 7]);
+        expect(runner.unlockRunOf('JP 01')?.state).toBe('done');
+        expect(runner.unlockRunOf('JP 01')?.nodeId).toBe('adapter-1');
+    });
+
+    it('a retry gets its own rows: the earlier run cannot overwrite them', async () => {
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt', 'claude'] });
+        await settle();
+        const before = runner.unlockRunOf('JP 01');
+        runner.retryService('JP 01', 'claude');
+        const after = runner.unlockRunOf('JP 01');
+        expect(after).not.toBe(before);
+        expect(after?.items.get('chatgpt')).not.toBe(before?.items.get('chatgpt'));
+        expect(after?.items.get('chatgpt')?.state).toBe('done');
+        // Writing to the earlier run's rows leaves the new ones alone.
+        const old = before?.items.get('claude');
+        if (old) old.state = 'cancelled';
+        expect(after?.items.get('claude')?.state).toBe('queued');
+        await settle();
+        expect(runner.unlockRunOf('JP 01')?.items.get('claude')?.state).toBe('done');
+    });
+
+    it('Stop while the node is being selected is a stopped run, not a selection error', async () => {
+        /** @type {(e: Error) => void} */
+        let reject = () => {};
+        select = () => new Promise((_r, rej) => { reject = rej; });
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt'] });
+        await new Promise((r) => setTimeout(r, 0));
+        await runner.cancelUnlockCheck();
+        reject(new Error('cancelled'));
+        await settle();
+        const run = runner.unlockRunOf('JP 01');
+        expect(run?.state).toBe('cancelled');
+        expect(run?.error).toBeUndefined();
+        expect(run?.items.get('chatgpt')?.state).toBe('cancelled');
+    });
+
+    it('a speed test that starts during a run stops it without failing services', async () => {
+        /** @type {string[]} */
+        const started = [];
+        check = async (_p, leaf, _g, only) => {
+            started.push(only[0]);
+            if (started.length === 1) {
+                speedTestRunning = true;
+                throw new Error('cancelled');
+            }
+            return [{ id: only[0], leaf }];
+        };
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt', 'claude', 'gemini', 'grok', 'cursor', 'windsurf', 'netflix'] });
+        await settle();
+        const run = runner.unlockRunOf('JP 01');
+        expect(run?.state).toBe('error');
+        expect(run?.error).toBe('busy');
+        const states = [...(run?.items.values() ?? [])].map((i) => i.state);
+        expect(states).not.toContain('failed');
+        // The first check saw the speed test start; no worker began another.
+        expect(started).toEqual(['chatgpt']);
+        expect(run?.items.get('netflix')?.state).toBe('cancelled');
+    });
+
+    it('a stopped run\'s late answer does not reach the retry that replaced it', async () => {
+        /** @type {(v: any) => void} */
+        let resolveFirst = () => {};
+        let first = true;
+        check = (_p, leaf, _g, only) => {
+            if (first) {
+                first = false;
+                return new Promise((r) => { resolveFirst = r; });
+            }
+            return Promise.resolve([{ id: only[0], verdict: 'restricted', leaf }]);
+        };
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt'] });
+        await new Promise((r) => setTimeout(r, 0));
+        await new Promise((r) => setTimeout(r, 0));
+        expect(vi.mocked(api.unlockCheck)).toHaveBeenCalledTimes(1);
+        await runner.cancelUnlockCheck();
+        runner.retryService('JP 01', 'chatgpt');
+        const retry = runner.unlockRunOf('JP 01');
+        resolveFirst([{ id: 'chatgpt', verdict: 'available', leaf: 'JP 01' }]);
+        await settle();
+        expect(runner.unlockRunOf('JP 01')).toBe(retry);
+        expect(retry?.items.get('chatgpt')?.result?.verdict).toBe('restricted');
+    });
+
+    it('a retry of a replaced node checks every service again', async () => {
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt', 'claude'] });
+        await settle();
+        adapter = 'adapter-2';
+        vi.mocked(api.unlockCheck).mockClear();
+        runner.retryService('JP 01', 'claude');
+        await settle();
+        const run = runner.unlockRunOf('JP 01');
+        expect(run?.nodeId).toBe('adapter-2');
+        expect(vi.mocked(api.unlockCheck).mock.calls.map((c) => c[3][0]).sort()).toEqual(['chatgpt', 'claude']);
+    });
+
+    it('drops the results when the node is replaced during the run', async () => {
+        check = async (_p, leaf, _g, only) => {
+            adapter = 'adapter-2';
+            return [{ id: only[0], leaf }];
+        };
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt'] });
+        await settle();
+        expect(runner.unlockRunOf('JP 01')).toBeUndefined();
+    });
+
+    it('Stop during setup is a stopped run, even when a setup call then fails', async () => {
+        /** @type {(e: Error) => void} */
+        let reject = () => {};
+        vi.mocked(api.speedTestPort).mockImplementation(() => new Promise((_r, rej) => { reject = rej; }));
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt'] });
+        await new Promise((r) => setTimeout(r, 0));
+        await runner.cancelUnlockCheck();
+        reject(new Error('controller gone'));
+        await settle();
+        expect(runner.unlockRunOf('JP 01')?.state).toBe('cancelled');
+        expect(runner.unlockRunOf('JP 01')?.error).toBeUndefined();
+    });
+
+    it('does not dispatch without the run\'s cancel generation', async () => {
+        vi.mocked(api.unlockCheckGeneration).mockImplementation(async () => { throw new Error('ipc'); });
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt'] });
+        await settle();
+        expect(runner.unlockRunOf('JP 01')?.state).toBe('error');
+        expect(vi.mocked(api.unlockCheck)).not.toHaveBeenCalled();
+    });
+
+    it('drops the results of a node replaced under the same name', async () => {
+        runner.startUnlockCheck(['JP 01', 'JP 02'], { only: ['chatgpt'] });
+        await settle();
+        runner.reconcileUnlockResults({ 'JP 01': { id: 'adapter-1' }, 'JP 02': { id: 'replacement' } });
+        expect(runner.unlockRunOf('JP 01')).toBeDefined();
+        expect(runner.unlockRunOf('JP 02')).toBeUndefined();
+        // A snapshot entry without an id says nothing about replacement.
+        runner.reconcileUnlockResults({ 'JP 01': { name: 'JP 01' } });
+        expect(runner.unlockRunOf('JP 01')).toBeDefined();
+        expect(runner.forgetUnlockNode('JP 01')).toBe(true);
+        expect(runner.unlockRunOf('JP 01')).toBeUndefined();
+        expect(runner.forgetUnlockNode('JP 01')).toBe(false);
+    });
+
+    it('a check turned away by a running speed test keeps the earlier results', async () => {
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt', 'claude'] });
+        await settle();
+        speedTestRunning = true;
+        vi.mocked(api.unlockCheck).mockClear();
+        runner.startUnlockCheck(['JP 01']);
+        await settle();
+        const run = runner.unlockRunOf('JP 01');
+        expect(run?.error).toBe('busy');
+        expect([...(run?.items.keys() ?? [])]).toEqual(['chatgpt', 'claude']);
+        expect(run?.items.get('chatgpt')?.state).toBe('done');
+        expect(run?.items.get('chatgpt')?.result?.verdict).toBe('available');
+        expect(run?.nodeId).toBe('adapter-1');
+        expect(api.unlockCheck).not.toHaveBeenCalled();
+    });
+
+    it('a check started right after a reset reads its generation after the reset\'s Stop lands', async () => {
+        /** @type {() => void} */
+        let land = () => {};
+        let gen = 7;
+        vi.mocked(api.cancelUnlockChecks).mockImplementationOnce(() => new Promise((r) => { land = () => { gen = 8; r(undefined); }; }));
+        vi.mocked(api.unlockCheckGeneration).mockImplementation(async () => gen);
+        /** @type {() => void} */
+        let release = () => {};
+        check = (_p, leaf, _g, only) => new Promise((r) => { release = () => r([{ id: only[0], leaf }]); });
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt'] });
+        await new Promise((r) => setTimeout(r, 0));
+        runner.resetUnlockResults();
+        release();
+        runner.startUnlockCheck(['JP 02'], { only: ['chatgpt'] });
+        check = async (_p, leaf, _g, only) => [{ id: only[0], verdict: 'available', leaf }];
+        await new Promise((r) => setTimeout(r, 0));
+        land();
+        await settle();
+        const calls = vi.mocked(api.unlockCheck).mock.calls.filter((c) => c[1] === 'JP 02');
+        expect(calls.map((c) => c[4])).toEqual([8]);
+    });
+
+    it('a speed test found by the late check keeps the earlier results', async () => {
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt'] });
+        await settle();
+        vi.mocked(api.unlockCheck).mockClear();
+        // The speed test starts while the rerun waits for its setup calls.
+        vi.mocked(api.speedTestPort).mockImplementation(async () => { speedTestRunning = true; return 51000; });
+        runner.startUnlockCheck(['JP 01']);
+        await settle();
+        const run = runner.unlockRunOf('JP 01');
+        expect(run?.error).toBe('busy');
+        expect([...(run?.items.keys() ?? [])]).toEqual(['chatgpt']);
+        expect(run?.items.get('chatgpt')?.result?.verdict).toBe('available');
+        expect(api.unlockCheck).not.toHaveBeenCalled();
+    });
+
+    it('a speed test started during the run stops the checks in flight at once', async () => {
+        /** @type {() => void} */
+        let release = () => {};
+        check = (_p, leaf, _g, only) => new Promise((r) => { release = () => r([{ id: only[0], leaf }]); });
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt'] });
+        await new Promise((r) => setTimeout(r, 0));
+        await new Promise((r) => setTimeout(r, 0));
+        speedTestRunning = true;
+        expect(speedListeners.size).toBe(1);
+        for (const fn of speedListeners) fn();
+        await new Promise((r) => setTimeout(r, 0));
+        expect(api.cancelUnlockChecks).toHaveBeenCalled();
+        release();
+        await settle();
+        const run = runner.unlockRunOf('JP 01');
+        expect(run?.error).toBe('busy');
+        expect(run?.items.get('chatgpt')?.state).toBe('cancelled');
+    });
+
+    it('withholds the results when the final adapter check cannot be read', async () => {
+        let reads = 0;
+        vi.mocked(api.getProxyRecord).mockImplementation(async () => {
+            reads++;
+            if (reads > 1) throw new Error('timeout');
+            return { id: adapter };
+        });
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt'] });
+        await settle();
+        const run = runner.unlockRunOf('JP 01');
+        expect(run?.state).toBe('error');
+        expect(run?.items.get('chatgpt')?.result).toBeUndefined();
+    });
+
+    it('Stop aborts the adapter read and does not retry it', async () => {
+        /** @type {AbortSignal | undefined} */
+        let seen;
+        vi.mocked(api.getProxyRecord).mockImplementation((_leaf, signal) => new Promise((_r, reject) => {
+            seen = signal;
+            signal?.addEventListener('abort', () => reject(new DOMException('cancelled', 'AbortError')));
+        }));
+        runner.startUnlockCheck(['JP 01'], { only: ['chatgpt'] });
+        for (let i = 0; i < 5 && !seen; i++) await new Promise((r) => setTimeout(r, 0));
+        await runner.cancelUnlockCheck();
+        await settle();
+        expect(seen?.aborted).toBe(true);
+        expect(api.getProxyRecord).toHaveBeenCalledTimes(1);
+        expect(runner.unlockRunOf('JP 01')?.state).toBe('cancelled');
+        expect(api.unlockCheck).not.toHaveBeenCalled();
+    });
+});

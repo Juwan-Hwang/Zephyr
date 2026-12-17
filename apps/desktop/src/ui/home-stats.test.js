@@ -6,6 +6,7 @@ vi.mock('./exit-ip.js', () => ({ exitIpFor: vi.fn(async () => null), exitIpLooku
 vi.mock('./speed-test.js', () => ({ isSpeedTestBusy: vi.fn(() => false), onSpeedTestChange: vi.fn(() => () => {}) }));
 vi.mock('./node-details.js', () => ({ exitIpSummary: vi.fn(), openNodeDetails: vi.fn(), closeNodeDetails: vi.fn(), adoptNodeDetails: vi.fn(), dropOrphanedNodeDetails: vi.fn() }));
 vi.mock('./proxies.js', () => ({ syncCoreConfig: vi.fn(async () => {}) }));
+vi.mock('./unlock/runner.js', () => ({ forgetUnlockNode: vi.fn(), unlockRunOf: vi.fn(() => ({ nodeId: 'old' })) }));
 
 const { splitBytes, resolveLeaf, displayedLeaf, initHomeStats, splitFlag, lastDelay, lowerLatencyNodes, altsGroup } = await import('./home-stats.js');
 const api = await import('../api.js');
@@ -14,6 +15,7 @@ const ip = await import('./exit-ip.js');
 const speedTest = await import('./speed-test.js');
 const details = await import('./node-details.js');
 const proxiesUi = await import('./proxies.js');
+const unlockRunner = await import('./unlock/runner.js');
 const { appStore } = await import('./state.js');
 const { Bus, Events } = await import('./events.js');
 
@@ -308,6 +310,9 @@ describe('home stats helpers', () => {
             await vi.advanceTimersByTimeAsync(10_000);
             expect(cache.getProxiesCached).toHaveBeenCalledTimes(2);
             expect(ip.invalidateExitIpNode).toHaveBeenCalledExactlyOnceWith('HK');
+            // The unlock results were the replaced adapter's too.
+            await vi.advanceTimersByTimeAsync(0);
+            expect(unlockRunner.forgetUnlockNode).toHaveBeenCalledWith('HK');
             expect(ip.exitIpFor).toHaveBeenCalledTimes(2);
             expect(document.querySelector('.home-ip-btn')).toBeNull();
             expect(details.closeNodeDetails).toHaveBeenCalledWith(false, document.querySelector('[data-page="home"]'));
