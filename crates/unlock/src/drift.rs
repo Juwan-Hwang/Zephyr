@@ -1,0 +1,1725 @@
+//! Rule drift: notice when a service changes what the checks rely on.
+//!
+//! Two kinds of drift, both read-only:
+//!
+//! 1. **Lists.** Each official supported-region page recorded in
+//!    `data/regions.json` is fetched again, its country names are turned
+//!    back into codes and compared with the bundled list. A page whose
+//!    layout no longer yields a plausible list is reported as such: the
+//!    parser, not the list, may need attention.
+//! 2. **Rules.** Each rule's fingerprints (`rules::RULES`) are replayed from
+//!    the machine running this: the answer shapes a check reads (a field, a
+//!    status, a redirect) should still be there. A shape that is gone means
+//!    the rule may be out of date. Errors, WAF pages, bot challenges, rate
+//!    limits and server errors are *inconclusive*, never drift, the same way
+//!    a check never reads them as a region refusal.
+//!
+//! Refusal wording cannot be confirmed from an allowed region. Fingerprints
+//! of the refused side are only replayed from a US exit, where they were
+//! recorded (BBC, Bilibili and Viu refuse the US); every other refusal needs
+//! a manual check from a refused region. An allowed-side fingerprint that
+//! gets the service's recorded refusal instead is skipped, not missing.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::Serialize;
+
+use crate::http::Resp;
+use crate::rules::{self, Cond, Fingerprint, Method, Rule, Side, Verification};
+use crate::Probe;
+
+/// Bump when the report's shape changes incompatibly.
+pub const SCHEMA: u32 = 1;
+
+/// A parsed list smaller than this share of the bundled one is a parse
+/// failure, not a list that lost most of its countries.
+const MIN_PARSED_SHARE: (usize, usize) = (6, 10);
+
+/// The exit region the refused-side fingerprints were recorded from.
+const REFUSED_SIDE_FROM: &str = "US";
+
+// ------------------------------------------------------------------ lists
+
+/// How a source page is read.
+#[derive(Debug, Clone, Copy)]
+pub enum Parse {
+    /// A list of country names (`<li>`, `<td>` or Markdown bullets). Codes in
+    /// `ignore` are handled in code and left out of the comparison.
+    Names { ignore: &'static [&'static str] },
+    /// No list on the page, only wording; each phrase must still be there.
+    Phrases(&'static [&'static str]),
+}
+
+/// How each list in `data/regions.json` is read back from its source.
+#[must_use]
+pub fn list_parser(list: &str) -> Option<Parse> {
+    Some(match list {
+        // youtube_premium: entries marked "temporarily unavailable" (Russia)
+        // are read as not listed by `parse_names`, so a lifted suspension
+        // shows as a change.
+        "openai" | "anthropic" | "gemini_api" | "antigravity" | "youtube_premium" => {
+            Parse::Names { ignore: &[] }
+        }
+        // Mainland China is listed for Workspace only, handled in `ai::gemini`.
+        "gemini_web" => Parse::Names { ignore: &["CN"] },
+        "copilot_microsoft" => Parse::Phrases(&["China (excluding Hong Kong SAR) and embargoed markets"]),
+        "github_copilot" => Parse::Phrases(&[
+            "currently include Cuba, Iran, North Korea, Russia, Belarus, and the following regions of Ukraine",
+        ]),
+        _ => return None,
+    })
+}
+
+/// Spellings the official pages use that `data/names.json` (Google's
+/// spellings) does not carry.
+const ALIASES: &[(&str, &str)] = &[
+    ("aland islands", "AX"),
+    ("bolivia", "BO"),
+    ("bosnia & herzegovina", "BA"),
+    ("brunei", "BN"),
+    ("cabo verde", "CV"),
+    ("caribbean netherlands", "BQ"),
+    ("congo (brazzaville)", "CG"),
+    ("congo (drc)", "CD"),
+    ("congo, democratic republic of (drc)", "CD"),
+    ("democratic republic of the congo", "CD"),
+    ("côte d'ivoire", "CI"),
+    ("cote d'ivoire", "CI"),
+    ("czechia (czech republic)", "CZ"),
+    ("eswatini (swaziland)", "SZ"),
+    ("falkland islands", "FK"),
+    ("falkland islands (islas malvinas)", "FK"),
+    ("french guyana", "GF"),
+    ("french southern and antarctic lands", "TF"),
+    ("heard island", "HM"),
+    ("holy see (vatican city)", "VA"),
+    ("vatican city", "VA"),
+    ("kosovo", "XK"),
+    ("kyrgyzstan", "KG"),
+    ("laos", "LA"),
+    ("micronesia", "FM"),
+    ("moldova", "MD"),
+    ("north macedonia", "MK"),
+    ("palestine", "PS"),
+    ("pitcairn islands", "PN"),
+    ("russia", "RU"),
+    ("saint barthelemy", "BL"),
+    ("saint helena", "SH"),
+    ("saint martin", "MF"),
+    ("saint martin (french part)", "MF"),
+    ("sao tome and principe", "ST"),
+    ("são tomé and príncipe", "ST"),
+    ("sint maarten", "SX"),
+    ("south georgia", "GS"),
+    ("south korea", "KR"),
+    ("svalbard and jan mayen", "SJ"),
+    ("taiwan", "TW"),
+    ("tanzania", "TZ"),
+    ("the bahamas", "BS"),
+    ("the gambia", "GM"),
+    ("timor-leste", "TL"),
+    ("timor-leste (east timor)", "TL"),
+    ("türkiye", "TR"),
+    ("türkiye (turkey)", "TR"),
+    ("turkey", "TR"),
+    ("u.s. outlying islands", "UM"),
+    ("u.s. virgin islands", "VI"),
+    ("ukraine (with certain exceptions)", "UA"),
+    ("united kingdom", "GB"),
+    ("united states of america", "US"),
+    ("vietnam", "VN"),
+];
+
+static ALIAS_MAP: LazyLock<HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| ALIASES.iter().copied().collect());
+
+static RE_ITEM: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<(li|td)\b[^>]*>(.*?)</(?:li|td)>").ok());
+/// The tags that shape a list: `<ul>`, `<ol>`, `<li>` and their ends.
+static RE_LIST_TAG: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)<(/?)(ul|ol|li)\b[^>]*>").ok());
+/// Where a table cell starts, and where its content ends: its own `</td>`,
+/// or (HTML lets the end tag go unwritten) the next cell, row or table end.
+static RE_CELL_START: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)<td\b[^>]*>").ok());
+static RE_CELL_END: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)</td\s*>|<t[dh]\b|</?tr\b|</?t(?:body|head|foot)\b|</table\s*>").ok()
+});
+static RE_TABLE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<table\b.*?</table>").ok());
+static RE_BULLET: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*[*-][ \t]+([^\n<>]{2,})$").ok());
+static RE_HIDDEN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?is)<!--.*?-->|<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>|<template\b[^>]*>.*?</template\s*>").ok()
+});
+static RE_TAG: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"<[^>]*>").ok());
+static RE_PAREN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\s*\([^)]*\)").ok());
+static RE_ENTITY: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);").ok());
+
+/// Text of an HTML fragment: tags dropped, entities decoded, spaces
+/// collapsed.
+#[must_use]
+pub fn text_of(fragment: &str) -> String {
+    // Scripts, styles and comments are not what the page says: old wording
+    // kept there must not stand in for the visible text.
+    let visible = match RE_HIDDEN.as_ref() {
+        Some(re) => re.replace_all(fragment, " ").into_owned(),
+        None => fragment.to_owned(),
+    };
+    let no_tags = match RE_TAG.as_ref() {
+        Some(re) => re.replace_all(&visible, " ").into_owned(),
+        None => visible,
+    };
+    let decoded = match RE_ENTITY.as_ref() {
+        Some(re) => re
+            .replace_all(&no_tags, |c: &regex::Captures<'_>| {
+                let e = c.get(1).map_or("", |m| m.as_str());
+                decode_entity(e).map_or_else(|| format!("&{e};"), String::from)
+            })
+            .into_owned(),
+        None => no_tags,
+    };
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn decode_entity(e: &str) -> Option<char> {
+    if let Some(hex) = e.strip_prefix("#x").or_else(|| e.strip_prefix("#X")) {
+        return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+    }
+    if let Some(dec) = e.strip_prefix('#') {
+        return dec.parse::<u32>().ok().and_then(char::from_u32);
+    }
+    Some(match e {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" | "rsquo" | "lsquo" => '\'',
+        "nbsp" => ' ',
+        "aacute" => 'á',
+        "atilde" => 'ã',
+        "ccedil" => 'ç',
+        "eacute" => 'é',
+        "iacute" => 'í',
+        "ocirc" => 'ô',
+        "uuml" => 'ü',
+        _ => return None,
+    })
+}
+
+/// Candidate list entries on a page, one sequence per list block: each
+/// `<ul>`/`<ol>` (its `<li>`), each `<table>` (its `<td>`) and each run of
+/// Markdown bullets, so a list is judged by its own entries only.
+#[must_use]
+pub fn extract_items(page: &str) -> Vec<Vec<String>> {
+    let mut blocks = Vec::new();
+    let cells = |html: &str, tag: &str| -> Vec<String> {
+        RE_ITEM.as_ref().map_or_else(Vec::new, |re| {
+            re.captures_iter(html)
+                .filter(|c| {
+                    c.get(1)
+                        .is_some_and(|m| m.as_str().eq_ignore_ascii_case(tag))
+                })
+                .map(|c| text_of(c.get(2).map_or("", |m| m.as_str())))
+                .collect()
+        })
+    };
+    let lists = list_blocks(page);
+    if lists.is_empty() {
+        // Items with no list around them: the page's items in order.
+        blocks.push(cells(page, "li"));
+    }
+    blocks.extend(lists);
+    if let Some(re) = RE_TABLE.as_ref() {
+        blocks.extend(re.find_iter(page).map(|t| table_cells(t.as_str())));
+    }
+    let mut run: Vec<String> = Vec::new();
+    for line in page.lines() {
+        let bullet = RE_BULLET
+            .as_ref()
+            .and_then(|re| re.captures(line))
+            .and_then(|c| c.get(1).map(|m| text_of(m.as_str())));
+        match bullet {
+            Some(b) => run.push(b),
+            None if line.trim().is_empty() => {}
+            None => {
+                if !run.is_empty() {
+                    blocks.push(std::mem::take(&mut run));
+                }
+            }
+        }
+    }
+    if !run.is_empty() {
+        blocks.push(run);
+    }
+    blocks.retain(|b| !b.is_empty());
+    blocks
+}
+
+/// The text of each `<td>` in a table, closed or not.
+fn table_cells(table: &str) -> Vec<String> {
+    let (Some(start), Some(end)) = (RE_CELL_START.as_ref(), RE_CELL_END.as_ref()) else {
+        return Vec::new();
+    };
+    start
+        .find_iter(table)
+        .map(|open| {
+            let rest = table.get(open.end()..).unwrap_or_default();
+            let len = end.find(rest).map_or(rest.len(), |m| m.start());
+            text_of(rest.get(..len).unwrap_or_default())
+        })
+        .collect()
+}
+
+/// The entries of every `<ul>`/`<ol>` on the page, one block per list, nested
+/// lists included as blocks of their own. An entry is the text of its `<li>`
+/// without the lists nested in it, so an outer list is never cut at an inner
+/// list's end and an inner list's countries are not glued to the outer entry.
+fn list_blocks(page: &str) -> Vec<Vec<String>> {
+    struct Open {
+        items: Vec<String>,
+        /// The open `<li>`'s own text (HTML), if one is open.
+        item: Option<String>,
+    }
+    let Some(re) = RE_LIST_TAG.as_ref() else {
+        return Vec::new();
+    };
+    let mut stack: Vec<Open> = Vec::new();
+    let mut done = Vec::new();
+    let mut last = 0;
+    let close_item = |open: &mut Open| {
+        if let Some(html) = open.item.take() {
+            open.items.push(text_of(&html));
+        }
+    };
+    for tag in re.captures_iter(page) {
+        let (Some(whole), Some(name)) = (tag.get(0), tag.get(2)) else {
+            continue;
+        };
+        if let Some(open) = stack.last_mut() {
+            if let Some(item) = open.item.as_mut() {
+                item.push_str(page.get(last..whole.start()).unwrap_or_default());
+            }
+        }
+        last = whole.end();
+        let closing = tag.get(1).is_some_and(|m| !m.as_str().is_empty());
+        let is_li = name.as_str().eq_ignore_ascii_case("li");
+        match (closing, is_li) {
+            (false, false) => stack.push(Open {
+                items: Vec::new(),
+                item: None,
+            }),
+            (true, false) => {
+                if let Some(mut open) = stack.pop() {
+                    close_item(&mut open);
+                    done.push(open.items);
+                }
+            }
+            (false, true) => {
+                if let Some(open) = stack.last_mut() {
+                    // An unclosed `<li>` ends where the next one starts.
+                    close_item(open);
+                    open.item = Some(String::new());
+                }
+            }
+            (true, true) => {
+                if let Some(open) = stack.last_mut() {
+                    close_item(open);
+                }
+            }
+        }
+    }
+    // Lists the page never closed (cut, or broken markup) still count.
+    while let Some(mut open) = stack.pop() {
+        if let Some(item) = open.item.as_mut() {
+            item.push_str(page.get(last..).unwrap_or_default());
+            last = page.len();
+        }
+        close_item(&mut open);
+        done.push(open.items);
+    }
+    done
+}
+
+/// The ISO code for a country name as an official page writes it.
+#[must_use]
+pub fn code_for(name: &str) -> Option<String> {
+    let n = name
+        .trim()
+        .trim_end_matches(['*', '†', '¹', '²', '³'])
+        .trim()
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .to_lowercase();
+    if n.is_empty() || n.len() > 80 {
+        return None;
+    }
+    let lookup = |s: &str| {
+        ALIAS_MAP
+            .get(s)
+            .map(|c| (*c).to_owned())
+            .or_else(|| crate::regions::name_to_2(s))
+    };
+    lookup(&n)
+        .or_else(|| {
+            let stripped = RE_PAREN
+                .as_ref()
+                .map_or_else(|| n.clone(), |re| re.replace_all(&n, "").trim().to_owned());
+            if stripped == n {
+                None
+            } else {
+                lookup(&stripped)
+            }
+        })
+        // "South Korea - Paid memberships only": a qualifier after a dash.
+        .or_else(|| {
+            n.split_once(" - ")
+                .and_then(|(head, _)| lookup(head.trim()))
+        })
+}
+
+/// Codes read from a page, and the entries of its country lists that match
+/// none (a renamed or newly added country, or a parser gap), wherever they
+/// sit in the list: first, last or several in a row.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Parsed {
+    pub codes: BTreeSet<String>,
+    pub unrecognised: Vec<String>,
+}
+
+/// How an unread entry is shown in the report (long ones are cut).
+fn shown(name: &str) -> String {
+    let mut s: String = name.chars().take(80).collect();
+    if s.len() < name.len() {
+        s.push('…');
+    }
+    s
+}
+
+#[must_use]
+pub fn parse_names(page: &str) -> Parsed {
+    let mut out = Parsed::default();
+    for items in extract_items(page) {
+        // A country the page lists as suspended is not offered there now: it
+        // reads as not listed, and stops being an unknown entry.
+        let seq: Vec<String> = items
+            .into_iter()
+            .map(|s| {
+                if s.to_lowercase().contains("temporarily unavailable") {
+                    String::new()
+                } else {
+                    s
+                }
+            })
+            .collect();
+        let codes: Vec<Option<String>> = seq.iter().map(|s| code_for(s)).collect();
+        // A block with no country in it (navigation, a footer) is not a
+        // country list; in one that has any, every entry is meant as one.
+        if codes.iter().all(Option::is_none) {
+            continue;
+        }
+        for (name, code) in seq.iter().zip(codes) {
+            match code {
+                Some(c) => {
+                    out.codes.insert(c);
+                }
+                // However long, an entry of a country list that names no
+                // country may still be one (with a qualifier): it blocks a
+                // patch rather than reading as a removal.
+                None if !name.is_empty() => out.unrecognised.push(shown(name)),
+                None => {}
+            }
+        }
+    }
+    out.unrecognised.sort();
+    out.unrecognised.dedup();
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListStatus {
+    /// Same codes as the bundled list.
+    Unchanged,
+    /// Countries were added or removed.
+    Changed,
+    /// Same codes, but some entries could not be read as a country.
+    Review,
+    /// The page no longer yields a plausible list (layout change, moved).
+    ParseFailed,
+    /// The page could not be read (network, WAF, challenge, server error).
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ListReport {
+    pub list: String,
+    pub source: String,
+    pub status: ListStatus,
+    pub bundled: usize,
+    pub parsed: usize,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub unrecognised: Vec<String>,
+    pub detail: Option<String>,
+    /// The page's codes (with ignored codes kept as bundled), for a patch.
+    #[serde(skip)]
+    pub proposed: Option<BTreeSet<String>>,
+}
+
+impl ListReport {
+    fn new(list: &str, source: &str, bundled: usize) -> Self {
+        Self {
+            list: list.to_owned(),
+            source: source.to_owned(),
+            status: ListStatus::Inconclusive,
+            bundled,
+            parsed: 0,
+            added: Vec::new(),
+            removed: Vec::new(),
+            unrecognised: Vec::new(),
+            detail: None,
+            proposed: None,
+        }
+    }
+}
+
+/// Compare one source page with the bundled list. Pure: the tests feed it
+/// saved pages.
+#[must_use]
+pub fn compare_list(
+    list: &str,
+    source: &str,
+    bundled: &BTreeSet<String>,
+    page: &str,
+) -> ListReport {
+    let mut rep = ListReport::new(list, source, bundled.len());
+    match list_parser(list) {
+        None => {
+            rep.detail = Some("no parser for this list".to_owned());
+        }
+        Some(Parse::Phrases(phrases)) => {
+            let text = text_of(page);
+            let missing: Vec<String> = phrases
+                .iter()
+                .filter(|p| !text.contains(**p))
+                .map(|p| (*p).to_owned())
+                .collect();
+            rep.parsed = phrases.len() - missing.len();
+            if missing.is_empty() {
+                rep.status = ListStatus::Unchanged;
+            } else {
+                rep.status = ListStatus::Changed;
+                rep.detail = Some(format!(
+                    "wording no longer on the page: {}",
+                    missing.join(" | ")
+                ));
+            }
+        }
+        Some(Parse::Names { ignore }) => {
+            let parsed = parse_names(page);
+            let ignored: HashSet<&str> = ignore.iter().copied().collect();
+            let got: BTreeSet<String> = parsed
+                .codes
+                .into_iter()
+                .filter(|c| !ignored.contains(c.as_str()))
+                .collect();
+            let want: BTreeSet<String> = bundled
+                .iter()
+                .filter(|c| !ignored.contains(c.as_str()))
+                .cloned()
+                .collect();
+            rep.parsed = got.len();
+            rep.unrecognised = parsed.unrecognised;
+            if got.len() * MIN_PARSED_SHARE.1 < want.len() * MIN_PARSED_SHARE.0 {
+                rep.status = ListStatus::ParseFailed;
+                rep.detail = Some(format!(
+                    "read {} countries where {} are bundled: the page layout may have changed or the list is rendered by script",
+                    got.len(),
+                    want.len()
+                ));
+                return rep;
+            }
+            rep.added = got.difference(&want).cloned().collect();
+            rep.removed = want.difference(&got).cloned().collect();
+            rep.status = if !rep.added.is_empty() || !rep.removed.is_empty() {
+                // A patch is only proposed when every entry was read: with an
+                // unread entry the page may still list a country the parser
+                // missed, and the patch would delete it.
+                if rep.unrecognised.is_empty() {
+                    let mut proposed = got;
+                    proposed.extend(
+                        bundled
+                            .iter()
+                            .filter(|c| ignored.contains(c.as_str()))
+                            .cloned(),
+                    );
+                    rep.proposed = Some(proposed);
+                } else {
+                    rep.detail = Some(
+                        "no patch proposed: some entries could not be read as a country".to_owned(),
+                    );
+                }
+                ListStatus::Changed
+            } else if rep.unrecognised.is_empty() {
+                ListStatus::Unchanged
+            } else {
+                ListStatus::Review
+            };
+        }
+    }
+    rep
+}
+
+/// The bundled lists: `(name, source, codes)`, allow-lists then exclusions.
+#[must_use]
+pub fn bundled_lists() -> Vec<(String, String, BTreeSet<String>)> {
+    crate::regions::bundled()
+}
+
+const REGIONS_JSON: &str = include_str!("../data/regions.json");
+
+async fn check_list(
+    probe: &Probe,
+    list: &str,
+    source: &str,
+    bundled: &BTreeSet<String>,
+) -> ListReport {
+    let resp = match probe.get_follow(source).await {
+        Ok(r) => r,
+        Err(e) => {
+            let mut rep = ListReport::new(list, source, bundled.len());
+            rep.detail = Some(e);
+            return rep;
+        }
+    };
+    if let Some(why) = inconclusive(&resp) {
+        let mut rep = ListReport::new(list, source, bundled.len());
+        rep.detail = Some(why);
+        return rep;
+    }
+    if matches!(resp.status, 404 | 410) || resp.status != 200 {
+        let mut rep = ListReport::new(list, source, bundled.len());
+        rep.status = if matches!(resp.status, 404 | 410) {
+            ListStatus::ParseFailed
+        } else {
+            ListStatus::Inconclusive
+        };
+        rep.detail = Some(format!("HTTP {} from {}", resp.status, resp.url));
+        return rep;
+    }
+    if resp.truncated {
+        // Countries past the cut would read as removed, and a list that
+        // looks complete may go on past it: neither side can be read.
+        let mut rep = ListReport::new(list, source, bundled.len());
+        rep.detail = Some("the page was cut at the size cap".to_owned());
+        return rep;
+    }
+    compare_list(list, source, bundled, &resp.body)
+}
+
+/// `data/regions.json` with every changed list replaced by what its source
+/// says now, for a reviewer to apply. `None` when nothing changed.
+#[must_use]
+pub fn regions_patch(lists: &[ListReport], today: &str) -> Option<String> {
+    let changed: Vec<&ListReport> = lists.iter().filter(|l| l.proposed.is_some()).collect();
+    if changed.is_empty() {
+        return None;
+    }
+    let mut doc: serde_json::Value = serde_json::from_str(REGIONS_JSON).ok()?;
+    for l in changed {
+        let codes: Vec<serde_json::Value> = l
+            .proposed
+            .iter()
+            .flatten()
+            .map(|c| serde_json::Value::String(c.clone()))
+            .collect();
+        for section in ["lists", "excluded"] {
+            if let Some(entry) = doc.get_mut(section).and_then(|s| s.get_mut(&l.list)) {
+                if let Some(slot) = entry.get_mut("iso2") {
+                    *slot = serde_json::Value::Array(codes.clone());
+                }
+            }
+        }
+    }
+    if let Some(slot) = doc.get_mut("fetched_at") {
+        *slot = serde_json::Value::String(today.to_owned());
+    }
+    serde_json::to_string_pretty(&doc).ok().map(|s| s + "\n")
+}
+
+// ------------------------------------------------------------------ rules
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FpStatus {
+    /// The expected answer shape is there.
+    Ok,
+    /// The service answered normally, without the expected shape.
+    Missing,
+    /// No usable answer: network error, WAF, challenge, rate limit, 5xx.
+    Inconclusive,
+    /// Not replayed from this runner (refused side outside the US).
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FpReport {
+    pub label: &'static str,
+    pub side: Side,
+    pub request: String,
+    pub status: FpStatus,
+    pub observed: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleStatus {
+    /// Every replayed fingerprint still holds.
+    Ok,
+    /// A fingerprint no longer holds: the rule may be out of date.
+    Stale,
+    /// Nothing conclusive could be replayed from this runner.
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleReport {
+    pub id: &'static str,
+    pub verification: Verification,
+    pub verified_at: &'static str,
+    pub age_days: Option<i64>,
+    /// Not confirmed within `rules::STALE_AFTER_DAYS`.
+    pub overdue: bool,
+    pub status: RuleStatus,
+    pub fingerprints: Vec<FpReport>,
+}
+
+/// Why a response says nothing about the rule, if it does not.
+fn inconclusive(resp: &Resp) -> Option<String> {
+    if resp.is_waf_block() {
+        return Some(format!("{} WAF or bot challenge", resp.status));
+    }
+    if resp.status == 429 {
+        return Some("429 rate limited".to_owned());
+    }
+    if resp.status == 408 {
+        return Some("408 request timeout".to_owned());
+    }
+    if resp.status >= 500 {
+        return Some(format!("{} server error", resp.status));
+    }
+    let sorry = |s: &str| s.contains("google.com/sorry");
+    if sorry(&resp.url) || resp.location().is_some_and(sorry) {
+        return Some("Google unusual-traffic page".to_owned());
+    }
+    None
+}
+
+fn holds(c: &Cond, resp: &Resp) -> bool {
+    match *c {
+        Cond::Status(list) => list.contains(&resp.status),
+        Cond::Body(text) => resp.body.contains(text),
+        Cond::BodyLacks(text) => !resp.body.contains(text),
+        Cond::BodyRegex(re) => Regex::new(re).is_ok_and(|rx| rx.is_match(&resp.body)),
+        Cond::Header(name) => resp.header(name).is_some(),
+        Cond::HeaderHas(name, text) => resp.header(name).is_some_and(|v| v.contains(text)),
+        Cond::UrlHas(text) => resp.url.contains(text),
+        Cond::UrlLacks(text) => !resp.url.contains(text),
+        Cond::HeaderLacks(name, text) => !resp.header(name).is_some_and(|v| v.contains(text)),
+        Cond::NetflixOwnFlag(id) => crate::streaming::own_availability(&resp.body, id).is_some(),
+        Cond::ViuMarket(seg) => crate::streaming::viu_market(&resp.url).as_deref() == Some(seg),
+    }
+}
+
+/// Judge one replayed answer against a fingerprint. Pure.
+#[must_use]
+pub fn judge(fp: &Fingerprint, answer: &Result<Resp, String>) -> (FpStatus, String) {
+    let resp = match answer {
+        Ok(r) => r,
+        Err(e) => return (FpStatus::Inconclusive, e.clone()),
+    };
+    let seen = format!(
+        "{} {}",
+        resp.short(),
+        resp.location().map_or(String::new(), |l| format!("→ {l}"))
+    )
+    .trim()
+    .to_owned();
+    // A WAF page, a rate limit or a server error says nothing about the rule,
+    // even when its body happens to contain an expected fragment.
+    if let Some(why) = inconclusive(resp) {
+        return (FpStatus::Inconclusive, why);
+    }
+    if resp.truncated {
+        // What follows the cut is unknown: it may hold the expected shape,
+        // or the other side's answer that contradicts a matching prefix.
+        return (
+            FpStatus::Inconclusive,
+            format!("body cut at the size cap: {seen}"),
+        );
+    }
+    let any = |groups: &[&[Cond]]| groups.iter().any(|g| g.iter().all(|c| holds(c, resp)));
+    // The other side's recorded answer first, as the checks read a refusal
+    // before any allowed shape: a refusal that also carries an allowed-side
+    // field (a country, a status) is still the refusal.
+    if any(fp.opposite) {
+        // The runner sits on that side, so this fingerprint cannot be judged
+        // from here.
+        return (FpStatus::Skipped, format!("other side's answer: {seen}"));
+    }
+    if any(fp.expect) {
+        return (FpStatus::Ok, seen);
+    }
+    if any(fp.noise) {
+        return (
+            FpStatus::Inconclusive,
+            format!("request error, not a region answer: {seen}"),
+        );
+    }
+    (FpStatus::Missing, seen)
+}
+
+fn describe(fp: &Fingerprint) -> String {
+    let m = match fp.req.method {
+        Method::Get => "GET",
+        Method::Post => "POST",
+    };
+    let url = fp.req.url.split('?').next().unwrap_or(fp.req.url);
+    format!("{m} {}", url.trim_start_matches("https://"))
+}
+
+async fn replay(probe: &Probe, fp: &Fingerprint) -> Result<Resp, String> {
+    let client = if fp.req.follow {
+        &probe.follow
+    } else {
+        &probe.plain
+    };
+    let mut req = match fp.req.method {
+        Method::Get => client.get(fp.req.url),
+        Method::Post => client.post(fp.req.url),
+    };
+    for (k, v) in fp.req.headers {
+        req = req.header(*k, *v);
+    }
+    if let Some(body) = fp.req.body {
+        req = req.body(body);
+    }
+    probe.send(req).await
+}
+
+/// One fingerprint's status from a first answer and its retry: a match
+/// wins, two misses are a miss, anything with an unusable answer stays
+/// inconclusive. Pure.
+#[must_use]
+pub const fn retried(first: FpStatus, again: FpStatus) -> FpStatus {
+    match (first, again) {
+        (FpStatus::Ok, _) | (_, FpStatus::Ok) => FpStatus::Ok,
+        (FpStatus::Missing, FpStatus::Missing) => FpStatus::Missing,
+        (FpStatus::Skipped, FpStatus::Skipped) => FpStatus::Skipped,
+        _ => FpStatus::Inconclusive,
+    }
+}
+
+/// Aggregate fingerprint outcomes into a rule status. Pure.
+#[must_use]
+pub fn rule_status(fps: &[FpReport]) -> RuleStatus {
+    if fps.iter().any(|f| f.status == FpStatus::Missing) {
+        RuleStatus::Stale
+    } else if fps.iter().any(|f| f.status == FpStatus::Ok)
+        && fps
+            .iter()
+            .all(|f| matches!(f.status, FpStatus::Ok | FpStatus::Skipped))
+    {
+        RuleStatus::Ok
+    } else {
+        RuleStatus::Inconclusive
+    }
+}
+
+async fn check_rule(
+    probe: &Probe,
+    rule: &'static Rule,
+    runner_loc: Option<&str>,
+    today: i64,
+) -> RuleReport {
+    let mut fps = Vec::new();
+    for fp in rule.fingerprints {
+        let request = describe(fp);
+        if fp.side == Side::Refused && runner_loc != Some(REFUSED_SIDE_FROM) {
+            fps.push(FpReport {
+                label: fp.label,
+                side: fp.side,
+                request,
+                status: FpStatus::Skipped,
+                observed: Some(format!(
+                    "refused side is replayed from {REFUSED_SIDE_FROM} only; runner is {}",
+                    runner_loc.unwrap_or("unknown")
+                )),
+            });
+            continue;
+        }
+        // A shape can be missing once (a slow or partial answer): only a
+        // second miss counts.
+        let mut verdict = judge(fp, &replay(probe, fp).await);
+        if verdict.0 != FpStatus::Ok {
+            let again = judge(fp, &replay(probe, fp).await);
+            verdict = (retried(verdict.0, again.0), again.1);
+        }
+        fps.push(FpReport {
+            label: fp.label,
+            side: fp.side,
+            request,
+            status: verdict.0,
+            observed: Some(verdict.1),
+        });
+    }
+    RuleReport {
+        id: rule.id,
+        verification: rule.verification,
+        verified_at: rule.verified_at,
+        age_days: rules::age_days(rule, today),
+        overdue: rules::is_stale(rule, today),
+        status: rule_status(&fps),
+        fingerprints: fps,
+    }
+}
+
+// ------------------------------------------------------------------ report
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Runner {
+    pub ip: String,
+    pub loc: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Summary {
+    pub lists_changed: usize,
+    pub lists_review: usize,
+    pub lists_parse_failed: usize,
+    pub lists_inconclusive: usize,
+    pub rules_stale: usize,
+    pub rules_inconclusive: usize,
+    pub rules_overdue: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub schema: u32,
+    pub generated_at: String,
+    pub crate_version: &'static str,
+    pub runner: Option<Runner>,
+    /// Anything a maintainer should look at.
+    pub drift: bool,
+    pub summary: Summary,
+    pub lists: Vec<ListReport>,
+    pub rules: Vec<RuleReport>,
+}
+
+/// What to run.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    pub skip_lists: bool,
+    pub skip_rules: bool,
+    /// Rule ids (all when empty).
+    pub only: Vec<String>,
+}
+
+impl Report {
+    /// Build a report from its parts and fill the summary. Pure.
+    #[must_use]
+    pub fn assemble(
+        today: i64,
+        runner: Option<Runner>,
+        lists: Vec<ListReport>,
+        rules: Vec<RuleReport>,
+    ) -> Self {
+        let count_l = |s: ListStatus| lists.iter().filter(|l| l.status == s).count();
+        let count_r = |s: RuleStatus| rules.iter().filter(|r| r.status == s).count();
+        let summary = Summary {
+            lists_changed: count_l(ListStatus::Changed),
+            lists_review: count_l(ListStatus::Review),
+            lists_parse_failed: count_l(ListStatus::ParseFailed),
+            lists_inconclusive: count_l(ListStatus::Inconclusive),
+            rules_stale: count_r(RuleStatus::Stale),
+            rules_inconclusive: count_r(RuleStatus::Inconclusive),
+            rules_overdue: rules.iter().filter(|r| r.overdue).count(),
+        };
+        let drift = summary.lists_changed
+            + summary.lists_review
+            + summary.lists_parse_failed
+            + summary.rules_stale
+            + summary.rules_overdue
+            > 0;
+        Self {
+            schema: SCHEMA,
+            generated_at: rules::format_date(today),
+            crate_version: env!("CARGO_PKG_VERSION"),
+            runner,
+            drift,
+            summary,
+            lists,
+            rules,
+        }
+    }
+
+    /// The report for people (tracking report body, job summary).
+    #[must_use]
+    pub fn markdown(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "## Unlock rule drift — {}", self.generated_at);
+        let _ = writeln!(s);
+        let runner = self
+            .runner
+            .as_ref()
+            .map_or_else(|| "unknown".to_owned(), |r| format!("{} ({})", r.loc, r.ip));
+        let _ = writeln!(
+            s,
+            "Runner exit: {runner} · zephyr-unlock {}",
+            self.crate_version
+        );
+        let _ = writeln!(s);
+        let m = &self.summary;
+        let _ = writeln!(
+            s,
+            "**Lists:** {} changed, {} to review, {} unreadable (parser), {} inconclusive. **Rules:** {} possibly stale, {} overdue for re-verification, {} inconclusive.",
+            m.lists_changed, m.lists_review, m.lists_parse_failed, m.lists_inconclusive, m.rules_stale, m.rules_overdue, m.rules_inconclusive
+        );
+        let _ = writeln!(s);
+        if !self.drift {
+            let _ = writeln!(s, "No drift found.");
+        }
+        let lists: Vec<&ListReport> = self
+            .lists
+            .iter()
+            .filter(|l| l.status != ListStatus::Unchanged)
+            .collect();
+        if !lists.is_empty() {
+            let _ = writeln!(s, "### Official region lists");
+            let _ = writeln!(s);
+            let _ = writeln!(
+                s,
+                "| List | Status | Bundled → page | Added | Removed | Note |"
+            );
+            let _ = writeln!(s, "|---|---|---|---|---|---|");
+            for l in lists {
+                let mut note = l.detail.clone().unwrap_or_default();
+                if !l.unrecognised.is_empty() {
+                    if !note.is_empty() {
+                        note.push_str("; ");
+                    }
+                    let _ = write!(note, "unrecognised: {}", l.unrecognised.join(", "));
+                }
+                let _ = writeln!(
+                    s,
+                    "| [{}]({}) | {} | {} → {} | {} | {} | {} |",
+                    l.list,
+                    l.source,
+                    snake(&l.status),
+                    l.bundled,
+                    l.parsed,
+                    l.added.join(" "),
+                    l.removed.join(" "),
+                    cell(&note)
+                );
+            }
+            let _ = writeln!(s);
+        }
+        let rules: Vec<&RuleReport> = self
+            .rules
+            .iter()
+            .filter(|r| r.status != RuleStatus::Ok || r.overdue)
+            .collect();
+        if !rules.is_empty() {
+            let _ = writeln!(s, "### Rules");
+            let _ = writeln!(s);
+            let _ = writeln!(s, "| Rule | Status | Verified | Fingerprint | Observed |");
+            let _ = writeln!(s, "|---|---|---|---|---|");
+            for r in rules {
+                let verified = format!(
+                    "{} ({}{})",
+                    r.verified_at,
+                    snake(&r.verification),
+                    if r.overdue { ", overdue" } else { "" }
+                );
+                let shown: Vec<&FpReport> = r
+                    .fingerprints
+                    .iter()
+                    .filter(|f| f.status != FpStatus::Ok)
+                    .collect();
+                if shown.is_empty() {
+                    let _ = writeln!(
+                        s,
+                        "| `{}` | {} | {} | all hold | |",
+                        r.id,
+                        snake(&r.status),
+                        verified
+                    );
+                }
+                for f in shown {
+                    let _ = writeln!(
+                        s,
+                        "| `{}` | {} | {} | {}: {} (`{}`) | {} |",
+                        r.id,
+                        snake(&r.status),
+                        verified,
+                        snake(&f.status),
+                        f.label,
+                        f.request,
+                        cell(f.observed.as_deref().unwrap_or(""))
+                    );
+                }
+            }
+            let _ = writeln!(s);
+        }
+        let _ = writeln!(
+            s,
+            "Inconclusive means the runner got no usable answer (network error, WAF or bot challenge, rate limit, server error, a request error); it is never counted as drift. Refused-side fingerprints are replayed only from a US exit (BBC iPlayer, Bilibili and Viu refuse the US); other refusals are not checked here; see `crates/unlock/DRIFT.md`."
+        );
+        s
+    }
+}
+
+fn snake<T: Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|j| j.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Text from a service or a page, as one table cell: an inline code span, so
+/// nothing in it renders as a link, an image, a mention or formatting.
+fn cell(s: &str) -> String {
+    let mut t: String = s
+        .replace(['\n', '\r'], " ")
+        .replace('`', "'")
+        .replace('|', "\\|");
+    if t.chars().count() > 160 {
+        t = t.chars().take(157).collect::<String>() + "…";
+    }
+    if t.trim().is_empty() {
+        String::new()
+    } else {
+        format!("`{t}`")
+    }
+}
+
+/// Run the drift check through `probe`.
+pub async fn run(probe: &Probe, opts: &Options) -> Report {
+    let today = rules::today();
+    let runner = probe.trace("www.cloudflare.com").await.map(|t| Runner {
+        ip: t.ip,
+        loc: t.loc,
+    });
+    let mut lists = Vec::new();
+    if !opts.skip_lists {
+        for (name, source, codes) in bundled_lists() {
+            lists.push(check_list(probe, &name, &source, &codes).await);
+        }
+    }
+    let mut rules_out = Vec::new();
+    if !opts.skip_rules {
+        let loc = runner.as_ref().map(|r| r.loc.clone());
+        for rule in rules::RULES {
+            if !opts.only.is_empty() && !opts.only.iter().any(|o| o == rule.id) {
+                continue;
+            }
+            rules_out.push(check_rule(probe, rule, loc.as_deref(), today).await);
+        }
+    }
+    Report::assemble(today, runner, lists, rules_out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+
+    #[test]
+    fn reads_names_with_a_qualifier_or_a_short_form() {
+        assert_eq!(
+            code_for("South Korea - Paid memberships only").as_deref(),
+            Some("KR")
+        );
+        assert_eq!(code_for("Bosnia & Herzegovina").as_deref(), Some("BA"));
+        assert_eq!(code_for("French Guyana").as_deref(), Some("GF"));
+        assert_eq!(code_for("U.S. Outlying Islands").as_deref(), Some("UM"));
+        assert_eq!(code_for("Not a country - at all"), None);
+    }
+
+    use super::*;
+
+    const LI_PAGE: &str = include_str!("../tests/fixtures/drift/list-li.html");
+    const TABLE_PAGE: &str = include_str!("../tests/fixtures/drift/list-table.html");
+    const MD_PAGE: &str = include_str!("../tests/fixtures/drift/list-markdown.html");
+    const PHRASE_PAGE: &str = include_str!("../tests/fixtures/drift/phrases.html");
+    const SPA_PAGE: &str = include_str!("../tests/fixtures/drift/script-rendered.html");
+
+    fn set(codes: &[&str]) -> BTreeSet<String> {
+        codes.iter().map(|c| (*c).to_owned()).collect()
+    }
+
+    #[test]
+    fn text_and_entities() {
+        assert_eq!(
+            text_of("<b>C&ocirc;te</b> d&#39;Ivoire &amp;&nbsp;x"),
+            "Côte d'Ivoire & x"
+        );
+        assert_eq!(text_of("&bogus; stays"), "&bogus; stays");
+        assert_eq!(text_of("S&#xE3;o  Tom&#233;"), "São Tomé");
+    }
+
+    #[test]
+    fn names_and_aliases() {
+        assert_eq!(code_for("Taiwan").as_deref(), Some("TW"));
+        assert_eq!(code_for("Congo (DRC)").as_deref(), Some("CD"));
+        assert_eq!(code_for("Congo (Brazzaville)").as_deref(), Some("CG"));
+        assert_eq!(code_for("Holy See (Vatican City)").as_deref(), Some("VA"));
+        assert_eq!(code_for("Côte d\u{2019}Ivoire").as_deref(), Some("CI"));
+        assert_eq!(
+            code_for("Ukraine (except Crimea, Donetsk and Luhansk)").as_deref(),
+            Some("UA")
+        );
+        assert_eq!(code_for("South Korea*").as_deref(), Some("KR"));
+        assert_eq!(code_for("Pricing"), None);
+    }
+
+    #[test]
+    fn li_page_diff_and_unrecognised() {
+        // Page: Albania, Algeria, Atlantis (unknown), Brunei, Japan, Taiwan,
+        // plus navigation items that must not count.
+        let p = parse_names(LI_PAGE);
+        assert_eq!(p.codes, set(&["AL", "BN", "DZ", "JP", "TW"]));
+        assert_eq!(p.unrecognised, vec!["Atlantis".to_owned()]);
+        let bundled = set(&["AL", "DZ", "JP", "TW", "US"]);
+        let rep = compare_list("openai", "https://example.test/", &bundled, LI_PAGE);
+        assert_eq!(rep.status, ListStatus::Changed);
+        assert_eq!(rep.added, vec!["BN"]);
+        assert_eq!(rep.removed, vec!["US"]);
+        // Atlantis could not be read: no patch until it is.
+        assert!(rep.proposed.is_none());
+        let clean = LI_PAGE.replace("<li>Atlantis</li>\n", "");
+        let rep = compare_list("openai", "https://example.test/", &bundled, &clean);
+        assert_eq!(rep.proposed, Some(set(&["AL", "BN", "DZ", "JP", "TW"])));
+        let same = compare_list("openai", "", &set(&["AL", "BN", "DZ", "JP", "TW"]), LI_PAGE);
+        assert_eq!(
+            same.status,
+            ListStatus::Review,
+            "unrecognised entry needs a look"
+        );
+    }
+
+    #[test]
+    fn table_page_and_suspended_entries() {
+        // Russia is listed as temporarily unavailable: read as not listed.
+        let bundled = set(&["AR", "AU", "JP", "KR", "US"]);
+        let rep = compare_list("youtube_premium", "", &bundled, TABLE_PAGE);
+        assert_eq!(rep.status, ListStatus::Unchanged, "{rep:?}");
+        assert!(rep.added.is_empty() && rep.removed.is_empty());
+        // The suspension lifted: Russia is a new entry.
+        let lifted = TABLE_PAGE.replace("Russia (temporarily unavailable)", "Russia");
+        let rep = compare_list("youtube_premium", "", &bundled, &lifted);
+        assert_eq!(rep.status, ListStatus::Changed, "{rep:?}");
+        assert_eq!(rep.added, vec!["RU"]);
+        // HTML lets a cell's end tag go unwritten: every cell is still read.
+        let open = TABLE_PAGE.replace("</td>", "");
+        let rep = compare_list("youtube_premium", "", &bundled, &open);
+        assert_eq!(rep.status, ListStatus::Unchanged, "{rep:?}");
+    }
+
+    #[test]
+    fn unread_entries_anywhere_in_the_list_block_a_removal_patch() {
+        let bundled: BTreeSet<String> = ["AL", "DZ", "TW", "MK"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        // The last entry is a spelling the parser does not know.
+        let tail =
+            "<ul><li>Albania</li><li>Algeria</li><li>Taiwan</li><li>Macedonia, FYR</li></ul>";
+        let rep = compare_list("openai", "https://example.test", &bundled, tail);
+        assert_eq!(rep.status, ListStatus::Changed);
+        assert_eq!(rep.removed, vec!["MK".to_owned()]);
+        assert!(rep.proposed.is_none(), "no patch may delete MK");
+        // Two unknown spellings in a row inside the list.
+        let gap = "<ul><li>Albania</li><li>Algérie (DZ)</li><li>Taiwan Province</li><li>North Macedonia</li></ul>";
+        let parsed = parse_names(gap);
+        assert_eq!(parsed.unrecognised.len(), 2, "{parsed:?}");
+        let rep = compare_list("openai", "https://example.test", &bundled, gap);
+        assert!(rep.proposed.is_none());
+        // A clean list still gets its patch.
+        let clean = "<ul><li>Albania</li><li>Algeria</li><li>Taiwan</li></ul>";
+        let rep = compare_list("openai", "https://example.test", &bundled, clean);
+        assert!(rep.proposed.is_some());
+    }
+
+    #[test]
+    fn long_unread_entries_block_a_removal_patch() {
+        let bundled = set(&["AL", "DZ", "TW", "MK"]);
+        let page = "<ul><li>Albania</li><li>Algeria</li><li>Taiwan</li><li>North Macedonia \u{2014} available only to customers who have an active subscription and a verified billing address</li></ul>";
+        let rep = compare_list("openai", "https://example.test", &bundled, page);
+        assert_eq!(rep.unrecognised.len(), 1, "{rep:?}");
+        assert!(rep.unrecognised[0].ends_with('…'));
+        assert!(rep.proposed.is_none(), "no patch may delete MK");
+    }
+
+    #[test]
+    fn nested_lists_are_read_whole() {
+        let bundled = set(&["AL", "DZ", "TW", "MK", "JP"]);
+        // An inner list inside an outer entry: the outer list goes on past
+        // the inner list's end, and its countries are not glued together.
+        let page = "<ul><li>Albania</li><li>Asia<ul><li>Japan</li><li>Taiwan</li></ul></li><li>Algeria</li><li>North Macedonia</li></ul>";
+        let parsed = parse_names(page);
+        assert_eq!(parsed.codes, set(&["AL", "DZ", "JP", "MK", "TW"]));
+        assert_eq!(parsed.unrecognised, vec!["Asia".to_owned()], "{parsed:?}");
+        let rep = compare_list("openai", "https://example.test", &bundled, page);
+        assert!(rep.removed.is_empty(), "{rep:?}");
+        // Unclosed items end where the next one starts.
+        let loose = parse_names("<ol><li>Albania<li>Algeria</ol>");
+        assert_eq!(loose.codes, set(&["AL", "DZ"]));
+    }
+
+    #[test]
+    fn report_cells_render_nothing_from_the_service() {
+        assert_eq!(
+            cell("[click](https://evil.test) `x` | y"),
+            "`[click](https://evil.test) 'x' \\| y`"
+        );
+        assert_eq!(cell(""), "");
+    }
+
+    #[test]
+    fn retry_needs_two_misses() {
+        use FpStatus::{Inconclusive as I, Missing as M, Ok as K};
+        assert_eq!(retried(M, M), M);
+        assert_eq!(retried(M, I), I);
+        assert_eq!(retried(I, M), I);
+        assert_eq!(retried(I, I), I);
+        assert_eq!(retried(M, K), K);
+        assert_eq!(retried(I, K), K);
+    }
+
+    #[test]
+    fn markdown_bullets() {
+        let p = parse_names(MD_PAGE);
+        assert_eq!(p.codes, set(&["AL", "AS", "BS", "TW", "US"]));
+        let rep = compare_list(
+            "gemini_api",
+            "",
+            &set(&["AL", "AS", "BS", "TW", "US"]),
+            MD_PAGE,
+        );
+        assert_eq!(rep.status, ListStatus::Unchanged);
+    }
+
+    #[test]
+    fn layout_change_is_a_parse_failure_not_a_removal() {
+        let bundled = set(&["AL", "DZ", "JP", "TW", "US", "GB", "FR", "DE"]);
+        assert!(parse_names(SPA_PAGE).codes.is_empty());
+        let rep = compare_list("anthropic", "", &bundled, SPA_PAGE);
+        assert_eq!(rep.status, ListStatus::ParseFailed);
+        assert!(rep.removed.is_empty());
+        assert!(rep.proposed.is_none());
+    }
+
+    #[test]
+    fn phrases() {
+        let ok = compare_list("github_copilot", "", &set(&["CU"]), PHRASE_PAGE);
+        assert_eq!(ok.status, ListStatus::Unchanged, "{ok:?}");
+        // Microsoft's page with its wording intact.
+        let ms = "<p>There are a few exceptions for regions like China (excluding Hong Kong SAR) and embargoed markets, where Copilot is not available.</p>";
+        let intact = compare_list("copilot_microsoft", "", &set(&["CN"]), ms);
+        assert_eq!(intact.status, ListStatus::Unchanged, "{intact:?}");
+        let gone = compare_list("copilot_microsoft", "", &set(&["CN"]), PHRASE_PAGE);
+        assert_eq!(gone.status, ListStatus::Changed);
+        assert!(gone.detail.unwrap().contains("embargoed"));
+    }
+
+    #[test]
+    fn patch_replaces_only_changed_lists() {
+        let bundled = bundled_lists();
+        let (name, source, codes) = bundled.iter().find(|(n, _, _)| n == "anthropic").unwrap();
+        let mut rep = ListReport::new(name, source, codes.len());
+        let mut proposed = codes.clone();
+        proposed.insert("CN".to_owned());
+        rep.proposed = Some(proposed);
+        rep.status = ListStatus::Changed;
+        let patched = regions_patch(&[rep], "2027-01-02").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&patched).unwrap();
+        assert_eq!(v["fetched_at"], "2027-01-02");
+        assert!(v["lists"]["anthropic"]["iso2"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_str() == Some("CN")));
+        assert_eq!(
+            v["lists"]["openai"]["iso2"].as_array().unwrap().len(),
+            bundled
+                .iter()
+                .find(|(n, _, _)| n == "openai")
+                .unwrap()
+                .2
+                .len()
+        );
+        assert!(regions_patch(&[], "2027-01-02").is_none());
+    }
+
+    #[test]
+    fn bundled_lists_all_have_parsers() {
+        let all = bundled_lists();
+        assert!(all.len() >= 8);
+        for (name, source, codes) in &all {
+            assert!(list_parser(name).is_some(), "{name}: no parser");
+            assert!(source.starts_with("https://"), "{name}");
+            assert!(!codes.is_empty(), "{name}");
+        }
+    }
+
+    fn fp(id: &str, i: usize) -> &'static Fingerprint {
+        &rules::rule(id).unwrap().fingerprints[i]
+    }
+
+    #[test]
+    fn fingerprints_judge_answers() {
+        // OpenAI API: the 401 shape holds.
+        let ok = Resp::fake(401, &[], r#"{"error":{"type":"invalid_request_error"}}"#);
+        assert_eq!(judge(fp("openai_api", 1), &Ok(ok)).0, FpStatus::Ok);
+        // A changed error body from the service itself: drift.
+        let changed = Resp::fake(401, &[], r#"{"error":{"type":"auth_required"}}"#);
+        assert_eq!(
+            judge(fp("openai_api", 1), &Ok(changed)).0,
+            FpStatus::Missing
+        );
+        // Challenge, rate limit, 5xx and errors are never drift.
+        let cf = Resp::fake(403, &[("cf-mitigated", "challenge")], "");
+        assert_eq!(
+            judge(fp("openai_api", 1), &Ok(cf)).0,
+            FpStatus::Inconclusive
+        );
+        let rl = Resp::fake(429, &[], "slow down");
+        assert_eq!(
+            judge(fp("openai_api", 1), &Ok(rl)).0,
+            FpStatus::Inconclusive
+        );
+        let down = Resp::fake(503, &[], "");
+        assert_eq!(
+            judge(fp("openai_api", 1), &Ok(down)).0,
+            FpStatus::Inconclusive
+        );
+        assert_eq!(
+            judge(fp("openai_api", 1), &Err("timeout".into())).0,
+            FpStatus::Inconclusive
+        );
+        // Trace: loc= present.
+        let t = Resp::fake(200, &[], "fl=1\nip=203.0.113.7\nloc=US\nwarp=off\n");
+        assert_eq!(judge(fp("openai_api", 0), &Ok(t)).0, FpStatus::Ok);
+        let t2 = Resp::fake(200, &[], "fl=1\nip=203.0.113.7\n");
+        assert_eq!(judge(fp("openai_api", 0), &Ok(t2)).0, FpStatus::Missing);
+        // Gemini behind Google's sorry page.
+        let sorry = Resp::fake(
+            302,
+            &[("location", "https://www.google.com/sorry/index")],
+            "",
+        );
+        assert_eq!(judge(fp("gemini", 0), &Ok(sorry)).0, FpStatus::Inconclusive);
+        // Grok realtime: 401 needs xAI's cf-ray.
+        let rt = Resp::fake(401, &[("cf-ray", "8f-SJC")], "");
+        assert_eq!(judge(fp("grok", 2), &Ok(rt)).0, FpStatus::Ok);
+        let gw = Resp::fake(401, &[], "");
+        assert_eq!(judge(fp("grok", 2), &Ok(gw)).0, FpStatus::Missing);
+        // Claude Code: install redirect.
+        let inst = Resp::fake(
+            302,
+            &[(
+                "location",
+                "https://downloads.claude.ai/claude-code-releases/bootstrap.sh",
+            )],
+            "",
+        );
+        assert_eq!(judge(fp("claude_code", 0), &Ok(inst)).0, FpStatus::Ok);
+        // Abema: either shape.
+        let ab = Resp::fake(403, &[], r#"{"message":"anonymous_ip"}"#);
+        assert_eq!(judge(fp("abema", 0), &Ok(ab)).0, FpStatus::Ok);
+    }
+
+    #[test]
+    fn fingerprints_read_like_their_checks() {
+        // Netflix: another title's flag on the page is not the title's own.
+        let other = Resp::fake(
+            200,
+            &[],
+            r#""requestCountry":{"id":"US"},"metaData":{"videoId":9,"isAvailable":true}"#,
+        );
+        assert_eq!(judge(fp("netflix", 0), &Ok(other)).0, FpStatus::Missing);
+        let own = Resp::fake(
+            200,
+            &[],
+            r#""requestCountry":{"id":"US"},"metaData":{"videoId":80057281,"isAvailable":true}"#,
+        );
+        assert_eq!(judge(fp("netflix", 0), &Ok(own)).0, FpStatus::Ok);
+        // Viu: the refusal segment counts on a Viu host only.
+        let mut viu = Resp::fake(200, &[], "");
+        viu.url = "https://www.viu.com/ott/no-service/".to_owned();
+        assert_eq!(judge(fp("viu", 0), &Ok(viu.clone())).0, FpStatus::Ok);
+        viu.url = "https://elsewhere.example/ott/no-service/".to_owned();
+        assert_eq!(judge(fp("viu", 0), &Ok(viu)).0, FpStatus::Missing);
+        // Known refusals seen from a refused region are skipped, not missing.
+        let shell = Resp::fake(403, &[], "<title>Unable to load site</title>");
+        assert_eq!(judge(fp("chatgpt", 1), &Ok(shell)).0, FpStatus::Skipped);
+        let gapi = Resp::fake(
+            400,
+            &[],
+            r#"{"error":{"message":"User location is not supported for the API use."}}"#,
+        );
+        assert_eq!(judge(fp("gemini_api", 0), &Ok(gapi)).0, FpStatus::Skipped);
+        let tt = Resp::fake(302, &[("location", "https://www.tiktok.com/about")], "");
+        assert_eq!(judge(fp("tiktok", 0), &Ok(tt)).0, FpStatus::Skipped);
+    }
+
+    #[test]
+    fn fingerprints_judge_service_specific_answers() {
+        // A device error is the request refused, not a region answer.
+        let other = Resp::fake(403, &[], r#"{"message":"invalid device"}"#);
+        assert_eq!(judge(fp("abema", 0), &Ok(other)).0, FpStatus::Inconclusive);
+        let changed = Resp::fake(200, &[], r#"{"country":"JP"}"#);
+        assert_eq!(judge(fp("abema", 0), &Ok(changed)).0, FpStatus::Missing);
+        // Disney+: a GraphQL request error or a 5xx says nothing about the
+        // region; a non-2xx that carries the field is not the recorded
+        // shape, so it counts as missing.
+        let gql = Resp::fake(200, &[], r#"{"errors":[{"message":"validation"}]}"#);
+        assert_eq!(judge(fp("disney", 0), &Ok(gql)).0, FpStatus::Inconclusive);
+        let down = Resp::fake(503, &[], r#"{"inSupportedLocation":true}"#);
+        assert_eq!(judge(fp("disney", 0), &Ok(down)).0, FpStatus::Inconclusive);
+        let denied = Resp::fake(403, &[], r#"{"inSupportedLocation":true}"#);
+        assert_eq!(judge(fp("disney", 0), &Ok(denied)).0, FpStatus::Missing);
+        let session = Resp::fake(
+            200,
+            &[],
+            r#"{"extensions":{"sdk":{"session":{"inSupportedLocation":true}}}}"#,
+        );
+        assert_eq!(judge(fp("disney", 0), &Ok(session.clone())).0, FpStatus::Ok);
+        // A matching prefix of a cut body proves nothing: the rest may
+        // contradict it.
+        let mut cut = session;
+        cut.truncated = true;
+        assert_eq!(judge(fp("disney", 0), &Ok(cut)).0, FpStatus::Inconclusive);
+        // Claude: the redirect to the unavailable page is the refused side's
+        // answer (a runner in a refused region), not a missing served app.
+        let gone = Resp::fake(
+            307,
+            &[("location", "https://claude.ai/app-unavailable-in-region")],
+            "",
+        );
+        assert_eq!(judge(fp("claude", 1), &Ok(gone)).0, FpStatus::Skipped);
+        let odd = Resp::fake(404, &[], "");
+        assert_eq!(judge(fp("claude", 1), &Ok(odd)).0, FpStatus::Missing);
+        // Windsurf: /restricted after redirects is the refused side.
+        let mut ws = Resp::fake(200, &[], "<html>");
+        ws.url = "https://windsurf.com/restricted".to_owned();
+        assert_eq!(judge(fp("windsurf", 0), &Ok(ws)).0, FpStatus::Skipped);
+        // Prime Video: the refusal redirect is the refused side.
+        let mut pv = Resp::fake(200, &[], r#""currentTerritory":"US""#);
+        pv.url = "https://www.primevideo.com/servicerestricted".to_owned();
+        assert_eq!(judge(fp("prime_video", 0), &Ok(pv)).0, FpStatus::Skipped);
+        // Bilibili: the refusal code however the JSON is spaced.
+        let bili = Resp::fake(200, &[], r#"{"code": -10403,"message":"x"}"#);
+        assert_eq!(judge(fp("bilibili_tw", 0), &Ok(bili)).0, FpStatus::Ok);
+        let bili_other = Resp::fake(200, &[], r#"{"code":-104030}"#);
+        assert_eq!(
+            judge(fp("bilibili_tw", 0), &Ok(bili_other)).0,
+            FpStatus::Missing
+        );
+        // Recorded refusals from a refused exit are the other side's answer.
+        let openai_refused = Resp::fake(
+            403,
+            &[],
+            r#"{"error":{"code":"unsupported_country_region_territory"}}"#,
+        );
+        assert_eq!(
+            judge(fp("openai_api", 1), &Ok(openai_refused)).0,
+            FpStatus::Skipped
+        );
+        let anthropic_refused = Resp::fake(
+            403,
+            &[],
+            r#"{"type":"error","error":{"type":"forbidden","message":"Request not allowed"}}"#,
+        );
+        assert_eq!(
+            judge(fp("anthropic_api", 1), &Ok(anthropic_refused)).0,
+            FpStatus::Skipped
+        );
+        let served_refusal = Resp::fake(200, &[], "<h1>App unavailable in region</h1>");
+        assert_eq!(
+            judge(fp("claude", 1), &Ok(served_refusal)).0,
+            FpStatus::Skipped
+        );
+        let pv_body = Resp::fake(
+            200,
+            &[],
+            r#""currentTerritory":"HK","isServiceRestricted":true"#,
+        );
+        assert_eq!(
+            judge(fp("prime_video", 0), &Ok(pv_body)).0,
+            FpStatus::Skipped
+        );
+        // A human-verification page is no answer at all.
+        let human = Resp::fake(403, &[], "<title>Verify you are human</title>");
+        assert_eq!(
+            judge(fp("openai_api", 1), &Ok(human)).0,
+            FpStatus::Inconclusive
+        );
+        // A body cut at the cap may hold the shape past the cut.
+        let mut cut = Resp::fake(200, &[], "fl=1\nip=203.0.113.7\n");
+        cut.truncated = true;
+        assert_eq!(
+            judge(fp("openai_api", 0), &Ok(cut)).0,
+            FpStatus::Inconclusive
+        );
+        assert_eq!(
+            judge(fp("openai_api", 1), &Ok(Resp::fake(408, &[], ""))).0,
+            FpStatus::Inconclusive
+        );
+    }
+
+    #[test]
+    fn rule_status_aggregation() {
+        let f = |s| FpReport {
+            label: "x",
+            side: Side::Allowed,
+            request: String::new(),
+            status: s,
+            observed: None,
+        };
+        assert_eq!(
+            rule_status(&[f(FpStatus::Ok), f(FpStatus::Ok)]),
+            RuleStatus::Ok
+        );
+        assert_eq!(
+            rule_status(&[f(FpStatus::Ok), f(FpStatus::Missing)]),
+            RuleStatus::Stale
+        );
+        assert_eq!(
+            rule_status(&[f(FpStatus::Ok), f(FpStatus::Inconclusive)]),
+            RuleStatus::Inconclusive
+        );
+        assert_eq!(
+            rule_status(&[f(FpStatus::Skipped)]),
+            RuleStatus::Inconclusive
+        );
+        assert_eq!(
+            rule_status(&[f(FpStatus::Ok), f(FpStatus::Skipped)]),
+            RuleStatus::Ok
+        );
+    }
+
+    #[test]
+    fn report_summary_and_markdown() {
+        let today = rules::parse_date("2026-12-17").unwrap();
+        let mut changed = ListReport::new("openai", "https://example.test/list", 3);
+        changed.status = ListStatus::Changed;
+        changed.added = vec!["BN".into()];
+        let mut inconclusive = ListReport::new("anthropic", "https://example.test/a", 3);
+        inconclusive.detail = Some("403 WAF or bot challenge".into());
+        let rule = RuleReport {
+            id: "openai_api",
+            verification: Verification::Verified,
+            verified_at: "2026-12-15",
+            age_days: Some(2),
+            overdue: false,
+            status: RuleStatus::Stale,
+            fingerprints: vec![FpReport {
+                label: "401 shape",
+                side: Side::Allowed,
+                request: "GET api.openai.com/v1/models".into(),
+                status: FpStatus::Missing,
+                observed: Some("401 {\"x\"|1}".into()),
+            }],
+        };
+        let r = Report::assemble(
+            today,
+            Some(Runner {
+                ip: "203.0.113.9".into(),
+                loc: "US".into(),
+            }),
+            vec![changed, inconclusive],
+            vec![rule],
+        );
+        assert!(r.drift);
+        assert_eq!(
+            (
+                r.summary.lists_changed,
+                r.summary.lists_inconclusive,
+                r.summary.rules_stale
+            ),
+            (1, 1, 1)
+        );
+        let md = r.markdown();
+        assert!(md.contains("## Unlock rule drift — 2026-12-17"));
+        assert!(md.contains("| [openai](https://example.test/list) | changed | 3 → 0 | BN |"));
+        assert!(md.contains("`openai_api` | stale"));
+        assert!(md.contains("\\|"), "pipes in observed text are escaped");
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["schema"], SCHEMA);
+        assert_eq!(json["lists"][0]["status"], "changed");
+        assert_eq!(json["rules"][0]["fingerprints"][0]["status"], "missing");
+        // Only inconclusive results: no drift.
+        let quiet = Report::assemble(today, None, vec![ListReport::new("openai", "", 1)], vec![]);
+        assert!(!quiet.drift);
+        assert!(quiet.markdown().contains("No drift found."));
+    }
+
+    #[test]
+    fn a_recorded_refusal_is_skipped_even_with_an_allowed_field() {
+        // grok.com's refusal that also carries countryCode: the refusal.
+        let grok = Resp::fake(
+            200,
+            &[],
+            r#"{"countryCode":"RU"} This service is not available in your region"#,
+        );
+        assert_eq!(judge(fp("grok", 1), &Ok(grok)).0, FpStatus::Skipped);
+        let realtime = Resp::fake(403, &[("cf-ray", "1")], "not available in your region");
+        assert_eq!(judge(fp("grok", 2), &Ok(realtime)).0, FpStatus::Skipped);
+        // Microsoft Copilot's refusal, with or without regionCode.
+        for body in [
+            r#"{"error":"Copilot isn't available in your region"}"#,
+            r#"{"regionCode":"RU","message":"not yet available in your region"}"#,
+        ] {
+            let r = Resp::fake(200, &[], body);
+            assert_eq!(
+                judge(fp("copilot", 0), &Ok(r)).0,
+                FpStatus::Skipped,
+                "{body}"
+            );
+        }
+        // Only a country code is the allowed shape.
+        let ok = Resp::fake(200, &[], r#"{"regionCode":"US"}"#);
+        assert_eq!(judge(fp("copilot", 0), &Ok(ok)).0, FpStatus::Ok);
+        let empty = Resp::fake(200, &[], r#"{"regionCode":""}"#);
+        assert_eq!(judge(fp("copilot", 0), &Ok(empty)).0, FpStatus::Missing);
+        // ChatGPT iOS: the refusal text at a listed status.
+        let ios = Resp::fake(
+            200,
+            &[],
+            r#"{"error":"unsupported_country_region_territory"}"#,
+        );
+        assert_eq!(judge(fp("chatgpt_ios", 0), &Ok(ios)).0, FpStatus::Skipped);
+    }
+
+    #[test]
+    fn phrases_read_only_visible_text() {
+        let old = "regions like China (excluding Hong Kong SAR) and embargoed markets, where Copilot is not available";
+        // The visible wording changed; the old one survives only in a script
+        // and a comment.
+        let page = format!(
+            "<p>Copilot is available everywhere.</p><script>var t = \"{old}\";</script><!-- {old} --><style>p{{}}</style>"
+        );
+        let rep = compare_list("copilot_microsoft", "", &set(&["CN"]), &page);
+        assert_eq!(rep.status, ListStatus::Changed, "{rep:?}");
+        assert_eq!(
+            text_of("<p>a</p><script>b</script><!-- c --><p>d</p>"),
+            "a d"
+        );
+    }
+}
