@@ -634,6 +634,15 @@ async function pollNode(instance) {
         && (nodeState.nodeId || nodeId)) {
         invalidateExitIpNode(leafName);
         forgetExitIp();
+        // The unlock results were the replaced adapter's too, unless they
+        // were already measured through the new one (checked while Home was
+        // hidden).
+        void import('./unlock/runner.js').then((m) => {
+            const run = m.unlockRunOf(leafName);
+            // Both ids are needed to tell a replacement: a queued check has
+            // none until it starts, and is left to run.
+            if (run?.nodeId && nodeId && run.nodeId !== nodeId) m.forgetUnlockNode(leafName);
+        }).catch((e) => logger.debug('unlock reset failed', e));
     }
     const altGroup = group && proxies[group] ? altsGroup(proxies, group) : '';
     nodeState = {
