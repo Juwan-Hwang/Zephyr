@@ -245,6 +245,10 @@ pub(crate) struct Settings {
     /// DNS rewrite enabled.
     #[serde(default)]
     dns_rewrite_enabled: Option<bool>,
+    /// Route STUN UDP (`3478`, `19302`) through the active proxy target in rule
+    /// mode so WebRTC probes cannot bypass via domestic STUN servers. Off by default.
+    #[serde(default)]
+    webrtc_leak_protection: bool,
     /// Theme mode: light, dark, or auto.
     #[serde(default)]
     theme_mode: Option<String>,
@@ -489,6 +493,7 @@ impl Settings {
             ipv6: self.ipv6,
             allow_lan: self.allow_lan,
             unified_delay: self.unified_delay,
+            webrtc_leak_protection: self.webrtc_leak_protection,
         }
     }
 }
@@ -1791,6 +1796,7 @@ fn save_settings(
     next.dns_rewrite_enabled = guard.dns_rewrite_enabled;
     next.dns_nameservers.clone_from(&guard.dns_nameservers);
     next.dns_fallbacks.clone_from(&guard.dns_fallbacks);
+    next.webrtc_leak_protection = guard.webrtc_leak_protection;
     keep_backend_owned(&mut next, &guard);
     let global_prefs_changed = guard.to_global_prefs() != next.to_global_prefs();
     let snapshot = next.clone();
@@ -1905,9 +1911,14 @@ fn patch_settings_blocking(
 ) -> Result<(), String> {
     // DNS intent cannot commit behind a background overlay that sampled the
     // old setting. Take the runtime writer lock before acquiring settings.
-    let dns_config_guard = if ["dns_rewrite_enabled", "dns_nameservers", "dns_fallbacks"]
-        .iter()
-        .any(|field| patch.get(*field).is_some())
+    let dns_config_guard = if [
+        "dns_rewrite_enabled",
+        "dns_nameservers",
+        "dns_fallbacks",
+        "webrtc_leak_protection",
+    ]
+    .iter()
+    .any(|field| patch.get(*field).is_some())
     {
         Some(config_manager::lock_run_config_within(
             std::time::Duration::from_secs(5),
@@ -2113,6 +2124,7 @@ fn patch_settings_blocking(
         patch_field!(dns_rewrite_enabled);
         patch_field!(dns_nameservers);
         patch_field!(dns_fallbacks);
+        patch_field!(webrtc_leak_protection);
         if let Some(value) = map.get("ui_scale") {
             let scale = value
                 .as_f64()
