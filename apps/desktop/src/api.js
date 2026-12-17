@@ -1747,9 +1747,10 @@ export async function runtimeDnsReady() {
  * @param {string} node
  * @param {number} generation captured before preparing this diagnostic
  * @param {string|null} [run] download run whose cancellation also blocks selection
+ * @param {number|null} [unlockGeneration] unlock run's generation: a Stop since then also blocks selection
  */
-export async function selectSpeedTestNode(node, generation, run = null) {
-  await invoke(COMMANDS.SPEED_TEST_SELECT_NODE, { name: node, generation, run });
+export async function selectSpeedTestNode(node, generation, run = null, unlockGeneration = null) {
+  await invoke(COMMANDS.SPEED_TEST_SELECT_NODE, { name: node, generation, run, unlockGeneration });
 }
 
 /**
@@ -1781,6 +1782,44 @@ export async function speedTestCancel(run = null) {
  */
 export function lookupExitIp(port, leaf, generation) {
   return invoke(COMMANDS.LOOKUP_EXIT_IP, { port, leaf, generation });
+}
+
+/**
+ * AI and streaming availability for `leaf`, through the speed-test listener
+ * pinned to it (same guards as lookupExitIp). `only` limits the run to those
+ * check ids; the UI sends one id per call so results arrive one by one.
+ * Stopped by cancelUnlockChecks. A backend lookup cancel also stops the
+ * checks in flight at that moment (later calls are not affected by it; a core
+ * restart or reload resets the unlock results, which stops the run itself).
+ * Stopping it never cancels an exit-address lookup.
+ * @param {number} port
+ * @param {string} leaf
+ * @param {number} generation ready generation read before selecting the node
+ * @param {string[] | null} [only]
+ * @param {number | null} [unlockGeneration] from unlockCheckGeneration at the run's start
+ * @returns {Promise<Array<import('./ui/unlock/model.js').UnlockResult>>}
+ */
+export function unlockCheck(port, leaf, generation, only = null, unlockGeneration = null) {
+  return invoke(COMMANDS.UNLOCK_CHECK, { port, leaf, generation, only, unlockGeneration });
+}
+
+/**
+ * The unlock-cancel generation now. A run reads it when it starts and passes
+ * it to each unlockCheck, so a Stop pressed before a check reached the
+ * backend still stops that check.
+ * @returns {Promise<number>}
+ */
+export function unlockCheckGeneration() {
+  return invoke(COMMANDS.UNLOCK_CHECK_GENERATION);
+}
+
+/**
+ * Stop the unlock checks in flight (exit-address lookups are left running).
+ * Resolves when the backend took the Stop (also with nothing running);
+ * rejects when the IPC did not deliver it, so the caller can try again.
+ */
+export async function cancelUnlockChecks() {
+  await invoke(COMMANDS.UNLOCK_CHECK_CANCEL);
 }
 
 /** Stop the exit-address lookups in flight: no retry or fallback request goes out after. */
