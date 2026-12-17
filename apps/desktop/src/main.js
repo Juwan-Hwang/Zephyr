@@ -78,6 +78,7 @@ import { initProxyControls, syncCoreConfig, refreshProxies } from './ui/proxies.
 import { initPlugins } from './ui/plugins.js';
 import { initModeSelector } from './ui/modes.js';
 import { initConsoleHome, activateConsole, deactivateConsole } from './ui/console-home.js';
+import { initUnlockEntries } from './ui/unlock/entry.js';
 import { initTunToggle } from './ui/tun.js';
 import { initDnsRewriteToggle } from './ui/dns.js';
 import { initHomeNodePicker, switchNodeFromHome } from './ui/home-node-picker.js';
@@ -625,6 +626,8 @@ async function initApp() {
       else if (key === 'onConsole') initConsoleHome();
     }])));
   registerCleanup(initNavTooltips());
+  // Unlock check: the Home node card's row, the Proxies actions and its page.
+  initUnlockEntries();
 
   // 5. Start core and configure endpoints
   // A failed start shows an error card with Retry instead of a native alert;
