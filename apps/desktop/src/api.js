@@ -1747,9 +1747,10 @@ export async function runtimeDnsReady() {
  * @param {string} node
  * @param {number} generation captured before preparing this diagnostic
  * @param {string|null} [run] download run whose cancellation also blocks selection
+ * @param {number|null} [unlockGeneration] unlock run's generation: a Stop since then also blocks selection
  */
-export async function selectSpeedTestNode(node, generation, run = null) {
-  await invoke(COMMANDS.SPEED_TEST_SELECT_NODE, { name: node, generation, run });
+export async function selectSpeedTestNode(node, generation, run = null, unlockGeneration = null) {
+  await invoke(COMMANDS.SPEED_TEST_SELECT_NODE, { name: node, generation, run, unlockGeneration });
 }
 
 /**
@@ -1781,6 +1782,53 @@ export async function speedTestCancel(run = null) {
  */
 export function lookupExitIp(port, leaf, generation) {
   return invoke(COMMANDS.LOOKUP_EXIT_IP, { port, leaf, generation });
+}
+
+/**
+ * AI and streaming availability for `leaf`, through the speed-test listener
+ * pinned to it (same guards as lookupExitIp). `only` limits the run to those
+ * check ids; the UI sends one id per call so results arrive one by one.
+ * Stopped by cancelUnlockChecks, or inside the backend when the diagnostic
+ * route is invalidated (the core restarts or reloads, the listener or its
+ * selection is reset, the window is torn down), which stops the checks in
+ * flight at that moment. The exit-IP
+ * lookup cancel exposed here (cancelExitIpLookups) stops lookups only and
+ * leaves unlock checks running; stopping unlock checks never cancels an
+ * exit-address lookup.
+ * @param {number} port
+ * @param {string} leaf
+ * @param {number} generation ready generation read before selecting the node
+ * @param {string[] | null} only check ids, or null for every check
+ * @param {number} unlockGeneration from unlockCheckGeneration at the run's
+ *   start; required, the backend refuses a call without it
+ * @returns {Promise<Array<import('./ui/unlock/model.js').UnlockResult>>}
+ */
+export function unlockCheck(port, leaf, generation, only, unlockGeneration) {
+  if (!Number.isInteger(unlockGeneration)) {
+    return Promise.reject(new Error('unlockCheck needs the unlock generation'));
+  }
+  return invoke(COMMANDS.UNLOCK_CHECK, { port, leaf, generation, only: only ?? null, unlockGeneration });
+}
+
+/**
+ * The unlock-cancel generation now. A run reads it when it starts and passes
+ * it to each unlockCheck, so a Stop pressed before a check reached the
+ * backend still stops that check.
+ * @returns {Promise<number>}
+ */
+export function unlockCheckGeneration() {
+  // Bounded like the other diagnostic reads: a run waits on this before it
+  // starts, and Stop does not settle a lost reply.
+  return diagnosticInvoke(COMMANDS.UNLOCK_CHECK_GENERATION);
+}
+
+/**
+ * Stop the unlock checks in flight (exit-address lookups are left running).
+ * Resolves when the backend took the Stop (also with nothing running);
+ * rejects when the IPC did not deliver it, so the caller can try again.
+ */
+export async function cancelUnlockChecks() {
+  await invoke(COMMANDS.UNLOCK_CHECK_CANCEL);
 }
 
 /** Stop the exit-address lookups in flight: no retry or fallback request goes out after. */
