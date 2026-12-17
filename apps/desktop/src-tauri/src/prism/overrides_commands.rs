@@ -1570,8 +1570,13 @@ fn override_apply_all_locked(
     if removed.is_empty() {
         cleanup_rollback.disarm();
     } else {
-        let prepared = crate::prism::commands_core::prepare_clean_runtime_base(&state.app)
-            .map_err(|error| cleanup_rollback.with_restore_error(error))?;
+        let prepared = crate::prism::commands_core::prepare_clean_runtime_base_with_live(
+            &state.app,
+            selections
+                .as_ref()
+                .map(crate::runtime_dns::RebuildSelections::live_proxies),
+        )
+        .map_err(|error| cleanup_rollback.with_restore_error(error))?;
         let path = crate::core_manager::ensure_app_storage(&state.app)?
             .core_dir
             .join("run_config.yaml");
