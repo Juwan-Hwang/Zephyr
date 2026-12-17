@@ -79,6 +79,7 @@ function dropOpenModal(id) {
 }
 import { initSettingsNav } from './settings-nav.js';
 import { initSysProxyBypassSetting } from './settings/sys-proxy-bypass.js';
+import { initWebrtcLeakProtection, resetWebrtcLeakProtection } from './settings/webrtc-protection.js';
 import { reapplySysProxyBypass } from './sysproxy.js';
 import { createStatusRing } from './status-ring.js';
 import * as prism from './prism.js';
@@ -2349,6 +2350,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     }
     if (hideTimeoutToggle) hideTimeoutToggle.checked = settings.hide_timeout_nodes || false;
     if (encryptConfigsToggle) encryptConfigsToggle.checked = settings.encrypt_configs || false;
+    initWebrtcLeakProtection(Boolean(settings.webrtc_leak_protection));
     appStore.set('failoverEnabled', settings.failover_enabled || false);
     appStore.set('networkOptimAutoApply', settings.network_optim_auto_apply ?? false);
     appStore.set('encryptConfigs', settings.encrypt_configs || false);
@@ -2427,7 +2429,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     danger: true,
                     confirmText: t.restoreDefaultsBtn || 'Restore defaults',
                     points: [
-                        { tone: 'danger', label: t.restoreDefaultsResetsLabel || 'Resets: ', text: [t.restoreDefaultsResetsList, t.sysProxyBypass, t.sysProxyBypassLocal, t.latencyTestUrl, t.speedTestSetting, t.speedTestFile, t.speedTestMaxSecs, t.showExitIp].filter(Boolean).join(', ') },
+                        { tone: 'danger', label: t.restoreDefaultsResetsLabel || 'Resets: ', text: [t.restoreDefaultsResetsList, t.webrtcLeakProtection, t.sysProxyBypass, t.sysProxyBypassLocal, t.latencyTestUrl, t.speedTestSetting, t.speedTestFile, t.speedTestMaxSecs, t.showExitIp].filter(Boolean).join(', ') },
                         { tone: 'success', label: t.restoreDefaultsKeepsLabel || 'Keeps: ', text: t.restoreDefaultsKeepsList || '' },
                     ],
                 }
@@ -2707,6 +2709,10 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     }
                 });
 
+                if (document.getElementById('webrtc-leak-toggle')) {
+                    await trackResult('webrtcLeakProtection', resetWebrtcLeakProtection);
+                }
+
                 const dnsToggle = /** @type {HTMLInputElement} */ (document.getElementById('dns-rewrite-toggle'));
                 if (dnsToggle) {
                     // Apply after the core-config reload above, which replaces
@@ -2888,10 +2894,11 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     const speedResetToken = speedSettingsResetToken();
                     await inSettingsSaveQueue(async () => {
                         const patch = resetChangesPatch(resetBase, settings, forced);
-                        // The DNS queue already committed these independently.
+                        // The DNS and WebRTC queues already committed these independently.
                         delete patch.dns_rewrite_enabled;
                         delete patch.dns_nameservers;
                         delete patch.dns_fallbacks;
+                        delete patch.webrtc_leak_protection;
                         const logSequencesAtReset = new Map(logFieldSequences);
                         await invoke(COMMANDS.PATCH_SETTINGS, { patch });
                         invalidateSettingsCache();

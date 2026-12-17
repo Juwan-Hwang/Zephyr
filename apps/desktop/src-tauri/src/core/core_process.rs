@@ -1221,6 +1221,7 @@ pub struct GlobalPreferences {
     pub ipv6: Option<bool>,
     pub allow_lan: Option<bool>,
     pub unified_delay: Option<bool>,
+    pub webrtc_leak_protection: bool,
 }
 
 fn yaml_key(key: &str) -> serde_yaml::Value {
@@ -1247,6 +1248,89 @@ fn insert_default_yaml(
 ) {
     if zephyr_core::config::sanitizer::merged_mapping_get(mapping, key, 0).is_none() {
         mapping.insert(yaml_key(key), value());
+    }
+}
+
+fn unwrap_yaml_tags(mut value: &serde_yaml::Value) -> &serde_yaml::Value {
+    while let serde_yaml::Value::Tagged(tagged) = value {
+        value = &tagged.value;
+    }
+    value
+}
+
+fn unwrap_yaml_tags_mut(mut value: &mut serde_yaml::Value) -> &mut serde_yaml::Value {
+    while let serde_yaml::Value::Tagged(tagged) = value {
+        value = &mut tagged.value;
+    }
+    value
+}
+
+fn drop_tagged_enable(tun_map: &mut serde_yaml::Mapping) {
+    tun_map.retain(|key, _| unwrap_yaml_tags(key).as_str() != Some("enable"));
+}
+
+fn apply_tun_preference(mapping: &mut serde_yaml::Mapping, tun: bool) {
+    for (k, v) in mapping.iter_mut() {
+        // A tagged key (`!custom tun`) is the same entry to mihomo: adding a
+        // plain `tun` beside it would be a duplicate the core refuses.
+        if unwrap_yaml_tags(k).as_str() == Some("tun") {
+            if let serde_yaml::Value::Mapping(tun_map) = unwrap_yaml_tags_mut(v) {
+                drop_tagged_enable(tun_map);
+                tun_map.insert(yaml_key("enable"), serde_yaml::Value::Bool(tun));
+                return;
+            }
+            break;
+        }
+    }
+    // A `tun` inherited through `<<` is copied whole before `enable` is set:
+    // the explicit entry hides the inherited one, which would otherwise lose
+    // its stack, mtu and routes.
+    let inherited =
+        crate::config_manager::merged_entry(&serde_yaml::Value::Mapping(mapping.clone()), "tun", 0)
+            .and_then(|found| unwrap_yaml_tags(found).as_mapping().cloned());
+    let mut tun_map = inherited.unwrap_or_default();
+    drop_tagged_enable(&mut tun_map);
+    tun_map.insert(yaml_key("enable"), serde_yaml::Value::Bool(tun));
+    insert_yaml(mapping, "tun", serde_yaml::Value::Mapping(tun_map));
+}
+
+fn apply_global_preferences(yaml_val: &mut serde_yaml::Value, p: &GlobalPreferences) {
+    if let Some(mapping) = yaml_val.as_mapping_mut() {
+        if let Some(mode) = &p.mode {
+            // Validate mode against supported values
+            if matches!(mode.as_str(), "rule" | "global" | "direct") {
+                insert_yaml(mapping, "mode", serde_yaml::Value::String(mode.clone()));
+            }
+        }
+        if let Some(tun) = p.tun_enabled {
+            apply_tun_preference(mapping, tun);
+        }
+        if let Some(port) = p.mixed_port {
+            insert_yaml(mapping, "mixed-port", yaml_number(port));
+        }
+        if let Some(port) = p.socks_port {
+            insert_yaml(mapping, "socks-port", yaml_number(port));
+        }
+        if let Some(port) = p.http_port {
+            insert_yaml(mapping, "port", yaml_number(port));
+        }
+        if let Some(ipv6) = p.ipv6 {
+            insert_yaml(mapping, "ipv6", serde_yaml::Value::Bool(ipv6));
+        }
+        if let Some(allow_lan) = p.allow_lan {
+            insert_yaml(mapping, "allow-lan", serde_yaml::Value::Bool(allow_lan));
+        }
+        if let Some(unified_delay) = p.unified_delay {
+            insert_yaml(
+                mapping,
+                "unified-delay",
+                serde_yaml::Value::Bool(unified_delay),
+            );
+        }
+    }
+
+    if p.webrtc_leak_protection {
+        crate::runtime_dns::inject_webrtc_leak_protection_rules(yaml_val);
     }
 }
 
@@ -1338,101 +1422,11 @@ pub fn prepare_runtime_config(
         insert_default_yaml(mapping, "find-process-mode", || {
             serde_yaml::Value::String("always".to_owned())
         });
+    }
 
-        // Inject global user preferences (override YAML profile values)
-        if let Some(p) = prefs {
-            if let Some(mode) = &p.mode {
-                // Validate mode against supported values
-                if matches!(mode.as_str(), "rule" | "global" | "direct") {
-                    insert_yaml(mapping, "mode", serde_yaml::Value::String(mode.clone()));
-                }
-            }
-            if let Some(tun) = p.tun_enabled {
-                let mut found_mapping = None;
-                for (k, v) in mapping.iter_mut() {
-                    // A tagged key (`!custom tun`) is the same entry to
-                    // mihomo: adding a plain `tun` beside it would be a
-                    // duplicate the core refuses.
-                    let mut key = k;
-                    while let serde_yaml::Value::Tagged(tagged) = key {
-                        key = &tagged.value;
-                    }
-                    if key.as_str() == Some("tun") {
-                        // A tagged mapping (`tun: !conf {...}`) is updated
-                        // in place too, keeping its other fields.
-                        let mut target = v;
-                        while let serde_yaml::Value::Tagged(tagged) = target {
-                            target = &mut tagged.value;
-                        }
-                        if let serde_yaml::Value::Mapping(m) = target {
-                            found_mapping = Some(m);
-                        }
-                        break;
-                    }
-                }
-                // Any tagged `enable` key (`!!str enable`) goes first: beside
-                // the plain key it would be a duplicate the core refuses.
-                let drop_enable = |tun_map: &mut serde_yaml::Mapping| {
-                    tun_map.retain(|key, _| {
-                        let mut key = key;
-                        while let serde_yaml::Value::Tagged(tagged) = key {
-                            key = &tagged.value;
-                        }
-                        key.as_str() != Some("enable")
-                    });
-                };
-                if let Some(tun_map) = found_mapping {
-                    drop_enable(tun_map);
-                    tun_map.insert(yaml_key("enable"), serde_yaml::Value::Bool(tun));
-                } else {
-                    // A `tun` inherited through `<<` is copied whole before
-                    // `enable` is set: the explicit entry hides the inherited
-                    // one, which would otherwise lose its stack, mtu and
-                    // routes.
-                    let inherited = crate::config_manager::merged_entry(
-                        &serde_yaml::Value::Mapping(mapping.clone()),
-                        "tun",
-                        0,
-                    )
-                    .map(|found| {
-                        let mut value = found.clone();
-                        while let serde_yaml::Value::Tagged(tagged) = value {
-                            value = tagged.value;
-                        }
-                        value
-                    });
-                    let mut tun_map = match inherited {
-                        Some(serde_yaml::Value::Mapping(m)) => m,
-                        _ => serde_yaml::Mapping::new(),
-                    };
-                    drop_enable(&mut tun_map);
-                    tun_map.insert(yaml_key("enable"), serde_yaml::Value::Bool(tun));
-                    insert_yaml(mapping, "tun", serde_yaml::Value::Mapping(tun_map));
-                }
-            }
-            if let Some(port) = p.mixed_port {
-                insert_yaml(mapping, "mixed-port", yaml_number(port));
-            }
-            if let Some(port) = p.socks_port {
-                insert_yaml(mapping, "socks-port", yaml_number(port));
-            }
-            if let Some(port) = p.http_port {
-                insert_yaml(mapping, "port", yaml_number(port));
-            }
-            if let Some(ipv6) = p.ipv6 {
-                insert_yaml(mapping, "ipv6", serde_yaml::Value::Bool(ipv6));
-            }
-            if let Some(allow_lan) = p.allow_lan {
-                insert_yaml(mapping, "allow-lan", serde_yaml::Value::Bool(allow_lan));
-            }
-            if let Some(unified_delay) = p.unified_delay {
-                insert_yaml(
-                    mapping,
-                    "unified-delay",
-                    serde_yaml::Value::Bool(unified_delay),
-                );
-            }
-        }
+    // Inject global user preferences (override YAML profile values)
+    if let Some(p) = prefs {
+        apply_global_preferences(&mut yaml_val, p);
     }
 
     // The hidden group and loopback listener the download speed test goes
@@ -5772,6 +5766,42 @@ mod tests {
         assert!(config.contains("ipv6: true"));
         assert!(config.contains("allow-lan: true"));
         assert!(config.contains("mixed-port: 7892"));
+    }
+
+    #[test]
+    fn test_prefs_webrtc_leak_protection_injects_stun_udp_rules() {
+        let content = concat!(
+            "mode: rule\n",
+            "port: 7890\n",
+            "proxy-groups:\n",
+            "  - name: Proxy\n",
+            "    type: select\n",
+            "    proxies: [JP-01]\n",
+            "rules:\n",
+            "  - DOMAIN-SUFFIX,bilibili.com,DIRECT\n",
+            "  - MATCH,Proxy\n",
+        );
+
+        let disabled = GlobalPreferences::default();
+        let (off_config, _, _) = prepare_runtime_config(content, "s", Some(&disabled)).unwrap();
+        assert!(!off_config.contains("DST-PORT,3478"));
+        assert!(!off_config.contains("DST-PORT,19302"));
+
+        let enabled = GlobalPreferences {
+            webrtc_leak_protection: true,
+            ..Default::default()
+        };
+        let (on_config, _, _) = prepare_runtime_config(content, "s", Some(&enabled)).unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&on_config).unwrap();
+        let rules: Vec<&str> = parsed["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(rules[0], "AND,((NETWORK,UDP),(DST-PORT,3478)),Proxy");
+        assert_eq!(rules[1], "AND,((NETWORK,UDP),(DST-PORT,19302)),Proxy");
+        assert_eq!(rules[2], "DOMAIN-SUFFIX,bilibili.com,DIRECT");
     }
 
     // ── validate_custom_args extended tests ───────────────────────────────
