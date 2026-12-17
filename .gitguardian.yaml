@@ -1,0 +1,13 @@
+# ggshield configuration (https://docs.gitguardian.com/ggshield-docs/configuration).
+version: 2
+
+secret:
+  # Each entry is the "Secret SHA" ggshield prints for a finding, never the
+  # value itself.
+  ignored_matches:
+    # crates/unlock/src/streaming.rs DISNEY_AUTH: the client key the public
+    # Disney+ Android app sends with every anonymous device registration.
+    # It grants no account access; the unlock check reads the service's
+    # location answer with it.
+    - name: Disney+ Android public client key (crates/unlock DISNEY_AUTH)
+      match: bc15fbc3e56c0ba48cc7f2bbc7021a7c7399d247daf9e8cb09bbfbff5ca0da6e
