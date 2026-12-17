@@ -43,6 +43,7 @@ describe('home and settings page switches and theme swatches accessibility', () 
             { toggleId: 'smart-toggle', titleId: 'smart-toggle-title', descId: 'smart-toggle-desc' },
             { toggleId: 'smart-auto-test-toggle', titleId: 'smart-auto-test-title', descId: 'smart-auto-test-desc' },
             { toggleId: 'dns-rewrite-toggle', titleId: 'setting-dns-rewrite-title', descId: 'setting-dns-rewrite-desc' },
+            { toggleId: 'webrtc-leak-toggle', titleId: 'setting-webrtc-leak-title', descId: 'setting-webrtc-leak-desc' },
         ];
         for (const { toggleId, titleId, descId } of switches) {
             const toggle = doc.getElementById(toggleId);

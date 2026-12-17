@@ -1,0 +1,271 @@
+// @ts-check
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+const {
+    closeAllConnectionsMock,
+    showConfirmModalMock,
+    showNotificationMock,
+    saveSettingCheckedMock,
+    invalidateSettingsCacheMock,
+    rebuildWithOverridesMock,
+    queueSmartConfigWriteMock,
+    storeState,
+    busHandlers,
+} = vi.hoisted(() => ({
+    closeAllConnectionsMock: vi.fn().mockResolvedValue(undefined),
+    showConfirmModalMock: vi.fn(),
+    showNotificationMock: vi.fn(),
+    saveSettingCheckedMock: vi.fn().mockResolvedValue(undefined),
+    invalidateSettingsCacheMock: vi.fn(),
+    rebuildWithOverridesMock: vi.fn(),
+    queueSmartConfigWriteMock: vi.fn((/** @type {() => Promise<unknown>} */ fn) => fn()),
+    storeState: { isTunEnabled: true, currentOutboundMode: 'rule' },
+    /** @type {Map<string, Array<(payload?: any) => void>>} */
+    busHandlers: new Map(),
+}));
+
+vi.mock('../../api.js', () => ({
+    closeAllConnections: closeAllConnectionsMock,
+}));
+
+vi.mock('../../i18n.js', () => ({
+    t: (/** @type {string} */ key) => key,
+}));
+
+vi.mock('../../utils/logger.js', () => ({
+    settingsLogger: { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() },
+}));
+
+vi.mock('../cache.js', () => ({
+    invalidateSettingsCache: invalidateSettingsCacheMock,
+}));
+
+vi.mock('../events.js', () => ({
+    Events: { CORE_RESTARTED: 'core-restarted', CONFIG_UPDATED: 'config-updated' },
+    Bus: {
+        on: (/** @type {string} */ event, /** @type {(payload?: any) => void} */ handler) => {
+            const list = busHandlers.get(event) || [];
+            list.push(handler);
+            busHandlers.set(event, list);
+        },
+        emit: (/** @type {string} */ event, /** @type {any} */ payload) => {
+            for (const handler of busHandlers.get(event) || []) handler(payload);
+        },
+    },
+}));
+
+vi.mock('../state.js', () => ({
+    appStore: {
+        get: (/** @type {'isTunEnabled' | 'currentOutboundMode'} */ key) => storeState[key],
+    },
+}));
+
+vi.mock('../notifications.js', () => ({
+    showConfirmModal: showConfirmModalMock,
+    showNotification: showNotificationMock,
+}));
+
+vi.mock('../settings-helpers.js', () => ({
+    saveSettingChecked: saveSettingCheckedMock,
+}));
+
+vi.mock('../prism.js', () => ({
+    rebuildWithOverrides: rebuildWithOverridesMock,
+}));
+
+vi.mock('./auto-switch.js', () => ({
+    queueSmartConfigWrite: queueSmartConfigWriteMock,
+}));
+
+import { Bus, Events } from '../events.js';
+import { initWebrtcLeakProtection, resetWebrtcLeakProtection } from './webrtc-protection.js';
+
+/** @returns {HTMLInputElement} */
+function mountToggle() {
+    document.body.innerHTML = '<input type="checkbox" id="webrtc-leak-toggle">';
+    return /** @type {HTMLInputElement} */ (document.getElementById('webrtc-leak-toggle'));
+}
+
+/** @param {HTMLInputElement} toggle @param {boolean} next */
+async function flipToggle(toggle, next) {
+    toggle.checked = next;
+    await toggle.onchange?.(new Event('change'));
+}
+
+beforeEach(() => {
+    vi.clearAllMocks();
+    storeState.isTunEnabled = true;
+    storeState.currentOutboundMode = 'rule';
+    closeAllConnectionsMock.mockResolvedValue(undefined);
+    saveSettingCheckedMock.mockResolvedValue(undefined);
+    rebuildWithOverridesMock.mockResolvedValue({ status: { hot_reload_success: true } });
+});
+
+describe('WebRTC leak protection toggle', () => {
+    it('initializes unchecked by default and respects saved true state', () => {
+        const toggle = mountToggle();
+        initWebrtcLeakProtection(false);
+        expect(toggle.checked).toBe(false);
+
+        initWebrtcLeakProtection(true);
+        expect(toggle.checked).toBe(true);
+    });
+
+    it('shows the trade-off confirmation dialog on enable and does nothing when cancelled', async () => {
+        const toggle = mountToggle();
+        initWebrtcLeakProtection(false);
+        showConfirmModalMock.mockResolvedValueOnce(false);
+
+        await flipToggle(toggle, true);
+
+        expect(showConfirmModalMock).toHaveBeenCalledTimes(1);
+        const [title, lead, options] = showConfirmModalMock.mock.calls[0];
+        expect(title).toBe('webrtcConfirmTitle');
+        expect(lead).toBe('webrtcConfirmLead');
+        expect(options.points).toHaveLength(3);
+        expect(options.points.map((/** @type {{ tone: string }} */ p) => p.tone)).toEqual([
+            'success',
+            'danger',
+            'danger',
+        ]);
+        expect(toggle.checked).toBe(false);
+        expect(saveSettingCheckedMock).not.toHaveBeenCalled();
+        expect(rebuildWithOverridesMock).not.toHaveBeenCalled();
+    });
+
+    it('saves, rebuilds, sets aria-busy, restores focus, and notifies success when TUN+Rule active', async () => {
+        const toggle = mountToggle();
+        initWebrtcLeakProtection(false);
+        toggle.focus();
+        showConfirmModalMock.mockResolvedValueOnce(true);
+
+        let busyDuringRebuild = null;
+        rebuildWithOverridesMock.mockImplementationOnce(async () => {
+            busyDuringRebuild = toggle.getAttribute('aria-busy');
+            return { status: { hot_reload_success: true } };
+        });
+
+        await flipToggle(toggle, true);
+
+        expect(busyDuringRebuild).toBe('true');
+        expect(toggle.getAttribute('aria-busy')).toBeNull();
+        expect(document.activeElement).toBe(toggle);
+        expect(saveSettingCheckedMock).toHaveBeenCalledWith('webrtc_leak_protection', true);
+        expect(invalidateSettingsCacheMock).toHaveBeenCalledTimes(1);
+        expect(rebuildWithOverridesMock).toHaveBeenCalledTimes(1);
+        expect(closeAllConnectionsMock).toHaveBeenCalledTimes(1);
+        expect(toggle.checked).toBe(true);
+        expect(toggle.disabled).toBe(false);
+        expect(showNotificationMock).toHaveBeenCalledWith('notifWebrtcEnabled', 'success');
+    });
+
+    it('notes TUN/Rule prerequisite in toast when enabling while TUN is off', async () => {
+        storeState.isTunEnabled = false;
+        const toggle = mountToggle();
+        initWebrtcLeakProtection(false);
+        showConfirmModalMock.mockResolvedValueOnce(true);
+
+        await flipToggle(toggle, true);
+
+        expect(toggle.checked).toBe(true);
+        expect(showNotificationMock).toHaveBeenCalledWith('notifWebrtcEnabledNeedsTun', 'info');
+    });
+
+    it('disables immediately without a confirmation dialog', async () => {
+        const toggle = mountToggle();
+        initWebrtcLeakProtection(true);
+
+        await flipToggle(toggle, false);
+
+        expect(showConfirmModalMock).not.toHaveBeenCalled();
+        expect(saveSettingCheckedMock).toHaveBeenCalledWith('webrtc_leak_protection', false);
+        expect(rebuildWithOverridesMock).toHaveBeenCalledTimes(1);
+        expect(closeAllConnectionsMock).toHaveBeenCalledTimes(1);
+        expect(toggle.checked).toBe(false);
+        expect(showNotificationMock).toHaveBeenCalledWith('notifWebrtcDisabled', 'info');
+    });
+
+    it('rolls back persisted preference and toggle when rebuild rejects', async () => {
+        const toggle = mountToggle();
+        initWebrtcLeakProtection(false);
+        showConfirmModalMock.mockResolvedValueOnce(true);
+        rebuildWithOverridesMock.mockRejectedValueOnce(new Error('core busy'));
+
+        await flipToggle(toggle, true);
+
+        expect(saveSettingCheckedMock).toHaveBeenNthCalledWith(1, 'webrtc_leak_protection', true);
+        expect(saveSettingCheckedMock).toHaveBeenNthCalledWith(2, 'webrtc_leak_protection', false);
+        expect(toggle.checked).toBe(false);
+        expect(toggle.disabled).toBe(false);
+        expect(showNotificationMock).toHaveBeenCalledWith(
+            'webrtcEnableFailed: core busy',
+            'error',
+        );
+    });
+
+    it('marks toggle indeterminate on uncertain reload and clears on confirmed reload', async () => {
+        const toggle = mountToggle();
+        initWebrtcLeakProtection(false);
+        showConfirmModalMock.mockResolvedValueOnce(true);
+        rebuildWithOverridesMock.mockResolvedValueOnce({
+            hot_reload_success: false,
+            hot_reload_uncertain: true,
+            hot_reload_error: 'timeout',
+        });
+
+        await flipToggle(toggle, true);
+
+        expect(saveSettingCheckedMock).toHaveBeenCalledTimes(1);
+        expect(toggle.indeterminate).toBe(true);
+        expect(showNotificationMock).toHaveBeenCalledWith('timeout', 'warning');
+
+        Bus.emit(Events.CONFIG_UPDATED, { reloaded: true });
+        expect(toggle.indeterminate).toBe(false);
+        expect(toggle.checked).toBe(true);
+    });
+
+    it('throws without rolling back persisted setting when silent reset hits uncertain reload', async () => {
+        const toggle = mountToggle();
+        initWebrtcLeakProtection(true);
+        rebuildWithOverridesMock.mockResolvedValueOnce({
+            hot_reload_success: false,
+            hot_reload_uncertain: true,
+            hot_reload_error: 'reload uncertain',
+        });
+
+        await expect(resetWebrtcLeakProtection()).rejects.toThrow('reload uncertain');
+        expect(saveSettingCheckedMock).toHaveBeenCalledTimes(1);
+        expect(saveSettingCheckedMock).toHaveBeenCalledWith('webrtc_leak_protection', false);
+        expect(toggle.indeterminate).toBe(true);
+    });
+
+    it('keeps saved state when core is stopped and reload was not sent', async () => {
+        const toggle = mountToggle();
+        initWebrtcLeakProtection(false);
+        showConfirmModalMock.mockResolvedValueOnce(true);
+        rebuildWithOverridesMock.mockResolvedValueOnce({ status: { hot_reload_success: false } });
+
+        await flipToggle(toggle, true);
+
+        expect(saveSettingCheckedMock).toHaveBeenCalledTimes(1);
+        expect(toggle.checked).toBe(true);
+        expect(closeAllConnectionsMock).not.toHaveBeenCalled();
+        expect(showNotificationMock).toHaveBeenCalledWith('notifWebrtcSaved', 'info');
+    });
+
+    it('resets without rebuilding when already off, and rebuilds when previously on', async () => {
+        const toggle = mountToggle();
+        initWebrtcLeakProtection(false);
+        await resetWebrtcLeakProtection();
+        expect(saveSettingCheckedMock).toHaveBeenCalledWith('webrtc_leak_protection', false);
+        expect(rebuildWithOverridesMock).not.toHaveBeenCalled();
+
+        vi.clearAllMocks();
+        rebuildWithOverridesMock.mockResolvedValue({ status: { hot_reload_success: true } });
+        initWebrtcLeakProtection(true);
+        await resetWebrtcLeakProtection();
+        expect(saveSettingCheckedMock).toHaveBeenCalledWith('webrtc_leak_protection', false);
+        expect(rebuildWithOverridesMock).toHaveBeenCalledTimes(1);
+        expect(toggle.checked).toBe(false);
+    });
+});

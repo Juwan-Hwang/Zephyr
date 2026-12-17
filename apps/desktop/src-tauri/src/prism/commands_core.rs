@@ -816,7 +816,10 @@ pub async fn prism_rebuild(
             combined_inputs_before,
         );
         if hot_reload_success == Some(true) && super::host::rule_annotations_confirmed() {
-            let mut lock = lock_critical(&inner, BackendModule::Prism, codes::PRISM_LOCK_FAILED)?;
+            // The hot reload is already live and rollback has been disarmed;
+            // trace cache refresh is best-effort and must not turn a confirmed
+            // reload into an error for callers.
+            let mut lock = lock_best_effort(&inner);
             lock.last_trace = value
                 .get("trace")
                 .and_then(serde_json::Value::as_array)
