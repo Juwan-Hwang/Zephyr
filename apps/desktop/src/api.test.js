@@ -1078,10 +1078,35 @@ describe('switchProxy', () => {
         const api = await import('./api.js');
         try {
             await api.selectSpeedTestNode('node-a', 17, 'run-a');
-            expect(invokeSpy).toHaveBeenCalledWith('speed_test_select_node', { name: 'node-a', generation: 17, run: 'run-a' });
+            expect(invokeSpy).toHaveBeenCalledWith('speed_test_select_node', { name: 'node-a', generation: 17, run: 'run-a', unlockGeneration: null });
+            await api.selectSpeedTestNode('node-a', 17, null, 5);
+            expect(invokeSpy).toHaveBeenCalledWith('speed_test_select_node', { name: 'node-a', generation: 17, run: null, unlockGeneration: 5 });
             await api.lookupExitIp(51000, 'node-a', 17);
             expect(invokeSpy).toHaveBeenCalledWith('lookup_exit_ip', { port: 51000, leaf: 'node-a', generation: 17 });
             expect(fetchSpy).not.toHaveBeenCalled();
+        } finally { vi.unstubAllGlobals(); }
+    });
+
+    it('calls the unlock commands by their names and argument keys', async () => {
+        const invokeSpy = vi.fn(async () => []);
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke: invokeSpy, transformCallback: vi.fn() });
+        vi.resetModules();
+        const api = await import('./api.js');
+        try {
+            await api.unlockCheck(51000, 'node-a', 17, ['chatgpt'], 4);
+            expect(invokeSpy).toHaveBeenCalledWith('unlock_check', { port: 51000, leaf: 'node-a', generation: 17, only: ['chatgpt'], unlockGeneration: 4 });
+            await api.unlockCheck(51000, 'node-a', 17);
+            expect(invokeSpy).toHaveBeenCalledWith('unlock_check', { port: 51000, leaf: 'node-a', generation: 17, only: null, unlockGeneration: null });
+            await api.unlockCheckGeneration();
+            expect(invokeSpy.mock.calls.some((c) => /** @type {unknown[]} */ (c)[0] === 'unlock_check_generation')).toBe(true);
+            await api.cancelUnlockChecks();
+            expect(invokeSpy.mock.calls.some((c) => /** @type {unknown[]} */ (c)[0] === 'unlock_check_cancel')).toBe(true);
+            // Nothing running is a normal answer of the command; an IPC
+            // failure is not, and reaches the caller.
+            invokeSpy.mockResolvedValueOnce(undefined);
+            await expect(api.cancelUnlockChecks()).resolves.toBeUndefined();
+            invokeSpy.mockRejectedValueOnce(new Error('ipc down'));
+            await expect(api.cancelUnlockChecks()).rejects.toThrow('ipc down');
         } finally { vi.unstubAllGlobals(); }
     });
 
