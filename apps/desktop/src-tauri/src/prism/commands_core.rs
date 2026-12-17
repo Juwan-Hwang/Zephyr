@@ -655,6 +655,7 @@ pub async fn prism_rebuild(
         } else {
             Vec::new()
         };
+        let mut webrtc_protection_active = None;
         let prepared_value = (|| -> Result<serde_json::Value, String> {
             if combined {
                 let paths = crate::core_manager::ensure_app_storage(&app)?;
@@ -677,6 +678,11 @@ pub async fn prism_rebuild(
                         super::host::invalidate_rule_insert_cache_only();
                     }
                 }
+                webrtc_protection_active = Some(
+                    serde_yaml::from_str::<serde_yaml::Value>(&result.output_config)
+                        .ok()
+                        .is_some_and(|doc| crate::runtime_dns::rules_protect_webrtc(&doc)),
+                );
             }
             serde_json::to_value(result).map_err(|error| format!("Serialize failed: {error}"))
         })();
@@ -794,6 +800,7 @@ pub async fn prism_rebuild(
             && !hot_reload_uncertain
             && removal_bookkeeping_error.is_none();
         attach_removal_bookkeeping_error(&mut value, removal_bookkeeping_error);
+        attach_webrtc_protection_status(&mut value, webrtc_protection_active);
         attach_rebuild_reload_status(
             &mut value,
             combined,
@@ -816,7 +823,10 @@ pub async fn prism_rebuild(
             combined_inputs_before,
         );
         if hot_reload_success == Some(true) && super::host::rule_annotations_confirmed() {
-            let mut lock = lock_critical(&inner, BackendModule::Prism, codes::PRISM_LOCK_FAILED)?;
+            // The hot reload is already live and rollback has been disarmed;
+            // trace cache refresh is best-effort and must not turn a confirmed
+            // reload into an error for callers.
+            let mut lock = lock_best_effort(&inner);
             lock.last_trace = value
                 .get("trace")
                 .and_then(serde_json::Value::as_array)
@@ -866,6 +876,17 @@ fn attach_removal_bookkeeping_error(value: &mut serde_json::Value, error: Option
             object.insert(
                 "removal_bookkeeping_error".to_owned(),
                 serde_json::json!(message),
+            );
+        }
+    }
+}
+
+fn attach_webrtc_protection_status(value: &mut serde_json::Value, active: Option<bool>) {
+    if let Some(is_active) = active {
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "webrtc_protection_active".to_owned(),
+                serde_json::json!(is_active),
             );
         }
     }
