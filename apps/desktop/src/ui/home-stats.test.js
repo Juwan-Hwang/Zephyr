@@ -6,6 +6,7 @@ vi.mock('./exit-ip.js', () => ({ exitIpFor: vi.fn(async () => null), exitIpLooku
 vi.mock('./speed-test.js', () => ({ isSpeedTestBusy: vi.fn(() => false), onSpeedTestChange: vi.fn(() => () => {}) }));
 vi.mock('./node-details.js', () => ({ exitIpSummary: vi.fn(), openNodeDetails: vi.fn(), closeNodeDetails: vi.fn(), adoptNodeDetails: vi.fn(), dropOrphanedNodeDetails: vi.fn() }));
 vi.mock('./proxies.js', () => ({ syncCoreConfig: vi.fn(async () => {}) }));
+vi.mock('./unlock/runner.js', () => ({ reconcileUnlockResults: vi.fn() }));
 
 const { splitBytes, resolveLeaf, displayedLeaf, initHomeStats, splitFlag, lastDelay, lowerLatencyNodes, altsGroup } = await import('./home-stats.js');
 const api = await import('../api.js');
@@ -14,6 +15,7 @@ const ip = await import('./exit-ip.js');
 const speedTest = await import('./speed-test.js');
 const details = await import('./node-details.js');
 const proxiesUi = await import('./proxies.js');
+const unlockRunner = await import('./unlock/runner.js');
 const { appStore } = await import('./state.js');
 const { Bus, Events } = await import('./events.js');
 
@@ -308,11 +310,57 @@ describe('home stats helpers', () => {
             await vi.advanceTimersByTimeAsync(10_000);
             expect(cache.getProxiesCached).toHaveBeenCalledTimes(2);
             expect(ip.invalidateExitIpNode).toHaveBeenCalledExactlyOnceWith('HK');
+            // The unlock results were the replaced adapter's too.
+            await vi.advanceTimersByTimeAsync(0);
+            expect(unlockRunner.reconcileUnlockResults).toHaveBeenCalledWith({ HK: expect.objectContaining({ id: 'new' }) }, { cached: true });
             expect(ip.exitIpFor).toHaveBeenCalledTimes(2);
             expect(document.querySelector('.home-ip-btn')).toBeNull();
             expect(details.closeNodeDetails).toHaveBeenCalledWith(false, document.querySelector('[data-page="home"]'));
         } finally {
             finish?.(null); stop(); vi.useRealTimers(); document.body.innerHTML = '';
+        }
+    });
+
+    it('hands a record that lost its adapter id to the unlock reconciler', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><button id="home-node-trigger"><span id="current-node-name" data-group="HK">HK</span></button><span id="home-node-name"></span><span id="home-node-sub"></span></div></div>';
+        vi.mocked(cache.getProxiesCached).mockResolvedValue({ HK: { name: 'HK', id: 'old', history: [{ delay: 40 }] } });
+        vi.mocked(ip.exitIpFor).mockResolvedValue(null);
+        vi.mocked(unlockRunner.reconcileUnlockResults).mockClear();
+        const stop = initHomeStats();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            vi.mocked(cache.getProxiesCached).mockResolvedValue({ HK: { name: 'HK', history: [{ delay: 42 }] } });
+            await vi.advanceTimersByTimeAsync(10_000);
+            await vi.advanceTimersByTimeAsync(0);
+            // The reconciler drops results saved under the old id; a queued check keeps its place.
+            expect(unlockRunner.reconcileUnlockResults).toHaveBeenCalledWith({ HK: expect.not.objectContaining({ id: expect.anything() }) }, { cached: true });
+        } finally {
+            stop(); vi.useRealTimers(); document.body.innerHTML = '';
+        }
+    });
+
+    it('hands the node record to the unlock reconciler on every poll, so a failed re-read is tried again', async () => {
+        vi.useFakeTimers();
+        document.body.innerHTML = '<div data-page="home"><div id="home-node"><button id="home-node-trigger"><span id="current-node-name" data-group="HK">HK</span></button><span id="home-node-name"></span><span id="home-node-sub"></span></div></div>';
+        vi.mocked(cache.getProxiesCached).mockResolvedValue({ HK: { name: 'HK', id: 'old', history: [{ delay: 40 }] } });
+        vi.mocked(ip.exitIpFor).mockResolvedValue(null);
+        const stop = initHomeStats();
+        try {
+            await vi.advanceTimersByTimeAsync(0);
+            vi.mocked(cache.getProxiesCached).mockResolvedValue({ HK: { name: 'HK', id: 'new', history: [{ delay: 42 }] } });
+            await vi.advanceTimersByTimeAsync(10_000);
+            await vi.advanceTimersByTimeAsync(0);
+            vi.mocked(unlockRunner.reconcileUnlockResults).mockClear();
+            vi.mocked(ip.invalidateExitIpNode).mockClear();
+            // The next poll shows the same new adapter: the record is handed over again.
+            await vi.advanceTimersByTimeAsync(10_000);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(unlockRunner.reconcileUnlockResults).toHaveBeenCalledWith({ HK: expect.objectContaining({ id: 'new' }) }, { cached: true });
+            // The exit address is retired only once per change.
+            expect(ip.invalidateExitIpNode).not.toHaveBeenCalled();
+        } finally {
+            stop(); vi.useRealTimers(); document.body.innerHTML = '';
         }
     });
 
