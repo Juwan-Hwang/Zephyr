@@ -49,16 +49,47 @@ impl ConfigIo for RealConfigIo {
     }
 }
 
+fn update_runtime_config_with_io<I: ConfigIo>(
+    io: &I,
+    path: &Path,
+    patch: &JsonValue,
+    webrtc_leak_protection: bool,
+) -> Result<(YamlValue, String), String> {
+    let (mut yaml, port) = update_config_core(io, path, patch)?;
+    if webrtc_leak_protection && patch.get("rules").is_some() {
+        crate::runtime_dns::inject_webrtc_leak_protection_rules(&mut yaml);
+        let updated =
+            serde_yaml::to_string(&yaml).map_err(|e| format!("Failed to serialize YAML: {e}"))?;
+        io.write_file(path, &updated)?;
+    }
+    Ok((yaml, port))
+}
+
+fn update_runtime_config_with_webrtc(
+    path: &Path,
+    patch: &JsonValue,
+    held_port: Option<u16>,
+    webrtc_leak_protection: bool,
+) -> Result<(YamlValue, String), String> {
+    let saved = update_runtime_config_with_io(
+        &RealConfigIo(held_port),
+        path,
+        patch,
+        webrtc_leak_protection,
+    )?;
+    // Insertion republishes the dependency's whole compiled configuration,
+    // which no longer contains the just-saved settings.
+    crate::prism::host::invalidate_rule_insert_cache();
+    Ok(saved)
+}
+
+#[cfg(test)]
 fn update_runtime_config(
     path: &Path,
     patch: &JsonValue,
     held_port: Option<u16>,
 ) -> Result<(YamlValue, String), String> {
-    let saved = update_config_core(&RealConfigIo(held_port), path, patch)?;
-    // Insertion republishes the dependency's whole compiled configuration,
-    // which no longer contains the just-saved settings.
-    crate::prism::host::invalidate_rule_insert_cache();
-    Ok(saved)
+    update_runtime_config_with_webrtc(path, patch, held_port, false)
 }
 
 #[tauri::command]
@@ -846,13 +877,20 @@ pub async fn update_config(
             .ok()
             .and_then(|content| serde_yaml::from_str(&content).ok())
             .and_then(|yaml| crate::prism::host::effective_runtime_rules(&yaml).ok());
+        let webrtc_leak_protection = {
+            let settings = tauri::Manager::state::<crate::SettingsState>(&blocking_app);
+            let enabled =
+                crate::backend_event::lock_best_effort(&settings.0).webrtc_leak_protection;
+            enabled
+        };
         // Steps 1-4: Read, merge, secure, write (testable core)
         let current_yaml = if same_core_instance(checked_instance, current_instance) {
             Some(
-                update_runtime_config(
+                update_runtime_config_with_webrtc(
                     &blocking_run_config_path,
                     &blocking_patch,
                     crate::speed_test::held_port(&blocking_app),
+                    webrtc_leak_protection,
                 )?
                 .0,
             )
@@ -2060,5 +2098,43 @@ mod tests {
         );
         let json = serde_json::to_value(&bare).unwrap();
         assert!(json.get("profile_error").is_none());
+    }
+
+    #[test]
+    fn runtime_rules_patch_preserves_webrtc_protection_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_config = dir.path().join("run_config.yaml");
+        fs::write(
+            &run_config,
+            "\
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [UdpNode]}
+proxies:
+  - {name: UdpNode, type: hysteria2, server: 192.0.2.11, port: 443}
+rules:
+  - AND,((NETWORK,UDP),(DST-PORT,3478)),Proxy
+  - AND,((NETWORK,UDP),(DST-PORT,19302)),Proxy
+  - MATCH,Proxy
+",
+        )
+        .unwrap();
+        let patch = serde_json::json!({
+            "rules": [
+                "DOMAIN-SUFFIX,example.com,DIRECT",
+                "MATCH,Proxy"
+            ]
+        });
+        let (yaml, _) =
+            update_runtime_config_with_io(&RealConfigIo(None), &run_config, &patch, true).unwrap();
+        let rules = yaml["rules"].as_sequence().unwrap();
+        assert_eq!(
+            rules[0].as_str(),
+            Some("AND,((NETWORK,UDP),(DST-PORT,3478)),Proxy")
+        );
+        assert_eq!(
+            rules[1].as_str(),
+            Some("AND,((NETWORK,UDP),(DST-PORT,19302)),Proxy")
+        );
+        assert_eq!(rules[2].as_str(), Some("DOMAIN-SUFFIX,example.com,DIRECT"));
     }
 }

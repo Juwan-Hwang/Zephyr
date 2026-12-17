@@ -417,6 +417,13 @@ pub fn prism_read_raw_profile(
 /// The caller owns publication and rollback; prior compiled output is never
 /// used as the source, since it may contain rules from removed patches.
 pub(super) fn prepare_clean_runtime_base(app: &tauri::AppHandle) -> Result<String, String> {
+    prepare_clean_runtime_base_with_live(app, None)
+}
+
+fn prepare_clean_runtime_base_with_live(
+    app: &tauri::AppHandle,
+    live_proxies: Option<&serde_json::Value>,
+) -> Result<String, String> {
     if super::pipeline::core_start_in_progress() {
         return Err("Runtime rebuild unavailable during core startup or reload".to_owned());
     }
@@ -446,7 +453,12 @@ pub(super) fn prepare_clean_runtime_base(app: &tauri::AppHandle) -> Result<Strin
     };
     let held_port = running.then(|| crate::speed_test::held_port(app)).flatten();
     let (prepared, _, _) = crate::speed_test::with_running_port(held_port, || {
-        core_process::prepare_runtime_config(&raw, &secret, Some(&preferences))
+        core_process::prepare_runtime_config_with_live_proxies(
+            &raw,
+            &secret,
+            Some(&preferences),
+            live_proxies,
+        )
     })
     .ok_or_else(|| "Failed to prepare runtime config".to_owned())?;
     if super::pipeline::core_start_in_progress() {
@@ -567,8 +579,13 @@ pub async fn prism_rebuild(
         {
             let paths = crate::core_manager::ensure_app_storage(&app)?;
             let run_config_path = paths.core_dir.join("run_config.yaml");
-            let prepared = prepare_clean_runtime_base(&app)
-                .map_err(|error| preparation_failure(&mut rollback, error))?;
+            let prepared = prepare_clean_runtime_base_with_live(
+                &app,
+                selections
+                    .as_ref()
+                    .map(crate::runtime_dns::RebuildSelections::live_proxies),
+            )
+            .map_err(|error| preparation_failure(&mut rollback, error))?;
             crate::prism::pipeline::write_runtime_candidate(&run_config_path, &prepared)
                 .map_err(|error| preparation_failure(&mut rollback, error))?;
         }
@@ -655,6 +672,7 @@ pub async fn prism_rebuild(
         } else {
             Vec::new()
         };
+        let mut webrtc_protection_active = None;
         let prepared_value = (|| -> Result<serde_json::Value, String> {
             if combined {
                 let paths = crate::core_manager::ensure_app_storage(&app)?;
@@ -677,6 +695,16 @@ pub async fn prism_rebuild(
                         super::host::invalidate_rule_insert_cache_only();
                     }
                 }
+                let live_proxies = selections
+                    .as_ref()
+                    .map(crate::runtime_dns::RebuildSelections::live_proxies);
+                webrtc_protection_active = Some(
+                    serde_yaml::from_str::<serde_yaml::Value>(&result.output_config)
+                        .ok()
+                        .is_some_and(|doc| {
+                            crate::runtime_dns::rules_protect_webrtc_with_live(&doc, live_proxies)
+                        }),
+                );
             }
             serde_json::to_value(result).map_err(|error| format!("Serialize failed: {error}"))
         })();
@@ -794,6 +822,7 @@ pub async fn prism_rebuild(
             && !hot_reload_uncertain
             && removal_bookkeeping_error.is_none();
         attach_removal_bookkeeping_error(&mut value, removal_bookkeeping_error);
+        attach_webrtc_protection_status(&mut value, webrtc_protection_active, hot_reload_success);
         attach_rebuild_reload_status(
             &mut value,
             combined,
@@ -816,7 +845,10 @@ pub async fn prism_rebuild(
             combined_inputs_before,
         );
         if hot_reload_success == Some(true) && super::host::rule_annotations_confirmed() {
-            let mut lock = lock_critical(&inner, BackendModule::Prism, codes::PRISM_LOCK_FAILED)?;
+            // The hot reload is already live and rollback has been disarmed;
+            // trace cache refresh is best-effort and must not turn a confirmed
+            // reload into an error for callers.
+            let mut lock = lock_best_effort(&inner);
             lock.last_trace = value
                 .get("trace")
                 .and_then(serde_json::Value::as_array)
@@ -866,6 +898,24 @@ fn attach_removal_bookkeeping_error(value: &mut serde_json::Value, error: Option
             object.insert(
                 "removal_bookkeeping_error".to_owned(),
                 serde_json::json!(message),
+            );
+        }
+    }
+}
+
+fn attach_webrtc_protection_status(
+    value: &mut serde_json::Value,
+    active: Option<bool>,
+    hot_reload_success: Option<bool>,
+) {
+    if hot_reload_success == Some(false) {
+        return;
+    }
+    if let Some(is_active) = active {
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "webrtc_protection_active".to_owned(),
+                serde_json::json!(is_active),
             );
         }
     }
