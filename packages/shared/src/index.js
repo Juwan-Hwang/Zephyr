@@ -191,6 +191,9 @@ export const MISC = Object.freeze({
     SPEED_TEST_CANCEL: "speed_test_cancel",
     LOOKUP_EXIT_IP: "lookup_exit_ip",
     LOOKUP_EXIT_IP_CANCEL: "lookup_exit_ip_cancel",
+    // AI / streaming availability through the same pinned listener.
+    UNLOCK_CHECK: "unlock_check",
+    UNLOCK_CHECK_CANCEL: "unlock_check_cancel",
 });
 
 // ---------------------------------------------------------------------------

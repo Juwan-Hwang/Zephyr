@@ -1783,6 +1783,27 @@ export function lookupExitIp(port, leaf, generation) {
   return invoke(COMMANDS.LOOKUP_EXIT_IP, { port, leaf, generation });
 }
 
+/**
+ * AI and streaming availability for `leaf`, through the speed-test listener
+ * pinned to it (same guards as lookupExitIp). `only` limits the run to those
+ * check ids; the UI sends one id per call so results arrive one by one.
+ * Stopped by cancelUnlockChecks, and by every backend lookup cancel (core
+ * restart, reload); stopping it never cancels an exit-address lookup.
+ * @param {number} port
+ * @param {string} leaf
+ * @param {number} generation ready generation read before selecting the node
+ * @param {string[] | null} [only]
+ * @returns {Promise<Array<import('./ui/unlock/model.js').UnlockResult>>}
+ */
+export function unlockCheck(port, leaf, generation, only = null) {
+  return invoke(COMMANDS.UNLOCK_CHECK, { port, leaf, generation, only });
+}
+
+/** Stop the unlock checks in flight (exit-address lookups are left running). */
+export async function cancelUnlockChecks() {
+  try { await invoke(COMMANDS.UNLOCK_CHECK_CANCEL); } catch { /* nothing running */ }
+}
+
 /** Stop the exit-address lookups in flight: no retry or fallback request goes out after. */
 export async function cancelExitIpLookups() {
   try { await invoke(COMMANDS.LOOKUP_EXIT_IP_CANCEL); } catch { /* nothing running */ }
