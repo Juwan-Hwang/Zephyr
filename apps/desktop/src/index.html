@@ -27,6 +27,7 @@
         <div id="glow-logs" class="absolute top-[6%] end-[5%] w-[500px] h-[300px] bg-accent/5 blur-[100px] pointer-events-none rounded-full z-0 hidden"></div>
         <div id="glow-settings" class="absolute top-[6%] start-[5%] w-[500px] h-[300px] bg-accent/5 blur-[100px] pointer-events-none rounded-full z-0 hidden transition-colors duration-[var(--zephyr-time-page)]"></div>
         <div id="glow-advanced" class="absolute top-[6%] left-1/2 -translate-x-1/2 w-[600px] h-[300px] bg-blue-600/10 blur-[120px] pointer-events-none rounded-full z-0 hidden"></div>
+        <div id="glow-unlock" class="absolute top-[6%] end-[5%] w-[500px] h-[300px] bg-accent/5 blur-[100px] pointer-events-none rounded-full z-0 hidden"></div>
 
         <!-- Sidebar -->
         <nav id="sidebar-nav" class="w-20 flex flex-col items-center py-8 rounded-[var(--zephyr-radius-window-clip)] gap-8 relative z-10 backdrop-blur-sm" aria-label="Main navigation">
@@ -352,6 +353,11 @@
                                 <svg class="w-3 h-3 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
                             </button>
                         </div>
+                        <!-- Unlock check: compare the group's nodes on AI and streaming services -->
+                        <button id="unlock-check-btn" type="button" class="btn-ghost" data-i18n-title="unlockHeaderAction" title="Unlock Check">
+                            <svg aria-hidden="true" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 7.4-2.1"/><path d="M12 14.5v2"/></svg>
+                            <span data-i18n="unlockHeaderAction">Unlock Check</span>
+                        </button>
                         <!-- Download speed test: before Test Latency, and the first to fold to an icon -->
                         <button id="speed-test-btn" type="button" class="btn-ghost" data-i18n-title="speedTestAll" title="Test Download Speed">
                             <svg aria-hidden="true" class="w-3.5 h-3.5 speed-test-icon-run" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></svg>
@@ -372,6 +378,10 @@
                     <!-- Cards will be injected here -->
                 </div>
             </div>
+
+            <!-- Unlock Check Page (no sidebar item; HTML injected by ui/unlock/page.js).
+                 Opens from the Home node card, a node card or the Proxies header. -->
+            <div data-page="unlock" class="flex-1 hidden flex flex-col px-8 pt-4 gap-5 overflow-hidden relative" aria-labelledby="unlock-page-title"></div>
 
             <!-- Connections Page (HTML injected by connections.js module) -->
             <div data-page="connections" class="flex-1 hidden flex flex-col px-8 pt-4 gap-6 overflow-hidden relative"></div>
