@@ -1,0 +1,230 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+/** Runs the mocked runner hands out, by leaf. */
+const runs = new Map();
+let busy = false;
+/** @type {string | null} */
+let active = null;
+
+vi.mock('./runner.js', async () => ({
+    onUnlockChange: vi.fn(),
+    unlockRunOf: (/** @type {string} */ leaf) => runs.get(leaf),
+    startUnlockCheck: vi.fn(),
+    cancelUnlockCheck: vi.fn(),
+    retryService: vi.fn(),
+    isUnlockBusy: () => busy,
+    activeUnlockLeaf: () => active,
+    queuedUnlockLeaves: () => [],
+    resetUnlockResults: vi.fn(),
+    // The real counting, so these tests follow it.
+    progressOf: (/** @type {typeof import('./runner.js')} */ (await vi.importActual('./runner.js'))).progressOf,
+}));
+vi.mock('../navigation.js', () => ({ navigateTo: vi.fn() }));
+vi.mock('../tray.js', () => ({ copyToClipboard: vi.fn() }));
+vi.mock('../notifications.js', () => ({ showNotification: vi.fn() }));
+
+/** @param {string} id @param {string} verdict @param {string | null} [reason] */
+const result = (id, verdict, reason = null) => ({
+    id, name: id, category: 'ai', surface: 'web', verdict, basis: 'service_response',
+    region: 'JP', reason, note: null, evidence: [], elapsed_ms: 1,
+});
+
+/** A finished run: 2 available, 1 refused, 1 undetermined, 0 originals only. */
+function doneRun() {
+    const list = [result('chatgpt', 'available'), result('claude', 'available'), result('netflix', 'restricted'), result('tiktok', 'undetermined', 'timeout')];
+    return { state: 'done', finishedAt: Date.now(), items: new Map(list.map((r) => [r.id, { id: r.id, state: 'done', result: r }])) };
+}
+
+beforeEach(() => {
+    runs.clear();
+    busy = false;
+    active = null;
+    document.body.innerHTML = '<div id="dz-node-ip"></div><div class="dz-node-unlock" id="dz-node-unlock" hidden></div><div data-page="unlock" class="hidden"></div>';
+});
+
+describe('Home card unlock line', () => {
+    it('is a plain line that starts the check when the node was not checked', async () => {
+        const entry = await import('./entry.js');
+        entry.setHomeUnlockNode('JP 01');
+        const row = /** @type {HTMLElement} */ (document.getElementById('dz-node-unlock'));
+        expect(row.hidden).toBe(false);
+        expect(row.dataset.state).toBe('idle');
+        const start = /** @type {HTMLElement} */ (row.querySelector('[data-entry="start"]'));
+        expect(start?.tagName).toBe('BUTTON');
+        // No separate box beside it in this state.
+        expect(row.querySelectorAll('button')).toHaveLength(1);
+        // The line itself starts the check for this node.
+        const runner = await import('./runner.js');
+        entry.initUnlockEntries();
+        vi.mocked(runner.startUnlockCheck).mockClear();
+        start.click();
+        expect(runner.startUnlockCheck).toHaveBeenCalledWith(['JP 01']);
+    });
+
+    it('marks a stopped run on the Home card instead of showing it as complete', async () => {
+        const run = doneRun();
+        run.state = 'cancelled';
+        run.items.set('gemini', { id: 'gemini', state: 'cancelled' });
+        runs.set('JP 03', run);
+        const entry = await import('./entry.js');
+        entry.setHomeUnlockNode('JP 03');
+        const main = /** @type {HTMLElement} */ (document.querySelector('#dz-node-unlock [data-entry="open"]'));
+        expect(main.hasAttribute('data-partial')).toBe(true);
+        expect(main.querySelector('.ul-entry-partial')?.textContent).toBe('1');
+        // A finished run with every answer in stays unmarked.
+        runs.set('JP 04', doneRun());
+        entry.setHomeUnlockNode('JP 04');
+        expect(document.querySelector('#dz-node-unlock [data-entry="open"]')?.hasAttribute('data-partial')).toBe(false);
+    });
+
+    it('offers no check for DIRECT and other special exits', async () => {
+        const entry = await import('./entry.js');
+        entry.setHomeUnlockNode('DIRECT');
+        const row = /** @type {HTMLElement} */ (document.getElementById('dz-node-unlock'));
+        expect(row.hidden).toBe(true);
+        expect(entry.leafNodes([{ name: 'DIRECT', type: 'Direct' }, { name: 'drop', type: 'RejectDrop' }, { name: 'dns-out', type: 'Dns' }, { name: 'JP 01', type: 'Vless' }]).map((n) => n.name)).toEqual(['JP 01']);
+    });
+
+    it('keeps Stop reachable while another node is being checked', async () => {
+        busy = true;
+        const entry = await import('./entry.js');
+        entry.setHomeUnlockNode('JP 09');
+        const row = /** @type {HTMLElement} */ (document.getElementById('dz-node-unlock'));
+        expect(row.dataset.state).toBe('idle');
+        expect(row.querySelector('[data-entry="start"]')?.getAttribute('aria-disabled')).toBe('true');
+        expect(row.querySelector('[data-entry="stop"]')).not.toBeNull();
+    });
+
+    it('swaps rerun for Stop while another node is being checked, results kept', async () => {
+        runs.set('JP 04', doneRun());
+        runs.set('JP 05', { state: 'error', error: 'no_listener', items: new Map() });
+        busy = true;
+        active = 'US 01';
+        const entry = await import('./entry.js');
+        const row = /** @type {HTMLElement} */ (document.getElementById('dz-node-unlock'));
+        for (const leaf of ['JP 04', 'JP 05']) {
+            entry.setHomeUnlockNode(leaf);
+            expect(row.querySelector('[data-entry="stop"]'), leaf).not.toBeNull();
+            expect(row.querySelector('[data-entry="rerun"]'), leaf).toBeNull();
+            expect(row.querySelector('[data-entry="open"]'), leaf).not.toBeNull();
+        }
+    });
+
+    it('shows the counts as one button, fades zeros, and keeps rerun as a small trailing icon button', async () => {
+        runs.set('JP 02', doneRun());
+        const entry = await import('./entry.js');
+        entry.setHomeUnlockNode('JP 02');
+        const row = /** @type {HTMLElement} */ (document.getElementById('dz-node-unlock'));
+        expect(row.dataset.state).toBe('done');
+        const open = /** @type {HTMLElement} */ (row.querySelector('[data-entry="open"]'));
+        expect(open.getAttribute('aria-label')).toContain('2 available, 1 refused, 0 originals only, 1 undetermined');
+        const counts = [...row.querySelectorAll('.ul-entry-count')].map((c) => [c.getAttribute('data-outcome'), c.textContent, c.hasAttribute('data-zero')]);
+        expect(counts).toEqual([['ok', '2', false], ['denied', '1', false], ['originals', '0', true], ['pending', '1', false]]);
+        const rerun = /** @type {HTMLElement} */ (row.querySelector('[data-entry="rerun"]'));
+        expect(rerun.classList.contains('ul-entry-side')).toBe(true);
+        expect(rerun.getAttribute('aria-label')).toBeTruthy();
+    });
+
+    it('draws progress as a hairline inside the line while checking, with Stop at its end', async () => {
+        const items = new Map([['a', { id: 'a', state: 'done' }], ['b', { id: 'b', state: 'running' }]]);
+        runs.set('JP 03', { state: 'running', items });
+        const entry = await import('./entry.js');
+        entry.setHomeUnlockNode('JP 03');
+        const row = /** @type {HTMLElement} */ (document.getElementById('dz-node-unlock'));
+        expect(row.dataset.state).toBe('running');
+        const bar = /** @type {HTMLElement} */ (row.querySelector('[data-entry="open"] .ul-entry-bar i'));
+        expect(bar.getAttribute('style')).toContain('--p:50.0%');
+        expect(row.querySelector('[data-entry="stop"]')).not.toBeNull();
+        expect(row.querySelector('[data-entry="rerun"]')).toBeNull();
+    });
+});
+
+describe('Unlock page summary', () => {
+    // page.js keeps its root and view per module: start each case on the
+    // freshly written DOM with a new view.
+    beforeEach(() => { vi.resetModules(); });
+
+    it('uses the counts as the only filter, led by All with the total', async () => {
+        runs.set('JP 02', doneRun());
+        const page = await import('./page.js');
+        page.openUnlockPage({ leaf: 'JP 02', mode: 'single' });
+        const root = /** @type {HTMLElement} */ (document.querySelector('[data-page="unlock"]'));
+        const group = /** @type {HTMLElement} */ (root.querySelector('.ul-stats'));
+        expect(group.getAttribute('role')).toBe('group');
+        const stats = [...group.querySelectorAll('button.ul-stat')];
+        expect(stats.map((b) => b.getAttribute('data-filter'))).toEqual(['all', 'ok', 'denied', 'originals', 'pending']);
+        expect(stats.map((b) => b.querySelector('.ul-stat-n')?.textContent)).toEqual(['4', '2', '1', '0', '1']);
+        expect(stats[0].getAttribute('aria-pressed')).toBe('true');
+        expect(stats[3].hasAttribute('data-zero')).toBe(true);
+        // The old second row of filter pills is gone.
+        expect(root.querySelector('.ul-filters')).toBeNull();
+
+        const shownRows = () => [...root.querySelectorAll('.ul-row')].map((li) => li.getAttribute('data-id')).sort();
+        expect(shownRows()).toEqual(['chatgpt', 'claude', 'netflix', 'tiktok']);
+        /** @type {HTMLElement} */ (stats[2]).click();
+        expect(page._viewState().filter).toBe('denied');
+        const pressed = root.querySelector('.ul-stat[aria-pressed="true"]');
+        expect(pressed?.getAttribute('data-filter')).toBe('denied');
+        expect(shownRows()).toEqual(['netflix']);
+        // Pressing it again returns to all.
+        /** @type {HTMLElement} */ (root.querySelector('.ul-stat[data-filter="denied"]')).click();
+        expect(page._viewState().filter).toBe('all');
+        expect(shownRows()).toEqual(['chatgpt', 'claude', 'netflix', 'tiktok']);
+    });
+
+    it('compares real nodes only, six by default, led by the node in use', async () => {
+        const entry = await import('./entry.js');
+        const page = await import('./page.js');
+        const nodes = Array.from({ length: 8 }, (_, i) => ({ name: `N${i}`, type: 'Vless' }));
+        entry.openUnlockCompare([{ name: 'DIRECT', type: 'Direct' }, ...nodes], 'DIRECT');
+        expect(page._viewState().leaf).toBe('N0');
+        expect(page._viewState().nodes.map((/** @type {any} */ n) => n.name)).not.toContain('DIRECT');
+        expect([...page._viewState().picked]).toEqual(['N0', 'N1', 'N2', 'N3', 'N4', 'N5']);
+        entry.openUnlockCompare(nodes, 'N7');
+        expect(page._viewState().leaf).toBe('N7');
+        expect([...page._viewState().picked].sort()).toEqual(['N0', 'N1', 'N2', 'N3', 'N4', 'N7']);
+    });
+
+    it('says in the comparison why a node has no results', async () => {
+        const cancelled = { id: 'chatgpt', state: 'cancelled' };
+        runs.set('A1', { state: 'error', error: 'no_listener', items: new Map([['chatgpt', cancelled]]) });
+        const page = await import('./page.js');
+        page.openUnlockPage({ leaf: 'A1', nodes: [{ name: 'A1' }, { name: 'A2' }], mode: 'compare', picked: ['A1', 'A2'] });
+        const root = /** @type {HTMLElement} */ (document.querySelector('[data-page="unlock"]'));
+        const head = /** @type {HTMLElement} */ (root.querySelector('.ul-col-btn[data-node="A1"] .ul-col-meta'));
+        expect(head.dataset.state).toBe('error');
+        expect(head.textContent).not.toBe('');
+        const cell = /** @type {HTMLElement} */ (root.querySelector('td .ul-cell[data-state="cancelled"]'));
+        expect(cell.querySelector('svg')).not.toBeNull();
+        // The never-run node stays distinguishable.
+        expect(root.querySelector('.ul-col-btn[data-node="A2"] .ul-col-meta')?.getAttribute('data-state')).toBe('none');
+    });
+
+    it('drops a comparison selection from another group when the nodes change', async () => {
+        const page = await import('./page.js');
+        page.openUnlockPage({ leaf: 'A1', nodes: [{ name: 'A1' }, { name: 'A2' }], mode: 'compare', picked: ['A1', 'A2'] });
+        page.openUnlockPage({ leaf: 'B1', nodes: [{ name: 'B1' }, { name: 'B2' }], mode: 'single' });
+        expect([...page._viewState().picked]).toEqual([]);
+        // A group with no checkable node replaces the list too, and the
+        // previous group's node is no longer the one shown.
+        page.openUnlockPage({ nodes: [] });
+        expect(page._viewState().nodes).toEqual([]);
+        expect(page._viewState().leaf).toBe('');
+    });
+
+    it('closes the node picker with Esc without stopping the run', async () => {
+        busy = true;
+        const runner = await import('./runner.js');
+        const page = await import('./page.js');
+        page.openUnlockPage({ leaf: 'JP 02', nodes: [{ name: 'JP 02' }, { name: 'JP 03' }], mode: 'single' });
+        const root = /** @type {HTMLElement} */ (document.querySelector('[data-page="unlock"]'));
+        root.classList.remove('hidden');
+        /** @type {HTMLElement} */ (root.querySelector('.ul-picker-btn')).click();
+        expect(page._viewState().pickerOpen).toBe(true);
+        vi.mocked(runner.cancelUnlockCheck).mockClear();
+        const opt = /** @type {HTMLElement} */ (root.querySelector('.ul-picker-opt'));
+        opt.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        expect(page._viewState().pickerOpen).toBe(false);
+        expect(runner.cancelUnlockCheck).not.toHaveBeenCalled();
+    });
+});

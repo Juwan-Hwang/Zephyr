@@ -1,0 +1,213 @@
+// @ts-check
+/**
+ * Ways into the unlock check.
+ *
+ * Main entry: the Home (console) "Current Node" card, in the line under the
+ * exit IP (where the server's host:port used to be). It is a plain text line
+ * like the IP line above it, not a box: the line itself is the button, and a
+ * small ghost icon button at its end acts on the check. It follows the node
+ * shown on the card:
+ *   - not checked: "Check AI & streaming · N services", ending in an accent
+ *     "Check" link; the line starts the check right there (no page change);
+ *   - checking: live progress with a hairline bar under the line, Stop at
+ *     its end; the line opens the page;
+ *   - done: the four outcome counts (icon + number, zeros faded) and a
+ *     chevron; the line opens the page, the end button checks again.
+ * The Proxies page adds a node-card action and a header button (compare).
+ *
+ * @module ui/unlock/entry
+ */
+
+import { t } from '../../i18n.js';
+import { SPECIAL_PROXY_NAMES } from '../../api.js';
+import { escapeHtml, escapeAttr } from '../../utils/sanitize.js';
+import { Bus, Events } from '../events.js';
+import { SERVICES, OUTCOMES, countOutcomes } from './model.js';
+import { ICONS, outcomeIcon } from './icons.js';
+import { onUnlockChange, unlockRunOf, startUnlockCheck, cancelUnlockCheck, progressOf, isUnlockBusy, activeUnlockLeaf, resetUnlockResults } from './runner.js';
+import { openUnlockPage, rerenderUnlockPage } from './page.js';
+
+/** @typedef {import('./page.js').NodeRef} NodeRef */
+
+/** Outbound types with no exit of their own, written as `leafNodes` normalises a type (lower case, no spaces or dashes). */
+const GROUP_TYPES = new Set(['selector', 'urltest', 'fallback', 'loadbalance', 'relay', 'smart', 'direct', 'reject', 'rejectdrop', 'dns', 'compatible', 'pass']);
+
+/** Keep only leaf nodes a check can run through. @param {NodeRef[]} nodes */
+export function leafNodes(nodes) {
+    return nodes.filter((n) => n?.name && !GROUP_TYPES.has(String(n.type || '').toLowerCase().replace(/[\s-]/g, '')) && !SPECIAL_PROXY_NAMES.has(n.name.toUpperCase()));
+}
+
+/** The Stop button at the row's end (stops whichever node is being checked). */
+const stopButton = () => `<button type="button" class="ul-entry-side" data-entry="stop" title="${escapeAttr(t('unlockStop'))}" aria-label="${escapeAttr(t('unlockStop'))}">${ICONS.stop}</button>`;
+
+/**
+ * The row's end button once this node has a result: check again, or, while
+ * another node is being checked, Stop for that run (so Home keeps its way to
+ * cancel a comparison).
+ * @param {string} leaf
+ */
+function endButton(leaf) {
+    if (isUnlockBusy() && activeUnlockLeaf() !== leaf) return stopButton();
+    return `<button type="button" class="ul-entry-side" data-entry="rerun" title="${escapeAttr(t('unlockRerun'))}" aria-label="${escapeAttr(t('unlockRerun'))}" ${isUnlockBusy() ? 'disabled' : ''}>${ICONS.retry}</button>`;
+}
+
+/** Last markup drawn in the Home row, so unchanged repaints are skipped. */
+let lastPaint = '';
+
+const home = {
+    leaf: '',
+    /** @type {() => NodeRef[]} */
+    nodes: () => [],
+};
+
+/**
+ * Called by the console page whenever the card shows a node.
+ * @param {string} leaf
+ * @param {() => NodeRef[]} [nodes] the switchable nodes, for the page's node picker
+ */
+export function setHomeUnlockNode(leaf, nodes) {
+    // DIRECT, REJECT and the like have no exit to check: no row for them.
+    home.leaf = leaf && !SPECIAL_PROXY_NAMES.has(leaf.toUpperCase()) ? leaf : '';
+    if (nodes) home.nodes = nodes;
+    paintHomeEntry();
+}
+
+/** Open the page for the Home card's node. @param {boolean} [start] */
+function openFromHome(start = false) {
+    openUnlockPage({ leaf: home.leaf, nodes: leafNodes(home.nodes()), mode: 'single', from: 'home', start });
+}
+
+/** Draw the Home card row. Safe to call often: it rewrites only its own row. */
+export function paintHomeEntry() {
+    const host = document.getElementById('dz-node-unlock');
+    if (!host) return;
+    const leaf = home.leaf;
+    const run = leaf ? unlockRunOf(leaf) : undefined;
+    const prog = progressOf(run);
+    let html;
+    let state;
+    if (!leaf) {
+        state = 'none';
+        html = '';
+    } else if (run && (run.state === 'running' || run.state === 'queued')) {
+        state = 'running';
+        const label = run.state === 'queued' ? t('unlockEntryQueued') : t('unlockEntryRunning', { done: prog.finished, total: prog.total });
+        html = `
+        <button type="button" class="ul-entry-main" data-entry="open" aria-label="${escapeAttr(`${label}. ${t('unlockEntryOpen')}`)}">
+            <span class="ul-entry-icon">${ICONS.spin}</span>
+            <span class="ul-entry-text"><b aria-live="polite">${escapeHtml(label)}</b></span>
+            <span class="ul-entry-go" aria-hidden="true"><span>${escapeHtml(t('unlockEntryView'))}</span>${ICONS.chevron}</span>
+            <span class="ul-entry-bar" aria-hidden="true"><i style="--p:${(prog.fraction * 100).toFixed(1)}%"></i></span>
+        </button>
+        ${stopButton()}`;
+    } else if (run && run.state === 'error') {
+        state = 'error';
+        html = `
+        <button type="button" class="ul-entry-main" data-entry="open">
+            <span class="ul-entry-icon is-failed">${ICONS.failed}</span>
+            <span class="ul-entry-text"><b>${escapeHtml(t('unlockEntryError'))}</b></span>
+            <span class="ul-entry-go"><span>${escapeHtml(t('unlockEntryView'))}</span>${ICONS.chevron}</span>
+        </button>
+        ${endButton(leaf)}`;
+    } else if (run && (run.state === 'done' || run.state === 'cancelled')) {
+        state = 'done';
+        const results = [...run.items.values()].map((i) => i.result).filter(Boolean);
+        const c = countOutcomes(/** @type {any[]} */ (results));
+        const counts = OUTCOMES.map((o) => `<span class="ul-entry-count" data-outcome="${o}"${c[o] ? '' : ' data-zero'} title="${escapeAttr(t(`unlockOutcome${o[0].toUpperCase()}${o.slice(1)}`))}">${outcomeIcon(o)}<b>${c[o]}</b></span>`).join('');
+        // A stopped or partly failed run is not a complete result: the
+        // checks without an answer are shown as such.
+        const unfinished = prog.total - results.length;
+        const partial = unfinished > 0 ? t(run.state === 'cancelled' ? 'unlockCancelledNote' : 'unlockPartialFail', { n: unfinished }) : '';
+        const doneAria = t('unlockEntryDoneAria', { ok: c.ok, denied: c.denied, originals: c.originals, pending: c.pending });
+        html = `
+        <button type="button" class="ul-entry-main" data-entry="open"${partial ? ' data-partial' : ''} title="${escapeAttr(t('unlockEntryOpen'))}" aria-label="${escapeAttr(partial ? `${partial} ${doneAria}` : doneAria)}">
+            <span class="ul-entry-icon">${ICONS.lock}</span>
+            <span class="ul-entry-counts" aria-hidden="true">${counts}</span>
+            ${partial ? `<span class="ul-entry-partial" aria-hidden="true" title="${escapeAttr(partial)}">${run.state === 'cancelled' ? ICONS.cancelled : ICONS.failed}${unfinished}</span>` : ''}
+            <span class="ul-entry-go" aria-hidden="true"><span>${escapeHtml(t('unlockEntryView'))}</span>${ICONS.chevron}</span>
+        </button>
+        ${endButton(leaf)}`;
+    } else {
+        state = 'idle';
+        const busyElsewhere = isUnlockBusy() && activeUnlockLeaf() !== leaf;
+        // Another node is being checked: its Stop stays reachable from here.
+        const stop = busyElsewhere ? stopButton() : '';
+        html = `
+        <button type="button" class="ul-entry-main" data-entry="start" ${busyElsewhere ? 'aria-disabled="true"' : ''}>
+            <span class="ul-entry-icon">${ICONS.lock}</span>
+            <span class="ul-entry-text"><b>${escapeHtml(t('unlockEntryIdle'))}</b><small><span class="ul-dot" aria-hidden="true">·</span>${escapeHtml(t('unlockEntryIdleHint', { n: SERVICES.length }))}</small></span>
+            <span class="ul-entry-go is-cta"><span>${escapeHtml(t('unlockEntryStart'))}</span>${ICONS.chevron}</span>
+        </button>${stop}`;
+    }
+    const key = `${state}|${html}`;
+    if (lastPaint === key && host.isConnected && host.dataset.state === state) return;
+    const hadFocus = host.contains(document.activeElement) ? /** @type {HTMLElement} */ (document.activeElement).dataset.entry : null;
+    lastPaint = key;
+    host.dataset.state = state;
+    host.hidden = state === 'none';
+    // eslint-disable-next-line no-unsanitized/property -- dynamic values escaped above
+    host.innerHTML = html; // nosemgrep: js-innerhtml-assignment
+    if (hadFocus) /** @type {HTMLElement | null} */ (host.querySelector(`[data-entry="${hadFocus}"]`) || host.querySelector('[data-entry]'))?.focus();
+}
+
+/** Wire the Home row (delegated, so repaints keep working). */
+export function initUnlockEntries() {
+    document.addEventListener('click', (e) => {
+        const el = e.target instanceof Element ? /** @type {HTMLElement | null} */ (e.target.closest('#dz-node-unlock [data-entry]')) : null;
+        if (!el || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return;
+        switch (el.dataset.entry) {
+            case 'start': startUnlockCheck([home.leaf]); break;
+            case 'stop': void cancelUnlockCheck(); break;
+            case 'rerun': startUnlockCheck([home.leaf]); break;
+            case 'open': openFromHome(); break;
+            default: break;
+        }
+    });
+    onUnlockChange(() => paintHomeEntry());
+    Bus.on(Events.LANGUAGE_CHANGED, () => {
+        lastPaint = '';
+        paintHomeEntry();
+        rerenderUnlockPage();
+    });
+    // A new core, a reload or invalidated diagnostics may route the same node
+    // names elsewhere: results no longer hold (as for the speed and exit results).
+    Bus.on(Events.CORE_RESTARTED, () => resetUnlockResults());
+    Bus.on(Events.DIAGNOSTICS_INVALIDATED, () => resetUnlockResults());
+    Bus.on(Events.CONFIG_UPDATED, (/** @type {any} */ data) => {
+        if (data?.reloaded || data?.restoreRuntime) resetUnlockResults();
+    });
+}
+
+/**
+ * Proxies page: check one node from its card.
+ * @param {string} name
+ * @param {NodeRef[]} nodes
+ */
+export function openUnlockForNode(name, nodes) {
+    openUnlockPage({ leaf: name, nodes: leafNodes(nodes), mode: 'single', from: 'proxies', start: !unlockRunOf(name) });
+}
+
+/** Nodes a comparison starts with. */
+const COMPARE_DEFAULT = 6;
+
+/**
+ * Proxies header: compare the group's nodes.
+ * @param {NodeRef[]} nodes
+ * @param {string} current
+ */
+export function openUnlockCompare(nodes, current) {
+    const leaves = leafNodes(nodes);
+    // The group may route to DIRECT, REJECT or another outbound with no exit
+    // of its own: it is neither a column nor the page's node.
+    const own = leaves.some((n) => n.name === current) ? current : '';
+    const picked = leaves.slice(0, COMPARE_DEFAULT).map((n) => n.name);
+    if (own && !picked.includes(own)) {
+        // Lead with the node in use, keeping the default at six.
+        if (picked.length >= COMPARE_DEFAULT) picked.pop();
+        picked.unshift(own);
+    }
+    openUnlockPage({ leaf: own || leaves[0]?.name, nodes: leaves, mode: 'compare', from: 'proxies', picked });
+}
+
+/** Lock glyph for a node card action (static markup). */
+export const UNLOCK_ACTION_ICON = ICONS.lock;
