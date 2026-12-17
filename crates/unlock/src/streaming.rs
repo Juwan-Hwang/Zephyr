@@ -1,0 +1,721 @@
+//! Streaming catalogues. Each check's rule (the signal it reads, how far it
+//! was confirmed and the answer shapes drift replays) is in `rules.rs`.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use crate::rules::notes;
+use crate::{Basis, Category, CheckResult, Probe, Spec, Surface, Verdict};
+
+macro_rules! spec {
+    ($id:literal, $name:literal) => {
+        Spec {
+            id: $id,
+            name: $name,
+            category: Category::Streaming,
+            surface: Surface::Stream,
+        }
+    };
+}
+
+#[must_use]
+pub fn specs() -> Vec<Spec> {
+    vec![
+        spec!("netflix", "Netflix"),
+        spec!("disney", "Disney+"),
+        spec!("youtube_premium", "YouTube Premium"),
+        spec!("prime_video", "Prime Video"),
+        spec!("tiktok", "TikTok"),
+        spec!("bbc_iplayer", "BBC iPlayer"),
+        spec!("abema", "Abema"),
+        spec!("bilibili_hmt", "Bilibili HK/MO/TW"),
+        spec!("bilibili_tw", "Bilibili Taiwan"),
+        spec!("bahamut", "Bahamut Anime Crazy"),
+        spec!("viu", "Viu"),
+    ]
+}
+
+/// Run the check `spec` into `r` (a result made for it), so the evidence
+/// gathered so far survives if the caller's deadline cuts the check short.
+pub async fn run(p: &Probe, spec: &Spec, r: &mut CheckResult) {
+    match spec.id {
+        "netflix" => netflix(p, r).await,
+        "disney" => disney(p, r).await,
+        "youtube_premium" => youtube(p, r).await,
+        "prime_video" => prime(p, r).await,
+        "tiktok" => tiktok(p, r).await,
+        "bbc_iplayer" => bbc(p, r).await,
+        "abema" => abema(p, r).await,
+        "bilibili_hmt" => bilibili(p, r, "18281381", "29892777", "183799").await,
+        "bilibili_tw" => bilibili(p, r, "50762638", "100279344", "268176").await,
+        "bahamut" => bahamut(p, r).await,
+        "viu" => viu(p, r).await,
+        _ => {
+            r.undetermined("unknown check");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Netflix
+
+static NF_COUNTRY: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#""requestCountry":\{[^}]*?"id":"([A-Z]{2})""#).ok());
+
+#[derive(Debug, PartialEq, Eq)]
+enum Title {
+    Watchable,
+    NotHere,
+    Unknown(String),
+}
+
+/// The requested title's own `metaData.isAvailable` (the page's first
+/// `metaData` block). Other titles embedded on the page carry their own
+/// `isAvailable`, so a page-wide search could read theirs.
+static NF_TITLE_AVAILABLE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"\\?"metaData\\?"\s*:\s*\{[^{}]*?\\?"isAvailable\\?"\s*:\s*(true|false)"#).ok()
+});
+
+/// One title page. The title's own `isAvailable:false` is Netflix saying it
+/// is not in the catalogue for this request (the page then also shows "Oh
+/// no!", which is not required: alone it is also the generic error page).
+/// A 404 only means the ID does not exist, so it is never read as "not
+/// available".
+async fn title(p: &Probe, id: &str) -> (Title, Option<String>, String) {
+    let url = format!("https://www.netflix.com/title/{id}");
+    let resp = match p.get_follow(&url).await {
+        Ok(r) => r,
+        Err(e) => return (Title::Unknown(e), None, String::new()),
+    };
+    let country = crate::cap1(&NF_COUNTRY, &resp.body);
+    let seen = format!(
+        "{} isAvailable:true×{} false×{} ohno={}",
+        resp.status,
+        resp.body.matches("\"isAvailable\":true").count(),
+        resp.body.matches("\"isAvailable\":false").count(),
+        resp.body.contains("Oh no!")
+    );
+    let own = crate::cap1(&NF_TITLE_AVAILABLE, &resp.body);
+    let verdict = if resp.status != 200 {
+        Title::Unknown(if resp.is_waf_block() {
+            "waf".into()
+        } else {
+            format!("status {}", resp.status)
+        })
+    } else if let Some(flag) = own {
+        if flag == "true" {
+            Title::Watchable
+        } else {
+            Title::NotHere
+        }
+    } else if resp.body.contains("\"isAvailable\":false")
+        && !resp.body.contains("\"isAvailable\":true")
+    {
+        Title::NotHere
+    } else if resp.body.contains("\"isAvailable\":true") || resp.body.contains("og:video") {
+        Title::Watchable
+    } else {
+        // "Oh no!" alone is also Netflix's generic error page: without
+        // `isAvailable:false` it says nothing about the catalogue.
+        Title::Unknown("no availability field".into())
+    };
+    (verdict, country, seen)
+}
+
+async fn netflix(p: &Probe, r: &mut CheckResult) {
+    // 80057281 Stranger Things (isOriginal:true); 70143836 Breaking Bad and
+    // 81280792 LEGO Ninjago (both isOriginal:false, licensed).
+    let (orig, licensed_a, licensed_b) = tokio::join!(
+        title(p, "80057281"),
+        title(p, "70143836"),
+        title(p, "81280792")
+    );
+    let region = orig
+        .1
+        .clone()
+        .or_else(|| licensed_a.1.clone())
+        .or_else(|| licensed_b.1.clone());
+    r.see("GET netflix.com/title/80057281 (original)", orig.2);
+    r.see("GET netflix.com/title/70143836 (licensed)", licensed_a.2);
+    r.see("GET netflix.com/title/81280792 (licensed)", licensed_b.2);
+    r.region(region);
+    let licensed = [&licensed_a.0, &licensed_b.0];
+    if licensed.iter().any(|t| **t == Title::Watchable) {
+        r.set(Verdict::Available, Basis::ServiceResponse);
+    } else if licensed.iter().all(|t| **t == Title::NotHere) {
+        match &orig.0 {
+            Title::Watchable => {
+                r.set(Verdict::Partial, Basis::ServiceResponse)
+                    .reason("originals_only");
+            }
+            Title::NotHere => {
+                r.set(Verdict::Restricted, Basis::ServiceResponse)
+                    .reason("originals not available either");
+            }
+            Title::Unknown(e) => {
+                r.undetermined(format!("originals page: {e}"));
+            }
+        }
+    } else {
+        let why = licensed
+            .iter()
+            .chain(std::iter::once(&&orig.0))
+            .find_map(|t| {
+                if let Title::Unknown(e) = t {
+                    Some(e.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "mixed".into());
+        r.undetermined(why);
+    }
+}
+
+// ---------------------------------------------------------------- Disney+
+
+/// The public Android client key, as the app sends it.
+///
+/// `registerDevice` is the anonymous first step the Disney+ app takes on a
+/// new device: it creates a short-lived anonymous device session (no account,
+/// nothing tied to the user) and its answer carries the location verdict.
+pub(crate) const DISNEY_AUTH: &str =
+    "Bearer ZGlzbmV5JmFuZHJvaWQmMS4wLjA.bkeb0m230uUhv8qrAXuNu39tbE_mD5EEhM_NAcohjyA";
+pub(crate) const DISNEY_QUERY: &str = r#"{"query":"mutation registerDevice($registerDevice: RegisterDeviceInput!) { registerDevice(registerDevice: $registerDevice) { __typename } }","variables":{"registerDevice":{"applicationRuntime":"android","attributes":{"operatingSystem":"Android","operatingSystemVersion":"13"},"deviceFamily":"android","deviceLanguage":"en","deviceProfile":"phone","devicePlatformId":"android"}},"operationName":"registerDevice"}"#;
+
+async fn disney(p: &Probe, r: &mut CheckResult) {
+    let req = p
+        .plain
+        .post("https://disney.api.edge.bamgrid.com/graph/v1/device/graphql")
+        .header("authorization", DISNEY_AUTH)
+        .header("content-type", "application/json")
+        .body(DISNEY_QUERY);
+    let resp = match p.send(req).await {
+        Ok(r) => r,
+        Err(e) => {
+            r.undetermined(e);
+            return;
+        }
+    };
+    let json = resp.json();
+    let session = json
+        .as_ref()
+        .and_then(|j| j.pointer("/extensions/sdk/session"));
+    let country = session
+        .and_then(|s| s.pointer("/location/countryCode"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let supported = session
+        .and_then(|s| s.get("inSupportedLocation"))
+        .and_then(serde_json::Value::as_bool);
+    let error = json
+        .as_ref()
+        .and_then(|j| j.pointer("/errors/0/message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    r.see(
+        "POST bamgrid graphql registerDevice",
+        format!(
+            "{} countryCode={} inSupportedLocation={supported:?} error={}",
+            resp.status,
+            country.as_deref().unwrap_or("-"),
+            error.chars().take(80).collect::<String>()
+        ),
+    );
+    if let Some(why) = resp.no_answer() {
+        r.undetermined(why);
+        return;
+    }
+    if error.contains("Forbidden location") || resp.body.contains("forbidden-location") {
+        r.set(Verdict::Restricted, Basis::ServiceResponse)
+            .reason("forbidden-location");
+        return;
+    }
+    match supported {
+        Some(true) if (200..300).contains(&resp.status) => {
+            r.set(Verdict::Available, Basis::ServiceResponse)
+                .region(country);
+        }
+        Some(false) if (200..300).contains(&resp.status) => {
+            r.set(Verdict::Restricted, Basis::ServiceResponse)
+                .reason("inSupportedLocation:false")
+                .region(country);
+        }
+        _ if resp.is_waf_block() => {
+            r.undetermined("waf");
+        }
+        _ => {
+            r.undetermined(format!("unrecognised {}", resp.status));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- YouTube
+
+static YT_GL: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#""INNERTUBE_CONTEXT_GL":"([A-Z]{2})""#).ok());
+
+async fn youtube(p: &Probe, r: &mut CheckResult) {
+    // SOCS is the "consent choice made" cookie; without it EU requests stop
+    // at consent.youtube.com before the page that carries the verdict.
+    let req = p
+        .follow
+        .get("https://www.youtube.com/premium")
+        .header("cookie", "SOCS=CAI");
+    let resp = match p.send(req).await {
+        Ok(r) => r,
+        Err(e) => {
+            r.undetermined(e);
+            return;
+        }
+    };
+    let gl = crate::cap1(&YT_GL, &resp.body);
+    let not_here = resp
+        .body
+        .contains("Premium is not available in your country");
+    let buy = resp.body.contains("premiumPurchaseButtonRenderer");
+    r.see(
+        "GET youtube.com/premium",
+        format!(
+            "{} GL={} notAvailable={not_here} purchaseButton={buy}",
+            resp.status,
+            gl.as_deref().unwrap_or("-")
+        ),
+    );
+    if resp.url.contains("google.com/sorry") {
+        r.undetermined("google_sorry");
+    } else if let Some(why) = resp.no_answer() {
+        // A rate limit or a server error is not the refusal, even when the
+        // page it came with carries the refusal wording.
+        r.undetermined(why);
+    } else if resp.status != 200 && !not_here {
+        // The purchase button or GL of a failed page is not an answer.
+        r.undetermined(if resp.is_waf_block() {
+            "waf".to_owned()
+        } else {
+            format!("unrecognised {}", resp.status)
+        });
+    } else if not_here {
+        // GL falls back to US on this page; it is not the caller's region.
+        r.set(Verdict::Restricted, Basis::ServiceResponse)
+            .reason("Premium is not available in your country");
+    } else if buy {
+        r.set(Verdict::Available, Basis::ServiceResponse).region(gl);
+    } else if let Some(code) = gl.filter(|g| g != "US") {
+        // Some markets (IN, TR, BR, ...) serve the signed-out page with no
+        // offer at all. GL is YouTube's own reading of the caller's country,
+        // and it is never US-by-fallback here, so the official list decides.
+        let listed = crate::regions::check("youtube_premium", &code);
+        match listed {
+            Some(crate::regions::Listed::Supported) => {
+                r.set(Verdict::Available, Basis::OfficialList);
+            }
+            _ => {
+                r.set(Verdict::Restricted, Basis::OfficialList)
+                    .reason(format!("{code} not in the official list"));
+            }
+        }
+        r.see(
+            "list youtube_premium",
+            format!(
+                "{code} → {listed:?} ({})",
+                crate::regions::source("youtube_premium").unwrap_or("")
+            ),
+        );
+        r.region(Some(code));
+    } else {
+        r.undetermined(format!("unrecognised {}", resp.status));
+    }
+}
+
+// ---------------------------------------------------------------- Prime Video
+
+static PV_TERRITORY: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#""currentTerritory":"([A-Z]{2})""#).ok());
+
+async fn prime(p: &Probe, r: &mut CheckResult) {
+    let resp = match p.get_follow("https://www.primevideo.com/").await {
+        Ok(r) => r,
+        Err(e) => {
+            r.undetermined(e);
+            return;
+        }
+    };
+    let territory = crate::cap1(&PV_TERRITORY, &resp.body);
+    let restricted = resp.body.contains("\"isServiceRestricted\":true")
+        || resp.url.to_ascii_lowercase().contains("/servicerestricted");
+    r.see(
+        "GET primevideo.com (follow)",
+        format!(
+            "{} {} bytes={} currentTerritory={} isServiceRestricted={restricted}",
+            resp.status,
+            resp.url,
+            resp.body.len(),
+            territory.as_deref().unwrap_or("-")
+        ),
+    );
+    if let Some(why) = resp.no_answer() {
+        r.undetermined(why);
+    } else if restricted {
+        r.set(Verdict::Restricted, Basis::ServiceResponse)
+            .reason("isServiceRestricted")
+            .region(territory);
+    } else if resp.status == 200 && territory.is_some() {
+        r.set(Verdict::Available, Basis::ServiceResponse)
+            .region(territory);
+    } else {
+        r.undetermined(format!("unrecognised {}", resp.status));
+    }
+}
+
+// ---------------------------------------------------------------- TikTok
+
+async fn tiktok(p: &Probe, r: &mut CheckResult) {
+    let resp = match p
+        .send(
+            p.plain
+                .post("https://www.tiktok.com/passport/web/store_region/"),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            r.undetermined(e);
+            return;
+        }
+    };
+    let region = resp.json().and_then(|j| {
+        j.pointer("/data/store_region")
+            .and_then(|v| v.as_str())
+            .filter(|v| v.len() == 2 && v.bytes().all(|b| b.is_ascii_alphabetic()))
+            .map(str::to_ascii_uppercase)
+    });
+    r.see(
+        "POST tiktok.com/passport/web/store_region/",
+        format!(
+            "{} store_region={}",
+            resp.status,
+            region.as_deref().unwrap_or("-")
+        ),
+    );
+    if let Some(why) = resp.no_answer() {
+        r.undetermined(why);
+        return;
+    }
+    // TikTok left some markets (Hong Kong): the endpoint then redirects to
+    // the regional "about" page instead of answering.
+    if resp.location().is_some_and(|l| l.contains("/about")) {
+        let loc = resp.location().unwrap_or_default().to_owned();
+        r.set(Verdict::Restricted, Basis::ServiceResponse)
+            .reason(format!("redirect {loc}"));
+        return;
+    }
+    match region.as_deref() {
+        Some("CN") => {
+            r.set(Verdict::Restricted, Basis::ServiceResponse)
+                .reason("store_region=cn (Douyin)")
+                .region(region);
+        }
+        Some(_) if resp.status == 200 => {
+            r.set(Verdict::Available, Basis::ServiceResponse)
+                .region(region);
+            r.set_note(notes::TIKTOK_STORE);
+        }
+        _ => {
+            r.undetermined(format!("unrecognised {}", resp.status));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- BBC, Abema, Bilibili, Bahamut, Viu
+
+static BBC_RESULT: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#""result":"([a-z_]+)""#).ok());
+
+async fn bbc(p: &Probe, r: &mut CheckResult) {
+    let url = "https://open.live.bbc.co.uk/mediaselector/6/select/version/2.0/mediaset/pc/vpid/bbc_one_london/format/json/jsfunc/JS_callbacks0";
+    let resp = match p.get(url).await {
+        Ok(r) => r,
+        Err(e) => {
+            r.undetermined(e);
+            return;
+        }
+    };
+    let result = crate::cap1(&BBC_RESULT, &resp.body);
+    r.see(
+        "GET mediaselector bbc_one_london",
+        format!(
+            "{} result={}",
+            resp.status,
+            result.as_deref().unwrap_or("-")
+        ),
+    );
+    if let Some(why) = resp.no_answer() {
+        r.undetermined(why);
+    } else if result.as_deref() == Some("geolocation") {
+        r.set(Verdict::Restricted, Basis::ServiceResponse)
+            .reason("geolocation");
+    } else if let Some(res) = result {
+        // Other mediaselector results (selectionunavailable, …) are not the
+        // region refusal.
+        r.undetermined(format!("result={res}"));
+    } else if resp.status == 200 && resp.body.contains("\"media\"") {
+        r.set(Verdict::Available, Basis::ServiceResponse)
+            .region(Some("GB".into()));
+    } else {
+        r.undetermined(format!("unrecognised {}", resp.status));
+    }
+}
+
+async fn abema(p: &Probe, r: &mut CheckResult) {
+    let resp = match p
+        .get("https://api.abema.io/v1/ip/check?device=android")
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            r.undetermined(e);
+            return;
+        }
+    };
+    r.see("GET api.abema.io/v1/ip/check", resp.short());
+    let json = resp.json();
+    let country = json
+        .as_ref()
+        .and_then(|j| j.get("isoCountryCode"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let message = json
+        .as_ref()
+        .and_then(|j| j.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    if let Some(why) = resp.no_answer() {
+        r.undetermined(why);
+        return;
+    }
+    match (resp.status, country.as_deref()) {
+        (200, Some("JP")) => {
+            r.set(Verdict::Available, Basis::ServiceResponse)
+                .region(country);
+        }
+        (200, Some(_)) => {
+            r.set(Verdict::Partial, Basis::ServiceResponse)
+                .reason("overseas: overseas catalogue only")
+                .region(country);
+        }
+        (403, _) if is_abema_refusal(&message) => {
+            r.set(Verdict::Restricted, Basis::ServiceResponse)
+                .reason(message);
+        }
+        (s, _) => {
+            r.undetermined(format!("unrecognised {s}"));
+        }
+    }
+}
+
+/// Abema's own refusal messages: `anonymous_ip` (seen), or one naming the
+/// region or country. Other 403 messages (device, auth) are not refusals.
+fn is_abema_refusal(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("anonymous_ip") || m.contains("region") || m.contains("country")
+}
+
+async fn bilibili(p: &Probe, r: &mut CheckResult, avid: &str, cid: &str, ep: &str) {
+    let url = format!(
+        "https://api.bilibili.com/pgc/player/web/playurl?avid={avid}&cid={cid}&qn=0&type=&otype=json&ep_id={ep}&fourk=1&fnver=0&fnval=16&module=bangumi"
+    );
+    let resp = match p.get(&url).await {
+        Ok(r) => r,
+        Err(e) => {
+            r.undetermined(e);
+            return;
+        }
+    };
+    let code = resp
+        .json()
+        .and_then(|j| j.get("code").and_then(serde_json::Value::as_i64));
+    r.see(
+        format!("GET bilibili playurl ep_id={ep}"),
+        format!("{} code={code:?}", resp.status),
+    );
+    if let Some(why) = resp.no_answer() {
+        r.undetermined(why);
+        return;
+    }
+    match code {
+        Some(0) if resp.status == 200 => {
+            r.set(Verdict::Available, Basis::ServiceResponse);
+        }
+        Some(-10403) => {
+            r.set(Verdict::Restricted, Basis::ServiceResponse)
+                .reason("-10403 抱歉您所在地区不可观看");
+        }
+        _ => {
+            r.undetermined(format!("unrecognised {}", resp.status));
+        }
+    }
+}
+
+async fn bahamut(p: &Probe, r: &mut CheckResult) {
+    let dev = match p.get("https://ani.gamer.com.tw/ajax/getdeviceid.php").await {
+        Ok(r) => r,
+        Err(e) => {
+            r.undetermined(e);
+            return;
+        }
+    };
+    let device = if dev.status == 200 {
+        dev.json().and_then(|j| {
+            j.get("deviceid")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+    } else {
+        None
+    };
+    r.see(
+        "GET ani.gamer.com.tw/ajax/getdeviceid.php",
+        format!("{} deviceid={}", dev.status, device.is_some()),
+    );
+    let Some(id) = device else {
+        // A 403 page here ("系統異常回報") carries no region wording.
+        r.undetermined(if dev.is_waf_block() {
+            "cf_challenge".to_owned()
+        } else {
+            format!("deviceid {}", dev.status)
+        });
+        return;
+    };
+    // token.php checks the device id against the cookie getdeviceid set.
+    let cookies: Vec<String> = dev
+        .headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|v| v.split(';').next().map(str::to_owned))
+        .collect();
+    let req = p
+        .plain
+        .get(format!(
+            "https://ani.gamer.com.tw/ajax/token.php?adID=89422&sn=37783&device={id}"
+        ))
+        .header("cookie", cookies.join("; "));
+    let tok = match p.send(req).await {
+        Ok(r) => r,
+        Err(e) => {
+            r.undetermined(e);
+            return;
+        }
+    };
+    r.see("GET ani.gamer.com.tw/ajax/token.php", tok.short());
+    if let Some(why) = tok.no_answer() {
+        r.undetermined(why);
+        return;
+    }
+    let json = tok.json();
+    if tok.status == 200 && json.as_ref().is_some_and(|j| j.get("animeSn").is_some()) {
+        r.set(Verdict::Available, Basis::ServiceResponse)
+            .region(Some("TW".into()));
+    } else if let Some(msg) = json.and_then(|j| {
+        j.pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    }) {
+        // Only the region wording is a region verdict; device or session
+        // errors (1007 裝置驗證異常) say nothing about where the caller is.
+        if msg.contains("地區") || msg.contains("地区") {
+            r.set(Verdict::Restricted, Basis::ServiceResponse)
+                .reason(msg);
+        } else {
+            r.undetermined(msg);
+        }
+    } else {
+        r.undetermined(format!("unrecognised {}", tok.status));
+    }
+}
+
+async fn viu(p: &Probe, r: &mut CheckResult) {
+    let resp = match p.get_follow("https://www.viu.com/").await {
+        Ok(r) => r,
+        Err(e) => {
+            r.undetermined(e);
+            return;
+        }
+    };
+    r.see(
+        "GET viu.com (follow)",
+        format!("{} {}", resp.status, resp.url),
+    );
+    let seg = viu_market(&resp.url).unwrap_or_default();
+    if let Some(why) = resp.no_answer() {
+        r.undetermined(why);
+    } else if seg == "no-service" {
+        r.set(Verdict::Restricted, Basis::ServiceResponse)
+            .reason("no-service");
+    } else if seg.len() == 2 && (200..300).contains(&resp.status) {
+        r.set(Verdict::Available, Basis::ServiceResponse)
+            .region(Some(seg.to_ascii_uppercase()));
+    } else {
+        r.undetermined(format!("unrecognised {}", resp.status));
+    }
+}
+
+/// The market segment of a Viu landing URL (`/ott/<market>/`), only on
+/// Viu's own host.
+fn viu_market(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/')?;
+    if host != "viu.com" && !host.ends_with(".viu.com") {
+        return None;
+    }
+    path.strip_prefix("ott/")?
+        .split('/')
+        .next()
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viu_market_only_on_viu() {
+        assert_eq!(
+            viu_market("https://www.viu.com/ott/hk/").as_deref(),
+            Some("hk")
+        );
+        assert_eq!(
+            viu_market("https://www.viu.com/ott/no-service/").as_deref(),
+            Some("no-service")
+        );
+        assert!(viu_market("https://example.com/ott/hk/").is_none());
+        assert!(viu_market("https://www.viu.com.evil.test/ott/hk/").is_none());
+        assert!(viu_market("https://www.viu.com/").is_none());
+    }
+
+    #[test]
+    fn abema_refusals() {
+        assert!(is_abema_refusal("anonymous_ip"));
+        assert!(!is_abema_refusal("invalid device"));
+    }
+
+    #[test]
+    fn netflix_reads_the_requested_title() {
+        // Page order as served: the title's own metaData first, then other
+        // titles embedded on the page.
+        let page = r#"..."metaData":{"isIndexable":true,"isAvailable":false},..."videos":[{"videoId":1,"isAvailable":true}]"#;
+        assert_eq!(crate::cap1(&NF_TITLE_AVAILABLE, page).unwrap(), "false");
+        let escaped = r#"\"metaData\":{\"isIndexable\":true,\"isAvailable\":true}"#;
+        assert_eq!(crate::cap1(&NF_TITLE_AVAILABLE, escaped).unwrap(), "true");
+        assert!(crate::cap1(&NF_TITLE_AVAILABLE, r#""isAvailable":true"#).is_none());
+    }
+
+    #[test]
+    fn netflix_country() {
+        let b = r#""requestCountry":{"supportedLocales":["en"],"id":"TW","countryName":"Taiwan"}"#;
+        assert_eq!(crate::cap1(&NF_COUNTRY, b).unwrap(), "TW");
+    }
+}
