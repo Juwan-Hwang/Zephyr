@@ -868,6 +868,7 @@ describe('Rust Settings struct ↔ Frontend settings.xxx field contract', () => 
         'allow_lan',
         'unified_delay',
         'dns_rewrite_enabled',
+        'webrtc_leak_protection',
         'theme_mode',
         'app_opacity',
         'node_scroll',
@@ -903,6 +904,7 @@ describe('Rust Settings struct ↔ Frontend settings.xxx field contract', () => 
         'allow_lan',         // settings.js
         'unified_delay',     // settings.js
         'dns_rewrite_enabled', // dns-shared.js, settings.js
+        'webrtc_leak_protection', // settings.js
         'theme_mode',        // settings.js, theme.js
         'app_opacity',       // settings.js, theme.js
         'hide_timeout_nodes', // settings.js
