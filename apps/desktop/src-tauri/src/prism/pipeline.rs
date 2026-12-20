@@ -369,11 +369,30 @@ pub fn trigger_hot_reload(state: &PrismState) -> Result<(), String> {
 /// The file alone never vouches for the core, so the retry asks the core
 /// again instead of falling back to it.
 pub(crate) fn confirmed_tun_enabled(port: u16, secret: &str) -> Option<bool> {
+    confirmed_core_configs(port, secret)
+        .as_ref()
+        .and_then(tun_enable_of)
+}
+
+fn tun_enable_of(configs: &serde_json::Value) -> Option<bool> {
+    configs
+        .get("tun")
+        .and_then(|tun| tun.get("enable"))
+        .and_then(serde_json::Value::as_bool)
+}
+
+/// The running core's `GET /configs` answer, asked as
+/// [`confirmed_tun_enabled`] asks it: retried until it carries the applied
+/// `tun.enable`. An answer without it is still returned once the retries
+/// run out (its listener is recorded all the same); only `None` when the
+/// core gave no readable answer. Blocking: call it from a background thread.
+fn confirmed_core_configs(port: u16, secret: &str) -> Option<serde_json::Value> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(5))
         .no_proxy()
         .build()
         .ok()?;
+    let mut answered = None;
     for attempt in 0..3 {
         if attempt > 0 {
             thread::sleep(Duration::from_millis(250));
@@ -391,15 +410,53 @@ pub(crate) fn confirmed_tun_enabled(port: u16, secret: &str) -> Option<bool> {
         let Ok(body) = resp.json::<serde_json::Value>() else {
             continue;
         };
-        if let Some(enabled) = body
-            .get("tun")
-            .and_then(|tun| tun.get("enable"))
-            .and_then(serde_json::Value::as_bool)
-        {
-            return Some(enabled);
+        if tun_enable_of(&body).is_some() {
+            return Some(body);
         }
+        answered = Some(body);
     }
-    None
+    answered
+}
+
+/// The reload may have moved or removed the proxy listener (a profile that
+/// changed its own `mixed-port`): the tray's system-proxy toggle and Copy
+/// Proxy Env read the recorded endpoint, so record the one the reloaded
+/// core reports, as a config update does, or, when it never answers, the one
+/// in the run config it loaded ([`reloaded_endpoint`]). Only for the core the
+/// reload went to (`core_instance`, its start time before the reload).
+fn record_reloaded_endpoint(
+    app: &AppHandle,
+    core_instance: Option<std::time::Instant>,
+    revision: u64,
+    confirmed: Option<&serde_json::Value>,
+    run_config_path: &str,
+) {
+    if let Some(endpoint) = reloaded_endpoint(confirmed, run_config_path) {
+        crate::config_manager::record_reloaded_endpoint(app, core_instance, revision, endpoint);
+    }
+}
+
+/// The listener a reload the core accepted leaves: the one the core reports,
+/// or, when it gave no readable answer, the one in the run config it was told
+/// to load. Read while the caller still holds `RUN_CONFIG_LOCK`, so no later
+/// write has changed the file. `None` when neither can be read.
+fn reloaded_endpoint(
+    confirmed: Option<&serde_json::Value>,
+    run_config_path: &str,
+) -> Option<Option<crate::core_manager::core::ProxyEndpoint>> {
+    if let Some(answer) = confirmed {
+        return Some(crate::config_manager::endpoint_from_core_configs(answer));
+    }
+    let text = std::fs::read_to_string(run_config_path).ok()?;
+    let yaml = serde_yaml::from_str::<serde_yaml::Value>(&text).ok()?;
+    Some(
+        crate::core_manager::core::core_process::extract_configured_proxy_endpoint_from_yaml(&yaml),
+    )
+}
+
+/// The start time of the core running now, to tell it from a later one.
+fn running_core_instance(app: &AppHandle) -> Option<std::time::Instant> {
+    crate::backend_event::lock_best_effort(&app.state::<MihomoState>().0).started_at()
 }
 
 /// Hot-reload, then reconcile the live TUN state with the core.
@@ -475,6 +532,8 @@ pub async fn hot_reload_and_wait(state: &PrismState) -> Result<(), String> {
             // Read under the lock: a core restart while this waited for it
             // changes the port and secret.
             let target = hot_reload_target(&app);
+            let core_instance = running_core_instance(&app);
+            let revision = crate::config_manager::next_reload_revision();
             let reload_outcome = target
                 .as_ref()
                 .map_err(|msg| (msg.clone(), false))
@@ -484,13 +543,26 @@ pub async fn hot_reload_and_wait(state: &PrismState) -> Result<(), String> {
                 });
             let shutdown_skipped = matches!(&reload_outcome, Err((_, true)));
             let result = reload_outcome.map_err(|(msg, _)| msg);
-            let refresh = result.is_ok()
-                && target.as_ref().is_ok_and(|(port, secret, _)| {
-                    confirmed_tun_enabled(*port, secret).is_some_and(|applied| {
-                        crate::core_manager::core::tun_manager::reconcile_tun_with_core(
-                            &app, applied, epoch,
-                        )
-                    })
+            let confirmed = match (&result, &target) {
+                (Ok(()), Ok((port, secret, _))) => confirmed_core_configs(*port, secret),
+                _ => None,
+            };
+            if let (Ok(()), Ok((_, _, run_config_path))) = (&result, &target) {
+                record_reloaded_endpoint(
+                    &app,
+                    core_instance,
+                    revision,
+                    confirmed.as_ref(),
+                    run_config_path,
+                );
+            }
+            let refresh = confirmed
+                .as_ref()
+                .and_then(tun_enable_of)
+                .is_some_and(|applied| {
+                    crate::core_manager::core::tun_manager::reconcile_tun_with_core(
+                        &app, applied, epoch,
+                    )
                 });
             (result, refresh, shutdown_skipped)
         };
@@ -520,10 +592,17 @@ pub(super) fn reload_prepared_locked(app: &AppHandle) -> Result<bool, ReloadErro
     }
     let epoch = crate::core_manager::core::tun_manager::live_tun_state_epoch();
     let (port, secret, path) = hot_reload_target(app).map_err(ReloadError::not_applied)?;
+    let core_instance = running_core_instance(app);
+    let revision = crate::config_manager::next_reload_revision();
     send_hot_reload(app, port, &secret, &path)?;
-    let refresh = confirmed_tun_enabled(port, &secret).is_some_and(|enabled| {
-        crate::core_manager::core::tun_manager::reconcile_tun_with_core(app, enabled, epoch)
-    });
+    let confirmed = confirmed_core_configs(port, &secret);
+    record_reloaded_endpoint(app, core_instance, revision, confirmed.as_ref(), &path);
+    let refresh = confirmed
+        .as_ref()
+        .and_then(tun_enable_of)
+        .is_some_and(|enabled| {
+            crate::core_manager::core::tun_manager::reconcile_tun_with_core(app, enabled, epoch)
+        });
     drop(sequence);
     if refresh {
         let app_for_tray = app.clone();
@@ -1307,6 +1386,25 @@ pub(super) fn execute_batch_pipeline_locked(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reloaded_endpoint_prefers_the_core_answer_then_the_loaded_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run_config.yaml");
+        std::fs::write(&path, "mixed-port: 7891\n").unwrap();
+        let path_text = path.to_string_lossy().to_string();
+        let answer = json!({ "mixed-port": 7892 });
+        assert_eq!(
+            reloaded_endpoint(Some(&answer), &path_text),
+            Some(Some(crate::core_manager::core::ProxyEndpoint::http(7892)))
+        );
+        assert_eq!(
+            reloaded_endpoint(None, &path_text),
+            Some(Some(crate::core_manager::core::ProxyEndpoint::http(7891)))
+        );
+        let missing = directory.path().join("missing.yaml");
+        assert_eq!(reloaded_endpoint(None, &missing.to_string_lossy()), None);
+    }
 
     #[test]
     fn nested_runtime_writers_share_the_last_successful_candidate() {
