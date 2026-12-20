@@ -34,7 +34,7 @@ vi.mock('./sysproxy.js', () => ({
 }));
 
 vi.mock('./cache.js', () => ({
-    invalidateProxiesCache: vi.fn(),
+    invalidateProxiesCache: vi.fn(), invalidateCoreCaches: vi.fn(),
     invalidateSettingsCache: vi.fn(),
     invalidateConfigsCache: vi.fn(),
     getSettingsCached: vi.fn().mockResolvedValue({}),
@@ -787,5 +787,60 @@ describe('node host label', () => {
         expect(hostLabel({ server: 'sg.example.com', port: '20000-50000' })).toBe('sg.example.com:20000-50000');
         expect(hostLabel({ server: '2001:db8::1', port: 443 })).toBe('[2001:db8::1]:443');
         expect(hostLabel(undefined)).toBe('');
+    });
+});
+
+describe('subscription card: scheduled update', () => {
+    it('re-reads the active profile\'s usage after the scheduler saves it, and only for that profile', async () => {
+        document.body.innerHTML = '<div data-page="console"></div><div data-page="home"></div>';
+        vi.resetModules();
+        const GB = 1024 ** 3;
+        const profile = (/** @type {number} */ usedGb) => [{
+            name: 'a.yaml',
+            url_display: 'https://example.com/sub',
+            sub_info: `upload=0; download=${usedGb * GB}; total=${100 * GB}`,
+        }];
+        let configs = profile(14);
+        const api = await import('../api.js');
+        const cache = await import('./cache.js');
+        vi.mocked(cache.getSettingsCached).mockResolvedValue({ last_config: 'a.yaml' });
+        vi.mocked(api.invoke).mockImplementation((cmd) => Promise.resolve(cmd === 'list_configs' ? configs : {}));
+        const { Bus, Events } = await import('./events.js');
+        const fresh = await import('./console-home.js');
+        const used = () => document.getElementById('dz-sub-used-val')?.textContent;
+        const reads = () => vi.mocked(api.invoke).mock.calls.filter(([cmd]) => cmd === 'list_configs').length;
+        try {
+            fresh.activateConsole();
+            await vi.waitFor(() => expect(used()).toBe('14 GB'));
+
+            configs = profile(30);
+            Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'a.yaml' });
+            await vi.waitFor(() => expect(used()).toBe('30 GB'));
+
+            // A failed re-read of the same profile keeps the last figures.
+            vi.mocked(api.invoke).mockImplementationOnce(() => Promise.reject(new Error('read failed')));
+            const failedAt = reads();
+            Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'a.yaml' });
+            await vi.waitFor(() => expect(reads()).toBe(failedAt + 1));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(used()).toBe('30 GB');
+
+            // So does a failed read of the settings themselves.
+            vi.mocked(cache.getSettingsCached).mockRejectedValueOnce(new Error('settings read failed'));
+            Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'a.yaml' });
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(used()).toBe('30 GB');
+
+            // Another profile's update leaves the card alone.
+            const count = reads();
+            Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'b.yaml' });
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(reads()).toBe(count);
+        } finally {
+            fresh.deactivateConsole();
+            vi.mocked(api.invoke).mockImplementation((cmd) => Promise.resolve(cmd === 'list_configs' ? [] : {}));
+            document.body.innerHTML = '';
+        }
     });
 });
