@@ -31,7 +31,7 @@ vi.mock('../cache.js', () => ({
     getConfigsCached: vi.fn(async () => configs),
     invalidateSettingsCache: vi.fn(),
     invalidateConfigsCache: vi.fn(),
-    invalidateProxiesCache: vi.fn(),
+    invalidateProxiesCache: vi.fn(), invalidateCoreCaches: vi.fn(),
     invalidateConfigCache: vi.fn(),
 }));
 

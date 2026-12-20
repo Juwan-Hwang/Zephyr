@@ -70,7 +70,7 @@ vi.mock('./cache.js', () => ({
     getConfigCached: vi.fn(),
     getProxiesCached: vi.fn(),
     getSettingsCached: vi.fn(),
-    invalidateProxiesCache: vi.fn(),
+    invalidateProxiesCache: vi.fn(), invalidateCoreCaches: vi.fn(),
     proxiesCacheRevision: vi.fn(() => 0),
 }));
 vi.mock('./state.js', () => {

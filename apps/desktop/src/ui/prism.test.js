@@ -4,7 +4,7 @@ import { COMMANDS } from '@zephyr/shared';
 const mocks = vi.hoisted(() => ({
     invoke: vi.fn(),
     clearProviderCache: vi.fn(),
-    invalidateProxiesCache: vi.fn(),
+    invalidateProxiesCache: vi.fn(), invalidateCoreCaches: vi.fn(),
     invalidateConfigCache: vi.fn(),
     invalidateRunConfigCache: vi.fn(),
     emit: vi.fn(),
