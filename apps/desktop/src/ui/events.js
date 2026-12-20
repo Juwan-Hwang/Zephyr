@@ -207,6 +207,8 @@ export const Events = Object.freeze({
     SYS_PROXY_CHANGED: 'sys-proxy-changed',
     CONFIG_SYNCED: 'config-synced',
     CONFIG_UPDATED: 'config-updated',
+    /** The auto-update scheduler saved a subscription (payload: `{ name: string | null }`). */
+    SUBSCRIPTION_UPDATED: 'subscription-updated',
     DIAGNOSTICS_INVALIDATED: 'diagnostics-invalidated',
     DNS_RECONCILE: 'dns-reconcile',
     EXIT_IP_SETTING_CHANGED: 'exit-ip-setting-changed',

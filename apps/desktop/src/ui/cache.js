@@ -34,7 +34,24 @@ const inFlight = new Map();
 /** @type {Set<string>} Tracks keys currently refreshing in background (SWR). */
 const _bgRefreshing = new Set();
 
-function clearInFlight() {
+/**
+ * Forget in-flight reads, so the next read fetches afresh. Only the
+ * invalidated key's: another key's read is still current, and dropping it
+ * would let it race a second read of the same key and land after it.
+ * @param {string} [key] omitted: every key
+ */
+function clearInFlight(key) {
+    if (key !== undefined) {
+        inFlight.delete(key);
+        return;
+    }
+    // Every key: a read still in flight may answer from before the write,
+    // so its entry is replaced (keeping what it holds) and that read fails
+    // the identity guard instead of overwriting a newer read's answer.
+    for (const k of new Set([...inFlight.keys(), ..._bgRefreshing])) {
+        const e = apiCache.get(k);
+        if (e) apiCache.set(k, { ...e });
+    }
     inFlight.clear();
 }
 
@@ -207,6 +224,9 @@ function resetTrayMenuCache() {
     trayMenuCache = { config: null, configs: null, proxyGroups: null, lastUpdate: 0 };
 }
 
+// A write to the core's config or to settings.json (a mode switch, a plugin,
+// a rebuild) can change what any read still in flight returns, /configs among
+// them: like before, these drop every read in flight, not only their key's.
 export function invalidateConfigCache() {
     apiCache.set('config', { data: null, time: 0 });
     clearInFlight();
@@ -216,6 +236,25 @@ export function invalidateConfigCache() {
 export function invalidateProxiesCache() {
     proxiesRevision++;
     apiCache.set('proxies', { data: null, time: 0 });
+    clearInFlight('proxies');
+    resetTrayMenuCache();
+}
+
+/**
+ * The core was replaced or reloaded: its proxies and its /configs both
+ * changed. Proxy-only changes (a latency test, a node switch) keep the
+ * config cache and use invalidateProxiesCache().
+ */
+export function invalidateCoreCaches() {
+    proxiesRevision++;
+    apiCache.set('proxies', { data: null, time: 0 });
+    // Replaced, so an old-core /configs read still in flight fails the
+    // identity guard instead of writing its answer back, and is not shared
+    // by the next render.
+    apiCache.set('config', { data: null, time: 0 });
+    // A restart can also change the stored profile list and settings (the
+    // active profile): no read from before it is shared after it, as before
+    // the per-key invalidation.
     clearInFlight();
     resetTrayMenuCache();
 }
@@ -227,7 +266,7 @@ export function invalidateSettingsCache() {
 
 export function invalidateConfigsCache() {
     apiCache.set('configs', { data: null, time: 0 });
-    clearInFlight();
+    clearInFlight('configs');
     resetTrayMenuCache();
 }
 

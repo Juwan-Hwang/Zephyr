@@ -1,0 +1,100 @@
+import { describe, it, expect, vi } from 'vitest';
+
+/** @type {Array<(value: unknown) => void>} */
+const pendingProxies = [];
+vi.mock('../api.js', () => ({
+    getConfig: vi.fn(async () => ({})),
+    getProxies: vi.fn(() => new Promise((resolve) => { pendingProxies.push(resolve); })),
+    invoke: vi.fn(async () => []),
+}));
+
+const { getProxiesCached, invalidateConfigsCache } = await import('./cache.js');
+const { getProxies } = await import('../api.js');
+
+describe('cache invalidation and reads in flight', () => {
+    it('keeps sharing an unrelated read in flight', async () => {
+        const first = getProxiesCached();
+        // A saved subscription drops the profile list, not the proxies.
+        invalidateConfigsCache();
+        const second = getProxiesCached();
+        expect(getProxies).toHaveBeenCalledTimes(1);
+
+        pendingProxies[0]({ proxies: { now: 'new' } });
+        expect(await first).toEqual({ proxies: { now: 'new' } });
+        expect(await second).toEqual({ proxies: { now: 'new' } });
+    });
+});
+
+describe('core change and reads in flight', () => {
+    it('does not share a config read sent to the previous core', async () => {
+        const { getConfigCached, invalidateCoreCaches } = await import('./cache.js');
+        const { getConfig } = await import('../api.js');
+        vi.mocked(getConfig).mockClear();
+        let resolveOld = (/** @type {unknown} */ _v) => {};
+        vi.mocked(getConfig).mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
+        const old = getConfigCached();
+        // The core restarted.
+        invalidateCoreCaches();
+        const fresh = getConfigCached();
+        expect(getConfig).toHaveBeenCalledTimes(2);
+        resolveOld({ mode: 'old' });
+        await old;
+        await fresh;
+        // The old core's answer does not overwrite the new one in the cache.
+        expect(await getConfigCached()).toEqual(await fresh);
+        expect(await getConfigCached()).not.toEqual({ mode: 'old' });
+    });
+
+    it('does not share a profile list read sent before a restart', async () => {
+        const { getConfigsCached, invalidateCoreCaches } = await import('./cache.js');
+        const { invoke } = await import('../api.js');
+        invalidateCoreCaches();
+        vi.mocked(invoke).mockClear();
+        let resolveOld = (/** @type {unknown} */ _v) => {};
+        vi.mocked(invoke).mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
+        const old = getConfigsCached();
+        // The core restarted (e.g. on another profile).
+        invalidateCoreCaches();
+        vi.mocked(invoke).mockResolvedValueOnce([{ name: 'new' }]);
+        expect(await getConfigsCached()).toEqual([{ name: 'new' }]);
+        expect(invoke).toHaveBeenCalledTimes(2);
+        resolveOld([{ name: 'old' }]);
+        await old;
+        // The pre-restart list does not overwrite the fresh one in the cache.
+        expect(await getConfigsCached()).toEqual([{ name: 'new' }]);
+        expect(invoke).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps the config cache across a proxy-only change', async () => {
+        const { getConfigCached, invalidateProxiesCache } = await import('./cache.js');
+        const { getConfig } = await import('../api.js');
+        await getConfigCached();
+        vi.mocked(getConfig).mockClear();
+        // A latency test or a node switch changes the proxies, not /configs.
+        invalidateProxiesCache();
+        await getConfigCached();
+        expect(getConfig).not.toHaveBeenCalled();
+    });
+});
+
+describe('settings write and reads in flight', () => {
+    it('does not share a config read sent before a mode switch', async () => {
+        const { getConfigCached, invalidateSettingsCache, invalidateCoreCaches } = await import('./cache.js');
+        const { getConfig } = await import('../api.js');
+        invalidateCoreCaches();
+        vi.mocked(getConfig).mockClear();
+        let resolveOld = (/** @type {unknown} */ _v) => {};
+        vi.mocked(getConfig).mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
+        const old = getConfigCached();
+        // The mode switch wrote settings.json and the core's mode.
+        invalidateSettingsCache();
+        vi.mocked(getConfig).mockResolvedValueOnce({ mode: 'direct' });
+        expect(await getConfigCached()).toEqual({ mode: 'direct' });
+        expect(getConfig).toHaveBeenCalledTimes(2);
+        resolveOld({ mode: 'rule' });
+        await old;
+        // The pre-switch answer does not overwrite the fresh one in the cache.
+        expect(await getConfigCached()).toEqual({ mode: 'direct' });
+        expect(getConfig).toHaveBeenCalledTimes(2);
+    });
+});
