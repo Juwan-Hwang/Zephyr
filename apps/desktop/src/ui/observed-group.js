@@ -11,7 +11,7 @@
  */
 
 import { getConnections, isCoreReachable } from '../api.js';
-import { getProxiesCached, invalidateProxiesCache } from './cache.js';
+import { getProxiesCached, invalidateCoreCaches } from './cache.js';
 import { isWritableGroupType, isNonProxyExit, observationMatchesSelection } from './proxy-groups.js';
 import { appStore } from './state.js';
 import { observedGroupLogger } from '../utils/logger.js';
@@ -42,7 +42,7 @@ let _lastCandidate = null;
 
 // Invalidate cache on config/core changes
 Bus.on(Events.CONFIG_UPDATED, (/** @type {any} */ data) => {
-    if (data?.reloaded || data?.restoreRuntime) invalidateProxiesCache();
+    if (data?.reloaded || data?.restoreRuntime) invalidateCoreCaches();
     resetObservedGroup();
 });
 Bus.on(Events.CORE_RESTARTED, resetObservedGroup);
