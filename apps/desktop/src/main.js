@@ -56,6 +56,7 @@ import {
 import { initChart, updateTrafficData, cleanupChart } from './modules/traffic-chart.js';
 import { initConnectionsPage, destroyConnectionsPage } from './modules/connections.js';
 import { initBackendEventListeners, cleanupBackendEventListeners } from './modules/backend-events.js';
+import { initSubscriptionEventListener, cleanupSubscriptionEventListener } from './modules/subscription-events.js';
 import {
   waitForStartupRebuild,
   shouldSkipStartupRebuild,
@@ -643,6 +644,8 @@ async function initApp() {
   initNoSubscriptionState();
   initChart();
   initTrayEventListeners().catch((err) => apiLogger.warn('[Zephyr] tray listener init failed', err));
+  initSubscriptionEventListener().catch((err) => apiLogger.warn('[Zephyr] subscription listener init failed', err));
+  registerCleanup(cleanupSubscriptionEventListener);
   await initProxyToggle();
   // The DNS toggle keeps its own readiness state and serial write queue.
   // Navigation, Home handlers and the heartbeat need not wait for its read.

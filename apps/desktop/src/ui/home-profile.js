@@ -73,6 +73,8 @@ export function initHomeProfile({ switchTo = switchProfile, hostId = 'home-profi
     let refreshChanged = Promise.resolve();
     /** @type {() => void} */
     let wakeRefresh = () => {};
+    /** A scheduled update changed usage while the menu was open: re-read once it closes. */
+    let usageChangedWhileOpen = false;
 
     function refresh() {
         const seq = ++refreshSeq;
@@ -123,6 +125,10 @@ export function initHomeProfile({ switchTo = switchProfile, hostId = 'home-profi
         document.removeEventListener('keydown', onKey, true);
         document.removeEventListener('focusin', onFocus, true);
         if (refocus) btn.focus();
+        if (usageChangedWhileOpen) {
+            usageChangedWhileOpen = false;
+            void refresh();
+        }
     }
 
     /** @param {MouseEvent} e */
@@ -296,6 +302,14 @@ export function initHomeProfile({ switchTo = switchProfile, hostId = 'home-profi
     btn.addEventListener('click', onBtn);
     const offConfig = Bus.on(Events.CONFIG_UPDATED, () => { invalidateConfigsCache(); void refresh(); });
     const offRestart = Bus.on(Events.CORE_RESTARTED, () => { void refresh(); });
+    // A scheduled update changed a profile's usage shown in the menu. Only
+    // figures changed, so an open menu stays under the user's hand: a refresh
+    // would close it, and it is re-read once it closes.
+    const offSubscription = Bus.on(Events.SUBSCRIPTION_UPDATED, () => {
+        invalidateConfigsCache();
+        if (menu) usageChangedWhileOpen = true;
+        else void refresh();
+    });
     void refresh();
 
     return () => {
@@ -305,5 +319,6 @@ export function initHomeProfile({ switchTo = switchProfile, hostId = 'home-profi
         btn.removeEventListener('click', onBtn);
         if (typeof offConfig === 'function') offConfig();
         if (typeof offRestart === 'function') offRestart();
+        if (typeof offSubscription === 'function') offSubscription();
     };
 }

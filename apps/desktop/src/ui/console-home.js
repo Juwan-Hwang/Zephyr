@@ -2687,6 +2687,15 @@ function _buildConsoleHome(container) {
         lastTrafficTsMsSession = null;
     });
     _cleanups.push(() => _coreRestartedUnsub());
+
+    // ── Scheduled subscription update: the card's traffic and dates ──
+    // Only the active profile's card is shown, so another profile's update
+    // changes nothing here. A hidden console re-reads on its next visit.
+    _cleanups.push(Bus.on(Events.SUBSCRIPTION_UPDATED, (/** @type {{ name?: string | null } | undefined} */ data) => {
+        if (!isActive) return;
+        if (data?.name && _subConfig && data.name !== _subConfig.name) return;
+        void refreshSubscriptionData();
+    }));
     _cleanups.push(Bus.on(Events.DIAGNOSTICS_INVALIDATED, (/** @type {any} */ data) => {
         const selectionsPreserved = data?.selectionsPreserved === true && data?.rulesChanged === false;
         if (!selectionsPreserved) invalidatePickerOpening();

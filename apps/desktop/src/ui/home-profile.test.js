@@ -279,6 +279,38 @@ describe('home profile menu', () => {
         stop();
     });
 
+    it('keeps an open menu through a scheduled usage update and re-reads once it closes', async () => {
+        const stop = initHomeProfile();
+        await flush();
+        const btn = /** @type {HTMLButtonElement} */ (document.getElementById('home-profile-btn'));
+        btn.click();
+        await flush();
+        const menu = document.querySelector('[role="menu"]');
+        expect(menu).not.toBeNull();
+        const reads = vi.mocked(getConfigsCached).mock.calls.length;
+        Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'config.yaml' });
+        await flush();
+        // Only figures changed: the menu under the user's hand stays.
+        expect(document.querySelector('[role="menu"]')).toBe(menu);
+        expect(vi.mocked(getConfigsCached).mock.calls.length).toBe(reads);
+
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await flush();
+        expect(document.querySelector('[role="menu"]')).toBeNull();
+        expect(vi.mocked(getConfigsCached).mock.calls.length).toBe(reads + 1);
+        stop();
+    });
+
+    it('re-reads at once on a scheduled usage update while the menu is closed', async () => {
+        const stop = initHomeProfile();
+        await flush();
+        const reads = vi.mocked(getConfigsCached).mock.calls.length;
+        Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'config.yaml' });
+        await flush();
+        expect(vi.mocked(getConfigsCached).mock.calls.length).toBe(reads + 1);
+        stop();
+    });
+
     it('does not open a pending menu after its page is hidden', async () => {
         document.body.innerHTML = '<section data-page="home"><div id="home-profile"></div></section>';
         const stop = initHomeProfile();
