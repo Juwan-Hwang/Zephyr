@@ -58,15 +58,16 @@ function isTextEntry(el) {
  * Focus an element; after a pointer interaction, non-text controls get no
  * focus ring (`:focus-visible` still applies as soon as a key is pressed).
  * @param {HTMLElement} el
+ * @param {{ preventScroll?: boolean }} [opts]
  */
-export function focusRespectingModality(el) {
+export function focusRespectingModality(el, { preventScroll = false } = {}) {
     const quiet = lastModality === 'pointer' && !isTextEntry(el);
     if (quiet) el.classList.add(QUIET_CLASS);
     try {
         // focusVisible is honoured by Chromium / Firefox; the class covers the rest.
-        el.focus(/** @type {FocusOptions} */ ({ focusVisible: !quiet }));
+        el.focus(/** @type {FocusOptions} */ ({ focusVisible: !quiet, preventScroll }));
     } catch {
-        el.focus();
+        el.focus({ preventScroll });
     }
     if (!quiet) return;
     // Only an element that actually took focus will blur and drop the class.
