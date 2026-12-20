@@ -56,6 +56,7 @@ import {
 import { initChart, updateTrafficData, cleanupChart } from './modules/traffic-chart.js';
 import { initConnectionsPage, destroyConnectionsPage } from './modules/connections.js';
 import { initBackendEventListeners, cleanupBackendEventListeners } from './modules/backend-events.js';
+import { startSubscriptionEventListener, cleanupSubscriptionEventListener, subscriptionCoreReady } from './modules/subscription-events.js';
 import {
   waitForStartupRebuild,
   shouldSkipStartupRebuild,
@@ -283,6 +284,8 @@ async function retryStartWithoutTun(settings, startArgs, startErr) {
 let lastCoreStartError = '';
 let startupRebuildPending = false;
 let startupRebuildUnconfirmed = false;
+/** The startup rebuild, settled once it has ended (it never rejects). */
+let startupRebuild = Promise.resolve();
 /** True when this frontend instance reattached to an already-running core (e.g. lightweight-mode reopen or WebView2 crash recovery). */
 let windowReattached = false;
 
@@ -312,6 +315,7 @@ async function runStartupPrismRebuild(coreResult) {
     startupRebuildPending = false;
   });
 
+  startupRebuild = rebuilding;
   if (!await waitForStartupRebuild(rebuilding)) {
     startupRebuildUnconfirmed = startupRebuildPending;
     apiLogger.warn('[Zephyr] startup rebuild is still pending; controls will initialize with runtime recovery unconfirmed');
@@ -629,6 +633,15 @@ async function initApp() {
   // Unlock check: the Home node card's row, the Proxies actions and its page.
   initUnlockEntries();
 
+  // A scheduled save can land while the core starts, after the start read
+  // the profile: listen before the start so it is not missed. Its reload
+  // waits until the core can be reached.
+  // Bounded like the backend listeners above: only the first attempt is
+  // awaited, at most 3 s. A failed or late one keeps registering in the
+  // background and reconciles the saves it may have missed once it lands.
+  await startSubscriptionEventListener();
+  registerCleanup(cleanupSubscriptionEventListener);
+
   // 5. Start core and configure endpoints
   // A failed start shows an error card with Retry instead of a native alert;
   // startup continues from here once a retry succeeds.
@@ -650,6 +663,11 @@ async function initApp() {
   // Its handlers register synchronously, before the queued startup read can
   // continue. A late confirmed rebuild emits the normal recovery event.
   if (startupRebuildUnconfirmed) Bus.emit(Events.CONFIG_UPDATED, { reloaded: false, restoreRuntime: true });
+  // A startup rebuild the start stopped waiting for still owns the core: a
+  // reload now would run a second one beside it. Opened only after the DNS
+  // handlers attached and the startup replay ran, so a confirmed scheduled
+  // reload is not followed by the older unconfirmed replay.
+  void startupRebuild.finally(subscriptionCoreReady);
   initModeSelector();
   initTunToggle();
   initProxyControls();
