@@ -38,7 +38,7 @@ import { t, applyTranslations } from '../i18n.js';
 import { COMMANDS } from '@zephyr/shared';
 import { syncCoreConfig, resolveLeafNode, notifySwitchFailed } from './proxies.js';
 import { switchToConfig } from './lifecycle.js';
-import { currentProfile } from './active-profile.js';
+import { currentProfile, followProfileName } from './active-profile.js';
 import { readRunningProfile } from './running-profile.js';
 import { fetchProxyGroups } from './proxy-groups.js';
 import { saveProxySelection } from './proxy-memory.js';
@@ -1840,6 +1840,12 @@ function setPicker(open) {
 
 /** @type {any} */
 let _subConfig = null;
+/**
+ * The card's profile name now: Edit renames without a CONFIG_UPDATED, and a
+ * failed re-read keeps the card under the name it was read with.
+ * @type {(() => string) | null}
+ */
+let _subConfigName = null;
 let subscriptionUpdatePending = false;
 
 /** Bumped by every refreshSubscriptionData: an older one must not draw over a newer one. */
@@ -1854,14 +1860,28 @@ function forgetSubscriptionData() {
 async function refreshSubscriptionData() {
     if (!isActive) return;
     const ask = ++subAsk;
+    const startedAt = Date.now();
+    // The card shows the profile still active: a failed re-read (a background
+    // refresh with no retry) keeps its last figures rather than hiding it.
+    // Until the settings are read, the card's profile counts as the active
+    // one: a switch clears it at once (CONFIG_UPDATED), so a failed read of
+    // the settings themselves keeps it too.
+    let sameProfile = Boolean(_subConfig);
     try {
         const settings = await getSettingsCached();
         // A newer refresh already ran: these settings may be the old profile's.
         if (ask !== subAsk) return;
         const currentConfig = currentProfile(settings);
+        // The card's profile under its name now: a rename since it was read
+        // is the same profile.
+        const cardName = _subConfig ? _subConfigName?.() ?? _subConfig.name : null;
+        sameProfile = cardName !== null && cardName === currentConfig;
+        // Renames from the start of this refresh on: one landing between a
+        // read and the next still names the same profile.
+        const currentNow = followProfileName(currentConfig, Date.now() - startedAt + 1);
         // Another profile now: the old one's figures and Update Now go until
         // its own are read (a failed read must not leave them acting on it).
-        if (_subConfig && _subConfig.name !== currentConfig) {
+        if (_subConfig && !sameProfile) {
             _subConfig = null;
             renderSubscriptionCard();
         }
@@ -1870,10 +1890,11 @@ async function refreshSubscriptionData() {
         const subscriptionConfigs = (configs || []).filter((/** @type {any} */ c) => c.url_display);
         // Only the active profile's figures: the card sits under the profile
         // menu that names it, so another subscription's would read as its own.
-        _subConfig = subscriptionConfigs.find((/** @type {any} */ c) => c.name === currentConfig) || null;
+        _subConfig = subscriptionConfigs.find((/** @type {any} */ c) => c.name === currentConfig || c.name === currentNow()) || null;
+        _subConfigName = _subConfig ? currentNow : null;
         renderSubscriptionCard();
     } catch (e) {
-        if (ask === subAsk) forgetSubscriptionData();
+        if (ask === subAsk && !sameProfile) forgetSubscriptionData();
         consoleLogger.warn('Failed to fetch subscription data', e);
     }
 }
@@ -2686,7 +2707,17 @@ function _buildConsoleHome(container) {
         lastTrafficTsMsTotal = null;
         lastTrafficTsMsSession = null;
     });
-    _cleanups.push(() => _coreRestartedUnsub());
+    _cleanups.push(
+        () => _coreRestartedUnsub(),
+        // ── Scheduled subscription update: the card's traffic and dates ──
+        // Only the active profile's card is shown, so another profile's update
+        // changes nothing here. A hidden console re-reads on its next visit.
+        Bus.on(Events.SUBSCRIPTION_UPDATED, (/** @type {{ name?: string | null } | undefined} */ data) => {
+            if (!isActive) return;
+            if (data?.name && _subConfig && data.name !== _subConfig.name && data.name !== _subConfigName?.()) return;
+            void refreshSubscriptionData();
+        }),
+    );
     _cleanups.push(Bus.on(Events.DIAGNOSTICS_INVALIDATED, (/** @type {any} */ data) => {
         const selectionsPreserved = data?.selectionsPreserved === true && data?.rulesChanged === false;
         if (!selectionsPreserved) invalidatePickerOpening();

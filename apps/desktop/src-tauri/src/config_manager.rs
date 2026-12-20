@@ -763,6 +763,33 @@ pub fn profile_or_checked(now: Option<String>, at_check: Option<String>) -> Opti
     now.or(at_check)
 }
 
+/// Numbers a reload that does not go through [`update_config`] (a Prism
+/// rebuild), taken before it is sent: whichever reload the core got last
+/// keeps its listener recorded.
+#[must_use]
+pub fn next_reload_revision() -> u64 {
+    RELOAD_REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Record the listener a reloaded core reports: only for the core the
+/// reload went to (`core_instance`, its start time then), and not over the
+/// record of a newer reload.
+pub fn record_reloaded_endpoint(
+    app: &AppHandle,
+    core_instance: Option<std::time::Instant>,
+    revision: u64,
+    endpoint: Option<crate::core_manager::core::ProxyEndpoint>,
+) {
+    let state = tauri::Manager::state::<MihomoState>(app);
+    let mut guard = crate::backend_event::lock_best_effort(&state.0);
+    if same_core_instance(core_instance, guard.started_at())
+        && ENDPOINT_REVISION.load(Ordering::SeqCst) <= revision
+    {
+        ENDPOINT_REVISION.store(revision, Ordering::SeqCst);
+        guard.set_last_proxy_endpoint(endpoint);
+    }
+}
+
 /// Whether the core running now is the one an update sent its reload to
 /// (`before`, its start time then): not when none ran then, and not once it
 /// stopped or another one started.

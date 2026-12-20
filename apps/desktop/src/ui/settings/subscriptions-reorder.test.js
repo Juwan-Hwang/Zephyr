@@ -31,7 +31,7 @@ vi.mock('../cache.js', () => ({
     getConfigsCached: vi.fn(async () => configs),
     invalidateSettingsCache: vi.fn(),
     invalidateConfigsCache: vi.fn(),
-    invalidateProxiesCache: vi.fn(),
+    invalidateProxiesCache: vi.fn(), invalidateCoreCaches: vi.fn(),
     invalidateConfigCache: vi.fn(),
 }));
 
@@ -73,6 +73,29 @@ describe('subscription card reorder', () => {
         // Already first: nothing moves.
         a.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true }));
         expect(names(list)).toEqual(['a.yaml', 'b.yaml', 'c.yaml']);
+        ctl.destroy();
+    });
+
+    it('a redraw that read the settings before a move was saved still shows the move', async () => {
+        const list = document.createElement('div');
+        document.body.appendChild(list);
+        const ctl = initSubscriptionSettings({ subAddBtn: null, updateAllSubBtn: null, configsList: list });
+        await ctl.renderConfigs(true);
+        // A redraw reads the old order, then waits on the profile list.
+        /** @type {(v: unknown) => void} */
+        let releaseList = () => {};
+        const answer = vi.mocked(invoke).getMockImplementation();
+        vi.mocked(invoke).mockImplementationOnce(async (cmd, args) => answer?.(cmd, args))
+            .mockImplementationOnce(() => new Promise((resolve) => { releaseList = () => resolve(configs); }));
+        const redraw = ctl.renderConfigs(true);
+        await vi.waitFor(() => expect(vi.mocked(invoke).mock.calls.at(-1)?.[0]).toBe(COMMANDS.LIST_CONFIGS));
+
+        const a = /** @type {HTMLElement} */ (list.querySelector('[data-config-name="a.yaml"]'));
+        a.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true }));
+        await vi.waitFor(() => expect(settings.config_order).toEqual(['b.yaml', 'a.yaml', 'c.yaml']));
+        releaseList(undefined);
+        await redraw;
+        expect(names(list)).toEqual(['b.yaml', 'a.yaml', 'c.yaml']);
         ctl.destroy();
     });
 });

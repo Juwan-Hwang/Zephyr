@@ -17,6 +17,7 @@ vi.mock('@zephyr/shared', () => ({
         RESTORE_SYS_PROXY: 'restore_sys_proxy',
         GET_SYS_PROXY: 'get_sys_proxy',
         ENABLE_SYSPROXY: 'enable_sysproxy',
+        DISABLE_SYSPROXY: 'disable_sysproxy',
         HAS_SYSPROXY_OWNERSHIP: 'has_sysproxy_ownership',
         IS_SYSPROXY_OWNED_ACTIVE: 'is_sysproxy_owned_active',
     },
@@ -27,7 +28,7 @@ const bypass = {
 };
 vi.mock('./sysproxy-bypass.js', () => bypass);
 
-const { restoreSysProxy, setSysProxyEnabled, reapplySysProxyBypass } = await import('./sysproxy.js');
+const { restoreSysProxy, setSysProxyEnabled, reapplySysProxyBypass, followCoreHttpListener } = await import('./sysproxy.js');
 
 const restoreCalls = () => api.invoke.mock.calls.filter(([cmd]) => cmd === 'restore_sys_proxy');
 
@@ -110,6 +111,39 @@ describe('system proxy bypass list', () => {
         });
         await expect(reapplySysProxyBypass()).resolves.toBe(false);
         expect(api.invoke).toHaveBeenCalledWith('is_sysproxy_owned_active');
+        expect(enableCalls()).toEqual([]);
+    });
+});
+
+describe('followCoreHttpListener', () => {
+    const enableCalls = () => api.invoke.mock.calls.filter(([cmd]) => cmd === 'enable_sysproxy');
+    const disableCalls = () => api.invoke.mock.calls.filter(([cmd]) => cmd === 'disable_sysproxy');
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        api.invoke.mockImplementation(async (cmd) => cmd === 'is_sysproxy_owned_active');
+    });
+
+    it('points its own proxy at the listener the core moved to', async () => {
+        api.getConfig.mockResolvedValue({ 'mixed-port': 7891 });
+        await expect(followCoreHttpListener()).resolves.toBe('followed');
+        expect(enableCalls()).toEqual([['enable_sysproxy', { server: '127.0.0.1:7891', bypass: 'localhost,10.0.0.0/8' }]]);
+        expect(disableCalls()).toEqual([]);
+    });
+
+    it('turns its own proxy off when the core has no HTTP listener left', async () => {
+        api.getConfig.mockResolvedValue({ 'socks-port': 7891 });
+        await expect(followCoreHttpListener()).resolves.toBe('disabled');
+        expect(disableCalls()).toHaveLength(1);
+        expect(enableCalls()).toEqual([]);
+        expect(store.set).toHaveBeenCalledWith('isSysProxyEnabled', false);
+    });
+
+    it("leaves another program's proxy alone", async () => {
+        api.invoke.mockImplementation(async () => false);
+        api.getConfig.mockResolvedValue({ 'socks-port': 7891 });
+        await expect(followCoreHttpListener()).resolves.toBe('unchanged');
+        expect(disableCalls()).toEqual([]);
         expect(enableCalls()).toEqual([]);
     });
 });

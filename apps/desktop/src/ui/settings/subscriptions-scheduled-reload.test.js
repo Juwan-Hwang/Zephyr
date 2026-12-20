@@ -1,0 +1,401 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+const settings = { last_config: 'a.yaml', config_order: ['a.yaml'], custom_args: [] };
+/** @type {{ name: string }[]} */
+const profiles = [];
+
+vi.mock('../../api.js', () => ({
+    invoke: vi.fn(async (cmd) => {
+        if (String(cmd).includes('settings')) return { ...settings };
+        if (String(cmd).includes('list_configs')) return [...profiles];
+        return null;
+    }),
+    getConfig: vi.fn(async () => ({ 'mixed-port': 7890 })),
+    restartCore: vi.fn(),
+    abortLatencyTests: vi.fn(),
+    clearProviderCache: vi.fn(),
+    closeAllConnections: vi.fn(),
+}));
+vi.mock('../prism.js', () => ({ rebuildWithOverrides: vi.fn() }));
+vi.mock('../lifecycle.js', () => ({
+    switchToConfig: vi.fn(),
+    postRestartRecovery: vi.fn(),
+    withPageBusy: (fn) => fn(),
+    restartedProfile: vi.fn(),
+    persistActiveConfig: vi.fn(async () => null),
+}));
+vi.mock('../tray.js', () => ({ updateTrayMenu: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('../notifications.js', () => ({ showNotification: vi.fn() }));
+vi.mock('../sysproxy.js', () => ({ followCoreHttpListener: vi.fn(async () => 'followed') }));
+
+import { invoke, getConfig, restartCore, closeAllConnections } from '../../api.js';
+import { followCoreHttpListener } from '../sysproxy.js';
+import { updateTrayMenu } from '../tray.js';
+import { rebuildWithOverrides } from '../prism.js';
+import { switchToConfig } from '../lifecycle.js';
+import { appStore } from '../state.js';
+import { showNotification } from '../notifications.js';
+import { beginProfileRename, followProfileName, noteProfileRenamed, noteRunningProfile } from '../active-profile.js';
+import { reloadScheduledProfile } from './subscriptions.js';
+
+describe('scheduled update of the running profile', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        // Answers a test queued and did not use go too.
+        vi.mocked(getConfig).mockReset().mockResolvedValue({ 'mixed-port': 7890 });
+        settings.last_config = 'a.yaml';
+        profiles.splice(0, profiles.length, { name: 'a.yaml' }, { name: 'b.yaml' });
+        // No running profile noted: the stored one is current.
+        noteRunningProfile('');
+        appStore.set('isNetworkUpdating', false);
+    });
+
+    it('reloads the running core in place, without a restart', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: true, status: { hot_reload_success: true } });
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(true);
+        expect(rebuildWithOverrides).toHaveBeenCalledTimes(1);
+        expect(restartCore).not.toHaveBeenCalled();
+        expect(switchToConfig).not.toHaveBeenCalled();
+        expect(closeAllConnections).not.toHaveBeenCalled();
+        expect(appStore.get('isNetworkUpdating')).toBe(false);
+    });
+
+    it('points the system proxy at a listener the update moved', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: true });
+        vi.mocked(getConfig).mockResolvedValueOnce({ 'mixed-port': 7890 }).mockResolvedValueOnce({ 'mixed-port': 7891 });
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(true);
+        expect(followCoreHttpListener).toHaveBeenCalledTimes(1);
+
+        // Same port: the system proxy is left as it is.
+        vi.mocked(followCoreHttpListener).mockClear();
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(true);
+        expect(followCoreHttpListener).not.toHaveBeenCalled();
+
+        // A refused reload moved nothing.
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: false });
+        vi.mocked(getConfig).mockResolvedValueOnce({ 'mixed-port': 7890 }).mockResolvedValueOnce({ 'mixed-port': 7891 });
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(false);
+        expect(followCoreHttpListener).not.toHaveBeenCalled();
+    });
+
+    it('turns off its system proxy when the update removed the HTTP listener', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: true });
+        vi.mocked(getConfig).mockResolvedValueOnce({ 'mixed-port': 7890 }).mockResolvedValueOnce({ 'socks-port': 7891 });
+        vi.mocked(followCoreHttpListener).mockResolvedValueOnce('disabled');
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(true);
+        expect(followCoreHttpListener).toHaveBeenCalledTimes(1);
+        expect(showNotification).toHaveBeenCalledWith(expect.any(String), 'warning');
+    });
+
+    it('follows the listener when the port before the reload could not be read', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: true });
+        vi.mocked(getConfig).mockRejectedValueOnce(new Error('core busy')).mockResolvedValueOnce({ 'mixed-port': 7891 });
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(true);
+        expect(followCoreHttpListener).toHaveBeenCalledTimes(1);
+
+        // Nor read after: nothing is known to follow.
+        vi.mocked(followCoreHttpListener).mockClear();
+        vi.mocked(getConfig).mockRejectedValueOnce(new Error('core busy')).mockRejectedValueOnce(new Error('core busy'));
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(true);
+        expect(followCoreHttpListener).not.toHaveBeenCalled();
+    });
+
+    it('does not rebuild when the window shut down while the port was read', async () => {
+        let open = true;
+        vi.mocked(getConfig).mockImplementationOnce(async () => {
+            open = false;
+            return { 'mixed-port': 7890 };
+        });
+        await expect(reloadScheduledProfile('a.yaml', null, () => open)).resolves.toBe(false);
+        expect(rebuildWithOverrides).not.toHaveBeenCalled();
+        expect(appStore.get('isNetworkUpdating')).toBe(false);
+    });
+
+    it('redraws the tray, which lists the reloaded nodes', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: true });
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(true);
+        await vi.waitFor(() => expect(updateTrayMenu).toHaveBeenCalledWith(true));
+    });
+
+    it('warns when the reload command failed without confirming the old content', async () => {
+        vi.mocked(rebuildWithOverrides).mockRejectedValue(new Error('IPC reply lost'));
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(false);
+        expect(showNotification).toHaveBeenCalledWith(expect.any(String), 'warning');
+        expect(appStore.get('isNetworkUpdating')).toBe(false);
+        vi.mocked(showNotification).mockClear();
+        vi.mocked(rebuildWithOverrides).mockRejectedValue(new Error('BASE_RUNTIME_CONFIRMED: rejected'));
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(false);
+        expect(showNotification).not.toHaveBeenCalled();
+    });
+
+    it('leaves the core alone when the window shut down while it waited', async () => {
+        appStore.set('isNetworkUpdating', true);
+        let open = true;
+        const reload = reloadScheduledProfile('a.yaml', null, () => open);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        open = false;
+        appStore.set('isNetworkUpdating', false);
+        await expect(reload).resolves.toBe(false);
+        expect(rebuildWithOverrides).not.toHaveBeenCalled();
+        expect(appStore.get('isNetworkUpdating')).toBe(false);
+    });
+
+    it('leaves the core alone when another profile is running', async () => {
+        settings.last_config = 'b.yaml';
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(false);
+        expect(rebuildWithOverrides).not.toHaveBeenCalled();
+        expect(appStore.get('isNetworkUpdating')).toBe(false);
+    });
+
+    it('does not hold the network lock for a profile no one runs', async () => {
+        settings.last_config = 'b.yaml';
+        const { noNetworkChangeSince } = await import('../network-change.js');
+        const canSend = noNetworkChangeSince();
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(false);
+        // A node switch queued meanwhile still goes out.
+        expect(canSend()).toBe(true);
+    });
+
+    it('waits for a network change in progress before reading which profile runs', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: true });
+        appStore.set('isNetworkUpdating', true);
+        const reload = reloadScheduledProfile('a.yaml');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(rebuildWithOverrides).not.toHaveBeenCalled();
+        // The switch in progress moved to another profile.
+        settings.last_config = 'b.yaml';
+        appStore.set('isNetworkUpdating', false);
+        await expect(reload).resolves.toBe(false);
+        expect(rebuildWithOverrides).not.toHaveBeenCalled();
+    });
+
+    it('still reloads the running profile when it was renamed while waiting', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: true });
+        appStore.set('isNetworkUpdating', true);
+        const reload = reloadScheduledProfile('a.yaml');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        // Edit renames it without the network lock: the saved content is now c.yaml.
+        settings.last_config = 'c.yaml';
+        noteProfileRenamed('a.yaml', 'c.yaml');
+        appStore.set('isNetworkUpdating', false);
+        await expect(reload).resolves.toBe(true);
+        expect(rebuildWithOverrides).toHaveBeenCalledTimes(1);
+    });
+
+    it('reloads a profile renamed after its notice arrived but before this call', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: true });
+        // The listener follows the name from the notice on.
+        const savedAs = followProfileName('a.yaml');
+        settings.last_config = 'c.yaml';
+        noteProfileRenamed('a.yaml', 'c.yaml');
+        await expect(reloadScheduledProfile('a.yaml', savedAs)).resolves.toBe(true);
+        expect(rebuildWithOverrides).toHaveBeenCalledTimes(1);
+    });
+
+    it('reloads when the settings name a rename not yet noted', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: true });
+        // The backend saved the rename; Edit notes it once its reply arrives.
+        const renameNoted = beginProfileRename();
+        settings.last_config = 'c.yaml';
+        const reload = reloadScheduledProfile('a.yaml');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        noteProfileRenamed('a.yaml', 'c.yaml');
+        renameNoted();
+        await expect(reload).resolves.toBe(true);
+        expect(rebuildWithOverrides).toHaveBeenCalledTimes(1);
+    });
+
+    it('reloads when the settings were read before a rename now noted', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: true });
+        const { invoke } = await import('../../api.js');
+        const read = vi.mocked(invoke).getMockImplementation();
+        // The first settings read answers with a.yaml, then the rename lands.
+        let renamed = false;
+        vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+            const answer = await read?.(cmd, args);
+            if (String(cmd).includes('settings') && !renamed) {
+                renamed = true;
+                settings.last_config = 'c.yaml';
+                noteProfileRenamed('a.yaml', 'c.yaml');
+            }
+            return answer;
+        });
+        try {
+            await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(true);
+            expect(rebuildWithOverrides).toHaveBeenCalledTimes(1);
+        } finally {
+            vi.mocked(invoke).mockImplementation(read ?? (async () => null));
+        }
+    });
+
+    it('reloads config.yaml in place when no profile was ever stored', async () => {
+        // @ts-ignore: the stored settings may lack last_config.
+        settings.last_config = null;
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: true });
+        try {
+            await expect(reloadScheduledProfile('config.yaml')).resolves.toBe(true);
+            expect(rebuildWithOverrides).toHaveBeenCalledTimes(1);
+            expect(restartCore).not.toHaveBeenCalled();
+        } finally {
+            settings.last_config = 'a.yaml';
+        }
+    });
+
+    it('gives up when another network operation never lets go', async () => {
+        vi.useFakeTimers();
+        try {
+            appStore.set('isNetworkUpdating', true);
+            const reload = reloadScheduledProfile('a.yaml');
+            await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+            await expect(reload).resolves.toBe(false);
+            expect(rebuildWithOverrides).not.toHaveBeenCalled();
+            // The lock still belongs to whoever holds it.
+            expect(appStore.get('isNetworkUpdating')).toBe(true);
+        } finally {
+            vi.useRealTimers();
+            appStore.set('isNetworkUpdating', false);
+        }
+    });
+
+    it('keeps the profile the core runs when the reload is refused', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: false });
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(false);
+        expect(restartCore).not.toHaveBeenCalled();
+        expect(appStore.get('isNetworkUpdating')).toBe(false);
+    });
+
+    it('warns when the new content runs without the DNS rewrite', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: false, core_reload_confirmed: true, runtime_restore_success: false });
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(true);
+        expect(showNotification).toHaveBeenCalledWith(expect.any(String), 'warning');
+        expect(restartCore).not.toHaveBeenCalled();
+    });
+
+    it('warns when the reload could not be confirmed', async () => {
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: false, hot_reload_uncertain: true });
+        await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(false);
+        expect(showNotification).toHaveBeenCalledWith(expect.any(String), 'warning');
+    });
+
+    it('loads the repaired profile when the core fell back to the minimal config', async () => {
+        noteRunningProfile(null);
+        try {
+            vi.mocked(restartCore).mockResolvedValue({ active_config: 'a.yaml' });
+            await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(true);
+            expect(rebuildWithOverrides).not.toHaveBeenCalled();
+            expect(restartCore).toHaveBeenCalledWith('a.yaml', []);
+            expect(appStore.get('isNetworkUpdating')).toBe(false);
+        } finally {
+            noteRunningProfile('');
+        }
+    });
+
+    it('points the system proxy at the repaired profile when it listens elsewhere', async () => {
+        noteRunningProfile(null);
+        try {
+            vi.mocked(getConfig).mockResolvedValueOnce({ 'mixed-port': 7890 }).mockResolvedValueOnce({ 'mixed-port': 7892 });
+            vi.mocked(restartCore).mockResolvedValue({ active_config: 'a.yaml' });
+            await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(true);
+            expect(followCoreHttpListener).toHaveBeenCalledTimes(1);
+        } finally {
+            noteRunningProfile('');
+        }
+    });
+
+    it('loads the stored profile on the minimal config when given none', async () => {
+        settings.last_config = 'b.yaml';
+        noteRunningProfile(null);
+        try {
+            vi.mocked(restartCore).mockResolvedValue({ active_config: 'b.yaml' });
+            await expect(reloadScheduledProfile(null)).resolves.toBe(true);
+            expect(rebuildWithOverrides).not.toHaveBeenCalled();
+            expect(restartCore).toHaveBeenCalledWith('b.yaml', []);
+        } finally {
+            noteRunningProfile('');
+        }
+    });
+
+    it('redraws the tray after loading the repaired profile over the minimal config', async () => {
+        noteRunningProfile(null);
+        try {
+            vi.mocked(restartCore).mockResolvedValue({ active_config: 'a.yaml' });
+            await expect(reloadScheduledProfile('a.yaml')).resolves.toBe(true);
+            await vi.waitFor(() => expect(updateTrayMenu).toHaveBeenCalledWith(true));
+        } finally {
+            noteRunningProfile('');
+        }
+    });
+
+    it('reads the stored profile again when a rename moved its file during the read', async () => {
+        // The first read names the file the rename already moved away.
+        settings.last_config = 'old.yaml';
+        profiles.splice(0, profiles.length, { name: 'a.yaml' }, { name: 'c.yaml' });
+        const answer = vi.mocked(invoke).getMockImplementation();
+        let renamed = false;
+        vi.mocked(invoke).mockImplementation(async (cmd, ...rest) => {
+            if (!renamed && String(cmd).includes('settings')) {
+                renamed = true;
+                const stale = { ...settings };
+                settings.last_config = 'c.yaml';
+                return stale;
+            }
+            return answer?.(cmd, ...rest);
+        });
+        noteRunningProfile(null);
+        try {
+            vi.mocked(restartCore).mockResolvedValue({ active_config: 'c.yaml' });
+            await expect(reloadScheduledProfile(null)).resolves.toBe(true);
+            expect(restartCore).toHaveBeenCalledWith('c.yaml', []);
+        } finally {
+            vi.mocked(invoke).mockImplementation(answer);
+            noteRunningProfile('');
+        }
+    });
+
+    it('loads the followed name when the minimal config and the settings were read before a rename', async () => {
+        // The first read (before the lock) sees a.yaml; the second answers
+        // with the pre-rename name while the rename lands, so the file is
+        // already c.yaml.
+        settings.last_config = 'a.yaml';
+        const answer = vi.mocked(invoke).getMockImplementation();
+        let reads = 0;
+        vi.mocked(invoke).mockImplementation(async (cmd, ...rest) => {
+            if (String(cmd).includes('settings') && ++reads === 2) {
+                const stale = { ...settings };
+                settings.last_config = 'c.yaml';
+                noteProfileRenamed('a.yaml', 'c.yaml');
+                return stale;
+            }
+            return answer?.(cmd, ...rest);
+        });
+        const savedAs = followProfileName('a.yaml');
+        noteRunningProfile(null);
+        try {
+            vi.mocked(restartCore).mockResolvedValue({ active_config: 'c.yaml' });
+            await expect(reloadScheduledProfile('a.yaml', savedAs)).resolves.toBe(true);
+            expect(restartCore).toHaveBeenCalledWith('c.yaml', []);
+        } finally {
+            vi.mocked(invoke).mockImplementation(answer);
+            noteRunningProfile('');
+        }
+    });
+
+    it('stays on the minimal config when the stored profile is gone', async () => {
+        settings.last_config = 'b.yaml';
+        profiles.splice(0, profiles.length, { name: 'a.yaml' });
+        noteRunningProfile(null);
+        try {
+            await expect(reloadScheduledProfile(null)).resolves.toBe(false);
+            expect(restartCore).not.toHaveBeenCalled();
+        } finally {
+            noteRunningProfile('');
+        }
+    });
+
+    it('reloads whichever profile is current when given none', async () => {
+        settings.last_config = 'b.yaml';
+        vi.mocked(rebuildWithOverrides).mockResolvedValue({ hot_reload_success: true });
+        await expect(reloadScheduledProfile(null)).resolves.toBe(true);
+        expect(rebuildWithOverrides).toHaveBeenCalledTimes(1);
+    });
+});
