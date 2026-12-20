@@ -1854,11 +1854,18 @@ function forgetSubscriptionData() {
 async function refreshSubscriptionData() {
     if (!isActive) return;
     const ask = ++subAsk;
+    // The card shows the profile still active: a failed re-read (a background
+    // refresh with no retry) keeps its last figures rather than hiding it.
+    // Until the settings are read, the card's profile counts as the active
+    // one: a switch clears it at once (CONFIG_UPDATED), so a failed read of
+    // the settings themselves keeps it too.
+    let sameProfile = Boolean(_subConfig);
     try {
         const settings = await getSettingsCached();
         // A newer refresh already ran: these settings may be the old profile's.
         if (ask !== subAsk) return;
         const currentConfig = currentProfile(settings);
+        sameProfile = Boolean(_subConfig) && _subConfig.name === currentConfig;
         // Another profile now: the old one's figures and Update Now go until
         // its own are read (a failed read must not leave them acting on it).
         if (_subConfig && _subConfig.name !== currentConfig) {
@@ -1873,7 +1880,7 @@ async function refreshSubscriptionData() {
         _subConfig = subscriptionConfigs.find((/** @type {any} */ c) => c.name === currentConfig) || null;
         renderSubscriptionCard();
     } catch (e) {
-        if (ask === subAsk) forgetSubscriptionData();
+        if (ask === subAsk && !sameProfile) forgetSubscriptionData();
         consoleLogger.warn('Failed to fetch subscription data', e);
     }
 }
@@ -2686,7 +2693,17 @@ function _buildConsoleHome(container) {
         lastTrafficTsMsTotal = null;
         lastTrafficTsMsSession = null;
     });
-    _cleanups.push(() => _coreRestartedUnsub());
+    _cleanups.push(
+        () => _coreRestartedUnsub(),
+        // ── Scheduled subscription update: the card's traffic and dates ──
+        // Only the active profile's card is shown, so another profile's update
+        // changes nothing here. A hidden console re-reads on its next visit.
+        Bus.on(Events.SUBSCRIPTION_UPDATED, (/** @type {{ name?: string | null } | undefined} */ data) => {
+            if (!isActive) return;
+            if (data?.name && _subConfig && data.name !== _subConfig.name) return;
+            void refreshSubscriptionData();
+        }),
+    );
     _cleanups.push(Bus.on(Events.DIAGNOSTICS_INVALIDATED, (/** @type {any} */ data) => {
         const selectionsPreserved = data?.selectionsPreserved === true && data?.rulesChanged === false;
         if (!selectionsPreserved) invalidatePickerOpening();
