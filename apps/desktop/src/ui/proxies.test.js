@@ -70,7 +70,7 @@ vi.mock('./cache.js', () => ({
     getConfigCached: vi.fn(),
     getProxiesCached: vi.fn(),
     getSettingsCached: vi.fn(),
-    invalidateProxiesCache: vi.fn(),
+    invalidateProxiesCache: vi.fn(), invalidateCoreCaches: vi.fn(), invalidateConfigCache: vi.fn(), invalidateConfigCacheOnly: vi.fn(),
     proxiesCacheRevision: vi.fn(() => 0),
 }));
 vi.mock('./state.js', () => {
@@ -98,7 +98,7 @@ vi.mock('./speed-test.js', () => ({
 }));
 vi.mock('./events.js', () => ({
     Bus: { on: vi.fn(), off: vi.fn(), emit: vi.fn(), offAll: vi.fn() },
-    Events: {},
+    Events: { DIAGNOSTICS_INVALIDATED: 'diagnostics-invalidated' },
 }));
 vi.mock('./proxy-memory.js', () => ({
     saveProxySelection: vi.fn(),
@@ -127,12 +127,16 @@ vi.mock('./known-selection.js', () => {
 // Import after mocks are set up
 import { switchProxy, invoke, getProxies, getConfig, proxySwitchedSince, providerGeneration, coreReplacements } from '../api.js';
 import { proxyLogger } from '../utils/logger.js';
-import { getConfigCached, getProxiesCached, getSettingsCached, invalidateProxiesCache } from './cache.js';
+import { getConfigCached, getProxiesCached, getSettingsCached, invalidateConfigCacheOnly, invalidateCoreCaches, invalidateProxiesCache } from './cache.js';
+import { Bus } from './events.js';
 import { fetchProxyGroups } from './proxy-groups.js';
 import { saveProxySelection } from './proxy-memory.js';
 import { appStore } from './state.js';
 import { knownSelectionRevision } from './known-selection.js';
 import { startProviderPoll, stopProviderPoll, handleFailoverAction, syncCoreConfig, renderProxies, updateSysProxyUI, initProxyControls } from './proxies.js';
+
+// Registered when the module loads, before any test clears the mocks.
+const onDiagnosticsInvalidated = vi.mocked(Bus.on).mock.calls.find(([name]) => name === 'diagnostics-invalidated')?.[1];
 
 describe('proxy configuration readiness', () => {
     it('retries configuration-pending proxies even when the config request fails first', async () => {
@@ -1304,5 +1308,18 @@ describe('failover switch', () => {
             expect.any(Error),
         );
         expect(saveProxySelection).not.toHaveBeenCalled();
+    });
+});
+
+describe('diagnostics invalidation', () => {
+    it('drops the core\'s proxies and /configs but keeps settings and the profile list', () => {
+        vi.mocked(invalidateCoreCaches).mockClear();
+        vi.mocked(invalidateConfigCacheOnly).mockClear();
+        vi.mocked(invalidateProxiesCache).mockClear();
+        expect(onDiagnosticsInvalidated).toBeTypeOf('function');
+        onDiagnosticsInvalidated?.();
+        expect(invalidateProxiesCache).toHaveBeenCalled();
+        expect(invalidateConfigCacheOnly).toHaveBeenCalled();
+        expect(invalidateCoreCaches).not.toHaveBeenCalled();
     });
 });
