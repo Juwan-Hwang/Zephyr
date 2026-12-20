@@ -56,6 +56,7 @@ import {
 import { initChart, updateTrafficData, cleanupChart } from './modules/traffic-chart.js';
 import { initConnectionsPage, destroyConnectionsPage } from './modules/connections.js';
 import { initBackendEventListeners, cleanupBackendEventListeners } from './modules/backend-events.js';
+import { startSubscriptionEventListener, cleanupSubscriptionEventListener, subscriptionCoreReady } from './modules/subscription-events.js';
 import {
   waitForStartupRebuild,
   shouldSkipStartupRebuild,
@@ -283,8 +284,18 @@ async function retryStartWithoutTun(settings, startArgs, startErr) {
 let lastCoreStartError = '';
 let startupRebuildPending = false;
 let startupRebuildUnconfirmed = false;
+/** The startup rebuild, settled once it has ended (it never rejects). */
+let startupRebuild = Promise.resolve();
 /** True when this frontend instance reattached to an already-running core (e.g. lightweight-mode reopen or WebView2 crash recovery). */
 let windowReattached = false;
+
+/**
+ * The follow of the system proxy across a reload run on reopen.
+ * @returns {Promise<((unconfirmed?: boolean) => Promise<void>) | null>}
+ */
+function loadListenerFollow() {
+  return import('./ui/settings/subscriptions.js').then((m) => m.trackHttpListener()).catch(() => null);
+}
 
 /**
  * Run the combined Prism + overrides startup rebuild (bounded by the UI wait
@@ -296,9 +307,17 @@ async function runStartupPrismRebuild(coreResult) {
   startupRebuildUnconfirmed = false;
   if (shouldSkipStartupRebuild(coreResult)) {
     apiLogger.info('[Zephyr] core and Prism rules already active — skipping redundant startup rebuild');
+    // Nothing to rebuild, but a follow the closed window still had pending
+    // (and its later tries) went with it: the system proxy may name an
+    // older listener than the one the core kept.
+    if (windowReattached) void loadListenerFollow().then((follow) => follow?.());
     return;
   }
 
+  // Reattached to a running core (a lightweight-mode reopen): this rebuild
+  // may apply a scheduled update the closed window never heard of, moving
+  // the HTTP listener a system proxy Zephyr turned on still names.
+  const followListener = windowReattached ? await loadListenerFollow() : null;
   const tPrism = performance.now();
   startupRebuildPending = true;
   const rebuilding = prism.rebuildWithOverrides().then((applyResult) => {
@@ -312,6 +331,10 @@ async function runStartupPrismRebuild(coreResult) {
     startupRebuildPending = false;
   });
 
+  startupRebuild = rebuilding;
+  // Not awaited: following the listener must not hold up the UI wait.
+  // A rebuild whose outcome is unknown may still land and move the listener.
+  if (followListener) void rebuilding.then(() => followListener(startupRebuildUnconfirmed));
   if (!await waitForStartupRebuild(rebuilding)) {
     startupRebuildUnconfirmed = startupRebuildPending;
     apiLogger.warn('[Zephyr] startup rebuild is still pending; controls will initialize with runtime recovery unconfirmed');
@@ -629,6 +652,15 @@ async function initApp() {
   // Unlock check: the Home node card's row, the Proxies actions and its page.
   initUnlockEntries();
 
+  // A scheduled save can land while the core starts, after the start read
+  // the profile: listen before the start so it is not missed. Its reload
+  // waits until the core can be reached.
+  // Bounded like the backend listeners above: only the first attempt is
+  // awaited, at most 3 s. A failed or late one keeps registering in the
+  // background and reconciles the saves it may have missed once it lands.
+  await startSubscriptionEventListener();
+  registerCleanup(cleanupSubscriptionEventListener);
+
   // 5. Start core and configure endpoints
   // A failed start shows an error card with Retry instead of a native alert;
   // startup continues from here once a retry succeeds.
@@ -650,6 +682,11 @@ async function initApp() {
   // Its handlers register synchronously, before the queued startup read can
   // continue. A late confirmed rebuild emits the normal recovery event.
   if (startupRebuildUnconfirmed) Bus.emit(Events.CONFIG_UPDATED, { reloaded: false, restoreRuntime: true });
+  // A startup rebuild the start stopped waiting for still owns the core: a
+  // reload now would run a second one beside it. Opened only after the DNS
+  // handlers attached and the startup replay ran, so a confirmed scheduled
+  // reload is not followed by the older unconfirmed replay.
+  void startupRebuild.finally(subscriptionCoreReady);
   initModeSelector();
   initTunToggle();
   initProxyControls();
