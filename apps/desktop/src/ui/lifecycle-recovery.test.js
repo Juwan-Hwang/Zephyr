@@ -8,7 +8,7 @@ const proxies = { startSmartAutoTest: vi.fn(), stopSmartAutoTest: vi.fn(), syncC
 vi.mock('../api.js', () => ({ abortLatencyTests: vi.fn(), closeAllConnections: vi.fn(), restartCore: vi.fn(), invoke: vi.fn(), proxySwitchMark: vi.fn(() => 0), settleProxySwitches: vi.fn(async () => true), coreReplacements: vi.fn(() => 0), proxySwitchedSince: vi.fn(() => false) }));
 vi.mock('@zephyr/shared', () => ({ COMMANDS: { GET_CORE_INSTANCE_REVISION: 'get_core_instance_revision', RUNTIME_DNS_READY: 'runtime_dns_ready', SPEED_TEST_READY_GENERATION: 'speed_test_ready_generation' } }));
 vi.mock('./state.js', () => ({ appStore: { getState: vi.fn(() => ({})), setState: vi.fn() } }));
-vi.mock('./cache.js', () => ({ invalidateSettingsCache: vi.fn(), invalidateProxiesCache: vi.fn(), invalidateConfigCache: vi.fn() }));
+vi.mock('./cache.js', () => ({ invalidateSettingsCache: vi.fn(), invalidateProxiesCache: vi.fn(), invalidateCoreCaches: vi.fn(), invalidateConfigCache: vi.fn() }));
 vi.mock('./run-config-cache.js', () => ({ invalidateRunConfigCache: vi.fn() }));
 vi.mock('../utils/logger.js', () => ({ apiLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 vi.mock('./notifications.js', () => ({ showNotification: vi.fn() }));

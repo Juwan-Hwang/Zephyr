@@ -19,7 +19,7 @@ import { SVG_ICONS, svgElement } from './icons.js';
 import { setup3DEffect } from './3d-effect.js';
 import { createRovingTabindex, setItemTabStop } from '../utils/roving-tabindex.js';
 import { COMMANDS } from '@zephyr/shared';
-import { getConfigCached, getProxiesCached, getSettingsCached, invalidateProxiesCache, proxiesCacheRevision } from './cache.js';
+import { getConfigCached, getProxiesCached, getSettingsCached, invalidateConfigCache, invalidateCoreCaches, invalidateProxiesCache, proxiesCacheRevision } from './cache.js';
 import { appStore } from './state.js';
 import { smartScore, smartNextInterval, smartRank, smartConfig, failoverReport } from './prism.js';
 import { fetchProxyGroups as fetchProxyGroupsShared, isWritableGroupType, isGroup as hasGroupMembers, isNonProxyExit, isRealOutboundNode, providerMembersPending, providerPageState } from './proxy-groups.js';
@@ -4706,7 +4706,7 @@ Bus.on(Events.CORE_RESTARTED, () => {
     clearSpeedTestCandidates();
     _renderGeneration += 1;
     invalidateRunConfigCache();
-    invalidateProxiesCache();
+    invalidateCoreCaches();
     // Do NOT reset uiGroupName here — restoreProxySelection depends on it
     // to restore the correct group after core restart. The resolver will
     // re-validate uiGroupName against the new proxyMap on next render.
@@ -4718,7 +4718,10 @@ Bus.on(Events.DIAGNOSTICS_INVALIDATED, () => {
     clearSpeedTestCandidates();
     _renderGeneration += 1;
     invalidateRunConfigCache();
+    // A reload changes the core's proxies and /configs, not the stored
+    // settings or profile list: those reads stay cached.
     invalidateProxiesCache();
+    invalidateConfigCache();
     void refreshProxies();
 });
 
