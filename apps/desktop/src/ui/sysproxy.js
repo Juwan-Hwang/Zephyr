@@ -218,6 +218,30 @@ export function reapplySysProxyBypass() {
     });
 }
 
+/**
+ * The running core's HTTP listener moved or went away (a profile reloaded in
+ * place changed its own ports): point a system proxy Zephyr turned on at the
+ * new listener, or, when the core has none left, turn it off rather than
+ * leave every other application on a port nothing answers. A proxy another
+ * program set stays as is. Serialized with every other transition.
+ * @returns {Promise<'followed' | 'disabled' | 'unchanged'>}
+ * @throws {unknown} the backend error of the change
+ */
+export function followCoreHttpListener() {
+    return _enqueueSysProxy(async () => {
+        const ownedActive = await invoke(COMMANDS.IS_SYSPROXY_OWNED_ACTIVE);
+        if (!ownedActive) return 'unchanged';
+        /** @type {Record<string, any>} */
+        const currentConfig = await getConfig();
+        if (currentConfig?.['mixed-port'] || currentConfig?.port) {
+            await _doSetSysProxyEnabled(true, { strictBypass: true });
+            return 'followed';
+        }
+        await _doSetSysProxyEnabled(false);
+        return 'disabled';
+    });
+}
+
 export async function initProxyToggle() {
     const toggle = /** @type {HTMLInputElement|null} */ (document.getElementById('sys-proxy-toggle'));
     const statusText = document.getElementById('proxy-status-text');
