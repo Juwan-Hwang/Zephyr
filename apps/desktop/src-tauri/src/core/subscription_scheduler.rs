@@ -25,6 +25,55 @@ use crate::{emit_error, emit_info, emit_warn};
 /// trades a bounded number of skipped passes for updates that always resume.
 const MAX_RESTORE_DEFERRED_PASSES: usize = 3;
 
+/// Event sent to the main window after the scheduler saves a subscription,
+/// with a [`SubscriptionUpdated`] payload.
+///
+/// A manual update re-reads the profile list once its own call returns; a
+/// scheduled one has no caller waiting on it. Without this event every view of
+/// the profile (its traffic used, expiry, last and next update) keeps the
+/// figures read before the update until something else redraws it, and a
+/// running profile whose nodes changed keeps running the old ones.
+///
+/// Mirrored by `SUBSCRIPTION_UPDATED_EVENT` in `src/modules/subscription-events.js`.
+pub const SUBSCRIPTION_UPDATED_EVENT: &str = "subscription-updated";
+
+/// Payload of [`SUBSCRIPTION_UPDATED_EVENT`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionUpdated {
+    /// The saved profile's file name.
+    pub name: String,
+    /// Whether the profile itself changed, not only its usage figures: only
+    /// then does a core running it need the new content.
+    pub profile_changed: bool,
+}
+
+/// The profile as YAML, with comments and layout set aside: a provider that
+/// stamps a fresh comment on every download has not changed the profile.
+/// `None` when the file cannot be read or parsed.
+fn read_profile_yaml(path: &std::path::Path) -> Option<serde_yaml::Value> {
+    let content = super::crypto::read_profile_file(path).ok()?;
+    serde_yaml::from_str(&content).ok()
+}
+
+/// [`read_profile_yaml`] off the async workers: reading, decrypting and
+/// parsing a large profile is blocking work.
+async fn read_profile_yaml_blocking(path: std::path::PathBuf) -> Option<serde_yaml::Value> {
+    tokio::task::spawn_blocking(move || read_profile_yaml(&path))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Whether a download changed the profile. One that cannot be read on either
+/// side counts as changed: the reload that follows reports what is wrong.
+fn profile_changed(before: Option<&serde_yaml::Value>, after: Option<&serde_yaml::Value>) -> bool {
+    match (before, after) {
+        (Some(old), Some(new)) => old != new,
+        _ => true,
+    }
+}
+
 /// Scheduler state shared between the task and external control.
 pub struct SchedulerState {
     /// Whether the scheduler is running.
@@ -464,13 +513,21 @@ async fn check_and_update_subscriptions(
             break;
         }
 
+        let before = read_profile_yaml_blocking(paths.profiles_dir.join(&name)).await;
+
         // The download owns its deadline and refuses a late save. Once the
         // transaction is admitted, observe its commit/rollback before proceeding.
         let result = download_sub_inner(app, url, name.clone(), per_sub_ua, true).await;
 
         match result {
-            Ok(_) => {
+            Ok(saved) => {
                 emit_info!(Subscription, SUB_UPDATE_SUCCESS, "Updated {name}");
+                let after = read_profile_yaml_blocking(paths.profiles_dir.join(&saved.name)).await;
+                let payload = SubscriptionUpdated {
+                    profile_changed: profile_changed(before.as_ref(), after.as_ref()),
+                    name: saved.name,
+                };
+                crate::backend_event::emit_to_main(app, SUBSCRIPTION_UPDATED_EVENT, payload);
                 updated += 1;
             }
             Err(e) if e == super::subscription::SUBSCRIPTION_SAVE_TIMEOUT => {
@@ -524,6 +581,40 @@ pub async fn trigger_auto_update(
 mod tests {
     use super::super::crypto::{ConfigMetadata, ProfilesMetadata};
     use super::collect_due_subscription_updates;
+    use super::{profile_changed, read_profile_yaml, SubscriptionUpdated};
+
+    #[test]
+    fn a_restamped_comment_is_not_a_profile_change() {
+        let dir = temp_profiles_dir("profile_changed");
+        let path = dir.join("a.yaml");
+        std::fs::write(&path, "# updated 10:00\nproxies:\n  - name: JP\n").unwrap();
+        let before = read_profile_yaml(&path);
+        std::fs::write(&path, "# updated 11:00\nproxies:\n    - name: JP\n").unwrap();
+        let same = read_profile_yaml(&path);
+        std::fs::write(&path, "proxies:\n  - name: US\n").unwrap();
+        let other = read_profile_yaml(&path);
+
+        assert!(before.is_some());
+        assert!(!profile_changed(before.as_ref(), same.as_ref()));
+        assert!(profile_changed(before.as_ref(), other.as_ref()));
+        // Unreadable on either side: the reload that follows reports it.
+        assert!(profile_changed(None, other.as_ref()));
+        assert!(profile_changed(before.as_ref(), None));
+        assert!(read_profile_yaml(&dir.join("missing.yaml")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_event_payload_uses_the_frontends_field_names() {
+        let payload = SubscriptionUpdated {
+            name: "a.yaml".to_owned(),
+            profile_changed: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap(),
+            serde_json::json!({ "name": "a.yaml", "profileChanged": true })
+        );
+    }
 
     fn meta_entry(
         url: Option<&str>,

@@ -112,16 +112,30 @@ export function toggleSysProxy() {
 
 /**
  * @param {boolean} enabled
- * @param {{ strictBypass?: boolean }} [options]
+ * @param {{ strictBypass?: boolean, noPortResult?: boolean }} [options]
+ *   noPortResult: when the core has no HTTP listener, return false instead
+ *   of throwing (the caller turns the proxy off itself)
+ * @returns {Promise<boolean>} false only when enabling found no HTTP listener
+ *   and noPortResult was set
  */
-async function _doSetSysProxyEnabled(enabled, { strictBypass = false } = {}) {
+async function _doSetSysProxyEnabled(enabled, { strictBypass = false, noPortResult = false } = {}) {
     if (enabled) {
         // Resolve the bypass list before reading the port so no await sits
         // between reading the active HTTP port and sending ENABLE_SYSPROXY.
         // Re-applying a saved bypass list requires a strict read so an
         // unreadable settings file never silently overwrites the OS with
         // built-in defaults; ordinary enabling keeps the null fallback.
-        const bypass = strictBypass ? await strictBypassString() : await currentBypassString();
+        // With noPortResult an unreadable list only stops the enable: a core
+        // with no HTTP listener left still has the proxy turned off.
+        let bypass = null;
+        /** @type {unknown} */
+        let bypassError = null;
+        try {
+            bypass = strictBypass ? await strictBypassString() : await currentBypassString();
+        } catch (err) {
+            if (!noPortResult) throw err;
+            bypassError = err;
+        }
         /** @type {Record<string, any>} */
         const currentConfig = await getConfig();
         // Only `mixed-port` / `port`: the system HTTP and HTTPS settings need an
@@ -131,12 +145,14 @@ async function _doSetSysProxyEnabled(enabled, { strictBypass = false } = {}) {
         // tray's System Proxy action applies.
         const currentPort = currentConfig?.['mixed-port'] || currentConfig?.port;
         if (!currentPort) {
+            if (noPortResult) return false;
             const t = /** @type {Record<string, string>} */ (/** @type {any} */ (translations)[currentLang]);
             throw new Error(
                 t.sysProxyNoHttpPortError ||
                     'System proxy not enabled: the core exposes no HTTP proxy port. Enable a mixed or HTTP port in the profile.'
             );
         }
+        if (bypassError) throw bypassError;
         await invoke(COMMANDS.ENABLE_SYSPROXY, {
             server: `127.0.0.1:${currentPort}`,
             bypass,
@@ -149,6 +165,7 @@ async function _doSetSysProxyEnabled(enabled, { strictBypass = false } = {}) {
     // Await UI refresh inside the serialized chain so a stale GET_SYS_PROXY
     // response from an earlier transition cannot overwrite a newer state.
     await updateSysProxyUI();
+    return true;
 }
 
 /**
@@ -215,6 +232,28 @@ export function reapplySysProxyBypass() {
         if (!ownedActive) return false;
         await _doSetSysProxyEnabled(true, { strictBypass: true });
         return true;
+    });
+}
+
+/**
+ * The running core's HTTP listener moved or went away (a profile reloaded in
+ * place changed its own ports): point a system proxy Zephyr turned on at the
+ * new listener, or, when the core has none left, turn it off rather than
+ * leave every other application on a port nothing answers. A proxy another
+ * program set stays as is. Serialized with every other transition.
+ * @returns {Promise<'followed' | 'disabled' | 'unchanged'>}
+ * @throws {unknown} the backend error of the change
+ */
+export function followCoreHttpListener() {
+    return _enqueueSysProxy(async () => {
+        const ownedActive = await invoke(COMMANDS.IS_SYSPROXY_OWNED_ACTIVE);
+        if (!ownedActive) return 'unchanged';
+        // The port is read once, right before the change: a listener that
+        // goes away between two reads would otherwise make the enable throw
+        // and leave the proxy on the dead port.
+        if (await _doSetSysProxyEnabled(true, { strictBypass: true, noPortResult: true })) return 'followed';
+        await _doSetSysProxyEnabled(false);
+        return 'disabled';
     });
 }
 
