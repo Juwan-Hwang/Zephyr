@@ -650,9 +650,10 @@ pub fn merge_patch_into_profile(profile_content: &str, patch: &YamlValue) -> Opt
 /// TUN up again.
 pub const CONFIG_RELOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Numbers each config update before it writes the run config (under the
-/// start lock, so in the order the core gets their reloads): a late answer
-/// to an older reload does not replace the listener a newer one recorded.
+/// Numbers each reload as it writes the run config (under `RUN_CONFIG_LOCK`,
+/// config updates and Prism rebuilds alike, so in the order the file the
+/// core loads was written): a late answer to an older reload does not
+/// replace the listener a newer one recorded.
 static RELOAD_REVISION: AtomicU64 = AtomicU64::new(0);
 /// The reload whose listener was recorded last: an older one's late answer
 /// does not replace it.
@@ -763,6 +764,34 @@ pub fn profile_or_checked(now: Option<String>, at_check: Option<String>) -> Opti
     now.or(at_check)
 }
 
+/// Numbers a reload, taken under `RUN_CONFIG_LOCK` by [`update_config`] and
+/// by a Prism rebuild alike, so the numbers follow the order the run config
+/// is written: the reload of the last written file keeps its listener
+/// recorded.
+#[must_use]
+pub fn next_reload_revision() -> u64 {
+    RELOAD_REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Record the listener a reloaded core reports: only for the core the
+/// reload went to (`core_instance`, its start time then), and not over the
+/// record of a newer reload.
+pub fn record_reloaded_endpoint(
+    app: &AppHandle,
+    core_instance: Option<std::time::Instant>,
+    revision: u64,
+    endpoint: Option<crate::core_manager::core::ProxyEndpoint>,
+) {
+    let state = tauri::Manager::state::<MihomoState>(app);
+    let mut guard = crate::backend_event::lock_best_effort(&state.0);
+    if same_core_instance(core_instance, guard.started_at())
+        && ENDPOINT_REVISION.load(Ordering::SeqCst) <= revision
+    {
+        ENDPOINT_REVISION.store(revision, Ordering::SeqCst);
+        guard.set_last_proxy_endpoint(endpoint);
+    }
+}
+
 /// Whether the core running now is the one an update sent its reload to
 /// (`before`, its start time then): not when none ran then, and not once it
 /// stopped or another one started.
@@ -852,10 +881,6 @@ pub async fn update_config(
         return Err(PROFILE_CHANGED_MEANWHILE.to_owned());
     }
 
-    // Numbered before the run config is written, in the order the core gets
-    // the reloads.
-    let reload_revision = RELOAD_REVISION.fetch_add(1, Ordering::SeqCst) + 1;
-
     // Steps 1-5 run under the run-config lock, which the Prism writers and
     // rebuilds hold through their own read-modify-write of the run config:
     // none can read the run config or the profile between this write and
@@ -870,6 +895,11 @@ pub async fn update_config(
     let profile_at_check = recorded_profile.clone();
     let saved = tokio::task::spawn_blocking(move || {
         let _run_config = lock_run_config_within(RUN_CONFIG_WAIT)?;
+        // Numbered under the run-config lock, as a Prism reload numbers its
+        // own: the revisions follow the order the run config is written, so
+        // the reload of the last written file keeps its listener recorded
+        // (a Prism rebuild this waited behind gets the lower number).
+        let reload_revision = next_reload_revision();
         // A whole-list rules save checks its baseline before either file is
         // written. Keep this exact transform guard through the profile write,
         // so app-owned subscription updates and editors cannot replace the
@@ -988,11 +1018,18 @@ pub async fn update_config(
                 profile_guard,
             )?,
         };
-        Ok::<_, String>((current_yaml, profile_save, port, secret, config_guard))
+        Ok::<_, String>((
+            current_yaml,
+            profile_save,
+            port,
+            secret,
+            config_guard,
+            reload_revision,
+        ))
     })
     .await
     .map_err(|e| format!("Config update task failed: {e}"))??;
-    let (saved_yaml, profile_save, port, secret, config_guard) = saved;
+    let (saved_yaml, profile_save, port, secret, config_guard, reload_revision) = saved;
     let Some(current_yaml) = saved_yaml else {
         drop(config_guard);
         drop(start_guard);
