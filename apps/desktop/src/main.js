@@ -56,6 +56,7 @@ import {
 import { initChart, updateTrafficData, cleanupChart } from './modules/traffic-chart.js';
 import { initConnectionsPage, destroyConnectionsPage } from './modules/connections.js';
 import { initBackendEventListeners, cleanupBackendEventListeners } from './modules/backend-events.js';
+import { initSubscriptionEventListener, cleanupSubscriptionEventListener, subscriptionCoreReady, reconcileLateSubscriptionListener } from './modules/subscription-events.js';
 import {
   waitForStartupRebuild,
   shouldSkipStartupRebuild,
@@ -283,6 +284,8 @@ async function retryStartWithoutTun(settings, startArgs, startErr) {
 let lastCoreStartError = '';
 let startupRebuildPending = false;
 let startupRebuildUnconfirmed = false;
+/** The startup rebuild, settled once it has ended (it never rejects). */
+let startupRebuild = Promise.resolve();
 /** True when this frontend instance reattached to an already-running core (e.g. lightweight-mode reopen or WebView2 crash recovery). */
 let windowReattached = false;
 
@@ -312,6 +315,7 @@ async function runStartupPrismRebuild(coreResult) {
     startupRebuildPending = false;
   });
 
+  startupRebuild = rebuilding;
   if (!await waitForStartupRebuild(rebuilding)) {
     startupRebuildUnconfirmed = startupRebuildPending;
     apiLogger.warn('[Zephyr] startup rebuild is still pending; controls will initialize with runtime recovery unconfirmed');
@@ -629,6 +633,24 @@ async function initApp() {
   // Unlock check: the Home node card's row, the Proxies actions and its page.
   initUnlockEntries();
 
+  // A scheduled save can land while the core starts, after the start read
+  // the profile: listen before the start so it is not missed. Its reload
+  // waits until the core can be reached.
+  // Bounded like the backend listeners above: a stalled registration must not hold the start.
+  const subscriptionListening = initSubscriptionEventListener().then(() => true, (err) => {
+    apiLogger.warn('[Zephyr] subscription listener init failed', err);
+    return false;
+  });
+  const listenedInTime = await Promise.race([
+    subscriptionListening,
+    new Promise((resolve) => { setTimeout(() => resolve(null), 3000); }),
+  ]);
+  // Registered after the start stopped waiting: a save meanwhile told no one.
+  if (listenedInTime === null) {
+    void subscriptionListening.then((listening) => { if (listening) reconcileLateSubscriptionListener(); });
+  }
+  registerCleanup(cleanupSubscriptionEventListener);
+
   // 5. Start core and configure endpoints
   // A failed start shows an error card with Retry instead of a native alert;
   // startup continues from here once a retry succeeds.
@@ -636,6 +658,9 @@ async function initApp() {
     await showCoreStartError(lastCoreStartError);
   }
   hideCoreStartError();
+  // A startup rebuild the start stopped waiting for still owns the core: a
+  // reload now would run a second one beside it.
+  void startupRebuild.finally(subscriptionCoreReady);
 
   // 6. Initialize all UI modules
   const tUI = performance.now();

@@ -61,6 +61,7 @@ export function initHomeProfile({ switchTo = switchProfile, hostId = 'home-profi
     let menu = null;
     let active = '';
     let profileListKey = '';
+    let profileUsageKey = '';
     /** @type {string[]} */
     let configOrder = [];
     let disposed = false;
@@ -73,6 +74,8 @@ export function initHomeProfile({ switchTo = switchProfile, hostId = 'home-profi
     let refreshChanged = Promise.resolve();
     /** @type {() => void} */
     let wakeRefresh = () => {};
+    /** A scheduled update changed usage while the menu was open: re-read once it closes. */
+    let usageChangedWhileOpen = false;
 
     function refresh() {
         const seq = ++refreshSeq;
@@ -90,18 +93,25 @@ export function initHomeProfile({ switchTo = switchProfile, hostId = 'home-profi
             const before = active;
             const savedOrder = /** @type {any} */ (settings)?.config_order;
             configOrder = Array.isArray(savedOrder) ? savedOrder : [];
-            const nextListKey = JSON.stringify([configOrder, list.map((/** @type {any} */ c) => [c?.name, c?.sub_info])]);
+            // The choices the menu offers, apart from the usage figures beside them.
+            const nextListKey = JSON.stringify([configOrder, list.map((/** @type {any} */ c) => c?.name)]);
+            const nextUsageKey = JSON.stringify(list.map((/** @type {any} */ c) => c?.sub_info ?? null));
             active = currentProfile(settings, list.find((/** @type {any} */ c) => c?.is_active)?.name || '');
             if (!pendingSwitches) label.textContent = profileLabel(active) || t('homeProfile');
             const hidingFocus = list.length === 0 && host.contains(document.activeElement);
             // Switched elsewhere (the tray) while open: its check mark is stale.
             if (menu && (active !== before || nextListKey !== profileListKey)) close(!hidingFocus && menu.contains(document.activeElement));
+            // Only figures changed (a scheduled update, also through the
+            // reload that follows it): the menu under the user's hand stays,
+            // and is re-read once it closes.
+            else if (menu && nextUsageKey !== profileUsageKey) usageChangedWhileOpen = true;
             host.classList.toggle('hidden', list.length === 0);
             if (hidingFocus) {
                 const fallback = document.getElementById(fallbackFocusId);
                 if (fallback && !fallback.closest('.hidden, [hidden]')) fallback.focus({ preventScroll: true });
             }
             profileListKey = nextListKey;
+            profileUsageKey = nextUsageKey;
             return list;
         } catch (e) {
             if (!disposed && seq === refreshSeq) {
@@ -123,6 +133,11 @@ export function initHomeProfile({ switchTo = switchProfile, hostId = 'home-profi
         document.removeEventListener('keydown', onKey, true);
         document.removeEventListener('focusin', onFocus, true);
         if (refocus) btn.focus();
+        if (usageChangedWhileOpen) {
+            usageChangedWhileOpen = false;
+            // Teardown closes the menu too: nothing is left to refresh then.
+            if (!disposed) void refresh();
+        }
     }
 
     /** @param {MouseEvent} e */
@@ -296,6 +311,14 @@ export function initHomeProfile({ switchTo = switchProfile, hostId = 'home-profi
     btn.addEventListener('click', onBtn);
     const offConfig = Bus.on(Events.CONFIG_UPDATED, () => { invalidateConfigsCache(); void refresh(); });
     const offRestart = Bus.on(Events.CORE_RESTARTED, () => { void refresh(); });
+    // A scheduled update changed a profile's usage shown in the menu. Only
+    // figures changed, so an open menu stays under the user's hand: a refresh
+    // would close it, and it is re-read once it closes.
+    const offSubscription = Bus.on(Events.SUBSCRIPTION_UPDATED, () => {
+        invalidateConfigsCache();
+        if (menu) usageChangedWhileOpen = true;
+        else void refresh();
+    });
     void refresh();
 
     return () => {
@@ -305,5 +328,6 @@ export function initHomeProfile({ switchTo = switchProfile, hostId = 'home-profi
         btn.removeEventListener('click', onBtn);
         if (typeof offConfig === 'function') offConfig();
         if (typeof offRestart === 'function') offRestart();
+        if (typeof offSubscription === 'function') offSubscription();
     };
 }
