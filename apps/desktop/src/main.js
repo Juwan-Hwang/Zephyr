@@ -56,6 +56,7 @@ import {
 import { initChart, updateTrafficData, cleanupChart } from './modules/traffic-chart.js';
 import { initConnectionsPage, destroyConnectionsPage } from './modules/connections.js';
 import { initBackendEventListeners, cleanupBackendEventListeners } from './modules/backend-events.js';
+import { initSubscriptionEventListener, cleanupSubscriptionEventListener, subscriptionCoreReady } from './modules/subscription-events.js';
 import {
   waitForStartupRebuild,
   shouldSkipStartupRebuild,
@@ -629,6 +630,16 @@ async function initApp() {
   // Unlock check: the Home node card's row, the Proxies actions and its page.
   initUnlockEntries();
 
+  // A scheduled save can land while the core starts, after the start read
+  // the profile: listen before the start so it is not missed. Its reload
+  // waits until the core can be reached.
+  // Bounded like the backend listeners above: a stalled registration must not hold the start.
+  await Promise.race([
+    initSubscriptionEventListener().catch((err) => apiLogger.warn('[Zephyr] subscription listener init failed', err)),
+    new Promise((resolve) => { setTimeout(resolve, 3000); }),
+  ]);
+  registerCleanup(cleanupSubscriptionEventListener);
+
   // 5. Start core and configure endpoints
   // A failed start shows an error card with Retry instead of a native alert;
   // startup continues from here once a retry succeeds.
@@ -636,6 +647,7 @@ async function initApp() {
     await showCoreStartError(lastCoreStartError);
   }
   hideCoreStartError();
+  subscriptionCoreReady();
 
   // 6. Initialize all UI modules
   const tUI = performance.now();

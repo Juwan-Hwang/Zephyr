@@ -279,6 +279,66 @@ describe('home profile menu', () => {
         stop();
     });
 
+    it('keeps an open menu through a scheduled usage update and re-reads once it closes', async () => {
+        const stop = initHomeProfile();
+        await flush();
+        const btn = /** @type {HTMLButtonElement} */ (document.getElementById('home-profile-btn'));
+        btn.click();
+        await flush();
+        const menu = document.querySelector('[role="menu"]');
+        expect(menu).not.toBeNull();
+        const reads = vi.mocked(getConfigsCached).mock.calls.length;
+        Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'config.yaml' });
+        await flush();
+        // Only figures changed: the menu under the user's hand stays.
+        expect(document.querySelector('[role="menu"]')).toBe(menu);
+        expect(vi.mocked(getConfigsCached).mock.calls.length).toBe(reads);
+
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await flush();
+        expect(document.querySelector('[role="menu"]')).toBeNull();
+        expect(vi.mocked(getConfigsCached).mock.calls.length).toBe(reads + 1);
+        stop();
+    });
+
+    it('keeps an open menu when the reload after a scheduled update changes only usage', async () => {
+        const stop = initHomeProfile();
+        await flush();
+        const btn = /** @type {HTMLButtonElement} */ (document.getElementById('home-profile-btn'));
+        btn.click();
+        await flush();
+        const menu = document.querySelector('[role="menu"]');
+        expect(menu).not.toBeNull();
+        const used = `upload=0; download=${6 * 1073741824}; total=${50 * 1073741824}`;
+        vi.mocked(getConfigsCached).mockImplementation(async () => [
+            { name: 'config.yaml', is_active: true, sub_info: used },
+            { name: 'work.yml' },
+        ]);
+        Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'config.yaml' });
+        Bus.emit(Events.CONFIG_UPDATED, { reloaded: true });
+        await flush();
+        expect(document.querySelector('[role="menu"]')).toBe(menu);
+
+        const reads = vi.mocked(getConfigsCached).mock.calls.length;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await flush();
+        expect(vi.mocked(getConfigsCached).mock.calls.length).toBe(reads + 1);
+        btn.click();
+        await flush();
+        expect(document.querySelector('.home-profile-usage')?.textContent).toBe('6 GB / 50 GB');
+        stop();
+    });
+
+    it('re-reads at once on a scheduled usage update while the menu is closed', async () => {
+        const stop = initHomeProfile();
+        await flush();
+        const reads = vi.mocked(getConfigsCached).mock.calls.length;
+        Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'config.yaml' });
+        await flush();
+        expect(vi.mocked(getConfigsCached).mock.calls.length).toBe(reads + 1);
+        stop();
+    });
+
     it('does not open a pending menu after its page is hidden', async () => {
         document.body.innerHTML = '<section data-page="home"><div id="home-profile"></div></section>';
         const stop = initHomeProfile();

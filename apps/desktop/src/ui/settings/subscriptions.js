@@ -164,6 +164,35 @@ async function restartUpdatedProfile(names) {
 
 
 /**
+ * Put a profile the scheduler re-downloaded with new nodes or rules into the
+ * core running it, unnoticed: the core reloads it in place (the same rebuild
+ * a rule change uses), so open connections and the listeners stay up and the
+ * selected nodes are kept. A restart would drop every connection. Held under
+ * isNetworkUpdating like any other change to the running core; whether the
+ * profile is still the running one is read once that is held.
+ * @param {string} name the profile file the scheduler saved
+ * @returns {Promise<boolean>} whether the running core took the new content
+ */
+export async function reloadScheduledProfile(name) {
+    while (!(await acquireNetworkLock())) { /* keep waiting */ }
+    try {
+        /** @type {any} */
+        const settings = await invoke(COMMANDS.GET_SETTINGS);
+        if (!sameProfileFile(currentProfile(settings, 'config.yaml'), name)) return false;
+        /** @type {any} */
+        const result = await prism.rebuildWithOverrides();
+        if (result?.skipped) return false;
+        const reloaded = (result?.status?.hot_reload_success ?? result?.hot_reload_success) === true;
+        // Nothing to tell the user: the core keeps the profile it ran, and
+        // the next start or manual update loads the new one.
+        if (!reloaded) rulesLogger.warn('[subscriptions] The running core did not take the scheduled update:', result);
+        return reloaded;
+    } finally {
+        appStore.set('isNetworkUpdating', false);
+    }
+}
+
+/**
  * A config file name without its .yaml / .yml extension.
  * @param {string} name
  * @returns {string}
@@ -1657,6 +1686,23 @@ export function initSubscriptionSettings({
 
     /** @type {Promise<void>} Order saves run one after another (Alt+arrow repeats). */
     let _orderSaveQueue = Promise.resolve();
+    /**
+     * A card is held for a drag. A redraw now would replace the card the drag
+     * moves and later drop it beside its own replacement, so redraws wait
+     * (`_renderAfterDrag`: null, or whether the waiting one reads afresh).
+     */
+    let _dragging = false;
+    /** @type {boolean | null} */
+    let _renderAfterDrag = null;
+
+    function endCardDrag() {
+        _dragging = false;
+        const forceFresh = _renderAfterDrag;
+        _renderAfterDrag = null;
+        // A drop animation can finish after the page was torn down.
+        if (forceFresh !== null && !disposed) void renderConfigs(forceFresh);
+    }
+
     /** Revision of the newest queued order: only its failure resets the list. */
     let _orderSaveRev = 0;
     /** @type {string[]|null} The newest order still waiting to be saved: list refreshes show it. */
@@ -1736,6 +1782,42 @@ export function initSubscriptionSettings({
     }
 
     /**
+     * The card and the control on it that has focus, if focus is in the list.
+     * @returns {{ name: string, control: string | null } | null} `control` is
+     *   the focused button's `data-card-action`, or null for the card itself.
+     *   Not its position: a redraw can add or drop the Update button.
+     */
+    function focusedCardControl() {
+        // A keyboard menu still loading follows its anchor across the redraw
+        // itself (it opens on, and returns focus to, the replacement card).
+        if (disposePendingMenu) return null;
+        const active = document.activeElement;
+        if (!configsList || !(active instanceof HTMLElement) || !configsList.contains(active)) return null;
+        const card = /** @type {HTMLElement | null} */ (active.closest('[data-config-name]'));
+        const name = card?.dataset.configName;
+        if (!card || name === undefined) return null;
+        return { name, control: active === card ? null : (active.dataset.cardAction ?? null) };
+    }
+
+    /**
+     * Put focus back on the redrawn card's same control, unless focus has
+     * since gone somewhere else than the page itself. A control the redrawn
+     * card no longer has, or can no longer take (Delete on the profile now in
+     * use), leaves focus on the card.
+     * @param {{ name: string, control: string | null } | null} focused
+     */
+    function restoreCardControlFocus(focused) {
+        if (!focused || !configsList) return;
+        if (document.activeElement && document.activeElement !== document.body) return;
+        const card = /** @type {HTMLElement | null} */ (configsList.querySelector(`[data-config-name="${CSS.escape(focused.name)}"]`));
+        if (!card) return;
+        /** @type {HTMLButtonElement | null} */
+        const control = focused.control === null ? null
+            : card.querySelector(`button[data-card-action="${CSS.escape(focused.control)}"]`);
+        (control && !control.disabled ? control : card).focus({ preventScroll: true });
+    }
+
+    /**
      * Render the subscription list. Callers fire this and forget it, so it
      * never rejects: any load or render failure is logged here.
      * @param {boolean} [forceFresh]
@@ -1748,7 +1830,7 @@ export function initSubscriptionSettings({
     }
 
     async function renderConfigsUnguarded(/** @type {boolean} */ forceFresh) {
-        if (!configsList) return;
+        if (!configsList || disposed) return;
 
         const rev = ++_renderRev;
 
@@ -1763,6 +1845,10 @@ export function initSubscriptionSettings({
 
         // A newer render or destroy() has superseded this call — bail out.
         if (rev !== _renderRev) return;
+        if (_dragging) {
+            _renderAfterDrag = Boolean(_renderAfterDrag) || forceFresh;
+            return;
+        }
         renderedConfigs = configs;
         if (pendingMenuProfile !== null && !configs.some((config) => config.name === pendingMenuProfile)) {
             subscriptionMenuRequest++;
@@ -1791,6 +1877,11 @@ export function initSubscriptionSettings({
             return idxA - idxB;
         });
 
+        // Redraws also come from the background (a scheduled update): keep a
+        // keyboard user's place on the card or button they were on.
+        const focusedBefore = focusedCardControl();
+        // An Add still downloading keeps its placeholder below the cards.
+        const pendingAdds = [...configsList.querySelectorAll(':scope > .sub-card-pending')];
         configsList.replaceChildren();
 
         // Mouse-based drag reorder (HTML5 DnD unreliable in Tauri WebView)
@@ -1807,8 +1898,12 @@ export function initSubscriptionSettings({
                 if (!e.target.closest('.sub-drag-handle')) return;
                 const card = /** @type {HTMLElement} */ (e.target.closest('[data-config-name]'));
                 if (!card || e.button !== 0) return;
+                // A drop still settling owns the list: a second drag now would
+                // be redrawn away under the hand and dropped as a duplicate.
+                if (_dragging) return;
                 e.preventDefault();
                 dragState = { el: card, name: card.dataset.configName, startY: e.clientY, moved: false };
+                _dragging = true;
             });
 
             // iOS-style live reorder: cards slide to make room
@@ -1897,6 +1992,7 @@ export function initSubscriptionSettings({
                     // Just a click, restore and exit
                     el.style.opacity = '';
                     el.style.pointerEvents = '';
+                    endCardDrag();
                     return;
                 }
 
@@ -1944,8 +2040,11 @@ export function initSubscriptionSettings({
                             el.style.pointerEvents = '';
                             clone.remove();
 
-                            // 5. Save order (with error handling)
-                            await saveOrderFromDom();
+                            // 5. Save order (with error handling). The order is
+                            // taken now, so a waiting redraw already shows it.
+                            const saved = saveOrderFromDom();
+                            endCardDrag();
+                            await saved;
                         };
                     } else {
                         // No valid target - snap back
@@ -1967,8 +2066,11 @@ export function initSubscriptionSettings({
                                 c.style.transform = '';
                                 c.style.transition = '';
                             });
+                            endCardDrag();
                         };
                     }
+                } else {
+                    endCardDrag();
                 }
             }, true);
         }
@@ -2025,6 +2127,7 @@ export function initSubscriptionSettings({
             const editBtn = document.createElement('button');
             editBtn.type = 'button';
             editBtn.className = 'sub-action-btn';
+            editBtn.dataset.cardAction = 'edit';
             // eslint-disable-next-line no-unsanitized/property -- static SVG constant
             editBtn.innerHTML = EDIT_ICON; // nosemgrep: js-innerhtml-assignment — static markup
             editBtn.title = t.editSubscription || 'Edit';
@@ -2040,6 +2143,7 @@ export function initSubscriptionSettings({
             const delBtn = document.createElement('button');
             delBtn.type = 'button';
             delBtn.className = 'sub-action-btn is-danger';
+            delBtn.dataset.cardAction = 'delete';
             // eslint-disable-next-line no-unsanitized/property -- static SVG constant
             delBtn.innerHTML = SVG_ICONS.trash; // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
             delBtn.title = isCurrent ? (t.cannotDeleteActive || 'Cannot delete the active configuration') : t.delete;
@@ -2099,6 +2203,7 @@ export function initSubscriptionSettings({
                 const updateBtn = document.createElement('button');
                 updateBtn.type = 'button';
                 updateBtn.className = 'sub-action-btn';
+                updateBtn.dataset.cardAction = 'update';
                 // eslint-disable-next-line no-unsanitized/property -- static SVG constant
                 updateBtn.innerHTML = SVG_ICONS.refresh; // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
                 updateBtn.title = t.update;
@@ -2318,6 +2423,8 @@ export function initSubscriptionSettings({
 
             configsList.appendChild(item);
         });
+        configsList.append(...pendingAdds);
+        restoreCardControlFocus(focusedBefore);
 
         // Sync tray menu after rendering configs
         try {
@@ -2329,18 +2436,40 @@ export function initSubscriptionSettings({
     // Initial render
     void renderConfigs();
 
+    // A change the list must show: redraw now when it is in view. A hidden
+    // list skips the redraw and is redrawn when its page is shown again; the
+    // in-flight render is dropped either way, since it may have read the
+    // state from before the change.
+    let _staleWhileHidden = false;
+    const listInView = () => Boolean(configsList && !configsList.closest('.hidden'));
+    /** @param {boolean} forceFresh */
+    function redrawForChange(forceFresh) {
+        if (listInView()) {
+            void renderConfigs(forceFresh);
+            return;
+        }
+        _renderRev++;
+        _staleWhileHidden = true;
+    }
+    // Pages are shown and hidden by their `hidden` class.
+    const listPage = configsList?.closest('[data-page]') ?? configsList?.parentElement ?? null;
+    const _pageShownObserver = listPage ? new MutationObserver(() => {
+        if (!_staleWhileHidden || !listInView()) return;
+        _staleWhileHidden = false;
+        void renderConfigs(true);
+    }) : null;
+    if (listPage) _pageShownObserver?.observe(listPage, { attributes: true, attributeFilter: ['class'] });
+
+    // A scheduled update changed a card's traffic, expiry and update times.
+    const _subscriptionUpdatedUnsub = Bus.on(Events.SUBSCRIPTION_UPDATED, () => {
+        redrawForChange(true);
+    });
+
     // Auto-refresh when config changes (e.g. subscription switch from console).
-    // Skip the expensive re-render when the settings list is not visible,
-    // but still invalidate caches so data is fresh when the user returns.
     const _configUpdatedUnsub = Bus.on(Events.CONFIG_UPDATED, () => {
         invalidateSettingsCache();
         invalidateConfigsCache();
-        const isVisible = configsList && !configsList.closest('.hidden');
-        if (!isVisible) {
-            _renderRev++; // Invalidate any in-flight render even when hidden.
-            return;
-        }
-        void renderConfigs();
+        redrawForChange(false);
     });
 
     // Set module-level reference for use by showEditPanel
@@ -2351,11 +2480,14 @@ export function initSubscriptionSettings({
         destroy: () => {
             disposed = true;
             _renderRev++; // Invalidate any in-flight render.
+            _renderAfterDrag = null;
             subscriptionMenuRequest++;
             disposePendingMenu?.();
             mountedMenu?.remove();
             cleanupMountedMenu();
             _configUpdatedUnsub();
+            _subscriptionUpdatedUnsub();
+            _pageShownObserver?.disconnect();
         },
     };
 }
