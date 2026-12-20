@@ -16,6 +16,13 @@ let lastRunning = null;
 let runningSwitches = 0;
 /** The core runs the built-in minimal config: no profile to save choices under. */
 let minimal = false;
+/** Renames under way: saved by the backend, maybe not yet noted here. */
+let renamesPending = 0;
+/** @type {Array<() => void>} */
+let renamesSettledWaiters = [];
+/** Renames so far, oldest first, with when each was noted, so a name held across a wait can follow them. */
+/** @type {Array<[string, string, number]>} */
+const renames = [];
 
 /**
  * Record the outcome of saving `name` as the active profile.
@@ -69,6 +76,70 @@ export function runningProfileSwitches() {
 export function noteProfileRenamed(oldName, newName) {
     if (unsaved && unsaved === oldName && newName) unsaved = newName;
     if (lastRunning && lastRunning === oldName && newName) lastRunning = newName;
+    if (oldName && newName && oldName !== newName) renames.push([oldName, newName, Date.now()]);
+}
+
+/**
+ * A rename is about to be saved: until the returned function is called
+ * (after noteProfileRenamed, or when it failed), the stored settings may
+ * already name the new file while followers still give the old name.
+ * @returns {() => void} call once the rename is noted or failed
+ */
+export function beginProfileRename() {
+    renamesPending++;
+    let done = false;
+    return () => {
+        if (done) return;
+        done = true;
+        renamesPending--;
+        if (renamesPending > 0) return;
+        const waiters = renamesSettledWaiters;
+        renamesSettledWaiters = [];
+        for (const resolve of waiters) resolve();
+    };
+}
+
+/**
+ * Resolves once no rename is between its save and its note here.
+ * @returns {Promise<void>}
+ */
+export function profileRenamesSettled() {
+    if (renamesPending === 0) return Promise.resolve();
+    return new Promise((resolve) => { renamesSettledWaiters.push(resolve); });
+}
+
+/**
+ * Follow a profile name through the renames made from now on: whoever holds
+ * the name across a wait asks for its current one afterwards.
+ * @param {string} name
+ * @param {number} [recentMs] also follow renames noted up to this long
+ *   before the call: a name that was in flight to here (a backend notice)
+ *   may already have been renamed when it arrives
+ * @returns {() => string} the name now, after any rename since this call
+ */
+export function followProfileName(name, recentMs = 0) {
+    let from = renames.length;
+    if (recentMs > 0) {
+        const since = Date.now() - recentMs;
+        while (from > 0 && renames[from - 1][2] >= since) from--;
+    }
+    return () => {
+        let now = name;
+        for (let i = from; i < renames.length; i++) {
+            if (renames[i][0] === now) now = renames[i][1];
+        }
+        return now;
+    };
+}
+
+/**
+ * Whether the core runs the built-in minimal config (the profile failed to
+ * load). Unlike an empty activeProfile(), a missing stored last_config does
+ * not count: the core then runs config.yaml.
+ * @returns {boolean}
+ */
+export function isMinimalConfigRunning() {
+    return minimal;
 }
 
 /**

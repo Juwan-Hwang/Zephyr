@@ -10,11 +10,12 @@
 
 import {
     invoke,
+    getConfig,
     restartCore,
     abortLatencyTests,
 } from '../../api.js';
 import { switchToConfig, postRestartRecovery, restartedProfile, persistActiveConfig } from '../lifecycle.js';
-import { currentProfile, noteProfileRenamed } from '../active-profile.js';
+import { beginProfileRename, currentProfile, followProfileName, isMinimalConfigRunning, noteProfileRenamed, profileRenamesSettled } from '../active-profile.js';
 import { noteKnownSelection, renameKnownSelection } from '../known-selection.js';
 import { COMMANDS } from '@zephyr/shared';
 import { translations, t as tr, getDirection } from '../../i18n.js';
@@ -30,7 +31,7 @@ import { generateDomId } from '../../utils/dom-id.js';
 import { SVG_ICONS, svgElement } from '../icons.js';
 import { pasteWithFeedback, renderPasteButtonHtml } from '../../utils/clipboard.js';
 import { initCustomDropdown } from '../dropdown.js';
-import { createFocusTrap } from '../../utils/focus-trap.js';
+import { createFocusTrap, focusRespectingModality } from '../../utils/focus-trap.js';
 import { showLinkDialog } from '../link-dialog.js';
 import { validateHttpUrl } from '../../utils/url-validate.js';
 import * as prism from '../prism.js';
@@ -43,15 +44,63 @@ import { queueRuleWrite } from '../rule-library/write-queue.js';
 
 /** Longest wait for another network operation before giving up on activating a new profile. */
 const NETWORK_IDLE_TIMEOUT_MS = 15000;
+/** Lock waits a scheduled reload makes (each NETWORK_IDLE_TIMEOUT_MS) before giving up. */
+const SCHEDULED_RELOAD_LOCK_ATTEMPTS = 8;
+/** How recent a rename a redraw follows to put focus back on the renamed card. */
+const RENAME_FOCUS_FOLLOW_MS = 10000;
+/** Reads a scheduled reload retries when they fail (settings, the core's port). */
+const SCHEDULED_READ_ATTEMPTS = 3;
+const SCHEDULED_READ_RETRY_MS = 300;
+/**
+ * A reload whose new HTTP listener could not be read, or whose system proxy
+ * could not be pointed at it: the next reload follows it even when its own
+ * port did not move.
+ */
+let httpFollowPending = false;
+/**
+ * Waits before following again a listener that could not be read or followed:
+ * the next reload may be hours away (an unchanged download reloads nothing),
+ * so a few later tries run on their own. Bounded, and any follow cancels them.
+ */
+const HTTP_FOLLOW_RETRY_DELAYS_MS = [5000, 15000, 45000];
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let httpFollowRetryTimer;
+/** Whether the pending later try watches a reload whose outcome is unknown. */
+let httpFollowRetryUnconfirmed = false;
+
+/**
+ * Try the follow again later, unless every retry is spent.
+ * @param {number} retry how many later tries already ran
+ * @param {number | null} before the listener before the reload
+ * @param {boolean} unconfirmed the reload may still land and move the listener
+ */
+function scheduleHttpFollowRetry(retry, before, unconfirmed) {
+    const delay = HTTP_FOLLOW_RETRY_DELAYS_MS[retry];
+    if (delay === undefined) return;
+    // Two follows that overlap (a later try and a reload) each end here: the
+    // earlier timer is replaced, not orphaned where nothing can cancel it,
+    // and its watch on an unconfirmed reload carries over.
+    const watching = unconfirmed || (httpFollowRetryTimer !== undefined && httpFollowRetryUnconfirmed);
+    clearTimeout(httpFollowRetryTimer);
+    httpFollowRetryUnconfirmed = watching;
+    httpFollowRetryTimer = setTimeout(() => {
+        httpFollowRetryTimer = undefined;
+        httpFollowRetryUnconfirmed = false;
+        // A pending follow follows whatever the port; an unconfirmed reload
+        // is looked at again in case it moved the listener since.
+        if (httpFollowPending || watching) void followHttpPort(before, retry + 1, watching);
+    }, delay);
+}
 
 /**
  * Wait until no other subscription/network operation holds isNetworkUpdating,
  * then take it in the same step so nothing can claim it in between.
+ * @param {number} [timeoutMs] how long to wait for it
  * @returns {Promise<boolean>} true when this caller now owns the lock; false
  *   when it is still held by someone else after the timeout
  */
-async function acquireNetworkLock() {
-    const until = Date.now() + NETWORK_IDLE_TIMEOUT_MS;
+async function acquireNetworkLock(timeoutMs = NETWORK_IDLE_TIMEOUT_MS) {
+    const until = Date.now() + timeoutMs;
     for (;;) {
         if (!appStore.get('isNetworkUpdating')) {
             appStore.set('isNetworkUpdating', true);
@@ -125,7 +174,7 @@ export async function keepFallbackProfile(coreResult, requested) {
     }
     // The tray marks the running profile: a restart in the background ends
     // after the page last refreshed it.
-    import('../tray.js').then(m => m.updateTrayMenu(true)).catch((/** @type {unknown} */ e) => rulesLogger.warn('[subscriptions] Tray refresh failed:', e));
+    refreshTrayMenu();
     return true;
 }
 
@@ -149,19 +198,514 @@ async function restartUpdatedProfile(names) {
         const current = currentProfile(settings, 'config.yaml');
         const name = updated.find((n) => sameProfileFile(current, n));
         if (!name) return false;
-        abortLatencyTests();
-        const coreResult = await restartCore(name, settings?.custom_args || []);
-        await keepFallbackProfile(coreResult, name);
-        const recovery = await postRestartRecovery(restartedProfile(coreResult, name));
-        if (recovery?.failed) {
-            showNotification(tr('restartRecoveryWarn') || 'The core restarted, but some proxy choices, patches or overrides couldn’t be restored.', 'warning');
-        }
+        await restartOnProfile(name, settings);
         return true;
     } finally {
         appStore.set('isNetworkUpdating', false);
     }
 }
 
+/**
+ * Restart the core on `name` and run recovery; the caller holds
+ * isNetworkUpdating.
+ * @param {string} name
+ * @param {any} settings the stored settings
+ * @returns {Promise<any>} what restartCore returned
+ */
+async function restartOnProfile(name, settings) {
+    abortLatencyTests();
+    const coreResult = await restartCore(name, settings?.custom_args || []);
+    await keepFallbackProfile(coreResult, name);
+    const recovery = await postRestartRecovery(restartedProfile(coreResult, name));
+    if (recovery?.failed) {
+        showNotification(tr('restartRecoveryWarn') || 'The core restarted, but some proxy choices, patches or overrides couldn’t be restored.', 'warning');
+    }
+    return coreResult;
+}
+
+
+/**
+ * Whether the settings, read without the lock while no network change is
+ * under way, name another profile than the saved one as running. Unread, or
+ * a change started meanwhile: false, and the caller takes the lock and reads
+ * again there.
+ * @param {string | null} name the saved profile, null for whichever is current
+ * @param {(() => string) | null} savedAs the saved profile's name now
+ * @returns {Promise<boolean>}
+ */
+async function runsOtherUnlocked(name, savedAs) {
+    if (name === null || appStore.get('isNetworkUpdating')) return false;
+    try {
+        const { settings, names } = await readSettingsWithName(savedAs);
+        return !appStore.get('isNetworkUpdating') && !names.some((n) => sameProfileFile(currentProfile(settings, 'config.yaml'), n));
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Whether the saved profile is the one the settings name as running.
+ * Unread settings count as running: at worst the profile running now is
+ * rebuilt from its own stored file, while skipping would lose the update.
+ * @param {string | null} name the saved profile, null for whichever is current
+ * @param {(() => string) | null} savedAs the saved profile's name now
+ * @returns {Promise<boolean>}
+ */
+async function savedProfileRuns(name, savedAs) {
+    if (name === null) return true;
+    try {
+        const { settings, names } = await readSettingsWithName(savedAs);
+        return names.some((n) => sameProfileFile(currentProfile(settings, 'config.yaml'), n));
+    } catch {
+        return true;
+    }
+}
+
+/**
+ * Put a profile the scheduler re-downloaded with new nodes or rules into the
+ * core running it, unnoticed: the core reloads it in place (the same rebuild
+ * a rule change uses), so open connections and the listeners stay up and the
+ * selected nodes are kept. A restart would drop every connection. Held under
+ * isNetworkUpdating like any other change to the running core; whether the
+ * profile is still the running one is read once that is held.
+ * @param {string | null} name the profile file the scheduler saved; null
+ *   for whichever one is current (a save whose notice may have been missed)
+ * @param {(() => string) | null} [followed] the saved profile's name now,
+ *   followed since its notice arrived; without it, renames are followed
+ *   from this call on
+ * @param {() => boolean} [stillWanted] false once the window is shutting
+ *   down: a reload that waited for the lock then leaves the core alone
+ * @returns {Promise<boolean>} whether the running core took the new content
+ */
+export async function reloadScheduledProfile(name, followed = null, stillWanted = () => true) {
+    // A rename while this waits (Edit saves one without the lock) moves the
+    // saved content to the new name, which is still the running profile.
+    const savedAs = name === null ? null : followed ?? followProfileName(name);
+    // A profile no one runs needs no lock: taking it would still count as a
+    // network change and refuse a node switch queued meanwhile. Only when no
+    // change is under way, since a switch running now may be loading it; one
+    // starting after this read loads the file already saved.
+    if (await runsOtherUnlocked(name, savedAs)) return false;
+    // Another network operation may hold the lock for a while (an update of
+    // every subscription); wait for it, but not forever: a reload that never
+    // gets it gives up, and the next start or manual update loads the profile.
+    const runsSaved = () => savedProfileRuns(name, savedAs);
+    let acquired = false;
+    for (let i = 0; i < SCHEDULED_RELOAD_LOCK_ATTEMPTS && !acquired; i++) {
+        acquired = await acquireNetworkLock();
+    }
+    if (!acquired) {
+        rulesLogger.warn('[subscriptions] Another network operation kept the core busy; the scheduled update was not loaded:', name);
+        // A later identical download reloads nothing: say a restart loads it,
+        // as a refused reload does. The lock stays with whoever holds it.
+        if (stillWanted() && (await runsSaved())) {
+            showNotification(tr('requireRestart') || 'Changes saved, restart core to take full effect', 'warning');
+        }
+        return false;
+    }
+    // Released while a refused rebuild waits (see rebuildWhenAdmitted).
+    const lock = { held: true };
+    try {
+        if (!stillWanted()) return false;
+        /** @type {{ settings: any, names: Array<string> }} */
+        let read;
+        try {
+            read = await readSettingsWithName(savedAs);
+        } catch (err) {
+            // The notice is spent and a later identical download reloads
+            // nothing: say a restart loads it rather than only logging.
+            rulesLogger.warn('[subscriptions] Reading the settings failed; the scheduled update was not loaded:', err);
+            if (stillWanted()) showNotification(tr('requireRestart') || 'Changes saved, restart core to take full effect', 'warning');
+            return false;
+        }
+        const { settings, names } = read;
+        const current = currentProfile(settings, 'config.yaml');
+        if (name !== null && !names.some((n) => sameProfileFile(current, n))) return false;
+        if (!stillWanted()) return false;
+        if (isMinimalConfigRunning()) {
+            // A rename between the settings read and its note leaves them
+            // naming the file it moved: ask for the followed name, which the
+            // file already has, or the restart loads a file that is gone.
+            const followedNow = name === null ? null : savedAs?.();
+            const target = followedNow && !sameProfileFile(current, followedNow) ? followedNow : current;
+            return await restartScheduledFromMinimal(name, target, settings, stillWanted, savedAs);
+        }
+        // Still the running profile after a wait without the lock: a switch
+        // made meanwhile loaded another one, and a manual update or a failed
+        // start this one (or the minimal config) already.
+        // Unread settings: try the rebuild, which reads the stored profile itself.
+        const stillCurrent = async () => !isMinimalConfigRunning() && (await runsSaved());
+        return await rebuildScheduledProfile(stillWanted, stillCurrent, lock);
+    } finally {
+        if (lock.held) appStore.set('isNetworkUpdating', false);
+    }
+}
+
+/**
+ * Read the stored settings together with the names the saved profile had
+ * while they were read. Edit saves a rename without the lock, and the
+ * backend can answer the read with the new name before the rename is noted
+ * here (or with the old one after it is): a rename between its save and its
+ * note is waited for on both sides, so the settings match one of the names.
+ * @param {(() => string) | null} savedAs
+ * @returns {Promise<{ settings: any, names: Array<string> }>}
+ */
+async function readSettingsWithName(savedAs) {
+    await profileRenamesSettled();
+    const nameBefore = savedAs?.();
+    const settings = await readSettingsRetrying();
+    await profileRenamesSettled();
+    const nameAfter = savedAs?.();
+    const names = [nameBefore, nameAfter].filter((n) => typeof n === 'string');
+    return { settings, names };
+}
+
+/**
+ * The stored settings, read again a few times when the read fails: the
+ * scheduler sends one notice per save, so a passing IPC failure would
+ * otherwise leave the running core on the old content.
+ * @returns {Promise<any>}
+ */
+async function readSettingsRetrying() {
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return await invoke(COMMANDS.GET_SETTINGS);
+        } catch (err) {
+            if (attempt >= SCHEDULED_READ_ATTEMPTS) throw err;
+            await new Promise((resolve) => setTimeout(resolve, SCHEDULED_READ_RETRY_MS));
+        }
+    }
+}
+
+/**
+ * The core runs the minimal config because the profile failed to load: a
+ * rebuild would only rebuild the minimal config. Load the profile as a
+ * manual update does; nothing runs on the minimal config to keep. The caller
+ * holds isNetworkUpdating.
+ * @param {string | null} name the saved profile, null for whichever is stored
+ * @param {string} target the profile to load: the stored current one, or the
+ *   followed name when a rename landed while the settings were read
+ * @param {any} settings
+ * @param {() => boolean} stillWanted
+ * @param {(() => string) | null} savedAs the saved profile's name now
+ * @returns {Promise<boolean>} whether the core now runs `target`
+ */
+async function restartScheduledFromMinimal(name, target, settings, stillWanted, savedAs) {
+    let profile = target;
+    let stored = settings;
+    // null: follow the profile resolved here through renames, as a named
+    // notice's follower does, or a rename during the reads below leaves the
+    // restart asking for a file that is gone (the backend then falls back
+    // to another profile, which would be kept as the active one).
+    let follow = name === null ? followProfileName(profile) : savedAs;
+    // null (a save whose notice may have been missed): the stored profile,
+    // if its file is still there. A rename moves the file before it stores
+    // the new name, so a read between the two names a file already gone:
+    // read once more before giving up.
+    if (name === null && !(await profileExists(profile))) {
+        stored = (await readSettingsWithName(null)).settings;
+        profile = currentProfile(stored, 'config.yaml');
+        if (sameProfileFile(profile, target) || !(await profileExists(profile))) return false;
+        follow = followProfileName(profile);
+    }
+    const portBefore = await coreHttpPort();
+    // A rename saved during the port read but not yet noted here has moved
+    // the file while the follower still gives the old name: wait for its note.
+    await profileRenamesSettled();
+    if (!stillWanted()) return false;
+    // A rename during the port read (Edit takes no lock) moves the file:
+    // ask for the name it has now, or the restart asks for one that is gone.
+    const followedNow = follow?.();
+    if (followedNow && !sameProfileFile(profile, followedNow)) profile = followedNow;
+    /** @type {any} */
+    let coreResult;
+    try {
+        coreResult = await restartOnProfile(profile, stored);
+    } catch (err) {
+        // A start that failed before the core answered (the IPC call itself)
+        // shows no error of its own, and the notice is spent: say so, as a
+        // manual update does. The download itself is saved.
+        rulesLogger.warn('[subscriptions] Loading the scheduled update over the minimal config failed:', err);
+        if (stillWanted()) showNotification(String(err instanceof Error ? err.message : err), 'warning');
+        await followHttpPort(portBefore);
+        return false;
+    }
+    const loaded = typeof coreResult?.active_config === 'string' && sameProfileFile(coreResult.active_config, profile);
+    // The tray still lists the minimal config's empty node menu, and a
+    // hidden Settings page does not redraw it (a fallback to another
+    // profile already redrew it).
+    if (loaded) refreshTrayMenu();
+    // Whatever the core runs now (the repaired profile, or a fallback the
+    // backend chose) may listen elsewhere than the minimal config.
+    await followHttpPort(portBefore);
+    return loaded;
+}
+
+/**
+ * Refusals that come before the rebuild writes or reloads anything: a
+ * download of another subscription holding the temporary global route, a
+ * mode change or its restoration, another writer of the running config, or
+ * a core start or settings reload (IPv6, Allow LAN) in progress.
+ */
+const REBUILD_CONTENTION = /Proxy mode is changing; retry the runtime update|Subscription fallback is active; retry the runtime update|Subscription mode restoration is pending; retry the runtime update|the running config is being updated by another change; nothing was saved, try again|Hot reload refused: a core start or configuration reload is in progress/;
+/** How long a refused rebuild is tried again, and how often. */
+const REBUILD_CONTENTION_WINDOW_MS = 90000;
+const REBUILD_CONTENTION_RETRY_MS = 2000;
+
+/**
+ * Rebuild with overrides, trying again while it is refused for contention:
+ * the scheduler has already saved the new content, so a later identical
+ * download reloads nothing and a refusal here would leave the old content
+ * running. Bounded; any other failure is thrown as it came. The network
+ * lock is given up while it waits: held, it would refuse a node or profile
+ * switch, or a manual update, as busy for the whole window.
+ * @param {() => boolean} stillWanted
+ * @param {() => Promise<boolean>} stillCurrent whether the saved profile is
+ *   still the one to rebuild after a wait
+ * @param {{ held: boolean }} lock whether this reload holds isNetworkUpdating
+ * @returns {Promise<any>} the rebuild's result, or null once the window is
+ *   shutting down, or the profile stopped being the running one, while it waited
+ */
+async function rebuildWhenAdmitted(stillWanted, stillCurrent, lock) {
+    const until = Date.now() + REBUILD_CONTENTION_WINDOW_MS;
+    for (;;) {
+        /** @type {unknown} */
+        let refusal;
+        try {
+            return await prism.rebuildWithOverrides();
+        } catch (err) {
+            if (!REBUILD_CONTENTION.test(String(err)) || Date.now() >= until) throw err;
+            rulesLogger.warn('[subscriptions] The scheduled update waits for another change to the core:', err);
+            refusal = err;
+        }
+        lock.held = false;
+        appStore.set('isNetworkUpdating', false);
+        await new Promise((resolve) => setTimeout(resolve, REBUILD_CONTENTION_RETRY_MS));
+        // Taking the lock back counts against the same window: an operation
+        // that keeps it (an update of every subscription) ends the retries
+        // as the first wait for it does, rather than for the whole session.
+        for (;;) {
+            if (!stillWanted()) return null;
+            const left = until - Date.now();
+            // The window is over: the last refusal stands, as after a try.
+            if (left <= 0) throw refusal;
+            if (await acquireNetworkLock(Math.min(left, NETWORK_IDLE_TIMEOUT_MS))) break;
+        }
+        lock.held = true;
+        // A rename during the wait moves the file the rebuild reads.
+        await profileRenamesSettled();
+        if (!stillWanted() || !(await stillCurrent())) return null;
+        // The window may have begun shutting down during that read.
+        if (!stillWanted()) return null;
+    }
+}
+
+/**
+ * Rebuild the running profile in place and tell the user what needs them.
+ * The caller holds isNetworkUpdating.
+ * @param {() => boolean} stillWanted
+ * @param {() => Promise<boolean>} stillCurrent
+ * @param {{ held: boolean }} lock
+ * @returns {Promise<boolean>} whether the running core took the new content
+ */
+async function rebuildScheduledProfile(stillWanted, stillCurrent, lock) {
+    const portBefore = await coreHttpPort();
+    // A rename saved during the port read (Edit takes no lock) moves the
+    // file before it stores the new name: the rebuild reads the stored name
+    // and would open a file that is gone. Wait for its note first.
+    await profileRenamesSettled();
+    // The window began shutting down during the reads.
+    if (!stillWanted()) return false;
+    /** @type {any} */
+    let result;
+    try {
+        result = await rebuildWhenAdmitted(stillWanted, stillCurrent, lock);
+        if (result === null) return false;
+    } catch (err) {
+        rulesLogger.warn('[subscriptions] Reloading the scheduled update failed:', err);
+        const message = String(err);
+        // Refused until the window ran out while another change held the
+        // lock: that change may have switched profiles meanwhile, and then
+        // nothing of this update needs loading.
+        if (REBUILD_CONTENTION.test(message) && !(stillWanted() && (await stillCurrent()))) return false;
+        const kept = /^(?:Error: )?BASE_RUNTIME_CONFIRMED:\s*/;
+        if (kept.test(message)) {
+            // The new content could not be prepared and the old one still
+            // runs: a later identical download reloads nothing, so say why.
+            showNotification(`${tr('ruleLibrarySavedApplyFailed') || 'Saved, but applying failed'}: ${message.replace(kept, '')}`, 'warning');
+        } else {
+            // A lost reply does not prove the core kept the old content (the
+            // startup rebuild reads it the same way): a restart settles it.
+            showNotification(tr('requireRestart') || 'Changes saved, restart core to take full effect', 'warning');
+            // What only the running core holds (the DNS rewrite) may be gone
+            // with a reload that landed: the DNS page waits for a confirmed
+            // one before writing, as after an unconfirmed startup rebuild. A
+            // refusal for contention wrote nothing, and may come after the
+            // lock went to the change that refused it: leave the core's
+            // state to that change.
+            if (!REBUILD_CONTENTION.test(message)) {
+                Bus.emit(Events.CONFIG_UPDATED, { reloaded: false, restoreRuntime: true });
+                // The core may already run the new nodes and listen where the
+                // new content says: follow it, and show (tray too) what it runs now.
+                await followHttpPort(portBefore, 0, true);
+                await syncLiveCoreState();
+            }
+        }
+        return false;
+    }
+    if (result?.skipped) return false;
+    if (result?.core_reload_confirmed === true && result.runtime_restore_success === false) {
+        // The new content runs, without the DNS rewrite the user set.
+        showNotification(tr('rulesLoadedDnsRestoreFailed') || 'Rules are running, but DNS restoration failed. Check DNS settings and retry.', 'warning');
+        await followHttpPort(portBefore);
+        await syncLiveCoreState();
+        return true;
+    }
+    if (result?.hot_reload_uncertain === true) {
+        // Whether the core runs the new content is unknown: a restart settles it.
+        showNotification(tr('requireRestart') || 'Changes saved, restart core to take full effect', 'warning');
+        // The core can have taken it (a failed selection restore reports
+        // the same): follow the listener and list the nodes it has now.
+        await followHttpPort(portBefore, 0, true);
+        await syncLiveCoreState();
+        return false;
+    }
+    const reloaded = (result?.status?.hot_reload_success ?? result?.hot_reload_success) === true;
+    if (!reloaded) {
+        // The core refused the new content and keeps the old one: a later
+        // identical download reloads nothing, so only a restart loads it
+        // (as a rule toggle the core refuses says).
+        rulesLogger.warn('[subscriptions] The running core did not take the scheduled update:', result);
+        showNotification(tr('requireRestart') || 'Changes saved, restart core to take full effect', 'warning');
+        return false;
+    }
+    await followHttpPort(portBefore);
+    await syncLiveCoreState();
+    return true;
+}
+
+/**
+ * Show what the reloaded core runs, as after a restart: a profile with no
+ * saved mode override can change the mode (rule to direct), and the mode
+ * buttons and the tray would still show the old one.
+ */
+async function syncLiveCoreState() {
+    try {
+        const { syncCoreConfig } = await import('../proxies.js');
+        await syncCoreConfig(undefined, { owningNetworkChange: true });
+    } catch (err) {
+        rulesLogger.warn('[subscriptions] Reading the reloaded core state failed:', err);
+    } finally {
+        // Only now: the tray lists the group the reloaded core resolves (a
+        // removed one is replaced), not the one selected before the reload.
+        refreshTrayMenu();
+    }
+}
+
+/**
+ * The HTTP listener the running core reports (mixed-port, else port).
+ * @returns {Promise<number | null>} 0 when it has none, null when the core
+ *   did not answer
+ */
+async function coreHttpPort() {
+    try {
+        /** @type {any} */
+        const config = await getConfig();
+        return Number(config?.['mixed-port'] || config?.port) || 0;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * The reloaded profile moved the HTTP listener (no port override saved, and
+ * the subscription changed its own) or dropped it: a system proxy Zephyr
+ * turned on still sends every other application to the old port. Point it
+ * at the new one, or turn it off when none is left; one another program set
+ * stays as is. Also when the port before was not read: following an
+ * unchanged port only applies the same proxy again.
+ * @param {number | null} before the listener before the reload, null when unknown
+ * @param {number} [retry] later tries of a pending follow already run
+ * @param {boolean} [unconfirmed] the reload timed out or lost its reply: it may
+ *   still land and move the listener, so an unmoved port is looked at again
+ * @returns {Promise<void>}
+ */
+async function followHttpPort(before, retry = 0, unconfirmed = false) {
+    // A newer follow does not end the watch on an earlier reload whose
+    // outcome is still unknown: it may land after this one looks.
+    const watching = unconfirmed || (httpFollowRetryTimer !== undefined && httpFollowRetryUnconfirmed);
+    clearTimeout(httpFollowRetryTimer);
+    httpFollowRetryTimer = undefined;
+    httpFollowRetryUnconfirmed = false;
+    let after = await coreHttpPort();
+    for (let attempt = 1; after === null && attempt < SCHEDULED_READ_ATTEMPTS; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, SCHEDULED_READ_RETRY_MS));
+        after = await coreHttpPort();
+    }
+    // Not read: kept for the next reload, which follows even when its own
+    // before and after match (the system proxy may still name the old port).
+    if (after === null) {
+        httpFollowPending = true;
+        scheduleHttpFollowRetry(retry, before, watching);
+        return;
+    }
+    if (after === before && !httpFollowPending) {
+        if (watching) scheduleHttpFollowRetry(retry, before, true);
+        return;
+    }
+    try {
+        const { followCoreHttpListener } = await import('../sysproxy.js');
+        const outcome = await followCoreHttpListener();
+        // 'unchanged' also answers a system proxy that could not be read:
+        // keep following, a few times on its own and then on the next
+        // reload, until one is moved or turned off.
+        httpFollowPending = outcome === 'unchanged';
+        // A follow after an unconfirmed reload may have pointed at the old
+        // listener: keep looking, now against the port just followed.
+        if (httpFollowPending || watching) scheduleHttpFollowRetry(retry, httpFollowPending ? before : after, watching);
+        if (outcome === 'disabled') {
+            showNotification(tr('sysProxyNoHttpPortError') || 'System proxy not enabled: the core exposes no HTTP proxy port. Enable a mixed or HTTP port in the profile.', 'warning');
+        }
+    } catch (err) {
+        httpFollowPending = true;
+        scheduleHttpFollowRetry(retry, before, watching);
+        rulesLogger.warn('[subscriptions] Pointing the system proxy at the new port failed:', err);
+    }
+}
+
+/**
+ * Follow the system proxy across a reload run elsewhere: the startup rebuild
+ * of a reopened window, which applies a scheduled update the closed window
+ * missed and may move the HTTP listener a Zephyr-owned system proxy names.
+ * Always followed, even on an unmoved port: a follow the closed window
+ * still had pending (and its later tries) went with it.
+ * @returns {(unconfirmed?: boolean) => Promise<void>} follows the listener
+ *   once the reload has ended; unconfirmed when its outcome is unknown, so a
+ *   reload landing later is looked at again
+ */
+export function trackHttpListener() {
+    return (unconfirmed = false) => followHttpPort(null, 0, unconfirmed);
+}
+
+/**
+ * Redraw the tray menu, which marks the running profile and lists its nodes:
+ * a change made in the background (a restart, a scheduled reload) is not
+ * redrawn by Settings when it is hidden.
+ * @returns {void}
+ */
+function refreshTrayMenu() {
+    import('../tray.js').then(m => m.updateTrayMenu(true)).catch((/** @type {unknown} */ e) => rulesLogger.warn('[subscriptions] Tray refresh failed:', e));
+}
+
+/**
+ * The CSS reduced-motion rule does not reach Web Animations, so a card drop
+ * lands at once when the system asks for less motion.
+ * @param {number} ms
+ * @returns {number}
+ */
+function dropMotionMs(ms) {
+    return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : ms;
+}
 
 /**
  * A config file name without its .yaml / .yml extension.
@@ -508,6 +1052,39 @@ async function downloadSubscription(name, userAgent = '') {
 }
 
 /**
+ * The subscription card, and its button, that has focus.
+ * @returns {{ list: HTMLElement, name: string, control: string | null } | null}
+ */
+function openerCardControl() {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement)) return null;
+    const card = /** @type {HTMLElement | null} */ (active.closest('[data-config-name]'));
+    const name = card?.dataset.configName;
+    const list = card?.parentElement;
+    if (!card || !list || name === undefined) return null;
+    return { list, name, control: active === card ? null : (active.dataset.cardAction ?? null) };
+}
+
+/**
+ * A dialog opened from a card closed, and a redraw (a scheduled update) has
+ * replaced that card meanwhile, so focus had nowhere to go back to: put it on
+ * the redrawn card's same button, or the card.
+ * @param {{ list: HTMLElement, name: string, control: string | null } | null} opener
+ * @param {HTMLElement} dialog the closing dialog, where focus stays when it had nowhere to go
+ */
+function refocusRedrawnOpener(opener, dialog) {
+    if (!opener) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && !dialog.contains(active)) return;
+    const card = /** @type {HTMLElement | null} */ (opener.list.querySelector(`:scope > [data-config-name="${CSS.escape(opener.name)}"]`));
+    if (!card) return;
+    /** @type {HTMLButtonElement | null} */
+    const control = opener.control === null ? null
+        : card.querySelector(`button[data-card-action="${CSS.escape(opener.control)}"]`);
+    focusRespectingModality(control && !control.disabled ? control : card);
+}
+
+/**
  * Show the edit panel for a subscription.
  * @param {{name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null, allow_private_network?: boolean | null}} configInfo
  */
@@ -731,9 +1308,12 @@ async function showEditPanel(configInfo) {
         dialogLeave(panel);
         modal.classList.add('opacity-0', 'pointer-events-none');
         trap.deactivate();
+        refocusRedrawnOpener(opener, modal);
         setTimeout(() => modal.remove(), ANIMATION_DURATION);
     };
     // Esc closes, Tab stays inside, Enter in a text field saves.
+    // Where Edit was opened from, read before the trap moves focus away.
+    const opener = openerCardControl();
     const trap = createFocusTrap(modal, {
         onEscape: () => closeModal(),
         // An open User-Agent menu takes Escape itself and closes just the menu.
@@ -847,10 +1427,16 @@ async function showEditPanel(configInfo) {
             let finalName = configInfo.name;
             if (renaming) {
                 // The backend returns the file name it actually used (extension, sanitising).
-                const renamed = await invoke(COMMANDS.RENAME_CONFIG, { oldName: configInfo.name, newName });
-                finalName = typeof renamed === 'string' && renamed ? renamed : finalName;
+                // A scheduled reload reading the settings meanwhile waits for the note.
+                const renameNoted = beginProfileRename();
+                try {
+                    const renamed = await invoke(COMMANDS.RENAME_CONFIG, { oldName: configInfo.name, newName });
+                    finalName = typeof renamed === 'string' && renamed ? renamed : finalName;
+                    noteProfileRenamed(configInfo.name, finalName);
+                } finally {
+                    renameNoted();
+                }
                 _subUpdating.delete(configInfo.name);
-                noteProfileRenamed(configInfo.name, finalName);
                 renameKnownSelection(configInfo.name, finalName);
                 invalidateSettingsCache();
                 // An "update failed" mark follows the subscription to its new name.
@@ -978,6 +1564,15 @@ export function initSubscriptionSettings({
 }) {
     let subscriptionMenuRequest = 0;
     let disposed = false;
+    // Document/window listeners the card drag binds; destroy() removes them so
+    // a later mount's drag is not also handled by this one's.
+    const dragListeners = new AbortController();
+    /** Puts back a card held mid-drag; set once the drag listeners are bound. */
+    /** @type {(() => void)|null} */
+    let cancelActiveDrag = null;
+    /** The floating copy still landing after a drop, and its animation. */
+    /** @type {{ clone: HTMLElement, animation: Animation } | null} */
+    let dropSettling = null;
     /** @type {(() => void)|null} */
     let disposePendingMenu = null;
     /** @type {string|null} */
@@ -1657,10 +2252,31 @@ export function initSubscriptionSettings({
 
     /** @type {Promise<void>} Order saves run one after another (Alt+arrow repeats). */
     let _orderSaveQueue = Promise.resolve();
+    /**
+     * A card is held for a drag. A redraw now would replace the card the drag
+     * moves and later drop it beside its own replacement, so redraws wait
+     * (`_renderAfterDrag`: null, or whether the waiting one reads afresh).
+     */
+    let _dragging = false;
+    /** @type {boolean | null} */
+    let _renderAfterDrag = null;
+
+    function endCardDrag() {
+        _dragging = false;
+        const forceFresh = _renderAfterDrag;
+        _renderAfterDrag = null;
+        // A drop animation can finish after the page was torn down.
+        if (forceFresh !== null && !disposed) void renderConfigs(forceFresh);
+    }
+
     /** Revision of the newest queued order: only its failure resets the list. */
     let _orderSaveRev = 0;
     /** @type {string[]|null} The newest order still waiting to be saved: list refreshes show it. */
     let _pendingOrder = null;
+    /** Card orders saved so far, and the last one: a redraw reading meanwhile shows it. */
+    let _orderSaves = 0;
+    /** @type {string[]|null} */
+    let _lastSavedOrder = null;
 
     /**
      * Queue a save of the card order. The order is taken when the user moves a
@@ -1694,6 +2310,8 @@ export function initSubscriptionSettings({
                 await invoke(COMMANDS.SAVE_SETTINGS, { settings: s });
             });
             invalidateSettingsCache();
+            _lastSavedOrder = newOrder;
+            _orderSaves++;
             if (revision === _orderSaveRev) _pendingOrder = null;
         } catch (err) {
             showNotification(String(err), 'error');
@@ -1736,6 +2354,47 @@ export function initSubscriptionSettings({
     }
 
     /**
+     * The card and the control on it that has focus, if focus is in the list.
+     * @returns {{ name: string, renamed: () => string, control: string | null } | null} `control` is
+     *   the focused button's `data-card-action`, or null for the card itself.
+     *   Not its position: a redraw can add or drop the Update button.
+     */
+    function focusedCardControl() {
+        // A keyboard menu still loading follows its anchor across the redraw
+        // itself (it opens on, and returns focus to, the replacement card).
+        if (disposePendingMenu) return null;
+        const active = document.activeElement;
+        if (!configsList || !(active instanceof HTMLElement) || !configsList.contains(active)) return null;
+        const card = /** @type {HTMLElement | null} */ (active.closest('[data-config-name]'));
+        const name = card?.dataset.configName;
+        if (!card || name === undefined) return null;
+        // The card still drawn under a name just renamed (Edit refocuses it,
+        // then redraws) comes back under the new one.
+        return { name, renamed: followProfileName(name, RENAME_FOCUS_FOLLOW_MS), control: active === card ? null : (active.dataset.cardAction ?? null) };
+    }
+
+    /**
+     * Put focus back on the redrawn card's same control, unless focus has
+     * since gone somewhere else than the page itself. A control the redrawn
+     * card no longer has, or can no longer take (Delete on the profile now in
+     * use), leaves focus on the card.
+     * @param {{ name: string, renamed: () => string, control: string | null } | null} focused
+     */
+    function restoreCardControlFocus(focused) {
+        if (!focused || !configsList) return;
+        if (document.activeElement && document.activeElement !== document.body) return;
+        /** @param {string} name */
+        const cardNamed = (name) => /** @type {HTMLElement | null} */ (configsList.querySelector(`[data-config-name="${CSS.escape(name)}"]`));
+        const card = cardNamed(focused.renamed()) ?? cardNamed(focused.name);
+        if (!card) return;
+        /** @type {HTMLButtonElement | null} */
+        const control = focused.control === null ? null
+            : card.querySelector(`button[data-card-action="${CSS.escape(focused.control)}"]`);
+        // A background redraw after a click must not paint a keyboard focus ring.
+        focusRespectingModality(control && !control.disabled ? control : card, { preventScroll: true });
+    }
+
+    /**
      * Render the subscription list. Callers fire this and forget it, so it
      * never rejects: any load or render failure is logged here.
      * @param {boolean} [forceFresh]
@@ -1748,9 +2407,12 @@ export function initSubscriptionSettings({
     }
 
     async function renderConfigsUnguarded(/** @type {boolean} */ forceFresh) {
-        if (!configsList) return;
+        if (!configsList || disposed) return;
 
         const rev = ++_renderRev;
+        // A move saved while this reads clears the pending order, and the
+        // settings read here may predate the save: that order is used then.
+        const orderSavesAtStart = _orderSaves;
 
         /** @type {any} */
         const cfgSettings = forceFresh
@@ -1763,6 +2425,10 @@ export function initSubscriptionSettings({
 
         // A newer render or destroy() has superseded this call — bail out.
         if (rev !== _renderRev) return;
+        if (_dragging) {
+            _renderAfterDrag = Boolean(_renderAfterDrag) || forceFresh;
+            return;
+        }
         renderedConfigs = configs;
         if (pendingMenuProfile !== null && !configs.some((config) => config.name === pendingMenuProfile)) {
             subscriptionMenuRequest++;
@@ -1777,7 +2443,7 @@ export function initSubscriptionSettings({
         const currentConfig = currentProfile(cfgSettings, 'config.yaml');
         const customArgs = cfgSettings.custom_args || [];
         // A move still being saved wins over the order on disk.
-        const configOrder = _pendingOrder || cfgSettings.config_order || [];
+        const configOrder = _pendingOrder || (_orderSaves === orderSavesAtStart ? null : _lastSavedOrder) || cfgSettings.config_order || [];
         /** @type {any} */
         const t = /** @type {any} */ (translations)[appStore.get('currentLang')];
 
@@ -1791,6 +2457,11 @@ export function initSubscriptionSettings({
             return idxA - idxB;
         });
 
+        // Redraws also come from the background (a scheduled update): keep a
+        // keyboard user's place on the card or button they were on.
+        const focusedBefore = focusedCardControl();
+        // An Add still downloading keeps its placeholder below the cards.
+        const pendingAdds = [...configsList.querySelectorAll(':scope > .sub-card-pending')];
         configsList.replaceChildren();
 
         // Mouse-based drag reorder (HTML5 DnD unreliable in Tauri WebView)
@@ -1800,27 +2471,99 @@ export function initSubscriptionSettings({
             /** @type {HTMLElement & {_dragBound?: boolean}} */ (configsList)._dragBound = true;
             /** @type {any} */
             let dragState = null;
+            const { signal } = dragListeners;
 
-            configsList.addEventListener('mousedown', (e) => {
+            // Pointer events, so a pen or a touchscreen drags the same way a
+            // mouse does; a pointer the system takes back (pointercancel) or
+            // whose capture is lost drops the drag like a lost button release.
+            configsList.addEventListener('pointerdown', (e) => {
                 if (!(e.target instanceof Element)) return;
                 // Drag starts from the handle only, so a click on the card still just switches to it.
                 if (!e.target.closest('.sub-drag-handle')) return;
                 const card = /** @type {HTMLElement} */ (e.target.closest('[data-config-name]'));
                 if (!card || e.button !== 0) return;
+                // A second finger on another handle is not a new drag.
+                if (dragState) return;
+                // A drop still settling owns the list: a second drag now would
+                // be redrawn away under the hand and dropped as a duplicate.
+                if (_dragging) return;
                 e.preventDefault();
-                dragState = { el: card, name: card.dataset.configName, startY: e.clientY, moved: false };
-            });
+                dragState = { el: card, name: card.dataset.configName, startY: e.clientY, moved: false, pointerId: e.pointerId };
+                _dragging = true;
+            }, { signal });
+
+            /**
+             * Drop a drag that lost its release (the button was released in
+             * another window, or the window lost focus mid-drag): the card goes
+             * back where it was and waiting redraws run.
+             */
+            const cancelCardDrag = () => {
+                if (!dragState) return;
+                const { el, clone, pointerId } = dragState;
+                dragState = null;
+                try {
+                    if (configsList.hasPointerCapture?.(pointerId)) configsList.releasePointerCapture(pointerId);
+                } catch {
+                    // Capture already gone with the pointer.
+                }
+                clone?.remove();
+                el.style.opacity = '';
+                el.style.pointerEvents = '';
+                configsList.querySelectorAll('[data-config-name]').forEach((/** @type {Element} */ c) => {
+                    const card = /** @type {HTMLElement} */ (c);
+                    card.style.transform = '';
+                    card.style.transition = '';
+                });
+                endCardDrag();
+            };
+            cancelActiveDrag = cancelCardDrag;
+            window.addEventListener('blur', cancelCardDrag, { signal });
+            /** @param {PointerEvent} e */
+            const cancelOwnPointer = (e) => {
+                if (!dragState) return;
+                if (dragState.pointerId === e.pointerId) cancelCardDrag();
+            };
+            document.addEventListener('pointercancel', cancelOwnPointer, { capture: true, signal });
+            // A press that leaves the window before it moved far enough to
+            // take the pointer: its release out there never reaches this page.
+            document.addEventListener('pointerout', (e) => {
+                if (!dragState || dragState.moved || e.relatedTarget !== null) return;
+                cancelOwnPointer(e);
+            }, { capture: true, signal });
+            // Only the list's own capture: a touch or pen press is captured
+            // by the handle implicitly, and the list taking it over on the
+            // first move takes it from the handle, which is no cancel.
+            document.addEventListener('lostpointercapture', (e) => {
+                if (e.target === configsList) cancelOwnPointer(e);
+            }, { capture: true, signal });
 
             // iOS-style live reorder: cards slide to make room
             const gap = 12;
 
-            document.addEventListener('mousemove', (e) => {
+            document.addEventListener('pointermove', (e) => {
+                // No drag in progress: an event without a pointerId must not
+                // match the null state (undefined === undefined).
                 if (!dragState) return;
+                if (dragState.pointerId !== e.pointerId) return;
+                // No button held: its release happened where this page could not see it.
+                if ((e.buttons & 1) === 0) {
+                    cancelCardDrag();
+                    return;
+                }
                 if (!dragState.moved && Math.abs(e.clientY - dragState.startY) < 5) return;
 
                 // First move - create floating clone and placeholder
                 if (!dragState.moved) {
                     dragState.moved = true;
+                    // Keep receiving this pointer when it is released outside
+                    // the window, so the drop or its cancel always arrives.
+                    // Taken only once it moves: a plain click on the handle
+                    // still reaches the card.
+                    try {
+                        configsList.setPointerCapture?.(e.pointerId);
+                    } catch {
+                        // Pointer already gone: pointercancel / blur clean up.
+                    }
                     const rect = dragState.el.getBoundingClientRect();
                     dragState.elHeight = rect.height;
                     dragState.el.style.opacity = '0';
@@ -1886,10 +2629,11 @@ export function initSubscriptionSettings({
                 });
 
                 dragState.targetIndex = newIndex;
-            });
+            }, { signal });
 
-            document.addEventListener('mouseup', async (e) => {
+            document.addEventListener('pointerup', async (e) => {
                 if (!dragState) return;
+                if (dragState.pointerId !== e.pointerId) return;
                 const { el, moved, clone, targetIndex, currentIndex } = dragState;
                 dragState = null;
 
@@ -1897,6 +2641,7 @@ export function initSubscriptionSettings({
                     // Just a click, restore and exit
                     el.style.opacity = '';
                     el.style.pointerEvents = '';
+                    endCardDrag();
                     return;
                 }
 
@@ -1933,19 +2678,25 @@ export function initSubscriptionSettings({
                             { transform: 'translateY(0) scale(1.05)', opacity: 0.95 },
                             { transform: `translateY(${deltaY}px) scale(1)`, opacity: 1 }
                         ], {
-                            duration: 150,
+                            duration: dropMotionMs(150),
                             easing: 'cubic-bezier(0.25, 0.1, 0.25, 1)',
                             fill: 'forwards'
                         });
 
-                        animation.onfinish = async () => {
+                        dropSettling = { clone, animation };
+                        // A cancelled animation (the clone left the page) still hands the card back.
+                        animation.oncancel = animation.onfinish = async () => {
+                            if (dropSettling?.clone === clone) dropSettling = null;
                             // 4. Clone arrived at el's position — instant handoff
                             el.style.opacity = '';
                             el.style.pointerEvents = '';
                             clone.remove();
 
-                            // 5. Save order (with error handling)
-                            await saveOrderFromDom();
+                            // 5. Save order (with error handling). The order is
+                            // taken now, so a waiting redraw already shows it.
+                            const saved = saveOrderFromDom();
+                            endCardDrag();
+                            await saved;
                         };
                     } else {
                         // No valid target - snap back
@@ -1953,13 +2704,16 @@ export function initSubscriptionSettings({
                         const cloneRect = clone.getBoundingClientRect();
                         const deltaY = startRect.top - cloneRect.top;
 
-                        clone.animate([
+                        const snapBack = clone.animate([
                             { transform: 'translateY(0) scale(1.05)' },
                             { transform: `translateY(${deltaY}px) scale(1)` }
                         ], {
-                            duration: 200,
+                            duration: dropMotionMs(200),
                             easing: 'cubic-bezier(0.2, 0, 0.2, 1)'
-                        }).onfinish = () => {
+                        });
+                        dropSettling = { clone, animation: snapBack };
+                        snapBack.oncancel = snapBack.onfinish = () => {
+                            if (dropSettling?.clone === clone) dropSettling = null;
                             clone.remove();
                             el.style.opacity = '';
                             el.style.pointerEvents = '';
@@ -1967,10 +2721,13 @@ export function initSubscriptionSettings({
                                 c.style.transform = '';
                                 c.style.transition = '';
                             });
+                            endCardDrag();
                         };
                     }
+                } else {
+                    endCardDrag();
                 }
-            }, true);
+            }, { capture: true, signal });
         }
 
         sortedConfigs.forEach((/** @type {any} */ configInfo) => {
@@ -2025,6 +2782,7 @@ export function initSubscriptionSettings({
             const editBtn = document.createElement('button');
             editBtn.type = 'button';
             editBtn.className = 'sub-action-btn';
+            editBtn.dataset.cardAction = 'edit';
             // eslint-disable-next-line no-unsanitized/property -- static SVG constant
             editBtn.innerHTML = EDIT_ICON; // nosemgrep: js-innerhtml-assignment — static markup
             editBtn.title = t.editSubscription || 'Edit';
@@ -2040,6 +2798,7 @@ export function initSubscriptionSettings({
             const delBtn = document.createElement('button');
             delBtn.type = 'button';
             delBtn.className = 'sub-action-btn is-danger';
+            delBtn.dataset.cardAction = 'delete';
             // eslint-disable-next-line no-unsanitized/property -- static SVG constant
             delBtn.innerHTML = SVG_ICONS.trash; // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
             delBtn.title = isCurrent ? (t.cannotDeleteActive || 'Cannot delete the active configuration') : t.delete;
@@ -2056,13 +2815,20 @@ export function initSubscriptionSettings({
                 const refuseBusy = () => showNotification(t.subDeleteWhileUpdating || 'Wait for the update to finish before deleting.', 'info');
                 if (busy()) { refuseBusy(); return; }
 
+                // Where Delete was opened from, read before the dialog takes focus.
+                const opener = openerCardControl();
                 const confirmed = await showConfirmModal(
                     tr('deleteSubscriptionTitle', { name: displayName }),
                     t.deleteSubscriptionDesc || 'The subscription file and its settings are removed.',
                     { danger: true, confirmText: t.delete || 'Delete' }
                 );
-                if (!confirmed) return;
-                if (busy()) { refuseBusy(); return; }
+                if (!confirmed || busy()) {
+                    // A scheduled redraw may have replaced this card meanwhile.
+                    const dialog = document.getElementById('modal-bg');
+                    if (dialog) refocusRedrawnOpener(opener, dialog);
+                    if (confirmed) refuseBusy();
+                    return;
+                }
 
                 // Busy while it deletes: an update started meanwhile could read
                 // the link first and write the file back afterwards.
@@ -2090,7 +2856,18 @@ export function initSubscriptionSettings({
                         // Still there: a link saved meanwhile downloads now.
                         finishSubUpdate(name);
                     }
-                    void renderConfigs();
+                    const redrawn = renderConfigs();
+                    if (!deleted) {
+                        // A scheduled redraw may have replaced this card
+                        // while the dialog was open: focus goes back to it.
+                        void redrawn.then(() => {
+                            const dialog = document.getElementById('modal-bg');
+                            // Shown again: a newer confirmation (another
+                            // card's Delete, opened while this delete ran)
+                            // keeps its focus.
+                            if (dialog?.classList.contains('hidden')) refocusRedrawnOpener(opener, dialog);
+                        });
+                    }
                 }
             };
 
@@ -2099,6 +2876,7 @@ export function initSubscriptionSettings({
                 const updateBtn = document.createElement('button');
                 updateBtn.type = 'button';
                 updateBtn.className = 'sub-action-btn';
+                updateBtn.dataset.cardAction = 'update';
                 // eslint-disable-next-line no-unsanitized/property -- static SVG constant
                 updateBtn.innerHTML = SVG_ICONS.refresh; // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
                 updateBtn.title = t.update;
@@ -2318,6 +3096,8 @@ export function initSubscriptionSettings({
 
             configsList.appendChild(item);
         });
+        configsList.append(...pendingAdds);
+        restoreCardControlFocus(focusedBefore);
 
         // Sync tray menu after rendering configs
         try {
@@ -2329,18 +3109,40 @@ export function initSubscriptionSettings({
     // Initial render
     void renderConfigs();
 
+    // A change the list must show: redraw now when it is in view. A hidden
+    // list skips the redraw and is redrawn when its page is shown again; the
+    // in-flight render is dropped either way, since it may have read the
+    // state from before the change.
+    let _staleWhileHidden = false;
+    const listInView = () => Boolean(configsList && !configsList.closest('.hidden'));
+    /** @param {boolean} forceFresh */
+    function redrawForChange(forceFresh) {
+        if (listInView()) {
+            void renderConfigs(forceFresh);
+            return;
+        }
+        _renderRev++;
+        _staleWhileHidden = true;
+    }
+    // Pages are shown and hidden by their `hidden` class.
+    const listPage = configsList?.closest('[data-page]') ?? configsList?.parentElement ?? null;
+    const _pageShownObserver = listPage ? new MutationObserver(() => {
+        if (!_staleWhileHidden || !listInView()) return;
+        _staleWhileHidden = false;
+        void renderConfigs(true);
+    }) : null;
+    if (listPage) _pageShownObserver?.observe(listPage, { attributes: true, attributeFilter: ['class'] });
+
+    // A scheduled update changed a card's traffic, expiry and update times.
+    const _subscriptionUpdatedUnsub = Bus.on(Events.SUBSCRIPTION_UPDATED, () => {
+        redrawForChange(true);
+    });
+
     // Auto-refresh when config changes (e.g. subscription switch from console).
-    // Skip the expensive re-render when the settings list is not visible,
-    // but still invalidate caches so data is fresh when the user returns.
     const _configUpdatedUnsub = Bus.on(Events.CONFIG_UPDATED, () => {
         invalidateSettingsCache();
         invalidateConfigsCache();
-        const isVisible = configsList && !configsList.closest('.hidden');
-        if (!isVisible) {
-            _renderRev++; // Invalidate any in-flight render even when hidden.
-            return;
-        }
-        void renderConfigs();
+        redrawForChange(false);
     });
 
     // Set module-level reference for use by showEditPanel
@@ -2351,11 +3153,30 @@ export function initSubscriptionSettings({
         destroy: () => {
             disposed = true;
             _renderRev++; // Invalidate any in-flight render.
+            _renderAfterDrag = null;
             subscriptionMenuRequest++;
             disposePendingMenu?.();
             mountedMenu?.remove();
             cleanupMountedMenu();
             _configUpdatedUnsub();
+            _subscriptionUpdatedUnsub();
+            _pageShownObserver?.disconnect();
+            // A card held mid-drag goes back and its floating copy goes away:
+            // the listeners that would end the drag are removed next.
+            cancelActiveDrag?.();
+            // A card dropped just before: its copy lands now, not over the
+            // next page (the drop's order is still saved, as the user chose).
+            if (dropSettling) {
+                const { clone, animation } = dropSettling;
+                clone.remove();
+                try {
+                    animation.finish();
+                } catch {
+                    // Nothing left to finish.
+                }
+            }
+            dragListeners.abort();
+            if (configsList) /** @type {HTMLElement & {_dragBound?: boolean}} */ (configsList)._dragBound = false;
         },
     };
 }
