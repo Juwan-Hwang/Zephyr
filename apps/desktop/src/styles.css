@@ -3582,6 +3582,7 @@ html .ctx-menu-root.glass-card.glass-card { background: var(--menu-surface); }
 .sub-drag-handle {
   pointer-events: auto; display: inline-flex; align-items: center; justify-content: center;
   width: 16px; height: 24px; margin-inline: -6px -4px; border-radius: 4px; cursor: grab;
+  touch-action: none; /* a touch on the handle drags the card instead of scrolling the list */
   color: var(--text-tertiary); opacity: 0.45; transition: opacity var(--zephyr-time-standard), color var(--zephyr-time-standard);
 }
 .sub-drag-handle:active { cursor: grabbing; }

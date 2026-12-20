@@ -34,8 +34,15 @@ const inFlight = new Map();
 /** @type {Set<string>} Tracks keys currently refreshing in background (SWR). */
 const _bgRefreshing = new Set();
 
-function clearInFlight() {
-    inFlight.clear();
+/**
+ * Forget in-flight reads, so the next read fetches afresh. Only the
+ * invalidated key's: another key's read is still current, and dropping it
+ * would let it race a second read of the same key and land after it.
+ * @param {string} [key] omitted: every key
+ */
+function clearInFlight(key) {
+    if (key === undefined) inFlight.clear();
+    else inFlight.delete(key);
 }
 
 // --- LRU helpers ---
@@ -209,25 +216,31 @@ function resetTrayMenuCache() {
 
 export function invalidateConfigCache() {
     apiCache.set('config', { data: null, time: 0 });
-    clearInFlight();
+    clearInFlight('config');
     resetTrayMenuCache();
 }
 
 export function invalidateProxiesCache() {
     proxiesRevision++;
     apiCache.set('proxies', { data: null, time: 0 });
-    clearInFlight();
+    // Replaced too, so an old-core /configs read still in flight fails the
+    // identity guard instead of writing its answer back.
+    apiCache.set('config', { data: null, time: 0 });
+    // The core changed: a /configs read sent to the old core must not be
+    // shared by the next render (CORE_RESTARTED invalidates only proxies).
+    clearInFlight('proxies');
+    clearInFlight('config');
     resetTrayMenuCache();
 }
 
 export function invalidateSettingsCache() {
     apiCache.set('settings', { data: null, time: 0 });
-    clearInFlight();
+    clearInFlight('settings');
 }
 
 export function invalidateConfigsCache() {
     apiCache.set('configs', { data: null, time: 0 });
-    clearInFlight();
+    clearInFlight('configs');
     resetTrayMenuCache();
 }
 
