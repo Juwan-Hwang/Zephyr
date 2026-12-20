@@ -149,6 +149,36 @@ describe('connections page list rendering', () => {
         expect(now[0]).toBe(rowA);
     });
 
+    it('retains the newest 200 archived connections after a disconnect burst', async () => {
+        const burst = Array.from({ length: 205 }, (_, i) => conn(`burst-${i}`, `burst-${i}.example`, i));
+        const survivor = conn('survivor', 'survivor.example', 10);
+        mockedGetConnections.mockResolvedValue({ connections: [conn('old', 'old.example', 1)] });
+        initConnectionsPage();
+        await flush();
+        mockedGetConnections.mockResolvedValue({ connections: [...burst, survivor] });
+        await refresh();
+        mockedGetConnections.mockResolvedValue({ connections: [survivor] });
+        await refresh();
+
+        expect(rows().map(hostOf)).toEqual(['survivor.example']);
+        expect(document.getElementById('conn-tab-closed-count')?.textContent).toBe(' · 200');
+        /** @type {HTMLElement} */ (document.getElementById('conn-tab-closed')).click();
+        const input = /** @type {HTMLInputElement} */ (document.getElementById('connections-search-input'));
+        const search = (/** @type {string} */ value) => {
+            input.value = value;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        search('burst-4.example');
+        expect(rows()).toHaveLength(0);
+        search('burst-5.example');
+        expect(rows().map(hostOf)).toEqual(['burst-5.example']);
+        expect(dlTotalOf(rows()[0])).toBe('5.00 B');
+        search('burst-204.example');
+        expect(rows().map(hostOf)).toEqual(['burst-204.example']);
+        search('old.example');
+        expect(rows()).toHaveLength(0);
+    });
+
     it('produces the same markup as a fresh render', async () => {
         mockedGetConnections.mockResolvedValue({ connections: [conn('1', 'a.example', 0)] });
         initConnectionsPage();

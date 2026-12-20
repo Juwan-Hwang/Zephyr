@@ -535,6 +535,9 @@ function archiveDeadConnections(incomingConns, now) {
     for (const oldConn of cachedConnections) {
         if (!aliveIds.has(oldConn.id)) {
             closedConnections.unshift(archiveConnection(oldConn, now));
+            // Bound shifts during large disconnect bursts: older entries would
+            // be discarded by the final history limit anyway.
+            if (closedConnections.length > MAX_CLOSED_CONNS) closedConnections.length = MAX_CLOSED_CONNS;
             delete connAccumulators[oldConn.id];
         }
     }
