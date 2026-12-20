@@ -1,0 +1,44 @@
+import { describe, it, expect, vi } from 'vitest';
+
+/** @type {Array<(value: unknown) => void>} */
+const pendingProxies = [];
+vi.mock('../api.js', () => ({
+    getConfig: vi.fn(async () => ({})),
+    getProxies: vi.fn(() => new Promise((resolve) => { pendingProxies.push(resolve); })),
+    invoke: vi.fn(async () => []),
+}));
+
+const { getProxiesCached, invalidateConfigsCache } = await import('./cache.js');
+const { getProxies } = await import('../api.js');
+
+describe('cache invalidation and reads in flight', () => {
+    it('keeps sharing an unrelated read in flight', async () => {
+        const first = getProxiesCached();
+        // A saved subscription drops the profile list, not the proxies.
+        invalidateConfigsCache();
+        const second = getProxiesCached();
+        expect(getProxies).toHaveBeenCalledTimes(1);
+
+        pendingProxies[0]({ proxies: { now: 'new' } });
+        expect(await first).toEqual({ proxies: { now: 'new' } });
+        expect(await second).toEqual({ proxies: { now: 'new' } });
+    });
+});
+
+describe('core change and reads in flight', () => {
+    it('does not share a config read sent to the previous core', async () => {
+        const { getConfigCached, invalidateProxiesCache } = await import('./cache.js');
+        const { getConfig } = await import('../api.js');
+        vi.mocked(getConfig).mockClear();
+        let resolveOld = (/** @type {unknown} */ _v) => {};
+        vi.mocked(getConfig).mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
+        const old = getConfigCached();
+        // The core restarted: CORE_RESTARTED invalidates the proxies only.
+        invalidateProxiesCache();
+        const fresh = getConfigCached();
+        expect(getConfig).toHaveBeenCalledTimes(2);
+        resolveOld({ mode: 'old' });
+        await old;
+        await fresh;
+    });
+});
