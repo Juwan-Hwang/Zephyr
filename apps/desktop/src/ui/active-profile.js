@@ -16,6 +16,9 @@ let lastRunning = null;
 let runningSwitches = 0;
 /** The core runs the built-in minimal config: no profile to save choices under. */
 let minimal = false;
+/** Renames so far, oldest first, so a name held across a wait can follow them. */
+/** @type {Array<[string, string]>} */
+const renames = [];
 
 /**
  * Record the outcome of saving `name` as the active profile.
@@ -69,6 +72,34 @@ export function runningProfileSwitches() {
 export function noteProfileRenamed(oldName, newName) {
     if (unsaved && unsaved === oldName && newName) unsaved = newName;
     if (lastRunning && lastRunning === oldName && newName) lastRunning = newName;
+    if (oldName && newName && oldName !== newName) renames.push([oldName, newName]);
+}
+
+/**
+ * Follow a profile name through the renames made from now on: whoever holds
+ * the name across a wait asks for its current one afterwards.
+ * @param {string} name
+ * @returns {() => string} the name now, after any rename since this call
+ */
+export function followProfileName(name) {
+    const from = renames.length;
+    return () => {
+        let now = name;
+        for (let i = from; i < renames.length; i++) {
+            if (renames[i][0] === now) now = renames[i][1];
+        }
+        return now;
+    };
+}
+
+/**
+ * Whether the core runs the built-in minimal config (the profile failed to
+ * load). Unlike an empty activeProfile(), a missing stored last_config does
+ * not count: the core then runs config.yaml.
+ * @returns {boolean}
+ */
+export function isMinimalConfigRunning() {
+    return minimal;
 }
 
 /**
