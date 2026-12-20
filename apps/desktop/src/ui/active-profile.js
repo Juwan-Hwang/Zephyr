@@ -72,6 +72,16 @@ export function noteProfileRenamed(oldName, newName) {
 }
 
 /**
+ * Whether the core runs the built-in minimal config (the profile failed to
+ * load). Unlike an empty activeProfile(), a missing stored last_config does
+ * not count: the core then runs config.yaml.
+ * @returns {boolean}
+ */
+export function isMinimalConfigRunning() {
+    return minimal;
+}
+
+/**
  * The profile the core runs. While it runs the minimal config this is '':
  * the stored `last_config` is the profile that failed to load, the fallback
  * (`config.yaml`) is a real profile too, and choices made on the minimal
