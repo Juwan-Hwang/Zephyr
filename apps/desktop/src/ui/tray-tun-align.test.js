@@ -11,7 +11,7 @@ vi.mock('../utils/logger.js', () => {
     const log = () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() });
     return { trayLogger: log(), createLogger: log, apiLogger: log(), settingsLogger: log() };
 });
-vi.mock('./cache.js', () => ({ trayMenuCache: {}, TRAY_CACHE_TTL: 0, invalidateProxiesCache: vi.fn() }));
+vi.mock('./cache.js', () => ({ trayMenuCache: {}, TRAY_CACHE_TTL: 0, invalidateProxiesCache: vi.fn(), invalidateCoreCaches: vi.fn() }));
 vi.mock('./run-config-cache.js', () => ({ invalidateRunConfigCache: vi.fn() }));
 vi.mock('@zephyr/shared', () => ({
     COMMANDS: {
