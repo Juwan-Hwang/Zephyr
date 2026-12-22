@@ -627,12 +627,13 @@ async function alignStoreWithStoppedTunPreference() {
     const settings = await invoke(COMMANDS.GET_SETTINGS).catch(() => null);
     if (!settings) return;
     let shown = settings.tun_enabled;
-    // Windows: an unelevated process starts the core without TUN whatever the
-    // preference says, and the backend reports TUN off (see
-    // `applicable_tun_preference`): show the same, so the switch offers the
-    // administrator relaunch instead of claiming TUN is on.
+    // Windows: without administrator rights (an elevated process or the TUN
+    // service) the core starts without TUN whatever the preference says, and
+    // the backend reports TUN off (see `applicable_tun_preference`): show the
+    // same, so the switch offers the service or the administrator relaunch
+    // instead of claiming TUN is on.
     if (navigator.userAgent.toLowerCase().includes('windows')
-        && await invoke(COMMANDS.IS_PROCESS_ELEVATED).catch(() => null) === false) {
+        && await invoke(COMMANDS.CAN_RUN_TUN).catch(() => null) === false) {
         shown = false;
     }
     if (shown === null || shown === undefined) {

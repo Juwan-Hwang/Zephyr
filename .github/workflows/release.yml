@@ -279,6 +279,22 @@ jobs:
         run: /tmp/download-bundled.sh "$PLATFORM" "$MIHOMO_VERSION" "$ARCH"
         shell: bash
 
+      # The TUN service (crates/service) ships in both Windows bundles as a
+      # resource (tauri.windows.conf.json), built for the bundle's target.
+      - name: Build TUN service (Windows)
+        if: matrix.platform == 'windows-latest'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ -n "$TARGET" ]; then
+            cargo build -p zephyr-service --release --locked --target "$TARGET"
+            cp "target/$TARGET/release/zephyr-service.exe" apps/desktop/src-tauri/service/
+          else
+            cargo build -p zephyr-service --release --locked
+            cp target/release/zephyr-service.exe apps/desktop/src-tauri/service/
+          fi
+        shell: bash
+
       - name: Create artifacts directory
         run: mkdir -p dist-artifacts
         shell: bash
