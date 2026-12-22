@@ -3,6 +3,20 @@ name: Update Scoop Bucket
 on:
   release:
     types: [published]
+  # 手动补跑：例如发布事件拿到了错误的标签时，填入正式标签（如 v2.6.4）重新分发
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to distribute (e.g. v2.6.4)"
+        required: true
+        type: string
+
+# 同一渠道的分发串行执行：后一个运行会在前一个推送之后再克隆、再做降级检查
+concurrency:
+  group: update-scoop
+  cancel-in-progress: false
+  # 默认只保留一个等待中的运行，新排队的会顶掉它；queue: max 让所有等待的运行按先后顺序都执行
+  queue: max
 
 permissions:
   contents: read
@@ -10,20 +24,63 @@ permissions:
 jobs:
   update-scoop:
     runs-on: ubuntu-latest
+    # 网络卡住时不能一直占着并发分组，挡住后面的发布
+    timeout-minutes: 30
     steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 预发布后缀须为非空、以点分隔的非空标识（如 -rc.1），拒绝 v2.7.0- 之类；
+          # 数字段不允许前导零（v02.7.0、rc.01 不合规，rc.0 和 rc.01a 合规）
+          pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          # 从草稿发布时，事件里可能还是草稿的临时标签（untagged-…），重新读取发布的标签；
+          # 只对空标签或临时标签重试，其他不合规的标签（如 AUR 收到预发布标签）直接拒绝
+          if [[ ( -z "$TAG" || "$TAG" == untagged-* ) && -z "$INPUT_TAG" && -n "$RELEASE_ID" ]]; then
+            for _ in 1 2 3 4 5 6; do
+              sleep 10
+              # 单次请求失败（如临时 5xx）不中断重试
+              # 单次请求限时 30 秒，卡住时按失败重试，不会一直占着串行队列
+              TAG=$(timeout 30 gh api "repos/${REPOSITORY}/releases/${RELEASE_ID}" --jq .tag_name) || TAG=""
+              [[ -n "$TAG" && "$TAG" != untagged-* ]] && break
+            done
+          fi
+          if [[ ! "$TAG" =~ $pattern ]]; then
+            echo "::error::Release tag '${TAG}' is not a version tag (vX.Y.Z); refusing to publish. Re-run this workflow manually with the correct tag."
+            exit 1
+          fi
+          # Scoop 的 Compare-Version 只把 alpha、beta、rc、pre 开头的后缀当成预发布，其他后缀（如 -1）会被当成比正式版更新，
+          # 之后发布正式版时用户不会收到更新；预发布后缀只接受这几种开头、后接数字段的写法（如 -rc.1），两边排序一致
+          if [[ "$TAG" == *-* && ! "${TAG#*-}" =~ ^(alpha|beta|rc|pre)(\.(0|[1-9][0-9]*))*$ ]]; then
+            echo "::error::Prerelease tag '${TAG}' is not ordered the same way by Scoop; only -alpha, -beta, -rc or -pre followed by numeric parts (e.g. -rc.1) can be published to Scoop."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
       - name: Compute SHA256 for Windows portable zips
         id: compute
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
+          set -euo pipefail
 
           X64_ZIP_URL="https://github.com/Juwan-Hwang/Zephyr/releases/download/${TAG}/Zephyr_x64-portable.zip"
           ARM64_ZIP_URL="https://github.com/Juwan-Hwang/Zephyr/releases/download/${TAG}/Zephyr_arm64-portable.zip"
 
-          curl -fsSL --proto =https --proto-redir =https -o win_x64.zip "$X64_ZIP_URL"
+          curl -fsSL --proto =https --proto-redir =https --connect-timeout 30 --max-time 600 --retry 3 -o win_x64.zip "$X64_ZIP_URL"
           WIN_X64_SHA=$(sha256sum win_x64.zip | cut -d' ' -f1)
 
-          curl -fsSL --proto =https --proto-redir =https -o win_arm64.zip "$ARM64_ZIP_URL"
+          curl -fsSL --proto =https --proto-redir =https --connect-timeout 30 --max-time 600 --retry 3 -o win_arm64.zip "$ARM64_ZIP_URL"
           WIN_ARM64_SHA=$(sha256sum win_arm64.zip | cut -d' ' -f1)
 
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
@@ -32,12 +89,106 @@ jobs:
 
       - name: Push updated Manifest to scoop-bucket
         if: env.WIN_X64_SHA != ''
+        shell: bash
         env:
           SCOOP_TOKEN: ${{ secrets.GH_PAT || secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          git clone https://x-access-token:${SCOOP_TOKEN}@github.com/Juwan-Hwang/scoop-bucket.git scoop-repo || exit 0
+          set -euo pipefail
+          # 预发布标识按 ASCII 顺序比较
+          export LC_ALL=C
+          # 克隆失败要让运行失败，不能显示成功却没有发布
+          if ! git clone "https://x-access-token:${SCOOP_TOKEN}@github.com/Juwan-Hwang/scoop-bucket.git" scoop-repo; then
+            echo "::error::Failed to clone scoop-bucket; nothing was published."
+            exit 1
+          fi
           cd scoop-repo
           mkdir -p bucket
+
+          # 防止手动补跑旧版本时把 bucket 里已发布的新版本覆盖回去（同版本重跑允许）。
+          # 按语义化版本的优先级比较：同一 X.Y.Z 下预发布版低于正式版，预发布标识逐段比较
+          # 数字段按去掉前导零后的长度再按字节比较，避免 bash 64 位整数溢出
+          num_cmp() {
+            local x="${1#"${1%%[!0]*}"}" y="${2#"${2%%[!0]*}"}"
+            x="${x:-0}"; y="${y:-0}"
+            if (( ${#x} < ${#y} )); then echo -1
+            elif (( ${#x} > ${#y} )); then echo 1
+            elif [[ "$x" < "$y" ]]; then echo -1
+            elif [[ "$x" > "$y" ]]; then echo 1
+            else echo 0
+            fi
+          }
+          semver_cmp() {
+            local a="$1" b="$2" a_core b_core a_pre="" b_pre="" i x y c
+            a_core="${a%%-*}"; b_core="${b%%-*}"
+            [[ "$a" == *-* ]] && a_pre="${a#*-}"
+            [[ "$b" == *-* ]] && b_pre="${b#*-}"
+            local -a ac bc ap bp
+            IFS=. read -r -a ac <<< "$a_core"
+            IFS=. read -r -a bc <<< "$b_core"
+            for i in 0 1 2; do
+              c=$(num_cmp "${ac[i]:-0}" "${bc[i]:-0}")
+              if [[ "$c" != 0 ]]; then echo "$c"; return; fi
+            done
+            if [[ -z "$a_pre" && -z "$b_pre" ]]; then echo 0; return; fi
+            if [[ -z "$a_pre" ]]; then echo 1; return; fi
+            if [[ -z "$b_pre" ]]; then echo -1; return; fi
+            IFS=. read -r -a ap <<< "$a_pre"
+            IFS=. read -r -a bp <<< "$b_pre"
+            for (( i = 0; i < ${#ap[@]} || i < ${#bp[@]}; i++ )); do
+              if (( i >= ${#ap[@]} )); then echo -1; return; fi
+              if (( i >= ${#bp[@]} )); then echo 1; return; fi
+              x="${ap[i]}"; y="${bp[i]}"
+              [[ "$x" == "$y" ]] && continue
+              if [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]; then
+                c=$(num_cmp "$x" "$y")
+                [[ "$c" == 0 ]] && continue
+                echo "$c"
+              elif [[ "$x" =~ ^[0-9]+$ ]]; then echo -1
+              elif [[ "$y" =~ ^[0-9]+$ ]]; then echo 1
+              elif [[ "$x" < "$y" ]]; then echo -1
+              else echo 1
+              fi
+              return
+            done
+            echo 0
+          }
+          # 与解析标签步骤相同的版本格式，用来校验 bucket 里现有的版本号
+          pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          CURRENT=""
+          if [[ -f bucket/zephyr.json ]]; then
+            # 清单存在却解析失败、或没有非空字符串 version（空文件、{}、null）时不能跳过降级检查
+            # 要求文件里恰好一个 JSON 值，避免多个值拼接后绕过下面的校验
+            if ! CURRENT=$(jq -ser 'if length == 1 then .[0].version | strings | select(length > 0) else empty end' bucket/zephyr.json); then
+              echo "::error::Existing bucket/zephyr.json cannot be parsed or has no version; refusing to overwrite it."
+              exit 1
+            fi
+          fi
+          # 上次失败留下的草稿临时版本号（untagged-…）不是有效版本，允许直接修正
+          if [[ "$CURRENT" == untagged-* ]]; then
+            echo "::warning::Scoop bucket has placeholder version ${CURRENT}; replacing it with ${VERSION}."
+            CURRENT=""
+          elif [[ -n "$CURRENT" && ! "v${CURRENT}" =~ $pattern ]]; then
+            echo "::error::Existing Scoop version '${CURRENT}' is not a valid version; refusing to overwrite it."
+            exit 1
+          # 现有版本的预发布后缀若不是 alpha、beta、rc、pre 开头（如 2.6.4-1），Scoop 会把它排在正式版之后，
+          # 与这里的语义化版本比较结果相反，无法判断覆盖后用户能否收到更新，拒绝自动覆盖，需人工处理
+          elif [[ "$CURRENT" == *-* && ! "${CURRENT#*-}" =~ ^(alpha|beta|rc|pre)(\.(0|[1-9][0-9]*))*$ ]]; then
+            echo "::error::Existing Scoop version '${CURRENT}' has a prerelease suffix that Scoop orders differently; refusing to overwrite it automatically."
+            exit 1
+          fi
+          if [[ -n "$CURRENT" && "$(semver_cmp "$VERSION" "$CURRENT")" == "-1" ]]; then
+            echo "::error::Scoop bucket already has ${CURRENT}, which is newer than ${VERSION}; refusing to downgrade."
+            exit 1
+          fi
+          # 同版本重跑时资产被替换过：清单必须跟着真实文件走，否则新安装都会校验失败；
+          # 但已缓存旧压缩包的用户会校验失败，需要 scoop cache rm zephyr，这里明确提示
+          if [[ -n "$CURRENT" && "$CURRENT" == "$VERSION" ]]; then
+            OLD_X64_SHA=$(jq -r '.architecture."64bit".hash // empty' bucket/zephyr.json)
+            OLD_ARM64_SHA=$(jq -r '.architecture.arm64.hash // empty' bucket/zephyr.json)
+            if [[ ( -n "$OLD_X64_SHA" && "$OLD_X64_SHA" != "$WIN_X64_SHA" ) || ( -n "$OLD_ARM64_SHA" && "$OLD_ARM64_SHA" != "$WIN_ARM64_SHA" ) ]]; then
+              echo "::warning::Release assets of ${VERSION} changed without a version bump; users with a cached zip must run 'scoop cache rm zephyr'. Prefer publishing a new version."
+            fi
+          fi
 
           cat > bucket/zephyr.json << EOF
           {
@@ -71,10 +222,10 @@ jobs:
             "autoupdate": {
               "architecture": {
                 "64bit": {
-                  "url": "https://github.com/Juwan-Hwang/Zephyr/releases/download/v\\$version/Zephyr_x64-portable.zip"
+                  "url": "https://github.com/Juwan-Hwang/Zephyr/releases/download/v\$version/Zephyr_x64-portable.zip"
                 },
                 "arm64": {
-                  "url": "https://github.com/Juwan-Hwang/Zephyr/releases/download/v\\$version/Zephyr_arm64-portable.zip"
+                  "url": "https://github.com/Juwan-Hwang/Zephyr/releases/download/v\$version/Zephyr_arm64-portable.zip"
                 }
               }
             }
