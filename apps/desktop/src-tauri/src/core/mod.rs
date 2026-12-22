@@ -173,8 +173,61 @@ impl ProxyEndpoint {
     }
 }
 
+/// The running core process: a child of this app, or (Windows) a core the
+/// TUN service runs for it with administrator rights.
+pub enum CoreChild {
+    Local(Child),
+    #[cfg(target_os = "windows")]
+    Service(crate::service_mode::ServiceCore),
+}
+
+impl From<Child> for CoreChild {
+    fn from(child: Child) -> Self {
+        Self::Local(child)
+    }
+}
+
+impl CoreChild {
+    /// The core's process ID.
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        match self {
+            Self::Local(child) => child.id(),
+            #[cfg(target_os = "windows")]
+            Self::Service(core) => core.id(),
+        }
+    }
+
+    /// Whether the core exited, without waiting (as `Child::try_wait`).
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Local(child) => child.try_wait(),
+            #[cfg(target_os = "windows")]
+            Self::Service(core) => core.try_wait(),
+        }
+    }
+
+    /// End the core (as `Child::kill`).
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Local(child) => child.kill(),
+            #[cfg(target_os = "windows")]
+            Self::Service(core) => core.kill(),
+        }
+    }
+
+    /// Wait for the core to exit (as `Child::wait`).
+    pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Local(child) => child.wait(),
+            #[cfg(target_os = "windows")]
+            Self::Service(core) => core.wait(),
+        }
+    }
+}
+
 pub struct CoreData {
-    process: Option<Child>,
+    process: Option<CoreChild>,
     last_secret: String,
     last_config_path: Option<String>,
     last_custom_args: Option<Vec<String>>,
@@ -219,14 +272,14 @@ impl CoreData {
     }
 
     #[must_use]
-    pub const fn process(&self) -> Option<&std::process::Child> {
+    pub const fn process(&self) -> Option<&CoreChild> {
         self.process.as_ref()
     }
-    pub const fn process_mut(&mut self) -> Option<&mut std::process::Child> {
+    pub const fn process_mut(&mut self) -> Option<&mut CoreChild> {
         self.process.as_mut()
     }
     #[must_use]
-    pub const fn take_process(&mut self) -> Option<Child> {
+    pub const fn take_process(&mut self) -> Option<CoreChild> {
         self.process.take()
     }
     #[must_use]
@@ -302,7 +355,7 @@ impl CoreData {
         self.last_log_path.as_deref()
     }
 
-    pub fn set_process(&mut self, p: Option<Child>) {
+    pub fn set_process(&mut self, p: Option<CoreChild>) {
         self.process = p;
     }
     pub fn set_last_secret(&mut self, s: String) {

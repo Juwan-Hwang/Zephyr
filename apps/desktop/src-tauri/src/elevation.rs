@@ -479,6 +479,85 @@ fn relaunch_elevated() -> Result<(), String> {
     }
 }
 
+/// Run `exe` with `params` through UAC and wait (up to `timeout`) for it to
+/// exit; returns its exit code. `Err("canceled")` when the user declined the
+/// prompt. Used for the TUN service's `install` and `uninstall`.
+///
+/// Blocks: call it on a worker thread. COM is set up on that thread for
+/// `ShellExecuteExW`.
+#[cfg(target_os = "windows")]
+pub(crate) fn run_elevated_and_wait(
+    exe: &std::path::Path,
+    params: &str,
+    timeout: std::time::Duration,
+) -> Result<u32, String> {
+    use std::ffi::OsStr;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    /// `SW_HIDE`: the service binary is a console program with nothing to show.
+    const SW_HIDE: i32 = 0;
+
+    // SAFETY: initialises COM for this thread; balanced below when it succeeded.
+    let com = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    } >= 0;
+    let verb = to_wide(OsStr::new("runas"));
+    let file = to_wide(exe.as_os_str());
+    let parameters = to_wide(OsStr::new(params));
+    // SAFETY: SHELLEXECUTEINFOW is a plain C struct for which all-zero means
+    // "not set" in every field (null pointers, no flags).
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>())
+        .map_err(|e| format!("SHELLEXECUTEINFOW size: {e}"))?;
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = parameters.as_ptr();
+    info.nShow = SW_HIDE;
+    // SAFETY: `info` is initialised and every string it points to outlives the call.
+    let launched = unsafe { ShellExecuteExW(&mut info) } != 0;
+    // SAFETY: reads the calling thread's last-error value.
+    let launch_error = unsafe { GetLastError() };
+    if com {
+        // SAFETY: balances the successful CoInitializeEx above.
+        unsafe { CoUninitialize() };
+    }
+    if !launched {
+        return Err(if launch_error == ERROR_CANCELLED {
+            "canceled".to_owned()
+        } else {
+            format!("Elevated launch failed (error {launch_error})")
+        });
+    }
+    let process = info.hProcess;
+    if process.is_null() {
+        return Err("Elevated launch returned no process".to_owned());
+    }
+    let wait_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: `process` is the launched process's handle (SEE_MASK_NOCLOSEPROCESS).
+    let finished = unsafe { WaitForSingleObject(process, wait_ms) } == WAIT_OBJECT_0;
+    let mut code = 0_u32;
+    // SAFETY: as above; `code` is a valid out-pointer.
+    let read = finished && unsafe { GetExitCodeProcess(process, &mut code) } != 0;
+    // SAFETY: the handle is ours (SEE_MASK_NOCLOSEPROCESS) and closed once.
+    unsafe { CloseHandle(process) };
+    if !read {
+        return Err(format!("{} did not finish in time", exe.display()));
+    }
+    Ok(code)
+}
+
 /// Whether the app runs elevated. Only meaningful on Windows, where TUN needs it.
 #[tauri::command]
 #[cfg(target_os = "windows")]

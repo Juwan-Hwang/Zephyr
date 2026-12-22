@@ -2986,6 +2986,8 @@ html:not(.dark) .btn-ghost.active { color: var(--accent-ink); }
 .row-action + .row-action { margin-inline-start: 0; }
 .flex > .row-action:not(:last-child) { margin-inline-end: 0; }
 .row-action svg { width: 14px; height: 14px; }
+/* Its display above must not beat the .hidden utility (uno loads first). */
+.row-action.hidden { display: none; }
 /* Flatpak builds (#1449): where updates come from, in place of "Check for
    Updates" — a quiet read-out, not an action. */
 .update-source-pill {
