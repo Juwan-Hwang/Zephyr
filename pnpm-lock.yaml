@@ -1965,10 +1965,6 @@ packages:
     resolution: {integrity: sha512-7VD35dP9lPgD6E8QIlQcFxUv28cu04HE7EsLOzb4fvbJmdy3NazgLGMd+SGrZWjob0ZPYubRz95Am9M7bH/RDQ==}
     engines: {node: 20 || >=22}
 
-  glob@15.0.9:
-    resolution: {integrity: sha512-EhPyXcDQZ2vj4bNPJp4+W69z70+i0WgA5CwgQhvGfJ7liP7r2hFHBC3n9W6eS/dxWqOgvWLHDw26W/PO7LVsAA==}
-    engines: {node: 20 || >=22}
-
   globals@17.15.0:
     resolution: {integrity: sha512-OyBOdPnzu9B2lFpums9/4wcyNHx4haAxY2X5PgO9LqCvXJgKYMMr/1y4TU7om/vTy4eYqRsVes1ZTJEJYKap8Q==}
     engines: {node: '>=18'}
@@ -3038,7 +3034,7 @@ snapshots:
 
   '@bundled-es-modules/glob@15.0.5':
     dependencies:
-      glob: 15.0.9
+      glob: 15.0.8
       path: 0.12.7
       url: 0.11.4
 
@@ -4580,11 +4576,6 @@ snapshots:
       tslib: 2.9.1
 
   glob@15.0.8:
-    dependencies:
-      minimatch: 11.0.18
-      path-scurry: 4.1.4
-
-  glob@15.0.9:
     dependencies:
       minimatch: 11.0.18
       path-scurry: 4.1.4
