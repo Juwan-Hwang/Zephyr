@@ -3,6 +3,20 @@ name: Update Winget Package
 on:
   release:
     types: [published]
+  # 手动补跑：例如发布事件拿到了错误的标签时，填入正式标签（如 v2.6.4）重新分发
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to distribute (e.g. v2.6.4)"
+        required: true
+        type: string
+
+# 同一渠道的分发串行执行：后一个运行会在前一个推送之后再克隆、再做降级检查
+concurrency:
+  group: update-winget
+  cancel-in-progress: false
+  # 默认只保留一个等待中的运行，新排队的会顶掉它；queue: max 让所有等待的运行按先后顺序都执行
+  queue: max
 
 permissions:
   contents: read
@@ -12,16 +26,43 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout Zephyr
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 预发布后缀须为非空、以点分隔的非空标识（如 -rc.1），拒绝 v2.7.0- 之类；
+          # 数字段不允许前导零（v02.7.0、rc.01 不合规，rc.0 和 rc.01a 合规）
+          pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          # 从草稿发布时，事件里可能还是草稿的临时标签（untagged-…），重新读取发布的标签；
+          # 只对空标签或临时标签重试，其他不合规的标签（如 AUR 收到预发布标签）直接拒绝
+          if [[ ( -z "$TAG" || "$TAG" == untagged-* ) && -z "$INPUT_TAG" && -n "$RELEASE_ID" ]]; then
+            for _ in 1 2 3 4 5 6; do
+              sleep 10
+              # 单次请求失败（如临时 5xx）不中断重试
+              TAG=$(gh api "repos/${REPOSITORY}/releases/${RELEASE_ID}" --jq .tag_name) || TAG=""
+              [[ -n "$TAG" && "$TAG" != untagged-* ]] && break
+            done
+          fi
+          if [[ ! "$TAG" =~ $pattern ]]; then
+            echo "::error::Release tag '${TAG}' is not a version tag (vX.Y.Z); refusing to publish. Re-run this workflow manually with the correct tag."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - name: Compute package metadata
         id: package_meta
         shell: bash
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
           SERVER_URL: ${{ github.server_url }}
           REPOSITORY: ${{ github.repository }}
         run: |
@@ -37,6 +78,7 @@ jobs:
         with:
           identifier: Juwan.Zephyr
           version: ${{ steps.package_meta.outputs.version }}
+          release-tag: ${{ steps.tag.outputs.tag }}
           # Only publish full NSIS installers (x64 + arm64, user scope) so WinGet
           # never fails validation with duplicate installer entries from lite/MSI variants.
           installers-regex: '-setup-full\.exe$'
