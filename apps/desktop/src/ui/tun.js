@@ -15,6 +15,7 @@ import { postRestartRecovery, restartedProfile } from './lifecycle.js';
 import { currentProfile } from './active-profile.js';
 import { renderTunStatus } from './tun-status.js';
 import { Bus, Events } from './events.js';
+import { chooseWindowsTunPrivilege, INSTALLABLE_SERVICE_STATES, CORE_STOPPED_PREFIX } from './tun-privilege.js';
 
 /**
  * The backend's answer when the user stopped the core before a root restart
@@ -23,6 +24,8 @@ import { Bus, Events } from './events.js';
 const CORE_STOPPED_BEFORE_START = 'core was stopped by the user before the start ran';
 /** The backend's answer when the user stopped the core during the root restart (`CORE_STOPPED_MEANWHILE`). */
 const CORE_STOPPED_MEANWHILE = 'core was stopped by the user meanwhile';
+/** Marks a privilege-grant restart whose core came back running without TUN. */
+const TUN_NOT_ACTIVE = 'TUN_NOT_ACTIVE';
 
 // Records the TUN preference only, for callers that
 // have already applied TUN to the running core themselves — `patch_settings`
@@ -147,18 +150,23 @@ async function revealMainWindow() {
 }
 
 /**
- * Windows: TUN needs an elevated process (the core inherits the app's token).
- * Offer to relaunch Zephyr as administrator, the counterpart of the macOS root
- * restart and the Linux permission grant. When the process is already
- * elevated it reports the failure itself (relaunching would not help).
+ * Windows: TUN needs a core with administrator rights, the counterpart of
+ * the macOS root restart and the Linux permission grant. Two ways get one:
+ * the TUN service (Windows asks once to install it, then every start runs the
+ * core through it, with no restart of Zephyr and no further prompt), or
+ * relaunching the whole app as administrator. When the process is already
+ * elevated it reports the failure itself (neither would help).
  *
  * @param {Record<string, string>} t
+ * @param {(notice: string) => Promise<boolean>} restartIntoTun records TUN as on
+ *   and restarts the core, which then runs through the service; false when
+ *   TUN could not be recorded, so nothing was restarted.
  * @returns {Promise<boolean>} Whether the failure was reported here: true
- *   once this told the user something (or the relaunch ran); false when
+ *   once this told the user something (or ran the chosen fix); false when
  *   elevation could not be checked, the window could not be shown for the
  *   prompt, or the user declined, so the caller reports the original failure.
  */
-async function offerWindowsAdminRelaunch(t) {
+async function offerWindowsTunPrivilege(t, restartIntoTun) {
     const elevated = await invoke(COMMANDS.IS_PROCESS_ELEVATED).catch(() => null);
     if (elevated === true) {
         // Already administrator: "run as administrator" would be wrong advice.
@@ -166,19 +174,116 @@ async function offerWindowsAdminRelaunch(t) {
         return true;
     }
     if (elevated !== false) return false;
-    // A standard account can't elevate as itself: say so instead of offering a restart that fails.
+    // A standard account can't elevate as itself (nor install the service):
+    // say so instead of offering a fix that fails.
     if (await invoke(COMMANDS.CAN_ELEVATE_AS_SELF).catch(() => null) === false) {
         showNotification(t.tunWindowsNotAdmin || 'TUN mode needs administrator rights, and this Windows account is not an administrator', 'error');
         return true;
     }
+    /** @type {{ runningCorePrivileged?: boolean, serviceRunsCore?: boolean } | null} */
+    const privilege = await invoke(COMMANDS.GET_TUN_PRIVILEGE).catch(() => null);
+    if (privilege?.runningCorePrivileged === true) {
+        // The core already runs with administrator rights (through the
+        // service): restarting it would only drop connections.
+        showNotification(t.tunFailedElevated || "Couldn't turn on TUN mode. Check the core log for details", 'error');
+        return true;
+    }
+    const service = await invoke(COMMANDS.GET_TUN_SERVICE_STATUS).catch(() => null);
+    if (service?.state === 'ready' && privilege?.serviceRunsCore !== false) {
+        // The service is installed for this account, but the running core was
+        // started without it (it was installed after the start): a restart
+        // runs the core through it, with no prompt.
+        await restartIntoTun(t.tunServiceRestarting || 'Restarting the core through the TUN service...');
+        return true;
+    }
     // A prompt in a window that stayed hidden would hold the switch forever.
     if (!(await revealMainWindow())) return false;
-    const relaunch = await showConfirmModal(
-        'TUN',
-        t.tunWindowsAdminPrompt || 'TUN mode needs administrator rights. Restart Zephyr as administrator?'
-    );
+    /** @type {'service' | 'relaunch' | null} */
+    let choice;
+    if (privilege?.serviceRunsCore !== false && INSTALLABLE_SERVICE_STATES.has(service?.state)) {
+        choice = await chooseWindowsTunPrivilege(t, { outdated: service?.state === 'outdated' });
+    } else {
+        // No service to offer (a portable build, its status is unknown, or the
+        // service would not run this core: a legacy core name or a core folder
+        // on a network share, so installing it could not turn TUN on): the
+        // administrator relaunch is the only way.
+        const relaunch = await showConfirmModal(
+            'TUN',
+            t.tunWindowsAdminPrompt || 'TUN mode needs administrator rights. Restart Zephyr as administrator?'
+        );
+        choice = relaunch ? 'relaunch' : null;
+    }
     // Declined: the failure may not be about rights at all, so report it as is.
-    if (!relaunch) return false;
+    if (choice === 'service') return installServiceForTun(t, restartIntoTun);
+    if (choice === 'relaunch') {
+        await relaunchAsAdminForTun(t);
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Start the core again after a service change stopped the one the service
+ * ran (it now runs through the new service, or locally without it).
+ * @param {Record<string, string>} t
+ * @param {string} failedNotice
+ */
+async function restartStoppedCore(t, failedNotice) {
+    try {
+        const coreResult = await restartOnCurrentProfile();
+        if (coreResult?.secret) {
+            setSecret(coreResult.secret);
+            setWsSecret(coreResult.secret);
+        }
+    } catch (restartErr) {
+        tunLogger.error('Core restart after a TUN service change failed', restartErr);
+        showNotification(failedNotice, 'error');
+    }
+}
+
+/**
+ * Install the TUN service (one UAC prompt), then restart the core with TUN.
+ * @param {Record<string, string>} t
+ * @param {(notice: string) => Promise<boolean>} restartIntoTun
+ * @returns {Promise<boolean>} always true: the outcome was reported here.
+ */
+async function installServiceForTun(t, restartIntoTun) {
+    /** @type {{ coreStopped?: boolean } | null} */
+    let status;
+    try {
+        status = await invoke(COMMANDS.INSTALL_TUN_SERVICE);
+    } catch (err) {
+        tunLogger.error('TUN service install failed', err);
+        if (err === 'canceled') {
+            showNotification(t.tunAuthCanceled || 'Authorization canceled', 'error');
+        } else if (err === 'not_admin_user') {
+            showNotification(t.tunWindowsNotAdmin || 'TUN mode needs administrator rights, and this Windows account is not an administrator', 'error');
+        } else {
+            showNotification(t.tunServiceInstallFailed || 'Could not install the TUN service. You can restart Zephyr as administrator instead.', 'error');
+        }
+        if (typeof err === 'string' && err.startsWith(CORE_STOPPED_PREFIX)) {
+            // An update that failed half way stopped the core the old
+            // service ran: start it again (now without the service).
+            Bus.emit(Events.TUN_SERVICE_CHANGED);
+            await restartStoppedCore(t, t.tunServiceChangeRestartFailed || 'The TUN service change failed and the core stopped; it could not be restarted');
+        }
+        return true;
+    }
+    Bus.emit(Events.TUN_SERVICE_CHANGED);
+    const restarted = await restartIntoTun(t.tunServiceInstalled || 'TUN service installed. Restarting core...');
+    // TUN could not be recorded, so nothing was restarted: an update that
+    // stopped the core the old service ran must still bring it back.
+    if (!restarted && status?.coreStopped) {
+        await restartStoppedCore(t, t.tunServiceInstallRestartFailed || 'The TUN service was installed, but the core failed to restart');
+    }
+    return true;
+}
+
+/**
+ * Relaunch Zephyr as administrator with TUN recorded as on.
+ * @param {Record<string, string>} t
+ */
+async function relaunchAsAdminForTun(t) {
     try {
         // On success the app exits and the elevated instance starts with TUN on.
         await invoke(COMMANDS.RESTART_AS_ADMIN, { enableTun: true });
@@ -194,7 +299,6 @@ async function offerWindowsAdminRelaunch(t) {
             showNotification(t.tunWindowsRelaunchFailed || 'Could not restart as administrator', 'error');
         }
     }
-    return true;
 }
 
 /**
@@ -204,7 +308,7 @@ async function offerWindowsAdminRelaunch(t) {
  * for the profile that actually loaded rather than the requested one.
  * @returns {Promise<any>} what restartCore returned
  */
-async function restartOnCurrentProfile() {
+export async function restartOnCurrentProfile() {
     const settings = await invoke(COMMANDS.GET_SETTINGS);
     const requested = currentProfile(settings, 'config.yaml');
     const coreResult = await restartCore(requested, settings.custom_args || []);
@@ -292,6 +396,125 @@ export function initTunToggle() {
         let tunWriteInstance = null;
         const currentTunWrite = () => tunWriteGeneration === null
             || (tunWriteGeneration === coreReplacements() && !coreReplacementInProgress());
+
+        /**
+         * After a privilege grant (the Linux permission, the Windows TUN
+         * service): record TUN as on and restart the core, which now gets
+         * the rights it lacked. A failed restart records TUN off again and
+         * brings the core back without it.
+         * @param {string} grantedNotice what the grant did, shown before the restart
+         * @returns {Promise<boolean>} false when TUN could not be recorded as
+         *   on, so nothing was restarted
+         */
+        const restartIntoTun = async (grantedNotice) => {
+            try {
+                // Recorded *before* anything is restarted, and a
+                // failure here ends the flow rather than continuing.
+                //
+                // The restart regenerates `run_config.yaml` from the
+                // stored preference, and `prepare_runtime_config`
+                // lets `tun_enabled` override whatever the live patch
+                // wrote. So with this write failed, restarting would
+                // set `tun.enable: false` and bring the core up
+                // without TUN — the restart would undo the change it
+                // was meant to apply, and the toggle would then claim
+                // TUN is on while the running core has no TUN.
+                //
+                // Letting it throw is not an option either:
+                // `catch (retryErr)` would record `false` (correct),
+                // but it also runs a fallback restart — and the core
+                // was never stopped in this path, so that restarts a
+                // healthy core and blames it for a settings write.
+                // Leaving the core as it is keeps the state exactly
+                // as it was before the privilege grant.
+                await invoke(RECORD_TUN_ENABLED, { enable: true, alreadyApplied: false });
+            } catch (recordErr) {
+                tunLogger.error('failed to record tun_enabled after the privilege grant', recordErr);
+                showNotification(
+                    t.tunPrefSaveFailedNotEnabled,
+                    'warning'
+                );
+                return false;
+            }
+            showNotification(grantedNotice, 'success');
+            try {
+                try { await invoke(COMMANDS.STOP_CORE); } catch (_) {}
+                const coreResult = await restartOnCurrentProfile();
+                if (coreResult?.secret) {
+                    setSecret(coreResult.secret);
+                    setWsSecret(coreResult.secret);
+                }
+                // Best-effort, as on the normal TUN path: the core
+                // is up with TUN by now, so a rejection here must
+                // not reach the retry-failure handling below.
+                await closeAllConnections().catch((e) =>
+                    tunLogger.warn('closeAllConnections failed after TUN retry', e)
+                );
+                // A started core is not proof of TUN: if the TUN service
+                // went away after the grant, the core starts locally with
+                // TUN forced off. Only a core that says TUN is on is
+                // reported as on; one that says off is a failure, and an
+                // unreadable answer leaves the state unknown (the
+                // preference stays on, and the next status sync settles it).
+                const running = await getConfig().catch(() => null);
+                const tunNow = /** @type {any} */ (running)?.tun?.enable;
+                if (tunNow === false) {
+                    throw new Error(`${TUN_NOT_ACTIVE}: the restarted core runs without TUN`);
+                }
+                if (tunNow !== true) {
+                    tunLogger.warn('TUN state unreadable after the privilege-grant restart');
+                    showUnknown();
+                    return true;
+                }
+
+                appStore.set('isTunEnabled', true);
+                toggle.checked = true;
+                toggle.indeterminate = false;
+                delete toggle.dataset.tunUnknown;
+                renderTunStatus(statusText, true);
+                showNotification(t.tunEnabled, 'success');
+            } catch (retryErr) {
+                const reason = String(/** @type {any} */ (retryErr)?.message ?? retryErr);
+                if (reason.includes(CORE_STOPPED_BEFORE_START) || reason.includes(CORE_STOPPED_MEANWHILE)) {
+                    // The user stopped the core while this restart ran:
+                    // nothing failed, and nothing is started again. TUN stays
+                    // recorded as on for their next start.
+                    toggle.checked = false;
+                    toggle.indeterminate = false;
+                    renderTunStatus(statusText, false);
+                    return true;
+                }
+                tunLogger.error('TUN retry failed after the privilege grant', retryErr);
+                // The retry did not bring TUN up, so record the
+                // preference as off rather than leaving it at the
+                // value written before the attempt.
+                //
+                try {
+                    await recordCurrentTun(false);
+                } catch (recordErr) {
+                    tunLogger.error('failed to record tun_enabled=false after retry failure', recordErr);
+                    showNotification(t.tunPrefSaveFailedOff, 'warning');
+                    // Only the native applied marker proves the
+                    // in-memory preference is off despite a disk failure.
+                    if (!String(recordErr).includes('TUN_RECORD_APPLIED:')) {
+                        showUnknown();
+                        return true;
+                    }
+                }
+                // A core that came back running without TUN is already the
+                // fallback: starting it again would only drop its
+                // connections a second time.
+                if (!reason.includes(TUN_NOT_ACTIVE)) {
+                    try {
+                        await restartOnCurrentProfile();
+                    } catch (restartErr) {
+                        tunLogger.error('Core restart without TUN also failed', restartErr);
+                    }
+                }
+                showNotification(t.tunFailed || 'TUN mode failed after permission grant', 'error');
+            }
+            return true;
+        };
 
         try {
             // On macOS, handle TUN mode with root privileges
@@ -634,88 +857,13 @@ export function initTunToggle() {
                     }
 
                     if (permissionGranted) {
-                        try {
-                            // Recorded *before* anything is restarted, and a
-                            // failure here ends the flow rather than continuing.
-                            //
-                            // The restart regenerates `run_config.yaml` from the
-                            // stored preference, and `prepare_runtime_config`
-                            // lets `tun_enabled` override whatever the live patch
-                            // wrote. So with this write failed, restarting would
-                            // set `tun.enable: false` and bring the core up
-                            // without TUN — the restart would undo the change it
-                            // was meant to apply, and the toggle would then claim
-                            // TUN is on while the running core has no TUN.
-                            //
-                            // Letting it throw is not an option either:
-                            // `catch (retryErr)` would record `false` (correct),
-                            // but it also runs a fallback restart — and the core
-                            // was never stopped in this path, so that restarts a
-                            // healthy core and blames it for a settings write.
-                            // Leaving the core as it is keeps the state exactly
-                            // as it was before the permission grant.
-                            await invoke(RECORD_TUN_ENABLED, { enable: true, alreadyApplied: false });
-                        } catch (recordErr) {
-                            tunLogger.error('failed to record tun_enabled after permission grant', recordErr);
-                            showNotification(
-                                t.tunPrefSaveFailedNotEnabled,
-                                'warning'
-                            );
-                            return;
-                        }
-                        showNotification(t.tunLinuxPermissionGranted || 'Permission granted. Restarting core...', 'success');
-                        try {
-                            try { await invoke(COMMANDS.STOP_CORE); } catch (_) {}
-                            const coreResult = await restartOnCurrentProfile();
-                            if (coreResult?.secret) {
-                                setSecret(coreResult.secret);
-                                setWsSecret(coreResult.secret);
-                            }
-                            // Best-effort, as on the normal TUN path: the core
-                            // is up with TUN by now, so a rejection here must
-                            // not reach the retry-failure handling below.
-                            await closeAllConnections().catch((e) =>
-                                tunLogger.warn('closeAllConnections failed after TUN retry', e)
-                            );
-
-                            appStore.set('isTunEnabled', true);
-                            toggle.checked = true;
-                            toggle.indeterminate = false;
-                            delete toggle.dataset.tunUnknown;
-                            renderTunStatus(statusText, true);
-                            showNotification(t.tunEnabled, 'success');
-                            return;
-                        } catch (retryErr) {
-                            tunLogger.error('TUN retry failed after permission grant', retryErr);
-                            // The retry did not bring TUN up, so record the
-                            // preference as off rather than leaving it at the
-                            // value written before the attempt.
-                            //
-                            try {
-                                await recordCurrentTun(false);
-                            } catch (recordErr) {
-                                tunLogger.error('failed to record tun_enabled=false after retry failure', recordErr);
-                                showNotification(t.tunPrefSaveFailedOff, 'warning');
-                                // Only the native applied marker proves the
-                                // in-memory preference is off despite a disk failure.
-                                if (!String(recordErr).includes('TUN_RECORD_APPLIED:')) {
-                                    showUnknown();
-                                    return;
-                                }
-                            }
-                            try {
-                                await restartOnCurrentProfile();
-                            } catch (restartErr) {
-                                tunLogger.error('Core restart without TUN also failed', restartErr);
-                            }
-                            showNotification(t.tunFailed || 'TUN mode failed after permission grant', 'error');
-                        }
+                        await restartIntoTun(t.tunLinuxPermissionGranted || 'Permission granted. Restarting core...');
                     }
                 }
-            } else if (!(isWindows && enable && await offerWindowsAdminRelaunch(t).catch((e) => {
+            } else if (!(isWindows && enable && await offerWindowsTunPrivilege(t, restartIntoTun).catch((e) => {
                 // The prompt itself failed (window or modal error): still
                 // tell the user TUN did not start.
-                tunLogger.warn('Windows admin relaunch prompt failed', e);
+                tunLogger.warn('Windows TUN privilege prompt failed', e);
                 return false;
             }))) {
                 // Both messages are about turning TUN on (and the advice

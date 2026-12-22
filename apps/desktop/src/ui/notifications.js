@@ -435,6 +435,23 @@ export function showConfirmModal(title, message = '', options = {}) {
 }
 
 /**
+ * `showModal`, waiting for a dialog already open to close instead of
+ * returning null at once: for a prompt that must be answered, such as one a
+ * tray or shortcut action raises while another dialog is up. Shares the
+ * confirmation queue, so it never races a queued confirmation.
+ * @param {Parameters<typeof showModal>} args
+ * @returns {ReturnType<typeof showModal>}
+ */
+export function showModalWhenFree(...args) {
+    const run = _confirmQueue.then(async () => {
+        while (_modalOpen) await _modalReleased;
+        return showModal(...args);
+    });
+    _confirmQueue = run.then(() => undefined, () => undefined);
+    return run;
+}
+
+/**
  * @param {string} title
  * @param {string} [message]
  * @param {{ danger?: boolean, confirmText?: string, points?: { tone: 'danger' | 'success', label: string, text: string }[] }} [options]

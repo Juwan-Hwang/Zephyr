@@ -33,8 +33,9 @@ use super::tun_manager::{
     kill_managed_root_mihomo_as_root_verified, restart_core_as_root, set_tun_mode,
 };
 use super::{
-    wait_for_start_lock, AppPaths, CoreData, CoreStartResult, MihomoState, ProxyEndpoint,
-    ProxyScheme, StartLockWait, CORE_ALREADY_STARTING, CORE_START_LOCK, CORE_START_LOCK_TIMEOUT,
+    wait_for_start_lock, AppPaths, CoreChild, CoreData, CoreStartResult, MihomoState,
+    ProxyEndpoint, ProxyScheme, StartLockWait, CORE_ALREADY_STARTING, CORE_START_LOCK,
+    CORE_START_LOCK_TIMEOUT,
 };
 
 #[cfg(target_os = "windows")]
@@ -1170,41 +1171,43 @@ fn parse_proxy_endpoint(yaml_val: &serde_yaml::Value) -> Option<ProxyEndpoint> {
     extract_configured_proxy_endpoint_from_yaml(yaml_val)
 }
 
+/// Prefix of the error a start (or a settings save) gives for a custom core
+/// argument the app reserves; the argument follows after `": "`. The
+/// frontend matches it to say so in the user's language.
+pub const RESERVED_CORE_ARG: &str = "reserved_core_arg";
+
+/// The error for `arg`, a reserved custom core argument.
+#[must_use]
+pub fn reserved_core_arg_error(arg: &str) -> String {
+    format!("{RESERVED_CORE_ARG}: {arg}")
+}
+
+/// The first of `args` the app reserves (see [`validate_custom_args`]), for
+/// the settings page to refuse before it saves them.
+#[tauri::command]
+#[must_use]
+#[allow(clippy::needless_pass_by_value)]
+pub fn find_reserved_core_arg(args: Vec<String>) -> Option<String> {
+    zephyr_service::core_args::first_reserved(&args).map(str::to_owned)
+}
+
+/// Custom core arguments, trimmed and without empty ones.
+///
+/// The app starts the core with `-d . -f run_config.yaml` and writes the
+/// controller and its secret into `run_config.yaml` itself, on every
+/// platform; an argument that overrides those or opens another controller,
+/// socket or UI (the rule the Windows TUN service applies too, see
+/// `zephyr_service::core_args`) is refused with [`RESERVED_CORE_ARG`].
 fn validate_custom_args(custom_args: &[String]) -> Result<Vec<String>, String> {
-    let mut safe_custom_args = Vec::with_capacity(custom_args.len());
-
-    let blocked_args = [
-        "-d",
-        "--directory",
-        "-f",
-        "--config",
-        "-ext-ctl",
-        "--external-controller",
-        "-secret",
-        "--secret",
-    ];
-
-    for arg in custom_args {
-        let trimmed = arg.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let arg_lower = trimmed.to_lowercase();
-        let is_blocked = blocked_args
-            .iter()
-            .any(|&b| arg_lower == b || arg_lower.starts_with(&format!("{b}=")));
-
-        if is_blocked {
-            return Err(format!(
-                "Argument '{trimmed}' is not allowed for security reasons"
-            ));
-        }
-
-        safe_custom_args.push(trimmed.to_owned());
+    if let Some(arg) = zephyr_service::core_args::first_reserved(custom_args) {
+        return Err(reserved_core_arg_error(arg));
     }
-
-    Ok(safe_custom_args)
+    Ok(custom_args
+        .iter()
+        .map(|arg| arg.trim())
+        .filter(|arg| !arg.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Global user preferences to inject into runtime config.
@@ -2277,16 +2280,174 @@ async fn read_optional_log_text(log_path: Option<&Path>) -> String {
     }
 }
 
-async fn retry_spawn_after_cache_lock(
-    mut retry_cmd: Command,
-    retry_log_path: Option<PathBuf>,
-    attempted_log: &mut Option<PathBuf>,
-) -> Result<(std::process::Child, Option<PathBuf>), String> {
-    let mut retry_child = retry_cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn mihomo on retry: {e}"))?;
+/// How a start runs the core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreLauncher {
+    /// A child process of this app.
+    Local,
+    /// Through the TUN service, with administrator rights (Windows, when this
+    /// process is not elevated and the service is installed for this user).
     #[cfg(target_os = "windows")]
-    assign_core_to_job(&retry_child);
+    Service,
+}
+
+/// Whether a core started with `launcher` gets administrator rights: through
+/// the service, or locally from an elevated process.
+#[cfg(target_os = "windows")]
+fn core_runs_privileged(launcher: CoreLauncher) -> bool {
+    matches!(launcher, CoreLauncher::Service) || crate::elevation::is_elevated()
+}
+
+/// Whether the run config `final_config` turns TUN on, as the core reads it:
+/// no `tun` section, or one without `enable`, is off; `None` when it cannot
+/// be told (the config does not parse, or `enable` is not a boolean).
+#[cfg(any(target_os = "windows", test))]
+fn run_config_tun(final_config: &str) -> Option<bool> {
+    let value: serde_yaml::Value = serde_yaml::from_str(final_config).ok()?;
+    let Some(tun) = crate::config_manager::merged_entry(&value, "tun", 0) else {
+        return Some(false);
+    };
+    if unwrap_yaml_tags(tun).is_null() {
+        return Some(false);
+    }
+    crate::config_manager::merged_entry(tun, "enable", 0)
+        .map_or(Some(false), |enable| unwrap_yaml_tags(enable).as_bool())
+}
+
+/// Whether a start through the TUN service that failed with `error` may run
+/// the core locally instead: only when the service could not be reached or
+/// did not answer (`service_mode::TUN_SERVICE_UNREACHABLE`; a refusal would
+/// refuse a local start for the same reason, or is about rights) and the run
+/// config has TUN off (`run_tun`, see [`run_config_tun`]), so it needs no
+/// administrator rights.
+#[cfg(any(target_os = "windows", test))]
+fn may_run_locally_after_service_failure(error: &str, run_tun: Option<bool>) -> bool {
+    run_tun == Some(false) && error.starts_with(crate::service_mode::TUN_SERVICE_UNREACHABLE)
+}
+
+/// The command that runs the core as a child of this app.
+fn local_core_command(exe_path: &Path, safe_custom_args: &[String], core_dir: &Path) -> Command {
+    let mut cmd = Command::new(exe_path);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Place mihomo in its own process group so we can kill the entire
+        // group (including any child processes mihomo may spawn) without
+        // affecting the Tauri main process.
+        cmd.process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            // Ask the kernel to send SIGTERM to mihomo when its parent
+            // (the Tauri main process) dies — even from SIGKILL.
+            // This prevents mihomo from becoming an orphan process.
+            #[allow(clippy::cast_possible_wrap)]
+            let parent_pid = std::process::id() as libc::pid_t;
+            // Safety: pre_exec runs between fork and exec; prctl and getppid
+            // are async-signal-safe syscalls with no memory safety implications.
+            #[allow(clippy::multiple_unsafe_ops_per_block)]
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGTERM as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    ) == -1
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // Prevent race condition if parent died before prctl was set.
+                    // getppid is async-signal-safe.
+                    // Use from_raw_os_error to avoid heap allocation (not
+                    // async-signal-safe) in the pre_exec closure.
+                    if libc::getppid() != parent_pid {
+                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+    cmd.args(["-d", "."]);
+    cmd.args(["-f", "run_config.yaml"]);
+    for arg in safe_custom_args {
+        cmd.arg(arg);
+    }
+    cmd.current_dir(core_dir);
+    cmd
+}
+
+/// Pick and open the log file for one start attempt. Picking it stats and
+/// creates files, so it runs on the blocking pool.
+async fn open_start_log(
+    app_data_dir: &Path,
+    log_suffix: &'static str,
+) -> Result<Option<(std::fs::File, PathBuf)>, String> {
+    let data_dir = app_data_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || open_core_log_for_start(&data_dir, log_suffix))
+        .await
+        .map_err(|e| format!("Failed to prepare mihomo log: {e}"))
+}
+
+/// Start the core once, its output going to `log`. Only the Windows
+/// service launcher awaits anything.
+#[cfg_attr(not(target_os = "windows"), allow(clippy::unused_async))]
+async fn launch_core(
+    launcher: CoreLauncher,
+    exe_path: &Path,
+    safe_custom_args: &[String],
+    core_dir: &Path,
+    log: Option<(std::fs::File, PathBuf)>,
+) -> Result<CoreChild, String> {
+    match launcher {
+        CoreLauncher::Local => {
+            let mut cmd = local_core_command(exe_path, safe_custom_args, core_dir);
+            attach_opened_log_file(&mut cmd, log.map(|(file, _)| file));
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed to spawn mihomo: {e}"))?;
+            // Into the Job before anything waits on the core: an app that
+            // quits during the startup checks ends it with the Job.
+            #[cfg(target_os = "windows")]
+            assign_core_to_job(&child);
+            Ok(child.into())
+        }
+        #[cfg(target_os = "windows")]
+        CoreLauncher::Service => {
+            // The service runs its own copy of the core and appends to the
+            // log file itself, opening it as this user.
+            let log_path = log.map(|(_, path)| path);
+            let dir = core_dir.to_path_buf();
+            let args = safe_custom_args.to_vec();
+            tokio::task::spawn_blocking(move || {
+                crate::service_mode::spawn_core(&dir, &args, log_path.as_deref())
+                    .map(CoreChild::Service)
+            })
+            .await
+            .map_err(|e| format!("Failed to start mihomo through the TUN service: {e}"))?
+        }
+    }
+}
+
+async fn retry_spawn_after_cache_lock(
+    launcher: CoreLauncher,
+    exe_path: &Path,
+    safe_custom_args: &[String],
+    core_dir: &Path,
+    app_data_dir: &Path,
+    attempted_log: &mut Option<PathBuf>,
+) -> Result<(CoreChild, Option<PathBuf>), String> {
+    let retry_log = open_start_log(app_data_dir, "retry").await?;
+    let retry_log_path = retry_log.as_ref().map(|(_, path)| path.clone());
+    let mut retry_child = launch_core(launcher, exe_path, safe_custom_args, core_dir, retry_log)
+        .await
+        .map_err(|e| format!("{e} (on retry)"))?;
     // Only replace `attempted_log` when the retry actually opened a log;
     // otherwise keep the first attempt's existing diagnostic log path.
     if retry_log_path.is_some() {
@@ -2307,99 +2468,22 @@ async fn retry_spawn_after_cache_lock(
 
 /// Spawn mihomo, detect immediate exit, and retry on cache lock issues.
 ///
-/// Returns the successfully spawned `Child` process and the log file path, or an error string.
+/// Returns the successfully spawned core and the log file path, or an error string.
 /// `attempted_log` always holds the log of the latest attempt, so a failed start
 /// can still point the log viewer at the output of the run that failed.
 async fn spawn_with_cache_retry(
+    launcher: CoreLauncher,
     exe_path: &Path,
     safe_custom_args: &[String],
     core_dir: &Path,
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
-) -> Result<(std::process::Child, Option<PathBuf>), String> {
-    let spawn_cmd = || -> Command {
-        let mut cmd = Command::new(exe_path);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt as _;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            // Place mihomo in its own process group so we can kill the entire
-            // group (including any child processes mihomo may spawn) without
-            // affecting the Tauri main process.
-            cmd.process_group(0);
-            #[cfg(target_os = "linux")]
-            {
-                // Ask the kernel to send SIGTERM to mihomo when its parent
-                // (the Tauri main process) dies — even from SIGKILL.
-                // This prevents mihomo from becoming an orphan process.
-                #[allow(clippy::cast_possible_wrap)]
-                let parent_pid = std::process::id() as libc::pid_t;
-                // Safety: pre_exec runs between fork and exec; prctl and getppid
-                // are async-signal-safe syscalls with no memory safety implications.
-                #[allow(clippy::multiple_unsafe_ops_per_block)]
-                unsafe {
-                    cmd.pre_exec(move || {
-                        if libc::prctl(
-                            libc::PR_SET_PDEATHSIG,
-                            libc::SIGTERM as libc::c_ulong,
-                            0 as libc::c_ulong,
-                            0 as libc::c_ulong,
-                            0 as libc::c_ulong,
-                        ) == -1
-                        {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        // Prevent race condition if parent died before prctl was set.
-                        // getppid is async-signal-safe.
-                        // Use from_raw_os_error to avoid heap allocation (not
-                        // async-signal-safe) in the pre_exec closure.
-                        if libc::getppid() != parent_pid {
-                            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-                        }
-                        Ok(())
-                    });
-                }
-            }
-        }
-        cmd.args(["-d", "."]);
-        cmd.args(["-f", "run_config.yaml"]);
-        for arg in safe_custom_args {
-            cmd.arg(arg);
-        }
-        cmd.current_dir(core_dir);
-
-        cmd
-    };
-    // Picking the log file stats and creates files: do it, and open the file
-    // for the command's output, on the blocking pool.
-    let attach_log = |mut cmd: Command, log_suffix: &'static str| {
-        let data_dir = app_data_dir.to_path_buf();
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let (log_file, log_path) = match open_core_log_for_start(&data_dir, log_suffix) {
-                    Some((file, path)) => (Some(file), Some(path)),
-                    None => (None, None),
-                };
-                attach_opened_log_file(&mut cmd, log_file);
-                (cmd, log_path)
-            })
-            .await
-            .map_err(|e| format!("Failed to prepare mihomo log: {e}"))
-        }
-    };
-
-    let (mut cmd, log_path) = attach_log(spawn_cmd(), "run").await?;
+) -> Result<(CoreChild, Option<PathBuf>), String> {
+    let log = open_start_log(app_data_dir, "run").await?;
+    let log_path = log.as_ref().map(|(_, path)| path.clone());
     attempted_log.clone_from(&log_path);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn mihomo: {e}"))?;
-    #[cfg(target_os = "windows")]
-    assign_core_to_job(&child);
+    let mut child = launch_core(launcher, exe_path, safe_custom_args, core_dir, log).await?;
 
     // Track the actual log file path (may change on retry)
     let mut actual_log_path = log_path.clone();
@@ -2420,9 +2504,15 @@ async fn spawn_with_cache_retry(
             let cache_path = core_dir.join("cache.db");
             let _ = tokio::fs::remove_file(&cache_path).await;
 
-            let (retry_cmd, retry_log_path) = attach_log(spawn_cmd(), "retry").await?;
-            let (retry_child, retry_actual_path) =
-                retry_spawn_after_cache_lock(retry_cmd, retry_log_path, attempted_log).await?;
+            let (retry_child, retry_actual_path) = retry_spawn_after_cache_lock(
+                launcher,
+                exe_path,
+                safe_custom_args,
+                core_dir,
+                app_data_dir,
+                attempted_log,
+            )
+            .await?;
             child = retry_child;
             actual_log_path = retry_actual_path;
         }
@@ -2644,7 +2734,7 @@ async fn refresh_tray_icon_after_start(app: &AppHandle) {
 #[allow(clippy::too_many_arguments)]
 fn store_child_in_core_state(
     state: &MihomoState,
-    child: std::process::Child,
+    child: CoreChild,
     resolved_secret: String,
     active_config_name: Option<String>,
     safe_custom_args: Vec<String>,
@@ -2652,11 +2742,19 @@ fn store_child_in_core_state(
     proxy_endpoint: Option<ProxyEndpoint>,
     log_path: Option<&std::path::Path>,
     started_at: std::time::Instant,
-) -> Result<(), (std::process::Child, String)> {
+) -> Result<(), (CoreChild, String)> {
     let mut lock = match lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED) {
         Ok(guard) => guard,
         Err(e) => return Err((child, e)),
     };
+    // Recorded under the same lock as the child: a core that exits at once
+    // is cleared (`clear_stopped_core_state`, also under this lock) after
+    // this, never before it, so a stopped core never reads as privileged.
+    #[cfg(target_os = "windows")]
+    crate::service_mode::note_core_started(match &child {
+        CoreChild::Service(_) => true,
+        CoreChild::Local(_) => crate::elevation::is_elevated(),
+    });
     lock.set_process(Some(child));
     lock.set_last_secret(resolved_secret);
     lock.set_last_config_path(active_config_name);
@@ -2905,7 +3003,7 @@ async fn superseded_since(
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let wait = lock.process_mut().map(std::process::Child::try_wait);
+        let wait = lock.process_mut().map(CoreChild::try_wait);
         let exited = matches!(wait, Some(Ok(Some(_))));
         // The process cannot be asked (an OS error): whether it still runs
         // is told by its API instead, as for a core with no handle.
@@ -3374,15 +3472,19 @@ async fn start_core_locked(
         }
         // On Windows that is the cores in the Job, then any other core
         // running from this installation's core directory (one an earlier
-        // instance left behind); cores of other programs keep running.
+        // instance left behind), then this user's core in the TUN service;
+        // cores of other programs keep running.
         // Use spawn_blocking to avoid blocking the tokio runtime (kill_mihomo sleeps 300ms)
         #[cfg(target_os = "windows")]
         let stray_core_dir = resolve_app_paths(&app).ok().map(|p| p.core_dir);
         tokio::task::spawn_blocking(move || {
             kill_mihomo();
             #[cfg(target_os = "windows")]
-            if let Some(core_dir) = stray_core_dir {
-                win_stray::kill_owned_cores(&core_dir, WINDOWS_KILL_WAIT);
+            {
+                if let Some(core_dir) = stray_core_dir {
+                    win_stray::kill_owned_cores(&core_dir, WINDOWS_KILL_WAIT);
+                }
+                crate::service_mode::stop_core();
             }
         })
         .await
@@ -3411,6 +3513,18 @@ async fn start_core_locked(
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     ensure_executable(&exe_path)?;
+
+    // Windows without administrator rights: the TUN service runs the core
+    // when this user installed it (the probe may talk to the service).
+    #[cfg(target_os = "windows")]
+    let launcher = {
+        let exe = exe_path.clone();
+        tokio::task::spawn_blocking(move || crate::service_mode::launcher_for(&exe))
+            .await
+            .unwrap_or(CoreLauncher::Local)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let launcher = CoreLauncher::Local;
 
     let (resolved_config_name, resolved_config_path) = resolve_profile_path(&paths, &config_path)?;
 
@@ -3444,14 +3558,33 @@ async fn start_core_locked(
         .unwrap_or_else(generate_secret);
 
     // Read global user preferences from settings.json to override YAML profile values
+    // Windows: TUN only for a core that gets administrator rights. The
+    // preference follows the service's readiness, but a core this start runs
+    // locally (not the managed core, or the service went away since) is not
+    // elevated, so its config leaves TUN off.
     let global_prefs = {
         let settings_state = app.state::<crate::SettingsState>();
         let settings = settings_state
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(settings.to_global_prefs())
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+        let mut prefs = settings.to_global_prefs();
+        // From how this start runs the new core, not the running one's
+        // rights `to_global_prefs` follows.
+        #[cfg(target_os = "windows")]
+        {
+            prefs.tun_enabled = if core_runs_privileged(launcher) {
+                settings.tun_enabled
+            } else {
+                Some(false)
+            };
+        }
+        drop(settings);
+        Some(prefs)
     };
+    #[cfg(target_os = "windows")]
+    let tun_pref = global_prefs.as_ref().and_then(|prefs| prefs.tun_enabled);
 
     // Hold the start guard from here until the new child is published:
     // a Prism write landing in between would re-write `run_config.yaml`
@@ -3498,6 +3631,12 @@ async fn start_core_locked(
         global_prefs.as_ref(),
     )?;
     let speed_test_listener = crate::speed_test::route_from_config(&final_config);
+    // Windows: whether this run config turns TUN on (the preference, else
+    // the profile's own `tun.enable`), so a service that stops answering
+    // mid-start can be replaced by a local core when it needs no
+    // administrator rights, without changing what runs.
+    #[cfg(target_os = "windows")]
+    let run_tun = tun_pref.or_else(|| run_config_tun(&final_config));
 
     // A fresh running config is about to replace the previous core: a
     // live TUN override described that core, while this start derives
@@ -4218,7 +4357,8 @@ async fn start_core_locked(
 
     // Spawn mihomo (stdout/stderr redirected to log file internally)
     let mut attempted_log = None;
-    let spawn_result = spawn_with_cache_retry(
+    let first_spawn = spawn_with_cache_retry(
+        launcher,
         &exe_path,
         &safe_custom_args,
         &paths.core_dir,
@@ -4226,6 +4366,42 @@ async fn start_core_locked(
         &mut attempted_log,
     )
     .await;
+    // The TUN service was ready a moment ago but did not answer the start in
+    // time (or went away): it is now treated as not ready. A run config that
+    // needs no administrator rights runs as a local core right away; one with
+    // TUN on fails this start with the service's error, and the next start
+    // (or the TUN switch's offer of the service install or the administrator
+    // relaunch) goes without the service.
+    #[cfg(target_os = "windows")]
+    let spawn_result = match first_spawn {
+        Err(e)
+            if launcher == CoreLauncher::Service
+                && may_run_locally_after_service_failure(&e, run_tun) =>
+        {
+            // The user may have stopped the core while the service start
+            // waited: the start they no longer want launches nothing locally.
+            if user_stopped() {
+                return Err(CORE_STOPPED_BEFORE_START.to_owned());
+            }
+            emit_warn!(
+                Core,
+                CORE_SERVICE_UNREACHABLE,
+                "Starting the core locally after the TUN service failed: {e}"
+            );
+            spawn_with_cache_retry(
+                CoreLauncher::Local,
+                &exe_path,
+                &safe_custom_args,
+                &paths.core_dir,
+                &paths.app_data_dir,
+                &mut attempted_log,
+            )
+            .await
+        }
+        other => other,
+    };
+    #[cfg(not(target_os = "windows"))]
+    let spawn_result = first_spawn;
     let (child, log_path) = match spawn_result {
         Ok(spawned) => spawned,
         Err(e) => {
@@ -4233,9 +4409,13 @@ async fn start_core_locked(
             return Err(e);
         }
     };
+    // How it runs is recorded once the core is stored as running
+    // (`store_child_in_core_state`): a core that fails its health check never
+    // counts as the running one.
     let started_at = std::time::Instant::now();
-    // On Windows the child is already in the Job: `spawn_with_cache_retry`
-    // puts each core there as soon as it is spawned.
+    // On Windows a local child is already in the Job: `launch_core` puts
+    // each core there as soon as it is spawned (a service core is in the
+    // service's).
 
     // Use config port directly, rely on health check to verify
     let port = config_port;
@@ -4268,7 +4448,6 @@ async fn start_core_locked(
         let _ = tokio::task::spawn_blocking(move || terminate_child_process(untracked_child)).await;
         return Err(e);
     }
-
     #[cfg(target_os = "macos")]
     run_config_guard.disarm();
 
@@ -4608,6 +4787,8 @@ fn restart_profile_and_args(
 /// Called from both `stop_core_inner` and the exited-process branch of
 /// `get_core_uptime` to keep the reset logic in one place.
 pub(crate) fn clear_stopped_core_state(lock: &mut CoreData) {
+    #[cfg(target_os = "windows")]
+    crate::service_mode::note_core_stopped();
     lock.set_started_at(None);
     lock.set_process(None);
     lock.set_last_port(None);
@@ -4619,7 +4800,7 @@ pub(crate) fn clear_stopped_core_state(lock: &mut CoreData) {
 
 /// Terminate a spawned child process and its entire process group on Unix,
 /// or force kill on non-Unix platforms.
-pub(super) fn terminate_child_process(mut child_process: std::process::Child) {
+pub(super) fn terminate_child_process(mut child_process: CoreChild) {
     // Already reaped (e.g. by the liveness `try_wait` in `start_core_inner`):
     // its PID may since have been reused, so it must never be signalled as a
     // process group.
@@ -5051,7 +5232,7 @@ mod tests {
             .spawn()
             .unwrap();
         child.wait().unwrap();
-        state.0.lock().unwrap().set_process(Some(child));
+        state.0.lock().unwrap().set_process(Some(child.into()));
         assert!(!superseded_since(&state, Some(expected)).await);
         let cleared = state
             .0
@@ -5838,6 +6019,77 @@ mod tests {
         assert!(validate_custom_args(&["--external-controller".to_owned()]).is_err());
         assert!(validate_custom_args(&["-d".to_owned()]).is_err());
         assert!(validate_custom_args(&["--directory".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn the_run_config_says_whether_tun_is_on() {
+        assert_eq!(run_config_tun("port: 7890\n"), Some(false));
+        assert_eq!(run_config_tun("tun:\n  stack: mixed\n"), Some(false));
+        assert_eq!(run_config_tun("tun:\n  enable: false\n"), Some(false));
+        assert_eq!(run_config_tun("tun:\n  enable: true\n"), Some(true));
+        assert_eq!(
+            run_config_tun("base: &b\n  enable: true\ntun:\n  <<: *b\n"),
+            Some(true)
+        );
+        assert_eq!(run_config_tun("tun:\n  enable: maybe\n"), None);
+        assert_eq!(run_config_tun(": not yaml ["), None);
+    }
+
+    #[test]
+    fn only_an_unreachable_service_and_no_tun_fall_back_to_a_local_core() {
+        let unreachable = format!(
+            "{}: TUN service: the TUN service did not answer in time (start_core)",
+            crate::service_mode::TUN_SERVICE_UNREACHABLE
+        );
+        assert!(may_run_locally_after_service_failure(
+            &unreachable,
+            Some(false)
+        ));
+        // TUN on (or unknown): a local core could not run it.
+        assert!(!may_run_locally_after_service_failure(
+            &unreachable,
+            Some(true)
+        ));
+        assert!(!may_run_locally_after_service_failure(&unreachable, None));
+        // The service answered and refused: not a reason to bypass it.
+        assert!(!may_run_locally_after_service_failure(
+            "TUN service: invalid_request: argument '-d' is not allowed",
+            Some(false)
+        ));
+        assert!(!may_run_locally_after_service_failure(
+            "TUN service: core_missing: zephyr-mihomo.exe",
+            Some(false)
+        ));
+    }
+
+    #[test]
+    fn custom_args_follow_the_rule_the_tun_service_applies() {
+        // Every argument the service refuses is refused here first, on every
+        // platform, with the error the frontend recognizes.
+        for arg in [
+            "-config=YWJj",
+            "-ext-ctl-unix=/tmp/x.sock",
+            "--ext-ctl-pipe",
+            "-ext-ui=/tmp/ui",
+            "--d",
+            "-F",
+        ] {
+            assert_eq!(
+                validate_custom_args(&["-m".to_owned(), format!("  {arg} ")]),
+                Err(reserved_core_arg_error(
+                    zephyr_service::core_args::flag_name(arg)
+                )),
+                "{arg}"
+            );
+            assert!(
+                zephyr_service::validate::validate_args(&[arg.to_owned()]).is_err(),
+                "{arg}"
+            );
+        }
+        assert_eq!(
+            reserved_core_arg_error("-d"),
+            format!("{RESERVED_CORE_ARG}: -d")
+        );
     }
 
     #[test]

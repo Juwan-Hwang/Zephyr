@@ -92,11 +92,17 @@ export const TUN = Object.freeze({
     KILL_ALL_AS_ROOT: "kill_all_mihomo_as_root_cmd",
     DISABLE_CMD: "disable_tun_cmd",
     GRANT_LINUX_PERMISSION: "grant_linux_tun_permission",
-    // Windows: TUN needs an elevated process, so the app relaunches itself
+    // Windows: TUN needs an elevated core. The TUN service runs it after a
+    // one-time install through UAC; the fallback relaunches the whole app
     // through UAC (the counterpart of the two commands above).
     IS_PROCESS_ELEVATED: "is_process_elevated",
     CAN_ELEVATE_AS_SELF: "can_elevate_as_self",
     RESTART_AS_ADMIN: "restart_as_admin_cmd",
+    CAN_RUN_TUN: "can_run_tun",
+    GET_TUN_PRIVILEGE: "get_tun_privilege",
+    GET_TUN_SERVICE_STATUS: "get_tun_service_status",
+    INSTALL_TUN_SERVICE: "install_tun_service",
+    UNINSTALL_TUN_SERVICE: "uninstall_tun_service",
     APPLY_WINDOWS_TCP_OPTIMIZATIONS: "apply_windows_tcp_optimizations",
 });
 
@@ -156,6 +162,9 @@ export const SETTINGS = Object.freeze({
     GET_SETTINGS: "get_settings",
     SAVE_SETTINGS: "save_settings",
     PATCH_SETTINGS: "patch_settings",
+    // The first custom core argument the app reserves (it sets it itself),
+    // or null; the same rule the Windows TUN service applies.
+    FIND_RESERVED_CORE_ARG: "find_reserved_core_arg",
     SET_UI_SCALE: "set_ui_scale",
     GET_THIRD_PARTY_LICENSES: "get_third_party_licenses",
     AUTOSTART_ENABLE: "autostart_enable",
