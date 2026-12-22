@@ -3,6 +3,20 @@ name: Update AUR
 on:
   release:
     types: [published]
+  # 手动补跑：例如发布事件拿到了错误的标签时，填入正式标签（如 v2.6.4）重新分发
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to distribute (e.g. v2.6.4)"
+        required: true
+        type: string
+
+# 同一渠道的分发串行执行：后一个运行会在前一个推送之后再克隆、再做降级检查
+concurrency:
+  group: update-aur
+  cancel-in-progress: false
+  # 默认只保留一个等待中的运行，新排队的会顶掉它；queue: max 让所有等待的运行按先后顺序都执行
+  queue: max
 
 permissions:
   contents: read
@@ -10,13 +24,49 @@ permissions:
 jobs:
   update-aur:
     runs-on: ubuntu-latest
+    # 网络卡住时不能一直占着并发分组，挡住后面的发布
+    timeout-minutes: 30
     steps:
-      - name: Download deb and compute sha256
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
+          set -euo pipefail
+          # AUR 的 pkgver 不允许连字符，只分发正式版标签；数字段不允许前导零
+          pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          # 从草稿发布时，事件里可能还是草稿的临时标签（untagged-…），重新读取发布的标签；
+          # 只对空标签或临时标签重试，其他不合规的标签（如 AUR 收到预发布标签）直接拒绝
+          if [[ ( -z "$TAG" || "$TAG" == untagged-* ) && -z "$INPUT_TAG" && -n "$RELEASE_ID" ]]; then
+            for _ in 1 2 3 4 5 6; do
+              sleep 10
+              # 单次请求失败（如临时 5xx）不中断重试
+              # 单次请求限时 30 秒，卡住时按失败重试，不会一直占着串行队列
+              TAG=$(timeout 30 gh api "repos/${REPOSITORY}/releases/${RELEASE_ID}" --jq .tag_name) || TAG=""
+              [[ -n "$TAG" && "$TAG" != untagged-* ]] && break
+            done
+          fi
+          if [[ ! "$TAG" =~ $pattern ]]; then
+            echo "::error::Release tag '${TAG}' is not a stable version tag (vX.Y.Z); refusing to publish. Re-run this workflow manually with the correct tag."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download deb and compute sha256
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
           DEB_URL="https://github.com/Juwan-Hwang/Zephyr/releases/download/${TAG}/Zephyr_${VERSION}_linux-x86_64-full.deb"
-          curl --proto =https --proto-redir =https -sfL -o package.deb "$DEB_URL"
+          curl --proto =https --proto-redir =https -sfL --connect-timeout 30 --max-time 600 --retry 3 -o package.deb "$DEB_URL"
           SHA256=$(sha256sum package.deb | cut -d' ' -f1)
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "SHA256=$SHA256" >> "$GITHUB_ENV"
@@ -29,21 +79,102 @@ jobs:
           ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
 
       - name: Clone and update AUR package
+        shell: bash
         run: |
           git clone ssh://aur@aur.archlinux.org/zephyr-clash-bin.git aur-repo
           cd aur-repo
 
+          # 十进制字符串加一（去掉前导零），任意位数都不会溢出
+          dec_inc() {
+            local s="$1" out="" carry=1 i d
+            for (( i=${#s}-1; i>=0; i-- )); do
+              d=${s:i:1}
+              if (( carry )); then
+                if [[ "$d" == 9 ]]; then out="0${out}"; else out="$(( d + 1 ))${out}"; carry=0; fi
+              else
+                out="${d}${out}"
+              fi
+            done
+            if (( carry )); then out="1${out}"; fi
+            out="${out#"${out%%[!0]*}"}"
+            printf '%s' "${out:-0}"
+          }
+          # 防止手动补跑旧版本时把 AUR 上已发布的新版本覆盖回去（同版本重跑允许）
+          # PKGBUILD 里的值可能带引号或行尾注释（如 pkgver=2.6.4 # release），比较前去掉
+          pkg_value() {
+            local v
+            v=$(sed -n "s/^$1=//p" PKGBUILD | head -n1)
+            v=$(printf '%s' "$v" | sed -E 's/[[:space:]]+#.*$//; s/[[:space:]]+$//')
+            v="${v//\"/}"
+            printf '%s' "${v//\'/}"
+          }
+          CURRENT=$(pkg_value pkgver)
+          CURRENT_REL=$(pkg_value pkgrel)
+          # sha256sums_x86_64 可能是单行或多行数组，数组里还可能有注释（注释里可能带括号）。
+          # sha_block 去掉每行的 # 注释后输出整个数组块，以第一个不在注释里的 ) 作为数组结束；
+          # 传入新值时改为输出整个 PKGBUILD，并把该数组块替换成单行
+          sha_block() {
+            awk -v new="$1" '
+              function code(l) { sub(/(^|[[:space:]])#.*/, "", l); return l }
+              !inarr && /^sha256sums_x86_64=\(/ {
+                inarr = 1; if (new != "") print new
+              }
+              inarr {
+                c = code($0); if (new == "") print c
+                if (c ~ /\)/) inarr = 0
+                next
+              }
+              new != "" { print }
+            ' PKGBUILD
+          }
+          CURRENT_SHA=$(sha_block "" | grep -oE '[0-9a-fA-F]{64}' | head -n1 || true)
+          # 上次失败留下的草稿临时版本号（untagged-…）不是有效版本，允许直接修正
+          if [[ "$CURRENT" == untagged-* ]]; then
+            echo "::warning::AUR has placeholder version ${CURRENT}; replacing it with ${VERSION}."
+            CURRENT=""
+          fi
+          if [[ -n "$CURRENT" && "$CURRENT" != "$VERSION" && "$(printf '%s\n%s\n' "$CURRENT" "$VERSION" | sort -V | head -n1)" == "$VERSION" ]]; then
+            echo "::error::AUR already has ${CURRENT}, which is newer than ${VERSION}; refusing to downgrade."
+            exit 1
+          fi
+          # 升级版本时 pkgrel 重置为 1；同版本重跑保留现有 pkgrel，
+          # 但若发布资产被替换（校验和变了），pkgrel 加一，让 AUR 助手能检测到更新
+          PKGREL=1
+          if [[ "$CURRENT" == "$VERSION" ]]; then
+            PKGREL="${CURRENT_REL:-1}"
+            # pkgrel 允许带子版本号（如 2.1、2.0）和前导零（如 02），见 PKGBUILD(5)，makepkg 只要求是数字；不限位数，加一按十进制字符串做，不会溢出
+            if [[ ! "$PKGREL" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+              echo "::error::Existing pkgrel '${PKGREL}' is not a valid pkgrel; refusing to publish."
+              exit 1
+            fi
+            # 读不出现有校验和时无法确认资产没变，保守地当作变了
+            if [[ -z "$CURRENT_SHA" || "${CURRENT_SHA,,}" != "${SHA256,,}" ]]; then
+              PKGREL=$(dec_inc "${PKGREL%%.*}")
+              echo "::notice::Release asset for ${VERSION} changed or existing checksum unreadable; bumping pkgrel to ${PKGREL}."
+            fi
+          fi
+
           sed -i "s/^pkgver=.*/pkgver=${VERSION}/" PKGBUILD
-          sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
-          sed -i "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('${SHA256}')/" PKGBUILD
-          sed -i 's|^source_x86_64=.*|source_x86_64=("https://github.com/Juwan-Hwang/Zephyr/releases/download/v${pkgver}/Zephyr_${pkgver}_linux-x86_64-full.deb")|' PKGBUILD
+          sed -i "s/^pkgrel=.*/pkgrel=${PKGREL}/" PKGBUILD
+          # 整个数组块（含多行写法和注释）替换成单行
+          sha_block "sha256sums_x86_64=('${SHA256}')" > PKGBUILD.new
+          mv PKGBUILD.new PKGBUILD
+          # 本地文件名带上 pkgrel：同版本资产被替换、pkgrel 加一后，makepkg 不会复用缓存里旧的 deb 导致校验失败
+          sed -i 's|^source_x86_64=.*|source_x86_64=("${pkgname}-${pkgver}-${pkgrel}.deb::https://github.com/Juwan-Hwang/Zephyr/releases/download/v${pkgver}/Zephyr_${pkgver}_linux-x86_64-full.deb")|' PKGBUILD
+
+          # 发布前确认改写后的 PKGBUILD 语法完整、版本和校验和都已写入
+          bash -n PKGBUILD
+          if [[ "$(sha_block "" | grep -oE '[0-9a-fA-F]{64}')" != "$SHA256" ]]; then
+            echo "::error::Rewritten PKGBUILD does not contain exactly the new checksum; refusing to publish."
+            exit 1
+          fi
 
           TAB=$'\t'
           cat > .SRCINFO << EOF
           pkgbase = zephyr-clash-bin
           ${TAB}pkgdesc = A modern Mihomo GUI client
           ${TAB}pkgver = ${VERSION}
-          ${TAB}pkgrel = 1
+          ${TAB}pkgrel = ${PKGREL}
           ${TAB}url = https://github.com/Juwan-Hwang/Zephyr
           ${TAB}install = zephyr-clash-bin.install
           ${TAB}arch = x86_64
@@ -62,7 +193,7 @@ jobs:
           ${TAB}conflicts = zephyr-clash
           ${TAB}options = !strip
           ${TAB}options = !debug
-          ${TAB}source_x86_64 = https://github.com/Juwan-Hwang/Zephyr/releases/download/v${VERSION}/Zephyr_${VERSION}_linux-x86_64-full.deb
+          ${TAB}source_x86_64 = zephyr-clash-bin-${VERSION}-${PKGREL}.deb::https://github.com/Juwan-Hwang/Zephyr/releases/download/v${VERSION}/Zephyr_${VERSION}_linux-x86_64-full.deb
           ${TAB}sha256sums_x86_64 = ${SHA256}
 
           pkgname = zephyr-clash-bin
