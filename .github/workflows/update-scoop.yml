@@ -3,6 +3,13 @@ name: Update Scoop Bucket
 on:
   release:
     types: [published]
+  # 手动补跑：例如发布事件拿到了错误的标签时，填入正式标签（如 v2.6.4）重新分发
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to distribute (e.g. v2.6.4)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -11,11 +18,43 @@ jobs:
   update-scoop:
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          # 从草稿发布时，事件里可能还是草稿的临时标签（untagged-…），重新读取发布的标签；
+          # 只对空标签或临时标签重试，其他不合规的标签（如 AUR 收到预发布标签）直接拒绝
+          if [[ ( -z "$TAG" || "$TAG" == untagged-* ) && -z "$INPUT_TAG" && -n "$RELEASE_ID" ]]; then
+            for _ in 1 2 3 4 5 6; do
+              sleep 10
+              # 单次请求失败（如临时 5xx）不中断重试
+              TAG=$(gh api "repos/${REPOSITORY}/releases/${RELEASE_ID}" --jq .tag_name) || TAG=""
+              [[ -n "$TAG" && "$TAG" != untagged-* ]] && break
+            done
+          fi
+          if [[ ! "$TAG" =~ $pattern ]]; then
+            echo "::error::Release tag '${TAG}' is not a version tag (vX.Y.Z); refusing to publish. Re-run this workflow manually with the correct tag."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
       - name: Compute SHA256 for Windows portable zips
         id: compute
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
+          set -euo pipefail
 
           X64_ZIP_URL="https://github.com/Juwan-Hwang/Zephyr/releases/download/${TAG}/Zephyr_x64-portable.zip"
           ARM64_ZIP_URL="https://github.com/Juwan-Hwang/Zephyr/releases/download/${TAG}/Zephyr_arm64-portable.zip"
@@ -32,12 +71,62 @@ jobs:
 
       - name: Push updated Manifest to scoop-bucket
         if: env.WIN_X64_SHA != ''
+        shell: bash
         env:
           SCOOP_TOKEN: ${{ secrets.GH_PAT || secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          git clone https://x-access-token:${SCOOP_TOKEN}@github.com/Juwan-Hwang/scoop-bucket.git scoop-repo || exit 0
+          set -euo pipefail
+          # 预发布标识按 ASCII 顺序比较
+          export LC_ALL=C
+          # 克隆失败要让运行失败，不能显示成功却没有发布
+          if ! git clone "https://x-access-token:${SCOOP_TOKEN}@github.com/Juwan-Hwang/scoop-bucket.git" scoop-repo; then
+            echo "::error::Failed to clone scoop-bucket; nothing was published."
+            exit 1
+          fi
           cd scoop-repo
           mkdir -p bucket
+
+          # 防止手动补跑旧版本时把 bucket 里已发布的新版本覆盖回去（同版本重跑允许）。
+          # 按语义化版本的优先级比较：同一 X.Y.Z 下预发布版低于正式版，预发布标识逐段比较
+          semver_cmp() {
+            local a="$1" b="$2" a_core b_core a_pre="" b_pre="" i x y
+            a_core="${a%%-*}"; b_core="${b%%-*}"
+            [[ "$a" == *-* ]] && a_pre="${a#*-}"
+            [[ "$b" == *-* ]] && b_pre="${b#*-}"
+            local -a ac bc ap bp
+            IFS=. read -r -a ac <<< "$a_core"
+            IFS=. read -r -a bc <<< "$b_core"
+            for i in 0 1 2; do
+              x=$((10#${ac[i]:-0})); y=$((10#${bc[i]:-0}))
+              if (( x < y )); then echo -1; return; fi
+              if (( x > y )); then echo 1; return; fi
+            done
+            if [[ -z "$a_pre" && -z "$b_pre" ]]; then echo 0; return; fi
+            if [[ -z "$a_pre" ]]; then echo 1; return; fi
+            if [[ -z "$b_pre" ]]; then echo -1; return; fi
+            IFS=. read -r -a ap <<< "$a_pre"
+            IFS=. read -r -a bp <<< "$b_pre"
+            for (( i = 0; i < ${#ap[@]} || i < ${#bp[@]}; i++ )); do
+              if (( i >= ${#ap[@]} )); then echo -1; return; fi
+              if (( i >= ${#bp[@]} )); then echo 1; return; fi
+              x="${ap[i]}"; y="${bp[i]}"
+              [[ "$x" == "$y" ]] && continue
+              if [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]; then
+                if (( 10#$x < 10#$y )); then echo -1; else echo 1; fi
+              elif [[ "$x" =~ ^[0-9]+$ ]]; then echo -1
+              elif [[ "$y" =~ ^[0-9]+$ ]]; then echo 1
+              elif [[ "$x" < "$y" ]]; then echo -1
+              else echo 1
+              fi
+              return
+            done
+            echo 0
+          }
+          CURRENT=$(jq -r '.version // empty' bucket/zephyr.json 2>/dev/null || true)
+          if [[ -n "$CURRENT" && "$(semver_cmp "$VERSION" "$CURRENT")" == "-1" ]]; then
+            echo "::error::Scoop bucket already has ${CURRENT}, which is newer than ${VERSION}; refusing to downgrade."
+            exit 1
+          fi
 
           cat > bucket/zephyr.json << EOF
           {
@@ -71,10 +160,10 @@ jobs:
             "autoupdate": {
               "architecture": {
                 "64bit": {
-                  "url": "https://github.com/Juwan-Hwang/Zephyr/releases/download/v\\$version/Zephyr_x64-portable.zip"
+                  "url": "https://github.com/Juwan-Hwang/Zephyr/releases/download/v\$version/Zephyr_x64-portable.zip"
                 },
                 "arm64": {
-                  "url": "https://github.com/Juwan-Hwang/Zephyr/releases/download/v\\$version/Zephyr_arm64-portable.zip"
+                  "url": "https://github.com/Juwan-Hwang/Zephyr/releases/download/v\$version/Zephyr_arm64-portable.zip"
                 }
               }
             }
