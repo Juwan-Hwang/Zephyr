@@ -1092,6 +1092,31 @@
                                 </button>
                                 </div>
                             </div>
+
+                            <!-- TUN service (Windows; divider included so it hides with the row elsewhere) -->
+                            <div id="tun-service-item" class="flex flex-col">
+                                <div class="h-px bg-[var(--zephyr-bg-muted)] mb-4"></div>
+                                <div class="flex items-center justify-between gap-4">
+                                <div class="flex items-center gap-4">
+                                    <div class="text-[var(--text-secondary)]">
+                                        <svg aria-hidden="true" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                                    </div>
+                                    <div>
+                                        <p class="text-sm font-semibold text-[var(--text-primary)]" data-i18n="tunServiceTitle">TUN service</p>
+                                        <p class="text-2xs text-[var(--text-muted)]" data-i18n="tunServiceDesc">Runs the core with administrator rights for TUN mode, without restarting Zephyr</p>
+                                        <p id="tun-service-state" class="text-2xs text-[var(--text-secondary)] mt-0.5" aria-live="polite"></p>
+                                    </div>
+                                </div>
+                                <div class="flex items-center gap-2 shrink-0">
+                                    <button id="tun-service-install-btn" class="row-action hidden">
+                                        <span id="tun-service-install-label" data-i18n="tunServiceInstallAction">Install</span>
+                                    </button>
+                                    <button id="tun-service-uninstall-btn" class="row-action hidden">
+                                        <span data-i18n="tunServiceUninstallAction">Remove</span>
+                                    </button>
+                                </div>
+                                </div>
+                            </div>
                         </div>
                     </section>
 
@@ -1451,7 +1476,7 @@
                     <p class="settings-section-desc" data-i18n="customArgsDesc">Extra Mihomo flags, one per line</p>
                     <div class="glass-card p-5 space-y-3">
                         <div class="textarea-paste-wrapper">
-                            <textarea id="custom-args-input" class="form-control form-control-mono w-full h-24 p-3 text-xs" aria-label="Custom Startup Arguments" data-i18n-aria-label="customArgs" placeholder="--ext-ui ui&#10;--another-flag" spellcheck="false"></textarea>
+                            <textarea id="custom-args-input" class="form-control form-control-mono w-full h-24 p-3 text-xs" aria-label="Custom Startup Arguments" data-i18n-aria-label="customArgs" placeholder="-m&#10;--another-flag" spellcheck="false"></textarea>
                             <button type="button" id="custom-args-paste-btn" class="btn-paste-base btn-textarea-paste" title="Paste" data-i18n-title="paste" aria-label="Paste" data-i18n-aria-label="paste">
                                 <svg aria-hidden="true" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>
                             </button>

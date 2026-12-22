@@ -27,6 +27,10 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 zephyr-core = { path = "../../../crates/core", version = "0.1.0" }
 zephyr-unlock = { path = "../../../crates/unlock", version = "0.1.0" }
+# The TUN service's protocol and pipe client (service_mode, Windows), and the
+# rule for custom core arguments the app shares with it (every platform; its
+# Windows-only dependencies stay behind its own `cfg(windows)` table).
+zephyr-service = { path = "../../../crates/service", version = "0.1.0" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-opener = "2"
@@ -93,6 +97,8 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_Foundation",
     "Win32_UI_Shell",
+    # elevation: COM for ShellExecuteExW on the TUN service installer's thread
+    "Win32_System_Com",
     # process_icon: icon extraction (SHDefExtractIconW) and pixel readback
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi"

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const state = { isSysProxyEnabled: false, noSubscription: false };
 vi.mock('../api.js', () => ({ readCoreLog: vi.fn() }));
-vi.mock('../i18n.js', () => ({ t: (/** @type {string} */ key) => key }));
+vi.mock('../i18n.js', () => ({ t: (/** @type {string} */ key, /** @type {any} */ vars) => (vars ? `${key}(${JSON.stringify(vars)})` : key) }));
 vi.mock('./state.js', () => ({ appStore: { get: (/** @type {string} */ key) => /** @type {any} */ (state)[key] } }));
 
 const { showCoreStartError, hideCoreStartError, relocateCoreStartError } = await import('./core-error.js');
@@ -43,6 +43,15 @@ describe('core startup banner', () => {
         hideCoreStartError();
         expect(document.getElementById('console-control')?.hasAttribute('inert')).toBe(false);
         expect(document.getElementById('already-inert')?.hasAttribute('inert')).toBe(true);
+    });
+
+    it('names a saved reserved custom argument instead of the generic advice', () => {
+        void showCoreStartError('reserved_core_arg: -ext-ui=ui');
+        expect(document.querySelector('.core-error-sub')?.textContent).toBe('coreStartReservedArg({"arg":"-ext-ui=ui"})');
+        expect(document.querySelector('.core-error-detail')?.textContent).toBe('reserved_core_arg: -ext-ui=ui');
+        hideCoreStartError();
+        void showCoreStartError('start failed');
+        expect(document.querySelector('.core-error-sub')?.textContent).toBe('coreStartFailedSub');
     });
 
     it('restores the active system proxy label after retry succeeds', () => {
