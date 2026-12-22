@@ -9,8 +9,9 @@
  */
 
 import { t } from '../i18n.js';
-import { readCoreLog } from '../api.js';
+import { invoke, readCoreLog } from '../api.js';
 import { appStore } from './state.js';
+import { dropSavedReservedArgs, reservedCoreArgOf } from './core-args.js';
 import { reserveLabelWidth, setReservedLabel } from './reserve-width.js';
 
 const LOG_TAIL_LINES = 40;
@@ -144,7 +145,10 @@ export function showCoreStartError(message) {
 
     const sub = document.createElement('p');
     sub.className = 'core-error-sub';
-    sub.textContent = t('coreStartFailedSub');
+    // A saved custom argument the app reserves: say which, and where to
+    // remove it, instead of the generic advice.
+    const reservedArg = reservedCoreArgOf(message);
+    sub.textContent = reservedArg ? t('coreStartReservedArg', { arg: reservedArg }) : t('coreStartFailedSub');
 
     const detail = document.createElement('code');
     detail.className = 'core-error-detail';
@@ -227,10 +231,13 @@ export function showCoreStartError(message) {
     }
 
     return new Promise((resolve) => {
-        retry.addEventListener('click', () => {
+        retry.addEventListener('click', async () => {
             retry.disabled = true;
             retry.setAttribute('aria-busy', 'true');
             setReservedLabel(retry, t('loading'), [t('retry')]);
+            // The reserved argument goes before the retry (the banner says
+            // so): otherwise every retry fails the same way.
+            if (reservedArg) await dropSavedReservedArgs(invoke).catch(() => {});
             resolve();
         }, { once: true });
     });

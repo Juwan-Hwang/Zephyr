@@ -31,6 +31,10 @@ vi.mock('./lifecycle.js', () => ({
         r && 'active_config' in r ? r.active_config ?? '' : req),
 }));
 vi.mock('./settings/subscriptions.js', () => ({ keepFallbackProfile: vi.fn().mockResolvedValue(true) }));
+vi.mock('./tun-privilege.js', async (importOriginal) => ({
+    ...(/** @type {object} */ (await importOriginal())),
+    chooseWindowsTunPrivilege: vi.fn(),
+}));
 
 import { invoke, getConfig, patchConfig, restartCore, setSecret, coreReplacements, coreReplacementInProgress, closeAllConnections } from '../api.js';
 import { Bus, Events } from './events.js';
@@ -40,11 +44,13 @@ import { showNotification, showConfirmModal } from './notifications.js';
 import { appStore } from './state.js';
 import { translations } from '../i18n.js';
 import { initTunToggle, mirrorTunToggle } from './tun.js';
+import { chooseWindowsTunPrivilege } from './tun-privilege.js';
 
 const mInvoke = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (invoke));
 const mGetConfig = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (getConfig));
 const mConfirm = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (showConfirmModal));
 const mNotify = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (showNotification));
+const mChoose = /** @type {import('vitest').Mock} */ (/** @type {unknown} */ (chooseWindowsTunPrivilege));
 const t = /** @type {Record<string, string>} */ (/** @type {unknown} */ (translations.en));
 
 const navDesc = {
@@ -90,6 +96,7 @@ function click(el) {
 beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(coreReplacements).mockReturnValue(0);
+    vi.mocked(restartCore).mockResolvedValue(/** @type {any} */ ({}));
     vi.mocked(coreReplacementInProgress).mockReturnValue(false);
     appStore.set('isTunEnabled', false);
     appStore.set('isNetworkUpdating', false);
@@ -635,6 +642,238 @@ describe('Windows: TUN without administrator rights', () => {
         expect(mConfirm).not.toHaveBeenCalled();
         expect(mNotify).toHaveBeenCalledWith(t.tunFailedElevated, 'error');
         expect(mNotify).not.toHaveBeenCalledWith(t.tunFailed, 'error');
+    });
+});
+
+describe('Windows: TUN through the TUN service', () => {
+    const WIN_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edg/130.0';
+
+    /**
+     * A Windows backend whose core refuses TUN, with the service in `state`.
+     * @param {string} state
+     * @param {Record<string, (args?: any) => any>} [overrides]
+     */
+    function windowsBackend(state, overrides = {}) {
+        mInvoke.mockImplementation(async (/** @type {string} */ cmd, /** @type {any} */ args) => {
+            if (cmd in overrides) return overrides[cmd](args);
+            if (cmd === 'get_core_instance_revision') return 1;
+            if (cmd === 'is_process_elevated') return false;
+            if (cmd === 'can_elevate_as_self') return true;
+            if (cmd === 'get_tun_service_status') return { state, version: null, detail: null };
+            if (cmd === 'get_settings') return { last_config: 'a.yaml', custom_args: [] };
+            return null;
+        });
+    }
+
+    /** The restarted core (through the service) reports TUN on. */
+    function restartedCoreRunsTun() {
+        vi.mocked(restartCore).mockImplementation(async () => {
+            mGetConfig.mockResolvedValue({ tun: { enable: true } });
+            return /** @type {any} */ ({});
+        });
+    }
+
+    it('installs the service when chosen, then restarts the core with TUN without relaunching', async () => {
+        setPlatform(WIN_UA, 'Win32');
+        windowsBackend('not_installed', { install_tun_service: () => ({ state: 'ready' }) });
+        restartedCoreRunsTun();
+        mChoose.mockResolvedValue('service');
+        const { home, mirror } = mount();
+
+        click(home);
+        await settle();
+
+        expect(mChoose).toHaveBeenCalledWith(t, { outdated: false });
+        // Shown first: a tray-started switch may come from a hidden window.
+        expect(mShow.mock.invocationCallOrder[0]).toBeLessThan(mChoose.mock.invocationCallOrder[0]);
+        const calls = mInvoke.mock.calls.map(([cmd]) => cmd);
+        expect(calls).toContain('install_tun_service');
+        expect(calls.indexOf('install_tun_service')).toBeLessThan(calls.indexOf('record_tun_enabled'));
+        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: false });
+        expect(calls.indexOf('record_tun_enabled')).toBeLessThan(calls.indexOf('stop_core'));
+        expect(vi.mocked(restartCore)).toHaveBeenCalledWith('a.yaml', []);
+        expect(calls).not.toContain('restart_as_admin_cmd');
+        expect(mNotify).toHaveBeenCalledWith(t.tunServiceInstalled, 'success');
+        expect(mNotify).toHaveBeenCalledWith(t.tunEnabled, 'success');
+        expect(mNotify).not.toHaveBeenCalledWith(t.tunFailed, 'error');
+        expect(home.checked).toBe(true);
+        expect(mirror.checked).toBe(true);
+        expect(appStore.get('isTunEnabled')).toBe(true);
+    });
+
+    it('relaunches as administrator when that is chosen instead', async () => {
+        setPlatform(WIN_UA, 'Win32');
+        windowsBackend('not_installed');
+        mChoose.mockResolvedValue('relaunch');
+        const { home } = mount();
+
+        click(home);
+        await settle();
+
+        expect(mInvoke).toHaveBeenCalledWith('restart_as_admin_cmd', { enableTun: true });
+        expect(mInvoke).not.toHaveBeenCalledWith('install_tun_service');
+        expect(mConfirm).not.toHaveBeenCalled();
+        expect(home.checked).toBe(false);
+    });
+
+    it('reports the original failure when the choice is dismissed', async () => {
+        setPlatform(WIN_UA, 'Win32');
+        windowsBackend('not_installed');
+        mChoose.mockResolvedValue(null);
+        const { home } = mount();
+
+        click(home);
+        await settle();
+
+        expect(mInvoke).not.toHaveBeenCalledWith('install_tun_service');
+        expect(mInvoke).not.toHaveBeenCalledWith('restart_as_admin_cmd', expect.anything());
+        expect(mNotify).toHaveBeenCalledWith(t.tunFailed, 'error');
+        expect(home.checked).toBe(false);
+        expect(appStore.get('isNetworkUpdating')).toBe(false);
+    });
+
+    it.each([
+        ['canceled', 'tunAuthCanceled'],
+        ['not_admin_user', 'tunWindowsNotAdmin'],
+        ['install_failed: exit code 1', 'tunServiceInstallFailed'],
+    ])('reports an install refused with %s and leaves TUN off', async (reason, key) => {
+        setPlatform(WIN_UA, 'Win32');
+        windowsBackend('not_installed', {
+            install_tun_service: () => {
+                // Tauri rejects with the command's error string, not an Error.
+                throw reason;
+            },
+        });
+        mChoose.mockResolvedValue('service');
+        const { home } = mount();
+
+        click(home);
+        await settle();
+
+        expect(t[key]).toBeTruthy();
+        expect(mNotify).toHaveBeenCalledWith(t[key], 'error');
+        expect(mInvoke).not.toHaveBeenCalledWith('record_tun_enabled', expect.anything());
+        expect(mInvoke).not.toHaveBeenCalledWith('stop_core');
+        expect(home.checked).toBe(false);
+        expect(appStore.get('isNetworkUpdating')).toBe(false);
+    });
+
+    it.each(['outdated', 'not_authorized', 'unavailable'])('offers the install for a service that is %s', async (state) => {
+        setPlatform(WIN_UA, 'Win32');
+        windowsBackend(state);
+        mChoose.mockResolvedValue(null);
+        const { home } = mount();
+
+        click(home);
+        await settle();
+
+        expect(mChoose).toHaveBeenCalledWith(t, { outdated: state === 'outdated' });
+        expect(mConfirm).not.toHaveBeenCalled();
+    });
+
+    it('does not report TUN on when the restarted core runs without it', async () => {
+        setPlatform(WIN_UA, 'Win32');
+        // The service went away after the grant: the core restarts locally,
+        // with TUN forced off, and says so.
+        windowsBackend('ready');
+        const { home } = mount();
+
+        click(home);
+        await settle();
+
+        expect(mNotify).not.toHaveBeenCalledWith(t.tunEnabled, 'success');
+        expect(mNotify).toHaveBeenCalledWith(t.tunFailed, 'error');
+        expect(home.checked).toBe(false);
+    });
+
+    it('restarts into the ready service without any prompt', async () => {
+        setPlatform(WIN_UA, 'Win32');
+        windowsBackend('ready');
+        restartedCoreRunsTun();
+        const { home } = mount();
+
+        click(home);
+        await settle();
+
+        expect(mChoose).not.toHaveBeenCalled();
+        expect(mConfirm).not.toHaveBeenCalled();
+        expect(mInvoke).not.toHaveBeenCalledWith('install_tun_service');
+        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: false });
+        expect(mNotify).toHaveBeenCalledWith(t.tunServiceRestarting, 'success');
+        expect(home.checked).toBe(true);
+    });
+
+    it('does not start the core again when the user stopped it during the service restart', async () => {
+        setPlatform(WIN_UA, 'Win32');
+        windowsBackend('ready');
+        vi.mocked(restartCore).mockRejectedValue('core was stopped by the user meanwhile');
+        const { home } = mount();
+
+        click(home);
+        await settle();
+
+        expect(vi.mocked(restartCore)).toHaveBeenCalledTimes(1);
+        expect(mInvoke).not.toHaveBeenCalledWith('record_tun_enabled', expect.objectContaining({ enable: false }));
+        expect(mNotify).not.toHaveBeenCalledWith(t.tunFailed, 'error');
+        expect(home.checked).toBe(false);
+    });
+
+    it('does not restart a core that already runs through the service', async () => {
+        setPlatform(WIN_UA, 'Win32');
+        windowsBackend('ready', { get_tun_privilege: () => ({ runningCorePrivileged: true, serviceRunsCore: true }) });
+        const { home } = mount();
+
+        click(home);
+        await settle();
+
+        expect(mInvoke).not.toHaveBeenCalledWith('record_tun_enabled', expect.anything());
+        expect(mInvoke).not.toHaveBeenCalledWith('stop_core');
+        expect(mNotify).toHaveBeenCalledWith(t.tunFailedElevated, 'error');
+        expect(home.checked).toBe(false);
+    });
+
+    it('offers the administrator relaunch when the ready service would not run this core', async () => {
+        setPlatform(WIN_UA, 'Win32');
+        windowsBackend('ready', { get_tun_privilege: () => ({ runningCorePrivileged: false, serviceRunsCore: false }) });
+        mConfirm.mockResolvedValue(true);
+        const { home } = mount();
+
+        click(home);
+        await settle();
+
+        expect(mChoose).not.toHaveBeenCalled();
+        expect(mConfirm).toHaveBeenCalledWith('TUN', t.tunWindowsAdminPrompt);
+        expect(mInvoke).toHaveBeenCalledWith('restart_as_admin_cmd', { enableTun: true });
+        expect(mInvoke).not.toHaveBeenCalledWith('record_tun_enabled', expect.anything());
+    });
+
+    it('does not offer installing the service when it would not run this core', async () => {
+        setPlatform(WIN_UA, 'Win32');
+        windowsBackend('not_installed', { get_tun_privilege: () => ({ runningCorePrivileged: false, serviceRunsCore: false }) });
+        mConfirm.mockResolvedValue(true);
+        const { home } = mount();
+
+        click(home);
+        await settle();
+
+        expect(mChoose).not.toHaveBeenCalled();
+        expect(mInvoke).not.toHaveBeenCalledWith('install_tun_service');
+        expect(mConfirm).toHaveBeenCalledWith('TUN', t.tunWindowsAdminPrompt);
+        expect(mInvoke).toHaveBeenCalledWith('restart_as_admin_cmd', { enableTun: true });
+    });
+
+    it('falls back to the administrator relaunch prompt where the service is unsupported', async () => {
+        setPlatform(WIN_UA, 'Win32');
+        windowsBackend('unsupported');
+        mConfirm.mockResolvedValue(true);
+        const { home } = mount();
+
+        click(home);
+        await settle();
+
+        expect(mChoose).not.toHaveBeenCalled();
+        expect(mConfirm).toHaveBeenCalledWith('TUN', t.tunWindowsAdminPrompt);
+        expect(mInvoke).toHaveBeenCalledWith('restart_as_admin_cmd', { enableTun: true });
     });
 });
 
