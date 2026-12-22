@@ -3,6 +3,13 @@ name: Update AUR
 on:
   release:
     types: [published]
+  # 手动补跑：例如发布事件拿到了错误的标签时，填入正式标签（如 v2.6.4）重新分发
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to distribute (e.g. v2.6.4)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -11,10 +18,43 @@ jobs:
   update-aur:
     runs-on: ubuntu-latest
     steps:
-      - name: Download deb and compute sha256
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
+          set -euo pipefail
+          # AUR 的 pkgver 不允许连字符，只分发正式版标签
+          pattern='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          # 从草稿发布时，事件里可能还是草稿的临时标签（untagged-…），重新读取发布的标签；
+          # 只对空标签或临时标签重试，其他不合规的标签（如 AUR 收到预发布标签）直接拒绝
+          if [[ ( -z "$TAG" || "$TAG" == untagged-* ) && -z "$INPUT_TAG" && -n "$RELEASE_ID" ]]; then
+            for _ in 1 2 3 4 5 6; do
+              sleep 10
+              # 单次请求失败（如临时 5xx）不中断重试
+              TAG=$(gh api "repos/${REPOSITORY}/releases/${RELEASE_ID}" --jq .tag_name) || TAG=""
+              [[ -n "$TAG" && "$TAG" != untagged-* ]] && break
+            done
+          fi
+          if [[ ! "$TAG" =~ $pattern ]]; then
+            echo "::error::Release tag '${TAG}' is not a stable version tag (vX.Y.Z); refusing to publish. Re-run this workflow manually with the correct tag."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download deb and compute sha256
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
           DEB_URL="https://github.com/Juwan-Hwang/Zephyr/releases/download/${TAG}/Zephyr_${VERSION}_linux-x86_64-full.deb"
           curl --proto =https --proto-redir =https -sfL -o package.deb "$DEB_URL"
           SHA256=$(sha256sum package.deb | cut -d' ' -f1)
@@ -29,12 +69,26 @@ jobs:
           ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
 
       - name: Clone and update AUR package
+        shell: bash
         run: |
           git clone ssh://aur@aur.archlinux.org/zephyr-clash-bin.git aur-repo
           cd aur-repo
 
+          # 防止手动补跑旧版本时把 AUR 上已发布的新版本覆盖回去（同版本重跑允许）
+          CURRENT=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          if [[ -n "$CURRENT" && "$CURRENT" != "$VERSION" && "$(printf '%s\n%s\n' "$CURRENT" "$VERSION" | sort -V | head -n1)" == "$VERSION" ]]; then
+            echo "::error::AUR already has ${CURRENT}, which is newer than ${VERSION}; refusing to downgrade."
+            exit 1
+          fi
+          # 同版本重跑保留现有打包修订号（pkgrel），只有升级版本时才重置为 1
+          PKGREL=1
+          if [[ "$CURRENT" == "$VERSION" ]]; then
+            PKGREL=$(sed -n 's/^pkgrel=//p' PKGBUILD)
+            PKGREL="${PKGREL:-1}"
+          fi
+
           sed -i "s/^pkgver=.*/pkgver=${VERSION}/" PKGBUILD
-          sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+          sed -i "s/^pkgrel=.*/pkgrel=${PKGREL}/" PKGBUILD
           sed -i "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('${SHA256}')/" PKGBUILD
           sed -i 's|^source_x86_64=.*|source_x86_64=("https://github.com/Juwan-Hwang/Zephyr/releases/download/v${pkgver}/Zephyr_${pkgver}_linux-x86_64-full.deb")|' PKGBUILD
 
@@ -43,7 +97,7 @@ jobs:
           pkgbase = zephyr-clash-bin
           ${TAB}pkgdesc = A modern Mihomo GUI client
           ${TAB}pkgver = ${VERSION}
-          ${TAB}pkgrel = 1
+          ${TAB}pkgrel = ${PKGREL}
           ${TAB}url = https://github.com/Juwan-Hwang/Zephyr
           ${TAB}install = zephyr-clash-bin.install
           ${TAB}arch = x86_64
