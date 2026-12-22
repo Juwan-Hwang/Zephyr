@@ -223,6 +223,9 @@ pub mod codes {
     pub const CORE_GLOBAL_RESTORE_DROPPED: u16 = 1013;
     /// Mihomo GLOBAL group switch before subscription update failed.
     pub const CORE_GLOBAL_SWITCH_FAILED: u16 = 1014;
+    /// The Windows TUN service did not answer in time or could not be
+    /// reached; the core runs without it.
+    pub const CORE_SERVICE_UNREACHABLE: u16 = 1015;
 
     // Subscription: 2000-2999
     pub const SUB_UPDATE_FAILED: u16 = 2001;

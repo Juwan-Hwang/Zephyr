@@ -71,6 +71,7 @@ import * as prism from './ui/prism.js';
 // --- UI module imports ---
 import { showNotification } from './ui/notifications.js';
 import { initSettings, initUwpExemption } from './ui/settings.js';
+import { initTunServiceSetting } from './ui/settings/tun-service.js';
 import { autoApplyIfNeeded } from './ui/network-optim.js';
 import { initNavigation, switchPage, navigateTo } from './ui/navigation.js';
 import { initNavTooltips } from './ui/nav-tooltip.js';
@@ -693,6 +694,7 @@ async function initApp() {
   initPlugins();
   await initSettings();
   initUwpExemption();
+  initTunServiceSetting();
   // Intentionally skip OS-level network optimization auto-apply when a window
   // reattaches to an already-running core (lightweight reopen / crash recovery):
   // re-running it on every tray reopen would re-prompt the macOS admin password

@@ -30,12 +30,13 @@ import {
     speedTestReadyGeneration,
 } from '../api.js';
 import { setWsSecret, setWsBaseUrl, forceReconnect } from '../websocket.js';
-import { translations, setLanguage } from '../i18n.js';
+import { translations, setLanguage, t as translate } from '../i18n.js';
 import { escapeHtml } from '../utils/sanitize.js';
 import { debounce } from '../utils/debounce.js';
 import { createSerialQueue } from '../utils/sequential.js';
 import { settingsLogger } from '../utils/logger.js';
 import { showNotification, showConfirmModal } from './notifications.js';
+import { findReservedCoreArg, parseCustomArgs, reservedCoreArgOf } from './core-args.js';
 import { applyTheme, DEFAULT_THEME } from './theme.js';
 import { appStore } from './state.js';
 import { Bus, Events } from './events.js';
@@ -2167,8 +2168,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
 
     if (applyArgsBtn) {
         applyArgsBtn.onclick = async () => {
-            const argsStr = customArgsInput.value.trim();
-            const customArgs = argsStr.split('\n').map(a => a.trim()).filter(Boolean);
+            const customArgs = parseCustomArgs(customArgsInput.value);
 
             /** @type {any} */
             const t = /** @type {any} */ (translations)[appStore.get('currentLang')];
@@ -2176,6 +2176,14 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             // or the arguments would be saved but never reach the core.
             if (appStore.get('isNetworkUpdating')) {
                 showNotification(t.updNetworkBusy || 'Another network change is in progress. Try again when it finishes.', 'warning');
+                return;
+            }
+            // An argument the app sets itself is refused here, by name,
+            // before anything is saved or restarted.
+            const reserved = await findReservedCoreArg(invoke, customArgs);
+            if (reserved) {
+                showNotification(translate('customArgsReserved', { arg: reserved }), 'error');
+                customArgsInput.focus();
                 return;
             }
             showNotification(t.notifSavingAndRestarting || "Saving and restarting core...");
@@ -2207,8 +2215,11 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     showNotification(t.notifRestartSuccess || "Core restarted", 'success');
                 }
             } catch (err) {
-                const error = toError(err);
-                showNotification(error.toString(), 'error');
+                const reservedArg = reservedCoreArgOf(err);
+                showNotification(
+                    reservedArg ? translate('customArgsReserved', { arg: reservedArg }) : toError(err).toString(),
+                    'error'
+                );
             }
         };
     }
@@ -3140,7 +3151,14 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
             // switch may show off only because the Prism page turned the policy off).
             if (failoverToggle) patch.failover_enabled = !!appStore.get('failoverEnabled');
             patch.theme = appStore.get('currentTheme');
-            if (customArgsInput) patch.custom_args = customArgsInput.value.split('\n').map(a => a.trim()).filter(Boolean);
+            if (customArgsInput) {
+                // The box is saved with every setting on this page; one with
+                // a reserved argument is not (the backend would refuse the
+                // whole save): the stored arguments stay until Apply, which
+                // names the argument.
+                const args = parseCustomArgs(customArgsInput.value);
+                if (!(await findReservedCoreArg(invoke, args))) patch.custom_args = args;
+            }
             await invoke(COMMANDS.PATCH_SETTINGS, { patch });
             invalidateSettingsCache();
             return true;
