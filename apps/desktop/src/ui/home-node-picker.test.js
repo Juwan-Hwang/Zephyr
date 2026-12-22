@@ -41,7 +41,7 @@ vi.mock('./proxies.js', () => ({
 }));
 vi.mock('./state.js', () => ({ appStore: { get: vi.fn(() => null), set: vi.fn(), subscribe: vi.fn(() => () => {}) } }));
 vi.mock('./cache.js', () => ({
-    invalidateProxiesCache: vi.fn(),
+    invalidateProxiesCache: vi.fn(), invalidateCoreCaches: vi.fn(),
     getSettingsCached: vi.fn().mockResolvedValue({}),
 }));
 vi.mock('./proxy-memory.js', () => ({ saveProxySelection: vi.fn() }));
