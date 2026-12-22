@@ -3,6 +3,13 @@ name: Update Winget Package
 on:
   release:
     types: [published]
+  # 手动补跑：例如发布事件拿到了错误的标签时，填入正式标签（如 v2.6.4）重新分发
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to distribute (e.g. v2.6.4)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -17,11 +24,40 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          # 从草稿发布时，事件里可能还是草稿的临时标签（untagged-…），重新读取发布的标签
+          if [[ ! "$TAG" =~ $pattern && -z "$INPUT_TAG" && -n "$RELEASE_ID" ]]; then
+            for _ in 1 2 3 4 5 6; do
+              sleep 10
+              # 单次请求失败（如临时 5xx）不中断重试
+              TAG=$(gh api "repos/${REPOSITORY}/releases/${RELEASE_ID}" --jq .tag_name) || TAG=""
+              [[ "$TAG" =~ $pattern ]] && break
+            done
+          fi
+          if [[ ! "$TAG" =~ $pattern ]]; then
+            echo "::error::Release tag '${TAG}' is not a version tag (vX.Y.Z); refusing to publish. Re-run this workflow manually with the correct tag."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
       - name: Compute package metadata
         id: package_meta
         shell: bash
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
           SERVER_URL: ${{ github.server_url }}
           REPOSITORY: ${{ github.repository }}
         run: |
@@ -37,6 +73,7 @@ jobs:
         with:
           identifier: Juwan.Zephyr
           version: ${{ steps.package_meta.outputs.version }}
+          release-tag: ${{ steps.tag.outputs.tag }}
           # Only publish full NSIS installers (x64 + arm64, user scope) so WinGet
           # never fails validation with duplicate installer entries from lite/MSI variants.
           installers-regex: '-setup-full\.exe$'
