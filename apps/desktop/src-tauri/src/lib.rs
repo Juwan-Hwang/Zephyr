@@ -28,6 +28,7 @@ pub mod os_notification;
 pub mod prism;
 pub mod process_icon;
 pub mod runtime_dns;
+pub mod service_mode;
 pub mod speed_test;
 pub mod sys_proxy;
 pub mod tray;
@@ -468,16 +469,18 @@ fn default_copy_env_format() -> String {
 impl Settings {
     /// Extract global preferences for runtime config injection.
     ///
-    /// Windows: a saved TUN preference applies only to an elevated process.
-    /// Without administrator rights the core cannot create the adapter, so a
+    /// Windows: a saved TUN preference applies only where the core runs with
+    /// administrator rights: in an elevated process, or through the TUN
+    /// service. Without either the core cannot create the adapter, so a
     /// normal launch after an elevated session (autostart, Start menu) would
     /// otherwise try TUN again and fail; it starts without TUN instead, keeps
-    /// the preference, and the switch offers the administrator relaunch.
+    /// the preference, and the switch offers the service or the
+    /// administrator relaunch.
     pub fn to_global_prefs(&self) -> crate::core_manager::core::core_process::GlobalPreferences {
         #[cfg(target_os = "windows")]
-        // Off, not unset, when unelevated: an unset preference would let the
+        // Off, not unset, without rights: an unset preference would let the
         // profile's own `tun.enable: true` through to a core that can't start it.
-        let tun_enabled = if crate::elevation::is_elevated() {
+        let tun_enabled = if crate::service_mode::tun_capable() {
             self.tun_enabled
         } else {
             Some(false)
@@ -1999,6 +2002,18 @@ fn patch_settings_blocking(
                     if !sys_proxy::is_valid_bypass_entry(s.trim()) {
                         return Err(format!("Invalid sys_proxy_bypass entry: {s}"));
                     }
+                }
+            }
+        }
+        // Custom core arguments the app reserves (it sets them itself, or
+        // they would open another controller) are refused on save, so the
+        // page can say which one instead of the next start failing.
+        if let Some(value) = map.get("custom_args") {
+            if let Ok(args) = serde_json::from_value::<Vec<String>>(value.clone()) {
+                if let Some(arg) = zephyr_service::core_args::first_reserved(&args) {
+                    return Err(core_manager::core::core_process::reserved_core_arg_error(
+                        arg,
+                    ));
                 }
             }
         }
@@ -3611,6 +3626,11 @@ pub fn run() {
             grant_linux_tun_permission,
             elevation::is_process_elevated,
             elevation::can_elevate_as_self,
+            service_mode::can_run_tun,
+            core_manager::core::core_process::find_reserved_core_arg,
+            service_mode::get_tun_service_status,
+            service_mode::install_tun_service,
+            service_mode::uninstall_tun_service,
             deep_link::take_pending_deep_links,
             elevation::restart_as_admin_cmd,
             core_manager::core::tun_manager::apply_windows_tcp_optimizations,
