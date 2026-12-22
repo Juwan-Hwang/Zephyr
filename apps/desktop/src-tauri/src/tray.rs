@@ -521,15 +521,18 @@ fn live_tun_enabled(app: &AppHandle) -> Option<bool> {
 
 /// The saved TUN preference as far as this process can apply it.
 ///
-/// Windows: an unelevated process starts the core without TUN whatever
-/// the preference says (see `Settings::to_global_prefs`), so it reports
-/// TUN off and keeps the preference for the next elevated start. Reporting
-/// the preference instead would show TUN on while it is off, the sync
-/// would copy that into the in-app switches, and a tray click would turn
-/// TUN "off" instead of offering the administrator relaunch.
+/// Windows: an unelevated process without the TUN service starts the core
+/// without TUN whatever the preference says (see
+/// `Settings::to_global_prefs`), so it reports TUN off and keeps the
+/// preference for a start that can apply it. Reporting the preference
+/// instead would show TUN on while it is off, the sync would copy that into
+/// the in-app switches, and a tray click would turn TUN "off" instead of
+/// offering the service or the administrator relaunch.
 fn applicable_tun_preference(app: &AppHandle) -> Option<bool> {
+    // The running core's rights, not the service's readiness: a core started
+    // before the service was installed still runs without TUN.
     #[cfg(target_os = "windows")]
-    if !crate::elevation::is_elevated() {
+    if !crate::service_mode::running_core_tun_capable() {
         return Some(false);
     }
     let settings_state = app.state::<crate::SettingsState>();
