@@ -1,0 +1,14 @@
+# Reviewed Phase 0 exceptions; remove entries as their owning phase migrates them.
+apps/desktop/src-tauri/src/updater.rs
+apps/desktop/src-tauri/src/prism/pipeline.rs
+apps/desktop/src-tauri/src/kernel/reload.rs
+apps/desktop/src-tauri/src/kernel/control.rs
+apps/desktop/src-tauri/src/core/subscription.rs
+apps/desktop/src/api.js
+apps/desktop/src/i18n.js
+apps/desktop/src-tauri/src/kernel/launch.rs
+apps/desktop/src-tauri/src/core_manager.rs
+apps/desktop/src-tauri/src/core/tun_manager.rs
+apps/desktop/src-tauri/src/core/core_process.rs
+apps/desktop/src-tauri/src/core/core_log.rs
+apps/desktop/src-tauri/src/config_manager.rs

@@ -106,6 +106,18 @@ allow = [
   # clipboard-win (via arboard) — Boost Software License, BSD-like, FSF-approved
   "BSL-1.0",
 ]
+deny = [
+  "GPL-1.0-only",
+  "GPL-1.0-or-later",
+  "GPL-2.0-only",
+  "GPL-2.0-or-later",
+  "GPL-3.0-only",
+  "GPL-3.0-or-later",
+  "AGPL-1.0-only",
+  "AGPL-1.0-or-later",
+  "AGPL-3.0-only",
+  "AGPL-3.0-or-later",
+]
 
 [bans]
 multiple-versions = "warn"
