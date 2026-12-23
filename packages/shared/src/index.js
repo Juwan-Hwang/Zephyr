@@ -76,7 +76,7 @@ export const CRYPTO = Object.freeze({
 // TUN
 // ---------------------------------------------------------------------------
 
-export const TUN = Object.freeze({
+const tunCommands = {
     SET_TUN_ENABLED: "set_tun_enabled",
     APPLY_RUNTIME_TUN: "apply_runtime_tun",
     // Live mode and node owners. `patch_settings` rejects a non-null `mode`, so
@@ -91,7 +91,6 @@ export const TUN = Object.freeze({
     RELEASE_TUN_TOGGLE: "release_tun_toggle",
     RESTART_AS_ROOT: "restart_core_as_root_cmd",
     KILL_ALL_AS_ROOT: "kill_all_mihomo_as_root_cmd",
-    KILL_ALL_KERNELS_AS_ROOT: "kill_all_mihomo_as_root_cmd",
     DISABLE_CMD: "disable_tun_cmd",
     GRANT_LINUX_PERMISSION: "grant_linux_tun_permission",
     // Windows: TUN needs an elevated process, so the app relaunches itself
@@ -100,7 +99,12 @@ export const TUN = Object.freeze({
     CAN_ELEVATE_AS_SELF: "can_elevate_as_self",
     RESTART_AS_ADMIN: "restart_as_admin_cmd",
     APPLY_WINDOWS_TCP_OPTIMIZATIONS: "apply_windows_tcp_optimizations",
+};
+Object.defineProperty(tunCommands, "KILL_ALL_KERNELS_AS_ROOT", {
+    value: tunCommands.KILL_ALL_AS_ROOT,
+    enumerable: false,
 });
+export const TUN = Object.freeze(tunCommands);
 
 // ---------------------------------------------------------------------------
 // Tray
