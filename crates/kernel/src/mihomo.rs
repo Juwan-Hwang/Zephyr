@@ -18,7 +18,7 @@ pub struct Mihomo {
 }
 
 /// Static facts about mihomo.
-pub static DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+pub const DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     kind: KernelKind::Mihomo,
     display_name: "Mihomo",
     // `mihomo` is the name the Lite builds and early versions installed.
@@ -26,12 +26,27 @@ pub static DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     windows_binary_names: &["zephyr-mihomo.exe", "mihomo.exe"],
     log_prefix: "zephyr-mihomo-",
     blocked_args: &[
+        // Go's flag parser accepts both spellings for each option.
         "-d",
+        "--d",
+        "-directory",
         "--directory",
         "-f",
+        "--f",
+        "-config",
         "--config",
         "-ext-ctl",
+        "--ext-ctl",
+        "-external-controller",
         "--external-controller",
+        "-ext-ctl-tls",
+        "--ext-ctl-tls",
+        "-ext-ctl-unix",
+        "--ext-ctl-unix",
+        "-ext-ctl-pipe",
+        "--ext-ctl-pipe",
+        "-ext-ctl-routing-mark",
+        "--ext-ctl-routing-mark",
         "-secret",
         "--secret",
     ],
@@ -239,12 +254,12 @@ mod tests {
             "--Config",
             "--SECRET=value",
         ] {
-            assert_eq!(
-                filter(&[blocked]).map_err(|e| e.to_string()),
-                Err(format!(
-                    "Argument '{blocked}' is not allowed for security reasons"
-                )),
-            );
+            assert!(filter(&[blocked]).is_err());
+        }
+        for &flag in DESCRIPTOR.blocked_args {
+            assert!(filter(&[flag, "sensitive"]).is_err());
+            let inline = format!("{flag}=sensitive");
+            assert!(filter(&[&inline]).is_err_and(|e| !e.to_string().contains("sensitive")));
         }
         assert_eq!(
             filter(&["  -t  ", "--version", "", "   "]).ok(),
@@ -255,10 +270,8 @@ mod tests {
     }
 
     #[test]
-    fn release_builds_do_not_run_naive_but_alpha_builds_do() {
-        let Ok(v) = KernelVersion::parse_token("v1.19.35") else {
-            return;
-        };
+    fn release_builds_do_not_run_naive_but_alpha_builds_do() -> Result<(), VersionError> {
+        let v = KernelVersion::parse_token("v1.19.35")?;
         let release = Mihomo::default().caps(&v, Platform::Linux);
         let alpha = Mihomo {
             flavor: Flavor::Alpha,
@@ -268,5 +281,6 @@ mod tests {
         assert!(!alpha.unsupported_proxy_types.contains(&"naive"));
         assert!(alpha.unsupported_proxy_types.contains(&"x-native"));
         assert_eq!(release.reload, ReloadKind::ApiReplace);
+        Ok(())
     }
 }

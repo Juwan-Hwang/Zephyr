@@ -13,6 +13,7 @@ crate-type = ["rlib"]
 # expressed sans-IO (a request to send, a command to run) and executed by the
 # desktop crate.
 [dependencies]
+semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"

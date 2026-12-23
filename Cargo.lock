@@ -7281,6 +7281,7 @@ name = "zephyr-kernel"
 version = "0.1.0"
 dependencies = [
  "insta",
+ "semver",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

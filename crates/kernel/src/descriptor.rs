@@ -82,15 +82,14 @@ impl KernelDescriptor {
             if trimmed.is_empty() {
                 continue;
             }
-            let arg_lower = trimmed.to_lowercase();
-            let is_blocked = self.blocked_args.iter().any(|&blocked| {
-                arg_lower == blocked
-                    || arg_lower
-                        .strip_prefix(blocked)
-                        .is_some_and(|rest| rest.starts_with('='))
-            });
-            if is_blocked {
-                return Err(LaunchError::BlockedArgument(trimmed.to_owned()));
+            // Never include the value of an inline secret in an error.
+            let flag = trimmed.split_once('=').map_or(trimmed, |(key, _)| key);
+            if self
+                .blocked_args
+                .iter()
+                .any(|blocked| flag.eq_ignore_ascii_case(blocked))
+            {
+                return Err(LaunchError::BlockedArgument(flag.to_owned()));
             }
             safe_args.push(trimmed.to_owned());
         }

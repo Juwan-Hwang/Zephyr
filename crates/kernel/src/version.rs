@@ -9,13 +9,10 @@ use crate::error::VersionError;
 /// mihomo prints `Mihomo Meta v1.19.35 linux arm64 ...`; sing-box prints
 /// `sing-box version 1.14.10`. Only `major.minor.patch` take part in
 /// capability decisions; the pre-release part is kept for display.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct KernelVersion {
-    pub major: u32,
-    pub minor: u32,
-    pub patch: u32,
-    /// `alpha-xxxx`, `beta.4` and the like.
-    pub pre: Option<String>,
+    /// Parsed components. Build metadata is display-only for update decisions.
+    pub version: semver::Version,
     /// The version token exactly as the kernel printed it (`v1.19.35`).
     pub raw: String,
 }
@@ -23,8 +20,8 @@ pub struct KernelVersion {
 impl KernelVersion {
     /// The release line, `(major, minor)`.
     #[must_use]
-    pub const fn line(&self) -> (u32, u32) {
-        (self.major, self.minor)
+    pub const fn line(&self) -> (u64, u64) {
+        (self.version.major, self.version.minor)
     }
 
     /// Parse one version token such as `v1.19.35`, `1.14.10` or
@@ -35,34 +32,27 @@ impl KernelVersion {
             .strip_prefix('v')
             .or_else(|| raw.strip_prefix('V'))
             .unwrap_or(raw);
-        let (numbers, pre) = match bare.split_once(['-', '+']) {
-            Some((numbers, pre)) => (numbers, Some(pre.to_owned())),
-            None => (bare, None),
+        let end = bare.find(['-', '+']).unwrap_or(bare.len());
+        let (numbers, suffix) = bare.split_at(end);
+        let normalized;
+        let token = if numbers.split('.').count() == 2 {
+            normalized = format!("{numbers}.0{suffix}");
+            &normalized
+        } else {
+            bare
         };
-        let mut parts = numbers.split('.');
-        let mut next = |required: bool| -> Result<u32, VersionError> {
-            match parts.next() {
-                Some(part) => part
-                    .parse()
-                    .ok()
-                    .ok_or_else(|| VersionError::Unrecognized(raw.to_owned())),
-                None if required => Err(VersionError::Unrecognized(raw.to_owned())),
-                None => Ok(0),
-            }
-        };
-        let major = next(true)?;
-        let minor = next(true)?;
-        let patch = next(false)?;
-        if parts.next().is_some() {
-            return Err(VersionError::Unrecognized(raw.to_owned()));
-        }
+        let version = semver::Version::parse(token)
+            .map_err(|_invalid_version| VersionError::Unrecognized(raw.to_owned()))?;
         Ok(Self {
-            major,
-            minor,
-            patch,
-            pre: pre.filter(|p| !p.is_empty()),
+            version,
             raw: raw.to_owned(),
         })
+    }
+
+    /// Compare update precedence independently of spelling and build metadata.
+    #[must_use]
+    pub fn cmp_precedence(&self, other: &Self) -> std::cmp::Ordering {
+        self.version.cmp_precedence(&other.version)
     }
 }
 
@@ -80,16 +70,20 @@ mod tests {
     fn parses_release_and_prerelease_tokens() {
         let parsed = KernelVersion::parse_token("v1.19.35");
         assert_eq!(
-            parsed.map(|v| (v.line(), v.patch, v.pre)).ok(),
-            Some(((1, 19), 35, None))
+            parsed
+                .map(|v| (v.line(), v.version.patch, v.version.pre.is_empty()))
+                .ok(),
+            Some(((1, 19), 35, true))
         );
         let alpha = KernelVersion::parse_token("v1.18.0-alpha.1");
         assert_eq!(
-            alpha.as_ref().map(|v| v.pre.clone()).ok(),
-            Some(Some("alpha.1".to_owned()))
+            alpha.as_ref().map(|v| v.version.pre.as_str()).ok(),
+            Some("alpha.1")
         );
         assert_eq!(
-            KernelVersion::parse_token("1.14").map(|v| v.patch).ok(),
+            KernelVersion::parse_token("1.14")
+                .map(|v| v.version.patch)
+                .ok(),
             Some(0)
         );
         assert_eq!(
@@ -108,9 +102,19 @@ mod tests {
     }
 
     #[test]
-    fn orders_by_numbers() {
-        let parse = |token| KernelVersion::parse_token(token).ok();
-        assert!(parse("v1.19.35") > parse("v1.19.4"));
-        assert!(parse("v1.20.0") > parse("v1.19.35"));
+    fn compares_release_precedence() -> Result<(), VersionError> {
+        use std::cmp::Ordering::{Equal, Greater};
+        for (left, right, expected) in [
+            ("v1.19.35", "1.19.4", Greater),
+            ("1.20.0", "1.19.35", Greater),
+            ("1.2.3", "v1.2.3-rc.1", Greater),
+            ("1.2.3-rc.10", "1.2.3-rc.2", Greater),
+            ("v1.2+build", "1.2.0+other", Equal),
+        ] {
+            let a = KernelVersion::parse_token(left)?;
+            let b = KernelVersion::parse_token(right)?;
+            assert_eq!(a.cmp_precedence(&b), expected);
+        }
+        Ok(())
     }
 }

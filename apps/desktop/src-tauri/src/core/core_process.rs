@@ -2941,6 +2941,7 @@ async fn start_core_locked(
     user_stopped: impl Fn() -> bool + Send + Sync,
 ) -> Result<CoreStartResult, String> {
     let startup_stop_epoch = user_stop_count();
+    let safe_custom_args = validate_custom_args(&custom_args)?;
     // Reuse checks compare against the profile this start would actually run: a missing
     // request falls back to another profile. With no profile at all the core runs the
     // built-in minimal config (`last_config_path` stays None), and a repeated start must
@@ -3358,8 +3359,6 @@ async fn start_core_locked(
     ensure_executable(&exe_path)?;
 
     let (resolved_config_name, resolved_config_path) = resolve_profile_path(&paths, &config_path)?;
-
-    let safe_custom_args = validate_custom_args(&custom_args)?;
 
     if !tun_active {
         let app_clone = app.clone();
