@@ -318,11 +318,11 @@ mod win_stray {
     }
 }
 
-/// Whether `file` (a process's executable name) is one of the core's names:
-/// the current one or the legacy `mihomo.exe`.
+/// Whether `file` (a process's executable name) is one of the core's Windows
+/// names: the current one or the legacy `mihomo.exe`.
 #[cfg(any(target_os = "windows", test))]
-const fn is_core_binary_file(file: &str) -> bool {
-    file.eq_ignore_ascii_case("zephyr-mihomo.exe") || file.eq_ignore_ascii_case("mihomo.exe")
+fn is_core_binary_file(file: &str) -> bool {
+    zephyr_kernel::mihomo::DESCRIPTOR.is_binary_file(file, zephyr_kernel::Platform::Windows)
 }
 
 /// A Windows path in one form for comparison: no `\\?\` prefix, backslashes
@@ -380,39 +380,19 @@ impl ProcessIo for RealProcessIo {
 
 /// Detect whether a core log indicates a cache/lock issue that warrants retry.
 fn detect_cache_lock_issue(log: &str) -> bool {
-    log.contains("database is locked")
-        || log.contains("cache.db")
-        || log.contains("unable to open database")
-        || log.contains("database disk image is malformed")
+    use zephyr_kernel::KernelAdapter as _;
+    zephyr_kernel::Mihomo::default().classify_exit(log) == zephyr_kernel::ExitClass::CacheLocked
 }
 
 /// Parse the version string from `mihomo -v` stdout.
 fn parse_version_output(stdout: &str) -> String {
-    let trimmed = stdout.trim();
-    if let Some(v_idx) = trimmed.find('v') {
-        let after_v = &trimmed[v_idx..];
-        if let Some(space_idx) = after_v.find(' ') {
-            after_v[..space_idx].to_owned()
-        } else {
-            after_v.to_owned()
-        }
-    } else {
-        trimmed.to_owned()
-    }
+    zephyr_kernel::mihomo::version_text(stdout)
 }
 
-// ── Test-only public wrappers ───────────────────────────────────────────
-
+/// The file name of the managed core executable on this platform.
 #[must_use]
 pub const fn core_binary_name() -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        "zephyr-mihomo.exe"
-    }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        "zephyr-mihomo"
-    }
+    zephyr_kernel::mihomo::DESCRIPTOR.primary_binary_name(zephyr_kernel::Platform::current())
 }
 
 /// Kill all mihomo processes (cleanup function)
@@ -864,7 +844,9 @@ fn migrate_legacy_assets(app: &AppHandle, paths: &AppPaths) -> Result<(), String
                 // Always ensure executable permission on Unix
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
-                    if (file_name == core_binary_name() || file_name == "mihomo") && target.exists()
+                    if zephyr_kernel::mihomo::DESCRIPTOR
+                        .is_binary_file(file_name, zephyr_kernel::Platform::current())
+                        && target.exists()
                     {
                         let _ = ensure_executable(&target);
                     }
@@ -1171,40 +1153,9 @@ fn parse_proxy_endpoint(yaml_val: &serde_yaml::Value) -> Option<ProxyEndpoint> {
 }
 
 fn validate_custom_args(custom_args: &[String]) -> Result<Vec<String>, String> {
-    let mut safe_custom_args = Vec::with_capacity(custom_args.len());
-
-    let blocked_args = [
-        "-d",
-        "--directory",
-        "-f",
-        "--config",
-        "-ext-ctl",
-        "--external-controller",
-        "-secret",
-        "--secret",
-    ];
-
-    for arg in custom_args {
-        let trimmed = arg.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let arg_lower = trimmed.to_lowercase();
-        let is_blocked = blocked_args
-            .iter()
-            .any(|&b| arg_lower == b || arg_lower.starts_with(&format!("{b}=")));
-
-        if is_blocked {
-            return Err(format!(
-                "Argument '{trimmed}' is not allowed for security reasons"
-            ));
-        }
-
-        safe_custom_args.push(trimmed.to_owned());
-    }
-
-    Ok(safe_custom_args)
+    zephyr_kernel::mihomo::DESCRIPTOR
+        .filter_custom_args(custom_args)
+        .map_err(|e| e.to_string())
 }
 
 /// Global user preferences to inject into runtime config.
@@ -1568,24 +1519,20 @@ pub fn get_core_exe_path(app: &AppHandle) -> Result<PathBuf, String> {
 
 /// The installed core binary in `core_dir` (or its legacy name).
 fn find_core_exe(core_dir: &Path) -> Result<PathBuf, String> {
+    // Current name first, then legacy names (`mihomo` / `mihomo.exe`) for
+    // installations that predate the rename.
+    let names = zephyr_kernel::mihomo::DESCRIPTOR.binary_names_for(zephyr_kernel::Platform::current());
+    if let Some(path) = names
+        .iter()
+        .map(|name| core_dir.join(name))
+        .find(|path| path.exists())
+    {
+        return Ok(path);
+    }
     let binary_name = core_binary_name();
-    let core_path = core_dir.join(binary_name);
-    if core_path.exists() {
-        return Ok(core_path);
-    }
-
-    // Fallback: check for legacy binary name (mihomo.exe / mihomo) for backward compatibility
-    #[cfg(target_os = "windows")]
-    let legacy_name = "mihomo.exe";
-    #[cfg(not(target_os = "windows"))]
-    let legacy_name = "mihomo";
-    let legacy_path = core_dir.join(legacy_name);
-    if legacy_path.exists() {
-        return Ok(legacy_path);
-    }
-
+    let legacy_names = names.get(1..).unwrap_or_default().join(", ");
     Err(format!(
-        "Could not find {binary_name} (or legacy {legacy_name}) in app data core directory"
+        "Could not find {binary_name} (or legacy {legacy_names}) in app data core directory"
     ))
 }
 

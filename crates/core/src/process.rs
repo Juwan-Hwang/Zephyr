@@ -82,33 +82,6 @@ pub trait ProcessManager: Send + Sync {
 
 // ── Pure helper functions ────────────────────────────────────────────────
 
-/// Detect whether a core log indicates a cache/lock issue that warrants retry.
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-#[must_use]
-pub fn detect_cache_lock_issue(log: String) -> bool {
-    log.contains("database is locked")
-        || log.contains("cache.db")
-        || log.contains("unable to open database")
-        || log.contains("database disk image is malformed")
-}
-
-/// Parse the version string from `mihomo -v` stdout.
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-#[must_use]
-pub fn parse_version_output(stdout: String) -> String {
-    let trimmed = stdout.trim();
-    if let Some(v_idx) = trimmed.find('v') {
-        let after_v = &trimmed[v_idx..];
-        if let Some(space_idx) = after_v.find(' ') {
-            after_v[..space_idx].to_owned()
-        } else {
-            after_v.to_owned()
-        }
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// Generate a random 32-character hex secret.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn generate_secret() -> Result<String, AppError> {
@@ -121,64 +94,6 @@ pub fn generate_secret() -> Result<String, AppError> {
         secret.push(char::from_digit((byte & 0xf).into(), 16).unwrap_or('0'));
     }
     Ok(secret)
-}
-
-/// Return the platform-specific core binary name.
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-#[must_use]
-pub fn core_binary_name() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        "zephyr-mihomo.exe".to_owned()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        "zephyr-mihomo".to_owned()
-    }
-}
-
-/// Validate and filter user-supplied custom command-line arguments.
-///
-/// Blocks dangerous flags like `-d`, `-f`, `--external-controller`, `--secret`
-/// that could override security-critical settings.
-///
-/// Migrated from `src-tauri/src/core/core_process.rs`.
-#[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn validate_custom_args(custom_args: Vec<String>) -> Result<Vec<String>, AppError> {
-    let mut safe_args = Vec::with_capacity(custom_args.len());
-
-    let blocked_args = [
-        "-d",
-        "--directory",
-        "-f",
-        "--config",
-        "-ext-ctl",
-        "--external-controller",
-        "-secret",
-        "--secret",
-    ];
-
-    for arg in custom_args {
-        let trimmed = arg.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let arg_lower = trimmed.to_lowercase();
-        let is_blocked = blocked_args
-            .iter()
-            .any(|&b| arg_lower == b || arg_lower.starts_with(&format!("{b}=")));
-
-        if is_blocked {
-            return Err(AppError::ConfigError(format!(
-                "Argument '{trimmed}' is not allowed for security reasons"
-            )));
-        }
-
-        safe_args.push(trimmed.to_owned());
-    }
-
-    Ok(safe_args)
 }
 
 /// Parse the port from an `external-controller` YAML value string.
@@ -460,63 +375,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_detect_cache_lock_issue() {
-        assert!(detect_cache_lock_issue(
-            "error: database is locked".to_owned()
-        ));
-        assert!(detect_cache_lock_issue("cache.db: corrupted".to_owned()));
-        assert!(!detect_cache_lock_issue("normal log message".to_owned()));
-    }
-
-    #[test]
-    fn test_parse_version_output() {
-        assert_eq!(
-            parse_version_output("Mihomo v1.18.0 abc123 linux/amd64".to_owned()),
-            "v1.18.0"
-        );
-        assert_eq!(parse_version_output("v1.18.0".to_owned()), "v1.18.0");
-        assert_eq!(parse_version_output("1.18.0".to_owned()), "1.18.0");
-    }
-
-    #[test]
     fn test_generate_secret() {
         let secret = generate_secret().unwrap();
         assert_eq!(secret.len(), 64); // 32 bytes * 2 hex chars
         assert!(secret.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn test_validate_custom_args_rejects_blocked() {
-        assert!(
-            validate_custom_args(vec!["--external-controller=0.0.0.0:9090".to_owned()]).is_err()
-        );
-        assert!(validate_custom_args(vec!["-d".to_owned()]).is_err());
-        assert!(validate_custom_args(vec!["-f".to_owned()]).is_err());
-        assert!(validate_custom_args(vec!["--secret".to_owned()]).is_err());
-    }
-
-    #[test]
-    fn test_validate_custom_args_keeps_allowed() {
-        let args = validate_custom_args(vec!["  -t  ".to_owned(), "--version".to_owned()]).unwrap();
-        assert_eq!(args, vec!["-t".to_owned(), "--version".to_owned()]);
-    }
-
-    #[test]
-    fn test_validate_custom_args_empty() {
-        assert_eq!(validate_custom_args(vec![]).unwrap(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn test_validate_custom_args_trims_and_filters_empty() {
-        let args = validate_custom_args(vec!["  -v  ".to_owned(), "".to_owned(), "   ".to_owned()])
-            .unwrap();
-        assert_eq!(args, vec!["-v"]);
-    }
-
-    #[test]
-    fn test_validate_custom_args_case_insensitive() {
-        assert!(validate_custom_args(vec!["--Config".to_owned()]).is_err());
-        assert!(validate_custom_args(vec!["--SECRET=value".to_owned()]).is_err());
     }
 
     #[test]
@@ -680,43 +542,8 @@ mod tests {
     }
 
     #[test]
-    fn test_core_binary_name() {
-        let name = core_binary_name();
-        #[cfg(target_os = "windows")]
-        assert_eq!(name, "zephyr-mihomo.exe");
-        #[cfg(not(target_os = "windows"))]
-        assert_eq!(name, "zephyr-mihomo");
-    }
-
-    #[test]
     fn test_default_ports() {
         assert_eq!(default_api_port(), DEFAULT_API_PORT);
         assert_eq!(default_mixed_port(), DEFAULT_MIXED_PORT);
-    }
-
-    // -- Snapshot tests for version parsing --------------------------------
-
-    #[test]
-    fn snapshot_parse_version_standard() {
-        insta::assert_snapshot!(parse_version_output(
-            "Mihomo v1.18.0 abc123 linux/amd64".to_owned()
-        ));
-    }
-
-    #[test]
-    fn snapshot_parse_version_alpha() {
-        insta::assert_snapshot!(parse_version_output(
-            "mihomo v1.18.0-alpha.1 (linux amd64)".to_owned()
-        ));
-    }
-
-    #[test]
-    fn snapshot_parse_version_no_v_prefix() {
-        insta::assert_snapshot!(parse_version_output("1.18.0".to_owned()));
-    }
-
-    #[test]
-    fn snapshot_parse_version_empty() {
-        insta::assert_snapshot!(parse_version_output("".to_owned()));
     }
 }

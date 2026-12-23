@@ -1,0 +1,5 @@
+---
+source: crates/kernel/src/mihomo.rs
+expression: "version_text(\"mihomo v1.18.0-alpha.1 (linux amd64)\")"
+---
+v1.18.0-alpha.1

@@ -1,0 +1,272 @@
+//! The mihomo adapter.
+
+use crate::adapter::KernelAdapter;
+use crate::caps::{
+    ConfigFormat, ControlDialect, GeoData, GroupKind, KernelCaps, LogFormat, ReloadKind, RulesView,
+};
+use crate::descriptor::{KernelDescriptor, License};
+use crate::error::VersionError;
+use crate::exit::ExitClass;
+use crate::kind::{Flavor, KernelKind};
+use crate::platform::Platform;
+use crate::version::KernelVersion;
+
+/// The mihomo kernel (`MetaCubeX/mihomo`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mihomo {
+    pub flavor: Flavor,
+}
+
+/// Static facts about mihomo.
+pub static DESCRIPTOR: KernelDescriptor = KernelDescriptor {
+    kind: KernelKind::Mihomo,
+    display_name: "Mihomo",
+    // `mihomo` is the name the Lite builds and early versions installed.
+    binary_names: &["zephyr-mihomo", "mihomo"],
+    windows_binary_names: &["zephyr-mihomo.exe", "mihomo.exe"],
+    log_prefix: "zephyr-mihomo-",
+    blocked_args: &[
+        "-d",
+        "--directory",
+        "-f",
+        "--config",
+        "-ext-ctl",
+        "--external-controller",
+        "-secret",
+        "--secret",
+    ],
+    version_args: &["-v"],
+    cache_files: &["cache.db"],
+    license: License::Gpl3,
+    source_repo: "MetaCubeX/mihomo",
+};
+
+const ALL_GROUP_KINDS: &[GroupKind] = &[
+    GroupKind::Select,
+    GroupKind::UrlTest,
+    GroupKind::Fallback,
+    GroupKind::LoadBalance,
+    GroupKind::Relay,
+    GroupKind::Smart,
+];
+
+/// Node types in the canonical config that mihomo release builds cannot run.
+///
+/// A deny-list, not an allow-list: mihomo keeps adding node types, and an
+/// allow-list that lags behind would strip nodes mihomo runs fine, breaking
+/// the guarantee that mihomo sees the canonical config unchanged.
+const RELEASE_UNSUPPORTED_PROXY_TYPES: &[&str] = &["naive", "x-native"];
+
+/// Alpha builds run `naive`; kernel-native escape hatches never run on mihomo.
+const ALPHA_UNSUPPORTED_PROXY_TYPES: &[&str] = &["x-native"];
+
+/// The version token from `mihomo -v` output, exactly as printed
+/// (`Mihomo Meta v1.19.35 linux/arm64 ...` → `v1.19.35`). This is the text the
+/// UI shows and the updater compares, so its behaviour must not change: it
+/// takes everything from the first `v` to the next space, or the trimmed
+/// output when there is no `v`.
+#[must_use]
+pub fn version_text(stdout: &str) -> String {
+    let trimmed = stdout.trim();
+    trimmed.find('v').map_or_else(
+        || trimmed.to_owned(),
+        |v_idx| {
+            let after_v = trimmed.get(v_idx..).unwrap_or_default();
+            after_v
+                .split_once(' ')
+                .map_or(after_v, |(token, _)| token)
+                .to_owned()
+        },
+    )
+}
+
+/// Whether a core log shows the cache database was locked or corrupt, which
+/// is worth deleting `cache.db` and starting once more for.
+#[must_use]
+pub fn is_cache_lock_log(log: &str) -> bool {
+    log.contains("database is locked")
+        || log.contains("cache.db")
+        || log.contains("unable to open database")
+        || log.contains("database disk image is malformed")
+}
+
+impl KernelAdapter for Mihomo {
+    const KIND: KernelKind = KernelKind::Mihomo;
+    const DESCRIPTOR: &'static KernelDescriptor = &DESCRIPTOR;
+
+    fn caps(&self, _version: &KernelVersion, _platform: Platform) -> KernelCaps {
+        KernelCaps {
+            kind: KernelKind::Mihomo,
+            config_format: ConfigFormat::Yaml,
+            control: ControlDialect::ClashMihomo,
+            reload: ReloadKind::ApiReplace,
+            reload_is_disruptive: false,
+            runtime_mode_switch: true,
+            runtime_tun_toggle: true,
+            configs_reports_listeners: true,
+            configs_reports_tun: true,
+            group_kinds: ALL_GROUP_KINDS,
+            proxy_providers_api: true,
+            provider_healthcheck: true,
+            rules_view: RulesView::Native,
+            dns_query_api: true,
+            delay_accepts_http_url: true,
+            geodata: GeoData::DatMmdb,
+            log_format: LogFormat::Mihomo,
+            tunnels: true,
+            diagnostic_listener: true,
+            unified_delay: true,
+            unsupported_proxy_types: match self.flavor {
+                Flavor::Release => RELEASE_UNSUPPORTED_PROXY_TYPES,
+                Flavor::Alpha => ALPHA_UNSUPPORTED_PROXY_TYPES,
+            },
+        }
+    }
+
+    fn parse_version(&self, stdout: &str) -> Result<KernelVersion, VersionError> {
+        KernelVersion::parse_token(&version_text(stdout))
+    }
+
+    fn classify_exit(&self, log_tail: &str) -> ExitClass {
+        if is_cache_lock_log(log_tail) {
+            ExitClass::CacheLocked
+        } else {
+            ExitClass::Unknown
+        }
+    }
+
+    fn dialect(&self) -> ControlDialect {
+        ControlDialect::ClashMihomo
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_text_keeps_the_printed_token() {
+        assert_eq!(
+            version_text("Mihomo Meta v1.19.35 linux arm64 with go1.24"),
+            "v1.19.35"
+        );
+        assert_eq!(version_text("v1.18.0"), "v1.18.0");
+        assert_eq!(version_text("1.18.0"), "1.18.0");
+        assert_eq!(version_text("  \n"), "");
+    }
+
+    #[test]
+    fn version_snapshots() {
+        insta::assert_snapshot!(
+            "parse_version_standard",
+            version_text("Mihomo v1.18.0 abc123 linux/amd64")
+        );
+        insta::assert_snapshot!(
+            "parse_version_alpha",
+            version_text("mihomo v1.18.0-alpha.1 (linux amd64)")
+        );
+        insta::assert_snapshot!("parse_version_no_v_prefix", version_text("1.18.0"));
+        insta::assert_snapshot!("parse_version_empty", version_text(""));
+    }
+
+    #[test]
+    fn parse_version_reads_numbers() {
+        let parsed = Mihomo::default().parse_version("Mihomo Meta v1.19.35 linux arm64");
+        assert_eq!(parsed.map(|v| v.line()).ok(), Some((1, 19)));
+    }
+
+    #[test]
+    fn cache_lock_detection_is_case_sensitive_and_specific() {
+        let m = Mihomo::default();
+        for log in [
+            "database is locked",
+            "error: cache.db corrupted",
+            "unable to open database file",
+            "database disk image is malformed",
+        ] {
+            assert_eq!(m.classify_exit(log), ExitClass::CacheLocked, "{log}");
+        }
+        for log in [
+            "core started successfully",
+            "listening on :9090",
+            "",
+            "Database is locked",
+            "DATABASE IS LOCKED",
+        ] {
+            assert_eq!(m.classify_exit(log), ExitClass::Unknown, "{log}");
+        }
+    }
+
+    #[test]
+    fn binary_names_match_the_installed_and_legacy_files() {
+        assert_eq!(
+            DESCRIPTOR.primary_binary_name(Platform::Windows),
+            "zephyr-mihomo.exe"
+        );
+        assert_eq!(
+            DESCRIPTOR.primary_binary_name(Platform::Linux),
+            "zephyr-mihomo"
+        );
+        assert_eq!(
+            DESCRIPTOR.primary_binary_name(Platform::MacOs),
+            "zephyr-mihomo"
+        );
+        assert!(DESCRIPTOR.is_binary_file("zephyr-mihomo.exe", Platform::Windows));
+        assert!(DESCRIPTOR.is_binary_file("MIHOMO.EXE", Platform::Windows));
+        assert!(!DESCRIPTOR.is_binary_file("verge-mihomo.exe", Platform::Windows));
+        assert!(!DESCRIPTOR.is_binary_file("mihomo", Platform::Windows));
+        assert!(!DESCRIPTOR.is_binary_file("taskkill.exe", Platform::Windows));
+        assert!(DESCRIPTOR.is_binary_file("mihomo", Platform::Linux));
+        assert!(!DESCRIPTOR.is_binary_file("Mihomo", Platform::Linux));
+    }
+
+    #[test]
+    fn custom_args_filter_blocks_controlled_flags() {
+        let filter = |args: &[&str]| {
+            DESCRIPTOR.filter_custom_args(&args.iter().map(|&a| a.to_owned()).collect::<Vec<_>>())
+        };
+        for blocked in [
+            "-d",
+            "--directory",
+            "-f",
+            "--config",
+            "--config=xxx",
+            "-ext-ctl",
+            "--external-controller",
+            "--external-controller=0.0.0.0:9090",
+            "-secret",
+            "--secret",
+            "--Config",
+            "--SECRET=value",
+        ] {
+            assert_eq!(
+                filter(&[blocked]).map_err(|e| e.to_string()),
+                Err(format!(
+                    "Argument '{blocked}' is not allowed for security reasons"
+                )),
+            );
+        }
+        assert_eq!(
+            filter(&["  -t  ", "--version", "", "   "]).ok(),
+            Some(vec!["-t".to_owned(), "--version".to_owned()])
+        );
+        // Only `flag` or `flag=value` is blocked, not every word starting with it.
+        assert_eq!(filter(&["-debug"]).ok(), Some(vec!["-debug".to_owned()]));
+    }
+
+    #[test]
+    fn release_builds_do_not_run_naive_but_alpha_builds_do() {
+        let Ok(v) = KernelVersion::parse_token("v1.19.35") else {
+            return;
+        };
+        let release = Mihomo::default().caps(&v, Platform::Linux);
+        let alpha = Mihomo {
+            flavor: Flavor::Alpha,
+        }
+        .caps(&v, Platform::Linux);
+        assert!(release.unsupported_proxy_types.contains(&"naive"));
+        assert!(!alpha.unsupported_proxy_types.contains(&"naive"));
+        assert!(alpha.unsupported_proxy_types.contains(&"x-native"));
+        assert_eq!(release.reload, ReloadKind::ApiReplace);
+    }
+}

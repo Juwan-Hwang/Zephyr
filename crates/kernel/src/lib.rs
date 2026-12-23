@@ -1,0 +1,34 @@
+//! Kernel adapters for Zephyr.
+//!
+//! Zephyr runs its proxy kernel as a child process. Everything that differs
+//! between kernels and can be expressed without I/O lives here: who a kernel
+//! is ([`KernelDescriptor`]), what it can do ([`KernelCaps`]), how to read its
+//! version ([`KernelVersion`]) and how to classify why it exited
+//! ([`ExitClass`]). Each kernel implements [`KernelAdapter`]; [`Kernel`]
+//! dispatches between them at run time.
+//!
+//! The crate is synchronous and free of Tauri, reqwest and tokio, so its tests
+//! run in seconds and the desktop crate stays the only place that does I/O.
+#![forbid(unsafe_code)]
+
+pub mod adapter;
+pub mod caps;
+pub mod descriptor;
+pub mod error;
+pub mod exit;
+pub mod kind;
+pub mod mihomo;
+pub mod platform;
+pub mod version;
+
+pub use adapter::{Kernel, KernelAdapter};
+pub use caps::{
+    ConfigFormat, ControlDialect, GeoData, GroupKind, KernelCaps, LogFormat, ReloadKind, RulesView,
+};
+pub use descriptor::{KernelDescriptor, License};
+pub use error::{KernelError, LaunchError, VersionError};
+pub use exit::ExitClass;
+pub use kind::{Flavor, KernelKind, KernelSelection};
+pub use mihomo::Mihomo;
+pub use platform::Platform;
+pub use version::KernelVersion;

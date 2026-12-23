@@ -1,0 +1,24 @@
+[package]
+name = "zephyr-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Kernel adapters for Zephyr: descriptors, capabilities, launch specs, rendering and the Clash API protocol layer (pure, sync, no I/O runtime)"
+
+[lib]
+crate-type = ["rlib"]
+
+# Pure logic only: no Tauri, no reqwest, no tokio. Anything that needs I/O is
+# expressed sans-IO (a request to send, a command to run) and executed by the
+# desktop crate.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+insta = { version = "1", features = ["filters"] }
+serde_json = "1"
+
+[lints]
+workspace = true
