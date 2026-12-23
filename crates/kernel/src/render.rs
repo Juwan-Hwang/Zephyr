@@ -1,12 +1,12 @@
 //! Rendering: the canonical config in, the file a kernel reads out.
 //!
-//! Every launch and reload passes through [`crate::Kernel::render`] right
-//! before the config is handed to the kernel. For mihomo the result is
-//! [`Rendered::Identity`]: the kernel reads the canonical file itself, byte
-//! for byte.
+//! Every launch and reload passes through [`crate::Kernel::render`] before the
+//! config is handed to the kernel. Mihomo preserves plain configs byte for byte,
+//! derives a checked projection for safe extensions, and blocks uncertain loss.
 
 use serde::Serialize;
 
+use crate::canonical::NodeMapping;
 use crate::platform::Platform;
 
 /// The canonical config as the caller has it.
@@ -24,17 +24,27 @@ pub struct RenderInput<'a> {
 }
 
 /// The outcome of a render.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rendered {
     /// The kernel reads the canonical config unchanged.
     Identity { report: RenderReport },
+    /// A policy checked, derived config. Deliberately does not implement Debug:
+    /// these bytes can contain credentials.
+    Derived {
+        bytes: Vec<u8>,
+        mapping: Vec<NodeMapping>,
+        report: RenderReport,
+    },
+    /// Projection could not prove that policy and destinations are preserved.
+    Blocked { report: RenderReport },
 }
 
 impl Rendered {
     #[must_use]
     pub const fn report(&self) -> &RenderReport {
         match self {
-            Self::Identity { report } => report,
+            Self::Identity { report } | Self::Derived { report, .. } | Self::Blocked { report } => {
+                report
+            }
         }
     }
 }

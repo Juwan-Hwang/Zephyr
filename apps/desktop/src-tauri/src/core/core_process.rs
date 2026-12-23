@@ -3290,6 +3290,8 @@ async fn start_core_locked(
         global_prefs.as_ref(),
     )?;
     let mut speed_test_listener = crate::speed_test::route_from_config(&final_config);
+    let (startup_config, startup_report) =
+        crate::kernel::preflight::Preflight::startup(&final_config)?;
 
     // A fresh running config is about to replace the previous core: a
     // live TUN override described that core, while this start derives
@@ -3321,9 +3323,10 @@ async fn start_core_locked(
         app.clone(),
         run_config_path.clone(),
         prev_run_config,
-        final_config.as_bytes().to_vec(),
+        startup_config.as_bytes().to_vec(),
         startup_stop_epoch,
     );
+    let startup_config = startup_config.into_owned();
     // Replace the file under the reload-and-reconcile lock, off the
     // Tokio worker like the guard acquisition above: detached reload
     // threads hold that lock from their target re-check through the
@@ -3350,13 +3353,12 @@ async fn start_core_locked(
             if user_stopped_since(startup_stop_epoch) {
                 return Err(CORE_STOPPED_BEFORE_START.to_owned());
             }
-            let (candidate, report) = crate::kernel::preflight::Preflight::startup(&final_config);
-            write_file_secure(&run_config_path_for_write, candidate)?;
+            write_file_secure(&run_config_path_for_write, &startup_config)?;
             if !preserve_rule_attribution {
                 crate::prism::host::invalidate_rule_insert_cache();
                 crate::prism::host::set_rule_annotations_confirmed(false);
             }
-            Ok::<_, String>(report)
+            Ok::<_, String>(startup_report)
         }
     })
     .await

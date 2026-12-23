@@ -939,7 +939,7 @@ impl PrismHost for ZephyrPrismHost {
                     let (checked, report) = crate::kernel::preflight::Preflight::run(
                         zephyr_kernel::ReloadSource::File(&run_config_path),
                         zephyr_kernel::Canonical::Text(config_to_write),
-                    );
+                    )?;
                     let executor = crate::kernel::reload::ReloadExecutor::prepare(
                         *port,
                         secret,

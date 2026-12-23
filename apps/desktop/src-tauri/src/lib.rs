@@ -162,6 +162,16 @@ pub(crate) struct Settings {
     #[serde(default)]
     custom_args: Vec<String>,
     #[serde(default)]
+    kernel: zephyr_kernel::KernelSelection,
+    #[serde(default)]
+    kernel_args: std::collections::BTreeMap<zephyr_kernel::KernelKind, Vec<String>>,
+    #[serde(default)]
+    kernel_channel: std::collections::BTreeMap<zephyr_kernel::KernelKind, KernelChannel>,
+    #[serde(default)]
+    node_federation: Option<bool>,
+    #[serde(default)]
+    protect_during_disconnect: bool,
+    #[serde(default)]
     dns_nameservers: Option<Vec<String>>,
     #[serde(default)]
     dns_fallbacks: Option<Vec<String>>,
@@ -329,7 +339,15 @@ const fn default_log_max_file_mb() -> u32 {
 /// struct that requires programmatic migration of existing user data.
 /// Each bump must be accompanied by a new migration function registered
 /// in `migrate_settings`.
-const CURRENT_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum KernelChannel {
+    #[default]
+    Pinned,
+    Latest,
+}
 
 /// Run the settings migration chain.
 ///
@@ -422,8 +440,14 @@ pub(crate) fn migrate_settings(mut settings: Settings, settings_file: &Path) -> 
         settings.schema_version = 1;
     }
 
-    // Future migrations go here:
-    // if settings.schema_version < 2 { ... settings.schema_version = 2; }
+    if settings.schema_version < 2 {
+        settings.kernel = zephyr_kernel::KernelSelection::default();
+        settings
+            .kernel_args
+            .entry(zephyr_kernel::KernelKind::Mihomo)
+            .or_insert_with(|| settings.custom_args.clone());
+        settings.schema_version = 2;
+    }
 
     // Persist the migrated settings
     settings.schema_version = CURRENT_SCHEMA_VERSION;
@@ -4095,6 +4119,23 @@ mod tests {
             Some("Main")
         );
         assert!((next.ui_scale - 1.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn settings_v2_migration_pins_legacy_args_to_mihomo() {
+        let directory = tempfile::tempdir().expect("temporary settings directory");
+        let path = directory.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.schema_version = 1;
+        settings.custom_args = vec!["--log-level".to_owned(), "debug".to_owned()];
+        let migrated = migrate_settings(settings, &path);
+        assert_eq!(migrated.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(migrated.kernel, zephyr_kernel::KernelSelection::MIHOMO);
+        assert_eq!(
+            migrated.kernel_args.get(&zephyr_kernel::KernelKind::Mihomo),
+            Some(&vec!["--log-level".to_owned(), "debug".to_owned()])
+        );
+        assert_eq!(migrated.custom_args, vec!["--log-level", "debug"]);
     }
 
     #[test]

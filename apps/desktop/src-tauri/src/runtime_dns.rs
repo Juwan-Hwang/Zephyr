@@ -2454,7 +2454,8 @@ async fn apply_runtime_dns_inner(
         let (checked, report) = crate::kernel::preflight::Preflight::run(
             zephyr_kernel::ReloadSource::Inline(&payload),
             zephyr_kernel::Canonical::Parsed(&candidate),
-        );
+        )
+        .map_err(current_error)?;
         route.revision = Some(crate::config_manager::next_reload_revision());
         route.report = report;
         let sent = crate::kernel::reload::ReloadExecutor::prepare(

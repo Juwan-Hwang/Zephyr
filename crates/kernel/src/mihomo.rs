@@ -4,7 +4,6 @@ pub mod dist;
 mod launch;
 
 use crate::adapter::KernelAdapter;
-use crate::canonical::{find_extensions, find_extensions_in_text, Extension};
 use crate::caps::{
     ConfigFormat, ControlDialect, GeoData, GroupKind, KernelCaps, LogFormat, ReloadKind, RulesView,
 };
@@ -14,9 +13,7 @@ use crate::exit::ExitClass;
 use crate::kind::{Flavor, KernelKind};
 use crate::platform::Platform;
 use crate::reload::ReloadPlan;
-use crate::render::{
-    Canonical, DiagKind, KernelDiagnostic, RenderInput, RenderReport, Rendered, Severity,
-};
+use crate::render::{RenderInput, RenderReport, Rendered};
 use crate::version::KernelVersion;
 use crate::{KernelPaths, LaunchError, LaunchMode, LaunchSpec};
 use std::path::Path;
@@ -168,39 +165,23 @@ impl KernelAdapter for Mihomo {
         ControlDialect::ClashMihomo
     }
 
-    /// Strict identity: mihomo always reads the canonical file itself.
-    ///
-    /// Extension structures are reported as Info diagnostics and left in
-    /// place (mihomo rejects what it cannot run, exactly as before); stripping
-    /// them is Phase 1.
+    /// Preserve plain YAML byte for byte and project extensions only when
+    /// dependency analysis can prove the resulting policy remains equivalent.
     fn render(&self, input: &RenderInput<'_>) -> Rendered {
-        let unsupported = self.unsupported_proxy_types();
-        let extensions = match input.canonical {
-            Canonical::Parsed(value) => find_extensions(value, unsupported),
-            Canonical::Text(text) => find_extensions_in_text(text, unsupported),
-        };
-        let diagnostics = extensions
-            .into_iter()
-            .map(|extension| match extension {
-                Extension::UnsupportedNode { name, node_type } => KernelDiagnostic {
-                    severity: Severity::Info,
-                    kind: DiagKind::Unsupported,
-                    location: format!("proxy {name:?}"),
-                    message: format!("node type {node_type:?} does not run on this mihomo build"),
-                },
-                Extension::NodeVariants { name } => KernelDiagnostic {
-                    severity: Severity::Info,
-                    kind: DiagKind::Unsupported,
-                    location: format!("proxy {name:?}"),
-                    message: "per-kernel node variants are passed to mihomo unchanged".to_owned(),
-                },
-            })
-            .collect();
-        Rendered::Identity {
-            report: RenderReport {
-                diagnostics,
-                impacts: Vec::new(),
+        match self.project(input.canonical, None) {
+            crate::canonical::Projection::Identity => Rendered::Identity {
+                report: RenderReport::default(),
             },
+            crate::canonical::Projection::Derived {
+                bytes,
+                mapping,
+                report,
+            } => Rendered::Derived {
+                bytes,
+                mapping,
+                report,
+            },
+            crate::canonical::Projection::Blocked { report } => Rendered::Blocked { report },
         }
     }
 

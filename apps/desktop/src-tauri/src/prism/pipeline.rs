@@ -279,7 +279,8 @@ fn send_hot_reload(
     let (checked, report) = crate::kernel::preflight::Preflight::run(
         zephyr_kernel::ReloadSource::File(std::path::Path::new(run_config_path)),
         zephyr_kernel::Canonical::Text(config.as_deref().unwrap_or_default()),
-    );
+    )
+    .map_err(ReloadError::not_applied)?;
     listener.revision = Some(revision);
     listener.report = report;
     let executor = crate::kernel::reload::ReloadExecutor::prepare(

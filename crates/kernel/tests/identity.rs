@@ -20,10 +20,14 @@ fn all_desktop_fixtures_and_plain_nodes_keep_their_source() -> std::io::Result<(
 }
 
 fn assert_identity(text: &str, expected: usize) {
-    let Rendered::Identity { report } = Kernel::default().render(&RenderInput {
+    let rendered = Kernel::default().render(&RenderInput {
         canonical: Canonical::Text(text),
         platform: Platform::current(),
     });
+    assert!(matches!(&rendered, Rendered::Identity { .. }));
+    let Rendered::Identity { report } = rendered else {
+        return;
+    };
     assert_eq!(report.diagnostics.len(), expected);
     assert!(report
         .diagnostics
@@ -32,9 +36,22 @@ fn assert_identity(text: &str, expected: usize) {
 }
 
 #[test]
-fn extensions_are_only_reported() {
-    assert_identity(
-        "proxies: [{name: one, type: NAIVE, x-origin: custom}, {type: x-native}]",
-        3,
-    );
+fn safe_extensions_produce_a_derived_config() -> std::io::Result<()> {
+    let rendered = Kernel::default().render(&RenderInput {
+        canonical: Canonical::Text(
+            "proxies: [{name: one, type: ss, server: 127.0.0.1, port: 443, x-origin: custom}]",
+        ),
+        platform: Platform::current(),
+    });
+    assert!(matches!(&rendered, Rendered::Derived { .. }));
+    let Rendered::Derived { bytes, report, .. } = rendered else {
+        return Ok(());
+    };
+    let output = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
+    assert!(!output.contains("x-origin"));
+    assert!(report
+        .diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.severity == Severity::Info));
+    Ok(())
 }

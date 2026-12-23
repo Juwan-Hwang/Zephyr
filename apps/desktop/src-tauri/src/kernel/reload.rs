@@ -220,7 +220,7 @@ mod tests {
             let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
             let port = listener.local_addr()?.port();
             let source = ReloadSource::File(std::path::Path::new("core/run_config.yaml"));
-            let (candidate, _) = Preflight::run(source, Canonical::Text("mode: rule"));
+            let (candidate, _) = Preflight::run(source, Canonical::Text("mode: rule"))?;
             let request = ReloadExecutor::prepare(port, secret, ReloadCause::Prism, candidate)?;
             let stream = ReloadExecutor::connect_reload(port)?;
             let (mut peer, _) = listener.accept()?;

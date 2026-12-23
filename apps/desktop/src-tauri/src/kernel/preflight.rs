@@ -1,49 +1,69 @@
 //! Final hand-off of the canonical config. Only this module constructs a
-//! checked source. Mihomo validates it in the existing startup check or PUT.
+//! checked source. Derived reloads are sent as the exact validated payload.
+use std::borrow::Cow;
 use zephyr_kernel::{
     Canonical, Kernel, Platform, ReloadSource, RenderInput, RenderReport, Rendered,
 };
 
-pub(crate) struct CheckedConfig<'a>(ReloadSource<'a>);
+pub(crate) struct CheckedConfig<'a> {
+    source: ReloadSource<'a>,
+    rendered: Option<String>,
+}
 
-impl<'a> CheckedConfig<'a> {
-    pub(super) const fn source(self) -> ReloadSource<'a> {
-        self.0
+impl CheckedConfig<'_> {
+    pub(super) fn source(&self) -> ReloadSource<'_> {
+        self.rendered
+            .as_deref()
+            .map_or(self.source, ReloadSource::Inline)
     }
 }
 
 pub(crate) struct Preflight;
 
 impl Preflight {
-    /// Startup keeps the original bytes and the existing secure file writer.
-    pub(crate) fn startup(text: &str) -> (&str, RenderReport) {
-        (text, Self::inspect(Canonical::Text(text)))
+    /// Preserve identity bytes and return projected bytes for the managed file.
+    pub(crate) fn startup(text: &str) -> Result<(Cow<'_, str>, RenderReport), String> {
+        match Self::render(Canonical::Text(text))? {
+            (None, report) => Ok((Cow::Borrowed(text), report)),
+            (Some(rendered), report) => Ok((Cow::Owned(rendered), report)),
+        }
     }
 
-    /// Use the caller's in-memory candidate so an identity render never rereads
-    /// the file. A missing preview still lets the kernel report a file error.
+    /// Render from the caller's in-memory candidate, never by rereading a file.
     pub(crate) fn run<'a>(
         source: ReloadSource<'a>,
         canonical: Canonical<'_>,
-    ) -> (CheckedConfig<'a>, RenderReport) {
-        (CheckedConfig(source), Self::inspect(canonical))
+    ) -> Result<(CheckedConfig<'a>, RenderReport), String> {
+        let (rendered, report) = Self::render(canonical)?;
+        Ok((CheckedConfig { source, rendered }, report))
     }
 
-    fn inspect(canonical: Canonical<'_>) -> RenderReport {
-        let Rendered::Identity { report } = Kernel::default().render(&RenderInput {
+    fn render(canonical: Canonical<'_>) -> Result<(Option<String>, RenderReport), String> {
+        let rendered = Kernel::default().render(&RenderInput {
             canonical,
             platform: Platform::current(),
         });
+        let (bytes, report) = match rendered {
+            Rendered::Identity { report } => (None, report),
+            Rendered::Derived { bytes, report, .. } => (Some(bytes), report),
+            Rendered::Blocked { .. } => {
+                return Err("Kernel projection cannot preserve the source policy".to_owned());
+            }
+        };
+        let derived = bytes
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|_| "Kernel projection produced invalid UTF-8".to_owned())?;
         if !report.diagnostics.is_empty() {
             // Never log node names or config contents.
             crate::emit_info!(
                 Core,
                 CORE_CONFIG_EXTENSIONS,
-                "Passing {} kernel config extensions through unchanged",
+                "Prepared {} kernel config projection diagnostics",
                 report.diagnostics.len()
             );
         }
-        report
+        Ok((derived, report))
     }
 }
 
@@ -52,15 +72,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identity_preserves_borrowed_bytes_and_path() {
+    fn identity_preserves_borrowed_bytes_and_path() -> Result<(), String> {
         let text = "# naive\r\nproxies: [{type: ss, name: 香港}]\r\n";
-        assert!(std::ptr::eq(Preflight::startup(text).0, text));
+        assert!(std::ptr::eq(Preflight::startup(text)?.0.as_ref(), text));
         let path = std::path::Path::new("core/run_config.yaml");
         let file = ReloadSource::File(path);
-        let (checked, _) = Preflight::run(file, Canonical::Text(text));
+        let (checked, _) = Preflight::run(file, Canonical::Text(text))?;
         assert_eq!(checked.source(), file);
         let inline = ReloadSource::Inline(text);
-        let (checked, _) = Preflight::run(inline, Canonical::Text(text));
+        let (checked, _) = Preflight::run(inline, Canonical::Text(text))?;
         assert_eq!(checked.source(), inline);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_uses_the_projected_payload() -> Result<(), String> {
+        let text =
+            "proxies: [{name: one, type: ss, server: 127.0.0.1, port: 443, x-origin: custom}]";
+        let (candidate, report) = Preflight::startup(text)?;
+        if candidate.contains("x-origin")
+            || report.diagnostics.is_empty()
+            || matches!(candidate, Cow::Borrowed(_))
+        {
+            return Err("startup projection was not prepared".to_owned());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn derived_reload_uses_the_validated_payload() -> Result<(), String> {
+        let source = ReloadSource::File(std::path::Path::new("core/run_config.yaml"));
+        let text =
+            "proxies: [{name: one, type: ss, server: 127.0.0.1, port: 443, x-origin: custom}]";
+        let (checked, report) = Preflight::run(source, Canonical::Text(text))?;
+        let ReloadSource::Inline(payload) = checked.source() else {
+            return Err("expected projected inline payload".to_owned());
+        };
+        if payload.contains("x-origin") || report.diagnostics.is_empty() {
+            return Err("projection was not validated and stripped".to_owned());
+        }
+        Ok(())
     }
 }

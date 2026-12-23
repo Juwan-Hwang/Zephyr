@@ -1063,7 +1063,7 @@ pub async fn update_config(
     let (checked, report) = crate::kernel::preflight::Preflight::run(
         zephyr_kernel::ReloadSource::File(&run_config_path),
         zephyr_kernel::Canonical::Parsed(&current_yaml),
-    );
+    )?;
     let executor = crate::kernel::reload::ReloadExecutor::prepare(
         actual_port,
         &secret,
