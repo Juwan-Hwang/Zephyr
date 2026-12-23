@@ -40,6 +40,34 @@ pub struct BuildIdentity {
     pub executable_sha256: String,
 }
 
+/// One non-executable file that belongs to an installed kernel build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionFile {
+    /// Relative path inside the build directory, using `/` separators.
+    pub path: String,
+    pub sha256: String,
+}
+
+/// Evidence that a complete build is present on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledBuild {
+    pub identity: BuildIdentity,
+    pub companions: Vec<CompanionFile>,
+    pub installed_at_unix_ms: u64,
+}
+
+impl InstalledBuild {
+    #[must_use]
+    pub fn has_valid_file_set(&self) -> bool {
+        let mut paths = std::collections::BTreeSet::new();
+        self.companions.iter().all(|file| {
+            safe_relative_path(&file.path)
+                && valid_sha256(&file.sha256)
+                && paths.insert(&file.path)
+        })
+    }
+}
+
 impl BuildIdentity {
     /// Reject malformed digests instead of allowing an unbound capability fact.
     pub fn new(
@@ -78,6 +106,12 @@ impl ProfileValidation {
             && self.source_sha256.eq_ignore_ascii_case(source_sha256)
             && valid_sha256(&self.rendered_sha256)
     }
+}
+
+fn safe_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(['\\', '\0', ':'])
+        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -127,6 +161,32 @@ mod tests {
         )
         .ok_or("valid digest rejected")?;
         assert!(!evidence.matches(&other_build, "profile-a", &"b".repeat(64)));
+        Ok(())
+    }
+
+    #[test]
+    fn installed_build_requires_a_complete_unambiguous_safe_file_set() -> Result<(), Box<dyn Error>> {
+        let build = identity()?;
+        let mut installed = InstalledBuild {
+            identity: build,
+            companions: vec![CompanionFile {
+                path: "lib/libcronet.dll".to_owned(),
+                sha256: "b".repeat(64),
+            }],
+            installed_at_unix_ms: 44,
+        };
+        assert!(installed.has_valid_file_set());
+        installed.companions.push(CompanionFile {
+            path: "../escape.dll".to_owned(),
+            sha256: "c".repeat(64),
+        });
+        assert!(!installed.has_valid_file_set());
+        installed.companions.pop();
+        installed.companions.push(CompanionFile {
+            path: "lib/libcronet.dll".to_owned(),
+            sha256: "d".repeat(64),
+        });
+        assert!(!installed.has_valid_file_set());
         Ok(())
     }
 
