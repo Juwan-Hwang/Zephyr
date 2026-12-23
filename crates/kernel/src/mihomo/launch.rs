@@ -21,7 +21,7 @@ pub(super) fn spec(
     mode: LaunchMode<'_>,
     custom: &[String],
 ) -> Result<LaunchSpec, LaunchError> {
-    let custom = super::DESCRIPTOR.filter_custom_args(custom)?;
+    let filtered = super::DESCRIPTOR.filter_custom_args(custom)?;
     let mut args = Vec::<OsString>::new();
     let cwd = match mode {
         LaunchMode::ValidateFile(file) => {
@@ -43,7 +43,7 @@ pub(super) fn spec(
             args.push("-f".into());
             args.push("run_config.yaml".into());
             if mode != LaunchMode::Privileged {
-                args.extend(custom.into_iter().map(OsString::from));
+                args.extend(filtered.into_iter().map(OsString::from));
             }
             Some(paths.home.clone())
         }
