@@ -82,12 +82,33 @@ impl Manifest {
             return Err(ManifestError);
         }
         for entry in manifest.kernels.values() {
-            if entry.assets.is_empty()
+            if entry.repo.split_once('/').is_none_or(|(owner, repo)| {
+                owner.is_empty()
+                    || repo.is_empty()
+                    || !owner
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    || !repo
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            }) || entry.version.is_empty()
+                || entry.version.len() > 64
+                || entry.assets.is_empty()
                 || entry.assets.values().any(|asset| {
                     !matches!(asset.size, Some(1..))
                         || !asset.name.contains("{ver}")
                         || asset.name.contains(['/', '\\'])
                         || asset.name.contains("..")
+                        || asset.member.as_ref().is_some_and(|member| {
+                            member.is_empty()
+                                || member.starts_with(['/', '\\'])
+                                || member.contains("..")
+                        })
+                        || asset.extra.iter().any(|member| {
+                            member.is_empty()
+                                || member.starts_with(['/', '\\'])
+                                || member.contains("..")
+                        })
                 })
             {
                 return Err(ManifestError);
@@ -148,5 +169,16 @@ mod tests {
             assert!(Manifest::parse(&broken).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn accepts_verified_on_demand_extensions_and_rejects_unsafe_members() {
+        let extension = format!(
+            "{PINS}\n[sing-box]\nversion='1.14.10'\nrepo='SagerNet/sing-box'\nbundled=false\n[sing-box.assets]\nlinux-aarch64 = {{name='sing-box-{{ver}}-linux-arm64.tar.gz', sha256='{}', size=1, member='sing-box/sing-box'}}",
+            "a".repeat(64)
+        );
+        assert!(Manifest::parse(&extension).is_ok());
+        let unsafe_member = extension.replace("member='sing-box/sing-box'", "member='../sing-box'");
+        assert!(Manifest::parse(&unsafe_member).is_err());
     }
 }
