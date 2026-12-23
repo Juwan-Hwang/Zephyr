@@ -4455,7 +4455,13 @@ html:not(.dark) .ul-link:hover { color: var(--accent-text-light, color-mix(in sr
 .ul-chip-state { display: inline-grid; color: var(--zephyr-text-tertiary); }
 .ul-chip-state .ul-ico { width: 12px; height: 12px; }
 
-.ul-matrix-wrap { flex-shrink: 0; overflow: auto; padding: 0; border-radius: var(--zephyr-radius-md); max-height: max(320px, calc(100vh / var(--ui-scale, 1) - 230px)); overscroll-behavior: contain; }
+/* The matrix scrolls on its own both ways: that is what keeps its header row
+   and service column sticky while it scrolls sideways (a sticky cell sticks
+   to its nearest scroller). Its height is capped so it fits the page body.
+   Up and down, a wheel or swipe that reaches its top or bottom carries on to
+   the page body (it does not get stuck inside the table); sideways, the
+   overscroll stays in it, so it never turns into a back or forward swipe. */
+.ul-matrix-wrap { flex-shrink: 0; overflow: auto; padding: 0; border-radius: var(--zephyr-radius-md); max-height: max(320px, calc(100vh / var(--ui-scale, 1) - 230px)); overscroll-behavior-x: contain; overscroll-behavior-y: auto; }
 .ul-matrix { border-collapse: separate; border-spacing: 0; min-width: 100%; font-size: 12px; }
 .ul-matrix thead th { position: sticky; top: 0; z-index: 3; background: var(--menu-surface); border-bottom: 1px solid var(--zephyr-border-default); padding: 8px 6px; vertical-align: bottom; font-weight: 600; text-align: center; }
 .ul-matrix .ul-mx-corner { inset-inline-start: 0; z-index: 4; text-align: start; padding-inline-start: 14px; font-size: 11px; color: var(--zephyr-text-tertiary); min-width: 180px; }
