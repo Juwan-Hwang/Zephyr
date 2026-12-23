@@ -44,6 +44,44 @@ impl Rendered {
 #[serde(rename_all = "camelCase")]
 pub struct RenderReport {
     pub diagnostics: Vec<KernelDiagnostic>,
+    /// Source relationships and consequences, populated only on slow render paths.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub impacts: Vec<Impact>,
+}
+
+/// A stable reference into one canonical config revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceRef {
+    Proxy { index: usize, name: String },
+    Group { index: usize, name: String },
+    Rule { index: usize },
+    Section { name: String },
+}
+
+/// A structured consequence of rendering, independent of diagnostic wording.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Impact {
+    pub code: ImpactCode,
+    pub source: SourceRef,
+    pub object: String,
+    pub original_behavior: String,
+    pub target_behavior: String,
+    pub blocked: bool,
+    pub repair: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImpactCode {
+    UnsupportedNodeDropped,
+    GroupLosesExit,
+    RuleTargetLost,
+    ImplicitDirect,
+    RejectionWeakened,
+    ProtectionLost,
+    PathUnknown,
 }
 
 /// One finding of a render, located in the canonical config.
@@ -69,4 +107,39 @@ pub enum DiagKind {
     /// A structure the kernel cannot run was found and left for the kernel
     /// to reject (Phase 0) or would be stripped (later phases).
     Unsupported,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_impacts_do_not_change_existing_report_json() -> serde_json::Result<()> {
+        let report = RenderReport::default();
+        assert_eq!(
+            serde_json::to_value(report)?,
+            serde_json::json!({"diagnostics": []})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn impact_keeps_stable_source_and_code_fields() -> serde_json::Result<()> {
+        let impact = Impact {
+            code: ImpactCode::RuleTargetLost,
+            source: SourceRef::Rule { index: 3 },
+            object: "proxy-group:Auto".to_owned(),
+            original_behavior: "select Auto".to_owned(),
+            target_behavior: "missing".to_owned(),
+            blocked: true,
+            repair: None,
+        };
+        let value = serde_json::to_value(impact)?;
+        assert_eq!(value["code"], "rule_target_lost");
+        assert_eq!(value["source"], serde_json::json!({"rule": {"index": 3}}));
+        assert_eq!(value["originalBehavior"], "select Auto");
+        assert_eq!(value["targetBehavior"], "missing");
+        assert_eq!(value["blocked"], true);
+        Ok(())
+    }
 }

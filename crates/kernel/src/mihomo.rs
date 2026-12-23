@@ -197,7 +197,10 @@ impl KernelAdapter for Mihomo {
             })
             .collect();
         Rendered::Identity {
-            report: RenderReport { diagnostics },
+            report: RenderReport {
+                diagnostics,
+                impacts: Vec::new(),
+            },
         }
     }
 

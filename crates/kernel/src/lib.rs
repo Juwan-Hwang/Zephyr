@@ -41,5 +41,5 @@ pub use launch::{KernelPaths, LaunchMode, LaunchSpec};
 pub use mihomo::Mihomo;
 pub use platform::Platform;
 pub use reload::{ReloadCause, ReloadOutcome, ReloadPlan, ReloadSource, ReloadUrgency};
-pub use render::{Canonical, RenderInput, RenderReport, Rendered};
+pub use render::{Canonical, Impact, ImpactCode, RenderInput, RenderReport, Rendered, SourceRef};
 pub use version::KernelVersion;
