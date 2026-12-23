@@ -9,6 +9,8 @@ use zephyr_core::config::sanitizer::merged_mapping_get;
 
 use crate::{Impact, ImpactCode, SourceRef};
 
+mod routes;
+
 /// Source order is retained even when removal changes the output indices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,8 +193,8 @@ fn resolve<'a>(entries: &[Entry<'a>]) -> Result<BTreeSet<&'a str>, Box<Impact>> 
 
 /// Compute the node mapping and non-blocking losses for a proposed strip.
 /// `selections` includes both active and remembered (group, member) pairs.
-/// This static pass alone does not authorize delivery: rules, dynamic sources,
-/// DNS and the final serialized output must also be validated by the renderer.
+/// This static pass alone does not authorize delivery. The renderer must
+/// also check the final serialized output and pin any dynamic dependencies.
 ///
 /// # Errors
 /// Returns the first ambiguous or unsafe dependency, never a partial mapping.
@@ -243,6 +245,7 @@ pub fn analyze_dependencies(
     }
     if !dropped.is_empty() {
         check_groups(entries.iter().skip(nodes.len()), &dropped, selections)?;
+        routes::check(config, &entries, &dropped, budget)?;
     }
     Ok((mapping, impacts))
 }
@@ -293,8 +296,8 @@ mod tests {
     fn shared_chain_is_counted_once_in_source_order() -> Result<(), Box<dyn std::error::Error>> {
         let config: Value = serde_yaml::from_str("base: &b {type: naive, x-origin: other}\nproxies: [{name: c, type: ss, dialer-proxy: b}, {name: keep, type: ss}, {name: a, <<: *b}, {name: b, type: ss, dialer-proxy: a}, {name: d, type: ss, dialer-proxy: a}]")?;
         let original = config.clone();
-        let (mapping, impacts) =
-            analyze_dependencies(&config, &["naive"], &[]).map_err(|_| "unexpected block")?;
+        let (mapping, impacts) = analyze_dependencies(&config, &["naive"], &[])
+            .map_err(|impact| format!("unexpected block: {:?}", impact.code))?;
         assert_eq!(
             mapping.iter().map(|m| m.target_index).collect::<Vec<_>>(),
             [None, Some(0), None, None, None]
