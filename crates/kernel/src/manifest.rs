@@ -6,10 +6,7 @@ use std::{collections::BTreeMap, sync::OnceLock};
 fn safe_archive_path(path: &str) -> bool {
     !path.is_empty()
         && !path.contains(['\\', '\0'])
-        && !path
-            .split('/')
-            .next()
-            .is_some_and(|component| component.contains(':'))
+        && !path.split('/').any(|component| component.contains(':'))
         && std::path::Path::new(path).components().all(|component| {
             matches!(component, std::path::Component::Normal(_))
         })
@@ -188,7 +185,16 @@ mod tests {
 
     #[test]
     fn archive_paths_must_be_relative_normal_components() {
-        for path in ["../kernel", "a/../kernel", "/kernel", "C:/kernel", "a\\kernel", ""] {
+        for path in [
+            "../kernel",
+            "a/../kernel",
+            "/kernel",
+            "C:/kernel",
+            "a\\kernel",
+            "dir/file:stream",
+            "dir/C:kernel",
+            "",
+        ] {
             assert!(!safe_archive_path(path), "accepted unsafe path {path:?}");
         }
         assert!(safe_archive_path("sing-box/sing-box"));
