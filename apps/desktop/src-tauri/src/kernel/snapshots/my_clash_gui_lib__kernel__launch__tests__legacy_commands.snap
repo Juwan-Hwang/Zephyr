@@ -1,0 +1,8 @@
+---
+source: apps/desktop/src-tauri/src/kernel/launch.rs
+expression: commands
+---
+run "/test/core/zephyr-mihomo" ["-d", ".", "-f", "run_config.yaml", "-m"] Some("/test/core")
+check "/test/core/zephyr-mihomo" ["-d", ".", "-t", "-f", "run_config.yaml", "-m"] Some("/test/core")
+prism "/test/core/zephyr-mihomo" ["-t", "-f", "/test/core/_prism_validate.yaml"] None
+do shell script "sleep 0.3; [ -L '/Library/Logs/Zephyr' ] && rm -f '/Library/Logs/Zephyr'; mkdir -p -m 0755 '/Library/Logs/Zephyr'; chown root:wheel '/Library/Logs/Zephyr' 2>/dev/null; chmod 0755 '/Library/Logs/Zephyr'; rm -f '/Library/Logs/Zephyr/test.log'; : > '/Library/Logs/Zephyr/test.log'; chown 501 '/Library/Logs/Zephyr/test.log'; chmod 600 '/Library/Logs/Zephyr/test.log'; cd '/test/user'\\''s core' && '/test/user'\\''s core/zephyr-mihomo' -d '.' -f 'run_config.yaml' >> '/Library/Logs/Zephyr/test.log' 2>&1 &" with administrator privileges
