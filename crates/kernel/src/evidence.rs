@@ -52,6 +52,9 @@ pub struct CompanionFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledBuild {
     pub identity: BuildIdentity,
+    /// Companion paths declared by the verified install plan.
+    pub expected_companions: Vec<String>,
+    /// Companion files found and hashed after installation.
     pub companions: Vec<CompanionFile>,
     pub installed_at_unix_ms: u64,
 }
@@ -59,12 +62,17 @@ pub struct InstalledBuild {
 impl InstalledBuild {
     #[must_use]
     pub fn has_valid_file_set(&self) -> bool {
-        let mut paths = std::collections::BTreeSet::new();
-        self.companions.iter().all(|file| {
-            safe_relative_path(&file.path)
-                && valid_sha256(&file.sha256)
-                && paths.insert(&file.path)
-        })
+        let expected: std::collections::BTreeSet<_> = self.expected_companions.iter().collect();
+        let mut observed = std::collections::BTreeSet::new();
+        self.expected_companions.iter().all(|path| safe_relative_path(path))
+            && expected.len() == self.expected_companions.len()
+            && self.companions.iter().all(|file| {
+                safe_relative_path(&file.path)
+                    && valid_sha256(&file.sha256)
+                    && observed.insert(&file.path)
+            })
+            && observed.len() == self.companions.len()
+            && observed == expected
     }
 }
 
@@ -169,6 +177,7 @@ mod tests {
         let build = identity()?;
         let mut installed = InstalledBuild {
             identity: build,
+            expected_companions: vec!["lib/libcronet.dll".to_owned()],
             companions: vec![CompanionFile {
                 path: "lib/libcronet.dll".to_owned(),
                 sha256: "b".repeat(64),
@@ -176,6 +185,12 @@ mod tests {
             installed_at_unix_ms: 44,
         };
         assert!(installed.has_valid_file_set());
+        installed.companions.clear();
+        assert!(!installed.has_valid_file_set());
+        installed.companions.push(CompanionFile {
+            path: "lib/libcronet.dll".to_owned(),
+            sha256: "b".repeat(64),
+        });
         installed.companions.push(CompanionFile {
             path: "../escape.dll".to_owned(),
             sha256: "c".repeat(64),
