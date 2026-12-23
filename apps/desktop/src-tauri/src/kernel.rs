@@ -4,6 +4,7 @@
 //! Everything kernel-specific that can be expressed without I/O lives in the
 //! `zephyr-kernel` crate; this module only runs it.
 
+pub(crate) mod commands;
 pub mod control;
 pub(crate) mod launch;
 pub(crate) mod preflight;

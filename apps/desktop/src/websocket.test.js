@@ -241,3 +241,62 @@ describe('websocket exports', () => {
         expect(typeof connectTraffic).toBe('function');
     });
 });
+
+describe('traffic session isolation', () => {
+    let handle;
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => {
+        handle?.close();
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+        setWsSecret('');
+        setWsBaseUrl('ws://127.0.0.1:9090');
+    });
+
+    it('ignores already queued retries and heartbeats when credentials change', async () => {
+        const timers = vi.spyOn(globalThis, 'setTimeout');
+        const pending = () => new Promise(() => {});
+        const fetcher = vi.fn().mockRejectedValueOnce(new Error('offline'))
+            .mockResolvedValue({ ok: true, body: { getReader: () => ({ read: pending }) } });
+        vi.stubGlobal('fetch', fetcher);
+        handle = connectTraffic(vi.fn());
+        await vi.advanceTimersByTimeAsync(0);
+        const [retry] = timers.mock.calls.find(([, delay]) => delay === 1000);
+        handle.reconnect();
+        await vi.advanceTimersByTimeAsync(0);
+        const [heartbeat] = timers.mock.calls.find(([, delay]) => delay === 30_000);
+        setWsBaseUrl('ws://127.0.0.1:9002');
+        setWsSecret('second');
+        handle.reconnect();
+        await vi.advanceTimersByTimeAsync(0);
+        retry();
+        heartbeat();
+        expect(fetcher).toHaveBeenCalledTimes(3);
+        const [url, request] = fetcher.mock.calls.at(-1);
+        expect(url).toBe('http://127.0.0.1:9002/traffic');
+        expect(request.headers.Authorization).toBe('Bearer second');
+        expect(request.signal.aborted).toBe(false);
+        expect(getConnectionState()).toBe(ConnectionState.CONNECTED);
+    });
+
+    it('retires a late read and a stale handle without closing the new session', async () => {
+        let finish;
+        const read = () => new Promise(resolve => { finish = resolve; });
+        const fetcher = vi.fn().mockResolvedValue({ ok: true, body: { getReader: () => ({ read }) } });
+        vi.stubGlobal('fetch', fetcher);
+        const old = vi.fn();
+        const stale = connectTraffic(old);
+        await vi.advanceTimersByTimeAsync(0);
+        const late = finish;
+        handle = connectTraffic(vi.fn());
+        await vi.advanceTimersByTimeAsync(0);
+        stale.close();
+        stale.reconnect();
+        late({ done: false, value: new TextEncoder().encode('{"up":1,"down":1}\n') });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(old).not.toHaveBeenCalled();
+        expect(fetcher).toHaveBeenCalledTimes(2);
+        expect(getConnectionState()).toBe(ConnectionState.CONNECTED);
+    });
+});

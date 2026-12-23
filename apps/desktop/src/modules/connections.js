@@ -6,7 +6,7 @@
  * delta-based cumulative tracking, tab switching, search, and bulk actions.
  *
  * Dependencies (imported):
- *   - getConnections, closeConnection, closeAllConnections from ./api.js
+ *   - getConnections, closeConnection, closeAllConnections from ../kernel-client.js
  *   - showNotification from ../ui/notifications.js
  *   - translations, currentLang, applyTranslations from ../i18n.js
  *   - escapeHtml from ../utils/sanitize.js
@@ -18,7 +18,8 @@
  *   - destroyConnectionsPage()
  */
 
-import { getConnections, closeConnection, closeAllConnections, isCoreReachable } from '../api.js';
+import { isCoreReachable } from '../api.js';
+import { getConnections, closeConnection, closeAllConnections } from '../kernel-client.js';
 import { showNotification } from '../ui/notifications.js';
 import { translations, currentLang, applyTranslations, t as tFmt } from '../i18n.js';
 import { escapeHtml } from '../utils/sanitize.js';

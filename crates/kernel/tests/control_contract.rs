@@ -105,3 +105,34 @@ fn requests_every_dialect_answers() {
         assert_eq!(request.path_and_query(), path);
     }
 }
+
+/// Regenerate with `UPDATE_CLASH_FIXTURE=1` when the recorded API changes.
+#[test]
+fn desktop_normalization_contract() -> Result<(), Box<dyn std::error::Error>> {
+    let dialect = ClashDialect::Mihomo;
+    let config = fixture(dialect, "configs.json");
+    let group = fixture(dialect, "proxy_global.json");
+    let contract = serde_json::json!({
+        "dialect": zephyr_kernel::Kernel::default().dialect(),
+        "configs": { "mode": config.get("mode"), "tun": {"enable": config.pointer("/tun/enable")} },
+        "proxies": { "proxies": { "GLOBAL": group } },
+        "providers": { "providers": {} },
+        "expected": {
+            "mode": dialect.config_mode(&config),
+            "tun": dialect.config_tun_enabled(&config),
+            "selected": dialect.proxy_now(&group),
+        }
+    });
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/control/mihomo/desktop.json");
+    if std::env::var("UPDATE_CLASH_FIXTURE").as_deref() == Ok("1") {
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string_pretty(&contract)?),
+        )?;
+    }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(path)?)?,
+        contract
+    );
+    Ok(())
+}

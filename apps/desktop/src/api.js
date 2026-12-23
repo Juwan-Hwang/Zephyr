@@ -3,6 +3,8 @@ import { DEFAULT_LATENCY_TEST_URL, normalizeLatencyTestUrl } from './latency-def
 import { setWsBaseUrl, setWsSecret } from './websocket.js';
 import { COMMANDS } from '@zephyr/shared';
 import { apiLogger } from './utils/logger.js';
+import { appStore } from './ui/state.js';
+import { normalize } from './kernel-client/normalize.js';
 import { Bus, Events } from './ui/events.js';
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -427,7 +429,7 @@ export async function getProxies() {
     if (desktop && nativeBefore === null) continue;
     let data;
     try {
-      data = await apiJson('/proxies');
+      data = normalize(await apiJson('/proxies'));
     } catch (error) {
       const nativeAfter = desktop ? await speedTestReadyGeneration().catch(() => null) : null;
       const changed = generation !== _providerGen
@@ -500,7 +502,7 @@ export function stripSpeedTestGroup(data, owned = false) {
  * @throws {ApiError}
  */
 export async function getProxyProviders() {
-  return apiJson('/providers/proxies');
+  return normalize(await apiJson('/providers/proxies'));
 }
 
 /** @param {unknown} err */
@@ -1248,7 +1250,7 @@ export async function switchProxy(group, name) {
  * @throws {ApiError} 请求失败时抛出
  */
 export async function getConfig() {
-  return apiJson('/configs');
+  return normalize(await apiJson('/configs'));
 }
 
 /**
@@ -1630,7 +1632,7 @@ export async function openPrismFolder() {
  *
  * @param {string}   configPath        - 配置文件路径
  * @param {string[]} [customArgs=[]]   - 传递给核心的额外命令行参数
- * @returns {Promise<{ port: number, secret: string, active_config: string | null }>} 核心启动结果（含 port、secret、active_config 等）
+ * @returns {Promise<{ port: number, secret: string, kernel: string, active_config: string | null }>} 核心启动结果（含 port、secret、active_config 等）
  * @throws {Error}
  */
 export async function restartCore(configPath, customArgs = []) {
@@ -1656,6 +1658,7 @@ export async function restartCore(configPath, customArgs = []) {
   setSecret(coreResult.secret);
   setWsBaseUrl(`ws://127.0.0.1:${coreResult.port}`);
   setWsSecret(coreResult.secret);
+  appStore.set('kernel', coreResult.kernel ?? 'mihomo');
   setCoreReachable(true);
   clearProviderCache();
   Bus.emit(Events.CORE_RESTARTED, { activeConfig: coreResult.active_config });

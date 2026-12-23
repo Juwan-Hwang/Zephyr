@@ -4,7 +4,8 @@
  * One row per node of the main group; a click switches to it.
  */
 
-import { getProxies, getProxiesMerged, switchProxyResult, SWITCH_BUSY, abortLatencyTests, closeAllConnections, isLatestSwitch, coreReplacements } from '../api.js';
+import { SWITCH_BUSY, abortLatencyTests, isLatestSwitch, coreReplacements } from '../api.js';
+import { getProxies, getProxiesMerged, switchProxyResult, closeAllConnections } from '../kernel-client.js';
 import { noNetworkChangeSince } from './network-change.js';
 import { homeNodePickerLogger } from '../utils/logger.js';
 import { t } from '../i18n.js';

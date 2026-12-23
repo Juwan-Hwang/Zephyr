@@ -10,7 +10,8 @@
  * @module ui/observed-group
  */
 
-import { getConnections, isCoreReachable } from '../api.js';
+import { isCoreReachable } from '../api.js';
+import { getConnections } from '../kernel-client.js';
 import { getProxiesCached, invalidateCoreCaches } from './cache.js';
 import { isWritableGroupType, isNonProxyExit, observationMatchesSelection } from './proxy-groups.js';
 import { appStore } from './state.js';

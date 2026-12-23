@@ -8,12 +8,8 @@
  * @module ui/settings/subscriptions
  */
 
-import {
-    invoke,
-    getConfig,
-    restartCore,
-    abortLatencyTests,
-} from '../../api.js';
+import { invoke, abortLatencyTests } from '../../api.js';
+import { getConfig, restartCore } from '../../kernel-client.js';
 import { switchToConfig, postRestartRecovery, restartedProfile, persistActiveConfig } from '../lifecycle.js';
 import { beginProfileRename, currentProfile, followProfileName, isMinimalConfigRunning, noteProfileRenamed, profileRenamesSettled } from '../active-profile.js';
 import { noteKnownSelection, renameKnownSelection } from '../known-selection.js';

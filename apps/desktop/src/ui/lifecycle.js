@@ -6,7 +6,8 @@
  * 此模块可以导入 api.js 和 UI 模块，避免 api.js 出现分层违规。
  */
 
-import { abortLatencyTests, closeAllConnections, restartCore, invoke, proxySwitchMark, proxySwitchedSince, coreReplacements, settleProxySwitches } from '../api.js';
+import { abortLatencyTests, invoke, proxySwitchMark, proxySwitchedSince, coreReplacements, settleProxySwitches } from '../api.js';
+import { closeAllConnections, restartCore } from '../kernel-client.js';
 import { COMMANDS } from '@zephyr/shared';
 import { appStore } from './state.js';
 import { invalidateSettingsCache, invalidateProxiesCache, invalidateConfigCache } from './cache.js';

@@ -28,7 +28,6 @@ const HEALTH_CHECK_MAX_RETRIES: u32 = 20;
 const HEALTH_CHECK_INITIAL_INTERVAL_MS: u64 = 50;
 const HEALTH_CHECK_MAX_INTERVAL_MS: u64 = 1000;
 #[cfg(target_os = "macos")]
-#[cfg(target_os = "macos")]
 use super::tun_manager::{
     get_tun_log_path, has_managed_root_mihomo, is_tun_mode,
     kill_managed_root_mihomo_as_root_verified, restart_core_as_root, set_tun_mode,
@@ -2986,6 +2985,7 @@ async fn start_core_locked(
                 )
                 .await;
                 return Ok(CoreStartResult {
+                    kernel: Kernel::default().kind(),
                     secret: recorded_secret,
                     port,
                     active_config,
@@ -3072,6 +3072,7 @@ async fn start_core_locked(
             )
             .await;
             return Ok(CoreStartResult {
+                kernel: Kernel::default().kind(),
                 secret,
                 port,
                 active_config,
@@ -3840,6 +3841,7 @@ async fn start_core_locked(
                             .await;
                     });
                     return Ok(CoreStartResult {
+                        kernel: Kernel::default().kind(),
                         secret: resolved_secret,
                         port: config_port,
                         active_config: active_config_name,
@@ -3981,6 +3983,7 @@ async fn start_core_locked(
         });
         run_config_guard.disarm();
         return Ok(CoreStartResult {
+            kernel: Kernel::default().kind(),
             secret,
             port: config_port,
             active_config: active_config_name,
@@ -4058,6 +4061,7 @@ async fn start_core_locked(
     let settled_start = stop_if_stopped_meanwhile(
         app.clone(),
         Ok(CoreStartResult {
+            kernel: Kernel::default().kind(),
             secret: resolved_secret,
             port,
             active_config: active_config_name,

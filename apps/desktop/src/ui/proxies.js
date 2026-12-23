@@ -7,7 +7,22 @@
  */
 
 import { decideGroupMismatch } from './group-mismatch.js';
-import { switchProxyResult, SWITCH_BUSY, testProxy, canProbeProxyName, abortLatencyTests, closeAllConnections, getConfig, invoke, getLatencyTestSignal, resetLatencyTestController, restartCore, getProxies, getProxiesMerged, SPECIAL_PROXY_NAMES, proxySwitchMark, proxySwitchedSince, isLatestSwitch, coreReplacements, clearProviderCache, providerGeneration } from '../api.js';
+import {
+    SWITCH_BUSY,
+    canProbeProxyName,
+    abortLatencyTests,
+    invoke,
+    getLatencyTestSignal,
+    resetLatencyTestController,
+    SPECIAL_PROXY_NAMES,
+    proxySwitchMark,
+    proxySwitchedSince,
+    isLatestSwitch,
+    coreReplacements,
+    clearProviderCache,
+    providerGeneration,
+} from '../api.js';
+import { switchProxyResult, testProxy, closeAllConnections, getConfig, restartCore, getProxies, getProxiesMerged } from '../kernel-client.js';
 import { noNetworkChangeSince, networkChangesBegun } from './network-change.js';
 import { proxyLogger } from '../utils/logger.js';
 import { getDelayColorClass } from '../utils/format.js';

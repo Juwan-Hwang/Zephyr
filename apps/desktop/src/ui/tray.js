@@ -4,7 +4,8 @@
  * Extracted from ui.js for modularity.
  */
 
-import { getConfig, getProxies, switchProxyResult, isLatestSwitch, coreReplacements, SWITCH_BUSY, closeAllConnections, invoke, listen } from '../api.js';
+import { isLatestSwitch, coreReplacements, SWITCH_BUSY, invoke, listen } from '../api.js';
+import { getConfig, getProxies, switchProxyResult, closeAllConnections } from '../kernel-client.js';
 import { noNetworkChangeSince } from './network-change.js';
 import { switchToConfig } from './lifecycle.js';
 import { activeProfile, currentProfile } from './active-profile.js';

@@ -4,7 +4,16 @@
  * Extracted from ui.js for modularity.
  */
 
-import { invoke, closeAllConnections, switchProxyResult, SWITCH_BUSY, getProxies, SPECIAL_PROXY_NAMES, proxySwitchMark, proxySwitchedSince, settleProxySwitches, coreReplacements } from '../api.js';
+import {
+    invoke,
+    SWITCH_BUSY,
+    SPECIAL_PROXY_NAMES,
+    proxySwitchMark,
+    proxySwitchedSince,
+    settleProxySwitches,
+    coreReplacements,
+} from '../api.js';
+import { closeAllConnections, switchProxyResult, getProxies } from '../kernel-client.js';
 import { fetchProxyGroups } from './proxy-groups.js';
 import { showNotification } from './notifications.js';
 import { translations, currentLang } from '../i18n.js';

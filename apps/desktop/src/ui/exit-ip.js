@@ -16,7 +16,15 @@
  *   the listener are never looked up.
  */
 
-import { lookupExitIp, cancelExitIpLookups, speedTestPort, speedTestGeneration, selectSpeedTestNode, getProxyRecord, SPECIAL_PROXY_NAMES } from '../api.js';
+import {
+    lookupExitIp,
+    cancelExitIpLookups,
+    speedTestPort,
+    speedTestGeneration,
+    selectSpeedTestNode,
+    SPECIAL_PROXY_NAMES,
+} from '../api.js';
+import { getProxyRecord } from '../kernel-client.js';
 import { isRealOutboundNode } from './proxy-groups.js';
 import { getSettingsCached } from './cache.js';
 import { withSpeedTestGroup, isSpeedTestRunning, onSpeedTestChange } from './speed-test.js';

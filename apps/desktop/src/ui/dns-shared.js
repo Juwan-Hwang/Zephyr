@@ -8,7 +8,8 @@
  * @module ui/dns-shared
  */
 
-import { closeAllConnections, getConfig, invoke } from '../api.js';
+import { invoke } from '../api.js';
+import { closeAllConnections, getConfig } from '../kernel-client.js';
 import { dnsLogger } from '../utils/logger.js';
 import { showNotification } from './notifications.js';
 import { invalidateSettingsCache } from './cache.js';

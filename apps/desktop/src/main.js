@@ -47,8 +47,8 @@ import {
 import {
   setBaseUrl as setWsBaseUrl,
   setSecret as setWsSecret,
-  connectTraffic,
 } from './websocket.js';
+import { connectTraffic } from './kernel-client.js';
 import {
   translations,
   applyTranslations,
@@ -432,6 +432,7 @@ async function startCoreAndConfigure() {
       }
     }
 
+    appStore.set('kernel', coreResult.kernel ?? 'mihomo');
     appStore.set('noSubscription', coreResult.active_config === null);
     // Startup emits no CORE_RESTARTED: record the profile (or the minimal
     // config) the core loaded, so choices are not saved under the stored one.
@@ -825,6 +826,7 @@ async function initApp() {
   listen('core-restarted-after-resume', async (/** @type {any} */ event) => {
     const r = event?.payload;
     noteCoreReplaced();
+    if (r?.kernel) appStore.set('kernel', r.kernel);
     if (r?.port) {
       setBaseUrl(`http://127.0.0.1:${r.port}`);
       setWsBaseUrl(`ws://127.0.0.1:${r.port}`);

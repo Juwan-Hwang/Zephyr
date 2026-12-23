@@ -19,8 +19,17 @@
  */
 
 import {
-    testProxy, getProxyRecord, getLatencyTestUrl, abortLatencyTests, speedTestPort, speedTestGeneration, speedTestReadyGeneration, selectSpeedTestNode, speedTestDownload, speedTestCancel, listen,
+    getLatencyTestUrl,
+    abortLatencyTests,
+    speedTestPort,
+    speedTestGeneration,
+    speedTestReadyGeneration,
+    selectSpeedTestNode,
+    speedTestDownload,
+    speedTestCancel,
+    listen,
 } from '../api.js';
+import { testProxy, getProxyRecord } from '../kernel-client.js';
 import { isRealOutboundNode } from './proxy-groups.js';
 import { getSettingsCached } from './cache.js';
 import { saveSettingsChecked } from './settings-helpers.js';

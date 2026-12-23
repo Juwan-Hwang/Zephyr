@@ -14,7 +14,6 @@ import {
     invoke,
     listen,
     openUrl,
-    restartCore,
     abortLatencyTests,
     readAutoStartEnabled,
     enableAutoStart,
@@ -23,12 +22,11 @@ import {
     openPrismFolder,
     setSecret,
     setBaseUrl,
-    getConfig,
-    closeAllConnections,
     noteCoreReplaced,
     coreReplacements,
     speedTestReadyGeneration,
 } from '../api.js';
+import { restartCore, getConfig, closeAllConnections } from '../kernel-client.js';
 import { setWsSecret, setWsBaseUrl, forceReconnect } from '../websocket.js';
 import { translations, setLanguage } from '../i18n.js';
 import { escapeHtml } from '../utils/sanitize.js';
@@ -798,7 +796,7 @@ export function initCopyEnvSettings() {
             const settings = await invoke(COMMANDS.GET_SETTINGS);
             const { generateProxyEnvVars, copyToClipboard, resolveEnvFormat } = await import('./tray.js');
             const format = resolveEnvFormat(settings.copy_env_format);
-            const { getConfig } = await import('../api.js');
+            const { getConfig } = await import('../kernel-client.js');
             const currentConfig = /** @type {any} */ (await getConfig());
             // Same rule as the tray copy: an HTTP-capable listener first, else
             // the SOCKS listener with a socks5h:// URL; never an invented port.
@@ -4123,6 +4121,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
     /** Point the API and traffic stream at the core an update started. @param {any} coreResult */
     const pointAtNewCore = (coreResult) => {
         noteCoreReplaced();
+        if (coreResult?.kernel) appStore.set('kernel', coreResult.kernel);
         if (coreResult?.port) {
             setBaseUrl(`http://127.0.0.1:${coreResult.port}`);
             setWsBaseUrl(`ws://127.0.0.1:${coreResult.port}`);

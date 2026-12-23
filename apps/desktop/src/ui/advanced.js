@@ -5,7 +5,8 @@
  * Uses createCollapsible for reusable panel rendering.
  */
 
-import { getConfig, patchConfig, invoke } from '../api.js';
+import { invoke } from '../api.js';
+import { getConfig, patchConfig } from '../kernel-client.js';
 import { SVG_ICONS } from './icons.js';
 import { showNotification } from './notifications.js';
 import { createCollapsible } from './collapsible.js';

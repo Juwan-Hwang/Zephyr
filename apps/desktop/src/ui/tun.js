@@ -4,7 +4,8 @@
  * Extracted from ui.js for modularity.
  */
 
-import { closeAllConnections, invoke, restartCore, setSecret, getConfig, getCurrentWindow, whileCoreReplaced, coreReplacements, coreReplacementInProgress } from '../api.js';
+import { invoke, setSecret, getCurrentWindow, whileCoreReplaced, coreReplacements, coreReplacementInProgress } from '../api.js';
+import { closeAllConnections, restartCore, getConfig } from '../kernel-client.js';
 import { tunLogger } from '../utils/logger.js';
 import { setWsSecret } from '../websocket.js';
 import { showNotification, showConfirmModal } from './notifications.js';

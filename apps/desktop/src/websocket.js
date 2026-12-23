@@ -229,10 +229,13 @@ export function connectTraffic(callback) {
   /** Reset the heartbeat countdown. */
   const touchHeartbeat = () => {
     if (heartbeatTimer) clearTimeout(heartbeatTimer);
-    heartbeatTimer = setTimeout(() => {
+    const gen = _generation;
+    const timer = setTimeout(() => {
+      if (isClosed || gen !== _generation || timer !== heartbeatTimer) return;
       log.warn('heartbeat timeout — no data for 30 s, reconnecting');
       abortController.abort(); // triggers catch => handleClose
     }, HEARTBEAT_TIMEOUT);
+    heartbeatTimer = timer;
   };
 
   /** Stop the heartbeat timer. */
@@ -254,7 +257,7 @@ export function connectTraffic(callback) {
     if (isClosed) return;
 
     // Capture generation so stale callbacks from aborted streams can be ignored.
-    const gen = _generation;
+    const gen = ++_generation;
 
     setState(
       retryCount > 0
@@ -418,7 +421,11 @@ export function connectTraffic(callback) {
         log.warn(`reconnect #${retryCount} in ${delay} ms`);
       }
       setState(ConnectionState.RECONNECTING);
-      retryTimer = setTimeout(connect, delay);
+      const gen = _generation;
+      retryTimer = setTimeout(() => {
+        if (isClosed || gen !== _generation) return;
+        void connect();
+      }, delay);
     } else {
       if (isConnectionRefused) {
         log.warn('core unreachable — traffic stream stopped, restart core to reconnect');
@@ -451,6 +458,7 @@ export function connectTraffic(callback) {
      * Permanently close the connection and release resources.
      */
     close() {
+      if (isClosed) return;
       isClosed = true;
       _generation++;  // Invalidate any in-flight fetch callbacks
       maxRetriesReached = false;

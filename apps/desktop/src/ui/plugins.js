@@ -192,7 +192,7 @@ async function countProxyGroups(waitMs) {
         }
     }
     try {
-        const { getProxies } = await import('../api.js');
+        const { getProxies } = await import('../kernel-client.js');
         const data = /** @type {{ proxies?: Record<string, { name?: string, all?: unknown }> }} */ (await getProxies());
         return Object.values(data?.proxies ?? {})
             .filter(p => Array.isArray(p?.all) && p?.name !== 'GLOBAL').length;

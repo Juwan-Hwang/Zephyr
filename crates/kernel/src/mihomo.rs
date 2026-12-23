@@ -66,13 +66,11 @@ pub const DESCRIPTOR: KernelDescriptor = KernelDescriptor {
     source_repo: "MetaCubeX/mihomo",
 };
 
-const ALL_GROUP_KINDS: &[GroupKind] = &[
+const RELEASE_GROUP_KINDS: &[GroupKind] = &[
     GroupKind::Select,
     GroupKind::UrlTest,
     GroupKind::Fallback,
     GroupKind::LoadBalance,
-    GroupKind::Relay,
-    GroupKind::Smart,
 ];
 
 /// Node types in the canonical config that mihomo release builds cannot run.
@@ -115,11 +113,11 @@ pub fn is_cache_lock_log(log: &str) -> bool {
         || log.contains("database disk image is malformed")
 }
 
-impl KernelAdapter for Mihomo {
-    const KIND: KernelKind = KernelKind::Mihomo;
-    const DESCRIPTOR: &'static KernelDescriptor = &DESCRIPTOR;
-
-    fn caps(&self, _version: &KernelVersion, _platform: Platform) -> KernelCaps {
+impl Mihomo {
+    /// Baseline for the pinned release. Both relay and smart groups fail its
+    /// native configuration check. No process or version probe is needed.
+    #[must_use]
+    pub const fn static_caps(&self) -> KernelCaps {
         KernelCaps {
             kind: KernelKind::Mihomo,
             config_format: ConfigFormat::Yaml,
@@ -130,7 +128,7 @@ impl KernelAdapter for Mihomo {
             runtime_tun_toggle: true,
             configs_reports_listeners: true,
             configs_reports_tun: true,
-            group_kinds: ALL_GROUP_KINDS,
+            group_kinds: RELEASE_GROUP_KINDS,
             proxy_providers_api: true,
             provider_healthcheck: true,
             rules_view: RulesView::Native,
@@ -143,6 +141,15 @@ impl KernelAdapter for Mihomo {
             unified_delay: true,
             unsupported_proxy_types: self.unsupported_proxy_types(),
         }
+    }
+}
+
+impl KernelAdapter for Mihomo {
+    const KIND: KernelKind = KernelKind::Mihomo;
+    const DESCRIPTOR: &'static KernelDescriptor = &DESCRIPTOR;
+
+    fn caps(&self, _version: &KernelVersion, _platform: Platform) -> KernelCaps {
+        self.static_caps()
     }
 
     fn parse_version(&self, stdout: &str) -> Result<KernelVersion, VersionError> {

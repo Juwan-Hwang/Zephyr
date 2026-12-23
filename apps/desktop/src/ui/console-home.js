@@ -21,7 +21,8 @@
  * view-switch in the header — mirrors the original homepage layout.
  */
 
-import { getConnections, testProxy, getLatencyTestSignal, resetLatencyTestController, switchProxyResult, SWITCH_BUSY, isLatestSwitch, coreReplacements, invoke, closeAllConnections, getProxiesMerged } from '../api.js';
+import { getLatencyTestSignal, resetLatencyTestController, SWITCH_BUSY, isLatestSwitch, coreReplacements, invoke } from '../api.js';
+import { getConnections, testProxy, switchProxyResult, closeAllConnections, getProxiesMerged } from '../kernel-client.js';
 import { noNetworkChangeSince } from './network-change.js';
 import { appStore } from './state.js';
 

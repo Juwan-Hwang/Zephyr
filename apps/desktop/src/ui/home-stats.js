@@ -8,7 +8,7 @@
  * the window is visible.
  */
 
-import { getConnections, getProxiesMerged } from '../api.js';
+import { getConnections, getProxiesMerged } from '../kernel-client.js';
 import { getProxiesCached, proxiesCacheRevision } from './cache.js';
 import { isRealOutboundNode, isNonProxyExit, isWritableGroupType, observationMatchesSelection } from './proxy-groups.js';
 import { exitIpFor, exitIpLookupGeneration, invalidateExitIpNode, onExitIpRefreshed, retryFailedExitIp } from './exit-ip.js';

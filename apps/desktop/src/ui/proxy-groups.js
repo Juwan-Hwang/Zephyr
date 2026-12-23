@@ -13,7 +13,8 @@
  * @module ui/proxy-groups
  */
 
-import { getProxies, getConfig, SPECIAL_PROXY_NAMES } from '../api.js';
+import { SPECIAL_PROXY_NAMES } from '../api.js';
+import { getProxies, getConfig } from '../kernel-client.js';
 import { getRunConfigCached } from './run-config-cache.js';
 
 /**

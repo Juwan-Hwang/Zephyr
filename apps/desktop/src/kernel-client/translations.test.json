@@ -1,0 +1,86 @@
+{
+  "en": {
+    "statusPreparingUpdate": "Preparing to update Mihomo core…",
+    "core": "Mihomo Core",
+    "failedToConnect": "Failed to connect to core. Ensure Mihomo is running.",
+    "customArgsDesc": "Extra Mihomo flags, one per line"
+  },
+  "zh": {
+    "statusPreparingUpdate": "正在准备更新 Mihomo 核心…",
+    "core": "内核管理",
+    "failedToConnect": "连接核心失败，请确保 Mihomo 已启动。",
+    "customArgsDesc": "传给 Mihomo 的额外参数，每行一个"
+  },
+  "ja": {
+    "core": "Mihomo コア",
+    "customArgsDesc": "Mihomo に渡す追加の CLI フラグ（1 行に 1 つ）",
+    "failedToConnect": "コアへの接続に失敗しました。Mihomo が実行中か確認してください。",
+    "statusPreparingUpdate": "Mihomo コアの更新を準備中…"
+  },
+  "ko": {
+    "core": "Mihomo 코어",
+    "customArgsDesc": "Mihomo에 전달할 추가 CLI 플래그(한 줄에 하나)",
+    "failedToConnect": "코어 연결 실패. Mihomo가 실행 중인지 확인하세요.",
+    "statusPreparingUpdate": "Mihomo 코어 업데이트 준비 중…"
+  },
+  "ru": {
+    "statusPreparingUpdate": "Подготовка к обновлению ядра Mihomo…",
+    "core": "Ядро Mihomo",
+    "failedToConnect": "Не удалось подключиться к ядру. Убедитесь, что Mihomo запущен.",
+    "customArgsDesc": "Дополнительные флаги CLI для Mihomo (по одному на строку)"
+  },
+  "es": {
+    "statusPreparingUpdate": "Preparando actualización del núcleo Mihomo…",
+    "core": "Núcleo Mihomo",
+    "failedToConnect": "Error al conectar con el núcleo. Asegúrese de que Mihomo esté en ejecución.",
+    "customArgsDesc": "Banderas CLI adicionales para Mihomo (una por línea)"
+  },
+  "fa": {
+    "statusPreparingUpdate": "آماده‌سازی به‌روزرسانی هستهٔ Mihomo…",
+    "core": "هستهٔ Mihomo",
+    "failedToConnect": "اتصال به هسته ناموفق بود. مطمئن شوید Mihomo در حال اجراست.",
+    "customArgsDesc": "پرچم‌های اضافی CLI برای Mihomo (هر کدام در یک خط)"
+  },
+  "tk": {
+    "statusPreparingUpdate": "Mihomo öýük täzelenmesine taýýarlyk…",
+    "core": "Mihomo öýügi",
+    "failedToConnect": "Öýüge birigip bolmady. Mihomo-nyň işleýändigine göz ýetiriň.",
+    "customArgsDesc": "Mihomo üçin goşmaça CLI barnamalary (her setirde biri)"
+  },
+  "my": {
+    "core": "Mihomo ပင်မ",
+    "customArgsDesc": "Mihomo အတွက် ထပ်ဆောင်း CLI အငြုံးများ (တစ်ကြောင်းချင်း)",
+    "failedToConnect": "ပင်မနှင့် ချိတ်ဆက်မှု မအောင်မြင်။ Mihomo လည်ပတ်နေကြောင်း သေချာပါ။",
+    "statusPreparingUpdate": "Mihomo ပင်မ အပ်ဒိတ်အတွက် ပြင်ဆင်နေသည်…"
+  },
+  "ar": {
+    "statusPreparingUpdate": "جارٍ التحضير لتحديث نواة Mihomo…",
+    "core": "نواة Mihomo",
+    "failedToConnect": "فشل الاتصال بالنواة. تأكد من أن Mihomo قيد التشغيل.",
+    "customArgsDesc": "وسائط CLI إضافية لـ Mihomo (واحدة لكل سطر)"
+  },
+  "ur": {
+    "statusPreparingUpdate": "Mihomo کور اپڈیٹ کی تیاری…",
+    "core": "Mihomo کور",
+    "failedToConnect": "کور سے کنکشن ناکام ہوا۔ یقینی بنائیں کہ Mihomo چل رہا ہے۔",
+    "customArgsDesc": "Mihomo کے اضافی فلیگز، ہر لائن پر ایک"
+  },
+  "sw": {
+    "statusPreparingUpdate": "Inaandaa kusasisha kiini cha Mihomo…",
+    "core": "Kiini cha Mihomo",
+    "failedToConnect": "Imeshindwa kuunganisha na kiini. Hakikisha Mihomo inafanya kazi.",
+    "customArgsDesc": "Bendera za ziada za CLI kwa Mihomo (moja kwa kila mstari)"
+  },
+  "tr": {
+    "statusPreparingUpdate": "Mihomo çekirdeği güncellemeye hazırlanıyor…",
+    "core": "Mihomo Çekirdeği",
+    "failedToConnect": "Çekirdeğe bağlanılamadı. Mihomo’nun çalıştığından emin olun.",
+    "customArgsDesc": "Mihomo için ek CLI bayrakları (her satıra bir tane)"
+  },
+  "vi": {
+    "statusPreparingUpdate": "Đang chuẩn bị cập nhật lõi Mihomo…",
+    "core": "Lõi Mihomo",
+    "failedToConnect": "Không thể kết nối lõi. Đảm bảo Mihomo đang chạy.",
+    "customArgsDesc": "Cờ CLI bổ sung cho Mihomo (mỗi dòng một cờ)"
+  }
+}

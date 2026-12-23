@@ -419,6 +419,7 @@ pub struct AppPaths {
 
 #[derive(serde::Serialize)]
 pub struct CoreStartResult {
+    pub kernel: KernelKind,
     pub secret: String,
     pub port: u16,
     /// The name of the config that was actually loaded.

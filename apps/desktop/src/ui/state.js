@@ -7,7 +7,7 @@
  * @module state
  */
 
-import { detectSystemLanguage } from '../i18n.js';
+import { detectSystemLanguage } from '../locale.js';
 import { createLogger } from '../utils/logger.js';
 import { normalizeTheme } from './theme.js';
 
@@ -476,8 +476,11 @@ export const appStore = createStore('zephyr.app', {
     // Config
     currentConfigName: null,
     currentCoreVersion: '',
+    kernel: 'mihomo',
 }, {
     transientKeys: [
+        // Reported by the running backend. Never restore a stale session.
+        'kernel',
         // Proxy group resolver state — re-resolved each session.
         'uiGroupName', 'uiPrimaryGroupName', 'effectiveGroupName', 'observedGroupName', 'observedNodeName',
         'knownSelections',

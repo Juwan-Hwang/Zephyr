@@ -6,7 +6,8 @@
  * @module ui/proxy-memory
  */
 
-import { getConfig, invoke, switchProxyResult, proxySwitchMark, proxySwitchedSince, coreReplacements } from '../api.js';
+import { invoke, proxySwitchMark, proxySwitchedSince, coreReplacements } from '../api.js';
+import { getConfig, switchProxyResult } from '../kernel-client.js';
 import { COMMANDS } from '@zephyr/shared';
 import { fetchProxyGroups, isWritableGroupType } from './proxy-groups.js';
 import { invalidateSettingsCache } from './cache.js';

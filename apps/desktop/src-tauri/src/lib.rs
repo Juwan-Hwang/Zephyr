@@ -3553,6 +3553,7 @@ pub fn run() {
             get_portable_mode,
             get_flatpak_mode,
             set_ui_scale,
+            kernel::commands::get_kernel_info,
             start_core,
             stop_core,
             list_configs,
@@ -4027,6 +4028,7 @@ async fn handle_system_resume(app: &tauri::AppHandle) {
             app,
             "core-restarted-after-resume",
             serde_json::json!({
+                "kernel": result.kernel,
                 "port": result.port,
                 "secret": result.secret,
                 "active_config": result.active_config,
