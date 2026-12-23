@@ -418,9 +418,8 @@ fn ask_core_configs(
     port: u16,
     secret: &str,
 ) -> Option<serde_json::Value> {
-    let resp = client
-        .get(format!("http://127.0.0.1:{port}/configs"))
-        .header("Authorization", format!("Bearer {secret}"))
+    let resp = crate::kernel::control::ClashApi::new(port, secret)
+        .request_blocking(client, &zephyr_kernel::ClashRequest::get_configs())
         .send()
         .ok()?;
     if !resp.status().is_success() {

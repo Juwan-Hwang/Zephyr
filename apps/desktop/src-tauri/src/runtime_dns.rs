@@ -6,6 +6,9 @@ use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
 use tauri::{Emitter as _, Manager as _};
 use zephyr_core::config::sanitizer::{merged_mapping_get, remove_keys_resolved};
+use zephyr_kernel::ClashRequest;
+
+use crate::kernel::control::ClashApi;
 
 const PROXY_SWITCH_UNCONFIRMED: &str = "Proxy switch outcome is unconfirmed";
 const PROXY_SWITCH_REJECTED: &str = "Core rejected proxy switch with HTTP";
@@ -236,16 +239,11 @@ fn validate_selection_group_name(group: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn proxy_group_url(port: u16, group: &str) -> Result<url::Url, String> {
     validate_selection_group_name(group)?;
-    let mut target = url::Url::parse(&format!("http://127.0.0.1:{port}/proxies/"))
-        .map_err(|error| error.to_string())?;
-    target
-        .path_segments_mut()
-        .map_err(|()| "Invalid proxy controller URL".to_owned())?
-        .pop_if_empty()
-        .push(group);
-    Ok(target)
+    url::Url::parse(&ClashApi::new(port, "").url(&ClashRequest::proxy(group)))
+        .map_err(|error| error.to_string())
 }
 
 fn proxy_rejection_message(status: reqwest::StatusCode, body: &[u8]) -> String {
@@ -273,10 +271,9 @@ fn send_proxy_selection(
     name: &str,
     timeout: Duration,
 ) -> Result<(), String> {
-    match client
-        .put(proxy_group_url(port, group)?)
-        .bearer_auth(secret)
-        .json(&serde_json::json!({ "name": name }))
+    validate_selection_group_name(group)?;
+    match ClashApi::new(port, secret)
+        .request_blocking(client, &ClashRequest::select(group, name))
         .timeout(timeout)
         .send()
     {
@@ -371,9 +368,8 @@ async fn restore_selector_choices_async(
         .connect_timeout(Duration::from_secs(1))
         .build()
         .map_err(|error| error.to_string())?;
-    let mut response = client
-        .get(format!("http://127.0.0.1:{port}/proxies"))
-        .bearer_auth(secret)
+    let mut response = ClashApi::new(port, secret)
+        .request(&client, &ClashRequest::proxies())
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
@@ -410,17 +406,12 @@ async fn restore_selector_choices_async(
         if Instant::now() >= deadline {
             return Err("Proxy selection restoration timed out".to_owned());
         }
-        let target = match proxy_group_url(port, group) {
-            Ok(target) => target,
-            Err(error) => {
-                rejected.push(format!("{group}: {error}"));
-                continue;
-            }
-        };
-        let result = client
-            .put(target)
-            .bearer_auth(secret)
-            .json(&serde_json::json!({ "name": selected }))
+        if let Err(error) = validate_selection_group_name(group) {
+            rejected.push(format!("{group}: {error}"));
+            continue;
+        }
+        let result = ClashApi::new(port, secret)
+            .request(&client, &ClashRequest::select(group, selected))
             .send()
             .await;
         match result {
@@ -480,9 +471,8 @@ impl RebuildSelections {
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|error| error.to_string())?;
-        let response = client
-            .get(format!("http://127.0.0.1:{port}/proxies"))
-            .bearer_auth(&secret)
+        let response = ClashApi::new(port, &secret)
+            .request_blocking(&client, &ClashRequest::proxies())
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(|error| error.without_url().to_string())?;
@@ -2413,9 +2403,8 @@ async fn apply_runtime_dns_inner(
                 message
             })
         };
-        let general_response = client
-            .get(format!("http://127.0.0.1:{port}/configs"))
-            .bearer_auth(&secret)
+        let general_response = ClashApi::new(port, &secret)
+            .request_blocking(&client, &ClashRequest::get_configs())
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(read_error)?;
@@ -2424,9 +2413,8 @@ async fn apply_runtime_dns_inner(
         if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
             return Ok(());
         }
-        let proxy_response = client
-            .get(format!("http://127.0.0.1:{port}/proxies"))
-            .bearer_auth(&secret)
+        let proxy_response = ClashApi::new(port, &secret)
+            .request_blocking(&client, &ClashRequest::proxies())
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(read_error)?;

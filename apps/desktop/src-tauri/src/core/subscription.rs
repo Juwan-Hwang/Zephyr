@@ -17,6 +17,8 @@ use super::crypto::{
 use super::{MihomoState, MAX_RESPONSE_SIZE};
 #[allow(unused_imports)]
 use crate::emit_warn;
+use crate::kernel::control::ClashApi;
+use zephyr_kernel::{ClashDialect, ClashRequest};
 
 fn build_http_client_with_proxy(
     user_agent: Option<&str>,
@@ -204,9 +206,22 @@ pub(crate) fn core_running_from(started: bool, has_process: bool, has_port: bool
     }
 }
 
-/// 获取 mihomo API 的客户端、基础 URL 和 secret。
+/// The running core's controller and a client for it.
+struct CoreController {
+    client: reqwest::Client,
+    port: u16,
+    secret: String,
+}
+
+impl CoreController {
+    fn request(&self, request: &ClashRequest) -> reqwest::RequestBuilder {
+        ClashApi::new(self.port, &self.secret).request(&self.client, request)
+    }
+}
+
+/// 获取 mihomo API 的客户端、端口和 secret。
 /// 失败时返回 None（核心未运行或端口未就绪）。
-fn mihomo_base_api(app: &AppHandle) -> Option<(reqwest::Client, String, String)> {
+fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
     let (started, has_process, port, secret) = {
         let state = app.state::<MihomoState>();
         let guard = state
@@ -242,26 +257,28 @@ fn mihomo_base_api(app: &AppHandle) -> Option<(reqwest::Client, String, String)>
         .timeout(Duration::from_millis(1000))
         .build()
         .ok()?;
-    let base = format!("http://127.0.0.1:{api_port}");
-    Some((client, base, secret))
+    Some(CoreController {
+        client,
+        port: api_port,
+        secret,
+    })
 }
 
 /// 获取 mihomo 当前的代理模式（rule / global / direct）。
 /// 失败时返回 None，调用方可据此跳过 global 回退。
 async fn get_mihomo_mode(app: &AppHandle) -> Option<String> {
-    let (client, base, secret) = mihomo_base_api(app)?;
-    let url = format!("{base}/configs");
-    let mut req = client.get(&url);
-    if !secret.is_empty() {
-        req = req.bearer_auth(&secret);
-    }
-    let resp = req.send().await.ok()?;
+    let controller = mihomo_base_api(app)?;
+    let resp = controller
+        .request(&ClashRequest::get_configs())
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let body: serde_json::Value = resp.json().await.ok()?;
-    body.get("mode")?
-        .as_str()
+    ClashDialect::Mihomo
+        .config_mode(&body)
         .map(std::borrow::ToOwned::to_owned)
 }
 
@@ -280,15 +297,12 @@ const fn canonicalize_mode(mode: &str) -> Option<&'static str> {
 /// 通过 mihomo API 切换代理模式。失败时返回 None。
 async fn set_mihomo_mode(app: &AppHandle, mode: &str) -> Option<()> {
     let canonical = canonicalize_mode(mode).unwrap_or(mode);
-    let (client, base, secret) = mihomo_base_api(app)?;
-    let url = format!("{base}/configs");
-    let mut req = client
-        .patch(&url)
-        .json(&serde_json::json!({ "mode": canonical }));
-    if !secret.is_empty() {
-        req = req.bearer_auth(&secret);
-    }
-    let resp = req.send().await.ok()?;
+    let controller = mihomo_base_api(app)?;
+    let resp = controller
+        .request(&ClashRequest::patch_mode(canonical))
+        .send()
+        .await
+        .ok()?;
     resp.status().is_success().then_some(())
 }
 
@@ -296,13 +310,12 @@ async fn set_mihomo_mode(app: &AppHandle, mode: &str) -> Option<()> {
 async fn get_mihomo_active_node_and_global_now(
     app: &AppHandle,
 ) -> Option<(String, Option<String>)> {
-    let (client, base, secret) = mihomo_base_api(app)?;
-    let url = format!("{base}/proxies");
-    let mut req = client.get(&url);
-    if !secret.is_empty() {
-        req = req.bearer_auth(&secret);
-    }
-    let resp = req.send().await.ok()?;
+    let controller = mihomo_base_api(app)?;
+    let resp = controller
+        .request(&ClashRequest::proxies())
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -337,24 +350,18 @@ async fn set_mihomo_proxy_group_outcome(
     group: &str,
     name: &str,
 ) -> Result<(), GroupSwitchFailure> {
-    let Some((client, base, secret)) = mihomo_base_api(app) else {
+    let Some(controller) = mihomo_base_api(app) else {
         return Err(GroupSwitchFailure::NotApplied);
     };
-    set_mihomo_proxy_group_at(&client, &base, &secret, group, name).await
+    set_mihomo_proxy_group_at(&controller, group, name).await
 }
 
 async fn set_mihomo_proxy_group_at(
-    client: &reqwest::Client,
-    base: &str,
-    secret: &str,
+    controller: &CoreController,
     group: &str,
     name: &str,
 ) -> Result<(), GroupSwitchFailure> {
-    let url = format!("{base}/proxies/{group}");
-    let mut req = client.put(&url).json(&serde_json::json!({ "name": name }));
-    if !secret.is_empty() {
-        req = req.bearer_auth(secret);
-    }
+    let req = controller.request(&ClashRequest::select(group, name));
     let resp = match req.send().await {
         Ok(resp) => resp,
         Err(err) if err.is_connect() || err.is_builder() => {
@@ -387,27 +394,21 @@ const GLOBAL_SWITCH_UNCONFIRMED: &str = "Failed to switch GLOBAL proxy group";
 
 /// 查询指定策略组当前的活动选中项（now）。
 async fn get_mihomo_proxy_group_now(app: &AppHandle, group: &str) -> Option<String> {
-    let (client, base, secret) = mihomo_base_api(app)?;
-    get_mihomo_proxy_group_at(&client, &base, &secret, group).await
+    let controller = mihomo_base_api(app)?;
+    get_mihomo_proxy_group_at(&controller, group).await
 }
 
-async fn get_mihomo_proxy_group_at(
-    client: &reqwest::Client,
-    base: &str,
-    secret: &str,
-    group: &str,
-) -> Option<String> {
-    let url = format!("{base}/proxies/{group}");
-    let mut req = client.get(&url);
-    if !secret.is_empty() {
-        req = req.bearer_auth(secret);
-    }
-    let resp = req.send().await.ok()?;
+async fn get_mihomo_proxy_group_at(controller: &CoreController, group: &str) -> Option<String> {
+    let resp = controller
+        .request(&ClashRequest::proxy(group))
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let body: serde_json::Value = resp.json().await.ok()?;
-    body.get("now").and_then(|v| v.as_str()).map(str::to_owned)
+    ClashDialect::Mihomo.proxy_now(&body).map(str::to_owned)
 }
 
 /// Verdict from querying Mihomo's `/dns/query` endpoint.
@@ -488,23 +489,14 @@ enum MihomoDnsQuery {
 }
 
 async fn query_mihomo_dns_type(
-    client: &reqwest::Client,
-    base: &str,
-    secret: &str,
+    controller: &CoreController,
     host: &str,
     qtype: &str,
     timeout_dur: Duration,
 ) -> MihomoDnsQuery {
-    let Ok(mut url) = reqwest::Url::parse(&format!("{base}/dns/query")) else {
-        return MihomoDnsQuery::Failed;
-    };
-    url.query_pairs_mut()
-        .append_pair("name", host)
-        .append_pair("type", qtype);
-    let mut req = client.get(url).timeout(timeout_dur);
-    if !secret.is_empty() {
-        req = req.bearer_auth(secret);
-    }
+    let req = controller
+        .request(&ClashRequest::dns_query(host, qtype))
+        .timeout(timeout_dur);
     let resp = match req.send().await {
         Ok(r) => r,
         Err(_) => return MihomoDnsQuery::Failed,
@@ -547,12 +539,12 @@ pub(crate) async fn check_mihomo_dns_is_private(
         return MihomoDnsVerdict::Public;
     }
 
-    let Some((client, base, secret)) = mihomo_base_api(app) else {
+    let Some(controller) = mihomo_base_api(app) else {
         return MihomoDnsVerdict::UnavailableOrFailed;
     };
     let (res_a, res_aaaa) = tokio::join!(
-        query_mihomo_dns_type(&client, &base, &secret, host, "A", timeout_dur),
-        query_mihomo_dns_type(&client, &base, &secret, host, "AAAA", timeout_dur)
+        query_mihomo_dns_type(&controller, host, "A", timeout_dur),
+        query_mihomo_dns_type(&controller, host, "AAAA", timeout_dur)
     );
 
     let ans_a = match &res_a {
@@ -745,14 +737,14 @@ pub async fn user_switch_global_node(app: &AppHandle, name: &str) -> Result<bool
     // have changed the core's node.
     let state = app.state::<MihomoState>();
     let requested_instance = crate::backend_event::lock_best_effort(&state.0).started_at();
-    let (client, base, secret) = mihomo_base_api(app).ok_or("Core controller is unavailable")?;
+    let controller = mihomo_base_api(app).ok_or("Core controller is unavailable")?;
     let already_current = tokio::time::timeout(
         Duration::from_millis(250),
-        get_mihomo_proxy_group_at(&client, &base, &secret, "GLOBAL"),
+        get_mihomo_proxy_group_at(&controller, "GLOBAL"),
     )
     .await
     .is_ok_and(|current| current.as_deref() == Some(name));
-    let outcome = match set_mihomo_proxy_group_at(&client, &base, &secret, "GLOBAL", name).await {
+    let outcome = match set_mihomo_proxy_group_at(&controller, "GLOBAL", name).await {
         Ok(()) => {
             notify_user_node_changed();
             // A privileged restart may reuse the same port and secret. The

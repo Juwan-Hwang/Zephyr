@@ -16,6 +16,7 @@ use crate::backend_event::{codes, lock_critical, redact_error_message, BackendMo
 #[allow(unused_imports)]
 use crate::{emit_error, emit_info, emit_warn};
 use zephyr_core::config::sanitizer::{sanitize_config_file_name, validate_path_within_dir};
+use zephyr_kernel::{ClashDialect, ClashRequest};
 
 const DEFAULT_API_PORT: u16 = 9090;
 pub const DEFAULT_MIXED_PORT: u16 = 7890;
@@ -400,7 +401,7 @@ pub const fn core_binary_name() -> &'static str {
 /// This helps mihomo exit faster when it has many active connections.
 /// Failure is non-fatal — we fall back to force kill.
 async fn drain_connections_if_alive(port: u16, secret_val: &str) {
-    let url = format!("http://127.0.0.1:{port}/connections");
+    let api = crate::kernel::control::ClashApi::new(port, secret_val);
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
         // Loopback drain request must never be routed through an ambient
@@ -420,9 +421,8 @@ async fn drain_connections_if_alive(port: u16, secret_val: &str) {
     };
 
     // Close all connections via mihomo API
-    if let Err(e) = client
-        .delete(&url)
-        .header("Authorization", format!("Bearer {secret_val}"))
+    if let Err(e) = api
+        .request(&client, &ClashRequest::close_all_connections())
         .send()
         .await
     {
@@ -432,20 +432,15 @@ async fn drain_connections_if_alive(port: u16, secret_val: &str) {
     // Wait for connections to drain (max 2s)
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
-        match client
-            .get(&url)
-            .header("Authorization", format!("Bearer {secret_val}"))
+        match api
+            .request(&client, &ClashRequest::connections())
             .send()
             .await
         {
             Ok(resp) if resp.status().is_success() => {
                 match resp.json::<serde_json::Value>().await {
                     Ok(body) => {
-                        let count = body
-                            .get("connections")
-                            .and_then(|v| v.as_array())
-                            .map_or(0, Vec::len);
-                        if count == 0 {
+                        if ClashDialect::Mihomo.connection_count(&body) == 0 {
                             return;
                         }
                     }
@@ -1521,7 +1516,8 @@ pub fn get_core_exe_path(app: &AppHandle) -> Result<PathBuf, String> {
 fn find_core_exe(core_dir: &Path) -> Result<PathBuf, String> {
     // Current name first, then legacy names (`mihomo` / `mihomo.exe`) for
     // installations that predate the rename.
-    let names = zephyr_kernel::mihomo::DESCRIPTOR.binary_names_for(zephyr_kernel::Platform::current());
+    let names =
+        zephyr_kernel::mihomo::DESCRIPTOR.binary_names_for(zephyr_kernel::Platform::current());
     if let Some(path) = names
         .iter()
         .map(|name| core_dir.join(name))
@@ -2386,7 +2382,9 @@ async fn spawn_with_cache_retry(
 async fn version_status(port: u16, token: &str) -> Option<u16> {
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.ok()?;
     let request = format!(
-        "GET /version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}Connection: close\r\n\r\n",
+        ClashRequest::version().path_and_query(),
+        crate::kernel::control::ClashApi::new(port, token).authorization()
     );
     stream.write_all(request.as_bytes()).await.ok()?;
     // One read may return only part of the status line: read on until the

@@ -1,0 +1,74 @@
+{
+  "port": 0,
+  "socks-port": 0,
+  "redir-port": 0,
+  "tproxy-port": 0,
+  "mixed-port": 0,
+  "tun": {
+    "enable": false,
+    "device": "",
+    "stack": "Mips",
+    "dns-mode": "",
+    "dns-hijack": [
+      "0.0.0.0:53"
+    ],
+    "auto-route": true,
+    "auto-detect-interface": true,
+    "inet4-address": [
+      "198.18.0.1/30"
+    ],
+    "file-descriptor": 0,
+    "recvmsgx": true,
+    "processors-per-channel": 1
+  },
+  "tuic-server": {
+    "enable": false,
+    "listen": "",
+    "certificate": "",
+    "private-key": "",
+    "ech-key": "",
+    "mux-option": {
+      "brutal": {
+        "enabled": false
+      }
+    }
+  },
+  "ss-config": "",
+  "vmess-config": "",
+  "authentication": null,
+  "skip-auth-prefixes": null,
+  "lan-allowed-ips": [
+    "0.0.0.0/0",
+    "::/0"
+  ],
+  "lan-disallowed-ips": null,
+  "allow-lan": false,
+  "bind-address": "*",
+  "inbound-tfo": false,
+  "inbound-mptcp": false,
+  "mode": "rule",
+  "unified-delay": false,
+  "log-level": "info",
+  "ipv6": true,
+  "interface-name": "",
+  "routing-mark": 0,
+  "geox-url": {
+    "geo-ip": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
+    "mmdb": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
+    "asn": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb",
+    "geo-site": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
+  },
+  "geo-auto-update": false,
+  "geo-update-interval": 24,
+  "geodata-mode": false,
+  "geodata-loader": "memconservative",
+  "geosite-matcher": "succinct",
+  "tcp-concurrent": false,
+  "find-process-mode": "strict",
+  "sniffing": false,
+  "global-ua": "clash.meta/v1.19.35",
+  "etag-support": true,
+  "keep-alive-idle": 0,
+  "keep-alive-interval": 0,
+  "disable-keep-alive": false
+}

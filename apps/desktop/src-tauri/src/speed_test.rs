@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt as _;
 use serde::Serialize;
 use tauri::Emitter as _;
+use zephyr_kernel::ClashRequest;
+
+use crate::kernel::control::ClashApi;
 
 /// Name of the hidden group the speed-test listener routes through.
 pub const SPEED_TEST_GROUP: &str = "ZEPHYR-SPEED-TEST";
@@ -1103,12 +1106,8 @@ pub async fn speed_test_select_node(
         if cancelled() {
             return Err("diagnostic selection cancelled".to_owned());
         }
-        let sent = client
-            .put(format!(
-                "http://127.0.0.1:{port}/proxies/{SPEED_TEST_GROUP}"
-            ))
-            .bearer_auth(secret)
-            .json(&serde_json::json!({ "name": name }))
+        let sent = ClashApi::new(port, &secret)
+            .request_blocking(&client, &ClashRequest::select(SPEED_TEST_GROUP, name))
             .send();
         let response = sent.map_err(|error| {
             if crate::config_manager::reload_may_still_land(&error) {
@@ -1893,9 +1892,8 @@ async fn controller_proxy(
     cancelled: &(impl Fn() -> bool + Sync),
 ) -> Result<serde_json::Value, String> {
     if crate::runtime_dns::controller_name_requires_collection(name) {
-        let response = client
-            .get(format!("http://127.0.0.1:{port}/proxies"))
-            .bearer_auth(secret)
+        let response = ClashApi::new(port, secret)
+            .request(client, &ClashRequest::proxies())
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -1908,16 +1906,8 @@ async fn controller_proxy(
         }
         return controller_provider_leaf(client, port, secret, name, cancelled).await;
     }
-    let mut target = url::Url::parse(&format!("http://127.0.0.1:{port}/proxies/"))
-        .map_err(|error| error.to_string())?;
-    target
-        .path_segments_mut()
-        .map_err(|()| "invalid controller address")?
-        .pop_if_empty()
-        .push(name);
-    let response = client
-        .get(target)
-        .bearer_auth(secret)
+    let response = ClashApi::new(port, secret)
+        .request(client, &ClashRequest::proxy(name))
         .send()
         .await
         .map_err(|error| error.without_url().to_string())?;
@@ -1943,9 +1933,8 @@ async fn controller_provider_leaf(
     }
     // Provider leaves are absent from /proxies/:name. Its collection exposes
     // exact names without path decoding and the same adapter type metadata.
-    let providers = client
-        .get(format!("http://127.0.0.1:{port}/providers/proxies"))
-        .bearer_auth(secret)
+    let providers = ClashApi::new(port, secret)
+        .request(client, &ClashRequest::proxy_providers())
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)

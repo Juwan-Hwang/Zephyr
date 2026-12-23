@@ -726,11 +726,11 @@ async fn core_reported_endpoint(
     secret: &str,
 ) -> Option<Option<crate::core_manager::core::ProxyEndpoint>> {
     let client = reload_client(std::time::Duration::from_secs(3)).ok()?;
-    let mut req = client.get(format!("http://127.0.0.1:{port}/configs"));
-    if !secret.is_empty() {
-        req = req.bearer_auth(secret);
-    }
-    let res = req.send().await.ok()?;
+    let res = crate::kernel::control::ClashApi::new(port, secret)
+        .request(&client, &zephyr_kernel::ClashRequest::get_configs())
+        .send()
+        .await
+        .ok()?;
     if !res.status().is_success() {
         return None;
     }

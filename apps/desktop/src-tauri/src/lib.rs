@@ -22,6 +22,7 @@ pub mod core_manager;
 pub mod deep_link;
 pub mod elevation;
 pub mod global_shortcut;
+pub mod kernel;
 pub mod minisign_verify;
 pub mod network_coordinator;
 pub mod os_notification;

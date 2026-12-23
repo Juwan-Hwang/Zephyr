@@ -1,0 +1,7 @@
+//! The desktop side of the kernel layer: the I/O that `zephyr-kernel`
+//! describes as data (control requests, reloads, launches) is executed here.
+//!
+//! Everything kernel-specific that can be expressed without I/O lives in the
+//! `zephyr-kernel` crate; this module only runs it.
+
+pub mod control;

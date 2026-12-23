@@ -13,6 +13,7 @@
 
 pub mod adapter;
 pub mod caps;
+pub mod control;
 pub mod descriptor;
 pub mod error;
 pub mod exit;
@@ -25,6 +26,7 @@ pub use adapter::{Kernel, KernelAdapter};
 pub use caps::{
     ConfigFormat, ControlDialect, GeoData, GroupKind, KernelCaps, LogFormat, ReloadKind, RulesView,
 };
+pub use control::{ClashDialect, ClashRequest, HttpMethod};
 pub use descriptor::{KernelDescriptor, License};
 pub use error::{KernelError, LaunchError, VersionError};
 pub use exit::ExitClass;

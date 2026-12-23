@@ -110,13 +110,13 @@ pub async fn prism_list_rules(
                     .to_owned(),
             )
         };
-        let response = reqwest::blocking::Client::builder()
+        let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .no_proxy()
             .build()
-            .map_err(|error| error.to_string())?
-            .get(format!("http://127.0.0.1:{port}/rules"))
-            .bearer_auth(secret)
+            .map_err(|error| error.to_string())?;
+        let response = crate::kernel::control::ClashApi::new(port, &secret)
+            .request_blocking(&client, &zephyr_kernel::ClashRequest::rules())
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(|error| format!("Active rule details unavailable: {error}"))?;

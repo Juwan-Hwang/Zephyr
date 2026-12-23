@@ -2377,24 +2377,19 @@ pub async fn record_tun_enabled(
             );
         }
         if let Some(controller_port) = port.filter(|value| *value != 0) {
-            let live = reqwest::blocking::Client::builder()
+            let client = reqwest::blocking::Client::builder()
                 .no_proxy()
                 .connect_timeout(Duration::from_secs(1))
                 .timeout(Duration::from_secs(5))
                 .build()
-                .map_err(|error| error.to_string())?
-                .get(format!("http://127.0.0.1:{controller_port}/configs"))
-                .bearer_auth(&secret)
+                .map_err(|error| error.to_string())?;
+            let live = crate::kernel::control::ClashApi::new(controller_port, &secret)
+                .request_blocking(&client, &zephyr_kernel::ClashRequest::get_configs())
                 .send()
                 .and_then(reqwest::blocking::Response::error_for_status)
                 .and_then(reqwest::blocking::Response::json::<serde_json::Value>)
                 .map_err(|error| format!("TUN_RECORD_UNCONFIRMED: {}", error.without_url()))?;
-            if live
-                .get("tun")
-                .and_then(|tun| tun.get("enable"))
-                .and_then(serde_json::Value::as_bool)
-                != Some(enable)
-            {
+            if zephyr_kernel::ClashDialect::Mihomo.config_tun_enabled(&live) != Some(enable) {
                 return Err(
                     "TUN_RECORD_UNCONFIRMED: the running core has a different TUN state".to_owned(),
                 );
