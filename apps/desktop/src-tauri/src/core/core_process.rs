@@ -3113,28 +3113,14 @@ async fn start_core_locked(
             // Prefer the recorded root-core executable (survives binary
             // replacement/removal), falling back to the current managed path.
             let managed_exe = managed_core_exe_path(&app);
-            // Detect a surviving app-owned root core (the configured managed
-            // executable or a legacy managed `mihomo`) independently of the
-            // process-local flag: a stale core on a custom port would otherwise
-            // keep the configured port busy.
-            //
-            // A *confirmed* match (executable path) is unambiguously ours. The
-            // predicate also counts legacy candidates, whose working directory
-            // cannot be read without privileges, so an unrelated root mihomo
-            // started with the same `-d . -f run_config.yaml` shape can trigger
-            // one privileged attempt here. That attempt never kills it — the
-            // script re-verifies the working directory as root and skips it —
-            // and its outcome no longer fails the caller; keeping the candidate
-            // in the trigger is what lets cores launched by older app versions
-            // (reported by `ps comm` as a bare `mihomo`, unmatched by path) be
-            // cleaned up instead of holding the ports forever.
-            // The ps scan is blocking, so it runs on a blocking task.
+            // A privileged launch from a previous GUI session may still be
+            // active. Receipt or image errors block destructive operations.
             let exe_for_scan = managed_exe.clone();
             let managed_alive = tokio::task::spawn_blocking(move || {
                 has_managed_root_mihomo(exe_for_scan.as_deref())
             })
             .await
-            .unwrap_or(false);
+            .map_err(|err| format!("Root TUN inspection task failed: {err}"))?;
 
             let should_clean_root = is_tun_mode() || managed_alive;
 
@@ -3547,7 +3533,25 @@ async fn start_core_locked(
         config_port: u16,
         proxy_endpoint: Option<ProxyEndpoint>,
         mut listener: crate::speed_test::DiagnosticRoute,
-    ) {
+    ) -> Result<(), String> {
+        let exe = get_core_exe_path(app)?;
+        let recorded = crate::kernel::supervisor::macos_root::recorded(&exe)?;
+        if recorded.is_none()
+            || config_port == 0
+            || secret.is_empty()
+            || !authenticated_health_check_once(
+                config_port,
+                secret,
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            || crate::kernel::supervisor::macos_root::recorded(&exe)? != recorded
+        {
+            return Err(
+                "Cannot verify surviving privileged kernel. Check TUN before restarting."
+                    .to_owned(),
+            );
+        }
         record_running_root_core_exe(app);
         set_tun_mode(true);
         // The adopted core is running TUN, so record it in memory even
@@ -3580,6 +3584,7 @@ async fn start_core_locked(
         // recorded state here, once the state lock is released.
         refresh_tray_icon_after_start(app).await;
         crate::tray::rebuild_tray_menu_from_state_if_lightweight(app);
+        Ok(())
     }
 
     /// Remember which binary the root core we are tracking actually runs.
@@ -3625,7 +3630,7 @@ async fn start_core_locked(
 
     /// Reap the tracked child (if any) without holding the state lock across the
     /// blocking wait. Used on the TUN start path once the privileged script has
-    /// terminated every mihomo process, including the tracked child.
+    /// terminated the verified child.
     #[cfg(target_os = "macos")]
     async fn reap_tracked_child(app: &AppHandle) {
         let tracked = {
@@ -3664,7 +3669,7 @@ async fn start_core_locked(
         if let Some(child) = tracked {
             // `terminate_child_process` sends SIGTERM, sleeps up to 500ms and
             // then blocks in `child.wait()`. The privileged script does not
-            // always reach its kill step — the PID scan runs before the
+            // always reach its kill step — the identity check runs before the
             // authorization dialog, and `ScriptRanStartTimeout` can fire
             // before that — so this path is reached with the child still alive,
             // and blocking an async worker for up to half a second would stall
@@ -3696,8 +3701,7 @@ async fn start_core_locked(
             return Err(CORE_STOPPED_BEFORE_START.to_owned());
         }
         let previous_root_mode = super::tun_manager::is_tun_mode();
-        let previous_root_pids =
-            super::tun_manager::get_managed_root_pids_async(exe_path.clone()).await;
+        let previous_root = super::tun_manager::managed_root(&exe_path).await?;
         if user_stopped() {
             return Err(CORE_STOPPED_BEFORE_START.to_owned());
         }
@@ -3748,38 +3752,27 @@ async fn start_core_locked(
                 // The script ran and the root core writes to the TUN log, so that is the
                 // log of this failed start.
                 remember_failed_log(&state, Some(std::path::Path::new(&get_tun_log_path())));
-                // Scope the liveness check to this app's managed core, and only
-                // to the executable-confirmed set: an unverified legacy
-                // candidate may be a foreign root core (another install), and
-                // adopting it as the app's TUN core would be wrong.
-                // Prefer the recorded root-core executable (survives binary
-                // replacement/removal), falling back to the current managed path.
-                let managed_exe = managed_core_exe_path(&app);
-                let has_root = tokio::task::spawn_blocking(move || {
-                    super::tun_manager::has_confirmed_root_mihomo(managed_exe.as_deref())
-                })
-                .await
-                .unwrap_or(false);
-                let mut surviving_core_verified = false;
+                // The helper may have launched a new core. Do not restore
+                // the previous file or attempt non-TUN recovery if the
+                // receipt is inaccessible or changes during authentication.
+                let observed = super::tun_manager::managed_root(&exe_path)
+                    .await
+                    .inspect_err(|_err| run_config_guard.disarm())?;
+                let has_root = observed.is_some();
                 if has_root
                     && config_port > 0
+                    && !resolved_secret.is_empty()
                     && authenticated_health_check(config_port, &resolved_secret)
                         .await
                         .is_ok()
                 {
-                    surviving_core_verified = true;
-                }
-                if surviving_core_verified {
-                    // New credentials alone are insufficient: a delayed reload
-                    // may read the newly staged file in the old process.
-                    let current_root_pids =
-                        super::tun_manager::get_managed_root_pids_async(exe_path.clone()).await;
-                    let replacement_confirmed = (!previous_root_mode
-                        || !previous_root_pids.is_empty())
-                        && !current_root_pids.is_empty()
-                        && current_root_pids
-                            .iter()
-                            .all(|pid| !previous_root_pids.contains(pid));
+                    if super::tun_manager::managed_root(&exe_path).await.as_ref() != Ok(&observed) {
+                        run_config_guard.disarm();
+                        return Err("Privileged kernel changed during authentication".to_owned());
+                    }
+                    // A delayed reload may read new credentials in the old process.
+                    let replacement_confirmed = (!previous_root_mode || previous_root.is_some())
+                        && observed != previous_root;
                     if !replacement_confirmed {
                         // The authenticated process may still serve the prior
                         // profile. Keep its identity and refuse a start-success
@@ -3882,7 +3875,7 @@ async fn start_core_locked(
                         proxy_port,
                         speed_test_listener,
                     )
-                    .await;
+                    .await?;
                     emit_warn!(
                         Core,
                         CORE_START_FAILED,
@@ -3896,8 +3889,8 @@ async fn start_core_locked(
             }
         };
 
-        // The privileged script has now terminated every mihomo process,
-        // including any tracked unprivileged child. Reap it so its resources
+        // The privileged script has now terminated the tracked child.
+        // Reap it so its resources
         // are released and `CoreState` no longer references a dead process.
         reap_tracked_child(&app).await;
         // The script replaced the previous core, so its live TUN
@@ -3936,7 +3929,7 @@ async fn start_core_locked(
                         proxy_port,
                         speed_test_listener,
                     )
-                    .await;
+                    .await?;
                 }
                 if let Ok(Err(err)) = kill_res {
                     emit_warn!(
@@ -4436,13 +4429,7 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
                     err = Some(format!("Failed to kill root mihomo process on stop: {e}"));
                 }
             }
-            // The kill itself still covers unverified legacy candidates (the
-            // privileged script verifies their working directory as root), but
-            // the *decisions* below use the executable-confirmed set only: a
-            // foreign root core that matches the legacy argv pattern cannot be
-            // told apart without privileges, and it must not keep the app's own
-            // cleanup state alive or turn a stop into an error.
-            if !super::tun_manager::has_confirmed_root_mihomo(managed_exe.as_deref()) {
+            if !super::tun_manager::has_managed_root_mihomo(managed_exe.as_deref()) {
                 super::tun_manager::set_tun_mode(false);
             }
         }
@@ -4452,7 +4439,7 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
     #[cfg(target_os = "macos")]
     let still_running_root = super::tun_manager::is_tun_mode() && {
         let managed_exe = managed_core_exe_path(app);
-        super::tun_manager::has_confirmed_root_mihomo(managed_exe.as_deref())
+        super::tun_manager::has_managed_root_mihomo(managed_exe.as_deref())
     };
     #[cfg(not(target_os = "macos"))]
     let still_running_root = false;

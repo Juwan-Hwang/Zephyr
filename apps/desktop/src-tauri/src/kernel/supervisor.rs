@@ -13,6 +13,8 @@ use zephyr_kernel::{ExitClass, Kernel, KernelKind};
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos_root;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod receipt;
 #[cfg(unix)]
 mod unix;
 #[cfg(target_os = "windows")]

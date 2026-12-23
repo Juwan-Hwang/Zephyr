@@ -57,6 +57,7 @@ mod tests {
             &root,
             "/Library/Logs/Zephyr/test.log",
             501,
+            Path::new("/Applications/Zephyr.app/Contents/MacOS/Zephyr"),
         )?;
         commands.push_str(&script);
         insta::assert_snapshot!(commands);

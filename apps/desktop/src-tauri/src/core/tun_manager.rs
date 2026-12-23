@@ -1,3 +1,7 @@
+#[cfg(target_os = "macos")]
+use crate::kernel::supervisor::macos_root;
+#[cfg(any(test, target_os = "macos"))]
+use crate::kernel::supervisor::{receipt, OwnedPid};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::{AppHandle, Manager as _};
@@ -377,16 +381,14 @@ impl From<String> for RootStartError {
     }
 }
 
-/// PIDs of root-owned processes running *this app's* managed core.
-///
-/// Readiness decisions during a root restart must be scoped to app-owned
-/// processes: an unrelated root mihomo service that happens to (re)start or
-/// hold the controller port must not make the app's core look started.
+/// Absence and observation failure have different recovery semantics. Never
+/// restore an old config over an inaccessible, possibly live replacement.
 #[cfg(target_os = "macos")]
-pub(super) async fn get_managed_root_pids_async(core_path: std::path::PathBuf) -> Vec<i32> {
-    tokio::task::spawn_blocking(move || managed_root_mihomo_pids(Some(&core_path)))
+pub(super) async fn managed_root(core_path: &std::path::Path) -> Result<Option<OwnedPid>, String> {
+    let exe = core_path.to_owned();
+    tokio::task::spawn_blocking(move || macos_root::recorded(&exe))
         .await
-        .unwrap_or_default()
+        .map_err(|err| format!("Cannot inspect kernel launch record: {err}"))?
 }
 
 /// Write back the run config the still-running core was started with, after a
@@ -552,7 +554,6 @@ async fn restart_core_as_root_with_config(
     ensure_executable(&core_path)?;
 
     let launch_paths = zephyr_kernel::Kernel::default().paths(&core_path, &paths.core_dir);
-    let config_dir_str = paths.core_dir.to_string_lossy();
 
     // Update TUN config in run_config.yaml before starting
     let config_file = paths.core_dir.join("run_config.yaml");
@@ -582,6 +583,29 @@ async fn restart_core_as_root_with_config(
     let updated = update_tun_in_yaml(&content, enable_tun)
         .and_then(|toggled| set_secret_in_yaml(&toggled, &secret).map_err(|e| e.to_string()))?;
 
+    // Verify the previous launch before staging a replacement. An inaccessible
+    // identity must leave the old configuration and process untouched.
+    let uid = macos_root::uid();
+    let helper = std::env::current_exe().map_err(|error| error.to_string())?;
+    let previous = managed_root(&core_path).await?;
+    let tracked = {
+        let state = app.state::<super::CoreState>();
+        let core = crate::backend_event::lock_best_effort(&state.0);
+        core.process()
+            .map(|child| {
+                child
+                    .identity()
+                    .ok_or("Unverified running kernel".to_owned())
+            })
+            .transpose()?
+    };
+    let mut prefix = String::new();
+    for target in previous.into_iter().chain(tracked) {
+        prefix.push_str(&stop_command(target, &core_path, uid, &helper)?);
+    }
+    let log_path = get_tun_log_path();
+    let script = privileged_script(&prefix, &launch_paths, &log_path, uid, &helper)?;
+
     let staging_path = config_file.clone();
     let staging_content = updated.clone();
     let staging_candidate = staged_candidate.as_ref().map(std::sync::Arc::clone);
@@ -598,80 +622,8 @@ async fn restart_core_as_root_with_config(
     .map_err(|error| format!("TUN staging task failed: {error}"))?
     .map_err(|error| format!("Failed to write config: {error}"))?;
 
-    // Build the command: kill all mihomo (including root), wait, then start new
-    // All in one osascript with administrator privileges
-    let log_path = get_tun_log_path();
-
-    // Security: Unlink if log_path is a pre-existing symlink to prevent privilege escalation via root redirection.
-    if let Ok(meta) = tokio::fs::symlink_metadata(&log_path).await {
-        if meta.file_type().is_symlink() {
-            let _ = tokio::fs::remove_file(&log_path).await;
-        }
-    }
-
-    // CRITICAL: Escape paths in two phases — shell first, then AppleScript
-    // 1. Shell-escape: replace ' with '\'' for single-quote context (end quote, escaped quote, start quote)
-    // 2. AppleScript-escape: replace \ with \\ and " with \" to prevent breaking the outer "do shell script" literal
-    let escaped_config_dir = shell_escape_single(&config_dir_str);
-
-    // Launch the managed core by its ABSOLUTE path (not `./name` after `cd`):
-    // `ps comm` then reports the absolute executable path, so managed-process
-    // detection can match it exactly instead of relying on the legacy
-    // working-directory probe for root-owned processes.
-    let core_path_str = core_path.to_string_lossy();
-    let escaped_core_path = shell_escape_single(&core_path_str);
-    let uid = unsafe { libc::getuid() };
-    // Terminate only this app's managed core processes (root- and user-owned):
-    // an unrelated root mihomo service must never be killed by a TUN start.
-    // The scan runs `ps` twice (plus `lsof` per legacy candidate), so it goes
-    // through `spawn_blocking` like every other process probe here.
-    let core_path_for_scan = core_path.clone();
-    let (confirmed_pids, legacy_pids) = tokio::task::spawn_blocking(move || {
-        let confirmed = managed_mihomo_pids_scoped(&core_path_for_scan, false);
-        let confirmed_set: std::collections::HashSet<i32> = confirmed.iter().copied().collect();
-        let legacy = legacy_candidate_pids()
-            .into_iter()
-            .filter(|pid| !confirmed_set.contains(pid))
-            .collect::<Vec<_>>();
-        (confirmed, legacy)
-    })
-    .await
-    .unwrap_or_default();
-    // The PIDs were collected before the authorization dialog, so the script
-    // re-verifies each one before SIGKILL: confirmed PIDs must still show the
-    // managed executable; otherwise (for both loops) the legacy launch identity
-    // must still hold — the app's core directory as working directory (`lsof`
-    // works here because the script runs as root) plus argv[0] named
-    // `mihomo`/`zephyr-mihomo` and the managed `run_config.yaml` argument.
-    let (confirmed_cmd, legacy_cmd) = build_pid_kill_commands(
-        &confirmed_pids,
-        &legacy_pids,
-        &escaped_core_path,
-        &escaped_config_dir,
-    );
-    let mut kill_parts: Vec<String> = Vec::new();
-    if !confirmed_cmd.is_empty() {
-        // nosemgrep: rust-oscript-privilege-escalation — escaped paths + numeric PIDs
-        // nosemgrep: rust-oscript-command-pattern — escaped values prevent injection
-        kill_parts.push(confirmed_cmd);
-    }
-    if !legacy_cmd.is_empty() {
-        // nosemgrep: rust-oscript-privilege-escalation — escaped paths + numeric PIDs
-        // nosemgrep: rust-osascript-command-pattern — escaped values prevent injection
-        kill_parts.push(legacy_cmd);
-    }
-    let kill_prefix = kill_parts.join(" ");
-    let script = privileged_script(&kill_prefix, &launch_paths, &log_path, uid)?;
-
-    // Spawn osascript without waiting for it to complete
-    // The & at the end of the shell command makes mihomo run in background
-    // but osascript might still wait, so we use spawn() instead of output()
-    // Snapshot managed root PIDs before the script so only processes this app
-    // starts count as "new" (an unrelated root mihomo service must not make the
-    // app's core look started).
-    let initial_root_pids: Vec<i32> = get_managed_root_pids_async(core_path.clone()).await;
     let spawned = spawn_recorded_root_script(
-        std::process::Command::new("osascript")
+        std::process::Command::new("/usr/bin/osascript")
             .arg("-e")
             .arg(&script)
             .stdin(std::process::Stdio::null())
@@ -762,15 +714,6 @@ async fn restart_core_as_root_with_config(
                         ));
                     }
                     script_finished = true;
-                    // This run re-verified every legacy candidate as root, just
-                    // like the standalone kill does. Recording them matters
-                    // because this script is not only a kill: a foreign root
-                    // core skipped here would otherwise be handed to the kill
-                    // script again by any later verified kill — this function's
-                    // own failure paths, `disable_tun_cmd`, `stop_core` — and
-                    // put a second administrator dialog in front of the user for
-                    // a process that would be skipped again anyway.
-                    remember_privileged_legacy_checked(&legacy_pids);
                 }
                 Ok(None) => {
                     // Password dialog is still showing or script is still executing,
@@ -794,10 +737,13 @@ async fn restart_core_as_root_with_config(
         } else {
             true
         };
-        let current_root_pids = get_managed_root_pids_async(core_path.clone()).await;
-        let new_root_running = current_root_pids
-            .iter()
-            .any(|pid| !initial_root_pids.contains(pid));
+        // Receipt publication precedes exec. While osascript is pending a
+        // transient image mismatch is neither readiness nor evidence of exit.
+        let Ok(current) = managed_root(&core_path).await else {
+            polls_after_script_finished = 0;
+            continue;
+        };
+        let new_root_running = current.is_some() && current != previous;
         let ready_now = new_root_running && is_ready;
         if ready_now {
             started = true;
@@ -824,10 +770,6 @@ async fn restart_core_as_root_with_config(
     }
 
     if started {
-        // The new core only launches after the kill prefix, so the prefix has
-        // already re-verified every legacy candidate as root even when the core
-        // answered before `osascript` exited.
-        remember_privileged_legacy_checked(&legacy_pids);
         if script_finished {
             drop(pending_script);
         } else {
@@ -858,10 +800,10 @@ async fn restart_core_as_root_with_config(
 
         // Brief grace wait to check if root core appeared just as timeout hit
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let current_root_pids = get_managed_root_pids_async(core_path.clone()).await;
-        let new_root_present = current_root_pids
-            .iter()
-            .any(|pid| !initial_root_pids.contains(pid));
+        let current = managed_root(&core_path)
+            .await
+            .map_err(RootStartError::ScriptRanStartTimeout)?;
+        let new_root_present = current.is_some() && current != previous;
 
         if new_root_present {
             // New root mihomo started right at the deadline; proceed to verify port
@@ -901,21 +843,12 @@ async fn restart_core_as_root_with_config(
             let mut script_actually_ran = false;
             for _ in 0..6 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                let late_root_pids = get_managed_root_pids_async(core_path.clone()).await;
-                if late_root_pids
-                    .iter()
-                    .any(|pid| !initial_root_pids.contains(pid))
+                if managed_root(&core_path)
+                    .await
+                    .map_err(RootStartError::ScriptRanStartTimeout)?
+                    != previous
                 {
-                    script_actually_ran = true;
-                    break;
-                }
-                if initial_root_pids
-                    .iter()
-                    .any(|pid| !late_root_pids.contains(pid))
-                {
-                    // The old root core is gone, so the script's kill ran. The
-                    // fresh core may have crashed right after; either way the
-                    // previous run config must not be restored.
+                    // A new PID or a departed predecessor proves a transition.
                     script_actually_ran = true;
                     break;
                 }
@@ -949,32 +882,32 @@ async fn restart_core_as_root_with_config(
         }
     }
 
-    // Wait for port to be bound (or verify root daemon liveness if controller is disabled)
+    // Bind the final readiness check to the same new process on both sides
+    // of authentication. Never trust a replacement that arrived mid-probe.
     let mut bound = false;
-    if api_port == 0 {
+    for _ in 0..10 {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        bound = get_managed_root_pids_async(core_path.clone())
+        let before = managed_root(&core_path)
             .await
-            .iter()
-            .any(|pid| !initial_root_pids.contains(pid));
-    } else {
-        // Authenticated for the same reason as the start poll above: a bare
-        // connect is satisfied by any listener on `api_port`.
-        for _ in 0..10 {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            if super::core_process::authenticated_health_check_once(
+            .map_err(RootStartError::ScriptRanPortBindTimeout)?;
+        if before.is_none() || before == previous {
+            break;
+        }
+        if api_port == 0
+            || super::core_process::authenticated_health_check_once(
                 api_port,
                 &secret,
                 std::time::Duration::from_millis(500),
             )
             .await
-            {
-                bound = true;
-                break;
-            }
+        {
+            bound = before
+                == managed_root(&core_path)
+                    .await
+                    .map_err(RootStartError::ScriptRanPortBindTimeout)?;
+            break;
         }
     }
-
     if !bound {
         let core_path_for_kill = core_path.clone();
         let kill_res = tokio::task::spawn_blocking(move || {
@@ -1176,99 +1109,99 @@ mod tests {
         }
     }
 
-    /// Shared expectations for both kill loops: the working directory may only
-    /// authorise a SIGKILL together with the legacy launch identity (argv[0]
-    /// named `mihomo`/`zephyr-mihomo` plus the managed `run_config.yaml`
-    /// argument), and every shell-visible quote must be escaped for `AppleScript`.
-    fn assert_rechecks_legacy_identity(snippet: &str) {
-        assert!(snippet.contains("if [ \\\"$cwd\\\" = '/Applications/Zephyr.app/Contents/MacOS/core' ] && [ \\\"$cfg\\\" = 1 ] && [ \\\"$named\\\" = 1 ]; then ok=1; fi;"));
-        assert!(snippet.contains("exe=${args%% *}; base=${exe##*/};"));
-        assert!(snippet.contains(
-            "case \\\"$args\\\" in *run_config.yaml|*'run_config.yaml '*) cfg=1;; esac;"
-        ));
-        assert!(snippet.contains(
-            "if [ \\\"$base\\\" = 'mihomo' ] || [ \\\"$base\\\" = 'zephyr-mihomo' ]; then named=1; fi;"
-        ));
-        // `-ww` keeps a long absolute argv[0] (and therefore the managed config
-        // argument) from being truncated away.
-        assert!(snippet.contains("args=$(ps -ww -p $p -o args= 2>/dev/null)"));
-        for var in ["$cwd", "$cfg", "$named", "$base", "$args", "$ok"] {
-            assert!(
-                snippet.contains(&format!("\\\"{var}\\\"")),
-                "unescaped {var} inside the AppleScript literal: {snippet}"
-            );
-        }
-    }
-
     #[test]
-    fn test_pid_kill_commands_escape_applescript_quotes() {
-        // Both snippets are embedded into `do shell script "..."`, so the shell
-        // command-substitution quotes must be escaped for `AppleScript`.
-        let (confirmed, legacy) = build_pid_kill_commands(
-            &[1234, 5678],
-            &[9012],
-            "/Applications/Zephyr.app/Contents/MacOS/zephyr-mihomo",
-            "/Applications/Zephyr.app/Contents/MacOS/core",
-        );
-
-        assert!(confirmed.contains("for p in 1234 5678"));
-        assert!(legacy.contains("for p in 9012"));
-        assert!(legacy.contains("$(lsof -a -p $p -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"));
-        assert!(legacy.contains("sed -n 's/^n//p'"));
-
-        // The confirmed loop must accept every PID discovery confirmed: the
-        // executable path (`comm`) directly, or the app's core directory as the
-        // working directory (a relative `./mihomo` launch). A working directory
-        // alone is never enough — see `assert_rechecks_legacy_identity`, which
-        // pins the guard on both loops. Without the `comm` branch a relative
-        // launch would be skipped and the verified wait would time out; with a
-        // bare `cwd` branch a recycled PID in the core directory would be killed.
-        assert!(confirmed.contains("comm=$(ps -ww -p $p -o comm= 2>/dev/null)"));
-        assert!(confirmed.contains("if [ \\\"$comm\\\" = '/Applications/Zephyr.app/Contents/MacOS/zephyr-mihomo' ] || [ \\\"$exe\\\" = '/Applications/Zephyr.app/Contents/MacOS/zephyr-mihomo' ]; then ok=1; fi;"));
-        // Only the confirmed loop may kill on `argv[0]` alone, too.
-        assert!(!legacy.contains("\\\"$exe\\\" ="));
-        // Only the confirmed loop may kill on the executable path.
-        assert!(!legacy.contains("\\\"$comm\\\" ="));
-        assert_rechecks_legacy_identity(&confirmed);
-        assert_rechecks_legacy_identity(&legacy);
-
-        // A successful kill marks the run so the caller can skip the TUN route
-        // teardown when nothing was actually terminated (a foreign candidate
-        // that the working-directory check skipped).
-        assert!(confirmed.contains("kill -9 $p 2>/dev/null && killed=1"));
-        assert!(legacy.contains("kill -9 $p 2>/dev/null && killed=1"));
-
-        // Empty lists produce empty commands (so the script stays valid).
-        let (none_conf, none_leg) = build_pid_kill_commands(&[], &[], "/opt/core", "/opt/core");
-        assert!(none_conf.is_empty());
-        assert!(none_leg.is_empty());
-    }
-
-    #[test]
-    fn test_managed_root_kill_script_escapes_applescript_quotes() {
-        let exe = std::path::Path::new("/Applications/Zephyr.app/Contents/MacOS/zephyr-mihomo");
-
-        // Both loops present: the full script must contain no unescaped `"`
-        // inside the AppleScript literal.
-        let script = build_managed_root_kill_script(exe, &[1234], &[5678])
-            .expect("script expected for non-empty PID lists");
+    fn privileged_signals_require_cwd_image_and_native_birth_time() {
+        let exe = std::path::Path::new("/managed's dir/zephyr-mihomo");
+        let helper =
+            std::path::Path::new("/Applications/User's \"Zephyr\".app/Contents/MacOS/Zephyr");
+        let command = stop_command(
+            OwnedPid {
+                pid: 42,
+                started_at: 123456789,
+            },
+            exe,
+            501,
+            helper,
+        )
+        .unwrap();
+        let script = format!("do shell script \"{command}\" with administrator privileges");
         assert_applescript_quotes_escaped(&script);
-        // The routes are only removed when a loop actually killed something.
-        assert!(script.starts_with("do shell script \"killed=0; "));
-        assert!(script.contains("if [ \\\"$killed\\\" = 1 ]; then route delete 0.0.0.0/1"));
-        assert!(script.contains("route delete 128.0.0.0/1"));
+        let before = command.split_once("kill -9 42").unwrap().0;
+        assert!(before.contains("/usr/sbin/lsof -a -p 42 -d cwd"));
+        assert!(before.contains("/bin/ps -ww -p 42 -o comm="));
+        assert!(before.contains("--kernel-process-time 42"));
+        assert!(before.ends_with("= '123456789' ] && "));
+        assert!(before.contains("/usr/bin/sudo -n -u '#501' -- "));
+        assert!(stop_command(
+            OwnedPid {
+                pid: 1,
+                started_at: 123
+            },
+            exe,
+            501,
+            helper
+        )
+        .is_err());
+        assert!(stop_command(
+            OwnedPid {
+                pid: 42,
+                started_at: 0
+            },
+            exe,
+            501,
+            helper
+        )
+        .is_err());
+        assert!(record_and_exec(0, helper).is_err());
+        let wrapper = record_and_exec(501, helper).unwrap();
+        assert_applescript_quotes_escaped(&format!(
+            "do shell script \"{wrapper}\" with administrator privileges"
+        ));
+        assert!(wrapper.contains("/private/var/run/zephyr-501.kernel"));
+        assert!(wrapper.contains("/bin/mv -f"));
+        assert!(wrapper.contains("exec "));
+    }
 
-        // Confirmed-only and legacy-only variants must also stay escaped.
-        let confirmed_only = build_managed_root_kill_script(exe, &[1234], &[])
-            .expect("script expected for confirmed PIDs");
-        assert_applescript_quotes_escaped(&confirmed_only);
-
-        let legacy_only = build_managed_root_kill_script(exe, &[], &[5678])
-            .expect("script expected for legacy candidates");
-        assert_applescript_quotes_escaped(&legacy_only);
-
-        // Nothing to kill: no script at all.
-        assert!(build_managed_root_kill_script(exe, &[], &[]).is_none());
+    #[cfg(unix)]
+    #[test]
+    fn privileged_wrapper_preserves_pid_and_arguments_or_fails_before_exec() {
+        // Exercise the actual shell quoting with a stand-in for the timestamp
+        // probe. No elevated command, administrator prompt or kernel is run.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("launch record");
+        let receipt_file = shell_escape_single(path.to_str().unwrap());
+        let wrapper = record_and_exec(501, std::path::Path::new("/dir's name/Zephyr"))
+            .unwrap()
+            .replace(&receipt::receipt_path(501), &receipt_file)
+            .replace(
+                r#"/usr/bin/sudo -n -u \"$2\" -- \"$3\" --kernel-process-time $$"#,
+                r#"printf %s \"$TEST_BIRTH\""#,
+            )
+            .replace("\\\\", "\\")
+            .replace("\\\"", "\"");
+        assert!(!wrapper.contains("/usr/bin/sudo"));
+        let run = |token: &str| {
+            std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!(r#"{wrapper} /bin/sh -c 'echo $$ "$1"' test 'literal $1'"#),
+                ])
+                .env("TEST_BIRTH", token)
+                .output()
+                .unwrap()
+        };
+        for bad in ["", "0", "123 456", "1;false"] {
+            assert!(!run(bad).status.success());
+            assert!(!path.exists());
+        }
+        let output = run("123456789");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let record = receipt::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(record.started_at, 123456789);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{} literal $1\n", record.pid)
+        );
     }
 
     #[test]
@@ -1435,257 +1368,22 @@ mod tests {
     }
 }
 
-/// PIDs of processes running this app's managed core.
-///
-/// A process counts as managed when either:
-/// - its executable is exactly the app's configured managed core, or
-/// - it is a legacy launch (`mihomo` or `zephyr-mihomo` with `-d .` and a
-///   `run_config.yaml` argument) whose working directory is the app's core
-///   directory (verified with `lsof`).
-///
-/// When `root_only` is set, only root-owned processes match. Unrelated mihomo
-/// services — regardless of name or arguments — never match.
-#[cfg(target_os = "macos")]
-fn managed_mihomo_pids_scoped(managed_exe_path: &std::path::Path, root_only: bool) -> Vec<i32> {
-    let core_dir = managed_exe_path
-        .parent()
-        .unwrap_or(managed_exe_path)
-        .to_path_buf();
-    let user_matches = |user: &str| !root_only || user == "root";
-    let mut pids: Vec<i32> = Vec::new();
-
-    // 1. Exact executable path match. `-ww`: BSD `ps` caps output at 79
-    // columns when stdout is not a terminal, and a truncated `comm` path never
-    // equals the managed path.
-    if let Ok(output) = std::process::Command::new("ps")
-        .args(["-ww", "-axo", "pid,user,comm"])
-        .output()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        pids.extend(text.lines().filter_map(|line| {
-            let trimmed = line.trim_start();
-            let (pid_str, rest) = trimmed.split_once(char::is_whitespace)?;
-            let (user, comm) = rest.trim_start().split_once(char::is_whitespace)?;
-            let comm = comm.trim();
-            if !user_matches(user) || std::path::Path::new(comm) != managed_exe_path {
-                return None;
-            }
-            pid_str.trim().parse::<i32>().ok()
-        }));
-    }
-
-    // 2. Exact executable path match via the command line (covers relative
-    // launches such as `./zephyr-mihomo`, whose `comm` may not equal the
-    // absolute path), followed by the legacy core-directory launch pattern.
-    // `-ww` keeps `ps` from truncating a long command line: without it the
-    // `run_config.yaml` argument can be cut off and the legacy pattern below
-    // stops matching, so a running managed core would not be found at all.
-    if let Ok(output) = std::process::Command::new("ps")
-        .args(["-ww", "-axo", "pid,user,args"])
-        .output()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        pids.extend(text.lines().filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let pid_str = fields.next()?;
-            let user = fields.next()?;
-            if !user_matches(user) {
-                return None;
-            }
-            let exe = fields.next()?;
-            let pid = pid_str.trim().parse::<i32>().ok()?;
-            if std::path::Path::new(exe) == managed_exe_path {
-                return Some(pid);
-            }
-            // Legacy launch: `mihomo` or `zephyr-mihomo` with `-d .` and a
-            // `run_config.yaml` argument, started from the app's core directory
-            // (working directory verified with `lsof`).
-            let basename = std::path::Path::new(exe)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(exe);
-            if basename != "mihomo" && basename != "zephyr-mihomo" {
-                return None;
-            }
-            let args: Vec<&str> = fields.collect();
-            let uses_core_dir = args
-                .iter()
-                .position(|a| *a == "-d")
-                .is_some_and(|i| args.get(i + 1) == Some(&"."));
-            let uses_managed_config = args.iter().any(|a| a.ends_with("run_config.yaml"));
-            if uses_core_dir && uses_managed_config && process_cwd_is(pid, &core_dir) {
-                Some(pid)
-            } else {
-                None
-            }
-        }));
-    }
-
-    pids.sort_unstable();
-    pids.dedup();
-    pids
-}
-
-/// PIDs of root-owned processes running this app's managed core, confirmed
-/// without privileges:
-/// - the configured managed executable (matched by full path or `ps args`), or
-/// - a legacy launch (`mihomo` or `zephyr-mihomo` with `-d .` and a
-///   `run_config.yaml` argument) whose working directory is the app's core
-///   directory (verified with `lsof` when permissions allow).
-#[cfg(target_os = "macos")]
-fn managed_root_mihomo_pids(managed_exe_path: Option<&std::path::Path>) -> Vec<i32> {
-    match managed_exe_path {
-        Some(path) => managed_mihomo_pids_scoped(path, true),
-        None => Vec::new(),
-    }
-}
-
-/// PIDs of root-owned processes that LOOK like this app's managed core but
-/// could not be confirmed without privileges: a legacy launch (`mihomo` or
-/// `zephyr-mihomo` with `-d .` and a `run_config.yaml` argument) whose working
-/// directory could not be verified because an unprivileged `lsof` cannot read
-/// a root process's cwd on macOS.
-///
-/// These are candidates only: the privileged kill script re-verifies each
-/// one's working directory (as root) before terminating it.
-///
-/// `-ww` keeps `ps` from truncating the command line, so a long `argv` still
-/// exposes its trailing `run_config.yaml` argument; without it the pattern
-/// below silently stops matching managed cores launched with long arguments.
-///
-/// Takes no executable path, and that is deliberate rather than an oversight:
-/// the filter is already path-independent — `ps comm` reports a bare `mihomo`
-/// for an old launch, so there is nothing to match a path against — and a
-/// caller with no path at hand is exactly the case where this scan is the only
-/// evidence that a root core exists. An earlier version took the path and
-/// ignored it, which read as though a `None` path meant "no candidates".
-#[cfg(target_os = "macos")]
-fn legacy_candidate_pids() -> Vec<i32> {
-    let mut pids: Vec<i32> = Vec::new();
-    if let Ok(output) = std::process::Command::new("ps")
-        .args(["-ww", "-axo", "pid,user,args"])
-        .output()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        pids.extend(text.lines().filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let pid_str = fields.next()?;
-            let user = fields.next()?;
-            if user != "root" {
-                return None;
-            }
-            let exe = fields.next()?;
-            let basename = std::path::Path::new(exe)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(exe);
-            if basename != "mihomo" && basename != "zephyr-mihomo" {
-                return None;
-            }
-            let args: Vec<&str> = fields.collect();
-            let uses_core_dir = args
-                .iter()
-                .position(|a| *a == "-d")
-                .is_some_and(|i| args.get(i + 1) == Some(&"."));
-            let uses_managed_config = args.iter().any(|a| a.ends_with("run_config.yaml"));
-            if uses_core_dir && uses_managed_config {
-                pid_str.trim().parse::<i32>().ok()
-            } else {
-                None
-            }
-        }));
-    }
-    pids.sort_unstable();
-    pids.dedup();
-    // Drop candidates a previous privileged run in this process already
-    // re-verified as foreign, so they stop re-triggering the administrator
-    // dialog on every start. See PRIVILEGED_LEGACY_CHECKED.
-    if let Ok(already_checked) = PRIVILEGED_LEGACY_CHECKED.lock() {
-        pids.retain(|pid| !already_checked.contains(pid));
-    }
-    pids
-}
-
-/// Legacy candidate PIDs that a privileged run has already re-verified in this
-/// process.
-///
-/// The privileged script re-checks each candidate's working directory as root
-/// and deliberately skips one that turns out to belong to a foreign core, but
-/// the app only observes the script's exit status — never which PIDs it skipped.
-/// Without this record the same foreign PID re-triggers the administrator dialog
-/// on *every* core start (profile switch, resume restart, forced restart) and the
-/// user can never get past it.
-///
-/// Entries are added only when the script actually ran, so a cancelled prompt can
-/// ask again, and they are safe to keep for the lifetime of the process: a PID
-/// re-verified as foreign cannot become the app's own core later unless the OS
-/// recycles it. The filter only decides *when* the optional cleanup is offered;
-/// the script still re-verifies every PID it is actually given.
-#[cfg(target_os = "macos")]
-static PRIVILEGED_LEGACY_CHECKED: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<i32>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-
-/// Record that a privileged run has re-verified these legacy candidates as root.
-///
-/// Must only be called once the script has actually run: a cancelled
-/// authorization has verified nothing, and the user should be asked again.
-#[cfg(target_os = "macos")]
-fn remember_privileged_legacy_checked(candidates: &[i32]) {
-    if let Ok(mut already_checked) = PRIVILEGED_LEGACY_CHECKED.lock() {
-        already_checked.extend(candidates.iter().copied());
-    }
-}
-
-/// Check if there is a root-owned mihomo process running our managed core executable
-/// (confirmed, or a legacy candidate awaiting privileged verification).
+/// Inability to inspect the receipt must block a destructive operation. Only
+/// affirmative evidence may be used for readiness or adoption.
 #[cfg(target_os = "macos")]
 pub(crate) fn has_managed_root_mihomo(managed_exe_path: Option<&std::path::Path>) -> bool {
-    let Some(path) = managed_exe_path else {
-        return false;
-    };
-    !managed_root_mihomo_pids(Some(path)).is_empty() || !legacy_candidate_pids().is_empty()
+    managed_exe_path.is_some_and(|exe| !matches!(macos_root::recorded(exe), Ok(None)))
 }
 
-/// Whether a root-owned process running *this app's* managed core executable is
-/// confirmed alive without privileges.
-///
-/// Unlike [`has_managed_root_mihomo`], legacy candidates are excluded: an
-/// unprivileged scan cannot read a root process's working directory, so a
-/// candidate may belong to a different install (e.g. another macOS user
-/// running its own root core with `-d .` and `run_config.yaml`). The privileged
-/// kill script skips such a foreign process, so letting a candidate block a
-/// decision would make an unrelated service block startup, TUN disable and
-/// stop — exactly what the managed-scope cleanup exists to prevent. Use
-/// [`has_managed_root_mihomo`] only where an unverified candidate is worth a
-/// (harmless) privileged cleanup attempt.
 #[cfg(target_os = "macos")]
 pub(crate) fn has_confirmed_root_mihomo(managed_exe_path: Option<&std::path::Path>) -> bool {
-    let Some(path) = managed_exe_path else {
-        return false;
-    };
-    !managed_root_mihomo_pids(Some(path)).is_empty()
+    managed_exe_path.is_some_and(|exe| matches!(macos_root::recorded(exe), Ok(Some(_))))
 }
 
 #[cfg(not(target_os = "macos"))]
 #[allow(dead_code)]
 pub(crate) const fn has_confirmed_root_mihomo(_managed_exe_path: Option<&std::path::Path>) -> bool {
     false
-}
-
-/// Whether the process with `pid` has `expected_dir` as its working directory.
-#[cfg(target_os = "macos")]
-fn process_cwd_is(pid: i32, expected_dir: &std::path::Path) -> bool {
-    let Ok(output) = std::process::Command::new("lsof")
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
-        .output()
-    else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.lines()
-        .filter_map(|line| line.strip_prefix('n'))
-        .any(|path| std::path::Path::new(path) == expected_dir)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1698,7 +1396,7 @@ pub(crate) const fn has_managed_root_mihomo(_managed_exe_path: Option<&std::path
 /// administrator authorization.
 #[cfg(target_os = "macos")]
 fn run_privileged_shell_script(script: &str) -> Result<(), String> {
-    let mut child = std::process::Command::new("osascript")
+    let mut child = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1756,7 +1454,9 @@ pub(crate) fn privileged_script(
     paths: &zephyr_kernel::KernelPaths,
     log_path: &str,
     uid: u32,
+    helper: &std::path::Path,
 ) -> Result<String, String> {
+    let wrapper = record_and_exec(uid, helper)?;
     let spec = zephyr_kernel::Kernel::default()
         .launch(paths, zephyr_kernel::LaunchMode::Privileged, &[])
         .map_err(|error| error.to_string())?;
@@ -1787,170 +1487,74 @@ pub(crate) fn privileged_script(
     let script = format!(
         // nosemgrep: rust-osascript-privilege-escalation — paths are shell-escaped via replace("'", "'\\''")
         // nosemgrep: rust-osascript-command-pattern — escaped values prevent injection
-        r#"do shell script "{kill_prefix}sleep 0.3; [ -L '/Library/Logs/Zephyr' ] && rm -f '/Library/Logs/Zephyr'; mkdir -p -m 0755 '/Library/Logs/Zephyr'; chown root:wheel '/Library/Logs/Zephyr' 2>/dev/null; chmod 0755 '/Library/Logs/Zephyr'; rm -f '{escaped_log_path}'; : > '{escaped_log_path}'; chown {uid} '{escaped_log_path}'; chmod 600 '{escaped_log_path}'; cd '{escaped_config_dir}' && '{escaped_core_path}' {arguments} >> '{escaped_log_path}' 2>&1 &" with administrator privileges"#,
+        r#"do shell script "{kill_prefix}sleep 0.3; [ -L '/Library/Logs/Zephyr' ] && rm -f '/Library/Logs/Zephyr'; mkdir -p -m 0755 '/Library/Logs/Zephyr'; chown root:wheel '/Library/Logs/Zephyr' 2>/dev/null; chmod 0755 '/Library/Logs/Zephyr'; rm -f '{escaped_log_path}'; : > '{escaped_log_path}'; chown {uid} '{escaped_log_path}'; chmod 600 '{escaped_log_path}'; cd '{escaped_config_dir}' && {wrapper} '{escaped_core_path}' {arguments} >> '{escaped_log_path}' 2>&1 &" with administrator privileges"#,
     );
 
     Ok(script)
 }
 
-/// Build the shell snippets that re-verify each managed PID inside the
-/// privileged script before sending SIGKILL.
-///
-/// The PID list is collected before the authorization dialog, so each entry is
-/// re-checked immediately before the kill. Two properties have to hold at once:
-///
-/// * **No false negatives.** The accepted criteria must cover every way
-///   [`managed_mihomo_pids_scoped`] confirmed the PID — the executable path in
-///   `comm` or `argv[0]`, or (for a relative `./mihomo` launch) the app's core directory as
-///   the working directory — otherwise [`kill_managed_root_mihomo_as_root_verified`]
-///   keeps waiting for a process the script deliberately skipped and every
-///   caller (TUN start/stop, core update) fails with a timeout.
-/// * **No false positives.** A working directory alone must never authorize a
-///   kill: between collection and the kill the PID can be recycled, or the
-///   process can have exec'd something else while keeping that directory.
-///   So the working-directory path additionally re-verifies the legacy launch
-///   identity — `argv[0]`'s basename is `mihomo`/`zephyr-mihomo` and the managed
-///   `run_config.yaml` is still an argument — which is exactly what discovery
-///   required (`-d .` is left out: it adds nothing once the config file and the
-///   core directory are both confirmed, and rejecting it could skip our own
-///   core). Checking only `comm` would skip PIDs discovery matched another way.
-///
-/// `-ww` keeps `ps` from truncating a long absolute `argv[0]`, which would
-/// otherwise hide the managed config file.
-///
-/// A successful kill sets the shell variable `killed`, which the caller uses to
-/// decide whether the TUN routes may be torn down: a skipped (foreign) candidate
-/// must leave them alone.
-///
-/// The snippets are embedded into `do shell script "..."`, an `AppleScript`
-/// string literal delimited by double quotes, so every literal `"` inside them
-/// MUST be escaped as `\"` for `AppleScript` (written `\\\"` in Rust source);
-/// otherwise the `AppleScript` literal ends early and `osascript` fails. The
-/// returned strings are raw shell text (no `AppleScript` wrapper).
-///
-/// Pure string manipulation, so it is compiled (and unit-tested) on every
-/// platform; the privileged scripts themselves are macOS-only.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn build_pid_kill_commands(
-    confirmed: &[i32],
-    legacy: &[i32],
-    core_escaped: &str,
-    core_dir_escaped: &str,
-) -> (String, String) {
-    // Identity probe shared by both loops: re-read `comm`, the full `argv` and
-    // the working directory, then reduce them to the two legacy signals. The
-    // basename of `argv[0]` is taken with shell parameter expansion (`=`
-    // context), so it neither splits nor globs a hostile argument list.
-    let probe = concat!(
-        "comm=$(ps -ww -p $p -o comm= 2>/dev/null); ",
-        "args=$(ps -ww -p $p -o args= 2>/dev/null); ",
-        "cwd=$(lsof -a -p $p -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'); ",
-        "exe=${args%% *}; base=${exe##*/}; ",
-        "cfg=0; case \\\"$args\\\" in *run_config.yaml|*'run_config.yaml '*) cfg=1;; esac; ",
-        "named=0; ",
-        "if [ \\\"$base\\\" = 'mihomo' ] || [ \\\"$base\\\" = 'zephyr-mihomo' ]; then named=1; fi; ",
-    );
-    let join_pids = |pids: &[i32]| {
-        pids.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    // The working directory only authorises a kill together with the legacy
-    // launch identity: a recycled PID that merely happens to sit in the core
-    // directory must not be terminated.
-    let cwd_ok = format!(
-        "if [ \\\"$cwd\\\" = '{core_dir_escaped}' ] && [ \\\"$cfg\\\" = 1 ] && [ \\\"$named\\\" = 1 ]; then ok=1; fi; "
-    );
-    let kill_tail = "if [ \\\"$ok\\\" = 1 ]; then kill -9 $p 2>/dev/null && killed=1; fi; done;";
-
-    let confirmed_cmd = if confirmed.is_empty() {
-        String::new()
-    } else {
-        // Discovery confirms a PID by `comm` or by `argv[0]` equal to the
-        // managed path (a relative launch's `comm` can differ), so both count.
-        let comm_ok = format!(
-            "if [ \\\"$comm\\\" = '{core_escaped}' ] || [ \\\"$exe\\\" = '{core_escaped}' ]; then ok=1; fi; "
-        );
-        format!(
-            "for p in {}; do {} ok=0; {} {} {}",
-            join_pids(confirmed),
-            probe,
-            comm_ok,
-            cwd_ok,
-            kill_tail
-        )
-    };
-    let legacy_cmd = if legacy.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "for p in {}; do {} ok=0; {} {}",
-            join_pids(legacy),
-            probe,
-            cwd_ok,
-            kill_tail
-        )
-    };
-    (confirmed_cmd, legacy_cmd)
-}
-
-/// Compose the privileged script that terminates this app's managed root core.
-///
-/// The script re-verifies each PID immediately before SIGKILL (confirmed PIDs
-/// must still show the managed executable; otherwise the legacy launch identity
-/// must still hold — core directory as working directory plus argv[0] named
-/// `mihomo`/`zephyr-mihomo` and the managed `run_config.yaml` argument — `lsof`
-/// works here because the script runs as root), then removes the TUN routes.
-/// Returns `None` when there is nothing to kill.
-///
-/// The snippets are embedded into `do shell script "..."`, an `AppleScript` string
-/// literal delimited by double quotes, so every literal `"` inside them MUST be
-/// escaped as `\"` for `AppleScript`; otherwise the literal ends early and
-/// `osascript` fails with a syntax error. Covered by
-/// `test_managed_root_kill_script_escapes_applescript_quotes`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn build_managed_root_kill_script(
-    exe: &std::path::Path,
-    confirmed: &[i32],
-    candidates: &[i32],
-) -> Option<String> {
-    if confirmed.is_empty() && candidates.is_empty() {
-        return None;
+/// The elevated shell drops to the GUI user's uid before invoking the read-only
+/// timestamp probe. Its output is always data, never evaluated as a command.
+#[cfg(any(test, target_os = "macos"))]
+fn supervisor_path(uid: u32, helper: &std::path::Path) -> Result<String, String> {
+    if uid == 0 || !helper.to_str().is_some_and(|path| path.starts_with('/')) {
+        return Err("Missing unprivileged kernel supervisor".to_owned());
     }
-    let core_escaped = shell_escape_single(&exe.to_string_lossy());
-    let core_dir_escaped = shell_escape_single(&exe.parent().unwrap_or(exe).to_string_lossy());
-    let (confirmed_cmd, legacy_cmd) =
-        build_pid_kill_commands(confirmed, candidates, &core_escaped, &core_dir_escaped);
-    let mut parts: Vec<String> = Vec::new();
-    if !confirmed_cmd.is_empty() {
-        parts.push(confirmed_cmd);
-    }
-    if !legacy_cmd.is_empty() {
-        parts.push(legacy_cmd);
-    }
-    // Tear down the split-default routes only when a loop above actually
-    // terminated an app-owned core. A legacy candidate whose working directory
-    // is not the app's core directory (a foreign root core) is skipped, and
-    // removing its routes would break that unrelated service's TUN.
-    Some(format!(
-        r#"do shell script "killed=0; {body} sleep 0.3; if [ \"$killed\" = 1 ]; then route delete 0.0.0.0/1 2>/dev/null; route delete 128.0.0.0/1 2>/dev/null; fi; true" with administrator privileges"#,
-        body = parts.join(" ")
+    Ok(shell_escape_single(
+        helper.to_str().ok_or("Invalid supervisor path")?,
     ))
 }
 
-/// Kill only root-owned processes running this app's managed core (matched by
-/// PID), leaving unrelated root mihomo services untouched. Also cleans up TUN
-/// interface and routes. Returns `Ok(())` when no managed root process exists.
-///
-/// The PID list is collected before the authorization dialog, so the script
-/// re-verifies each PID immediately before sending SIGKILL:
-/// - confirmed PIDs must still show the managed executable in `ps comm` or
-///   as `argv[0]`;
-/// - otherwise the legacy launch identity must still hold: the app's core
-///   directory as working directory (verified with `lsof`, which runs with
-///   privileges here and can therefore read root processes) together with an
-///   `argv[0]` named `mihomo`/`zephyr-mihomo` and a `run_config.yaml` argument.
+/// Capture the native start time in a dedicated shell before exec. The kernel
+/// inherits that shell's PID and birth time. The root-owned record is replaced
+/// atomically and does not authorize a signal by itself.
+#[cfg(any(test, target_os = "macos"))]
+fn record_and_exec(uid: u32, helper: &std::path::Path) -> Result<String, String> {
+    let record = receipt::receipt_path(uid);
+    let binary = supervisor_path(uid, helper)?;
+    // The script is constant. Pass values as positional parameters across
+    // both the AppleScript and shell quoting boundaries.
+    let script = shell_escape_single(concat!(
+        "set -eu; record=$1; ",
+        "birth=$(/usr/bin/sudo -n -u \"$2\" -- \"$3\" --kernel-process-time $$); shift 3; ",
+        "case $birth in ''|0|*[!0-9]*) exit 1;; esac; ",
+        "tmp=$(/usr/bin/mktemp \"$record.XXXXXXXX\"); ",
+        "trap '/bin/rm -f \"$tmp\"' EXIT; ",
+        "printf '%s %s\\n' $$ \"$birth\" > \"$tmp\"; ",
+        "/bin/chmod 0644 \"$tmp\"; /bin/mv -f \"$tmp\" \"$record\"; ",
+        "exec \"$@\"",
+    ));
+    Ok(format!(
+        "/bin/sh -c '{script}' zephyr-launch '{record}' '#{uid}' '{binary}'"
+    ))
+}
+
+/// Only a retained child handle or the verified root launch record can supply
+/// a target. Recheck the image, cwd and exact creation time after authorization.
+#[cfg(any(test, target_os = "macos"))]
+fn stop_command(
+    target: OwnedPid,
+    exe: &std::path::Path,
+    uid: u32,
+    helper: &std::path::Path,
+) -> Result<String, String> {
+    let pid = target.pid;
+    if pid <= 1 || i32::try_from(pid).is_err() || target.started_at == 0 {
+        return Err("Invalid kernel process identity".to_owned());
+    }
+    let started = target.started_at;
+    let binary = supervisor_path(uid, helper)?;
+    let home = exe
+        .parent()
+        .and_then(std::path::Path::to_str)
+        .ok_or("Invalid kernel home")?;
+    let directory = shell_escape_single(home);
+    let image = shell_escape_single(exe.to_str().ok_or("Invalid kernel executable")?);
+    Ok(format!(
+        r#"if kill -0 {pid} 2>/dev/null; then [ \"$(/bin/ps -ww -p {pid} -o comm=)\" = '{image}' ] && [ \"$(/usr/sbin/lsof -a -p {pid} -d cwd -Fn 2>/dev/null | /usr/bin/sed -n 's/^n//p')\" = '{directory}' ] && [ \"$(/usr/bin/sudo -n -u '#{uid}' -- '{binary}' --kernel-process-time {pid})\" = '{started}' ] && kill -9 {pid} || exit 1; killed=1; fi; "#
+    ))
+}
+
 #[cfg(target_os = "macos")]
 pub fn kill_managed_root_mihomo_as_root(
     managed_exe_path: Option<&std::path::Path>,
@@ -1958,20 +1562,15 @@ pub fn kill_managed_root_mihomo_as_root(
     let Some(exe) = managed_exe_path else {
         return Ok(());
     };
-    let confirmed = managed_root_mihomo_pids(Some(exe));
-    let candidates = legacy_candidate_pids();
-    let Some(script) = build_managed_root_kill_script(exe, &confirmed, &candidates) else {
+    let Some(owned) = macos_root::recorded(exe)? else {
         return Ok(());
     };
-    let result = run_privileged_shell_script(&script);
-    if result.is_ok() {
-        // The script re-verified every candidate as root while it had the
-        // privileges to do so. Remember them so a candidate that was skipped as
-        // foreign does not prompt again on the next start, while a genuinely new
-        // PID still triggers.
-        remember_privileged_legacy_checked(&candidates);
-    }
-    result
+    let helper = std::env::current_exe().map_err(|error| error.to_string())?;
+    let body = stop_command(owned, exe, macos_root::uid(), &helper)?;
+    let script = format!(
+        r#"do shell script "killed=0; {body}sleep 0.3; if [ \"$killed\" = 1 ]; then route delete 0.0.0.0/1 2>/dev/null; route delete 128.0.0.0/1 2>/dev/null; fi; true" with administrator privileges"#
+    );
+    run_privileged_shell_script(&script)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1988,33 +1587,12 @@ const ROOT_KILL_VERIFY_TIMEOUT_MS: u32 = 8000;
 
 /// Terminate this app's managed root core and confirm that it is gone.
 ///
-/// [`kill_managed_root_mihomo_as_root`] only reports whether the privileged
-/// *script* ran: the script suppresses per-PID kill failures (`2>/dev/null`) and
-/// always exits successfully, so `Ok(())` is not proof that the process died.
-/// A caller that trusted it would clear the TUN flag while the root core keeps
-/// running and holding the configured ports.
-///
-/// Only the executable-confirmed set can block here. A legacy candidate's
-/// working directory cannot be read without privileges, so it may be a foreign
-/// root core that the script deliberately skipped; treating it as "still
-/// running" would make an unrelated service block the caller.
-///
-/// The scan is blocking; run it on a blocking task.
+/// A successful shell command alone cannot establish that the kernel exited.
 #[cfg(target_os = "macos")]
 pub fn kill_managed_root_mihomo_as_root_verified(
     managed_exe_path: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    let script_result = kill_managed_root_mihomo_as_root(managed_exe_path);
-    // A script failure (most often a cancelled authorization prompt) only
-    // matters when this app's own managed core is confirmed alive. When only
-    // unverified legacy candidates triggered the prompt, the script skipped
-    // them and the caller must not fail — otherwise a foreign root core (e.g.
-    // another install) would break startup, TUN disable and stop.
-    if let Err(err) = script_result {
-        if has_confirmed_root_mihomo(managed_exe_path) {
-            return Err(err);
-        }
-    }
+    kill_managed_root_mihomo_as_root(managed_exe_path)?;
     wait_for_confirmed_root_exit(managed_exe_path)
 }
 
@@ -2023,7 +1601,7 @@ pub fn kill_managed_root_mihomo_as_root_verified(
 #[cfg(target_os = "macos")]
 fn wait_for_confirmed_root_exit(managed_exe_path: Option<&std::path::Path>) -> Result<(), String> {
     let mut waited = 0;
-    while has_confirmed_root_mihomo(managed_exe_path) {
+    while has_managed_root_mihomo(managed_exe_path) {
         if waited > ROOT_KILL_VERIFY_TIMEOUT_MS {
             return Err("Root mihomo still running after termination".to_owned());
         }
@@ -2074,16 +1652,7 @@ pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<bool, String> {
         let core = crate::backend_event::lock_best_effort(&state.0);
         core.started_at()
     };
-    // Scope the privileged cleanup to this app's managed core: unrelated root
-    // mihomo services must never be killed, and a self-restarting external
-    // service must not be able to block TUN from being disabled.
-    //
-    // Unlike the start/stop paths, a failed privileged run (most often a
-    // cancelled administrator dialog) always fails the disable. The script only
-    // runs when there is a candidate to re-verify, and an unconfirmed legacy
-    // candidate may be this app's own core launched by an older version: only
-    // the script can tell, so without it TUN must not be recorded as off. The
-    // user cancelled, so reporting a cancelled disable is accurate either way.
+    // A cancelled authorization must leave the active TUN state intact.
     let managed_exe = super::core_process::managed_core_exe_path(&app);
     tokio::task::spawn_blocking(move || {
         kill_managed_root_mihomo_as_root(managed_exe.as_deref())?;
