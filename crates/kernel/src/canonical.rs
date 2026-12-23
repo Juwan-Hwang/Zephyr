@@ -10,7 +10,9 @@
 //! a kernel cannot keep all of the original outbounds.
 
 mod dependencies;
+mod projection;
 pub use dependencies::{analyze_dependencies, NodeMapping};
+pub use projection::Projection;
 
 use serde_yaml::Value;
 use zephyr_core::config::sanitizer::merged_mapping_get;
@@ -36,14 +38,20 @@ pub enum Extension {
 /// name) still yields no extensions.
 #[must_use]
 pub fn find_extensions_in_text(text: &str, unsupported_types: &[&str]) -> Vec<Extension> {
+    parse_candidate(text, unsupported_types)
+        .ok()
+        .flatten()
+        .map(|value| find_extensions(&value, unsupported_types))
+        .unwrap_or_default()
+}
+
+fn parse_candidate(text: &str, unsupported_types: &[&str]) -> serde_yaml::Result<Option<Value>> {
     if !may_contain_extensions(text, unsupported_types) {
-        return Vec::new();
+        return Ok(None);
     }
     #[cfg(test)]
     parse_counter::bump();
-    serde_yaml::from_str::<Value>(text)
-        .map(|value| find_extensions(&value, unsupported_types))
-        .unwrap_or_default()
+    serde_yaml::from_str(text).map(Some)
 }
 
 /// Whether `text` mentions anything an extension structure needs. Type names

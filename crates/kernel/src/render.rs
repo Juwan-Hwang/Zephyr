@@ -107,6 +107,7 @@ pub enum Severity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum DiagKind {
+    Stripped,
     /// A structure the kernel cannot run was found and left for the kernel
     /// to reject (Phase 0) or would be stripped (later phases).
     Unsupported,
