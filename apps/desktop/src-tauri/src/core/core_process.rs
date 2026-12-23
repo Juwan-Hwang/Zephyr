@@ -16,7 +16,7 @@ use crate::backend_event::{codes, lock_critical, redact_error_message, BackendMo
 #[allow(unused_imports)]
 use crate::{emit_error, emit_info, emit_warn};
 use zephyr_core::config::sanitizer::{sanitize_config_file_name, validate_path_within_dir};
-use zephyr_kernel::{ClashDialect, ClashRequest};
+use zephyr_kernel::{ClashDialect, ClashRequest, Kernel, LaunchMode};
 
 const DEFAULT_API_PORT: u16 = 9090;
 pub const DEFAULT_MIXED_PORT: u16 = 7890;
@@ -380,6 +380,7 @@ impl ProcessIo for RealProcessIo {
 // ── Pure helper functions ────────────────────────────────────────────────
 
 /// Detect whether a core log indicates a cache/lock issue that warrants retry.
+#[cfg(test)]
 fn detect_cache_lock_issue(log: &str) -> bool {
     use zephyr_kernel::KernelAdapter as _;
     zephyr_kernel::Mihomo::default().classify_exit(log) == zephyr_kernel::ExitClass::CacheLocked
@@ -2260,8 +2261,16 @@ async fn spawn_with_cache_retry(
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
 ) -> Result<(std::process::Child, Option<PathBuf>), String> {
+    let kernel = Kernel::default();
+    let spec = kernel
+        .launch(
+            &kernel.paths(exe_path, core_dir),
+            LaunchMode::Run,
+            safe_custom_args,
+        )
+        .map_err(|error| error.to_string())?;
     let spawn_cmd = || -> Command {
-        let mut cmd = Command::new(exe_path);
+        let mut cmd = crate::kernel::launch::command(&spec);
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt as _;
@@ -2308,13 +2317,6 @@ async fn spawn_with_cache_retry(
                 }
             }
         }
-        cmd.args(["-d", "."]);
-        cmd.args(["-f", "run_config.yaml"]);
-        for arg in safe_custom_args {
-            cmd.arg(arg);
-        }
-        cmd.current_dir(core_dir);
-
         cmd
     };
     // Picking the log file stats and creates files: do it, and open the file
@@ -2352,7 +2354,7 @@ async fn spawn_with_cache_retry(
     match child.try_wait() {
         Ok(Some(status)) => {
             let log = read_optional_log_text(log_path.as_deref()).await;
-            if !detect_cache_lock_issue(&log) {
+            if kernel.classify_exit(&log) != zephyr_kernel::ExitClass::CacheLocked {
                 return Err(format!("mihomo exited immediately: {status:?}, log: {log}"));
             }
             emit_warn!(
@@ -2360,8 +2362,9 @@ async fn spawn_with_cache_retry(
                 CORE_CACHE_LOCKED,
                 "Detected cache.db lock issue, removing and retrying..."
             );
-            let cache_path = core_dir.join("cache.db");
-            let _ = tokio::fs::remove_file(&cache_path).await;
+            for cache in kernel.descriptor().cache_files {
+                let _ = tokio::fs::remove_file(core_dir.join(cache)).await;
+            }
 
             let (retry_cmd, retry_log_path) = attach_log(spawn_cmd(), "retry").await?;
             let (retry_child, retry_actual_path) =
@@ -3518,21 +3521,20 @@ async fn start_core_locked(
     // This catches syntax errors, missing proxy references, etc. early and prevents
     // the core from entering a crash-restart loop due to an invalid config.
     {
-        let exe_path_clone = exe_path.clone();
-        let core_dir_clone = paths.core_dir.clone();
-        let safe_custom_args_clone = safe_custom_args.clone();
+        let kernel = Kernel::default();
+        let spec = kernel
+            .launch(
+                &kernel.paths(&exe_path, &paths.core_dir),
+                LaunchMode::Check,
+                &safe_custom_args,
+            )
+            .map_err(|error| error.to_string())?;
         let preflight_res = tokio::task::spawn_blocking(move || {
-            let mut cmd = Command::new(&exe_path_clone);
+            let mut cmd = crate::kernel::launch::command(&spec);
             #[cfg(target_os = "windows")]
             use std::os::windows::process::CommandExt as _;
             #[cfg(target_os = "windows")]
             cmd.creation_flags(CREATE_NO_WINDOW);
-            cmd.current_dir(&core_dir_clone);
-            cmd.args(["-d", "."]);
-            cmd.args(["-t", "-f", "run_config.yaml"]);
-            for arg in &safe_custom_args_clone {
-                cmd.arg(arg);
-            }
             // What `output()` sets up, spawned first so that the check goes
             // into the Job like the core: a quit while it runs ends it too.
             cmd.stdin(std::process::Stdio::null())

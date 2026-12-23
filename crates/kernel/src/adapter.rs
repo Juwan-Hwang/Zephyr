@@ -10,6 +10,8 @@ use crate::platform::Platform;
 use crate::reload::ReloadPlan;
 use crate::render::{RenderInput, Rendered};
 use crate::version::KernelVersion;
+use crate::{KernelPaths, LaunchError, LaunchMode, LaunchSpec};
+use std::path::Path;
 
 /// The methods each kernel adapter provides. All of them are synchronous and
 /// pure; the desktop crate performs the I/O they describe.
@@ -31,6 +33,13 @@ pub trait KernelAdapter: Sized + 'static {
     fn dialect(&self) -> ControlDialect;
     /// Turn the canonical config into what the kernel reads.
     fn render(&self, input: &RenderInput<'_>) -> Rendered;
+    fn paths(&self, exe: &Path, home: &Path) -> KernelPaths;
+    fn launch(
+        &self,
+        paths: &KernelPaths,
+        mode: LaunchMode<'_>,
+        custom: &[String],
+    ) -> Result<LaunchSpec, LaunchError>;
     /// How to make the running kernel load a new config on `platform`.
     fn reload_plan(&self, platform: Platform) -> ReloadPlan;
 }
@@ -110,6 +119,20 @@ impl Kernel {
     #[must_use]
     pub fn render(&self, input: &RenderInput<'_>) -> Rendered {
         dispatch!(self, k => k.render(input))
+    }
+
+    #[must_use]
+    pub fn paths(&self, exe: &Path, home: &Path) -> KernelPaths {
+        dispatch!(self, k => k.paths(exe, home))
+    }
+
+    pub fn launch(
+        &self,
+        paths: &KernelPaths,
+        mode: LaunchMode<'_>,
+        custom: &[String],
+    ) -> Result<LaunchSpec, LaunchError> {
+        dispatch!(self, k => k.launch(paths, mode, custom))
     }
 
     #[must_use]

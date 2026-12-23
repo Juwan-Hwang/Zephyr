@@ -551,6 +551,7 @@ async fn restart_core_as_root_with_config(
     let core_path = get_core_exe_path(app)?;
     ensure_executable(&core_path)?;
 
+    let launch_paths = zephyr_kernel::Kernel::default().paths(&core_path, &paths.core_dir);
     let config_dir_str = paths.core_dir.to_string_lossy();
 
     // Update TUN config in run_config.yaml before starting
@@ -612,7 +613,6 @@ async fn restart_core_as_root_with_config(
     // 1. Shell-escape: replace ' with '\'' for single-quote context (end quote, escaped quote, start quote)
     // 2. AppleScript-escape: replace \ with \\ and " with \" to prevent breaking the outer "do shell script" literal
     let escaped_config_dir = shell_escape_single(&config_dir_str);
-    let escaped_log_path = shell_escape_single(&log_path);
 
     // Launch the managed core by its ABSOLUTE path (not `./name` after `cd`):
     // `ps comm` then reports the absolute executable path, so managed-process
@@ -661,11 +661,7 @@ async fn restart_core_as_root_with_config(
         kill_parts.push(legacy_cmd);
     }
     let kill_prefix = kill_parts.join(" ");
-    let script = format!(
-        // nosemgrep: rust-osascript-privilege-escalation — paths are shell-escaped via replace("'", "'\\''")
-        // nosemgrep: rust-osascript-command-pattern — escaped values prevent injection
-        r#"do shell script "{kill_prefix}sleep 0.3; [ -L '/Library/Logs/Zephyr' ] && rm -f '/Library/Logs/Zephyr'; mkdir -p -m 0755 '/Library/Logs/Zephyr'; chown root:wheel '/Library/Logs/Zephyr' 2>/dev/null; chmod 0755 '/Library/Logs/Zephyr'; rm -f '{escaped_log_path}'; : > '{escaped_log_path}'; chown {uid} '{escaped_log_path}'; chmod 600 '{escaped_log_path}'; cd '{escaped_config_dir}' && '{escaped_core_path}' -d '.' -f 'run_config.yaml' >> '{escaped_log_path}' 2>&1 &" with administrator privileges"#,
-    );
+    let script = privileged_script(&kill_prefix, &launch_paths, &log_path, uid)?;
 
     // Spawn osascript without waiting for it to complete
     // The & at the end of the shell command makes mihomo run in background
@@ -1750,6 +1746,51 @@ fn shell_escape_single(value: &str) -> String {
         .replace('\'', "'\\''")
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
+}
+
+/// Compose the two-layer shell/AppleScript command only from a host-built
+/// specification. Never splice arbitrary caller flags into a root command.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn privileged_script(
+    kill_prefix: &str,
+    paths: &zephyr_kernel::KernelPaths,
+    log_path: &str,
+    uid: u32,
+) -> Result<String, String> {
+    let spec = zephyr_kernel::Kernel::default()
+        .launch(paths, zephyr_kernel::LaunchMode::Privileged, &[])
+        .map_err(|error| error.to_string())?;
+    let text = |path: &std::ffi::OsStr| {
+        path.to_str()
+            .map(shell_escape_single)
+            .ok_or_else(|| "Invalid privileged launch path".to_owned())
+    };
+    let escaped_config_dir = text(
+        spec.cwd
+            .as_deref()
+            .ok_or("Missing kernel home")?
+            .as_os_str(),
+    )?;
+    let escaped_core_path = text(spec.program.as_os_str())?;
+    let escaped_log_path = shell_escape_single(log_path);
+    let mut args = Vec::with_capacity(spec.args.len());
+    for arg in &spec.args {
+        // These literal switches were historically unquoted. All values
+        // always pass through both escaping layers, including paths.
+        let value = text(arg)?;
+        args.push(match value.as_str() {
+            "-d" | "-f" => value,
+            _ => format!("'{value}'"),
+        });
+    }
+    let arguments = args.join(" ");
+    let script = format!(
+        // nosemgrep: rust-osascript-privilege-escalation — paths are shell-escaped via replace("'", "'\\''")
+        // nosemgrep: rust-osascript-command-pattern — escaped values prevent injection
+        r#"do shell script "{kill_prefix}sleep 0.3; [ -L '/Library/Logs/Zephyr' ] && rm -f '/Library/Logs/Zephyr'; mkdir -p -m 0755 '/Library/Logs/Zephyr'; chown root:wheel '/Library/Logs/Zephyr' 2>/dev/null; chmod 0755 '/Library/Logs/Zephyr'; rm -f '{escaped_log_path}'; : > '{escaped_log_path}'; chown {uid} '{escaped_log_path}'; chmod 600 '{escaped_log_path}'; cd '{escaped_config_dir}' && '{escaped_core_path}' {arguments} >> '{escaped_log_path}' 2>&1 &" with administrator privileges"#,
+    );
+
+    Ok(script)
 }
 
 /// Build the shell snippets that re-verify each managed PID inside the

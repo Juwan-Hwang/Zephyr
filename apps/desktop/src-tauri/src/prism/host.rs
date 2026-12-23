@@ -1340,23 +1340,27 @@ None => "Config saved. Failed to apply via core REST API (connection or response
     fn validate_config(&self, config: &str) -> Result<bool, String> {
         let paths = ensure_app_storage(&self.app)?;
         let tmp_path = paths.core_dir.join("_prism_validate.yaml");
-        write_file_secure(&tmp_path, config)?;
-
         let exe = crate::core_manager::get_core_exe_path(&self.app)?;
-        let mut cmd = std::process::Command::new(&exe);
+        let kernel = zephyr_kernel::Kernel::default();
+        let spec = kernel
+            .launch(
+                &kernel.paths(&exe, &paths.core_dir),
+                zephyr_kernel::LaunchMode::ValidateFile(&tmp_path),
+                &[],
+            )
+            .map_err(|error| error.to_string())?;
+        let mut cmd = crate::kernel::launch::command(&spec);
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt as _;
             cmd.creation_flags(crate::core_manager::CREATE_NO_WINDOW);
         }
-        let output = cmd
-            .args(["-t", "-f"])
-            .arg(&tmp_path)
-            .output()
-            .map_err(|e| format!("Failed to run validation: {e}"))?;
-
+        write_file_secure(&tmp_path, config)?;
+        let output = cmd.output();
         let _ = std::fs::remove_file(&tmp_path);
-        Ok(output.status.success())
+        output
+            .map(|result| result.status.success())
+            .map_err(|e| format!("Failed to run validation: {e}"))
     }
 
     fn get_ssid(&self) -> Option<String> {

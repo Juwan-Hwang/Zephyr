@@ -1,5 +1,7 @@
 //! The mihomo adapter.
 
+mod launch;
+
 use crate::adapter::KernelAdapter;
 use crate::canonical::{find_extensions, find_extensions_in_text, Extension};
 use crate::caps::{
@@ -15,6 +17,8 @@ use crate::render::{
     Canonical, DiagKind, KernelDiagnostic, RenderInput, RenderReport, Rendered, Severity,
 };
 use crate::version::KernelVersion;
+use crate::{KernelPaths, LaunchError, LaunchMode, LaunchSpec};
+use std::path::Path;
 
 /// The mihomo kernel (`MetaCubeX/mihomo`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -187,6 +191,19 @@ impl KernelAdapter for Mihomo {
         Rendered::Identity {
             report: RenderReport { diagnostics },
         }
+    }
+
+    fn paths(&self, exe: &Path, home: &Path) -> KernelPaths {
+        launch::paths(exe, home)
+    }
+
+    fn launch(
+        &self,
+        paths: &KernelPaths,
+        mode: LaunchMode<'_>,
+        custom: &[String],
+    ) -> Result<LaunchSpec, LaunchError> {
+        launch::spec(paths, mode, custom)
     }
 
     fn reload_plan(&self, _platform: Platform) -> ReloadPlan {

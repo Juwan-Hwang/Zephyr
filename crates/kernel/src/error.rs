@@ -42,4 +42,6 @@ pub enum LaunchError {
     /// (its working directory, config file, controller or secret).
     #[error("Argument '{0}' is not allowed for security reasons")]
     BlockedArgument(String),
+    #[error("The managed config must be in the kernel home directory")]
+    InvalidConfigPath,
 }
