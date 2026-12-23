@@ -18,6 +18,7 @@ pub mod control;
 pub mod descriptor;
 pub mod dist;
 pub mod error;
+pub mod evidence;
 pub mod exit;
 pub mod kind;
 pub mod launch;
@@ -35,6 +36,7 @@ pub use caps::{
 pub use control::{ClashDialect, ClashRequest, HttpMethod};
 pub use descriptor::{KernelDescriptor, License};
 pub use error::{KernelError, LaunchError, VersionError};
+pub use evidence::{BuildIdentity, ProfileValidation};
 pub use exit::ExitClass;
 pub use kind::{Flavor, KernelKind, KernelSelection};
 pub use launch::{KernelPaths, LaunchMode, LaunchSpec};

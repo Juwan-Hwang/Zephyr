@@ -1,6 +1,6 @@
 //! Versions reported by kernels.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::VersionError;
 
@@ -9,7 +9,7 @@ use crate::error::VersionError;
 /// mihomo prints `Mihomo Meta v1.19.35 linux arm64 ...`; sing-box prints
 /// `sing-box version 1.14.10`. Only `major.minor.patch` take part in
 /// capability decisions; the pre-release part is kept for display.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KernelVersion {
     /// Parsed components. Build metadata is display-only for update decisions.
     pub version: semver::Version,

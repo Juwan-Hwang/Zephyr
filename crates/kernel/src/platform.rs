@@ -1,11 +1,11 @@
 //! The desktop operating systems Zephyr ships on.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// A desktop platform. Capabilities, reload strategies and release assets
 /// depend on it, so it is passed explicitly instead of read from `cfg!` deep
 /// inside adapters; that keeps every platform's answer testable on any host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Platform {
     Windows,
