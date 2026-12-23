@@ -6,8 +6,11 @@
 //!   `x-native` escape hatch everywhere but its own kernel);
 //! - per-kernel node variants, the `x-variants` and `x-origin` keys.
 //!
-//! Nothing writes them yet; this module only finds them, so the rendering
-//! seam can report them before any code path produces them.
+//! The identity scan is separate from the dependency analysis needed when
+//! a kernel cannot keep all of the original outbounds.
+
+mod dependencies;
+pub use dependencies::{analyze_dependencies, NodeMapping};
 
 use serde_yaml::Value;
 use zephyr_core::config::sanitizer::merged_mapping_get;

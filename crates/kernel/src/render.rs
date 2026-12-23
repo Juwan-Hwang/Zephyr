@@ -76,6 +76,9 @@ pub struct Impact {
 #[serde(rename_all = "snake_case")]
 pub enum ImpactCode {
     UnsupportedNodeDropped,
+    DialerLost,
+    SelectionLost,
+    AmbiguousName,
     GroupLosesExit,
     RuleTargetLost,
     ImplicitDirect,
@@ -134,12 +137,18 @@ mod tests {
             blocked: true,
             repair: None,
         };
-        let value = serde_json::to_value(impact)?;
-        assert_eq!(value["code"], "rule_target_lost");
-        assert_eq!(value["source"], serde_json::json!({"rule": {"index": 3}}));
-        assert_eq!(value["originalBehavior"], "select Auto");
-        assert_eq!(value["targetBehavior"], "missing");
-        assert_eq!(value["blocked"], true);
+        assert_eq!(
+            serde_json::to_value(impact)?,
+            serde_json::json!({
+                "code": "rule_target_lost",
+                "source": {"rule": {"index": 3}},
+                "object": "proxy-group:Auto",
+                "originalBehavior": "select Auto",
+                "targetBehavior": "missing",
+                "blocked": true,
+                "repair": null
+            })
+        );
         Ok(())
     }
 }
