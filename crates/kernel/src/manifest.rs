@@ -3,6 +3,18 @@ use crate::KernelKind;
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::OnceLock};
 
+fn safe_archive_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(['\\', '\0'])
+        && !path
+            .split('/')
+            .next()
+            .is_some_and(|component| component.contains(':'))
+        && std::path::Path::new(path).components().all(|component| {
+            matches!(component, std::path::Component::Normal(_))
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Sha256Hex(String);
@@ -99,16 +111,8 @@ impl Manifest {
                         || !asset.name.contains("{ver}")
                         || asset.name.contains(['/', '\\'])
                         || asset.name.contains("..")
-                        || asset.member.as_ref().is_some_and(|member| {
-                            member.is_empty()
-                                || member.starts_with(['/', '\\'])
-                                || member.contains("..")
-                        })
-                        || asset.extra.iter().any(|member| {
-                            member.is_empty()
-                                || member.starts_with(['/', '\\'])
-                                || member.contains("..")
-                        })
+                        || asset.member.as_ref().is_some_and(|member| !safe_archive_path(member))
+                        || asset.extra.iter().any(|member| !safe_archive_path(member))
                 })
             {
                 return Err(ManifestError);
@@ -180,5 +184,14 @@ mod tests {
         assert!(Manifest::parse(&extension).is_ok());
         let unsafe_member = extension.replace("member='sing-box/sing-box'", "member='../sing-box'");
         assert!(Manifest::parse(&unsafe_member).is_err());
+    }
+
+    #[test]
+    fn archive_paths_must_be_relative_normal_components() {
+        for path in ["../kernel", "a/../kernel", "/kernel", "C:/kernel", "a\\kernel", ""] {
+            assert!(!safe_archive_path(path), "accepted unsafe path {path:?}");
+        }
+        assert!(safe_archive_path("sing-box/sing-box"));
+        assert!(safe_archive_path("share/geoip.db"));
     }
 }
