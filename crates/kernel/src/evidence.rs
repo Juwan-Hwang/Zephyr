@@ -21,7 +21,11 @@ impl AuthorizationEvidence {
         match self {
             Self::Unknown => false,
             Self::NotRequired => true,
-            Self::Granted { platform, executable_sha256, .. } => {
+            Self::Granted {
+                platform,
+                executable_sha256,
+                ..
+            } => {
                 *platform == build.platform
                     && executable_sha256.eq_ignore_ascii_case(&build.executable_sha256)
                     && valid_sha256(executable_sha256)
@@ -65,7 +69,10 @@ impl InstalledBuild {
         let expected: std::collections::BTreeSet<_> = self.expected_companions.iter().collect();
         let mut observed = std::collections::BTreeSet::new();
         valid_sha256(&self.identity.executable_sha256)
-            && self.expected_companions.iter().all(|path| safe_relative_path(path))
+            && self
+                .expected_companions
+                .iter()
+                .all(|path| safe_relative_path(path))
             && expected.len() == self.expected_companions.len()
             && self.companions.iter().all(|file| {
                 safe_relative_path(&file.path)
@@ -123,7 +130,9 @@ impl ProfileValidation {
 fn safe_relative_path(path: &str) -> bool {
     !path.is_empty()
         && !path.contains(['\\', '\0', ':'])
-        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -177,7 +186,8 @@ mod tests {
     }
 
     #[test]
-    fn installed_build_requires_a_complete_unambiguous_safe_file_set() -> Result<(), Box<dyn Error>> {
+    fn installed_build_requires_a_complete_unambiguous_safe_file_set() -> Result<(), Box<dyn Error>>
+    {
         let build = identity()?;
         let mut installed = InstalledBuild {
             identity: build,
@@ -213,7 +223,10 @@ mod tests {
     fn persisted_evidence_rejects_malformed_digests() -> Result<(), Box<dyn Error>> {
         let valid = identity()?;
         let mut installed = InstalledBuild {
-            identity: valid.clone(), expected_companions: Vec::new(), companions: Vec::new(), installed_at_unix_ms: 1,
+            identity: valid.clone(),
+            expected_companions: Vec::new(),
+            companions: Vec::new(),
+            installed_at_unix_ms: 1,
         };
         assert!(installed.has_valid_file_set());
         installed.identity.executable_sha256 = "not-a-digest".to_owned();
@@ -227,14 +240,23 @@ mod tests {
         }))?;
         assert!(validation.matches(&valid, "profile-a", &"b".repeat(64)));
         assert!(!validation.matches(&valid, "profile-a", "not-a-digest"));
-        let malformed = ProfileValidation { source_sha256: "not-a-digest".to_owned(), ..validation.clone() };
+        let malformed = ProfileValidation {
+            source_sha256: "not-a-digest".to_owned(),
+            ..validation.clone()
+        };
         assert!(!malformed.matches(&valid, "profile-a", "not-a-digest"));
         let malformed_build = ProfileValidation {
-            build: BuildIdentity { executable_sha256: "bad".to_owned(), ..valid.clone() },
+            build: BuildIdentity {
+                executable_sha256: "bad".to_owned(),
+                ..valid.clone()
+            },
             ..validation.clone()
         };
         assert!(!malformed_build.matches(&malformed_build.build, "profile-a", &"b".repeat(64)));
-        let malformed_render = ProfileValidation { rendered_sha256: "bad".to_owned(), ..validation };
+        let malformed_render = ProfileValidation {
+            rendered_sha256: "bad".to_owned(),
+            ..validation
+        };
         assert!(!malformed_render.matches(&valid, "profile-a", &"b".repeat(64)));
         Ok(())
     }

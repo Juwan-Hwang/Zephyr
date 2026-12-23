@@ -7,9 +7,9 @@ fn safe_archive_path(path: &str) -> bool {
     !path.is_empty()
         && !path.contains(['\\', '\0'])
         && !path.split('/').any(|component| component.contains(':'))
-        && std::path::Path::new(path).components().all(|component| {
-            matches!(component, std::path::Component::Normal(_))
-        })
+        && std::path::Path::new(path)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -108,7 +108,10 @@ impl Manifest {
                         || !asset.name.contains("{ver}")
                         || asset.name.contains(['/', '\\'])
                         || asset.name.contains("..")
-                        || asset.member.as_ref().is_some_and(|member| !safe_archive_path(member))
+                        || asset
+                            .member
+                            .as_ref()
+                            .is_some_and(|member| !safe_archive_path(member))
                         || asset.extra.iter().any(|member| !safe_archive_path(member))
                 })
             {
@@ -180,17 +183,19 @@ mod tests {
             "member = \"sing-box/sing-box\"",
         );
         assert!(Manifest::parse(&extension).is_ok());
-        let unsafe_member = extension.replace(
-            "member = \"sing-box/sing-box\"",
-            "member = \"../sing-box\"",
-        );
+        let unsafe_member =
+            extension.replace("member = \"sing-box/sing-box\"", "member = \"../sing-box\"");
         assert!(Manifest::parse(&unsafe_member).is_err());
     }
 
     #[test]
-    fn sing_box_pin_covers_supported_desktop_platforms_and_companions() -> Result<(), ManifestError> {
+    fn sing_box_pin_covers_supported_desktop_platforms_and_companions() -> Result<(), ManifestError>
+    {
         let manifest = Manifest::embedded()?;
-        let sing_box = manifest.kernels.get(&KernelKind::SingBox).ok_or(ManifestError)?;
+        let sing_box = manifest
+            .kernels
+            .get(&KernelKind::SingBox)
+            .ok_or(ManifestError)?;
         assert_eq!(sing_box.version, "v1.14.10");
         assert_eq!(sing_box.repo, "SagerNet/sing-box");
         assert!(!sing_box.bundled);
@@ -205,12 +210,18 @@ mod tests {
             let asset = sing_box.assets.get(target).ok_or(ManifestError)?;
             assert!(asset.size.is_some_and(|size| size > 0));
             assert_eq!(asset.sha256.as_str().len(), 64);
-            assert!(asset.member.as_ref().is_some_and(|member| safe_archive_path(member)));
+            assert!(asset
+                .member
+                .as_ref()
+                .is_some_and(|member| safe_archive_path(member)));
             if target.starts_with("windows-") {
                 assert!(asset.extra.is_empty());
             } else {
                 assert_eq!(asset.extra.len(), 1);
-                assert!(asset.extra.first().is_some_and(|path| safe_archive_path(path)));
+                assert!(asset
+                    .extra
+                    .first()
+                    .is_some_and(|path| safe_archive_path(path)));
             }
         }
         Ok(())
