@@ -48,119 +48,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # ── Unified bundled resources download script ──
-      - name: Setup bundled download script
-        run: |
-          cat > /tmp/download-bundled.sh << 'SCRIPT_EOF'
-          #!/bin/bash
-          # Unified script to download mihomo core and geo data with SHA256 verification
-          # Usage: download-bundled.sh <platform> <mihomo_version> <arch>
-          set -euo pipefail
-          PLATFORM="$1"
-          MIHOMO_VERSION="$2"
-          ARCH="$3"
-          # Read GITHUB_TOKEN directly from environment and pass to curl via temporary config file (avoids leaking in argv)
-          GITHUB_TOKEN="${GITHUB_TOKEN:-}"
-          CURL_CFG=$(mktemp)
-          chmod 600 "$CURL_CFG"
-          trap 'rm -f "$CURL_CFG"' EXIT
-          if [ -n "$GITHUB_TOKEN" ]; then
-            printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" > "$CURL_CFG"
-          fi
-
-          case "$PLATFORM" in
-            windows-latest)
-              if [ "$ARCH" = "arm64" ]; then
-                MIHOMO_ASSET="mihomo-windows-arm64-${MIHOMO_VERSION}.zip"
-              else
-                MIHOMO_ASSET="mihomo-windows-amd64-compatible-${MIHOMO_VERSION}.zip"
-              fi
-              MIHOMO_EXT="zip"
-              ;;
-            macos-latest)
-              if [ "$ARCH" = "arm64" ]; then
-                MIHOMO_ASSET="mihomo-darwin-arm64-${MIHOMO_VERSION}.gz"
-              else
-                MIHOMO_ASSET="mihomo-darwin-amd64-compatible-${MIHOMO_VERSION}.gz"
-              fi
-              MIHOMO_EXT="gz"
-              ;;
-            ubuntu-22.04|ubuntu-22.04-arm)
-              if [ "$ARCH" = "arm64" ]; then
-                MIHOMO_ASSET="mihomo-linux-arm64-${MIHOMO_VERSION}.gz"
-              else
-                MIHOMO_ASSET="mihomo-linux-amd64-compatible-${MIHOMO_VERSION}.gz"
-              fi
-              MIHOMO_EXT="gz"
-              ;;
-            *)
-              echo "ERROR: Unknown platform $PLATFORM"
-              exit 1
-              ;;
-          esac
-
-          # Download mihomo with SHA256 verification
-          echo "Downloading mihomo: $MIHOMO_ASSET"
-          mkdir -p apps/desktop/src-tauri/bundled
-          curl -fsSL --proto =https -o "mihomo.${MIHOMO_EXT}" "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/${MIHOMO_ASSET}"
-
-          ASSET_DIGEST=$(curl -fsSL --proto =https --config "$CURL_CFG" \
-            "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/${MIHOMO_VERSION}" \
-            | jq -r ".assets[] | select(.name == \"${MIHOMO_ASSET}\") | .digest // empty")
-
-          if [ -n "$ASSET_DIGEST" ]; then
-            EXPECTED_HASH=$(echo "$ASSET_DIGEST" | sed 's/sha256://')
-            ACTUAL_HASH=$(sha256sum "mihomo.${MIHOMO_EXT}" | awk '{print $1}')
-            if [ "$EXPECTED_HASH" != "$ACTUAL_HASH" ]; then
-              echo "ERROR: SHA256 mismatch for mihomo!"
-              echo "Expected: $EXPECTED_HASH"
-              echo "Actual: $ACTUAL_HASH"
-              exit 1
-            fi
-            echo "✓ SHA256 verified for mihomo"
-          else
-            echo "ERROR: SHA256 digest not available from GitHub API"
-            exit 1
-          fi
-
-          # Extract mihomo
-          case "$MIHOMO_EXT" in
-            zip)
-              # windows-latest Git Bash no longer ships unzip; 7-Zip is preinstalled.
-              7z x -y -bso0 -bsp0 "mihomo.zip"
-              mv mihomo-windows-*.exe apps/desktop/src-tauri/bundled/zephyr-mihomo.exe
-              rm -f mihomo.zip
-              ;;
-            gz)
-              gunzip -f "mihomo.gz"
-              chmod +x mihomo
-              mv mihomo apps/desktop/src-tauri/bundled/zephyr-mihomo
-              ;;
-          esac
-
-          # Download geo data with SHA256 verification
-          echo "Downloading geo data..."
-          for file in geoip.dat geosite.dat Country.mmdb; do
-            curl -fsSL --proto =https -o "apps/desktop/src-tauri/bundled/${file}" "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/${file}"
-            curl -fsSL --proto =https -o "apps/desktop/src-tauri/bundled/${file}.sha256sum" "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/${file}.sha256sum"
-          done
-
-          for file in geoip.dat geosite.dat Country.mmdb; do
-            EXPECTED=$(cat "apps/desktop/src-tauri/bundled/${file}.sha256sum" | cut -d' ' -f1)
-            ACTUAL=$(sha256sum "apps/desktop/src-tauri/bundled/${file}" | cut -d' ' -f1)
-            if [ "$EXPECTED" != "$ACTUAL" ]; then
-              echo "ERROR: SHA256 mismatch for $file!"
-              exit 1
-            fi
-            echo "✓ SHA256 verified for $file"
-            rm "apps/desktop/src-tauri/bundled/${file}.sha256sum"
-          done
-
-          echo "Bundled resources ready."
-          SCRIPT_EOF
-          chmod +x /tmp/download-bundled.sh
-        shell: bash
-
       - name: Get version from tag
         id: get_version
         run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
@@ -248,35 +135,15 @@ jobs:
         run: ./scripts/generate-licenses.sh
         shell: bash
 
-      # Get latest mihomo release version
-      - name: Get latest mihomo version
-        id: mihomo_version
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          CURL_CFG=$(mktemp)
-          chmod 600 "$CURL_CFG"
-          trap 'rm -f "$CURL_CFG"' EXIT
-          if [ -n "$GITHUB_TOKEN" ]; then
-            printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" > "$CURL_CFG"
-          fi
-          MIHOMO_VERSION=$(curl -fsSL --proto =https --config "$CURL_CFG" "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" 2>/dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' || true)
-          if [ -z "$MIHOMO_VERSION" ]; then
-            echo "ERROR: Failed to fetch latest mihomo version"
-            exit 1
-          fi
-          echo "VERSION=$MIHOMO_VERSION" >> $GITHUB_OUTPUT
-          echo "Latest mihomo version: $MIHOMO_VERSION"
-        shell: bash
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
 
-      # ── Download bundled resources using unified script ──
       - name: Download bundled resources (Full)
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PLATFORM: ${{ matrix.platform }}
-          MIHOMO_VERSION: ${{ steps.mihomo_version.outputs.VERSION }}
           ARCH: ${{ matrix.arch }}
-        run: /tmp/download-bundled.sh "$PLATFORM" "$MIHOMO_VERSION" "$ARCH"
+        run: python scripts/kernel_manifest.py bundle "$PLATFORM" "$ARCH"
         shell: bash
 
       - name: Create artifacts directory
@@ -450,9 +317,7 @@ jobs:
       - name: Package Portable (Linux)
         if: matrix.platform == 'ubuntu-22.04' || matrix.platform == 'ubuntu-22.04-arm'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PLATFORM: ${{ matrix.platform }}
-          MIHOMO_VERSION: ${{ steps.mihomo_version.outputs.VERSION }}
           ARCH: ${{ matrix.arch }}
         run: |
           mkdir -p portable/core portable/profiles portable/prism/plugins
@@ -466,7 +331,7 @@ jobs:
           fi
           cp -- "${matches[0]}" portable/Zephyr.AppImage
           # Restore bundled resources (were removed before Lite build)
-          /tmp/download-bundled.sh "$PLATFORM" "$MIHOMO_VERSION" "$ARCH"
+          python scripts/kernel_manifest.py bundle "$PLATFORM" "$ARCH"
           cp apps/desktop/src-tauri/bundled/* portable/core/
           cp apps/desktop/src-tauri/THIRD-PARTY-LICENSES.txt portable/
           touch portable/.portable
@@ -573,16 +438,14 @@ jobs:
       - name: Package Portable ZIP (Windows) from signed exe
         if: matrix.platform == 'windows-latest'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PLATFORM: ${{ matrix.platform }}
-          MIHOMO_VERSION: ${{ steps.mihomo_version.outputs.VERSION }}
           ARCH: ${{ matrix.arch }}
         run: |
           mkdir -p portable/core portable/profiles portable/prism/plugins
           # Use the Authenticode-signed exe from dist-artifacts
           cp dist-artifacts/Zephyr_*_${ARCH}-portable.exe portable/Zephyr.exe
           # Restore bundled resources (were removed before Lite build)
-          /tmp/download-bundled.sh "$PLATFORM" "$MIHOMO_VERSION" "$ARCH"
+          python scripts/kernel_manifest.py bundle "$PLATFORM" "$ARCH"
           cp apps/desktop/src-tauri/bundled/* portable/core/
           cp apps/desktop/src-tauri/THIRD-PARTY-LICENSES.txt portable/
           touch portable/.portable

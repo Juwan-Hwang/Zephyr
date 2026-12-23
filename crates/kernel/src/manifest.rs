@@ -1,0 +1,152 @@
+//! Compile-time distribution pins shared with the release workflows.
+use crate::KernelKind;
+use serde::Deserialize;
+use std::{collections::BTreeMap, sync::OnceLock};
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Sha256Hex(String);
+
+impl TryFrom<String> for Sha256Hex {
+    type Error = &'static str;
+    fn try_from(mut value: String) -> Result<Self, Self::Error> {
+        if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid SHA-256");
+        }
+        value.make_ascii_lowercase();
+        Ok(Self(value))
+    }
+}
+
+impl Sha256Hex {
+    #[must_use]
+    pub fn from_digest(digest: &str) -> Option<Self> {
+        digest.strip_prefix("sha256:")?.to_owned().try_into().ok()
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetSpec {
+    pub name: String,
+    pub sha256: Sha256Hex,
+    pub size: Option<u64>,
+    pub member: Option<String>,
+    #[serde(default)]
+    pub extra: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeoSpec {
+    pub source: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KernelEntry {
+    pub version: String,
+    pub repo: String,
+    pub bundled: bool,
+    pub assets: BTreeMap<String, AssetSpec>,
+    pub geodata: Option<GeoSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Manifest {
+    pub schema: u32,
+    #[serde(flatten)]
+    pub kernels: BTreeMap<KernelKind, KernelEntry>,
+}
+
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
+#[error("invalid embedded kernel manifest")]
+pub struct ManifestError;
+
+const PINS: &str = include_str!("../../../kernels.toml");
+
+impl Manifest {
+    fn parse(text: &str) -> Result<Self, ManifestError> {
+        let manifest: Self = toml::from_str(text).map_err(|_error| ManifestError)?;
+        let bundled = manifest
+            .kernels
+            .iter()
+            .filter_map(|(&kind, entry)| entry.bundled.then_some(kind));
+        if manifest.schema != 1 || !bundled.eq([KernelKind::Mihomo]) {
+            return Err(ManifestError);
+        }
+        for entry in manifest.kernels.values() {
+            if entry.assets.is_empty()
+                || entry.assets.values().any(|asset| {
+                    !matches!(asset.size, Some(1..))
+                        || !asset.name.contains("{ver}")
+                        || asset.name.contains(['/', '\\'])
+                        || asset.name.contains("..")
+                })
+            {
+                return Err(ManifestError);
+            }
+        }
+        Ok(manifest)
+    }
+
+    pub fn embedded() -> Result<&'static Self, ManifestError> {
+        static MANIFEST: OnceLock<Result<Manifest, ManifestError>> = OnceLock::new();
+        MANIFEST
+            .get_or_init(|| Self::parse(PINS))
+            .as_ref()
+            .map_err(|error| *error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_bundled_target_has_a_digest_and_size() -> Result<(), ManifestError> {
+        let manifest = Manifest::embedded()?;
+        let mihomo = manifest
+            .kernels
+            .get(&KernelKind::Mihomo)
+            .ok_or(ManifestError)?;
+        assert!(mihomo.bundled);
+        for os in ["linux", "macos", "windows"] {
+            for arch in ["x86_64", "x86_64-v3", "aarch64"] {
+                let asset = mihomo
+                    .assets
+                    .get(&format!("{os}-{arch}"))
+                    .ok_or(ManifestError)?;
+                assert_eq!(asset.sha256.as_str().len(), 64);
+                assert!(matches!(asset.size, Some(1..)));
+                assert_eq!(asset.member.is_some(), os == "windows");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_incomplete_pins_or_extra_bundled_kernels() -> Result<(), ManifestError> {
+        let (_, rest) = PINS.split_once("size = ").ok_or(ManifestError)?;
+        let size = rest
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .ok_or(ManifestError)?;
+        for broken in [
+            PINS.replacen("sha256 = \"", "sha256 = \"x", 1),
+            PINS.replacen(&format!("size = {size}"), "size = 0", 1),
+            PINS.replacen(&format!(", size = {size}"), "", 1),
+            PINS.replacen("bundled = true", "bundled = false", 1),
+            format!("{PINS}\n[sing-box]\nversion='1'\nrepo='a/b'\nbundled=true\n[sing-box.assets]\nlinux = {{name='s-{{ver}}', sha256='{}', size=1}}", "a".repeat(64)),
+        ] {
+            assert!(Manifest::parse(&broken).is_err());
+        }
+        Ok(())
+    }
+}

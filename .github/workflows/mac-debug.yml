@@ -124,45 +124,12 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --ignore-scripts && pnpm rebuild esbuild @parcel/watcher
 
-      - name: Download bundled resources (mihomo core and geo data)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          BUNDLED="apps/desktop/src-tauri/bundled"
-          mkdir -p "$BUNDLED"
-          MIHOMO_VERSION=$(gh api repos/MetaCubeX/mihomo/releases/latest --jq .tag_name)
-          echo "mihomo version: $MIHOMO_VERSION"
-          gh release download "$MIHOMO_VERSION" --repo MetaCubeX/mihomo \
-            --pattern "mihomo-darwin-arm64-${MIHOMO_VERSION}.gz" --dir "$RUNNER_TEMP/mihomo"
-          MIHOMO_ASSET="mihomo-darwin-arm64-${MIHOMO_VERSION}.gz"
-          MIHOMO_DIGEST=$(gh api "repos/MetaCubeX/mihomo/releases/tags/${MIHOMO_VERSION}" \
-            --jq ".assets[] | select(.name == \"${MIHOMO_ASSET}\") | .digest // empty")
-          if [ -z "$MIHOMO_DIGEST" ]; then
-            echo "SHA256 digest not available for $MIHOMO_ASSET" >&2
-            exit 1
-          fi
-          EXPECTED_MIHOMO=$(echo "$MIHOMO_DIGEST" | sed 's/^sha256://')
-          ACTUAL_MIHOMO=$(shasum -a 256 "$RUNNER_TEMP/mihomo/$MIHOMO_ASSET" | cut -d' ' -f1)
-          if [ "$EXPECTED_MIHOMO" != "$ACTUAL_MIHOMO" ]; then
-            echo "SHA256 mismatch for $MIHOMO_ASSET" >&2
-            exit 1
-          fi
-          gunzip -c "$RUNNER_TEMP/mihomo/mihomo-darwin-arm64-${MIHOMO_VERSION}.gz" > "$BUNDLED/zephyr-mihomo"
-          chmod +x "$BUNDLED/zephyr-mihomo"
-          for file in geoip.dat geosite.dat Country.mmdb; do
-            curl -fsSL --proto =https -o "$BUNDLED/$file" \
-              "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/$file"
-            curl -fsSL --proto =https -o "$RUNNER_TEMP/$file.sha256sum" \
-              "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/$file.sha256sum"
-            EXPECTED=$(cut -d' ' -f1 "$RUNNER_TEMP/$file.sha256sum")
-            ACTUAL=$(shasum -a 256 "$BUNDLED/$file" | cut -d' ' -f1)
-            if [ "$EXPECTED" != "$ACTUAL" ]; then
-              echo "SHA256 mismatch for $file" >&2
-              exit 1
-            fi
-          done
-          ls -la "$BUNDLED"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download pinned kernel and geodata
+        run: python scripts/kernel_manifest.py bundle macos-latest arm64
 
       - name: Build Zephyr (app bundle only)
         run: pnpm --filter @zephyr/desktop tauri build --target aarch64-apple-darwin --bundles app

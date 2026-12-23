@@ -1,5 +1,6 @@
 //! The mihomo adapter.
 
+pub mod dist;
 mod launch;
 
 use crate::adapter::KernelAdapter;

@@ -78,7 +78,7 @@ mod tests {
                 ] {
                     let result = kernel.launch(&paths, mode, &args);
                     assert!(
-                        matches!(result, Err(LaunchError::BlockedArgument(ref key)) if key == flag)
+                        matches!(&result, Err(LaunchError::BlockedArgument(key)) if key == flag)
                     );
                 }
             }

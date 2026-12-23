@@ -38,7 +38,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 reqwest = { version = "0.13", features = ["json", "stream", "gzip", "brotli", "deflate", "blocking", "socks"] }
 zip = "9.0"
 flate2 = "1"
-tar = "0.4"
 futures-util = "0.3"
 tempfile = "3"
 rand = { version = "0.10.1", features = ["thread_rng", "alloc"] }

@@ -8,6 +8,14 @@ use std::io::Read as _;
 use std::time::{Duration, Instant};
 use tauri::{command, Manager as _, State, Window};
 
+use zephyr_core::updater::is_trusted_update_url;
+use zephyr_kernel::dist::{ArchiveKind, Channel, GithubAsset, GithubRelease, InstallPlan};
+use zephyr_kernel::mihomo::dist::{
+    atom_feed, build_asset_download_url, construct_release_from_tag, parse_github_release_info,
+    release_api, release_asset,
+};
+use zephyr_kernel::{KernelVersion, Mihomo};
+
 // ── Pure helper functions ────────────────────────────────────────────────
 
 /// Strip a leading 'v' or 'V' prefix from a version tag.
@@ -24,49 +32,13 @@ pub struct UpdateInfo {
     pub download_url: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    assets: Vec<GithubAsset>,
-    body: Option<String>,
-}
+/// Only a complete, digest-bound plan may be cached. Atom is a display hint.
+static PLAN_CACHE: std::sync::Mutex<Option<InstallPlan>> = std::sync::Mutex::new(None);
 
-#[derive(Debug, Deserialize)]
-struct GithubAsset {
-    name: String,
-    digest: Option<String>,
-}
-
-/// Extract a valid SHA256 hex hash from a GitHub API digest string (e.g. `"sha256:abc…"`).
-/// Returns `None` if the digest is missing, malformed, or not SHA256.
-#[must_use]
-fn parse_digest(digest: &str) -> Option<String> {
-    let hash = digest.strip_prefix("sha256:")?;
-    (hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())).then(|| hash.to_lowercase())
-}
-
-/// In-memory cache of asset digests from the last successful REST API fetch.
-///
-/// Populated by [`fetch_latest_release`] when the API path wins, so that
-/// [`get_expected_sha256`] can look up the hash without a second API call
-/// (which may be rate-limited at 60 req/hour unauthenticated).
-type DigestCache = Option<(String, Vec<(String, String)>)>;
-static DIGEST_CACHE: std::sync::Mutex<DigestCache> = std::sync::Mutex::new(None);
-
-/// Store all asset digests from a release into the in-memory cache.
-fn cache_digests(release: &GithubRelease) {
-    let digests: Vec<(String, String)> = release
-        .assets
-        .iter()
-        .filter_map(|a| {
-            a.digest
-                .as_ref()
-                .and_then(|d| parse_digest(d).map(|h| (a.name.clone(), h)))
-        })
-        .collect();
-    if !digests.is_empty() {
-        if let Ok(mut cache) = DIGEST_CACHE.lock() {
-            *cache = Some((release.tag_name.clone(), digests));
+fn cache_plan(release: &GithubRelease) {
+    if let Ok(plan) = Mihomo::plan_install(Channel::Latest(release)) {
+        if let Ok(mut cache) = PLAN_CACHE.lock() {
+            *cache = Some(plan);
         }
     }
 }
@@ -89,46 +61,6 @@ struct CoreDownloadStatus {
     component: Option<UpdateComponent>,
     status_text: String,
     progress: u8,
-}
-
-const MIHOMO_RELEASE_API: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest";
-const MIHOMO_ATOM_FEED: &str = "https://github.com/MetaCubeX/mihomo/releases.atom";
-
-/// Trusted hosts for core updates - GitHub only for security
-const TRUSTED_HOSTS: [&str; 3] = [
-    "github.com",
-    "api.github.com",
-    "objects.githubusercontent.com",
-];
-
-fn current_platform_tags() -> Result<(&'static str, &'static str), String> {
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
-    let os_tag = match os {
-        "windows" => "windows",
-        "macos" => "darwin",
-        "linux" => "linux",
-        "freebsd" => "freebsd",
-        "openbsd" => "openbsd",
-        "netbsd" => "netbsd",
-        "dragonfly" => "dragonfly",
-        _ => return Err(format!("Unsupported OS: {os}")),
-    };
-    let arch_tag = match arch {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        "x86" => "386",
-        "arm" => "armv7",
-        "mips" => "mips-softfloat",
-        "mips64" => "mips64",
-        "mips64el" => "mips64le",
-        "mipsel" => "mipsle-hardfloat",
-        "riscv64" => "riscv64",
-        "s390x" => "s390x",
-        "loongarch64" => "loongarch64",
-        _ => return Err(format!("Unsupported ARCH: {arch}")),
-    };
-    Ok((os_tag, arch_tag))
 }
 
 /// A reqwest error with its whole source chain.
@@ -636,10 +568,6 @@ fn emit_download_status_ext(
     );
 }
 
-fn build_asset_download_url(version: &str, asset_name: &str) -> String {
-    format!("https://github.com/MetaCubeX/mihomo/releases/download/{version}/{asset_name}")
-}
-
 /// Latest release tag (without the `v` prefix) of a GitHub repository, or
 /// `fallback` when it cannot be fetched or parsed. Goes through `get_text`, so
 /// the body is capped and retried on the other route like other metadata.
@@ -661,7 +589,7 @@ async fn fetch_release_from_api(client: UpdateClients) -> Result<GithubRelease, 
     // `get_text` caps the body and retries the other route when it fails after
     // the headers.
     let body = client
-        .get_text(MIHOMO_RELEASE_API)
+        .get_text(&release_api())
         .await
         .map_err(|e| format!("Failed to fetch release info: {e}"))?;
     serde_json::from_str(&body).map_err(|e| format!("Failed to parse release info: {e}"))
@@ -758,48 +686,11 @@ async fn fetch_tag_from_atom_feed(client: UpdateClients) -> Result<String, Strin
     // `get_text` also retries the other route when the body fails after the
     // headers, which a bare `get` + `.text()` could not.
     let text = client
-        .get_text(MIHOMO_ATOM_FEED)
+        .get_text(&atom_feed())
         .await
         .map_err(|e| format!("Failed to fetch Atom feed: {e}"))?;
 
     parse_tag_from_atom_feed(&text)
-}
-
-/// Construct a `GithubRelease` from a tag when only the Atom feed is available.
-///
-/// Generates all plausible asset names (v3, compatible, plain) so that
-/// `select_release_asset` can pick the right one using its existing logic.
-fn construct_release_from_tag(tag: &str) -> Result<GithubRelease, String> {
-    let (os_tag, arch_tag) = current_platform_tags()?;
-    // Windows uses .zip; all other platforms (including macOS) use .gz.
-    // Verified against actual MetaCubeX/mihomo release assets.
-    let ext = if os_tag == "windows" { "zip" } else { "gz" };
-
-    let mut assets = Vec::new();
-
-    // v3/compatible variants exist for all amd64 platforms
-    // (Linux, Windows, and macOS — verified against actual releases).
-    if arch_tag == "amd64" {
-        assets.push(GithubAsset {
-            name: format!("mihomo-{os_tag}-{arch_tag}-v3-{tag}.{ext}"),
-            digest: None,
-        });
-        assets.push(GithubAsset {
-            name: format!("mihomo-{os_tag}-{arch_tag}-compatible-{tag}.{ext}"),
-            digest: None,
-        });
-    }
-    // Always include the plain variant (common to all arches).
-    assets.push(GithubAsset {
-        name: format!("mihomo-{os_tag}-{arch_tag}-{tag}.{ext}"),
-        digest: None,
-    });
-
-    Ok(GithubRelease {
-        tag_name: tag.to_owned(),
-        assets,
-        body: None,
-    })
 }
 
 async fn fetch_latest_release(app: Option<&tauri::AppHandle>) -> Result<GithubRelease, String> {
@@ -826,9 +717,8 @@ async fn fetch_latest_release(app: Option<&tauri::AppHandle>) -> Result<GithubRe
         result = &mut api_handle => {
             match result {
                 Ok(Ok(release)) => {
-                    // Cache digests so get_expected_sha256 can skip the
-                    // rate-limited API call during the actual update.
-                    cache_digests(&release);
+                    // Reuse this release during installation.
+                    cache_plan(&release);
                     Ok(release)
                 }
                 Ok(Err(_)) => {
@@ -853,30 +743,13 @@ async fn fetch_latest_release(app: Option<&tauri::AppHandle>) -> Result<GithubRe
                         .map_err(|e| format!("API task failed: {e}"))
                         .and_then(|r| r)
                         .inspect(|release| {
-                            cache_digests(release);
+                            cache_plan(release);
                         })
                 }
                 Err(e) => Err(format!("Atom task panicked: {e}")),
             }
         }
     }
-}
-
-fn is_trusted_update_url(url: &str) -> bool {
-    if let Ok(parsed) = reqwest::Url::parse(url) {
-        // Enforce HTTPS scheme, mirroring the core check: this is the gate
-        // that actually guards binary downloads, so it must reject plaintext
-        // URLs even though its host check was already dot-safe.
-        if parsed.scheme() != "https" {
-            return false;
-        }
-        if let Some(host) = parsed.host_str() {
-            return TRUSTED_HOSTS
-                .iter()
-                .any(|&h| host == h || host.ends_with(&format!(".{h}")));
-        }
-    }
-    false
 }
 
 fn verify_sha256(file_path: &std::path::Path, expected_hash: &str) -> Result<(), String> {
@@ -901,63 +774,35 @@ fn verify_sha256(file_path: &std::path::Path, expected_hash: &str) -> Result<(),
     }
 }
 
-/// Resolve the expected SHA256 hash for a release asset.
-///
-/// Strategy (fastest → slowest):
-/// 1. **In-memory cache** — populated during `fetch_latest_release` when the
-///    REST API path succeeds.  Zero network I/O; bypasses rate limiting.
-/// 2. **REST API fallback** — fetches `/releases/tags/{version}` and extracts
-///    the `digest` field.  Subject to 60 req/hour unauthenticated rate limit.
-async fn get_expected_sha256(
-    app: Option<&tauri::AppHandle>,
-    version: &str,
-    asset_name: &str,
-) -> Result<String, String> {
-    // ── 1. Check digest cache ──
-    if let Ok(cache) = DIGEST_CACHE.lock() {
-        if let Some((cached_tag, digests)) = &*cache {
-            if cached_tag == version {
-                for (name, hash) in digests {
-                    if name == asset_name {
-                        return Ok(hash.clone());
-                    }
-                }
-            }
+/// Resolve the URL against an independently selected build. Never let a caller
+/// supply the expected hash, platform or archive member.
+async fn resolve_install(app: &tauri::AppHandle, url: &str) -> Result<InstallPlan, String> {
+    let (tag, _) = parse_github_release_info(url).ok_or("Invalid kernel release URL")?;
+    match Mihomo::plan_install(Channel::Pinned) {
+        Ok(pinned) if pinned.version.raw == tag => return require_selected_build(url, pinned),
+        Ok(_) | Err(zephyr_kernel::dist::DistError::MissingAsset) => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    if let Ok(cache) = PLAN_CACHE.lock() {
+        if let Some(plan) = cache.as_ref().filter(|plan| plan.url.as_str() == url) {
+            return Ok(plan.clone());
         }
     }
+    let client = build_metadata_client(Some(app)).await?;
+    let repo = zephyr_kernel::mihomo::DESCRIPTOR.source_repo;
+    let api = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
+    let body = client.get_text(&api).await?;
+    let release =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid kernel metadata: {e}"))?;
+    let plan = Mihomo::plan_install(Channel::Latest(&release)).map_err(|e| e.to_string())?;
+    require_selected_build(url, plan)
+}
 
-    // ── 2. Fall back to REST API ──
-    let client = build_metadata_client(app).await?;
-    let api_url = format!("https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/{version}");
-
-    // `get_text` retries the other route when the body fails after the headers.
-    let body = client
-        .get_text(&api_url)
-        .await
-        .map_err(|e| format!("Failed to fetch release info: {e}"))?;
-
-    let json: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Failed to parse JSON: {e}"))?;
-
-    let assets = json
-        .get("assets")
-        .unwrap_or(&serde_json::Value::Null)
-        .as_array()
-        .ok_or_else(|| "No assets found in release".to_owned())?;
-
-    for asset in assets {
-        if asset["name"].as_str() == Some(asset_name) {
-            if let Some(digest) = asset["digest"].as_str() {
-                if let Some(hash) = parse_digest(digest) {
-                    return Ok(hash);
-                }
-            }
-        }
+fn require_selected_build(url: &str, plan: InstallPlan) -> Result<InstallPlan, String> {
+    if url != plan.url.as_str() {
+        return Err("The release does not match the selected kernel build".to_owned());
     }
-
-    Err(format!(
-        "Could not find SHA256 hash for {asset_name}. Verification is required for security."
-    ))
+    Ok(plan)
 }
 
 async fn download_release_asset(
@@ -965,7 +810,7 @@ async fn download_release_asset(
     url: &str,
     dest_path: &std::path::Path,
     component: UpdateComponent,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     if !is_trusted_update_url(url) {
         return Err("Untrusted download URL: only github.com is allowed".to_owned());
     }
@@ -988,254 +833,47 @@ async fn download_release_asset(
             );
         },
     )
-    .await?;
-    Ok(())
+    .await
 }
 
-/// Detect x86_64-v3 microarchitecture-level support at runtime.
-///
-/// The v3 feature set requires: AVX, AVX2, BMI1, BMI2, F16C, FMA,
-/// LZCNT, MOVBE, OSXSAVE.  `is_x86_feature_detected!` checks both
-/// CPUID flags *and* OS/hypervisor XSAVE enablement, so a bare-metal
-/// CPU that supports AVX but runs under an OS that hasn't enabled
-/// XSAVE will correctly return `false`.
-#[cfg(target_arch = "x86_64")]
-fn supports_x86_64_v3() -> bool {
-    std::is_x86_feature_detected!("avx")
-        && std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("bmi1")
-        && std::is_x86_feature_detected!("bmi2")
-        && std::is_x86_feature_detected!("f16c")
-        && std::is_x86_feature_detected!("fma")
-        && std::is_x86_feature_detected!("lzcnt")
-        && std::is_x86_feature_detected!("movbe")
-}
-
-/// Pure selection logic — separated from runtime detection for testability.
-///
-/// # Three-branch asset selection
-///
-/// | # | Condition | Target asset |
-/// |---|-----------|--------------|
-/// | 1 | `x86_64` + v3 supported + v3 asset present | `mihomo-{os}-amd64-v3-{ver}.{ext}` |
-/// | 2 | `x86_64` + (v3 unsupported **or** v3 asset absent) | `mihomo-{os}-amd64-compatible-{ver}.{ext}` |
-/// | 3 | ARM64 / other arch | `mihomo-{os}-{arch}-{ver}.{ext}` (plain) |
-///
-/// Go-version variants (`go120`, `go121`, …) are always excluded so
-/// we pick the canonical build.
-fn select_release_asset_inner<'a>(
-    assets: &'a [GithubAsset],
-    os_tag: &str,
-    arch_tag: &str,
-    supports_v3: bool,
-) -> Result<&'a GithubAsset, String> {
-    let prefix = format!("mihomo-{os_tag}-{arch_tag}");
-
-    // Candidate filter: correct prefix, correct extension, no go-version variant.
-    let candidates: Vec<&GithubAsset> = assets
-        .iter()
-        .filter(|a| {
-            a.name.starts_with(&prefix)
-                && (a.name.ends_with(".zip") || a.name.ends_with(".gz"))
-                && !a.name.contains("-go")
-        })
-        .collect();
-
-    // ARM64 / non-amd64: no v3 or compatible variants exist.
-    if arch_tag != "amd64" {
-        return candidates
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("Could not find release asset for {os_tag}-{arch_tag}"));
-    }
-
-    // ── x86_64 branch 1: v3 (preferred) ──
-    if supports_v3 {
-        if let Some(v3) = candidates.iter().find(|a| a.name.contains("-v3-")) {
-            return Ok(v3);
-        }
-        // v3 asset missing — fall through to compatible.
-    }
-
-    // ── x86_64 branch 2: compatible (fallback) ──
-    if let Some(compat) = candidates.iter().find(|a| a.name.contains("-compatible-")) {
-        return Ok(compat);
-    }
-
-    // ── x86_64 branch 3: plain (no variant suffix) ──
-    // Filter out -v3- assets: running a v3 binary on a non-v3 CPU causes SIGILL.
-    candidates
-        .into_iter()
-        .find(|a| !a.name.contains("-v3-") && !a.name.contains("-compatible-"))
-        .ok_or_else(|| format!("Could not find release asset for {os_tag}-{arch_tag}"))
-}
-
-/// Select the best mihomo release asset for the current platform.
-///
-/// On `x86_64`, performs runtime v3 feature detection and prefers the
-/// v3 build when available, falling back to `compatible` if the CPU
-/// lacks v3 features **or** the v3 asset is absent from the release.
-fn select_release_asset(assets: &[GithubAsset]) -> Result<&GithubAsset, String> {
-    let (os_tag, arch_tag) = current_platform_tags()?;
-
-    #[cfg(target_arch = "x86_64")]
-    let supports_v3 = supports_x86_64_v3();
-    #[cfg(not(target_arch = "x86_64"))]
-    let supports_v3 = false;
-
-    select_release_asset_inner(assets, os_tag, arch_tag, supports_v3)
-}
-
-fn extract_from_zip(
-    archive_path: &std::path::Path,
-    exe_path: &std::path::Path,
-) -> Result<(), String> {
-    let file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Failed to read ZIP: {e}"))?;
-    let expected = core_manager::core_binary_name();
-
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
-        // Reject symlinks outright — not silently skip
-        if file.is_symlink() {
-            return Err("Refusing to extract symlink from ZIP".to_owned());
-        }
-        let name = file
-            .name()
-            .map_err(|e| format!("Invalid ZIP entry name: {e}"))?;
-        if name.contains("..") || name.starts_with('/') || name.starts_with('\\') {
-            return Err(format!("Malicious ZIP path detected: {name}"));
-        }
-        let lower = name.to_lowercase();
-        #[cfg(target_os = "windows")]
-        let matched = lower.ends_with(".exe");
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let matched = lower.ends_with("/mihomo") || lower == "mihomo";
-        if matched || lower.ends_with(expected) {
-            // Zip bomb detection: check uncompressed size and compression ratio
-            let uncompressed = file.size();
-            let compressed = file.compressed_size();
-            if uncompressed > 200 * 1024 * 1024 {
-                return Err("ZIP entry uncompressed size exceeds 200 MB limit".to_owned());
-            }
-            if compressed > 0 && uncompressed > compressed.saturating_mul(200) {
-                return Err(
-                    "Suspicious ZIP compression ratio detected (possible zip bomb)".to_owned(),
-                );
-            }
-            let mut out_file = std::fs::File::create(exe_path).map_err(|e| e.to_string())?;
-            let written = std::io::copy(&mut file, &mut out_file).map_err(|e| e.to_string())?;
-            if written == 0 {
-                return Err("Extracted core binary is empty".to_owned());
-            }
-            return Ok(());
-        }
-    }
-    Err("No executable found in ZIP".to_owned())
-}
-
-fn extract_from_gz(
-    archive_path: &std::path::Path,
-    exe_path: &std::path::Path,
-) -> Result<(), String> {
-    let file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
-    let compressed_size = file.metadata().map_err(|e| e.to_string())?.len();
-    let mut decoder = GzDecoder::new(file);
-
-    let temp_tar_path = archive_path.with_extension("tar");
-    let mut temp_decompressed = std::fs::File::create(&temp_tar_path).map_err(|e| e.to_string())?;
-    let mut total_decompressed = 0_u64;
-    let mut buffer = [0u8; 8192];
-    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-    loop {
-        let n = decoder.read(&mut buffer).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        total_decompressed += n as u64;
-        if total_decompressed > 200 * 1024 * 1024 {
-            let _ = std::fs::remove_file(&temp_tar_path);
-            return Err("Decompressed gz too large".to_owned());
-        }
-        // Bomb ratio check: use multiplication to avoid integer division edge cases
-        if total_decompressed > 64 * 1024
-            && compressed_size > 0
-            && total_decompressed > compressed_size.saturating_mul(200)
-        {
-            let _ = std::fs::remove_file(&temp_tar_path);
-            return Err("Suspicious compression ratio detected (possible zip bomb)".to_owned());
-        }
-        temp_decompressed
-            .write_all(buffer.get(..n).unwrap_or(&[]))
-            .map_err(|e| e.to_string())?;
-    }
-    temp_decompressed.sync_all().map_err(|e| e.to_string())?;
-
-    let mut decomp_file = std::fs::File::open(&temp_tar_path).map_err(|e| e.to_string())?;
-    let mut magic = [0u8; 265];
-    let n = decomp_file.read(&mut magic).unwrap_or(0);
-    decomp_file
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| e.to_string())?;
-
-    if n >= 262 && &magic[257..262] == b"ustar" {
-        let mut archive = tar::Archive::new(decomp_file);
-        let expected = core_manager::core_binary_name();
-        for entry in archive
-            .entries()
-            .map_err(|e| format!("Failed to parse tar entries: {e}"))?
-        {
-            let mut entry_inner = entry.map_err(|e| e.to_string())?;
-            // Reject symlinks and hard links outright
-            let entry_type = entry_inner.header().entry_type();
-            if entry_type.is_symlink() || entry_type.is_hard_link() {
-                let _ = std::fs::remove_file(&temp_tar_path);
-                return Err("Refusing to extract linked TAR entry".to_owned());
-            }
-            let path = entry_inner.path().map_err(|e| e.to_string())?;
-            let path_str = path.to_string_lossy().replace('\\', "/");
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if path_str.contains("..") || path_str.starts_with('/') {
-                let _ = std::fs::remove_file(&temp_tar_path);
-                return Err(format!("Malicious TAR path detected: {path_str}"));
-            }
-            #[cfg(target_os = "windows")]
-            let matched = file_name.eq_ignore_ascii_case(expected);
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            let matched = file_name == expected;
-            if matched {
-                let mut out_file = std::fs::File::create(exe_path).map_err(|e| e.to_string())?;
-                let written =
-                    std::io::copy(&mut entry_inner, &mut out_file).map_err(|e| e.to_string())?;
-                let _ = std::fs::remove_file(&temp_tar_path);
-                if written == 0 {
-                    return Err("Extracted core binary is empty".to_owned());
-                }
-                return Ok(());
-            }
-        }
-        let _ = std::fs::remove_file(&temp_tar_path);
-        Err("No executable found in tar.gz".to_owned())
-    } else {
-        let mut out_file = std::fs::File::create(exe_path).map_err(|e| e.to_string())?;
-        std::io::copy(&mut decomp_file, &mut out_file).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(&temp_tar_path);
-        Ok(())
-    }
-}
-
+/// Extract only the planned executable, never an archive-provided path.
 fn extract_core_binary(
     archive_path: &std::path::Path,
     exe_path: &std::path::Path,
-    url: &str,
+    plan: &InstallPlan,
 ) -> Result<(), String> {
-    if url.ends_with(".zip") {
-        return extract_from_zip(archive_path, exe_path);
+    let file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
+    match plan.archive {
+        ArchiveKind::Zip => {
+            let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+            if zip.len() != 1 {
+                return Err("Unexpected ZIP contents".to_owned());
+            }
+            let entry = zip.by_index(0).map_err(|e| e.to_string())?;
+            let name = entry.name().map_err(|e| e.to_string())?;
+            if entry.is_symlink() || Some(name.as_ref()) != plan.member.as_deref() {
+                return Err("Unexpected ZIP member".to_owned());
+            }
+            let compressed = entry.compressed_size();
+            write_kernel_binary(entry, compressed, exe_path)
+        }
+        ArchiveKind::Gz => write_kernel_binary(GzDecoder::new(file), plan.size, exe_path),
+        ArchiveKind::TarGz => Err("Unexpected archive for the bundled kernel".to_owned()),
     }
-    if url.ends_with(".gz") {
-        return extract_from_gz(archive_path, exe_path);
+}
+
+fn write_kernel_binary(
+    source: impl std::io::Read,
+    compressed: u64,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let limit = (200 * 1024 * 1024).min(compressed.saturating_mul(200));
+    let mut out = std::fs::File::create_new(path).map_err(|e| e.to_string())?;
+    let count = std::io::copy(&mut source.take(limit + 1), &mut out).map_err(|e| e.to_string())?;
+    if count == 0 || count > limit {
+        return Err("Empty or oversized kernel executable".to_owned());
     }
-    Err("Unsupported asset format, expected .zip or .gz".to_owned())
+    out.sync_all().map_err(|e| e.to_string())
 }
 
 #[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
@@ -1301,106 +939,13 @@ pub async fn get_latest_client_versions(app: tauri::AppHandle) -> Result<ClientV
 #[command]
 pub async fn get_latest_version(app: tauri::AppHandle) -> Result<UpdateInfo, String> {
     let release = fetch_latest_release(Some(&app)).await?;
-    let asset = select_release_asset(&release.assets)?;
-    let version = release.tag_name;
+    let asset = release_asset(&release).map_err(|e| e.to_string())?;
+    let version = release.tag_name.clone();
 
     Ok(UpdateInfo {
         download_url: build_asset_download_url(&version, &asset.name),
         version,
     })
-}
-
-/// Validates that a version string follows the semantic versioning pattern
-fn validate_version_format(version: &str) -> bool {
-    if !version.starts_with('v') {
-        return false;
-    }
-
-    if version.len() < 3 || version.len() > 25 {
-        return false;
-    }
-
-    // Security: reject path traversal and special characters
-    if version.contains("..")
-        || version.contains('/')
-        || version.contains('\\')
-        || version.contains('\0')
-        || version.contains('<')
-        || version.contains('>')
-        || version.contains('|')
-        || version.contains('&')
-        || version.contains(';')
-        || version.contains('$')
-        || version.contains('`')
-        || version.contains('\n')
-        || version.contains('\r')
-    {
-        return false;
-    }
-
-    let version_part = &version[1..];
-    let (main_version, _pre_release) = if let Some(idx) = version_part.find('-') {
-        (&version_part[..idx], Some(&version_part[idx + 1..]))
-    } else {
-        (version_part, None)
-    };
-
-    let parts: Vec<&str> = main_version.split('.').collect();
-    if parts.len() != 3 {
-        return false;
-    }
-
-    for part in parts {
-        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
-            return false;
-        }
-    }
-
-    true
-}
-
-fn parse_github_release_info(url: &str) -> Option<(String, String)> {
-    if let Ok(parsed) = reqwest::Url::parse(url) {
-        if parsed.host_str() != Some("github.com") {
-            return None; // Only allow direct github.com URLs
-        }
-
-        let segments: Vec<&str> = parsed.path_segments()?.collect();
-
-        if segments.len() >= 5
-            && segments.first().is_some_and(|s| *s == "MetaCubeX")
-            && segments.get(1).is_some_and(|s| *s == "mihomo")
-            && segments.get(2).is_some_and(|s| *s == "releases")
-            && segments.get(3).is_some_and(|s| *s == "download")
-        {
-            let version = segments.get(4).map(|s| (*s).to_owned()).unwrap_or_default();
-            let asset_name = segments.get(5).map(|s| (*s).to_owned()).unwrap_or_default();
-
-            if !validate_version_format(&version) {
-                return None;
-            }
-
-            let asset_lower = asset_name.to_lowercase();
-            if !asset_lower.starts_with("mihomo-") {
-                return None;
-            }
-            if !asset_lower.ends_with(".zip") && !asset_lower.ends_with(".gz") {
-                return None;
-            }
-            if asset_name.contains("..")
-                || asset_name.contains('/')
-                || asset_name.contains('\\')
-                || asset_name.contains('\0')
-                || asset_name.contains('<')
-                || asset_name.contains('>')
-            {
-                return None;
-            }
-
-            return Some((version, asset_name));
-        }
-    }
-    None
 }
 
 /// Steps 1 and 2 of the update's swap: the current binary moves to the
@@ -1469,17 +1014,21 @@ async fn swap_in_new_binary(
 /// every path, and so is the extracted binary when extraction fails.
 async fn fetch_core_binary(
     window: &Window,
-    url: &str,
-    version: &str,
-    asset_name: &str,
+    plan: InstallPlan,
     core_dir: &std::path::Path,
 ) -> Result<std::path::PathBuf, String> {
     // Use unpredictable temp file names to prevent TOCTOU attacks
     let temp_suffix = uuid::Uuid::new_v4();
     let archive_path = core_dir.join(format!("core_update_{temp_suffix}.tmp"));
 
-    remove_on_err(
-        download_release_asset(window, url, &archive_path, UpdateComponent::Core).await,
+    let downloaded = remove_on_err(
+        download_release_asset(
+            window,
+            plan.url.as_str(),
+            &archive_path,
+            UpdateComponent::Core,
+        )
+        .await,
         &archive_path,
     )
     .await?;
@@ -1490,13 +1039,12 @@ async fn fetch_core_binary(
         "Verifying file integrity...",
         82,
     );
-    let expected_hash = remove_on_err(
-        get_expected_sha256(Some(window.app_handle()), version, asset_name).await,
-        &archive_path,
-    )
-    .await?;
+    if downloaded != plan.size {
+        let _ = tokio::fs::remove_file(&archive_path).await;
+        return Err("Kernel archive size mismatch".to_owned());
+    }
     remove_on_err(
-        verify_sha256_blocking(&archive_path, &expected_hash).await,
+        verify_sha256_blocking(&archive_path, plan.expected_sha256.as_str()).await,
         &archive_path,
     )
     .await?;
@@ -1507,15 +1055,10 @@ async fn fetch_core_binary(
         "Download complete, extracting core...",
         84,
     );
-    let temp_exe_path = core_dir.join(format!(
-        "{}_{}.tmp",
-        core_manager::core_binary_name(),
-        temp_suffix
-    ));
+    let temp_exe_path = core_dir.join(format!("{}_{temp_suffix}.tmp", plan.install_name));
     let extracted = run_blocking("Core extraction", {
-        let (archive, exe, asset_url) =
-            (archive_path.clone(), temp_exe_path.clone(), url.to_owned());
-        move || extract_core_binary(&archive, &exe, &asset_url)
+        let (archive, exe) = (archive_path.clone(), temp_exe_path.clone());
+        move || extract_core_binary(&archive, &exe, &plan)
     })
     .await;
     let _ = tokio::fs::remove_file(&archive_path).await;
@@ -1543,15 +1086,9 @@ async fn update_core_inner(
         4,
     );
 
-    let (version, asset_name) = parse_github_release_info(&url).ok_or_else(|| {
-        "Invalid update URL: only official MetaCubeX/mihomo GitHub releases are supported"
-            .to_owned()
-    })?;
-
+    let plan = resolve_install(app, &url).await?;
     let paths = core_manager::ensure_app_storage(app)?;
-
-    let temp_exe_path =
-        fetch_core_binary(&window, &url, &version, &asset_name, &paths.core_dir).await?;
+    let temp_exe_path = fetch_core_binary(&window, plan, &paths.core_dir).await?;
 
     emit_download_status_ext(
         &window,
@@ -2405,39 +1942,14 @@ fn select_client_asset_inner<'a>(
     Err("No suitable installer asset found for this platform".to_owned())
 }
 
-/// Whether `remote` is a newer dotted version than `local`
-/// ("v1.19.8" against "1.19.7"): numeric components compare in order; with
-/// equal numbers, a stable release is newer than a pre-release of it.
 fn version_is_newer(remote: &str, local: &str) -> bool {
-    fn parse(version: &str) -> (Vec<u64>, bool) {
-        let stripped = strip_version_prefix(version);
-        let (main, pre_release) = match stripped.split_once('-') {
-            Some((main, _)) => (main, true),
-            None => (stripped, false),
-        };
-        let parts = main
-            .split('.')
-            .map(|part| {
-                part.chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse::<u64>()
-                    .unwrap_or(0)
-            })
-            .collect();
-        (parts, pre_release)
+    match (
+        KernelVersion::parse_token(remote),
+        KernelVersion::parse_token(local),
+    ) {
+        (Ok(candidate), Ok(installed)) => candidate.cmp_precedence(&installed).is_gt(),
+        _ => false,
     }
-    let (remote_parts, remote_pre) = parse(remote);
-    let (local_parts, local_pre) = parse(local);
-    let len = remote_parts.len().max(local_parts.len());
-    for i in 0..len {
-        let remote_part = remote_parts.get(i).copied().unwrap_or(0);
-        let local_part = local_parts.get(i).copied().unwrap_or(0);
-        if remote_part != local_part {
-            return remote_part > local_part;
-        }
-    }
-    local_pre && !remote_pre
 }
 
 /// Whether a newer core release exists than the core installed here.
@@ -2991,103 +2503,12 @@ mod tests {
         set(0, 0, false);
     }
 
-    // ── select_release_asset_inner tests ──
-
     fn make_asset(name: &str) -> GithubAsset {
         GithubAsset {
             name: name.to_owned(),
             digest: None,
+            size: None,
         }
-    }
-
-    /// Path 1: v3-capable CPU + v3 asset present → selects v3.
-    #[test]
-    fn test_select_asset_v3_on_v3_cpu() {
-        let assets = vec![
-            make_asset("mihomo-windows-amd64-v1.19.28.zip"),
-            make_asset("mihomo-windows-amd64-compatible-v1.19.28.zip"),
-            make_asset("mihomo-windows-amd64-v3-v1.19.28.zip"),
-            make_asset("mihomo-windows-amd64-v3-go120-v1.19.28.zip"),
-        ];
-        let sel = select_release_asset_inner(&assets, "windows", "amd64", true).unwrap();
-        assert_eq!(sel.name, "mihomo-windows-amd64-v3-v1.19.28.zip");
-    }
-
-    /// Path 2: non-v3 CPU → selects compatible.
-    #[test]
-    fn test_select_asset_compatible_on_old_cpu() {
-        let assets = vec![
-            make_asset("mihomo-windows-amd64-v1.19.28.zip"),
-            make_asset("mihomo-windows-amd64-compatible-v1.19.28.zip"),
-            make_asset("mihomo-windows-amd64-v3-v1.19.28.zip"),
-        ];
-        let sel = select_release_asset_inner(&assets, "windows", "amd64", false).unwrap();
-        assert_eq!(sel.name, "mihomo-windows-amd64-compatible-v1.19.28.zip");
-    }
-
-    /// Path 3: ARM64 → selects plain arm64 asset (no variant logic).
-    #[test]
-    fn test_select_asset_arm64() {
-        let assets = vec![
-            make_asset("mihomo-linux-arm64-v1.19.28.gz"),
-            make_asset("mihomo-windows-arm64-v1.19.28.zip"),
-        ];
-        let sel = select_release_asset_inner(&assets, "windows", "arm64", false).unwrap();
-        assert_eq!(sel.name, "mihomo-windows-arm64-v1.19.28.zip");
-    }
-
-    /// Path 4: v3 CPU but v3 asset missing → falls back to compatible.
-    #[test]
-    fn test_select_asset_v3_missing_fallback() {
-        let assets = vec![
-            make_asset("mihomo-linux-amd64-v1.19.28.gz"),
-            make_asset("mihomo-linux-amd64-compatible-v1.19.28.gz"),
-            // No -v3- asset!
-        ];
-        let sel = select_release_asset_inner(&assets, "linux", "amd64", true).unwrap();
-        assert_eq!(sel.name, "mihomo-linux-amd64-compatible-v1.19.28.gz");
-    }
-
-    /// Go-version variants (go120, go121, …) must never be selected.
-    #[test]
-    fn test_select_asset_excludes_go_variants() {
-        let assets = vec![
-            make_asset("mihomo-windows-amd64-v3-go120-v1.19.28.zip"),
-            make_asset("mihomo-windows-amd64-v3-go124-v1.19.28.zip"),
-            make_asset("mihomo-windows-amd64-compatible-v1.19.28.zip"),
-        ];
-        // v3 is "supported" but only go-variants exist → should fall back to compatible.
-        let sel = select_release_asset_inner(&assets, "windows", "amd64", true).unwrap();
-        assert_eq!(sel.name, "mihomo-windows-amd64-compatible-v1.19.28.zip");
-    }
-
-    /// No matching asset at all → error.
-    #[test]
-    fn test_select_asset_not_found() {
-        let assets = vec![make_asset("mihomo-darwin-arm64-v1.19.28.gz")];
-        let result = select_release_asset_inner(&assets, "windows", "amd64", true);
-        assert!(result.is_err());
-    }
-
-    /// Branch 3 safety: non-v3 CPU, no compatible asset, v3 asset present →
-    /// must select the plain asset, never the v3 asset (would cause SIGILL).
-    #[test]
-    fn test_select_asset_branch3_never_v3_on_old_cpu() {
-        let assets = vec![
-            make_asset("mihomo-windows-amd64-v3-v1.19.28.zip"),
-            make_asset("mihomo-windows-amd64-v1.19.28.zip"),
-        ];
-        let sel = select_release_asset_inner(&assets, "windows", "amd64", false).unwrap();
-        assert_eq!(sel.name, "mihomo-windows-amd64-v1.19.28.zip");
-    }
-
-    /// Branch 3 safety: v3 CPU but no v3/compatible assets, only plain →
-    /// should select the plain asset.
-    #[test]
-    fn test_select_asset_branch3_plain_only() {
-        let assets = vec![make_asset("mihomo-linux-amd64-v1.19.28.gz")];
-        let sel = select_release_asset_inner(&assets, "linux", "amd64", true).unwrap();
-        assert_eq!(sel.name, "mihomo-linux-amd64-v1.19.28.gz");
     }
 
     // ── select_client_asset_inner tests ──
@@ -3206,23 +2627,6 @@ mod tests {
         assert!(!version_is_newer("v1.19.8-alpha.1", "v1.19.8-alpha.1"));
     }
 
-    // ── construct_release_from_tag tests ──
-
-    /// Constructing from a tag produces assets that `select_release_asset_inner` can resolve.
-    #[test]
-    fn test_construct_release_amd64_v3() {
-        let release = construct_release_from_tag("v1.19.28").unwrap();
-        assert_eq!(release.tag_name, "v1.19.28");
-        let (os_tag, arch_tag) = current_platform_tags().unwrap();
-        // v3/compatible variants are generated for all amd64 platforms
-        // (Linux, Windows, macOS — verified against actual releases).
-        if arch_tag == "amd64" {
-            assert!(release.assets.len() >= 3); // v3 + compatible + plain
-            let sel = select_release_asset_inner(&release.assets, os_tag, arch_tag, true).unwrap();
-            assert!(sel.name.contains("-v3-"));
-        }
-    }
-
     /// Atom feed XML parsing: extract tag from a minimal valid feed.
     #[test]
     fn test_atom_feed_parsing() {
@@ -3330,6 +2734,10 @@ mod tests {
         assert!(!is_prerelease("v1.19.28"));
     }
 
+    fn parse_digest(value: &str) -> Option<String> {
+        zephyr_kernel::manifest::Sha256Hex::from_digest(value).map(|hash| hash.as_str().to_owned())
+    }
+
     // ── parse_digest tests ──
 
     #[test]
@@ -3362,32 +2770,20 @@ mod tests {
         assert_eq!(parse_digest(&digest), None);
     }
 
-    // ── cache_digests + get_expected_sha256 cache lookup tests ──
-
     #[test]
-    fn test_cache_digests_populates_cache() {
-        let release = GithubRelease {
-            tag_name: "v1.19.28".to_owned(),
-            assets: vec![
-                GithubAsset {
-                    name: "mihomo-windows-amd64-v3-v1.19.28.zip".to_owned(),
-                    digest: Some(format!("sha256:{}", "a".repeat(64))),
-                },
-                GithubAsset {
-                    name: "mihomo-linux-arm64-v1.19.28.gz".to_owned(),
-                    digest: None,
-                },
-            ],
-            body: None,
-        };
-        cache_digests(&release);
-
-        // Clone out of the lock to avoid holding the MutexGuard.
-        let (tag, digests) = DIGEST_CACHE.lock().unwrap().clone().unwrap();
-        assert_eq!(tag, "v1.19.28");
-        assert_eq!(digests.len(), 1); // Only the asset with a digest
-        let first = digests.first().unwrap();
-        assert_eq!(first.0, "mihomo-windows-amd64-v3-v1.19.28.zip");
+    fn release_hint_cannot_populate_install_cache() {
+        let mut release = construct_release_from_tag("v1.19.28").unwrap();
+        cache_plan(&release);
+        assert!(PLAN_CACHE.lock().unwrap().is_none());
+        for asset in &mut release.assets {
+            asset.digest = Some(format!("sha256:{}", "a".repeat(64)));
+            asset.size = Some(10);
+        }
+        cache_plan(&release);
+        let plan = PLAN_CACHE.lock().unwrap().take().unwrap();
+        assert_eq!(plan.version.raw, "v1.19.28");
+        assert_eq!(plan.size, 10);
+        assert!(require_selected_build("https://github.com/other", plan).is_err());
     }
 
     // -- Snapshot tests for URL formatting ---------------------------------
