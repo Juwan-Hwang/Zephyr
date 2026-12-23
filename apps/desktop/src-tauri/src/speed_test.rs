@@ -1107,7 +1107,7 @@ pub async fn speed_test_select_node(
             return Err("diagnostic selection cancelled".to_owned());
         }
         let sent = ClashApi::new(port, &secret)
-            .request_blocking(&client, &ClashRequest::select(SPEED_TEST_GROUP, name))
+            .request_blocking(&client, &ClashRequest::select(SPEED_TEST_GROUP, &name))
             .send();
         let response = sent.map_err(|error| {
             if crate::config_manager::reload_may_still_land(&error) {
