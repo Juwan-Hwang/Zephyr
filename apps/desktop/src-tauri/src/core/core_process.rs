@@ -3502,7 +3502,8 @@ async fn start_core_locked(
             if user_stopped_since(startup_stop_epoch) {
                 return Err(CORE_STOPPED_BEFORE_START.to_owned());
             }
-            write_file_secure(&run_config_path_for_write, &final_config)?;
+            let candidate = crate::kernel::preflight::Preflight::startup(&final_config);
+            write_file_secure(&run_config_path_for_write, candidate)?;
             if !preserve_rule_attribution {
                 crate::prism::host::invalidate_rule_insert_cache();
                 crate::prism::host::set_rule_annotations_confirmed(false);

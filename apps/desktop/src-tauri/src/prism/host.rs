@@ -574,117 +574,8 @@ pub(crate) struct ZephyrPrismHost {
 }
 
 impl ZephyrPrismHost {
-    const MAX_HTTP_STATUS_LINE: usize = 8192;
-
     pub(crate) const fn new(app: tauri::AppHandle) -> Self {
         Self { app }
-    }
-
-    /// Establish the connection before publishing a candidate, without sending it.
-    fn connect_reload(port: u16) -> Result<std::net::TcpStream, String> {
-        let stream = std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-            std::time::Duration::from_secs(2),
-        )
-        .map_err(|error| format!("Reload could not reach the core before dispatch: {error}"))?;
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .ok();
-        stream
-            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
-            .ok();
-        Ok(stream)
-    }
-
-    /// Synchronous HTTP PUT on the prepared local connection. Once the file has
-    /// been saved, transport failure means an unknown reload rather than a
-    /// failed file write, so extension callers still update their saved output.
-    fn http_put(
-        mut stream: std::net::TcpStream,
-        port: u16,
-        body: &str,
-        bearer: &str,
-    ) -> Option<u16> {
-        use std::io::{Read as _, Write as _};
-
-        let auth_header = if bearer.is_empty() {
-            String::new()
-        } else {
-            format!("Authorization: Bearer {bearer}\r\n")
-        };
-
-        let request = format!(
-            "PUT /configs?force=true HTTP/1.1\r\n\
-             Host: 127.0.0.1:{port}\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\
-             {auth_header}\
-             \r\n\
-             {body}",
-            body.len()
-        );
-
-        if stream.write_all(request.as_bytes()).is_err() {
-            return None;
-        }
-
-        // Read response status line (first line only)
-        let mut buf = [0u8; 256];
-        let mut response = Vec::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() || response.len() >= Self::MAX_HTTP_STATUS_LINE + 2 {
-                return None;
-            }
-            stream.set_read_timeout(Some(remaining)).ok()?;
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => response.extend_from_slice(buf.get(..n).unwrap_or_default()),
-            }
-            // Stop after we have the status line
-            if response.windows(2).any(|w| w == b"\r\n") {
-                break;
-            }
-        }
-
-        Self::parse_http_status(&response)
-    }
-
-    fn parse_http_status(response: &[u8]) -> Option<u16> {
-        // A truncated status line cannot confirm whether a reload completed.
-        let end = response.windows(2).position(|pair| pair == b"\r\n")?;
-        if end > Self::MAX_HTTP_STATUS_LINE {
-            return None;
-        }
-        let line = std::str::from_utf8(response.get(..end)?).ok()?;
-        if line.contains(['\r', '\n']) {
-            return None;
-        }
-        // Reject malformed status lines: require exactly "HTTP/<digit>.<digit>".
-        // This rejects "HTTP/ 200 OK", "HTTP/nonsense 200 OK", "HTTP/1.",
-        // "HTTP/1.1junk", etc.
-        let mut parts = line.split_whitespace();
-        let version = parts.next().unwrap_or("");
-        let vb = version.as_bytes();
-        if !(version.starts_with("HTTP/")
-            && vb.len() == 8
-            && vb.get(5).is_some_and(u8::is_ascii_digit)
-            && vb.get(6) == Some(&b'.')
-            && vb.get(7).is_some_and(u8::is_ascii_digit))
-        {
-            return None;
-        }
-        parts.next().and_then(|tok| {
-            // Reject malformed status tokens: the token must be exactly
-            // three ASCII digits (e.g. "204", not "0200" or "7").
-            if tok.len() == 3 && tok.bytes().all(|b| b.is_ascii_digit()) {
-                tok.parse::<u16>().ok()
-            } else {
-                None
-            }
-        })
     }
 }
 
@@ -1044,7 +935,20 @@ impl PrismHost for ZephyrPrismHost {
             endpoint
                 .as_ref()
                 .filter(|(port, _)| *port != 0)
-                .map(|(port, _)| Self::connect_reload(*port))
+                .map(|(port, secret)| {
+                    let checked = crate::kernel::preflight::Preflight::run(
+                        zephyr_kernel::ReloadSource::File(&run_config_path),
+                        zephyr_kernel::Canonical::Text(config_to_write),
+                    );
+                    let executor = crate::kernel::reload::ReloadExecutor::prepare(
+                        *port,
+                        secret,
+                        zephyr_kernel::ReloadCause::Prism,
+                        checked,
+                    )?;
+                    let stream = crate::kernel::reload::ReloadExecutor::connect_reload(*port)?;
+                    Ok::<_, String>((stream, executor))
+                })
                 .transpose()?
         };
 
@@ -1087,7 +991,7 @@ impl PrismHost for ZephyrPrismHost {
         }
         drop(compiled_sources);
 
-        let Some(connected_stream) = reload_stream else {
+        let Some((connected_stream, executor)) = reload_stream else {
             set_current_apply_http_status(None);
             return Ok(ApplyStatus {
                 files_saved: true,
@@ -1097,10 +1001,6 @@ impl PrismHost for ZephyrPrismHost {
             });
         };
 
-        // Mihomo's PUT /configs expects a JSON body {"path": "..."} to reload
-        // from disk — NOT the raw YAML config. Sending raw YAML with
-        // Content-Type: application/json causes a silent 400 Bad Request.
-        let body = serde_json::json!({ "path": run_config_path.to_string_lossy() }).to_string();
         // Snapshot the live-state generation before the reload: the PUT
         // below can block for seconds, and a snapshot taken only after
         // it returns would include a TUN preference recorded in the
@@ -1148,7 +1048,7 @@ impl PrismHost for ZephyrPrismHost {
                     restarted: false,
                 });
             }
-            let code = Self::http_put(connected_stream, *port, &body, secret);
+            let code = executor.reload_blocking(connected_stream);
             if code.is_some_and(crate::network_coordinator::is_http_success) {
                 confirmation_accepted = crate::speed_test::confirm_listener(
                     &self.app,
@@ -1593,36 +1493,6 @@ mod tests {
         let explicit =
             runtime_rules("<<: {rules: ['MATCH,REJECT']}\nrules: ['MATCH,DIRECT']\n").unwrap();
         assert_eq!(explicit, direct);
-    }
-
-    #[test]
-    fn reload_confirmation_requires_a_complete_http_status_line() {
-        let oversized = format!(
-            "HTTP/1.1 204 {}\r\n",
-            "x".repeat(ZephyrPrismHost::MAX_HTTP_STATUS_LINE)
-        );
-        assert_eq!(
-            ZephyrPrismHost::parse_http_status(oversized.as_bytes()),
-            None
-        );
-        assert_eq!(
-            ZephyrPrismHost::parse_http_status(b"HTTP/1.1 204 No Content\r\n\r\n"),
-            Some(204)
-        );
-        for response in [
-            "HTTP/1.1 204",
-            "HTTP/1.1 204 No Content\r",
-            "HTTP/1.1 204 No Content\n",
-            "HTTP/nonsense 204 No Content\r\n",
-            "HTTP/1.1 0204 No Content\r\n",
-            "HTTP/1.1 204 No Content\nX-Test: value\r\n",
-            "HTTP/1.1 204 No Content\rX-Test: value\r\n",
-        ] {
-            assert_eq!(
-                ZephyrPrismHost::parse_http_status(response.as_bytes()),
-                None
-            );
-        }
     }
 
     fn file_provider_yaml(path: &str) -> serde_yaml::Value {

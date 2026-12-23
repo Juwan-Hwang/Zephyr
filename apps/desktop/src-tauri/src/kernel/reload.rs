@@ -1,0 +1,258 @@
+//! One adapter-driven reload path. The caller keeps its locks, timeouts,
+//! listener confirmation and rollback policy across the transport operation.
+use super::{control::ClashApi, preflight::CheckedConfig};
+use crate::core_manager::core::ProxyEndpoint;
+use zephyr_kernel::{ClashRequest, Kernel, Platform, ReloadCause, ReloadPlan};
+
+/// A readable controller response with no listeners differs from no response.
+/// An expected endpoint is a fallback for existing Mihomo callers only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fact<T> {
+    Kernel(T),
+    Expected(T),
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RuntimeFacts {
+    pub endpoint: Fact<Option<ProxyEndpoint>>,
+}
+
+impl RuntimeFacts {
+    pub(crate) const fn reported(endpoint: Option<ProxyEndpoint>) -> Self {
+        Self {
+            endpoint: Fact::Kernel(endpoint),
+        }
+    }
+
+    pub(crate) const fn expected(endpoint: Option<ProxyEndpoint>) -> Self {
+        Self {
+            endpoint: Fact::Expected(endpoint),
+        }
+    }
+}
+
+/// Prepare before dispatch. A failure here means nothing has been sent.
+/// Once dispatched, callers need the original transport error to distinguish
+/// a failed connection from a lost response to a possibly applied request.
+pub(crate) struct ReloadExecutor<'a> {
+    api: ClashApi<'a>,
+    request: ClashRequest,
+}
+
+impl<'a> ReloadExecutor<'a> {
+    const MAX_HTTP_STATUS_LINE: usize = 8192;
+
+    pub(crate) fn prepare(
+        port: u16,
+        secret: &'a str,
+        cause: ReloadCause,
+        config: CheckedConfig<'_>,
+    ) -> Result<Self, String> {
+        let kernel = Kernel::default();
+        // ApiReplace is non-disruptive and runs immediately for every cause.
+        let request = match kernel.reload_plan(Platform::current()) {
+            ReloadPlan::ApiReplace => kernel
+                .clash_dialect()
+                .and_then(|dialect| dialect.put_configs(config.source()))
+                .ok_or_else(|| format!("Kernel does not support {cause:?} reload"))?,
+        };
+        Ok(Self {
+            api: ClashApi::new(port, secret),
+            request,
+        })
+    }
+
+    pub(crate) async fn reload(
+        self,
+        client: &reqwest::Client,
+    ) -> reqwest::Result<reqwest::Response> {
+        self.api.request(client, &self.request).send().await
+    }
+
+    pub(crate) fn reload_sync(
+        self,
+        client: &reqwest::blocking::Client,
+    ) -> reqwest::Result<reqwest::blocking::Response> {
+        self.api.request_blocking(client, &self.request).send()
+    }
+
+    /// Establish the connection before publishing a candidate, without sending it.
+    pub(crate) fn connect_reload(port: u16) -> Result<std::net::TcpStream, String> {
+        let stream = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_secs(2),
+        )
+        .map_err(|error| format!("Reload could not reach the core before dispatch: {error}"))?;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
+        Ok(stream)
+    }
+
+    /// Synchronous HTTP PUT on the prepared local connection. Once the file has
+    /// been saved, transport failure means an unknown reload rather than a
+    /// failed file write, so extension callers still update their saved output.
+    pub(crate) fn reload_blocking(self, mut stream: std::net::TcpStream) -> Option<u16> {
+        use std::io::{Read as _, Write as _};
+        let put = self.request;
+        let path = put.path_and_query();
+        let method = put.method.as_str();
+        let body = put.body?.to_string();
+        let port = self.api.port;
+        let auth_header = self.api.authorization();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             {auth_header}\
+             \r\n\
+             {body}",
+            body.len()
+        );
+
+        if stream.write_all(request.as_bytes()).is_err() {
+            return None;
+        }
+
+        // Read response status line (first line only)
+        let mut buf = [0u8; 256];
+        let mut response = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() || response.len() >= Self::MAX_HTTP_STATUS_LINE + 2 {
+                return None;
+            }
+            stream.set_read_timeout(Some(remaining)).ok()?;
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => response.extend_from_slice(buf.get(..n).unwrap_or_default()),
+            }
+            // Stop after we have the status line
+            if response.windows(2).any(|w| w == b"\r\n") {
+                break;
+            }
+        }
+
+        Self::parse_http_status(&response)
+    }
+
+    fn parse_http_status(response: &[u8]) -> Option<u16> {
+        // A truncated status line cannot confirm whether a reload completed.
+        let end = response.windows(2).position(|pair| pair == b"\r\n")?;
+        if end > Self::MAX_HTTP_STATUS_LINE {
+            return None;
+        }
+        let line = std::str::from_utf8(response.get(..end)?).ok()?;
+        if line.contains(['\r', '\n']) {
+            return None;
+        }
+        // Reject malformed status lines: require exactly "HTTP/<digit>.<digit>".
+        // This rejects "HTTP/ 200 OK", "HTTP/nonsense 200 OK", "HTTP/1.",
+        // "HTTP/1.1junk", etc.
+        let mut parts = line.split_whitespace();
+        let version = parts.next().unwrap_or("");
+        let vb = version.as_bytes();
+        if !(version.starts_with("HTTP/")
+            && vb.len() == 8
+            && vb.get(5).is_some_and(u8::is_ascii_digit)
+            && vb.get(6) == Some(&b'.')
+            && vb.get(7).is_some_and(u8::is_ascii_digit))
+        {
+            return None;
+        }
+        parts.next().and_then(|tok| {
+            // Reject malformed status tokens: the token must be exactly
+            // three ASCII digits (e.g. "204", not "0200" or "7").
+            if tok.len() == 3 && tok.bytes().all(|b| b.is_ascii_digit()) {
+                tok.parse::<u16>().ok()
+            } else {
+                None
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reload_confirmation_requires_a_complete_http_status_line() {
+        let oversized = format!(
+            "HTTP/1.1 204 {}\r\n",
+            "x".repeat(ReloadExecutor::MAX_HTTP_STATUS_LINE)
+        );
+        assert_eq!(
+            ReloadExecutor::parse_http_status(oversized.as_bytes()),
+            None
+        );
+        assert_eq!(
+            ReloadExecutor::parse_http_status(b"HTTP/1.1 204 No Content\r\n\r\n"),
+            Some(204)
+        );
+        for response in [
+            "HTTP/1.1 204",
+            "HTTP/1.1 204 No Content\r",
+            "HTTP/1.1 204 No Content\n",
+            "HTTP/nonsense 204 No Content\r\n",
+            "HTTP/1.1 0204 No Content\r\n",
+            "HTTP/1.1 204 No Content\nX-Test: value\r\n",
+            "HTTP/1.1 204 No Content\rX-Test: value\r\n",
+        ] {
+            assert_eq!(ReloadExecutor::parse_http_status(response.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn preconnected_reload_sends_exactly_the_file_request() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::kernel::preflight::Preflight;
+        use std::io::{Read as _, Write as _};
+        use zephyr_kernel::{Canonical, ReloadSource};
+
+        for (secret, auth) in [("", ""), ("test", "Authorization: Bearer test\r\n")] {
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            let port = listener.local_addr()?.port();
+            let source = ReloadSource::File(std::path::Path::new("core/run_config.yaml"));
+            let candidate = Preflight::run(source, Canonical::Text("mode: rule"));
+            let request = ReloadExecutor::prepare(port, secret, ReloadCause::Prism, candidate)?;
+            let stream = ReloadExecutor::connect_reload(port)?;
+            let (mut peer, _) = listener.accept()?;
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+            peer.set_nonblocking(true)?;
+            assert!(peer
+                .peek(&mut [0])
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock));
+            peer.set_nonblocking(false)?;
+            let server = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+                let body = br#"{"path":"core/run_config.yaml"}"#;
+                let mut data = Vec::new();
+                while !data.ends_with(body) && data.len() < 1024 {
+                    let mut chunk = [0; 128];
+                    let count = peer.read(&mut chunk)?;
+                    if count == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(chunk.get(..count).unwrap_or_default());
+                }
+                peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")?;
+                Ok(data)
+            });
+            let code = request.reload_blocking(stream);
+            let bytes = server
+                .join()
+                .map_err(|_panic| "local receiver panicked")??;
+            let body = r#"{"path":"core/run_config.yaml"}"#;
+            let expected = format!("PUT /configs?force=true HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{auth}\r\n{body}", body.len());
+            assert_eq!(bytes, expected.as_bytes());
+            assert_eq!(code, Some(204));
+        }
+        Ok(())
+    }
+}

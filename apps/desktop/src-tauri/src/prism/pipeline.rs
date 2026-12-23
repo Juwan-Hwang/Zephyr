@@ -1,5 +1,6 @@
 //! Shared pipeline for executing scripts with config write-back and hot-reload.
 
+use crate::kernel::reload::RuntimeFacts;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -264,18 +265,27 @@ fn send_hot_reload(
     secret: &str,
     run_config_path: &str,
 ) -> Result<(), ReloadError> {
-    let url = format!("http://127.0.0.1:{port}/configs?force=true");
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
         .build()
         .map_err(|e| ReloadError::not_applied(format!("HTTP client error: {e}")))?;
-    // Mihomo PUT /configs expects {"path": "..."} to reload from file
-    let body = serde_json::json!({ "path": run_config_path });
-    let listener = std::fs::read_to_string(run_config_path)
-        .ok()
-        .map(|config| crate::speed_test::route_from_config(&config))
+    let config = std::fs::read_to_string(run_config_path).ok();
+    let listener = config
+        .as_deref()
+        .map(crate::speed_test::route_from_config)
         .unwrap_or_default();
+    let checked = crate::kernel::preflight::Preflight::run(
+        zephyr_kernel::ReloadSource::File(std::path::Path::new(run_config_path)),
+        zephyr_kernel::Canonical::Text(config.as_deref().unwrap_or_default()),
+    );
+    let executor = crate::kernel::reload::ReloadExecutor::prepare(
+        port,
+        secret,
+        zephyr_kernel::ReloadCause::Prism,
+        checked,
+    )
+    .map_err(ReloadError::not_applied)?;
     let diagnostics = crate::speed_test::ReloadGuard::acquire();
     let requested_instance = {
         let state = app.state::<MihomoState>();
@@ -291,11 +301,7 @@ fn send_hot_reload(
         drop(diagnostics);
         return Err(ReloadError::shutdown_skipped());
     }
-    let sent = client
-        .put(&url)
-        .header("Authorization", format!("Bearer {secret}"))
-        .json(&body)
-        .send();
+    let sent = executor.reload_sync(&client);
     let resp = match sent {
         Ok(response) => response,
         Err(error) => {
@@ -335,9 +341,8 @@ fn send_hot_reload(
         Ok(())
     } else {
         Err(ReloadError::not_applied(format!(
-            "Failed: {} - {}",
-            resp.status(),
-            resp.text().unwrap_or_default()
+            "Failed: {}",
+            resp.status()
         )))
     }
 }
@@ -441,8 +446,8 @@ fn record_reloaded_endpoint(
     confirmed: Option<&serde_json::Value>,
     run_config_path: &str,
 ) {
-    if let Some(endpoint) = reloaded_endpoint(confirmed, run_config_path) {
-        crate::config_manager::record_reloaded_endpoint(app, core_instance, revision, endpoint);
+    if let Some(facts) = reloaded_endpoint(confirmed, run_config_path) {
+        crate::config_manager::record_reloaded_endpoint(app, core_instance, revision, facts);
     }
 }
 
@@ -466,7 +471,7 @@ fn record_reported_endpoint(
             app,
             core_instance,
             revision,
-            crate::config_manager::endpoint_from_core_configs(&answer),
+            RuntimeFacts::reported(crate::config_manager::endpoint_from_core_configs(&answer)),
         );
     }
 }
@@ -478,15 +483,17 @@ fn record_reported_endpoint(
 fn reloaded_endpoint(
     confirmed: Option<&serde_json::Value>,
     run_config_path: &str,
-) -> Option<Option<crate::core_manager::core::ProxyEndpoint>> {
+) -> Option<RuntimeFacts> {
     if let Some(answer) = confirmed {
-        return Some(crate::config_manager::endpoint_from_core_configs(answer));
+        return Some(RuntimeFacts::reported(
+            crate::config_manager::endpoint_from_core_configs(answer),
+        ));
     }
     let text = std::fs::read_to_string(run_config_path).ok()?;
     let yaml = serde_yaml::from_str::<serde_yaml::Value>(&text).ok()?;
-    Some(
+    Some(RuntimeFacts::expected(
         crate::core_manager::core::core_process::extract_configured_proxy_endpoint_from_yaml(&yaml),
-    )
+    ))
 }
 
 /// The start time of the core running now, to tell it from a later one.
@@ -1440,11 +1447,19 @@ mod tests {
         let answer = json!({ "mixed-port": 7892 });
         assert_eq!(
             reloaded_endpoint(Some(&answer), &path_text),
-            Some(Some(crate::core_manager::core::ProxyEndpoint::http(7892)))
+            Some(RuntimeFacts::reported(Some(
+                crate::core_manager::core::ProxyEndpoint::http(7892)
+            )))
         );
         assert_eq!(
             reloaded_endpoint(None, &path_text),
-            Some(Some(crate::core_manager::core::ProxyEndpoint::http(7891)))
+            Some(RuntimeFacts::expected(Some(
+                crate::core_manager::core::ProxyEndpoint::http(7891)
+            )))
+        );
+        assert_eq!(
+            reloaded_endpoint(Some(&json!({"mixed-port": 0})), &path_text),
+            Some(RuntimeFacts::reported(None))
         );
         let missing = directory.path().join("missing.yaml");
         assert_eq!(reloaded_endpoint(None, &missing.to_string_lossy()), None);

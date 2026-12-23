@@ -1,3 +1,4 @@
+use crate::kernel::reload::{Fact, RuntimeFacts};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::Child;
@@ -179,7 +180,7 @@ pub struct CoreData {
     last_config_path: Option<String>,
     last_custom_args: Option<Vec<String>>,
     last_port: Option<u16>,
-    last_proxy_endpoint: Option<ProxyEndpoint>,
+    runtime_facts: RuntimeFacts,
     speed_test_listener: Option<crate::speed_test::Listener>,
     speed_test_group_owned: Option<bool>,
     confirmed_runtime_config: Option<String>,
@@ -206,7 +207,9 @@ impl CoreData {
             last_config_path: None,
             last_custom_args: None,
             last_port: None,
-            last_proxy_endpoint: None,
+            runtime_facts: RuntimeFacts {
+                endpoint: Fact::Unknown,
+            },
             speed_test_listener: None,
             speed_test_group_owned: None,
             confirmed_runtime_config: None,
@@ -247,7 +250,10 @@ impl CoreData {
     }
     #[must_use]
     pub const fn last_proxy_endpoint(&self) -> Option<ProxyEndpoint> {
-        self.last_proxy_endpoint
+        match self.runtime_facts.endpoint {
+            Fact::Kernel(value) | Fact::Expected(value) => value,
+            Fact::Unknown => None,
+        }
     }
     #[must_use]
     pub const fn speed_test_listener(&self) -> Option<&crate::speed_test::Listener> {
@@ -323,7 +329,10 @@ impl CoreData {
         self.dns_overlay_applied = false;
     }
     pub const fn set_last_proxy_endpoint(&mut self, p: Option<ProxyEndpoint>) {
-        self.last_proxy_endpoint = p;
+        self.runtime_facts = RuntimeFacts::expected(p);
+    }
+    pub(crate) const fn set_runtime_facts(&mut self, facts: RuntimeFacts) {
+        self.runtime_facts = facts;
     }
     pub fn set_speed_test_listener(&mut self, listener: Option<crate::speed_test::Listener>) {
         self.speed_test_listener = if self.runtime_reload_unconfirmed {

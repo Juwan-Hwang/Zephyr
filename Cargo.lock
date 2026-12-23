@@ -7281,11 +7281,14 @@ name = "zephyr-kernel"
 version = "0.1.0"
 dependencies = [
  "insta",
+ "memchr",
  "semver",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "thiserror 2.0.21",
  "url",
+ "zephyr-core",
 ]
 
 [[package]]

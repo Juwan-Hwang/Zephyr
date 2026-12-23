@@ -8,6 +8,8 @@
 
 use serde_json::Value;
 
+use crate::reload::ReloadSource;
+
 /// The HTTP methods the Clash API uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
@@ -166,15 +168,20 @@ pub enum ClashDialect {
 }
 
 impl ClashDialect {
-    /// `PUT /configs?force=true {"path": ...}`: replace the running config with
-    /// the file at `path`. `None` for a kernel that cannot reload in process.
+    /// `PUT /configs?force=true`: replace the running config, from a file
+    /// (`{"path": ...}`) or inline (`{"payload": ...}`). `None` for a kernel
+    /// that cannot reload in process.
     #[must_use]
-    pub fn put_configs(self, path: &str) -> Option<ClashRequest> {
+    pub fn put_configs(self, source: ReloadSource<'_>) -> Option<ClashRequest> {
+        let body = match source {
+            ReloadSource::File(path) => serde_json::json!({ "path": path.to_string_lossy() }),
+            ReloadSource::Inline(payload) => serde_json::json!({ "payload": payload }),
+        };
         match self {
             Self::Mihomo => Some(
                 ClashRequest::new(HttpMethod::Put, &["configs"])
                     .with_query("force", "true")
-                    .with_body(serde_json::json!({ "path": path })),
+                    .with_body(body),
             ),
         }
     }
@@ -265,7 +272,9 @@ mod tests {
 
     #[test]
     fn mihomo_reload_and_tun_requests() {
-        let put = ClashDialect::Mihomo.put_configs("/tmp/run_config.yaml");
+        let put = ClashDialect::Mihomo.put_configs(ReloadSource::File(std::path::Path::new(
+            "/tmp/run_config.yaml",
+        )));
         assert_eq!(
             put.as_ref().map(ClashRequest::path_and_query).as_deref(),
             Some("/configs?force=true")
@@ -273,6 +282,12 @@ mod tests {
         assert_eq!(
             put.and_then(|r| r.body),
             Some(serde_json::json!({ "path": "/tmp/run_config.yaml" }))
+        );
+        assert_eq!(
+            ClashDialect::Mihomo
+                .put_configs(ReloadSource::Inline("mode: rule\n"))
+                .and_then(|r| r.body),
+            Some(serde_json::json!({ "payload": "mode: rule\n" }))
         );
         let tun = ClashDialect::Mihomo.patch_tun(true);
         assert_eq!(tun.as_ref().map(|r| r.method), Some(HttpMethod::Patch));

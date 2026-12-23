@@ -5,3 +5,5 @@
 //! `zephyr-kernel` crate; this module only runs it.
 
 pub mod control;
+pub(crate) mod preflight;
+pub(crate) mod reload;

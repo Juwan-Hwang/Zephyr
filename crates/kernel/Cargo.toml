@@ -13,11 +13,14 @@ crate-type = ["rlib"]
 # expressed sans-IO (a request to send, a command to run) and executed by the
 # desktop crate.
 [dependencies]
+memchr = "2"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 thiserror = "2"
 url = "2"
+zephyr-core = { path = "../core", default-features = false }
 
 [dev-dependencies]
 insta = { version = "1", features = ["filters"] }

@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod canonical;
 pub mod caps;
 pub mod control;
 pub mod descriptor;
@@ -20,6 +21,8 @@ pub mod exit;
 pub mod kind;
 pub mod mihomo;
 pub mod platform;
+pub mod reload;
+pub mod render;
 pub mod version;
 
 pub use adapter::{Kernel, KernelAdapter};
@@ -33,4 +36,6 @@ pub use exit::ExitClass;
 pub use kind::{Flavor, KernelKind, KernelSelection};
 pub use mihomo::Mihomo;
 pub use platform::Platform;
+pub use reload::{ReloadCause, ReloadOutcome, ReloadPlan, ReloadSource, ReloadUrgency};
+pub use render::{Canonical, RenderInput, RenderReport, Rendered};
 pub use version::KernelVersion;

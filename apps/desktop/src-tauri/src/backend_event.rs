@@ -223,6 +223,7 @@ pub mod codes {
     pub const CORE_GLOBAL_RESTORE_DROPPED: u16 = 1013;
     /// Mihomo GLOBAL group switch before subscription update failed.
     pub const CORE_GLOBAL_SWITCH_FAILED: u16 = 1014;
+    pub const CORE_CONFIG_EXTENSIONS: u16 = 1015;
 
     // Subscription: 2000-2999
     pub const SUB_UPDATE_FAILED: u16 = 2001;

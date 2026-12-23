@@ -1,0 +1,13 @@
+---
+source: crates/kernel/src/reload.rs
+expression: "table.join(\"\\n\")"
+---
+ConfigSave => Immediate
+Prism => Immediate
+DnsOverlay => Immediate
+Tun => Immediate
+NetworkChange => Immediate
+SubscriptionUpdate => WhenIdle
+RuleSetRefresh => WhenIdle
+Preferences => Immediate
+KernelSwitch => Immediate

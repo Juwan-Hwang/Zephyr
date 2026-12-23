@@ -101,10 +101,8 @@ pub async fn apply_runtime_tun(
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|error| error.to_string())?;
-        client
-            .patch(format!("http://127.0.0.1:{port}/configs"))
-            .bearer_auth(&secret)
-            .json(&serde_json::json!({ "tun": { "enable": enable } }))
+        crate::kernel::control::ClashApi::new(port, &secret)
+            .patch_tun(&client, enable)?
             .send()
             .map_err(|error| {
                 if crate::config_manager::reload_may_still_land(&error) {

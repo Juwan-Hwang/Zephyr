@@ -7,6 +7,8 @@ use crate::exit::ExitClass;
 use crate::kind::{KernelKind, KernelSelection};
 use crate::mihomo::Mihomo;
 use crate::platform::Platform;
+use crate::reload::ReloadPlan;
+use crate::render::{RenderInput, Rendered};
 use crate::version::KernelVersion;
 
 /// The methods each kernel adapter provides. All of them are synchronous and
@@ -27,6 +29,10 @@ pub trait KernelAdapter: Sized + 'static {
     fn classify_exit(&self, log_tail: &str) -> ExitClass;
     /// The control API the kernel speaks.
     fn dialect(&self) -> ControlDialect;
+    /// Turn the canonical config into what the kernel reads.
+    fn render(&self, input: &RenderInput<'_>) -> Rendered;
+    /// How to make the running kernel load a new config on `platform`.
+    fn reload_plan(&self, platform: Platform) -> ReloadPlan;
 }
 
 /// A kernel Zephyr can run, dispatched at run time.
@@ -99,6 +105,25 @@ impl Kernel {
     #[must_use]
     pub fn dialect(&self) -> ControlDialect {
         dispatch!(self, k => k.dialect())
+    }
+
+    #[must_use]
+    pub fn render(&self, input: &RenderInput<'_>) -> Rendered {
+        dispatch!(self, k => k.render(input))
+    }
+
+    #[must_use]
+    pub fn reload_plan(&self, platform: Platform) -> ReloadPlan {
+        dispatch!(self, k => k.reload_plan(platform))
+    }
+
+    /// The Clash dialect to build control requests in, for kernels that
+    /// speak one.
+    #[must_use]
+    pub const fn clash_dialect(&self) -> Option<crate::control::ClashDialect> {
+        match self {
+            Self::Mihomo(_) => Some(crate::control::ClashDialect::Mihomo),
+        }
     }
 }
 

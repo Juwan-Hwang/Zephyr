@@ -2451,11 +2451,12 @@ async fn apply_runtime_dns_inner(
         if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
             return Ok(());
         }
-        let sent = client
-            .put(format!("http://127.0.0.1:{port}/configs?force=true"))
-            .bearer_auth(&secret)
-            .json(&serde_json::json!({ "payload": payload }))
-            .send();
+        let checked = crate::kernel::preflight::Preflight::run(
+            zephyr_kernel::ReloadSource::Inline(&payload),
+            zephyr_kernel::Canonical::Parsed(&candidate),
+        );
+        let sent = crate::kernel::reload::ReloadExecutor::prepare(port, &secret, zephyr_kernel::ReloadCause::DnsOverlay, checked)
+            .map_err(current_error)?.reload_sync(&client);
         match sent {
             Ok(reload_response) if reload_response.status().is_success() => {
                 if !same_core() {

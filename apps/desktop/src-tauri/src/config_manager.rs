@@ -7,6 +7,7 @@ use crate::core_manager::ensure_app_storage;
 use crate::core_manager::MihomoState;
 #[allow(unused_imports)]
 use crate::emit_warn;
+use crate::kernel::reload::RuntimeFacts;
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
 use std::fs;
@@ -776,11 +777,11 @@ pub fn next_reload_revision() -> u64 {
 /// Record the listener a reloaded core reports: only for the core the
 /// reload went to (`core_instance`, its start time then), and not over the
 /// record of a newer reload.
-pub fn record_reloaded_endpoint(
+pub(crate) fn record_reloaded_endpoint(
     app: &AppHandle,
     core_instance: Option<std::time::Instant>,
     revision: u64,
-    endpoint: Option<crate::core_manager::core::ProxyEndpoint>,
+    facts: RuntimeFacts,
 ) {
     let state = tauri::Manager::state::<MihomoState>(app);
     let mut guard = crate::backend_event::lock_best_effort(&state.0);
@@ -788,7 +789,7 @@ pub fn record_reloaded_endpoint(
         && ENDPOINT_REVISION.load(Ordering::SeqCst) <= revision
     {
         ENDPOINT_REVISION.store(revision, Ordering::SeqCst);
-        guard.set_last_proxy_endpoint(endpoint);
+        guard.set_runtime_facts(facts);
     }
 }
 
@@ -1059,14 +1060,16 @@ pub async fn update_config(
         port
     };
 
-    let url = format!("http://127.0.0.1:{actual_port}/configs?force=true");
-    let mut req = client.put(&url).json(&serde_json::json!({
-        "path": run_config_path.to_string_lossy()
-    }));
-
-    if !secret.is_empty() {
-        req = req.bearer_auth(&secret);
-    }
+    let checked = crate::kernel::preflight::Preflight::run(
+        zephyr_kernel::ReloadSource::File(&run_config_path),
+        zephyr_kernel::Canonical::Parsed(&current_yaml),
+    );
+    let executor = crate::kernel::reload::ReloadExecutor::prepare(
+        actual_port,
+        &secret,
+        zephyr_kernel::ReloadCause::ConfigSave,
+        checked,
+    )?;
 
     let mut hot_reload_success = false;
     let mut hot_reload_message = String::new();
@@ -1081,11 +1084,11 @@ pub async fn update_config(
     // answers may come back out of order once the start lock is let go.
     let core_instance = crate::backend_event::lock_best_effort(&state.0).started_at();
     // The same guard Prism reloads record through, so both keep one order.
-    let record_endpoint = |endpoint| {
-        record_reloaded_endpoint(&app, core_instance, reload_revision, endpoint);
+    let record_endpoint = |facts| {
+        record_reloaded_endpoint(&app, core_instance, reload_revision, facts);
     };
 
-    let sent = req.send().await;
+    let sent = executor.reload(&client).await;
     let reloaded = sent
         .as_ref()
         .is_ok_and(|response| response.status().is_success());
@@ -1145,19 +1148,18 @@ pub async fn update_config(
                 let endpoint = if let Some(endpoint) =
                     core_reported_endpoint_retrying(actual_port, &secret).await
                 {
-                    endpoint
+                    RuntimeFacts::reported(endpoint)
                 } else {
-                    crate::core_manager::core::core_process::extract_configured_proxy_endpoint_from_yaml(
+                    RuntimeFacts::expected(crate::core_manager::core::core_process::extract_configured_proxy_endpoint_from_yaml(
                         &current_yaml,
-                    )
+                    ))
                 };
                 record_endpoint(endpoint);
             } else {
-                let text = res.text().await.unwrap_or_default();
                 emit_warn!(
                     Core,
                     CORE_RELOAD_FAILED,
-                    "Core reload API returned non-success: {text}"
+                    "Core reload API returned non-success: {status}"
                 );
                 hot_reload_message = format!("Hot reload returned status {status}");
             }
@@ -1177,7 +1179,7 @@ pub async fn update_config(
             reload_unconfirmed = may_still_land;
             if may_still_land {
                 if let Some(endpoint) = core_reported_endpoint(actual_port, &secret).await {
-                    record_endpoint(endpoint);
+                    record_endpoint(RuntimeFacts::reported(endpoint));
                 }
             }
             reload_error_message(may_still_land).clone_into(&mut hot_reload_message);

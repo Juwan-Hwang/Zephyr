@@ -30,6 +30,18 @@ impl<'a> ClashApi<'a> {
         }
     }
 
+    pub(crate) fn patch_tun(
+        self,
+        client: &reqwest::blocking::Client,
+        enable: bool,
+    ) -> Result<reqwest::blocking::RequestBuilder, String> {
+        let request = zephyr_kernel::Kernel::default()
+            .clash_dialect()
+            .and_then(|dialect| dialect.patch_tun(enable))
+            .ok_or("Kernel cannot toggle TUN at runtime")?;
+        Ok(self.request_blocking(client, &request))
+    }
+
     /// The absolute URL of `request` on this controller.
     #[must_use]
     pub fn url(&self, request: &ClashRequest) -> String {
@@ -94,7 +106,9 @@ mod tests {
         );
         assert_eq!(
             ClashDialect::Mihomo
-                .put_configs("/x")
+                .put_configs(zephyr_kernel::ReloadSource::File(std::path::Path::new(
+                    "/x"
+                )))
                 .map(|r| api.url(&r))
                 .as_deref(),
             Some("http://127.0.0.1:9090/configs?force=true")

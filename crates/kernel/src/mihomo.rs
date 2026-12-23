@@ -1,6 +1,7 @@
 //! The mihomo adapter.
 
 use crate::adapter::KernelAdapter;
+use crate::canonical::{find_extensions, find_extensions_in_text, Extension};
 use crate::caps::{
     ConfigFormat, ControlDialect, GeoData, GroupKind, KernelCaps, LogFormat, ReloadKind, RulesView,
 };
@@ -9,6 +10,10 @@ use crate::error::VersionError;
 use crate::exit::ExitClass;
 use crate::kind::{Flavor, KernelKind};
 use crate::platform::Platform;
+use crate::reload::ReloadPlan;
+use crate::render::{
+    Canonical, DiagKind, KernelDiagnostic, RenderInput, RenderReport, Rendered, Severity,
+};
 use crate::version::KernelVersion;
 
 /// The mihomo kernel (`MetaCubeX/mihomo`).
@@ -131,10 +136,7 @@ impl KernelAdapter for Mihomo {
             tunnels: true,
             diagnostic_listener: true,
             unified_delay: true,
-            unsupported_proxy_types: match self.flavor {
-                Flavor::Release => RELEASE_UNSUPPORTED_PROXY_TYPES,
-                Flavor::Alpha => ALPHA_UNSUPPORTED_PROXY_TYPES,
-            },
+            unsupported_proxy_types: self.unsupported_proxy_types(),
         }
     }
 
@@ -152,6 +154,54 @@ impl KernelAdapter for Mihomo {
 
     fn dialect(&self) -> ControlDialect {
         ControlDialect::ClashMihomo
+    }
+
+    /// Strict identity: mihomo always reads the canonical file itself.
+    ///
+    /// Extension structures are reported as Info diagnostics and left in
+    /// place (mihomo rejects what it cannot run, exactly as before); stripping
+    /// them is Phase 1.
+    fn render(&self, input: &RenderInput<'_>) -> Rendered {
+        let unsupported = self.unsupported_proxy_types();
+        let extensions = match input.canonical {
+            Canonical::Parsed(value) => find_extensions(value, unsupported),
+            Canonical::Text(text) => find_extensions_in_text(text, unsupported),
+        };
+        let diagnostics = extensions
+            .into_iter()
+            .map(|extension| match extension {
+                Extension::UnsupportedNode { name, node_type } => KernelDiagnostic {
+                    severity: Severity::Info,
+                    kind: DiagKind::Unsupported,
+                    location: format!("proxy {name:?}"),
+                    message: format!("node type {node_type:?} does not run on this mihomo build"),
+                },
+                Extension::NodeVariants { name } => KernelDiagnostic {
+                    severity: Severity::Info,
+                    kind: DiagKind::Unsupported,
+                    location: format!("proxy {name:?}"),
+                    message: "per-kernel node variants are passed to mihomo unchanged".to_owned(),
+                },
+            })
+            .collect();
+        Rendered::Identity {
+            report: RenderReport { diagnostics },
+        }
+    }
+
+    fn reload_plan(&self, _platform: Platform) -> ReloadPlan {
+        ReloadPlan::ApiReplace
+    }
+}
+
+impl Mihomo {
+    /// Canonical node types this build cannot run.
+    #[must_use]
+    pub const fn unsupported_proxy_types(self) -> &'static [&'static str] {
+        match self.flavor {
+            Flavor::Release => RELEASE_UNSUPPORTED_PROXY_TYPES,
+            Flavor::Alpha => ALPHA_UNSUPPORTED_PROXY_TYPES,
+        }
     }
 }
 
