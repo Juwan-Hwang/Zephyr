@@ -4,7 +4,7 @@
 //! This module only contains Tauri-specific glue ([`AppHandle`], [`State`], reqwest hot-reload).
 
 use crate::core_manager::ensure_app_storage;
-use crate::core_manager::MihomoState;
+use crate::core_manager::CoreState;
 #[allow(unused_imports)]
 use crate::emit_warn;
 use crate::kernel::reload::RuntimeFacts;
@@ -338,7 +338,7 @@ fn renamed_profile_path(
 ) -> Result<std::path::PathBuf, String> {
     // A poisoned state lock still holds the recorded profile: a panic
     // elsewhere does not block every later save.
-    let recorded = tauri::Manager::state::<MihomoState>(app)
+    let recorded = tauri::Manager::state::<CoreState>(app)
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -783,7 +783,7 @@ pub(crate) fn record_reloaded_endpoint(
     revision: u64,
     facts: RuntimeFacts,
 ) {
-    let state = tauri::Manager::state::<MihomoState>(app);
+    let state = tauri::Manager::state::<CoreState>(app);
     let mut guard = crate::backend_event::lock_best_effort(&state.0);
     if same_core_instance(core_instance, guard.started_at())
         && ENDPOINT_REVISION.load(Ordering::SeqCst) <= revision
@@ -840,7 +840,7 @@ pub fn reload_client(timeout: std::time::Duration) -> Result<reqwest::Client, St
 #[tauri::command]
 pub async fn update_config(
     app: AppHandle,
-    state: State<'_, MihomoState>,
+    state: State<'_, CoreState>,
     patch: JsonValue,
     expect_profile: Option<String>,
     expect_rules: Option<JsonValue>,
@@ -927,7 +927,7 @@ pub async fn update_config(
         let cleanup = crate::core_manager::core::core_process::RUN_CONFIG_CLEANUP_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let core_state = tauri::Manager::state::<MihomoState>(&blocking_app);
+        let core_state = tauri::Manager::state::<CoreState>(&blocking_app);
         let current_instance = crate::backend_event::lock_best_effort(&core_state.0).started_at();
         let previous_rules = fs::read_to_string(&blocking_run_config_path)
             .ok()
@@ -970,7 +970,7 @@ pub async fn update_config(
 
         // 5. Update the original profile too
         let (last_config_path, port, secret) = {
-            let state = tauri::Manager::state::<MihomoState>(&blocking_app);
+            let state = tauri::Manager::state::<CoreState>(&blocking_app);
             // Not fallible: the run config is already written, so an error
             // here would hide that from the caller instead of reporting a
             // partial save.
@@ -1060,7 +1060,7 @@ pub async fn update_config(
         port
     };
 
-    let checked = crate::kernel::preflight::Preflight::run(
+    let (checked, report) = crate::kernel::preflight::Preflight::run(
         zephyr_kernel::ReloadSource::File(&run_config_path),
         zephyr_kernel::Canonical::Parsed(&current_yaml),
     );
@@ -1093,7 +1093,9 @@ pub async fn update_config(
         .as_ref()
         .is_ok_and(|response| response.status().is_success());
     if reloaded {
-        let candidate = crate::speed_test::injected_route(&current_yaml);
+        let mut candidate = crate::speed_test::injected_route(&current_yaml);
+        candidate.revision = Some(reload_revision);
+        candidate.report = report;
         let app_for_confirmation = app.clone();
         let confirmation_secret = secret.clone();
         let _ = tokio::task::spawn_blocking(move || {

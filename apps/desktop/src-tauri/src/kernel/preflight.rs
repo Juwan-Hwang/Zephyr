@@ -1,6 +1,8 @@
 //! Final hand-off of the canonical config. Only this module constructs a
 //! checked source. Mihomo validates it in the existing startup check or PUT.
-use zephyr_kernel::{Canonical, Kernel, Platform, ReloadSource, RenderInput, Rendered};
+use zephyr_kernel::{
+    Canonical, Kernel, Platform, ReloadSource, RenderInput, RenderReport, Rendered,
+};
 
 pub(crate) struct CheckedConfig<'a>(ReloadSource<'a>);
 
@@ -14,19 +16,20 @@ pub(crate) struct Preflight;
 
 impl Preflight {
     /// Startup keeps the original bytes and the existing secure file writer.
-    pub(crate) fn startup(text: &str) -> &str {
-        Self::inspect(Canonical::Text(text));
-        text
+    pub(crate) fn startup(text: &str) -> (&str, RenderReport) {
+        (text, Self::inspect(Canonical::Text(text)))
     }
 
     /// Use the caller's in-memory candidate so an identity render never rereads
     /// the file. A missing preview still lets the kernel report a file error.
-    pub(crate) fn run<'a>(source: ReloadSource<'a>, canonical: Canonical<'_>) -> CheckedConfig<'a> {
-        Self::inspect(canonical);
-        CheckedConfig(source)
+    pub(crate) fn run<'a>(
+        source: ReloadSource<'a>,
+        canonical: Canonical<'_>,
+    ) -> (CheckedConfig<'a>, RenderReport) {
+        (CheckedConfig(source), Self::inspect(canonical))
     }
 
-    fn inspect(canonical: Canonical<'_>) {
+    fn inspect(canonical: Canonical<'_>) -> RenderReport {
         let Rendered::Identity { report } = Kernel::default().render(&RenderInput {
             canonical,
             platform: Platform::current(),
@@ -40,6 +43,7 @@ impl Preflight {
                 report.diagnostics.len()
             );
         }
+        report
     }
 }
 
@@ -50,13 +54,13 @@ mod tests {
     #[test]
     fn identity_preserves_borrowed_bytes_and_path() {
         let text = "# naive\r\nproxies: [{type: ss, name: 香港}]\r\n";
-        assert!(std::ptr::eq(Preflight::startup(text), text));
+        assert!(std::ptr::eq(Preflight::startup(text).0, text));
         let path = std::path::Path::new("core/run_config.yaml");
         let file = ReloadSource::File(path);
-        let checked = Preflight::run(file, Canonical::Text(text));
+        let (checked, _) = Preflight::run(file, Canonical::Text(text));
         assert_eq!(checked.source(), file);
         let inline = ReloadSource::Inline(text);
-        let checked = Preflight::run(inline, Canonical::Text(text));
+        let (checked, _) = Preflight::run(inline, Canonical::Text(text));
         assert_eq!(checked.source(), inline);
     }
 }

@@ -34,7 +34,7 @@ use super::tun_manager::{
     kill_managed_root_mihomo_as_root_verified, restart_core_as_root, set_tun_mode,
 };
 use super::{
-    wait_for_start_lock, AppPaths, CoreData, CoreStartResult, MihomoState, ProxyEndpoint,
+    wait_for_start_lock, AppPaths, CoreData, CoreStartResult, CoreState, ProxyEndpoint,
     ProxyScheme, StartLockWait, CORE_ALREADY_STARTING, CORE_START_LOCK, CORE_START_LOCK_TIMEOUT,
 };
 
@@ -551,7 +551,7 @@ pub fn kill_cores_on_exit(app: &AppHandle) {
     #[cfg(target_os = "windows")]
     {
         win_job::terminate_all(WINDOWS_KILL_WAIT);
-        if let Some(state) = app.try_state::<MihomoState>() {
+        if let Some(state) = app.try_state::<CoreState>() {
             let tracked = match state.0.try_lock() {
                 Ok(mut lock) => lock.take_process(),
                 Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().take_process(),
@@ -2483,7 +2483,7 @@ async fn confirm_started_listener(app: &AppHandle, listener: crate::speed_test::
 }
 
 fn started_listener_identity(app: &AppHandle) -> Option<(u16, String, Option<std::time::Instant>)> {
-    let state = app.state::<MihomoState>();
+    let state = app.state::<CoreState>();
     let core = crate::backend_event::lock_best_effort(&state.0);
     Some((
         core.last_port()?,
@@ -2588,7 +2588,7 @@ async fn refresh_tray_icon_after_start(app: &AppHandle) {
 
 #[allow(clippy::too_many_arguments)]
 fn store_child_in_core_state(
-    state: &MihomoState,
+    state: &CoreState,
     child: std::process::Child,
     resolved_secret: String,
     active_config_name: Option<String>,
@@ -2618,7 +2618,7 @@ fn store_child_in_core_state(
 
 /// Point `read_core_log` at the log of a start that failed, so the error card's
 /// log view shows that run instead of an older one (or nothing at all).
-fn remember_failed_log(state: &MihomoState, log_path: Option<&Path>) {
+fn remember_failed_log(state: &CoreState, log_path: Option<&Path>) {
     let Some(path) = log_path else { return };
     if let Ok(mut lock) = state.0.lock() {
         lock.set_last_log_path(Some(path.to_string_lossy().into_owned()));
@@ -2638,7 +2638,7 @@ fn runs_requested_config(running: Option<&str>, requested: &str, requested_missi
 
 pub async fn start_core_inner(
     app: AppHandle,
-    state: State<'_, MihomoState>,
+    state: State<'_, CoreState>,
     config_path: String,
     custom_args: Vec<String>,
     secret: Option<String>,
@@ -2778,7 +2778,7 @@ pub async fn core_api_answers(port: u16, secret: &str) -> bool {
 /// start brought up is stopped again, as [`start_core_holding_lock`] does.
 pub async fn start_core_with(
     app: AppHandle,
-    state: State<'_, MihomoState>,
+    state: State<'_, CoreState>,
     config_path: String,
     custom_args: Vec<String>,
     secret: Option<String>,
@@ -2839,7 +2839,7 @@ pub async fn start_core_with(
 /// process, or, for one with no process handle (a macOS root TUN core),
 /// through its API. Read while holding [`CORE_START_LOCK`].
 async fn superseded_since(
-    state: &MihomoState,
+    state: &CoreState,
     expect_started_at: Option<Option<std::time::Instant>>,
 ) -> bool {
     let Some(expected) = expect_started_at else {
@@ -2902,7 +2902,7 @@ async fn superseded_since(
 /// file, and override files on disk still match the exact SHA-256 snapshots
 /// compiled for that build.
 ///
-/// Must be called WITHOUT holding `MihomoState` because verifying file digests
+/// Must be called WITHOUT holding `CoreState` because verifying file digests
 /// performs blocking filesystem I/O on a worker thread.
 async fn is_prism_confirmed_and_rule_files_unchanged(
     app: &AppHandle,
@@ -2933,7 +2933,7 @@ async fn is_prism_confirmed_and_rule_files_unchanged(
 #[allow(clippy::cognitive_complexity)]
 async fn start_core_locked(
     app: AppHandle,
-    state: State<'_, MihomoState>,
+    state: State<'_, CoreState>,
     config_path: String,
     custom_args: Vec<String>,
     secret: Option<String>,
@@ -2977,7 +2977,7 @@ async fn start_core_locked(
             stop_epoch: u64,
         ) -> Self {
             let previous_instance = {
-                let state = app.state::<MihomoState>();
+                let state = app.state::<CoreState>();
                 let core = crate::backend_event::lock_best_effort(&state.0);
                 let instance = core.started_at();
                 drop(core);
@@ -3019,7 +3019,7 @@ async fn start_core_locked(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if user_stopped_since(self.stop_epoch) {
-                    let state = self.app.state::<MihomoState>();
+                    let state = self.app.state::<CoreState>();
                     let core = crate::backend_event::lock_best_effort(&state.0);
                     let survivor = self.previous_instance.is_some()
                         && core.started_at() == self.previous_instance
@@ -3363,7 +3363,7 @@ async fn start_core_locked(
     if !tun_active {
         let app_clone = app.clone();
         tokio::task::spawn_blocking(move || {
-            let state = app_clone.state::<MihomoState>();
+            let state = app_clone.state::<CoreState>();
             stop_core_inner(&app_clone, &state)
         })
         .await
@@ -3441,7 +3441,7 @@ async fn start_core_locked(
         &resolved_secret,
         global_prefs.as_ref(),
     )?;
-    let speed_test_listener = crate::speed_test::route_from_config(&final_config);
+    let mut speed_test_listener = crate::speed_test::route_from_config(&final_config);
 
     // A fresh running config is about to replace the previous core: a
     // live TUN override described that core, while this start derives
@@ -3489,7 +3489,7 @@ async fn start_core_locked(
     let preserve_rule_attribution = tun_active;
     #[cfg(not(target_os = "macos"))]
     let preserve_rule_attribution = false;
-    tokio::task::spawn_blocking({
+    speed_test_listener.report = tokio::task::spawn_blocking({
         let run_config_path_for_write = run_config_path.clone();
         move || {
             let _config = crate::prism::pipeline::RUN_CONFIG_LOCK
@@ -3502,13 +3502,13 @@ async fn start_core_locked(
             if user_stopped_since(startup_stop_epoch) {
                 return Err(CORE_STOPPED_BEFORE_START.to_owned());
             }
-            let candidate = crate::kernel::preflight::Preflight::startup(&final_config);
+            let (candidate, report) = crate::kernel::preflight::Preflight::startup(&final_config);
             write_file_secure(&run_config_path_for_write, candidate)?;
             if !preserve_rule_attribution {
                 crate::prism::host::invalidate_rule_insert_cache();
                 crate::prism::host::set_rule_annotations_confirmed(false);
             }
-            Ok::<(), String>(())
+            Ok::<_, String>(report)
         }
     })
     .await
@@ -3685,7 +3685,7 @@ async fn start_core_locked(
     /// executable, record `tun_enabled` (macOS startup reads that flag to choose
     /// the TUN path, so leaving it stale would start the next launch on the
     /// non-TUN path while a root TUN core holds the ports), reap the tracked
-    /// child the script already terminated, and point `MihomoState` at the
+    /// child the script already terminated, and point `CoreState` at the
     /// process that is actually running so a later stop performs the privileged
     /// cleanup.
     ///
@@ -3698,7 +3698,7 @@ async fn start_core_locked(
     #[cfg(target_os = "macos")]
     async fn adopt_surviving_root_tun_core(
         app: &AppHandle,
-        state: &MihomoState,
+        state: &CoreState,
         secret: &str,
         active_config_name: &Option<String>,
         config_port: u16,
@@ -3786,7 +3786,7 @@ async fn start_core_locked(
     #[cfg(target_os = "macos")]
     async fn reap_tracked_child(app: &AppHandle) {
         let tracked = {
-            let state = app.state::<MihomoState>();
+            let state = app.state::<CoreState>();
             let mut guard = lock_best_effort(&state.0);
             guard.take_process()
         };
@@ -3798,7 +3798,7 @@ async fn start_core_locked(
     #[cfg(target_os = "macos")]
     async fn cleanup_tun_failure_and_persist(
         app: &AppHandle,
-        state: &MihomoState,
+        state: &CoreState,
         run_config_guard: &mut RunConfigRestoreGuard,
     ) {
         run_config_guard.disable_tun_in_prev_content();
@@ -4055,7 +4055,7 @@ async fn start_core_locked(
 
         // The privileged script has now terminated every mihomo process,
         // including any tracked unprivileged child. Reap it so its resources
-        // are released and `MihomoState` no longer references a dead process.
+        // are released and `CoreState` no longer references a dead process.
         reap_tracked_child(&app).await;
         // The script replaced the previous core, so its live TUN
         // override (kept while it was still running) ends here; the
@@ -4278,7 +4278,7 @@ where
 #[tauri::command]
 pub async fn start_core(
     app: AppHandle,
-    state: State<'_, MihomoState>,
+    state: State<'_, CoreState>,
     config_path: String,
     custom_args: Vec<String>,
     secret: Option<String>,
@@ -4310,7 +4310,7 @@ pub async fn start_core(
 /// stopped the core since (see [`start_core_holding_lock`]).
 pub async fn start_core_after_pending(
     app: AppHandle,
-    state: State<'_, MihomoState>,
+    state: State<'_, CoreState>,
     force: Option<bool>,
     expect_started_at: Option<Option<std::time::Instant>>,
     expect_user_stops: Option<u64>,
@@ -4354,7 +4354,7 @@ pub async fn start_core_after_pending(
 /// since the core runs). A Stop counted after that check finds it recorded.
 pub async fn start_core_holding_lock(
     app: AppHandle,
-    state: State<'_, MihomoState>,
+    state: State<'_, CoreState>,
     force: Option<bool>,
     expect_started_at: Option<Option<std::time::Instant>>,
     expect_user_stops: Option<u64>,
@@ -4404,7 +4404,7 @@ async fn stop_if_stopped_meanwhile(
         return result;
     }
     let stop_res = tokio::task::spawn_blocking(move || {
-        let stop_state = app.state::<MihomoState>();
+        let stop_state = app.state::<CoreState>();
         let res = stop_core_inner(&app, &stop_state);
         // A stop can report a cleanup error after it confirmed the core
         // gone and cleared its state: what counts is whether one is left.
@@ -4474,7 +4474,7 @@ fn failed_start_stopped(error: &str) -> String {
 /// restart once the user stopped the core.
 async fn start_core_recorded(
     app: AppHandle,
-    state: State<'_, MihomoState>,
+    state: State<'_, CoreState>,
     force: Option<bool>,
     expect_started_at: Option<Option<std::time::Instant>>,
     expect_user_stops: Option<u64>,
@@ -4620,7 +4620,7 @@ pub(super) fn terminate_child_process(mut child_process: std::process::Child) {
 }
 
 /// Internal: stop the core process (no rate limiter reset).
-pub fn stop_core_inner(app: &AppHandle, state: &MihomoState) -> Result<(), String> {
+pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String> {
     let _diagnostics = crate::speed_test::ReloadGuard::acquire();
     #[cfg(target_os = "macos")]
     let root_kill_err = {
@@ -4743,7 +4743,7 @@ pub async fn stop_core(app: AppHandle) -> Result<String, String> {
     let _user_stop = note_user_stop();
     let app_clone = app.clone();
     tokio::task::spawn_blocking(move || {
-        let state = app_clone.state::<MihomoState>();
+        let state = app_clone.state::<CoreState>();
         stop_core_inner(&app_clone, &state)
     })
     .await
@@ -4756,7 +4756,7 @@ pub async fn stop_core(app: AppHandle) -> Result<String, String> {
 /// `CoreData::started_at` (`std::time::Instant`), immune to system clock changes.
 #[tauri::command]
 pub async fn get_core_uptime(app: AppHandle) -> Result<Option<u64>, String> {
-    let state = app.state::<MihomoState>();
+    let state = app.state::<CoreState>();
     let mut lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
     // If we have a Child handle, verify liveness via try_wait().
     // Distinguish "process exited" from "try_wait error" — only clear
@@ -4976,7 +4976,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_replacement_that_already_exited_does_not_supersede_the_restart() {
-        let state = MihomoState(std::sync::Mutex::new(CoreData::new()));
+        let state = CoreState(std::sync::Mutex::new(CoreData::new()));
         let expected = Some(std::time::Instant::now());
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         // Another start replaced the core and is still running (no child
@@ -5011,7 +5011,7 @@ mod tests {
     #[tokio::test]
     async fn a_replacement_without_a_process_handle_is_checked_through_its_api() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let state = MihomoState(std::sync::Mutex::new(CoreData::new()));
+        let state = CoreState(std::sync::Mutex::new(CoreData::new()));
         let expected = Some(std::time::Instant::now());
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         // A root TUN core that answers its API: it replaced the core.

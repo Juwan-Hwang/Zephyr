@@ -1,5 +1,5 @@
 use crate::core_manager::core::ProxyEndpoint;
-use crate::core_manager::{self, MihomoState};
+use crate::core_manager::{self, CoreState};
 use flate2::read::GzDecoder;
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
@@ -1528,7 +1528,7 @@ async fn fetch_core_binary(
 
 async fn update_core_inner(
     window: Window,
-    state: State<'_, MihomoState>,
+    state: State<'_, CoreState>,
     url: String,
 ) -> Result<core_manager::CoreStartResult, String> {
     let app = window.app_handle();
@@ -1603,7 +1603,7 @@ async fn update_core_inner(
 
     let app_for_stop = app.clone();
     let stop_res = tokio::task::spawn_blocking(move || {
-        let stop_state = app_for_stop.state::<MihomoState>();
+        let stop_state = app_for_stop.state::<CoreState>();
         core_manager::stop_core_inner(&app_for_stop, &stop_state)
     })
     .await
@@ -2035,7 +2035,7 @@ fn release_hidden_webview(app: &tauri::AppHandle) {
 #[command]
 pub async fn update_core(
     window: Window,
-    state: State<'_, MihomoState>,
+    state: State<'_, CoreState>,
     url: String,
 ) -> Result<core_manager::CoreStartResult, String> {
     use futures_util::future::FutureExt as _;

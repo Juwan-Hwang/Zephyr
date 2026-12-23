@@ -14,7 +14,7 @@ use super::core_process::ensure_app_storage;
 use super::crypto::{
     load_metadata, lock_metadata, require_persistent_machine_key, save_metadata, write_profile_file,
 };
-use super::{MihomoState, MAX_RESPONSE_SIZE};
+use super::{CoreState, MAX_RESPONSE_SIZE};
 #[allow(unused_imports)]
 use crate::emit_warn;
 use crate::kernel::control::ClashApi;
@@ -165,11 +165,11 @@ fn resolve_url_from_metadata(
 /// Check whether the mihomo core is currently active.
 ///
 /// In normal mode, `process` is `Some`. In macOS TUN mode, the core is started externally
-/// Helper to determine if the core is currently running without holding the `MihomoState` lock
+/// Helper to determine if the core is currently running without holding the `CoreState` lock
 /// during blocking OS process inspections on macOS TUN mode.
 pub(crate) fn is_core_running(app: &AppHandle) -> bool {
     let (started, has_process, has_port) = {
-        let state = app.state::<MihomoState>();
+        let state = app.state::<CoreState>();
         let guard = state
             .0
             .lock()
@@ -183,7 +183,7 @@ pub(crate) fn is_core_running(app: &AppHandle) -> bool {
     core_running_from(started, has_process, has_port)
 }
 
-/// Running verdict from one `MihomoState` snapshot. Callers that also read
+/// Running verdict from one `CoreState` snapshot. Callers that also read
 /// other fields take them under the same lock and pass the flags here, so the
 /// verdict and those fields describe the same core instance.
 // Not `const`: the macOS branch calls the non-const TUN-mode check.
@@ -223,7 +223,7 @@ impl CoreController {
 /// 失败时返回 None（核心未运行或端口未就绪）。
 fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
     let (started, has_process, port, secret) = {
-        let state = app.state::<MihomoState>();
+        let state = app.state::<CoreState>();
         let guard = state
             .0
             .lock()
@@ -735,7 +735,7 @@ pub async fn user_switch_global_node(app: &AppHandle, name: &str) -> Result<bool
     // leaving any pending fallback restore intact.
     // The frontend tells the messages apart: only the unconfirmed one may
     // have changed the core's node.
-    let state = app.state::<MihomoState>();
+    let state = app.state::<CoreState>();
     let requested_instance = crate::backend_event::lock_best_effort(&state.0).started_at();
     let controller = mihomo_base_api(app).ok_or("Core controller is unavailable")?;
     let already_current = tokio::time::timeout(
@@ -946,7 +946,7 @@ where
 /// 恢复 Mihomo 的原模式和原 GLOBAL 策略组选择。
 /// 支持在 inline 流程中受 deadline 约束，若时间耗尽则提前退出，由 `ModeRestoreGuard` 的 `Drop` 实现接管在后台异步完成。
 #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
-async fn restore_mihomo_state(
+async fn restore_core_state(
     app: &AppHandle,
     orig_global_now: &mut Option<String>,
     orig_mode: &mut Option<String>,
@@ -959,7 +959,7 @@ async fn restore_mihomo_state(
 ) {
     let check_core_alive = || -> bool {
         if let Some(expected_started_at) = core_started_at {
-            let state = app.state::<MihomoState>();
+            let state = app.state::<CoreState>();
             let guard = state
                 .0
                 .lock()
@@ -1358,7 +1358,7 @@ fn write_marker_locked(
     let path = global_mode_restore_path(app)
         .ok_or_else(|| "Failed to resolve app data path for restore marker".to_owned())?;
     let active_config = app
-        .state::<MihomoState>()
+        .state::<CoreState>()
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1686,7 +1686,7 @@ async fn reconcile_global_mode_restore_inner(
     }
 
     let current_cfg = app
-        .state::<MihomoState>()
+        .state::<CoreState>()
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1723,7 +1723,7 @@ async fn reconcile_global_mode_restore_inner(
     }
 
     let core_started_at = app
-        .state::<MihomoState>()
+        .state::<CoreState>()
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1773,7 +1773,7 @@ async fn reconcile_global_mode_restore_inner(
         orig_mode = None;
     }
 
-    restore_mihomo_state(
+    restore_core_state(
         app,
         &mut orig_global_now,
         &mut orig_mode,
@@ -1952,7 +1952,7 @@ impl Drop for ModeRestoreGuard {
                         // A tokio Mutex lock never fails, so this simply waits.
                         None => Some(GLOBAL_MODE_LOCK.clone().lock_owned().await),
                     };
-                    restore_mihomo_state(
+                    restore_core_state(
                         &app,
                         &mut orig_global_now,
                         &mut orig_mode,
@@ -2273,7 +2273,7 @@ async fn try_global_mode_tier(
     }
 
     let core_started_at = {
-        let state = app.state::<MihomoState>();
+        let state = app.state::<CoreState>();
         let guard = state
             .0
             .lock()
@@ -2327,7 +2327,7 @@ async fn try_global_mode_tier(
     }
 
     let check_core_current = || -> bool {
-        let state = app.state::<MihomoState>();
+        let state = app.state::<CoreState>();
         let guard = state
             .0
             .lock()
@@ -2524,7 +2524,7 @@ async fn try_global_mode_tier(
         // 传递 restore_guard 字段的可变引用，成功恢复的字段会被置为 None；
         // 若在 inline 恢复执行期间任务被取消，guard 内部尚未恢复的字段完好无损，
         // Drop 守卫将在后台继续接管恢复，并在恢复期间继续持有互斥锁。
-        restore_mihomo_state(
+        restore_core_state(
             app,
             &mut restore_guard.orig_global_now,
             &mut restore_guard.orig_mode,
@@ -3561,9 +3561,9 @@ fn migrate_settings_keys_after_overwrite(
     // treat it as a different config and restart the core. Only
     // when the runtime still points at this same file — canonicalize
     // covers any older spelling it was started under. Taking
-    // MihomoState under the caller's metadata lock follows the
+    // CoreState under the caller's metadata lock follows the
     // rename path, which does the same.
-    let mihomo = app.state::<MihomoState>();
+    let mihomo = app.state::<CoreState>();
     if let Ok(mut mihomo_guard) = mihomo.0.lock() {
         if mihomo_guard.last_config_path().is_some_and(|path| {
             paths.profiles_dir.join(path).canonicalize().ok().as_deref()

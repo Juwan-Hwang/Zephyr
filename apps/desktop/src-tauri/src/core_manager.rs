@@ -64,7 +64,7 @@ pub use core::{
     ConfigInfo,
     CoreData,
     CoreStartResult,
-    MihomoState,
+    CoreState,
     ReadLogResult,
     // Constants
     CORE_ALREADY_STARTING,
@@ -93,8 +93,8 @@ mod tests {
     }
 
     #[test]
-    fn test_core_manager_mihomo_state_initialization() {
-        let state = MihomoState(std::sync::Mutex::new(CoreData::new()));
+    fn test_core_manager_core_state_initialization() {
+        let state = CoreState(std::sync::Mutex::new(CoreData::new()));
         let lock = state.0.lock().unwrap();
         assert!(lock.process().is_none());
         assert!(lock.last_secret().is_empty());

@@ -36,7 +36,7 @@ pub(crate) fn reconcile_unknown_listener(
     expected_instance: Option<Instant>,
 ) {
     use tauri::Manager as _;
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     if let Ok(mut core) = state.0.lock() {
         reconcile_unknown_core(&mut core, candidate_owned, expected_instance);
     };
@@ -734,6 +734,8 @@ pub struct DiagnosticRoute {
     pub group_owned: bool,
     // Captured with the route before dispatch, published only after acceptance.
     pub(crate) confirmed_config: Option<String>,
+    pub(crate) revision: Option<u64>,
+    pub(crate) report: zephyr_kernel::RenderReport,
 }
 
 #[must_use]
@@ -743,6 +745,8 @@ pub fn injected_route(yaml: &serde_yaml::Value) -> DiagnosticRoute {
         listener: injected_listener(root),
         group_owned: app_owned(root.get("proxy-groups"), SPEED_TEST_GROUP) == Some(true),
         confirmed_config: serde_yaml::to_string(yaml).ok(),
+        revision: None,
+        report: zephyr_kernel::RenderReport::default(),
     }
 }
 
@@ -894,7 +898,7 @@ pub fn confirm_listener(
     instance: Option<Instant>,
 ) -> bool {
     use tauri::Manager as _;
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     let previous = {
         let Ok(core) = state.0.lock() else {
             return false;
@@ -924,10 +928,15 @@ pub fn confirm_listener(
         if core.last_port() == Some(port)
             && core.last_secret() == secret
             && core.started_at() == instance
+            && core.accepts_revision(candidate.revision)
         {
             core.set_speed_test_listener(confirmed);
             core.set_speed_test_group_owned(Some(group_owned));
-            core.set_confirmed_runtime_config(candidate.confirmed_config);
+            core.record_applied(
+                candidate.confirmed_config,
+                candidate.revision,
+                candidate.report,
+            );
             return !core.runtime_reload_unconfirmed();
         }
     };
@@ -936,7 +945,7 @@ pub fn confirm_listener(
 
 fn recorded_listener(app: &tauri::AppHandle) -> Option<Listener> {
     use tauri::Manager as _;
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     let mut core = state.0.lock().ok()?;
     if let Some(child) = core.process_mut() {
         match child.try_wait() {
@@ -1023,7 +1032,7 @@ pub fn speed_test_group_owned(app: tauri::AppHandle) -> Option<bool> {
     if diagnostics_in_transition() {
         return None;
     }
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     let core = state.0.lock().ok()?;
     let owned = if core.last_port().is_some() {
         core.speed_test_group_owned()
@@ -1081,7 +1090,7 @@ pub async fn speed_test_select_node(
             return Err("diagnostic selection cancelled".to_owned());
         }
         let (port, secret) = {
-            let state = app.state::<crate::core_manager::MihomoState>();
+            let state = app.state::<crate::core_manager::CoreState>();
             let core = state
                 .0
                 .lock()
@@ -1113,7 +1122,7 @@ pub async fn speed_test_select_node(
             if crate::config_manager::reload_may_still_land(&error) {
                 // An unanswered selection may land after a later one. Suspend
                 // the route until a confirmed reload/start establishes it again.
-                let state = app.state::<crate::core_manager::MihomoState>();
+                let state = app.state::<crate::core_manager::CoreState>();
                 let mut core = crate::backend_event::lock_best_effort(&state.0);
                 core.set_speed_test_listener(None);
                 drop(core);
@@ -1812,7 +1821,7 @@ async fn confirm_proxy_leaf(
     use tauri::Manager as _;
     let expected_listener = running_listener(app).ok_or(CORE_UNAVAILABLE)?;
     let (port, secret) = {
-        let state = app.state::<crate::core_manager::MihomoState>();
+        let state = app.state::<crate::core_manager::CoreState>();
         let core = state
             .0
             .lock()

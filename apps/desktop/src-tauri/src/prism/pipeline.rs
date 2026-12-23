@@ -15,7 +15,7 @@ use tauri::Manager as _;
 use crate::core_manager::core::secure_io::write_file_secure_atomic;
 use crate::core_manager::ensure_app_storage;
 use crate::prism::PrismState;
-use crate::MihomoState;
+use crate::CoreState;
 
 /// Global mutex that serializes all `run_config.yaml` read-modify-write operations.
 /// This prevents "lost update" race conditions when multiple override executions
@@ -192,8 +192,8 @@ fn running_core_endpoint(app: &AppHandle) -> Result<Option<(u16, String)>, Strin
             "Hot reload refused: a core start or configuration reload is in progress".to_owned(),
         );
     }
-    let mihomo_state = app.state::<MihomoState>();
-    let lock = mihomo_state
+    let core_state = app.state::<CoreState>();
+    let lock = core_state
         .0
         .lock()
         .map_err(|e| format!("Lock failed: {e}"))?;
@@ -264,6 +264,7 @@ fn send_hot_reload(
     port: u16,
     secret: &str,
     run_config_path: &str,
+    revision: u64,
 ) -> Result<(), ReloadError> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -271,14 +272,16 @@ fn send_hot_reload(
         .build()
         .map_err(|e| ReloadError::not_applied(format!("HTTP client error: {e}")))?;
     let config = std::fs::read_to_string(run_config_path).ok();
-    let listener = config
+    let mut listener = config
         .as_deref()
         .map(crate::speed_test::route_from_config)
         .unwrap_or_default();
-    let checked = crate::kernel::preflight::Preflight::run(
+    let (checked, report) = crate::kernel::preflight::Preflight::run(
         zephyr_kernel::ReloadSource::File(std::path::Path::new(run_config_path)),
         zephyr_kernel::Canonical::Text(config.as_deref().unwrap_or_default()),
     );
+    listener.revision = Some(revision);
+    listener.report = report;
     let executor = crate::kernel::reload::ReloadExecutor::prepare(
         port,
         secret,
@@ -288,7 +291,7 @@ fn send_hot_reload(
     .map_err(ReloadError::not_applied)?;
     let diagnostics = crate::speed_test::ReloadGuard::acquire();
     let requested_instance = {
-        let state = app.state::<MihomoState>();
+        let state = app.state::<CoreState>();
         let core = crate::backend_event::lock_best_effort(&state.0);
         (core.last_port() == Some(port) && core.last_secret() == secret)
             .then(|| core.started_at())
@@ -357,7 +360,14 @@ pub fn trigger_hot_reload(state: &PrismState) -> Result<(), String> {
         .map_err(|error| format!("Run config lock poisoned: {error}"))?;
     let _sequence = acquire_reload_reconcile_lock();
     let (port, secret, path) = hot_reload_target(&state.app)?;
-    send_hot_reload(&state.app, port, &secret, &path).map_err(|error| error.message)
+    send_hot_reload(
+        &state.app,
+        port,
+        &secret,
+        &path,
+        crate::config_manager::next_reload_revision(),
+    )
+    .map_err(|error| error.message)
 }
 
 /// Ask the running core which `tun.enable` it has actually applied.
@@ -498,7 +508,7 @@ fn reloaded_endpoint(
 
 /// The start time of the core running now, to tell it from a later one.
 fn running_core_instance(app: &AppHandle) -> Option<std::time::Instant> {
-    crate::backend_event::lock_best_effort(&app.state::<MihomoState>().0).started_at()
+    crate::backend_event::lock_best_effort(&app.state::<CoreState>().0).started_at()
 }
 
 /// Hot-reload, then reconcile the live TUN state with the core.
@@ -580,7 +590,7 @@ pub async fn hot_reload_and_wait(state: &PrismState) -> Result<(), String> {
                 .as_ref()
                 .map_err(|msg| (msg.clone(), false, false))
                 .and_then(|(port, secret, run_config_path)| {
-                    send_hot_reload(&app, *port, secret, run_config_path)
+                    send_hot_reload(&app, *port, secret, run_config_path, revision)
                         .map_err(|error| (error.message, error.shutdown_skipped, !error.rejected))
                 });
             let shutdown_skipped = matches!(&reload_outcome, Err((_, true, _)));
@@ -640,7 +650,7 @@ pub(super) fn reload_prepared_locked(app: &AppHandle) -> Result<bool, ReloadErro
     let (port, secret, path) = hot_reload_target(app).map_err(ReloadError::not_applied)?;
     let core_instance = running_core_instance(app);
     let revision = crate::config_manager::next_reload_revision();
-    if let Err(error) = send_hot_reload(app, port, &secret, &path) {
+    if let Err(error) = send_hot_reload(app, port, &secret, &path, revision) {
         if !error.rejected {
             record_reported_endpoint(app, core_instance, revision, port, &secret);
         }
@@ -757,7 +767,7 @@ impl PreparedConfigRollback {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("Failed to preserve running config: {error}")),
         };
-        let state = app.state::<MihomoState>();
+        let state = app.state::<CoreState>();
         let original_instance = crate::backend_event::lock_best_effort(&state.0).started_at();
         Ok(Self {
             app: Some(app.clone()),
@@ -822,7 +832,7 @@ impl PreparedConfigRollback {
             crate::core_manager::core::core_process::user_stopped_since(self.runtime_epoch.epoch);
         let owned_after_stop = stopped
             && self.app.as_ref().is_some_and(|app| {
-                let state = app.state::<MihomoState>();
+                let state = app.state::<CoreState>();
                 let core = crate::backend_event::lock_best_effort(&state.0);
                 let survivor = self.original_instance.is_some()
                     && core.started_at() == self.original_instance

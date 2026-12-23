@@ -1,4 +1,4 @@
-use crate::core_manager::MihomoState;
+use crate::core_manager::CoreState;
 use crate::{persist_settings, SettingsState};
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -1531,19 +1531,19 @@ fn rename_config_blocking(
             drop(guard);
         }
 
-        // Sync runtime MihomoState.last_config_path under the same
+        // Sync runtime CoreState.last_config_path under the same
         // transform lock: two overlapping renames must publish in
         // file-move order. Published after the lock, the first one's
         // write could land after the second's and point the runtime
         // at a file that no longer exists. Only when the runtime
         // still points at the old file; the runtime path keeps the
         // spelling the file was selected under, so any of the old
-        // spellings counts. Locking MihomoState under the transform
+        // spellings counts. Locking CoreState under the transform
         // guard follows the established order (transform first, then
         // the state lock, as the backup commit does); nothing takes
-        // the transform lock while holding MihomoState.
+        // the transform lock while holding CoreState.
         if last_config_updated {
-            let mihomo = app.state::<MihomoState>();
+            let mihomo = app.state::<CoreState>();
             if let Ok(mut guard) = mihomo.0.lock() {
                 // Same comparison as the settings migration above
                 // (`is_same_config_name`): the runtime path keeps the

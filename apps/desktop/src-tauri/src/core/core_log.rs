@@ -1,6 +1,6 @@
 use tauri::State;
 
-use super::{MihomoState, ReadLogResult};
+use super::{CoreState, ReadLogResult};
 
 /// Drain bytes from `reader` through the next `'\n'` (or EOF) without heap allocation,
 /// returning the number of bytes consumed.
@@ -110,7 +110,7 @@ const fn resolve_core_log_path_for_read(
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub fn read_core_log(
-    state: State<'_, MihomoState>,
+    state: State<'_, CoreState>,
     offset: Option<u64>,
     limit: Option<usize>,
 ) -> Result<ReadLogResult, String> {

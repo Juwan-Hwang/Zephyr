@@ -1154,8 +1154,8 @@ async fn run_prism_apply_task(
     //    be detected here. The frontend mitigates via WS disconnection and
     //    API failure detection.
     let is_core_running = {
-        if let Some(mihomo_state) = app.try_state::<crate::MihomoState>() {
-            if let Ok(mut guard) = mihomo_state.0.lock() {
+        if let Some(core_state) = app.try_state::<crate::CoreState>() {
+            if let Ok(mut guard) = core_state.0.lock() {
                 match guard.process_mut() {
                     Some(child) => match child.try_wait() {
                         Ok(None) => true,
@@ -1168,7 +1168,7 @@ async fn run_prism_apply_task(
                 emit_warn!(
                     System,
                     SYS_NETWORK_COORDINATOR_ERROR,
-                    "MihomoState mutex poisoned — cannot verify core running state"
+                    "CoreState mutex poisoned — cannot verify core running state"
                 );
                 false
             }

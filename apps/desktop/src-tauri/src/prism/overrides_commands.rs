@@ -1471,18 +1471,18 @@ fn override_apply_all_locked(
 ) -> Result<Vec<OverrideLog>, String> {
     // Get current active profile ID for scope filtering
     let current_profile_id: Option<String> = {
-        let mihomo_state = state.app.state::<crate::MihomoState>();
-        let lock = match mihomo_state.0.lock() {
+        let core_state = state.app.state::<crate::CoreState>();
+        let lock = match core_state.0.lock() {
             Ok(l) => l,
             Err(e) => {
                 emit_warn!(
                     Override,
                     OVERRIDE_APPLY_FAILED,
-                    "MihomoState lock poisoned, overrides not applied: {e}"
+                    "CoreState lock poisoned, overrides not applied: {e}"
                 );
                 // Not an empty success: nothing was applied, and the
                 // caller (restart recovery) has to count it as a failure.
-                return Err(format!("MihomoState lock poisoned: {e}"));
+                return Err(format!("CoreState lock poisoned: {e}"));
             }
         };
         lock.last_config_path().map(String::from)
@@ -1987,7 +1987,7 @@ pub(crate) fn prepare_rebuild_overrides_locked(
 }
 
 fn override_profile(state: &PrismState) -> Result<Option<String>, String> {
-    let mihomo = state.app.state::<crate::MihomoState>();
+    let mihomo = state.app.state::<crate::CoreState>();
     let core = mihomo
         .0
         .lock()

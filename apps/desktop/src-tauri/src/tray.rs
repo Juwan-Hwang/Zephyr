@@ -15,7 +15,7 @@ use tauri::{
 };
 
 use crate::core_manager::core::ProxyEndpoint;
-use crate::core_manager::MihomoState;
+use crate::core_manager::CoreState;
 use crate::sys_proxy;
 
 /// Tray menu state for tracking check states
@@ -716,8 +716,8 @@ fn copy_proxy_env_to_clipboard(app: &AppHandle) -> Result<(), String> {
         .clone();
 
     // Get the managed proxy endpoint (port *and* scheme) from core state
-    let mihomo_state = app.state::<MihomoState>();
-    let endpoint = mihomo_state
+    let core_state = app.state::<CoreState>();
+    let endpoint = core_state
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -754,7 +754,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             {
                 coordinator.shutdown();
             }
-            let state = app.state::<MihomoState>();
+            let state = app.state::<CoreState>();
             let _user_stop = crate::core_manager::core::core_process::note_user_stop();
             let _ = crate::core_manager::stop_core_inner(app, &state);
             if let Err(e) = sys_proxy::clear_sys_proxy(app) {
@@ -820,7 +820,7 @@ fn toggle_sys_proxy(app: &AppHandle) {
     } else {
         // Get the managed proxy endpoint (port *and* scheme) from core state
         // (not the API port)
-        let state = app.state::<MihomoState>();
+        let state = app.state::<CoreState>();
         let (endpoint, has_profile, running) = {
             let lock = state
                 .0

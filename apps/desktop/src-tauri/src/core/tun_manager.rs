@@ -82,7 +82,7 @@ pub async fn apply_runtime_tun(
         if crate::prism::pipeline::core_start_in_progress() {
             return Err("TUN_UPDATE_BUSY: core startup or reload is in progress".to_owned());
         }
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let (port, secret, instance) = {
             let core = crate::backend_event::lock_best_effort(&state.0);
             if expected_instance.is_some_and(|expected| expected != core.instance_revision()) {
@@ -2029,7 +2029,7 @@ pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<bool, String> {
             .ok_or_else(|| super::CORE_ALREADY_STARTING.to_owned())?;
     let diagnostics = crate::speed_test::ReloadGuard::acquire();
     let core_instance = {
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let core = crate::backend_event::lock_best_effort(&state.0);
         core.started_at()
     };
@@ -2052,7 +2052,7 @@ pub async fn disable_tun_cmd(app: tauri::AppHandle) -> Result<bool, String> {
     .map_err(|e| e.to_string())??;
 
     {
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let mut core = crate::backend_event::lock_best_effort(&state.0);
         // A replacement may have been published after the root-exit check.
         // Its confirmed diagnostic route belongs to that newer core.
@@ -2234,7 +2234,7 @@ pub fn set_tun_enabled_internal(app: &AppHandle, enable: bool) -> Result<(), Str
         .map_err(|error| tun_config_lock_error(&error))?;
     let stop_epoch = super::core_process::user_stop_count();
     {
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let core = crate::backend_event::lock_best_effort(&state.0);
         require_confirmed_tun_runtime(&core)?;
     }
@@ -2345,7 +2345,7 @@ pub async fn record_tun_enabled(
         }
         let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
             .map_err(|error| tun_config_lock_error(&error))?;
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let (port, secret, instance, launch_config) = {
             let core = crate::backend_event::lock_best_effort(&state.0);
             require_current_tun_record(&core, expected_instance, enable)?;
@@ -2689,7 +2689,7 @@ pub async fn restart_core_as_root_cmd(
         // The helper may have replaced the tracked child before failing.
         // Its old diagnostic route is no longer evidence of a live listener.
         // Recovery/adoption will confirm a surviving or restarted core.
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let mut core = crate::backend_event::lock_best_effort(&state.0);
         core.set_speed_test_listener(None);
         core.set_speed_test_group_owned(None);
@@ -2744,7 +2744,7 @@ pub async fn restart_core_as_root_cmd(
 async fn stop_root_core_after_user_stop(app: &AppHandle, secret: &str) -> Result<String, String> {
     let app_for_stop = app.clone();
     let (stop_res, still_tracked) = tokio::task::spawn_blocking(move || {
-        let stop_state = app_for_stop.state::<super::MihomoState>();
+        let stop_state = app_for_stop.state::<super::CoreState>();
         let res = super::core_process::stop_core_inner(&app_for_stop, &stop_state);
         // A stop can report a cleanup error after it confirmed the
         // core gone: what counts is whether one is left.
@@ -2774,7 +2774,7 @@ async fn stop_root_core_after_user_stop(app: &AppHandle, secret: &str) -> Result
     Err(super::core_process::CORE_STOPPED_MEANWHILE.to_owned())
 }
 
-/// Point `MihomoState` at the root core a TUN toggle just started.
+/// Point `CoreState` at the root core a TUN toggle just started.
 ///
 /// The privileged script killed the tracked unprivileged child and started a
 /// root core on `run_config.yaml`. The controller port and proxy endpoint are
@@ -2785,7 +2785,7 @@ async fn stop_root_core_after_user_stop(app: &AppHandle, secret: &str) -> Result
 #[cfg(target_os = "macos")]
 async fn adopt_toggled_root_core(app: &AppHandle, secret: &str, launch_content: &str) {
     let tracked = {
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let mut guard = crate::backend_event::lock_best_effort(&state.0);
         let child = guard.take_process();
         drop(guard);
@@ -2799,7 +2799,7 @@ async fn adopt_toggled_root_core(app: &AppHandle, secret: &str, launch_content: 
     }
     let listener = crate::speed_test::route_from_config(launch_content);
     let expected = {
-        let state = app.state::<super::MihomoState>();
+        let state = app.state::<super::CoreState>();
         let mut guard = crate::backend_event::lock_best_effort(&state.0);
         guard.set_last_proxy_endpoint(super::core_process::extract_configured_proxy_endpoint(
             launch_content,

@@ -395,7 +395,7 @@ pub(crate) fn remove_native_output_from_response(value: &mut serde_json::Value) 
 }
 
 pub(crate) fn runtime_reload_unconfirmed(app: &AppHandle) -> bool {
-    let state = tauri::Manager::state::<crate::core_manager::MihomoState>(app);
+    let state = tauri::Manager::state::<crate::core_manager::CoreState>(app);
     let unconfirmed = crate::backend_event::lock_best_effort(&state.0).runtime_reload_unconfirmed();
     unconfirmed
 }

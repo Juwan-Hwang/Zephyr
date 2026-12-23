@@ -624,7 +624,7 @@ pub fn restart_as_admin_cmd(app: tauri::AppHandle, enable_tun: bool) -> Result<(
             "Failed to turn off system proxy before relaunching: {e}"
         );
     }
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     let _ = crate::core_manager::stop_core_inner(&app, &state);
     app.cleanup_before_exit();
     app.exit(0);

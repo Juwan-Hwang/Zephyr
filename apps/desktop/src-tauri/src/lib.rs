@@ -49,7 +49,7 @@ use core_manager::{
     open_log_folder, read_config_file, record_tun_enabled, rename_config, restart_core_as_root_cmd,
     set_tun_enabled, start_core, stop_core, update_config_url, update_subscription_interval,
     update_subscription_private_network, update_subscription_ua, write_config_file, CoreData,
-    MihomoState,
+    CoreState,
 };
 use global_shortcut::ShortcutRegistry;
 use serde::{Deserialize, Serialize};
@@ -2766,7 +2766,7 @@ async fn switch_global_node(app: tauri::AppHandle, name: String) -> Result<bool,
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-fn get_core_instance_revision(state: tauri::State<'_, MihomoState>) -> u64 {
+fn get_core_instance_revision(state: tauri::State<'_, CoreState>) -> u64 {
     backend_event::lock_best_effort(&state.0).instance_revision()
 }
 
@@ -2972,7 +2972,7 @@ pub fn run() {
     }
 
     builder = builder
-        .manage(MihomoState(Mutex::new(CoreData::new())))
+        .manage(CoreState(Mutex::new(CoreData::new())))
         .manage(TrayState::default())
         .manage(RateLimiter::new())
         .manage(ShortcutRegistry::default())
@@ -3878,7 +3878,7 @@ pub fn run() {
 ///
 /// After waking from sleep, the mihomo core's TCP connections are often stale
 /// or dead. This function:
-/// 1. Reads the last-known core port from `MihomoState`.
+/// 1. Reads the last-known core port from `CoreState`.
 /// 2. Probes the core API with an authenticated `GET /version`.
 /// 3. If it does not answer after 3 attempts (each up to 6 s, 1 s apart:
 ///    about 20 s at most), restarts the core using the last-known config
@@ -3939,9 +3939,9 @@ async fn handle_system_resume(app: &tauri::AppHandle) {
     // restart below is skipped once one happened.
     let stops_before = core_manager::core::core_process::user_stop_count();
 
-    // Read the last-known core port, secret and start time from MihomoState.
+    // Read the last-known core port, secret and start time from CoreState.
     let (port, secret, started_at) = {
-        let state = app.state::<MihomoState>();
+        let state = app.state::<CoreState>();
         let guard = state
             .0
             .lock()
@@ -4010,7 +4010,7 @@ async fn handle_system_resume(app: &tauri::AppHandle) {
     // and leave this core unresponsive, so it waits for that start; the start
     // time then tells whether it replaced the core, and a replacement that
     // has since exited is restarted as it was, not as this check found it.
-    let state = app.state::<MihomoState>();
+    let state = app.state::<CoreState>();
     // On success, start_core_locked already notifies the coordinator with a
     // Manual event, so no duplicate notification is needed here.
     match Box::pin(core_manager::core::core_process::start_core_after_pending(

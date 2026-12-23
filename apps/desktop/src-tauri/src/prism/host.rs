@@ -6,7 +6,7 @@ use clash_prism_extension::{ApplyStatus, CoreInfo, PrismEvent, PrismHost, Profil
 
 use crate::backend_event::{codes, lock_best_effort, lock_critical, BackendModule};
 use crate::core_manager::core::MAX_RESPONSE_SIZE;
-use crate::core_manager::{ensure_app_storage, read_profile_file, write_file_secure, MihomoState};
+use crate::core_manager::{ensure_app_storage, read_profile_file, write_file_secure, CoreState};
 use zephyr_core::config::sanitizer::validate_path_within_dir;
 
 use super::prism_data_dir;
@@ -48,7 +48,7 @@ static COMBINED_REBUILD_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Snapshot of the non-`.prism.yaml` inputs (active profile file, override
 /// files and `meta.json`, and effective `GlobalPreferences`) used by the last
-/// confirmed combined rebuild. Compared on `start_core` reuse (off `MihomoState`)
+/// confirmed combined rebuild. Compared on `start_core` reuse (off `CoreState`)
 /// so external file edits or `patch_settings` changes never skip a required rebuild.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CombinedInputSnapshot {
@@ -392,7 +392,7 @@ pub(crate) fn clear_combined_rebuild_confirmed() {
 /// confirmed full combined Prism + overrides build active with matching rule
 /// annotations and no unconfirmed reload in flight.
 ///
-/// Lock-free (pure atomic reads) so callers holding `MihomoState` can query it
+/// Lock-free (pure atomic reads) so callers holding `CoreState` can query it
 /// safely without lock-ordering issues.
 #[must_use]
 pub(crate) fn is_combined_rebuild_confirmed_for_core(
@@ -872,7 +872,7 @@ impl PrismHost for ZephyrPrismHost {
                     );
                 }
                 endpoint = {
-                    let state = self.app.state::<MihomoState>();
+                    let state = self.app.state::<CoreState>();
                     let lock =
                         lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
                     lock.last_port()
@@ -936,7 +936,7 @@ impl PrismHost for ZephyrPrismHost {
                 .as_ref()
                 .filter(|(port, _)| *port != 0)
                 .map(|(port, secret)| {
-                    let checked = crate::kernel::preflight::Preflight::run(
+                    let (checked, report) = crate::kernel::preflight::Preflight::run(
                         zephyr_kernel::ReloadSource::File(&run_config_path),
                         zephyr_kernel::Canonical::Text(config_to_write),
                     );
@@ -947,7 +947,7 @@ impl PrismHost for ZephyrPrismHost {
                         checked,
                     )?;
                     let stream = crate::kernel::reload::ReloadExecutor::connect_reload(*port)?;
-                    Ok::<_, String>((stream, executor))
+                    Ok::<_, String>((stream, executor, report))
                 })
                 .transpose()?
         };
@@ -991,7 +991,7 @@ impl PrismHost for ZephyrPrismHost {
         }
         drop(compiled_sources);
 
-        let Some((connected_stream, executor)) = reload_stream else {
+        let Some((connected_stream, executor, report)) = reload_stream else {
             set_current_apply_http_status(None);
             return Ok(ApplyStatus {
                 files_saved: true,
@@ -1030,7 +1030,7 @@ impl PrismHost for ZephyrPrismHost {
         let http_status_code = if let Some((port, secret)) = &endpoint {
             let diagnostics = crate::speed_test::ReloadGuard::acquire();
             let requested_instance = {
-                let state = self.app.state::<MihomoState>();
+                let state = self.app.state::<CoreState>();
                 let core = lock_best_effort(&state.0);
                 (core.last_port() == Some(*port) && core.last_secret() == secret)
                     .then(|| core.started_at())
@@ -1048,11 +1048,15 @@ impl PrismHost for ZephyrPrismHost {
                     restarted: false,
                 });
             }
+            let revision = crate::config_manager::next_reload_revision();
             let code = executor.reload_blocking(connected_stream);
             if code.is_some_and(crate::network_coordinator::is_http_success) {
+                let mut candidate = crate::speed_test::route_from_config(config_to_write);
+                candidate.revision = Some(revision);
+                candidate.report = report;
                 confirmation_accepted = crate::speed_test::confirm_listener(
                     &self.app,
-                    crate::speed_test::route_from_config(config_to_write),
+                    candidate,
                     *port,
                     secret,
                     requested_instance,
@@ -1200,7 +1204,7 @@ None => "Config saved. Failed to apply via core REST API (connection or response
     fn list_profiles(&self) -> Result<Vec<ProfileInfo>, String> {
         let paths = ensure_app_storage(&self.app)?;
         let current = {
-            let state = self.app.state::<MihomoState>();
+            let state = self.app.state::<CoreState>();
             state
                 .0
                 .lock()
@@ -1248,7 +1252,7 @@ None => "Config saved. Failed to apply via core REST API (connection or response
     fn get_core_info(&self) -> Result<CoreInfo, String> {
         // One snapshot, so `is_running` and the connection details describe the
         // same core instance. The TUN-mode check runs after the lock is released.
-        let state = self.app.state::<MihomoState>();
+        let state = self.app.state::<CoreState>();
         let lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
         let started = lock.started_at().is_some();
         let has_process = lock.process().is_some();
@@ -1269,7 +1273,7 @@ None => "Config saved. Failed to apply via core REST API (connection or response
     }
 
     fn get_current_profile(&self) -> Option<String> {
-        let state = self.app.state::<MihomoState>();
+        let state = self.app.state::<CoreState>();
         let path = lock_best_effort(&state.0).last_config_path()?.to_owned();
         let stem = std::path::Path::new(&path)
             .file_stem()

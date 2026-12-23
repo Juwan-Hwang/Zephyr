@@ -1,9 +1,11 @@
 use crate::kernel::reload::{Fact, RuntimeFacts};
+use crate::kernel::state::{AppliedConfig, RunRef};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::Mutex;
+use zephyr_kernel::{KernelKind, RenderReport};
 
 // Global TUN mode flag
 pub static TUN_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -183,7 +185,8 @@ pub struct CoreData {
     runtime_facts: RuntimeFacts,
     speed_test_listener: Option<crate::speed_test::Listener>,
     speed_test_group_owned: Option<bool>,
-    confirmed_runtime_config: Option<String>,
+    kernel: KernelKind,
+    applied: Option<AppliedConfig>,
     runtime_reload_unconfirmed: bool,
     dns_overlay_applied: bool,
     last_log_path: Option<String>,
@@ -212,7 +215,8 @@ impl CoreData {
             },
             speed_test_listener: None,
             speed_test_group_owned: None,
-            confirmed_runtime_config: None,
+            kernel: KernelKind::Mihomo,
+            applied: None,
             runtime_reload_unconfirmed: false,
             dns_overlay_applied: false,
             last_log_path: None,
@@ -274,14 +278,54 @@ impl CoreData {
         };
     }
     #[must_use]
+    pub const fn kernel(&self) -> KernelKind {
+        self.kernel
+    }
+    #[must_use]
+    pub const fn applied(&self) -> Option<&AppliedConfig> {
+        self.applied.as_ref()
+    }
+    #[must_use]
+    pub const fn run_ref(&self) -> Option<RunRef> {
+        match &self.applied {
+            Some(config) => Some(config.run),
+            None => None,
+        }
+    }
+    #[must_use]
     pub fn confirmed_runtime_config(&self) -> Option<&str> {
-        self.confirmed_runtime_config.as_deref()
+        self.applied
+            .as_ref()
+            .map(|config| config.canonical.as_str())
+    }
+    /// Some paths already number their candidates under the config lock.
+    /// A late confirmation may not replace a newer approved delivery.
+    pub(crate) const fn accepts_revision(&self, revision: Option<u64>) -> bool {
+        match (self.run_ref(), revision) {
+            (Some(run), Some(incoming)) => incoming > run.apply,
+            _ => true,
+        }
     }
     pub fn set_confirmed_runtime_config(&mut self, config: Option<String>) {
-        self.confirmed_runtime_config = if self.runtime_reload_unconfirmed {
+        self.record_applied(config, None, RenderReport::default());
+    }
+    pub(crate) fn record_applied(
+        &mut self,
+        config: Option<String>,
+        revision: Option<u64>,
+        report: RenderReport,
+    ) {
+        self.applied = if self.runtime_reload_unconfirmed {
             None
         } else {
-            config
+            config.map(|canonical| AppliedConfig {
+                run: RunRef::new(
+                    self.instance_revision,
+                    revision.unwrap_or_else(crate::config_manager::next_reload_revision),
+                ),
+                canonical,
+                report,
+            })
         };
         self.dns_overlay_applied = false;
     }
@@ -293,7 +337,7 @@ impl CoreData {
         // A timed-out request can land after a later same-process reload.
         // Only replacing the process proves that request can no longer apply.
         self.runtime_reload_unconfirmed = true;
-        self.confirmed_runtime_config = None;
+        self.applied = None;
         self.speed_test_listener = None;
     }
     #[must_use]
@@ -325,7 +369,7 @@ impl CoreData {
         // Every newly published/stopped core needs its own listener confirmation.
         self.speed_test_listener = None;
         self.speed_test_group_owned = None;
-        self.confirmed_runtime_config = None;
+        self.applied = None;
         self.dns_overlay_applied = false;
     }
     pub const fn set_last_proxy_endpoint(&mut self, p: Option<ProxyEndpoint>) {
@@ -350,6 +394,7 @@ impl CoreData {
     }
     pub fn set_started_at(&mut self, t: Option<std::time::Instant>) {
         if self.started_at != t {
+            self.applied = None;
             self.instance_revision = self.instance_revision.wrapping_add(1);
             self.runtime_reload_unconfirmed = false;
         }
@@ -360,7 +405,7 @@ impl CoreData {
         self.instance_revision
     }
 }
-pub struct MihomoState(pub Mutex<CoreData>);
+pub struct CoreState(pub Mutex<CoreData>);
 
 #[derive(Clone)]
 pub struct AppPaths {

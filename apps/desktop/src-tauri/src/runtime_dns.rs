@@ -457,7 +457,7 @@ pub(crate) struct RebuildSelections {
 
 impl RebuildSelections {
     pub(crate) fn capture(app: &tauri::AppHandle) -> Result<Option<Self>, String> {
-        let state = app.state::<crate::core_manager::MihomoState>();
+        let state = app.state::<crate::core_manager::CoreState>();
         let (port, secret, instance) = {
             let core = crate::backend_event::lock_best_effort(&state.0);
             let Some(port) = core.last_port() else {
@@ -490,7 +490,7 @@ impl RebuildSelections {
     }
 
     fn same_core(&self, app: &tauri::AppHandle) -> bool {
-        let state = app.state::<crate::core_manager::MihomoState>();
+        let state = app.state::<crate::core_manager::CoreState>();
         let core = crate::backend_event::lock_best_effort(&state.0);
         core.last_port() == Some(self.port)
             && core.last_secret() == self.secret
@@ -561,7 +561,7 @@ pub async fn switch_proxy_node(
         if crate::speed_test::speed_test_ready_generation()? != generation {
             return Err("Core configuration changed before the proxy switch".to_owned());
         }
-        let state = app.state::<crate::core_manager::MihomoState>();
+        let state = app.state::<crate::core_manager::CoreState>();
         let (port, secret, instance) = {
             let core = crate::backend_event::lock_best_effort(&state.0);
             if core.runtime_reload_unconfirmed() {
@@ -2143,7 +2143,7 @@ fn keep_profile_dns_routing(
 #[allow(clippy::needless_pass_by_value)] // Tauri hands commands the handle by value.
 pub fn runtime_dns_ready(app: tauri::AppHandle) -> Result<bool, String> {
     let generation = crate::speed_test::speed_test_ready_generation()?;
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     let ready = {
         let core = crate::backend_event::lock_best_effort(&state.0);
         core.last_port().is_some_and(|port| port != 0) && core.confirmed_runtime_config().is_some()
@@ -2179,7 +2179,7 @@ pub async fn read_confirmed_tunnels(app: tauri::AppHandle) -> Result<JsonValue, 
 
 fn read_confirmed_tunnels_inner(app: &tauri::AppHandle) -> Result<JsonValue, String> {
     let generation = crate::speed_test::speed_test_ready_generation()?;
-    let state = app.state::<crate::core_manager::MihomoState>();
+    let state = app.state::<crate::core_manager::CoreState>();
     let core = crate::backend_event::lock_best_effort(&state.0);
     if core.last_port().is_none() || core.runtime_reload_unconfirmed() {
         return Err("Tunnels require a running core with a confirmed configuration".to_owned());
@@ -2343,7 +2343,7 @@ async fn apply_runtime_dns_inner(
         if crate::prism::pipeline::core_start_in_progress() {
             return Err("DNS update unavailable during core startup or reload".to_owned());
         }
-        let state = app.state::<crate::core_manager::MihomoState>();
+        let state = app.state::<crate::core_manager::CoreState>();
         let (port, secret, instance, source) = {
             let core = crate::backend_event::lock_best_effort(&state.0);
             let port = core.last_port().ok_or("Core is stopped")?;
@@ -2451,12 +2451,20 @@ async fn apply_runtime_dns_inner(
         if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
             return Ok(());
         }
-        let checked = crate::kernel::preflight::Preflight::run(
+        let (checked, report) = crate::kernel::preflight::Preflight::run(
             zephyr_kernel::ReloadSource::Inline(&payload),
             zephyr_kernel::Canonical::Parsed(&candidate),
         );
-        let sent = crate::kernel::reload::ReloadExecutor::prepare(port, &secret, zephyr_kernel::ReloadCause::DnsOverlay, checked)
-            .map_err(current_error)?.reload_sync(&client);
+        route.revision = Some(crate::config_manager::next_reload_revision());
+        route.report = report;
+        let sent = crate::kernel::reload::ReloadExecutor::prepare(
+            port,
+            &secret,
+            zephyr_kernel::ReloadCause::DnsOverlay,
+            checked,
+        )
+        .map_err(current_error)?
+        .reload_sync(&client);
         match sent {
             Ok(reload_response) if reload_response.status().is_success() => {
                 if !same_core() {
