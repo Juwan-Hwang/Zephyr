@@ -179,9 +179,9 @@ checksum = "eb227437252b2a7a9c1fc342c93ade1f3d7ce38cc6dd754f613db07d53ceff0b"
 license = "MIT"
 
 [[rquickjs-core.clarify.files]]
-path = "../rquickjs-0.11.0/LICENSE"
+path = "../rquickjs-0.15.0/LICENSE"
 license = "MIT"
-checksum = "0517c7f76916dcc6557b3c0e1c077f14dd05bfe8e0d7d2a2fa298fe0d49a790a"
+checksum = "976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70"
 
 # r-efi publishes no license files; its AUTHORS file holds the licensing
 # statement, the MIT text and the copyright holders. It changes between
@@ -777,6 +777,18 @@ path = "LICENSE.md"
 checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
 
 [[objc2-core-location.clarify.files]]
+path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
+license = "MIT"
+checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
+
+[objc2-core-services.clarify]
+license = "Zlib OR Apache-2.0 OR MIT"
+
+[[objc2-core-services.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[[objc2-core-services.clarify.files]]
 path = "@REPO_ROOT@/scripts/licenses/objc2-MIT.txt"
 license = "MIT"
 checksum = "99b2e44ae13e80aa07bb19a8a368259784f70d9197534fb29ebb629f859fd7db"
