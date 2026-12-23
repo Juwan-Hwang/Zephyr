@@ -1,8 +1,8 @@
 use crate::kernel::reload::{Fact, RuntimeFacts};
 use crate::kernel::state::{AppliedConfig, RunRef};
+use crate::kernel::supervisor::ManagedChild;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::Mutex;
 use zephyr_kernel::{KernelKind, RenderReport};
@@ -177,7 +177,7 @@ impl ProxyEndpoint {
 }
 
 pub struct CoreData {
-    process: Option<Child>,
+    process: Option<ManagedChild>,
     last_secret: String,
     last_config_path: Option<String>,
     last_custom_args: Option<Vec<String>>,
@@ -226,14 +226,14 @@ impl CoreData {
     }
 
     #[must_use]
-    pub const fn process(&self) -> Option<&std::process::Child> {
+    pub const fn process(&self) -> Option<&ManagedChild> {
         self.process.as_ref()
     }
-    pub const fn process_mut(&mut self) -> Option<&mut std::process::Child> {
+    pub const fn process_mut(&mut self) -> Option<&mut ManagedChild> {
         self.process.as_mut()
     }
     #[must_use]
-    pub const fn take_process(&mut self) -> Option<Child> {
+    pub const fn take_process(&mut self) -> Option<ManagedChild> {
         self.process.take()
     }
     #[must_use]
@@ -327,6 +327,9 @@ impl CoreData {
                 report,
             })
         };
+        if let (Some(child), Some(run)) = (self.process(), self.run_ref()) {
+            child.update_run(run);
+        }
         self.dns_overlay_applied = false;
     }
     #[must_use]
@@ -352,7 +355,7 @@ impl CoreData {
         self.last_log_path.as_deref()
     }
 
-    pub fn set_process(&mut self, p: Option<Child>) {
+    pub fn set_process(&mut self, p: Option<ManagedChild>) {
         self.process = p;
     }
     pub fn set_last_secret(&mut self, s: String) {
@@ -470,7 +473,7 @@ pub use config_manager::{
 pub use core_log::read_core_log;
 pub use core_process::{
     core_binary_name, ensure_app_storage, ensure_executable, get_core_exe_path, get_core_uptime,
-    get_core_version, kill_mihomo, resolve_app_paths, start_core, stop_core, stop_core_inner,
+    get_core_version, resolve_app_paths, start_core, stop_core, stop_core_inner,
     DEFAULT_MIXED_PORT,
 };
 pub use crypto::{

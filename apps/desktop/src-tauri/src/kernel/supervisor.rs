@@ -1,0 +1,526 @@
+//! The holder of a child handle owns its lifetime. Candidates found by name
+//! or path never gain the right to signal another process.
+use super::state::RunRef;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use zephyr_kernel::{ExitClass, Kernel, KernelKind};
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos_root;
+#[cfg(unix)]
+mod unix;
+#[cfg(target_os = "windows")]
+mod windows;
+
+/// Native start token (Linux boot ticks, macOS microseconds, Windows FILETIME).
+/// Without a token only the original handle is usable, never a numeric PID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnedPid {
+    pub pid: u32,
+    pub started_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProcessRole {
+    Primary,
+    Candidate,
+    Probe,
+    Helper,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ProcessOwner {
+    pub run: RunRef,
+    pub operation: u64,
+    pub role: ProcessRole,
+}
+
+impl ProcessOwner {
+    pub(crate) fn primary(instance: u64) -> Self {
+        Self {
+            run: RunRef::new(instance, 0),
+            operation: instance,
+            role: ProcessRole::Primary,
+        }
+    }
+}
+
+/// Only fields needed for diagnostics go to the `WebView`. A log tail can
+/// contain credentials and stays local even after exit.
+#[derive(Clone, Debug, Serialize)]
+pub struct ExitReport {
+    pub kind: KernelKind,
+    pub owner: ProcessOwner,
+    pub code: Option<i32>,
+    pub class: ExitClass,
+    pub requested: bool,
+    #[serde(skip)]
+    pub process: Option<OwnedPid>,
+}
+
+struct PendingExit {
+    report: ExitReport,
+    kernel: Kernel,
+    log: Option<PathBuf>,
+}
+
+struct Registration {
+    owner: ProcessOwner,
+    kernel: Kernel,
+    log: Option<PathBuf>,
+    exits: mpsc::UnboundedSender<PendingExit>,
+}
+
+struct Process {
+    child: Child,
+    identity: Option<OwnedPid>,
+    registration: Option<Registration>,
+    requested: bool,
+}
+
+impl Process {
+    fn publish(&mut self, status: ExitStatus) {
+        // Taking the registration gives the monitor, liveness queries and
+        // synchronous stop one shared delivery point, whichever reaps first.
+        if let Some(reg) = self.registration.take() {
+            let _ = reg.exits.send(PendingExit {
+                report: ExitReport {
+                    kind: reg.kernel.kind(),
+                    owner: reg.owner,
+                    code: status.code(),
+                    class: ExitClass::Unknown,
+                    requested: self.requested,
+                    process: self.identity,
+                },
+                kernel: reg.kernel,
+                log: reg.log,
+            });
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let result = self.child.try_wait()?;
+        if let Some(status) = result {
+            self.publish(status);
+        }
+        Ok(result)
+    }
+
+    fn stop(&mut self, graceful: bool) -> std::io::Result<()> {
+        if self.try_wait()?.is_some() {
+            return Ok(());
+        }
+        self.requested = true;
+        #[cfg(unix)]
+        if graceful && unix::request_stop(&self.child) {
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(100));
+                if self.try_wait()?.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = graceful;
+        // Never signal a numeric PID after an ambiguous wait or after reaping.
+        if let Err(error) = self.child.kill() {
+            if self.try_wait()?.is_none() {
+                return Err(error);
+            }
+        } else {
+            let status = self.child.wait()?;
+            self.publish(status);
+        }
+        Ok(())
+    }
+}
+
+/// Dropping a cancelled start must not leave an unmanaged kernel running.
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.stop(false);
+    }
+}
+
+pub struct ManagedChild(Arc<Mutex<Process>>);
+
+impl From<Child> for ManagedChild {
+    fn from(child: Child) -> Self {
+        #[cfg(target_os = "linux")]
+        let identity = linux::identity(child.id());
+        #[cfg(target_os = "macos")]
+        let identity = macos_root::identity(child.id());
+        #[cfg(target_os = "windows")]
+        let identity = windows::identity(&child);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let identity = None;
+        Self(Arc::new(Mutex::new(Process {
+            child,
+            identity,
+            registration: None,
+            requested: false,
+        })))
+    }
+}
+
+impl ManagedChild {
+    pub fn try_wait(&self) -> std::io::Result<Option<ExitStatus>> {
+        lock(&self.0).try_wait()
+    }
+    pub fn terminate(self) -> std::io::Result<()> {
+        let result = lock(&self.0).stop(true);
+        drop(self);
+        result
+    }
+    #[cfg(unix)]
+    pub(crate) fn identity(&self) -> Option<OwnedPid> {
+        lock(&self.0).identity
+    }
+    pub(crate) fn update_run(&self, run: RunRef) {
+        if let Some(reg) = &mut lock(&self.0).registration {
+            let current = reg.owner.run;
+            if current.session == run.session
+                && current.instance == run.instance
+                && current.apply < run.apply
+            {
+                reg.owner.run = run;
+            }
+        }
+    }
+}
+
+fn lock<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub struct Supervisor {
+    children: Mutex<Vec<Weak<Mutex<Process>>>>,
+    exits: mpsc::UnboundedSender<PendingExit>,
+}
+
+static SUPERVISOR: OnceLock<Supervisor> = OnceLock::new();
+
+impl Supervisor {
+    fn channel() -> (Self, mpsc::UnboundedReceiver<PendingExit>) {
+        let (exits, rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                children: Mutex::new(Vec::new()),
+                exits,
+            },
+            rx,
+        )
+    }
+
+    pub(crate) fn install(app: &tauri::AppHandle) {
+        let (supervisor, mut rx) = Self::channel();
+        if SUPERVISOR.set(supervisor).is_err() {
+            return;
+        }
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(mut exit) = rx.recv().await {
+                if let Some(log) = exit.log {
+                    if let Ok(text) = log_tail(&log).await {
+                        exit.report.class = exit.kernel.classify_exit(&text);
+                    }
+                }
+                crate::backend_event::emit_to_main(&handle, "kernel-exited", exit.report);
+            }
+        });
+    }
+
+    fn configure(cmd: &mut Command) {
+        #[cfg(unix)]
+        unix::configure(cmd);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(crate::core_manager::CREATE_NO_WINDOW);
+        }
+    }
+
+    pub(crate) fn spawn(command: &mut Command) -> std::io::Result<ManagedChild> {
+        Self::configure(command);
+        let child = command.spawn()?;
+        #[cfg(target_os = "windows")]
+        crate::core_manager::core::core_process::assign_core_to_job(&child);
+        let managed = ManagedChild::from(child);
+        if let Some(supervisor) = SUPERVISOR.get() {
+            supervisor.track(&managed);
+        }
+        Ok(managed)
+    }
+
+    pub(crate) fn publish(
+        child: &ManagedChild,
+        owner: ProcessOwner,
+        kernel: Kernel,
+        log: Option<PathBuf>,
+    ) {
+        if let Some(supervisor) = SUPERVISOR.get() {
+            supervisor.register(child, owner, kernel, log);
+            tauri::async_runtime::spawn(monitor(Arc::downgrade(&child.0)));
+        }
+    }
+
+    fn register(
+        &self,
+        child: &ManagedChild,
+        owner: ProcessOwner,
+        kernel: Kernel,
+        log: Option<PathBuf>,
+    ) {
+        lock(&child.0).registration = Some(Registration {
+            owner,
+            kernel,
+            log,
+            exits: self.exits.clone(),
+        });
+    }
+
+    fn track(&self, child: &ManagedChild) {
+        let mut children = lock(&self.children);
+        children.retain(|entry| entry.strong_count() != 0);
+        children.push(Arc::downgrade(&child.0));
+    }
+
+    /// Panic/quit cleanup never blocks on a lock held by the panicking thread.
+    pub(crate) fn terminate_owned() {
+        if let Some(supervisor) = SUPERVISOR.get() {
+            supervisor.terminate_registered();
+        }
+    }
+
+    fn terminate_registered(&self) {
+        let Ok(children) = self.children.try_lock() else {
+            return;
+        };
+        let live = children
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>();
+        drop(children);
+        for child in live {
+            if let Ok(mut process) = child.try_lock() {
+                let _ = process.stop(false);
+            }
+        }
+    }
+}
+
+async fn monitor(child: Weak<Mutex<Process>>) {
+    #[cfg(target_os = "linux")]
+    {
+        // Open before the first wait while this handle still pins the PID.
+        let fd = child.upgrade().and_then(|handle| {
+            let mut process = lock(&handle);
+            if !matches!(process.try_wait(), Ok(None)) {
+                return None;
+            }
+            linux::pidfd(process.child.id())
+        });
+        if let Some(registered) = fd.and_then(|owned| {
+            // SAFETY: AsyncFd takes sole ownership of this fresh pidfd. No
+            // other code closes it or changes which file it refers to.
+            unsafe {
+                tokio::io::unix::AsyncFd::register_with_interest(
+                    owned,
+                    tokio::io::Interest::READABLE,
+                )
+            }
+            .ok()
+        }) {
+            let _ = registered.readable().await;
+        }
+    }
+    // Fallback on systems without pidfd. Only a live child has a monitor.
+    loop {
+        let running = child
+            .upgrade()
+            .is_some_and(|handle| !matches!(lock(&handle).try_wait(), Ok(Some(_))));
+        if !running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn log_tail(path: &std::path::Path) -> std::io::Result<String> {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    const LIMIT: u64 = 16 * 1024;
+    let mut file = tokio::fs::File::open(path).await?;
+    let offset = file.metadata().await?.len().saturating_sub(LIMIT);
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut raw = Vec::new();
+    file.take(LIMIT).read_to_end(&mut raw).await?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn ensure_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("Failed to read core metadata: {e}"))?;
+    let mode = metadata.permissions().mode();
+    if mode & 0o100 != 0 {
+        return Ok(());
+    }
+    let mut permissions = metadata.permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(path, permissions)
+        .map_err(|e| format!("Failed to set executable permissions: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+pub const fn ensure_executable(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// A cache-lock message can also mean that a second, untracked instance is
+/// active. Never unlink its database just to make our own retry succeed.
+pub(crate) fn remove_unused_cache(path: &Path) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular kernel cache"));
+    }
+    file.try_lock()?;
+    std::fs::remove_file(path)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::{ChildStdin, Stdio};
+
+    // Release the child by closing its input. No timing dependency on the
+    // scheduler, or on the number of concurrent tests in the workspace.
+    fn waiting_child() -> (ManagedChild, ChildStdin) {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "read line || exit 42"])
+            .stdin(Stdio::piped());
+        Supervisor::configure(&mut command);
+        let mut child = command.spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        (child.into(), input)
+    }
+
+    #[tokio::test]
+    async fn consecutive_exits_are_reported_once_per_role_and_apply() {
+        let (supervisor, mut rx) = Supervisor::channel();
+        let (primary, a) = waiting_child();
+        let (helper, b) = waiting_child();
+        supervisor.register(&primary, ProcessOwner::primary(3), Kernel::default(), None);
+        supervisor.register(
+            &helper,
+            ProcessOwner {
+                run: RunRef::new(4, 1),
+                operation: 15,
+                role: ProcessRole::Helper,
+            },
+            Kernel::default(),
+            Some(PathBuf::from("private-log-path")),
+        );
+        primary.update_run(RunRef::new(3, 7));
+        primary.update_run(RunRef::new(3, 2));
+        primary.update_run(RunRef::new(4, 8));
+        primary.update_run(RunRef {
+            session: "expired",
+            instance: 3,
+            apply: 9,
+        });
+        let first = tokio::spawn(monitor(Arc::downgrade(&primary.0)));
+        let second = tokio::spawn(monitor(Arc::downgrade(&helper.0)));
+        drop((a, b));
+        // A liveness query and the monitor may race to reap the same PID.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while primary.try_wait().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+            first.await.unwrap();
+            second.await.unwrap();
+        })
+        .await
+        .unwrap();
+        primary.terminate().unwrap();
+        helper.terminate().unwrap();
+        let mut reports = [rx.try_recv().unwrap().report, rx.try_recv().unwrap().report];
+        reports.sort_by_key(|report| report.owner.operation);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(reports[0].owner.run, RunRef::new(3, 7));
+        assert_eq!(reports[0].owner.role, ProcessRole::Primary);
+        assert_eq!(reports[1].owner.operation, 15);
+        assert_eq!(reports[1].owner.role, ProcessRole::Helper);
+        for report in reports {
+            assert_eq!(report.code, Some(42));
+            assert!(!report.requested);
+            let output = serde_json::to_string(&report).unwrap();
+            assert!(!output.contains("private-log-path"));
+            assert!(!output.contains("started_at"));
+        }
+    }
+
+    #[test]
+    fn only_the_registered_process_is_stopped_even_with_identical_images_and_cwds() {
+        let (supervisor, mut rx) = Supervisor::channel();
+        let (owned, _a) = waiting_child();
+        let (other, _b) = waiting_child();
+        supervisor.track(&owned);
+        supervisor.register(&owned, ProcessOwner::primary(1), Kernel::default(), None);
+        supervisor.terminate_registered();
+        assert!(owned.try_wait().unwrap().is_some());
+        assert!(other.try_wait().unwrap().is_none());
+        assert!(rx.try_recv().unwrap().report.requested);
+        supervisor.terminate_registered();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_second_writer_cannot_evict_the_live_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.db");
+        let file = std::fs::File::create(&path).unwrap();
+        file.try_lock().unwrap();
+        assert!(remove_unused_cache(&path).is_err());
+        assert!(path.exists());
+        drop(file);
+        remove_unused_cache(&path).unwrap();
+        assert!(!path.exists());
+        remove_unused_cache(&path).unwrap();
+    }
+
+    #[test]
+    fn cancelling_before_publication_reaps_the_process() {
+        let (child, _input) = waiting_child();
+        let pid = i32::try_from(lock(&child.0).child.id()).unwrap();
+        drop(child);
+        // SAFETY: query only this test's child, no pointer is dereferenced.
+        let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(result, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+}

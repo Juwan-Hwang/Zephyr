@@ -6,8 +6,8 @@ use tauri::{AppHandle, Manager as _, State};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::os::unix::fs::PermissionsExt as _;
+pub use crate::kernel::supervisor::ensure_executable;
+use crate::kernel::supervisor::{ManagedChild, ProcessOwner, Supervisor};
 
 use super::secure_io::write_file_secure;
 #[cfg(target_os = "macos")]
@@ -204,7 +204,7 @@ mod win_stray {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt as _;
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     use windows_sys::Win32::System::Threading::*;
@@ -236,25 +236,27 @@ mod win_stray {
         unsafe { CloseHandle(process) };
     }
 
-    /// End the core processes whose executable lies in `core_dir`, waiting
-    /// until `timeout` for them to be gone: cores of this installation the
-    /// Job does not hold (the Job could not take them, or an earlier
-    /// instance left them behind). A `mihomo.exe` anywhere else belongs to
-    /// another program and keeps running.
-    pub fn kill_owned_cores(core_dir: &Path, timeout: Duration) {
+    /// A matching image may be another client's process. Refuse to overwrite
+    /// its files, but never infer ownership or request terminate rights here.
+    pub fn occupied(core_dir: &Path) -> bool {
         let core_dirs = path_forms(core_dir);
-        let deadline = Instant::now() + timeout;
-        for pid in core_process_ids() {
-            end_process(pid, deadline, |process| {
-                image_path(process).is_some_and(|image_file| {
-                    path_forms(&image_file).iter().any(|image| {
-                        core_dirs
-                            .iter()
-                            .any(|dir| super::is_owned_core_image(image, dir))
-                    })
+        core_process_ids().into_iter().any(|pid| {
+            // SAFETY: the return value is checked before use.
+            let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if process.is_null() {
+                return false;
+            }
+            let image = image_path(process);
+            // SAFETY: this is the handle opened above, closed exactly once.
+            unsafe { CloseHandle(process) };
+            image.is_some_and(|image_file| {
+                path_forms(&image_file).iter().any(|image| {
+                    core_dirs
+                        .iter()
+                        .any(|dir| super::is_owned_core_image(image, dir))
                 })
-            });
-        }
+            })
+        })
     }
 
     /// The ids of running processes named like the core, this one excepted.
@@ -482,111 +484,15 @@ async fn drain_connections_if_alive(port: u16, secret_val: &str) {
     );
 }
 
-/// Kill all zephyr-mihomo processes gracefully (SIGTERM first, SIGKILL after timeout).
-/// Also kills legacy 'mihomo' processes for backward compatibility with Lite version users.
-///
-/// On Unix: sends SIGTERM, waits up to 2s for exit, then SIGKILL.
-/// On Windows: ends the cores this process started (its Job Object) through
-/// the Windows API. No external program such as `taskkill` is started: at
-/// sign-out and shutdown it fails to initialize (0xc0000142), and its error
-/// dialog holds the shutdown up. Cores of other programs that share the
-/// `mihomo.exe` name are not touched.
-pub fn kill_mihomo() {
-    #[cfg(target_os = "windows")]
-    win_job::terminate_all(WINDOWS_KILL_WAIT);
-
-    #[cfg(unix)]
-    {
-        let exe_name = core_binary_name();
-        let legacy_name = "mihomo";
-        // Step 1: SIGTERM — allow mihomo to close connections gracefully
-        // Kill both new and legacy binary names for backward compatibility
-        let _ = std::process::Command::new("killall")
-            .arg("-15") // SIGTERM
-            .arg(exe_name)
-            .arg(legacy_name)
-            .output();
-
-        // Step 2: Wait up to 2s for graceful exit
-        for _ in 0..20 {
-            let output = std::process::Command::new("pgrep")
-                .arg("-x")
-                .arg(exe_name)
-                .output();
-            let legacy_output = std::process::Command::new("pgrep")
-                .arg("-x")
-                .arg(legacy_name)
-                .output();
-            if let (Ok(out), Ok(legacy_out)) = (output, legacy_output) {
-                if out.stdout.is_empty() && legacy_out.stdout.is_empty() {
-                    return; // Process has exited gracefully
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-
-        // Step 3: Force kill if still alive
-        for _ in 0..3 {
-            let _ = std::process::Command::new("killall")
-                .arg("-9")
-                .arg(exe_name)
-                .arg(legacy_name)
-                .output();
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-}
-
 /// How long Windows waits for ended cores to be gone.
 #[cfg(target_os = "windows")]
 const WINDOWS_KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// End this app's cores when it quits (the quit itself, the window closed
-/// without the tray, or Windows ending the session).
-///
-/// On Windows nothing waits on a lock here and no program is started, so a
-/// shutdown is never held up: the cores in the Job are ended through the
-/// Windows API, then the tracked core, in case the Job could not take it,
-/// when its state is free. Elsewhere this is [`kill_mihomo`].
-pub fn kill_cores_on_exit(app: &AppHandle) {
+/// Terminate children by handle, including a start still awaiting readiness.
+pub fn kill_cores_on_exit(_app: &AppHandle) {
+    Supervisor::terminate_owned();
     #[cfg(target_os = "windows")]
-    {
-        win_job::terminate_all(WINDOWS_KILL_WAIT);
-        if let Some(state) = app.try_state::<CoreState>() {
-            let tracked = match state.0.try_lock() {
-                Ok(mut lock) => lock.take_process(),
-                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().take_process(),
-                Err(std::sync::TryLockError::WouldBlock) => None,
-            };
-            if let Some(mut child) = tracked {
-                // `kill` is TerminateProcess on the handle already held.
-                let _ = child.kill();
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = app;
-        kill_mihomo();
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub fn ensure_executable(path: &Path) -> Result<(), String> {
-    let metadata = fs::metadata(path).map_err(|e| format!("Failed to read core metadata: {e}"))?;
-    let mode = metadata.permissions().mode();
-    if mode & 0o100 != 0 {
-        return Ok(());
-    }
-    let mut permissions = metadata.permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions)
-        .map_err(|e| format!("Failed to set executable permissions: {e}"))
-}
-
-#[cfg(target_os = "windows")]
-pub const fn ensure_executable(_path: &Path) -> Result<(), String> {
-    Ok(())
+    win_job::terminate_all(WINDOWS_KILL_WAIT);
 }
 
 /// Detect portable mode.
@@ -2203,7 +2109,7 @@ fn persistent_core_log_path(app_data_dir: &Path) -> Option<PathBuf> {
 /// happens before anything waits on the core: an app that quits during the
 /// startup checks ends it with the Job, as it is not tracked yet.
 #[cfg(target_os = "windows")]
-fn assign_core_to_job(child: &std::process::Child) {
+pub(crate) fn assign_core_to_job(child: &std::process::Child) {
     use std::os::windows::io::AsRawHandle as _;
     if !win_job::assign_to_job(child.as_raw_handle() as _) {
         emit_warn!(
@@ -2225,12 +2131,9 @@ async fn retry_spawn_after_cache_lock(
     mut retry_cmd: Command,
     retry_log_path: Option<PathBuf>,
     attempted_log: &mut Option<PathBuf>,
-) -> Result<(std::process::Child, Option<PathBuf>), String> {
-    let mut retry_child = retry_cmd
-        .spawn()
+) -> Result<(ManagedChild, Option<PathBuf>), String> {
+    let retry_child = Supervisor::spawn(&mut retry_cmd)
         .map_err(|e| format!("Failed to spawn mihomo on retry: {e}"))?;
-    #[cfg(target_os = "windows")]
-    assign_core_to_job(&retry_child);
     // Only replace `attempted_log` when the retry actually opened a log;
     // otherwise keep the first attempt's existing diagnostic log path.
     if retry_log_path.is_some() {
@@ -2260,7 +2163,7 @@ async fn spawn_with_cache_retry(
     core_dir: &Path,
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
-) -> Result<(std::process::Child, Option<PathBuf>), String> {
+) -> Result<(ManagedChild, Option<PathBuf>), String> {
     let kernel = Kernel::default();
     let spec = kernel
         .launch(
@@ -2269,56 +2172,7 @@ async fn spawn_with_cache_retry(
             safe_custom_args,
         )
         .map_err(|error| error.to_string())?;
-    let spawn_cmd = || -> Command {
-        let mut cmd = crate::kernel::launch::command(&spec);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt as _;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            // Place mihomo in its own process group so we can kill the entire
-            // group (including any child processes mihomo may spawn) without
-            // affecting the Tauri main process.
-            cmd.process_group(0);
-            #[cfg(target_os = "linux")]
-            {
-                // Ask the kernel to send SIGTERM to mihomo when its parent
-                // (the Tauri main process) dies — even from SIGKILL.
-                // This prevents mihomo from becoming an orphan process.
-                #[allow(clippy::cast_possible_wrap)]
-                let parent_pid = std::process::id() as libc::pid_t;
-                // Safety: pre_exec runs between fork and exec; prctl and getppid
-                // are async-signal-safe syscalls with no memory safety implications.
-                #[allow(clippy::multiple_unsafe_ops_per_block)]
-                unsafe {
-                    cmd.pre_exec(move || {
-                        if libc::prctl(
-                            libc::PR_SET_PDEATHSIG,
-                            libc::SIGTERM as libc::c_ulong,
-                            0 as libc::c_ulong,
-                            0 as libc::c_ulong,
-                            0 as libc::c_ulong,
-                        ) == -1
-                        {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        // Prevent race condition if parent died before prctl was set.
-                        // getppid is async-signal-safe.
-                        // Use from_raw_os_error to avoid heap allocation (not
-                        // async-signal-safe) in the pre_exec closure.
-                        if libc::getppid() != parent_pid {
-                            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-                        }
-                        Ok(())
-                    });
-                }
-            }
-        }
-        cmd
-    };
+    let spawn_cmd = || crate::kernel::launch::command(&spec);
     // Picking the log file stats and creates files: do it, and open the file
     // for the command's output, on the blocking pool.
     let attach_log = |mut cmd: Command, log_suffix: &'static str| {
@@ -2340,11 +2194,8 @@ async fn spawn_with_cache_retry(
     let (mut cmd, log_path) = attach_log(spawn_cmd(), "run").await?;
     attempted_log.clone_from(&log_path);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn mihomo: {e}"))?;
-    #[cfg(target_os = "windows")]
-    assign_core_to_job(&child);
+    let mut child =
+        Supervisor::spawn(&mut cmd).map_err(|e| format!("Failed to spawn mihomo: {e}"))?;
 
     // Track the actual log file path (may change on retry)
     let mut actual_log_path = log_path.clone();
@@ -2360,11 +2211,18 @@ async fn spawn_with_cache_retry(
             emit_warn!(
                 Core,
                 CORE_CACHE_LOCKED,
-                "Detected cache.db lock issue, removing and retrying..."
+                "Checking kernel cache before retrying startup"
             );
-            for cache in kernel.descriptor().cache_files {
-                let _ = tokio::fs::remove_file(core_dir.join(cache)).await;
-            }
+            let home = core_dir.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                for cache in kernel.descriptor().cache_files {
+                    crate::kernel::supervisor::remove_unused_cache(&home.join(cache))?;
+                }
+                Ok::<_, std::io::Error>(())
+            })
+            .await
+            .map_err(|e| format!("Failed to inspect kernel cache: {e}"))?
+            .map_err(|e| format!("Cannot replace a busy or inaccessible kernel cache: {e}"))?;
 
             let (retry_cmd, retry_log_path) = attach_log(spawn_cmd(), "retry").await?;
             let (retry_child, retry_actual_path) =
@@ -2592,7 +2450,7 @@ async fn refresh_tray_icon_after_start(app: &AppHandle) {
 #[allow(clippy::too_many_arguments)]
 fn store_child_in_core_state(
     state: &CoreState,
-    child: std::process::Child,
+    child: ManagedChild,
     resolved_secret: String,
     active_config_name: Option<String>,
     safe_custom_args: Vec<String>,
@@ -2600,12 +2458,11 @@ fn store_child_in_core_state(
     proxy_endpoint: Option<ProxyEndpoint>,
     log_path: Option<&std::path::Path>,
     started_at: std::time::Instant,
-) -> Result<(), (std::process::Child, String)> {
+) -> Result<(), (ManagedChild, String)> {
     let mut lock = match lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED) {
         Ok(guard) => guard,
         Err(e) => return Err((child, e)),
     };
-    lock.set_process(Some(child));
     lock.set_last_secret(resolved_secret);
     lock.set_last_config_path(active_config_name);
     lock.set_last_custom_args(Some(safe_custom_args));
@@ -2615,6 +2472,13 @@ fn store_child_in_core_state(
     lock.set_last_proxy_endpoint(proxy_endpoint);
     lock.set_last_log_path(log_path.map(|p| p.to_string_lossy().into_owned()));
     lock.set_started_at(Some(started_at));
+    Supervisor::publish(
+        &child,
+        ProcessOwner::primary(lock.instance_revision()),
+        Kernel::default(),
+        log_path.map(Path::to_owned),
+    );
+    lock.set_process(Some(child));
     drop(lock);
     Ok(())
 }
@@ -2853,7 +2717,7 @@ async fn superseded_since(
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let wait = lock.process_mut().map(std::process::Child::try_wait);
+        let wait = lock.process().map(ManagedChild::try_wait);
         let exited = matches!(wait, Some(Ok(Some(_))));
         // The process cannot be asked (an OS error): whether it still runs
         // is told by its API instead, as for a core with no handle.
@@ -3227,7 +3091,7 @@ async fn start_core_locked(
     }
 
     // In macOS TUN mode, the running mihomo is root-owned and cannot be killed by
-    // non-root kill_mihomo, and holds the port until restart_core_as_root runs.
+    // ordinary child cleanup, and holds the port until restart_core_as_root runs.
     // Skipping unprivileged kill avoids a 7-second dead delay on TUN restart.
     #[cfg(target_os = "macos")]
     let tun_active = {
@@ -3308,53 +3172,15 @@ async fn start_core_locked(
     #[cfg(not(target_os = "macos"))]
     let tun_active = false;
 
-    if !tun_active {
-        // Kill any existing mihomo processes before starting a new one.
-        // Clear the diagnostic record before termination: every early return
-        // after this point must leave the killed core's route unavailable.
-        {
-            let mut core = state
-                .0
-                .lock()
-                .map_err(|error| format!("Failed to lock state: {error}"))?;
-            core.set_speed_test_listener(None);
-            core.set_speed_test_group_owned(None);
-            core.set_confirmed_runtime_config(None);
-        }
-        // On Windows that is the cores in the Job, then any other core
-        // running from this installation's core directory (one an earlier
-        // instance left behind); cores of other programs keep running.
-        // Use spawn_blocking to avoid blocking the tokio runtime (kill_mihomo sleeps 300ms)
-        #[cfg(target_os = "windows")]
-        let stray_core_dir = resolve_app_paths(&app).ok().map(|p| p.core_dir);
-        tokio::task::spawn_blocking(move || {
-            kill_mihomo();
-            #[cfg(target_os = "windows")]
-            if let Some(core_dir) = stray_core_dir {
-                win_stray::kill_owned_cores(&core_dir, WINDOWS_KILL_WAIT);
-            }
-        })
-        .await
-        .map_err(|e| format!("Kill task failed: {e}"))?;
-    }
-    // TUN-active starts deliberately keep any tracked child (and user-owned
-    // orphans) alive at this point: the privileged restart script terminates
-    // every mihomo process itself once the user authorizes it. Cleaning up
-    // before authorization would leave the app without any core when the user
-    // cancels, so the tracked child is reaped only after the script has run.
-
+    // The ordinary restart stops its own child below, once the replacement
+    // executable and profile have been resolved. A privileged start keeps the
+    // previous child running until the user has authorized the replacement.
     let paths = ensure_app_storage(&app)?;
 
     // Note: We no longer delete cache.db proactively
     // cache.db contains DNS cache and other useful data
     // If mihomo fails to start due to lock issues, we'll retry after removing it
     // This is handled in the spawn error handling below
-
-    // Wait for port to be truly free (max 5s)
-    #[cfg(target_os = "macos")]
-    if !tun_active {
-        wait_for_port_free(DEFAULT_API_PORT).await;
-    }
 
     let exe_path = get_core_exe_path(&app)?;
 
@@ -3364,6 +3190,23 @@ async fn start_core_locked(
     let (resolved_config_name, resolved_config_path) = resolve_profile_path(&paths, &config_path)?;
 
     if !tun_active {
+        #[cfg(target_os = "linux")]
+        {
+            let tracked = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?
+                .process()
+                .and_then(ManagedChild::identity);
+            let executable = exe_path.clone();
+            let home = paths.core_dir.clone();
+            let occupied = tokio::task::spawn_blocking(move || {
+                crate::kernel::supervisor::linux::occupied(&executable, &home, tracked)
+            })
+            .await
+            .map_err(|e| format!("Kernel ownership check failed: {e}"))?
+            .map_err(|e| format!("Cannot inspect managed kernel directory: {e}"))?;
+            if occupied {
+                return Err("Another process uses the managed kernel directory".to_owned());
+            }
+        }
         let app_clone = app.clone();
         tokio::task::spawn_blocking(move || {
             let state = app_clone.state::<CoreState>();
@@ -3371,6 +3214,21 @@ async fn start_core_locked(
         })
         .await
         .map_err(|e| format!("Failed to stop core: {e}"))??;
+        #[cfg(target_os = "windows")]
+        {
+            let core_dir = paths.core_dir.clone();
+            if tokio::task::spawn_blocking(move || {
+                win_job::terminate_all(WINDOWS_KILL_WAIT);
+                win_stray::occupied(&core_dir)
+            })
+            .await
+            .map_err(|e| format!("Failed to check running core: {e}"))?
+            {
+                return Err("Another process uses the managed kernel directory".to_owned());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        wait_for_port_free(DEFAULT_API_PORT).await;
         // The old core is stopped: forget the previous run's log, so this run's failure shows
         // its own log (a failed preflight below writes one) instead of an older run's. With TUN
         // active the root core keeps running, so its log stays the one to show.
@@ -3632,23 +3490,6 @@ async fn start_core_locked(
     // counting as unused under `-D warnings`.
     #[cfg(not(target_os = "macos"))]
     let _ = (previous_live_tun_override, previous_live_tun_epoch);
-
-    // Debug: show mihomo processes before spawn
-    #[cfg(target_os = "macos")]
-    {
-        let ps = std::process::Command::new("sh")
-            .args(["-c", "ps aux | grep mihomo | grep -v grep"])
-            .output()
-            .ok();
-        if let Some(o) = ps {
-            emit_info!(
-                Core,
-                CORE_START_FAILED,
-                "mihomo processes before spawn:\n{}",
-                String::from_utf8_lossy(&o.stdout)
-            );
-        }
-    }
 
     #[cfg(target_os = "macos")]
     fn record_root_tun_state(
@@ -4564,61 +4405,10 @@ pub(crate) fn clear_stopped_core_state(lock: &mut CoreData) {
     lock.set_confirmed_runtime_config(None);
 }
 
-/// Terminate a spawned child process and its entire process group on Unix,
-/// or force kill on non-Unix platforms.
-pub(super) fn terminate_child_process(mut child_process: std::process::Child) {
-    // Already reaped (e.g. by the liveness `try_wait` in `start_core_inner`):
-    // its PID may since have been reused, so it must never be signalled as a
-    // process group.
-    if matches!(child_process.try_wait(), Ok(Some(_))) {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        // Kill the entire process group (mihomo + any child processes it spawned).
-        // Negative PID signals the process group whose ID equals |pid|.
-        #[allow(clippy::cast_possible_wrap)]
-        let pid = child_process.id() as libc::pid_t;
-        let mut killed_group = false;
-        if pid > 1 {
-            let pgid = -pid;
-            // Safety: libc::kill is a well-defined POSIX syscall. Negative pgid
-            // signals the process group, which is standard POSIX behavior.
-            if unsafe { libc::kill(pgid, libc::SIGTERM) } == 0 {
-                // Wait up to 500ms for the process group to exit gracefully.
-                // This ensures ports are released before we return, preventing
-                // port binding conflicts on restart.
-                for _ in 0..5 {
-                    if let Ok(Some(_)) = child_process.try_wait() {
-                        // Safety: signal 0 performs error checking without sending a signal,
-                        // used here to check if all processes in the process group have exited.
-                        if unsafe { libc::kill(pgid, 0) } != 0 {
-                            killed_group = true;
-                            break;
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                if !killed_group {
-                    // Safety: same as above — force-kill the process group.
-                    let _ = unsafe { libc::kill(pgid, libc::SIGKILL) };
-                    let _ = child_process.wait();
-                    killed_group = true;
-                }
-            }
-        }
-        // Fallback: if process group kill failed or pid <= 1, kill the child directly
-        if !killed_group {
-            let _ = child_process.kill();
-            let _ = child_process.wait();
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        // Force kill the process (cross-platform safe)
-        let _ = child_process.kill();
-        let _ = child_process.wait();
-    }
+pub(super) fn terminate_child_process(child: ManagedChild) -> Result<(), String> {
+    child
+        .terminate()
+        .map_err(|err| format!("Failed to stop kernel: {err}"))
 }
 
 /// Internal: stop the core process (no rate limiter reset).
@@ -4682,7 +4472,7 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
     };
 
     if let Some(child_process) = child {
-        terminate_child_process(child_process);
+        terminate_child_process(child_process)?;
     }
 
     if !still_running_root {
@@ -4861,19 +4651,17 @@ mod windows_kill_tests {
     }
 
     #[test]
-    fn only_cores_in_this_installations_core_dir_are_ended() {
+    fn matching_image_without_an_owned_handle_only_blocks_start() {
         let tmp = tempfile::tempdir().unwrap();
         let core_dir = tmp.path().join("core");
         let mut owned = spawn_core_copy(&core_dir);
         let mut other = spawn_core_copy(&tmp.path().join("other-client"));
         let mut nested = spawn_core_copy(&core_dir.join("old"));
 
-        win_stray::kill_owned_cores(&core_dir, WAIT);
-
-        assert!(
-            exits_in_time(&mut owned),
-            "the core in the core dir runs on"
-        );
+        assert!(win_stray::occupied(&core_dir));
+        assert!(owned.try_wait().unwrap().is_none());
+        end(owned);
+        assert!(!win_stray::occupied(&core_dir));
         assert!(
             other.try_wait().unwrap().is_none(),
             "another program's mihomo.exe was ended"
@@ -4998,7 +4786,7 @@ mod tests {
             .spawn()
             .unwrap();
         child.wait().unwrap();
-        state.0.lock().unwrap().set_process(Some(child));
+        state.0.lock().unwrap().set_process(Some(child.into()));
         assert!(!superseded_since(&state, Some(expected)).await);
         let cleared = state
             .0

@@ -2834,7 +2834,7 @@ async fn adopt_toggled_root_core(app: &AppHandle, secret: &str, launch_content: 
     };
     if let Some(child) = tracked {
         let _ = tokio::task::spawn_blocking(move || {
-            super::core_process::terminate_child_process(child);
+            let _ = super::core_process::terminate_child_process(child);
         })
         .await;
     }

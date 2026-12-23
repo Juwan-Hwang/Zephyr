@@ -2908,8 +2908,7 @@ pub fn run() {
             CORE_CRASHED,
             "Application panicked, cleaning up child processes..."
         );
-        // Kill all mihomo processes on panic
-        crate::core_manager::kill_mihomo();
+        crate::kernel::supervisor::Supervisor::terminate_owned();
         default_panic(info);
     }));
 
@@ -2943,8 +2942,7 @@ pub fn run() {
     // Single instance detection.
     // Debug builds take the guard too: `tauri dev` shares the installed app's
     // identifier, so a dev launch next to a running Zephyr would share its
-    // settings, profiles, `core/run_config.yaml` and log file, and each start
-    // ends the other's core (kill_owned_cores). The two then reload each
+    // settings, profiles, `core/run_config.yaml` and log file. The two could reload each
     // other's profile into their cores. Quit the installed app to run dev.
     #[cfg(desktop)]
     {
@@ -2979,6 +2977,7 @@ pub fn run() {
         .manage(WebviewHealth::default())
         .setup(|app| {
             backend_event::init_app_handle(app.handle());
+            kernel::supervisor::Supervisor::install(app.handle());
             core_event_bridge::install_core_event_bridge();
 
             // Set AppUserModelId on Windows so notifications show "Zephyr" instead of "Windows PowerShell"

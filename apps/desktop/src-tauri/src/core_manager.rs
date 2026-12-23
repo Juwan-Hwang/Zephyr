@@ -29,7 +29,6 @@ pub use core::{
     is_tun_toggling,
     kill_all_mihomo_as_root_cmd,
     kill_managed_root_mihomo_as_root,
-    kill_mihomo,
     list_configs,
     open_config_folder,
     open_log_folder,

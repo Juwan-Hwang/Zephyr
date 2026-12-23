@@ -1,4 +1,4 @@
-//! Core process management — platform-agnostic trait definitions and pure helpers.
+//! Core process management — platform-agnostic types and pure helpers.
 //!
 //! Migrated from `src-tauri/src/core/core_process.rs`.
 //! Only pure functions and data types are here; IO/Tauri-dependent code stays in src-tauri.
@@ -52,32 +52,6 @@ pub struct GlobalPreferences {
 pub struct RuntimeConfigResult {
     pub yaml_content: String,
     pub api_port: u16,
-}
-
-// ── Platform-agnostic process management trait ────────────────────────────
-
-/// Platform-agnostic process management trait.
-///
-/// Each platform provides its own implementation:
-/// - **Desktop**: Spawns mihomo as a child process via `std::process::Command`
-/// - **Android**: Manages mihomo through a foreground service / JNI
-/// - **iOS**: Manages mihomo through a bundled executable
-#[cfg_attr(feature = "uniffi", uniffi::export(callback_interface))]
-pub trait ProcessManager: Send + Sync {
-    /// Start the core process with the given config path.
-    fn start_core(&self, config_path: String) -> Result<CoreStartResult, AppError>;
-
-    /// Stop the running core process gracefully.
-    fn stop_core(&self) -> Result<(), AppError>;
-
-    /// Check if the core process is currently running.
-    fn is_running(&self) -> bool;
-
-    /// Get the version of the core binary.
-    fn get_version(&self) -> Result<String, AppError>;
-
-    /// Kill all core processes (cleanup on app exit).
-    fn kill_all(&self) -> Result<(), AppError>;
 }
 
 // ── Pure helper functions ────────────────────────────────────────────────
