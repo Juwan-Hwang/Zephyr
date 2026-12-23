@@ -20,3 +20,16 @@ linux-aarch64 = { name = "mihomo-linux-arm64-{ver}.gz", sha256 = "c905e5b269be63
 [mihomo.geodata]
 source = "MetaCubeX/meta-rules-dat"
 files = ["geoip.dat", "geosite.dat", "Country.mmdb"]
+
+["sing-box"]
+version = "v1.14.10"
+repo = "SagerNet/sing-box"
+bundled = false
+
+["sing-box".assets]
+linux-x86_64 = { name = "sing-box-{ver}-linux-amd64.tar.gz", sha256 = "735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef", size = 30345421, member = "sing-box-{ver}-linux-amd64/sing-box", extra = ["sing-box-{ver}-linux-amd64/libcronet.so"] }
+linux-aarch64 = { name = "sing-box-{ver}-linux-arm64.tar.gz", sha256 = "93eb704158172adbc85b44670a3dc547db43efd4613a99400e84fdc079de7578", size = 27877054, member = "sing-box-{ver}-linux-arm64/sing-box", extra = ["sing-box-{ver}-linux-arm64/libcronet.so"] }
+macos-x86_64 = { name = "sing-box-{ver}-darwin-amd64.tar.gz", sha256 = "f76d7c2a27e2034f142d94b59f3fdd986822dc5ed7b970925e2098704731a993", size = 30104543, member = "sing-box-{ver}-darwin-amd64/sing-box", extra = ["sing-box-{ver}-darwin-amd64/libcronet.so"] }
+macos-aarch64 = { name = "sing-box-{ver}-darwin-arm64.tar.gz", sha256 = "6a50c4b429911288d4a204d26d17030f113bd2158d0aa4493960baba52740675", size = 27799682, member = "sing-box-{ver}-darwin-arm64/sing-box", extra = ["sing-box-{ver}-darwin-arm64/libcronet.so"] }
+windows-x86_64 = { name = "sing-box-{ver}-windows-amd64.zip", sha256 = "d7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77", size = 31424990, member = "sing-box-{ver}-windows-amd64/sing-box.exe" }
+windows-aarch64 = { name = "sing-box-{ver}-windows-arm64.zip", sha256 = "d222b986517aaf285e3ded7caa957dadf6f2a5b589ccad853b02fcf33025e2b4", size = 28082355, member = "sing-box-{ver}-windows-arm64/sing-box.exe" }

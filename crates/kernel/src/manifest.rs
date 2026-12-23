@@ -165,7 +165,7 @@ mod tests {
             PINS.replacen(&format!("size = {size}"), "size = 0", 1),
             PINS.replacen(&format!(", size = {size}"), "", 1),
             PINS.replacen("bundled = true", "bundled = false", 1),
-            format!("{PINS}\n[sing-box]\nversion='1'\nrepo='a/b'\nbundled=true\n[sing-box.assets]\nlinux = {{name='s-{{ver}}', sha256='{}', size=1}}", "a".repeat(64)),
+            format!("{PINS}\n[\"sing-box\"]\nversion='1'\nrepo='a/b'\nbundled=true\n[\"sing-box\".assets]\nlinux = {{name='s-{{ver}}', sha256='{}', size=1}}", "a".repeat(64)),
         ] {
             assert!(Manifest::parse(&broken).is_err());
         }
@@ -174,13 +174,46 @@ mod tests {
 
     #[test]
     fn accepts_verified_on_demand_extensions_and_rejects_unsafe_members() {
-        let extension = format!(
-            "{PINS}\n[sing-box]\nversion='1.14.10'\nrepo='SagerNet/sing-box'\nbundled=false\n[sing-box.assets]\nlinux-aarch64 = {{name='sing-box-{{ver}}-linux-arm64.tar.gz', sha256='{}', size=1, member='sing-box/sing-box'}}",
-            "a".repeat(64)
+        assert!(Manifest::parse(PINS).is_ok());
+        let extension = PINS.replace(
+            "member = \"sing-box-{ver}-linux-arm64/sing-box\"",
+            "member = \"sing-box/sing-box\"",
         );
         assert!(Manifest::parse(&extension).is_ok());
-        let unsafe_member = extension.replace("member='sing-box/sing-box'", "member='../sing-box'");
+        let unsafe_member = extension.replace(
+            "member = \"sing-box/sing-box\"",
+            "member = \"../sing-box\"",
+        );
         assert!(Manifest::parse(&unsafe_member).is_err());
+    }
+
+    #[test]
+    fn sing_box_pin_covers_supported_desktop_platforms_and_companions() -> Result<(), ManifestError> {
+        let manifest = Manifest::embedded()?;
+        let sing_box = manifest.kernels.get(&KernelKind::SingBox).ok_or(ManifestError)?;
+        assert_eq!(sing_box.version, "v1.14.10");
+        assert_eq!(sing_box.repo, "SagerNet/sing-box");
+        assert!(!sing_box.bundled);
+        for target in [
+            "linux-x86_64",
+            "linux-aarch64",
+            "macos-x86_64",
+            "macos-aarch64",
+            "windows-x86_64",
+            "windows-aarch64",
+        ] {
+            let asset = sing_box.assets.get(target).ok_or(ManifestError)?;
+            assert!(asset.size.is_some_and(|size| size > 0));
+            assert_eq!(asset.sha256.as_str().len(), 64);
+            assert!(asset.member.as_ref().is_some_and(|member| safe_archive_path(member)));
+            if target.starts_with("windows-") {
+                assert!(asset.extra.is_empty());
+            } else {
+                assert_eq!(asset.extra.len(), 1);
+                assert!(asset.extra.first().is_some_and(|path| safe_archive_path(path)));
+            }
+        }
+        Ok(())
     }
 
     #[test]

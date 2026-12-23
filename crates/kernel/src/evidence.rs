@@ -64,7 +64,8 @@ impl InstalledBuild {
     pub fn has_valid_file_set(&self) -> bool {
         let expected: std::collections::BTreeSet<_> = self.expected_companions.iter().collect();
         let mut observed = std::collections::BTreeSet::new();
-        self.expected_companions.iter().all(|path| safe_relative_path(path))
+        valid_sha256(&self.identity.executable_sha256)
+            && self.expected_companions.iter().all(|path| safe_relative_path(path))
             && expected.len() == self.expected_companions.len()
             && self.companions.iter().all(|file| {
                 safe_relative_path(&file.path)
@@ -110,6 +111,9 @@ impl ProfileValidation {
     #[must_use]
     pub fn matches(&self, build: &BuildIdentity, profile_id: &str, source_sha256: &str) -> bool {
         &self.build == build
+            && valid_sha256(&self.build.executable_sha256)
+            && valid_sha256(&self.source_sha256)
+            && valid_sha256(source_sha256)
             && self.profile_id == profile_id
             && self.source_sha256.eq_ignore_ascii_case(source_sha256)
             && valid_sha256(&self.rendered_sha256)
@@ -202,6 +206,36 @@ mod tests {
             sha256: "d".repeat(64),
         });
         assert!(!installed.has_valid_file_set());
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_evidence_rejects_malformed_digests() -> Result<(), Box<dyn Error>> {
+        let valid = identity()?;
+        let mut installed = InstalledBuild {
+            identity: valid.clone(), expected_companions: Vec::new(), companions: Vec::new(), installed_at_unix_ms: 1,
+        };
+        assert!(installed.has_valid_file_set());
+        installed.identity.executable_sha256 = "not-a-digest".to_owned();
+        assert!(!installed.has_valid_file_set());
+        let validation: ProfileValidation = serde_json::from_value(serde_json::json!({
+            "build": serde_json::to_value(&valid)?,
+            "profile_id": "profile-a",
+            "source_sha256": "b".repeat(64),
+            "rendered_sha256": "c".repeat(64),
+            "validated_at_unix_ms": 2
+        }))?;
+        assert!(validation.matches(&valid, "profile-a", &"b".repeat(64)));
+        assert!(!validation.matches(&valid, "profile-a", "not-a-digest"));
+        let malformed = ProfileValidation { source_sha256: "not-a-digest".to_owned(), ..validation.clone() };
+        assert!(!malformed.matches(&valid, "profile-a", "not-a-digest"));
+        let malformed_build = ProfileValidation {
+            build: BuildIdentity { executable_sha256: "bad".to_owned(), ..valid.clone() },
+            ..validation.clone()
+        };
+        assert!(!malformed_build.matches(&malformed_build.build, "profile-a", &"b".repeat(64)));
+        let malformed_render = ProfileValidation { rendered_sha256: "bad".to_owned(), ..validation };
+        assert!(!malformed_render.matches(&valid, "profile-a", &"b".repeat(64)));
         Ok(())
     }
 
