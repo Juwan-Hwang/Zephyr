@@ -2,6 +2,34 @@
 use crate::{KernelKind, KernelVersion, Platform};
 use serde::{Deserialize, Serialize};
 
+/// Platform authorization is separate from installation and profile validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum AuthorizationEvidence {
+    Unknown,
+    NotRequired,
+    Granted {
+        platform: Platform,
+        executable_sha256: String,
+        checked_at_unix_ms: u64,
+    },
+}
+
+impl AuthorizationEvidence {
+    #[must_use]
+    pub fn matches_build(&self, build: &BuildIdentity) -> bool {
+        match self {
+            Self::Unknown => false,
+            Self::NotRequired => true,
+            Self::Granted { platform, executable_sha256, .. } => {
+                *platform == build.platform
+                    && executable_sha256.eq_ignore_ascii_case(&build.executable_sha256)
+                    && valid_sha256(executable_sha256)
+            }
+        }
+    }
+}
+
 /// Identity of the exact executable whose capabilities were measured.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BuildIdentity {
@@ -99,6 +127,24 @@ mod tests {
         )
         .ok_or("valid digest rejected")?;
         assert!(!evidence.matches(&other_build, "profile-a", &"b".repeat(64)));
+        Ok(())
+    }
+
+    #[test]
+    fn authorization_is_bound_to_platform_and_exact_executable() -> Result<(), Box<dyn Error>> {
+        let build = identity()?;
+        let granted = AuthorizationEvidence::Granted {
+            platform: Platform::Linux,
+            executable_sha256: build.executable_sha256.clone(),
+            checked_at_unix_ms: 43,
+        };
+        assert!(granted.matches_build(&build));
+        assert!(!granted.matches_build(&BuildIdentity {
+            platform: Platform::MacOs,
+            ..build.clone()
+        }));
+        assert!(!AuthorizationEvidence::Unknown.matches_build(&build));
+        assert!(AuthorizationEvidence::NotRequired.matches_build(&build));
         Ok(())
     }
 }
