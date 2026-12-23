@@ -13,6 +13,7 @@
 
 import { t, currentLang } from '../../i18n.js';
 import { escapeHtml, escapeAttr } from '../../utils/sanitize.js';
+import { morphChildren } from '../../utils/dom-morph.js';
 import { navigateTo } from '../navigation.js';
 import { copyToClipboard } from '../tray.js';
 import { showNotification } from '../notifications.js';
@@ -257,18 +258,50 @@ export function rerenderUnlockPage() {
     if (root && !root.classList.contains('hidden')) render();
 }
 
-/** Containers that scroll on their own; their positions survive a repaint. */
+/**
+ * Containers that scroll on their own. A repaint patches the page in place
+ * (see render), so they normally survive it with their scroll, and any wheel
+ * or touchpad momentum or scrollbar drag in progress, untouched; one that had
+ * to be rebuilt gets its position back.
+ */
 const SCROLLERS = ['.ul-body', '.ul-matrix-wrap', '.ul-chips', '.ul-picker-list'];
 
-/** What was already on screen (a row in a state, an open detail): it does not
- * animate again when the page repaints. Filled while rendering. */
-let shown = new Set();
-/** @type {Set<string>} */
-let shownNow = new Set();
+/**
+ * How the repaint recognises a node from one paint to the next: its
+ * `data-key`, else its id, else its focus key with its action. Matched nodes
+ * are patched in place rather than replaced. A control whose action changes
+ * (Stop turning into Run when a check ends) is a new node: a press already
+ * under way on Stop must not land on Run. Focus still follows by focus key.
+ * @param {Element} el
+ */
+const nodeKey = (el) => {
+    const own = el.getAttribute('data-key') || el.id;
+    if (own) return own;
+    const focus = el.getAttribute('data-focus-key');
+    if (!focus) return null;
+    const act = el.getAttribute('data-act');
+    return act ? `${focus}|${act}` : focus;
+};
+
+/** How long a row's landing or a detail's reveal runs (--motion-slow is
+ * 320ms), with some margin. */
+const SETTLE_MS = 400;
+
+/** What was already on screen (a row in a state, an open detail), with when
+ * it first was: once its entry animation has had time to run, it is marked
+ * so it does not animate again if its node is ever rebuilt. A repaint in the
+ * meantime leaves the mark off, so a landing or reveal still under way on a
+ * kept node is not cut short. Filled while rendering. */
+/** @type {Map<string, number>} */
+let shown = new Map();
+/** @type {Map<string, number>} */
+let shownNow = new Map();
 /** @param {string} key */
 function seen(key) {
-    shownNow.add(key);
-    return shown.has(key);
+    const now = performance.now();
+    const since = shown.get(key) ?? now;
+    shownNow.set(key, since);
+    return now - since >= SETTLE_MS;
 }
 
 /** The markup last written: an unchanged repaint leaves the DOM alone. */
@@ -318,28 +351,38 @@ function render() {
     const focusKey = hadFocus ? /** @type {HTMLElement} */ (document.activeElement).dataset.focusKey : undefined;
     const scrolls = SCROLLERS.map((sel) => {
         const el = root?.querySelector(sel);
-        return el ? [el.scrollTop, el.scrollLeft] : null;
+        return el ? { el, at: [el.scrollTop, el.scrollLeft] } : null;
     });
     // Each open evidence list scrolls on its own: kept by its service.
-    const evScroll = new Map([...root.querySelectorAll('.ul-detail[id] .ul-ev-list')].map((el) => [el.closest('.ul-detail')?.id, el.scrollTop]));
-    shownNow = new Set();
+    const evScroll = new Map([...root.querySelectorAll('.ul-detail[id] .ul-ev-list')].map((el) => [el.closest('.ul-detail')?.id, { el, top: el.scrollTop }]));
+    shownNow = new Map();
     const markup = `${header()}<div class="ul-body custom-scrollbar">${view.mode === 'single' ? single() : compare()}</div>`;
     shown = shownNow;
     if (markup === lastMarkup && root.firstElementChild) return;
     lastMarkup = markup;
-    // eslint-disable-next-line no-unsanitized/property -- every dynamic value goes through escapeHtml/escapeAttr
-    root.innerHTML = markup; // nosemgrep: js-innerhtml-assignment
+    // Patched in place, not rewritten: a check in progress repaints up to
+    // every frame, and rebuilding the scroll containers each time would cut
+    // off a scroll the user is in the middle of. Every dynamic value in the
+    // markup goes through escapeHtml/escapeAttr.
+    morphChildren(root, markup, { getKey: nodeKey });
+    // Only a container that was rebuilt (it was not there to keep) has its
+    // position put back: writing it on a kept one would stop a smooth scroll.
     SCROLLERS.forEach((sel, i) => {
         const el = root?.querySelector(sel);
-        const at = scrolls[i];
-        if (el && at) [el.scrollTop, el.scrollLeft] = at;
+        const was = scrolls[i];
+        if (el && was && el !== was.el) [el.scrollTop, el.scrollLeft] = was.at;
     });
-    for (const [id, top] of evScroll) {
+    for (const [id, was] of evScroll) {
         const el = id ? root.querySelector(`#${CSS.escape(id)} .ul-ev-list`) : null;
-        if (el) el.scrollTop = top;
+        if (el && el !== was.el) el.scrollTop = was.top;
     }
     announce([...root.querySelectorAll('[data-live]')].map((el) => el.textContent?.trim() ?? '').filter(Boolean).join(' '));
     if (!hadFocus) return;
+    // The focused control was kept, still usable and still the same control
+    // (a picker option matched by its position can now stand for another
+    // node): nothing to restore.
+    const now = document.activeElement;
+    if (now instanceof HTMLElement && root.contains(now) && !now.hasAttribute('disabled') && now.dataset.focusKey === focusKey) return;
     const find = (/** @type {string} */ key) => /** @type {HTMLElement | null} */ (root?.querySelector(`[data-focus-key="${CSS.escape(key)}"]:not([disabled])`));
     const target = (focusKey ? find(focusKey) : null) ?? focusFallbacks(focusKey).map(find).find(Boolean);
     target?.focus({ preventScroll: true });
@@ -444,7 +487,7 @@ function hero(run, results, counts, prog, running) {
         </button>`;
     };
     return `
-    <section class="glass-card ul-hero" aria-label="${escapeAttr(tr('unlockSummaryLabel'))}">
+    <section class="glass-card ul-hero" data-key="hero" aria-label="${escapeAttr(tr('unlockSummaryLabel'))}">
         <div class="ul-hero-node">
             ${picker()}
             <div class="ul-exit">${exitLine}${when}</div>
@@ -528,7 +571,7 @@ function groups(run) {
         const shown = rows.filter((r) => r !== null && !r.startsWith('<!--hidden-->'));
         if (!shown.length) return '';
         return `
-        <section class="ul-group" aria-labelledby="ul-g-${g.id}">
+        <section class="ul-group" data-key="group-${g.id}" aria-labelledby="ul-g-${g.id}">
             <div class="ul-group-head"><h3 id="ul-g-${g.id}">${escapeHtml(tr(g.key))}</h3><span>${escapeHtml(tr(g.hint))}</span></div>
             <ul class="glass-card ul-list">${shown.join('')}</ul>
         </section>`;
@@ -564,7 +607,7 @@ function row(id, item) {
     const canOpen = !!r || item.state === 'failed';
     const retryable = !view.stale && !isUnlockBusy() && (item.state === 'done' || item.state === 'failed' || item.state === 'cancelled');
     return `
-    <li class="ul-row${open ? ' is-open' : ''}${seen(`row|${view.leaf}|${id}|${item.state}`) ? ' is-seen' : ''}" data-id="${id}" data-state="${item.state}"${cls ? ` data-outcome="${cls.outcome}"` : ''}>
+    <li class="ul-row${open ? ' is-open' : ''}${seen(`row|${view.leaf}|${id}|${item.state}`) ? ' is-seen' : ''}" data-key="row-${id}" data-id="${id}" data-state="${item.state}"${cls ? ` data-outcome="${cls.outcome}"` : ''}>
         <div class="ul-row-main">
             <button type="button" class="ul-row-hit" data-act="toggle" data-id="${id}" data-focus-key="row-${id}" ${canOpen ? `aria-expanded="${open}"${open ? ` aria-controls="ul-d-${id}"` : ''}` : 'disabled'} aria-label="${escapeAttr(tr('unlockDetailToggle', { name: svcName(spec) }))}"></button>
             ${serviceMark(spec)}
@@ -649,7 +692,7 @@ function compare() {
     const liveNote = compareLive(cols);
     return `
     ${staleBanner()}
-    <section class="glass-card ul-pick">
+    <section class="glass-card ul-pick" data-key="pick">
         <div class="ul-pick-head">
             <h3 id="ul-pick-title">${escapeHtml(tr('unlockCompareSelect'))}</h3>
             <span class="ul-faint">${view.picked.size}/${view.nodes.length}</span>
@@ -715,7 +758,7 @@ function matrix(cols) {
         // A new check waiting for this node (one queued behind the restore of
         // a stopped run included) is what its column shows, as its chip does.
         if (activeLeaf !== n.name && queued.has(n.name)) {
-            return `<th scope="col"><button type="button" class="ul-col-btn" data-act="open-node" data-node="${escapeAttr(n.name)}" data-focus-key="col-${escapeAttr(n.name)}" title="${escapeAttr(n.name)}" aria-label="${escapeAttr(`${n.name}: ${tr('unlockQueuedNode')}`)}"><span class="ul-col-name">${escapeHtml(n.name)}</span><span class="ul-col-meta" data-state="queued">${escapeHtml(tr('unlockQueuedNode'))}</span></button></th>`;
+            return `<th scope="col" data-key="col-${escapeAttr(n.name)}"><button type="button" class="ul-col-btn" data-act="open-node" data-node="${escapeAttr(n.name)}" data-focus-key="col-${escapeAttr(n.name)}" title="${escapeAttr(n.name)}" aria-label="${escapeAttr(`${n.name}: ${tr('unlockQueuedNode')}`)}"><span class="ul-col-name">${escapeHtml(n.name)}</span><span class="ul-col-meta" data-state="queued">${escapeHtml(tr('unlockQueuedNode'))}</span></button></th>`;
         }
         const run = unlockRunOf(n.name);
         const c = countOutcomes(resultsOf(run));
@@ -746,7 +789,7 @@ function matrix(cols) {
             : run?.state === 'done' || run?.state === 'cancelled'
                 ? `${n.name}: ${run.state === 'cancelled' ? `${tr('unlockStateCancelled')} ` : ''}${tr('unlockEntryDoneAria', { ok: c.ok, denied: c.denied, originals: c.originals, pending: c.pending })}`
                 : '';
-        return `<th scope="col"><button type="button" class="ul-col-btn" data-act="open-node" data-node="${escapeAttr(n.name)}" data-focus-key="col-${escapeAttr(n.name)}" title="${escapeAttr(n.name)}"${name ? ` aria-label="${escapeAttr(name)}"` : ''}><span class="ul-col-name">${escapeHtml(n.name)}</span>${meta}</button></th>`;
+        return `<th scope="col" data-key="col-${escapeAttr(n.name)}"><button type="button" class="ul-col-btn" data-act="open-node" data-node="${escapeAttr(n.name)}" data-focus-key="col-${escapeAttr(n.name)}" title="${escapeAttr(n.name)}"${name ? ` aria-label="${escapeAttr(name)}"` : ''}><span class="ul-col-name">${escapeHtml(n.name)}</span>${meta}</button></th>`;
     }).join('');
     const body = GROUPS.map((g) => {
         const rows = servicesIn(g.id).map((s) => {
@@ -759,11 +802,11 @@ function matrix(cols) {
                     // A node that could not start says why in each of its cells.
                     const why = runError(run);
                     const label = why && item?.state === 'cancelled' ? why : item ? tr(item.state === 'running' ? 'unlockStateRunning' : item.state === 'failed' ? 'unlockStateFailed' : item.state === 'cancelled' ? 'unlockStateCancelled' : 'unlockStateQueued') : tr('unlockCompareNotRun');
-                    return `<td><span class="ul-cell" data-state="${item?.state || 'none'}" title="${escapeAttr(label)}"><span class="sr-only">${escapeHtml(label)}</span>${icon}</span></td>`;
+                    return `<td data-key="cell-${escapeAttr(n.name)}"><span class="ul-cell" data-state="${item?.state || 'none'}" title="${escapeAttr(label)}"><span class="sr-only">${escapeHtml(label)}</span>${icon}</span></td>`;
                 }
                 const cls = classify(r);
                 const label = tr('unlockCompareOpenCell', { service: svcName(s), node: n.name, outcome: `${tr(OUTCOME_KEYS[cls.outcome])}${cls.limited ? ` (${tr('unlockLimited')})` : ''}${r.region && cls.outcome !== 'pending' ? ` ${r.region}` : ''}` });
-                return `<td><button type="button" class="ul-cell" data-outcome="${cls.outcome}" data-act="open-cell" data-node="${escapeAttr(n.name)}" data-id="${s.id}" data-focus-key="cell-${s.id}-${escapeAttr(n.name)}" aria-label="${escapeAttr(label)}" title="${escapeAttr(label)}">${outcomeIcon(cls.outcome)}<span class="ul-cell-r">${cls.outcome === 'pending' ? '' : escapeHtml(r.region || '')}</span>${cls.limited ? '<i class="ul-cell-lim" aria-hidden="true"></i>' : ''}</button></td>`;
+                return `<td data-key="cell-${escapeAttr(n.name)}"><button type="button" class="ul-cell" data-outcome="${cls.outcome}" data-act="open-cell" data-node="${escapeAttr(n.name)}" data-id="${s.id}" data-focus-key="cell-${s.id}-${escapeAttr(n.name)}" aria-label="${escapeAttr(label)}" title="${escapeAttr(label)}">${outcomeIcon(cls.outcome)}<span class="ul-cell-r">${cls.outcome === 'pending' ? '' : escapeHtml(r.region || '')}</span>${cls.limited ? '<i class="ul-cell-lim" aria-hidden="true"></i>' : ''}</button></td>`;
             }).join('');
             // A rule past its verification age is flagged on its row, as on
             // the single-node list (the verdicts themselves are unchanged).
@@ -771,14 +814,14 @@ function matrix(cols) {
             const staleMark = stale
                 ? `<span class="ul-stale" title="${escapeAttr(staleDesc(stale))}">${ICONS.clock}<span class="sr-only">${escapeHtml(tr('unlockRuleStale'))}: ${escapeHtml(staleDesc(stale))}</span></span>`
                 : '';
-            return `<tr><th scope="row">${serviceMark(s, { small: true })}<span class="ul-row-name">${escapeHtml(svcName(s))}</span>${staleMark}</th>${cells}</tr>`;
+            return `<tr data-key="svc-${s.id}"><th scope="row" data-key="name">${serviceMark(s, { small: true })}<span class="ul-row-name">${escapeHtml(svcName(s))}</span>${staleMark}</th>${cells}</tr>`;
         }).join('');
-        return `<tbody><tr class="ul-mx-group"><th scope="rowgroup" colspan="${cols.length + 1}">${escapeHtml(tr(g.key))}</th></tr>${rows}</tbody>`;
+        return `<tbody data-key="group-${g.id}"><tr class="ul-mx-group" data-key="group-head"><th scope="rowgroup" colspan="${cols.length + 1}">${escapeHtml(tr(g.key))}</th></tr>${rows}</tbody>`;
     }).join('');
     return `
-    <div class="glass-card ul-matrix-wrap custom-scrollbar">
+    <div class="glass-card ul-matrix-wrap custom-scrollbar" data-key="matrix">
         <table class="ul-matrix">
-            <thead><tr><th scope="col" class="ul-mx-corner">${escapeHtml(tr('unlockCompareService'))}</th>${head}</tr></thead>
+            <thead><tr><th scope="col" class="ul-mx-corner" data-key="corner">${escapeHtml(tr('unlockCompareService'))}</th>${head}</tr></thead>
             ${body}
         </table>
     </div>`;
