@@ -3371,39 +3371,6 @@ DEALINGS IN THE SOFTWARE.
 MIT License (SPDX: MIT)
 ----------------------------------------------------------------------
 
-Copyright (c) 2006-2009 Graydon Hoare
-Copyright (c) 2009-2013 Mozilla Foundation
-Copyright (c) 2016 Artyom Pavlov
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-----------------------------------------------------------------------
-MIT License (SPDX: MIT)
-----------------------------------------------------------------------
-
 Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5419,37 +5386,6 @@ THE SOFTWARE.
 MIT License (SPDX: MIT)
 ----------------------------------------------------------------------
 
-Copyright (c) 2018-2019 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-----------------------------------------------------------------------
-MIT License (SPDX: MIT)
-----------------------------------------------------------------------
-
 Copyright (c) 2018-2019 dirs-rs contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5536,38 +5472,6 @@ MIT License (SPDX: MIT)
 
 Copyright (c) 2018-2024 The RustCrypto Project Developers
 Copyright (c) 2018 Artyom Pavlov
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-----------------------------------------------------------------------
-MIT License (SPDX: MIT)
-----------------------------------------------------------------------
-
-Copyright (c) 2018-2024 The rust-random Project Developers
-Copyright (c) 2014 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -5880,37 +5784,6 @@ MIT License (SPDX: MIT)
 ----------------------------------------------------------------------
 
 Copyright (c) 2019 Nick Fitzgerald
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-----------------------------------------------------------------------
-MIT License (SPDX: MIT)
-----------------------------------------------------------------------
-
-Copyright (c) 2019 The CryptoCorrosion Contributors
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -6319,69 +6192,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (SPDX: MIT)
 ----------------------------------------------------------------------
 
-Copyright (c) 2020-2025 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-----------------------------------------------------------------------
-MIT License (SPDX: MIT)
-----------------------------------------------------------------------
-
 Copyright (c) 2020-2026 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-----------------------------------------------------------------------
-MIT License (SPDX: MIT)
-----------------------------------------------------------------------
-
-Copyright (c) 2021 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -6612,6 +6423,37 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+----------------------------------------------------------------------
+MIT License (SPDX: MIT)
+----------------------------------------------------------------------
+
+Copyright (c) 2023 Notify Contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 
 ----------------------------------------------------------------------
@@ -8079,6 +7921,7 @@ MIT License (SPDX: MIT)
 MIT License
 
 Copyright (c) 2020 Mees Delzenne
+Copyright (c) 2025 Rquickjs Contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -10023,34 +9866,6 @@ MIT License (SPDX: MIT)
 
 The MIT License (MIT)
 
-Copyright (c) 2015 Pierre Baillet
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-
-----------------------------------------------------------------------
-MIT License (SPDX: MIT)
-----------------------------------------------------------------------
-
-The MIT License (MIT)
-
 Copyright (c) 2015 Steven Fackler
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
@@ -10635,10 +10450,10 @@ MIT License (SPDX: MIT)
 
 The MIT License (MIT)
  
-Copyright (c) 2017-2024 Fabrice Bellard
+Copyright (c) 2017-2026 Fabrice Bellard
 Copyright (c) 2017-2024 Charlie Gordon
-Copyright (c) 2023-2025 Ben Noordhuis
-Copyright (c) 2023-2025 Saúl Ibarra Corretgé
+Copyright (c) 2023-2026 Ben Noordhuis
+Copyright (c) 2023-2026 Saúl Ibarra Corretgé
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -10714,32 +10529,6 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-
-----------------------------------------------------------------------
-MIT License (SPDX: MIT)
-----------------------------------------------------------------------
-
-The MIT License (MIT)
-
-Copyright (c) 2015 Bartłomiej Kamiński
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 ----------------------------------------------------------------------
 MIT License (SPDX: MIT)
@@ -12242,12 +12031,12 @@ Apache License 2.0 (SPDX: Apache-2.0):
   * aws-lc-sys 0.47.0 — https://github.com/aws/aws-lc-rs
 
 Apache License 2.0 (SPDX: Apache-2.0):
-  * clash-prism-core 0.1.5 — https://github.com/Juwan-Hwang/Clash-Prism-Engine
-  * clash-prism-dsl 0.1.4 — https://github.com/Juwan-Hwang/Clash-Prism-Engine
-  * clash-prism-extension 0.1.9 — https://github.com/Juwan-Hwang/Clash-Prism-Engine
-  * clash-prism-plugin 0.1.1 — https://github.com/Juwan-Hwang/Clash-Prism-Engine
-  * clash-prism-script 0.1.3 — https://github.com/Juwan-Hwang/Clash-Prism-Engine
-  * clash-prism-smart 0.1.1 — https://github.com/Juwan-Hwang/Clash-Prism-Engine
+  * clash-prism-core 0.3.1 — https://github.com/Juwan-Hwang/Clash-Prism-Engine
+  * clash-prism-dsl 0.3.1 — https://github.com/Juwan-Hwang/Clash-Prism-Engine
+  * clash-prism-extension 0.3.1 — https://github.com/Juwan-Hwang/Clash-Prism-Engine
+  * clash-prism-plugin 0.3.1 — https://github.com/Juwan-Hwang/Clash-Prism-Engine
+  * clash-prism-script 0.3.1 — https://github.com/Juwan-Hwang/Clash-Prism-Engine
+  * clash-prism-smart 0.3.1 — https://github.com/Juwan-Hwang/Clash-Prism-Engine
   * rpassword 7.5.5 — https://github.com/conradkleinespel/rpassword
   * rtoolbox 0.0.6 — https://github.com/conradkleinespel/rtoolbox
   * ryu 1.0.23 — https://github.com/dtolnay/ryu
@@ -12290,13 +12079,14 @@ BSD 3-Clause "New" or "Revised" License (SPDX: BSD-3-Clause):
 
 Boost Software License 1.0 (SPDX: BSL-1.0):
   * error-code 3.4.0 — https://github.com/DoumanAsh/error-code
+  * xxhash-rust 0.8.21 — https://github.com/DoumanAsh/xxhash-rust
 
 Boost Software License 1.0 (SPDX: BSL-1.0):
   * clipboard-win 5.4.3 — https://github.com/DoumanAsh/clipboard-win
 
 Creative Commons Zero v1.0 Universal (SPDX: CC0-1.0):
   * dunce 1.0.5 — https://gitlab.com/kornelski/dunce
-  * notify 6.1.1 — https://github.com/notify-rs/notify.git
+  * notify 9.0.1 — https://github.com/notify-rs/notify.git
 
 Community Data License Agreement Permissive 2.0 (SPDX: CDLA-Permissive-2.0):
   * webpki-root-certs 1.0.12 — https://github.com/rustls/webpki-roots
@@ -12311,7 +12101,7 @@ ISC License (SPDX: ISC):
   * inotify-sys 0.1.8 — https://github.com/hannobraun/inotify-sys
 
 ISC License (SPDX: ISC):
-  * inotify 0.9.6 — https://github.com/hannobraun/inotify
+  * inotify 0.11.5 — https://github.com/hannobraun/inotify-rs
 
 ISC License (SPDX: ISC):
   * libloading 0.9.1 — https://github.com/nagisa/rust_libloading/
@@ -12339,36 +12129,27 @@ MIT License (SPDX: MIT):
   * windows-strings 0.5.1 — https://github.com/microsoft/windows-rs
   * windows-sys 0.101.0 — https://github.com/microsoft/windows-rs
   * windows-sys 0.45.0 — https://github.com/microsoft/windows-rs
-  * windows-sys 0.48.0 — https://github.com/microsoft/windows-rs
   * windows-sys 0.59.0 — https://github.com/microsoft/windows-rs
   * windows-sys 0.61.2 — https://github.com/microsoft/windows-rs
   * windows-targets 0.42.2 — https://github.com/microsoft/windows-rs
-  * windows-targets 0.48.5 — https://github.com/microsoft/windows-rs
   * windows-targets 0.52.6 — https://github.com/microsoft/windows-rs
   * windows-threading 0.2.1 — https://github.com/microsoft/windows-rs
   * windows-version 0.1.7 — https://github.com/microsoft/windows-rs
   * windows 0.62.2 — https://github.com/microsoft/windows-rs
   * windows_aarch64_gnullvm 0.42.2 — https://github.com/microsoft/windows-rs
-  * windows_aarch64_gnullvm 0.48.5 — https://github.com/microsoft/windows-rs
   * windows_aarch64_gnullvm 0.52.6 — https://github.com/microsoft/windows-rs
   * windows_aarch64_msvc 0.42.2 — https://github.com/microsoft/windows-rs
-  * windows_aarch64_msvc 0.48.5 — https://github.com/microsoft/windows-rs
   * windows_aarch64_msvc 0.52.6 — https://github.com/microsoft/windows-rs
   * windows_i686_gnu 0.42.2 — https://github.com/microsoft/windows-rs
-  * windows_i686_gnu 0.48.5 — https://github.com/microsoft/windows-rs
   * windows_i686_gnu 0.52.6 — https://github.com/microsoft/windows-rs
   * windows_i686_gnullvm 0.52.6 — https://github.com/microsoft/windows-rs
   * windows_i686_msvc 0.42.2 — https://github.com/microsoft/windows-rs
-  * windows_i686_msvc 0.48.5 — https://github.com/microsoft/windows-rs
   * windows_i686_msvc 0.52.6 — https://github.com/microsoft/windows-rs
   * windows_x86_64_gnu 0.42.2 — https://github.com/microsoft/windows-rs
-  * windows_x86_64_gnu 0.48.5 — https://github.com/microsoft/windows-rs
   * windows_x86_64_gnu 0.52.6 — https://github.com/microsoft/windows-rs
   * windows_x86_64_gnullvm 0.42.2 — https://github.com/microsoft/windows-rs
-  * windows_x86_64_gnullvm 0.48.5 — https://github.com/microsoft/windows-rs
   * windows_x86_64_gnullvm 0.52.6 — https://github.com/microsoft/windows-rs
   * windows_x86_64_msvc 0.42.2 — https://github.com/microsoft/windows-rs
-  * windows_x86_64_msvc 0.48.5 — https://github.com/microsoft/windows-rs
   * windows_x86_64_msvc 0.52.6 — https://github.com/microsoft/windows-rs
 
 MIT License (SPDX: MIT):
@@ -12387,6 +12168,7 @@ MIT License (SPDX: MIT):
   * objc2-core-graphics 0.3.2 — https://github.com/madsmtm/objc2
   * objc2-core-image 0.3.2 — https://github.com/madsmtm/objc2
   * objc2-core-location 0.3.2 — https://github.com/madsmtm/objc2
+  * objc2-core-services 0.3.2 — https://github.com/madsmtm/objc2
   * objc2-core-text 0.3.2 — https://github.com/madsmtm/objc2
   * objc2-encode 4.1.0 — https://github.com/madsmtm/objc2
   * objc2-exception-helper 0.1.1 — https://github.com/madsmtm/objc2
@@ -12409,9 +12191,6 @@ MIT License (SPDX: MIT):
 MIT License (SPDX: MIT):
   * atomic-waker 1.1.2 — https://github.com/smol-rs/atomic-waker
   * futures-lite 2.6.1 — https://github.com/smol-rs/futures-lite
-
-MIT License (SPDX: MIT):
-  * sha2 0.10.9 — https://github.com/RustCrypto/hashes
 
 MIT License (SPDX: MIT):
   * brotli 9.1.3 — https://github.com/dropbox/rust-brotli
@@ -12447,7 +12226,6 @@ MIT License (SPDX: MIT):
   * openssl-probe 0.2.2 — https://github.com/rustls/openssl-probe
   * pkg-config 0.3.34 — https://github.com/rust-lang/pkg-config-rs
   * socket2 0.6.5 — https://github.com/rust-lang/socket2
-  * toml_datetime 0.6.3 — https://github.com/toml-rs/toml
   * wasm-bindgen-futures 0.4.80 — https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures
   * wasm-bindgen-macro-support 0.2.130 — https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support
   * wasm-bindgen-macro 0.2.130 — https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro
@@ -12456,7 +12234,6 @@ MIT License (SPDX: MIT):
   * web-sys 0.3.107 — https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys
 
 MIT License (SPDX: MIT):
-  * mio 0.8.11 — https://github.com/tokio-rs/mio
   * mio 1.2.5 — https://github.com/tokio-rs/mio
 
 MIT License (SPDX: MIT):
@@ -12466,7 +12243,6 @@ MIT License (SPDX: MIT):
   * mime 0.3.18 — https://github.com/hyperium/mime
 
 MIT License (SPDX: MIT):
-  * bitflags 1.3.2 — https://github.com/bitflags/bitflags
   * bitflags 2.13.2 — https://github.com/bitflags/bitflags
   * glob 0.3.4 — https://github.com/rust-lang/glob
   * log 0.4.35 — https://github.com/rust-lang/log
@@ -12578,7 +12354,6 @@ MIT License (SPDX: MIT):
   * hashbrown 0.12.3 — https://github.com/rust-lang/hashbrown
   * hashbrown 0.14.5 — https://github.com/rust-lang/hashbrown
   * hashbrown 0.15.5 — https://github.com/rust-lang/hashbrown
-  * hashbrown 0.16.1 — https://github.com/rust-lang/hashbrown
   * hashbrown 0.17.2 — https://github.com/rust-lang/hashbrown
 
 MIT License (SPDX: MIT):
@@ -12626,7 +12401,6 @@ MIT License (SPDX: MIT):
   * sha2 0.11.3 — https://github.com/RustCrypto/hashes
 
 MIT License (SPDX: MIT):
-  * digest 0.10.7 — https://github.com/RustCrypto/traits
   * hmac 0.13.0 — https://github.com/RustCrypto/MACs
 
 MIT License (SPDX: MIT):
@@ -12699,9 +12473,6 @@ MIT License (SPDX: MIT):
   * want 0.3.2 — https://github.com/seanmonstar/want
 
 MIT License (SPDX: MIT):
-  * block-buffer 0.10.4 — https://github.com/RustCrypto/utils
-
-MIT License (SPDX: MIT):
   * dirs-sys 0.5.0 — https://github.com/dirs-dev/dirs-sys-rs
   * dirs 6.0.0 — https://github.com/soc/dirs-rs
   * dirs 7.0.0 — https://codeberg.org/dirs/dirs-rs
@@ -12714,9 +12485,6 @@ MIT License (SPDX: MIT):
 
 MIT License (SPDX: MIT):
   * aes 0.9.4 — https://github.com/RustCrypto/block-ciphers
-
-MIT License (SPDX: MIT):
-  * getrandom 0.2.17 — https://github.com/rust-random/getrandom
 
 MIT License (SPDX: MIT):
   * block-buffer 0.12.1 — https://github.com/RustCrypto/utils
@@ -12748,9 +12516,6 @@ MIT License (SPDX: MIT):
 
 MIT License (SPDX: MIT):
   * bumpalo 3.20.4 — https://github.com/fitzgen/bumpalo
-
-MIT License (SPDX: MIT):
-  * ppv-lite86 0.2.21 — https://github.com/cryptocorrosion/cryptocorrosion
 
 MIT License (SPDX: MIT):
   * tracing-attributes 0.1.31 — https://github.com/tokio-rs/tracing
@@ -12796,14 +12561,8 @@ MIT License (SPDX: MIT):
   * downcast-rs 1.2.1 — https://github.com/marcianx/downcast-rs
 
 MIT License (SPDX: MIT):
-  * cpufeatures 0.2.17 — https://github.com/RustCrypto/utils
-
-MIT License (SPDX: MIT):
   * const-oid 0.10.3 — https://github.com/RustCrypto/formats
   * cpufeatures 0.3.1 — https://github.com/RustCrypto/utils
-
-MIT License (SPDX: MIT):
-  * crypto-common 0.1.7 — https://github.com/RustCrypto/traits
 
 MIT License (SPDX: MIT):
   * crypto-common 0.2.2 — https://github.com/RustCrypto/traits
@@ -12826,6 +12585,9 @@ MIT License (SPDX: MIT):
 
 MIT License (SPDX: MIT):
   * powerfmt 0.2.1 — https://github.com/jhpratt/powerfmt
+
+MIT License (SPDX: MIT):
+  * notify-types 2.3.1 — https://github.com/notify-rs/notify.git
 
 MIT License (SPDX: MIT):
   * bit-set 0.11.1 — https://github.com/contain-rs/bit-vec
@@ -12874,13 +12636,10 @@ MIT License (SPDX: MIT):
   * predicates-core 1.0.10 — https://github.com/assert-rs/predicates-rs
   * predicates-tree 1.0.13 — https://github.com/assert-rs/predicates-rs
   * predicates 3.1.4 — https://github.com/assert-rs/predicates-rs
-  * serde_spanned 0.6.9 — https://github.com/toml-rs/toml
   * serde_spanned 1.1.3 — https://github.com/toml-rs/toml
   * termtree 0.5.1 — https://github.com/rust-cli/termtree
-  * toml 0.8.2 — https://github.com/toml-rs/toml
   * toml 1.2.3+spec-1.1.0 — https://github.com/toml-rs/toml
   * toml_datetime 1.1.3+spec-1.1.0 — https://github.com/toml-rs/toml
-  * toml_edit 0.20.2 — https://github.com/toml-rs/toml
   * toml_edit 0.25.21+spec-1.1.0 — https://github.com/toml-rs/toml
   * toml_parser 1.1.7+spec-1.1.0 — https://github.com/toml-rs/toml
   * toml_writer 1.2.0+spec-1.1.0 — https://github.com/toml-rs/toml
@@ -12910,9 +12669,6 @@ MIT License (SPDX: MIT):
 
 MIT License (SPDX: MIT):
   * rand 0.10.5 — https://github.com/rust-random/rand
-  * rand 0.8.8 — https://github.com/rust-random/rand
-  * rand_chacha 0.3.1 — https://github.com/rust-random/rand
-  * rand_core 0.6.4 — https://github.com/rust-random/rand
 
 MIT License (SPDX: MIT):
   * x11rb-protocol 0.13.2 — https://github.com/psychon/x11rb
@@ -13039,8 +12795,8 @@ MIT License (SPDX: MIT):
   * cfg_aliases 0.2.2 — https://github.com/katharostech/cfg_aliases
 
 MIT License (SPDX: MIT):
-  * rquickjs-core 0.11.0 — https://github.com/DelSkayn/rquickjs.git
-  * rquickjs 0.11.0 — https://github.com/DelSkayn/rquickjs.git
+  * rquickjs-core 0.15.0 — https://github.com/DelSkayn/rquickjs.git
+  * rquickjs 0.15.0 — https://github.com/DelSkayn/rquickjs.git
 
 MIT License (SPDX: MIT):
   * embed_plist 1.2.2 — https://github.com/nvzqz/embed-plist-rs
@@ -13127,6 +12883,7 @@ MIT License (SPDX: MIT):
   * objc2-core-graphics 0.3.2 — https://github.com/madsmtm/objc2
   * objc2-core-image 0.3.2 — https://github.com/madsmtm/objc2
   * objc2-core-location 0.3.2 — https://github.com/madsmtm/objc2
+  * objc2-core-services 0.3.2 — https://github.com/madsmtm/objc2
   * objc2-core-text 0.3.2 — https://github.com/madsmtm/objc2
   * objc2-encode 4.1.0 — https://github.com/madsmtm/objc2
   * objc2-exception-helper 0.1.1 — https://github.com/madsmtm/objc2
@@ -13210,7 +12967,6 @@ MIT License (SPDX: MIT):
   * fastrand 2.5.0 — https://github.com/smol-rs/fastrand
   * futures-lite 2.6.1 — https://github.com/smol-rs/futures-lite
   * hermit-abi 0.5.3 — https://github.com/hermit-os/hermit-rs
-  * home 0.5.12 — https://github.com/rust-lang/cargo
   * itoa 1.0.19 — https://github.com/dtolnay/itoa
   * linux-raw-sys 0.12.1 — https://github.com/sunfishcode/linux-raw-sys
   * num_enum 0.7.6 — https://github.com/illicitonion/num_enum
@@ -13265,7 +13021,6 @@ MIT License (SPDX: MIT):
   * fs-err 3.3.2 — https://github.com/andrewhickman/fs-err
 
 MIT License (SPDX: MIT):
-  * winnow 0.5.40 — https://github.com/winnow-rs/winnow
   * winnow 1.0.5 — https://github.com/winnow-rs/winnow
 
 MIT License (SPDX: MIT):
@@ -13362,9 +13117,6 @@ MIT License (SPDX: MIT):
   * shlex 2.0.1 — https://github.com/comex/rust-shlex
 
 MIT License (SPDX: MIT):
-  * fsevent-sys 4.1.0 — https://github.com/octplane/fsevent-rust/tree/master/fsevent-sys
-
-MIT License (SPDX: MIT):
   * security-framework-sys 2.17.0 — https://github.com/kornelski/rust-security-framework
   * security-framework 3.7.0 — https://github.com/kornelski/rust-security-framework
 
@@ -13438,16 +13190,13 @@ MIT License (SPDX: MIT):
   * os_pipe 1.2.3 — https://github.com/oconnor663/os_pipe.rs
 
 MIT License (SPDX: MIT):
-  * rquickjs-sys 0.11.0 — https://github.com/DelSkayn/rquickjs.git
+  * rquickjs-sys 0.15.0 — https://github.com/DelSkayn/rquickjs.git
 
 MIT License (SPDX: MIT):
   * open 5.4.5 — https://github.com/Byron/open-rs
 
 MIT License (SPDX: MIT):
   * version_check 0.9.5 — https://github.com/SergioBenitez/version_check
-
-MIT License (SPDX: MIT):
-  * generic-array 0.14.7 — https://github.com/fizyk20/generic-array.git
 
 MIT License (SPDX: MIT):
   * quick-xml 0.41.0 — https://github.com/tafia/quick-xml
