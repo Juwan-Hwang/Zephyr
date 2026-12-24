@@ -23,6 +23,8 @@ pub enum Invalid {
     ReservedArg(String),
     /// The log path is not a plain absolute `.log` file path on a drive.
     LogPath,
+    /// The expected core hash is not a SHA-256 in hex.
+    CoreHash,
 }
 
 impl std::fmt::Display for Invalid {
@@ -32,6 +34,7 @@ impl std::fmt::Display for Invalid {
             Self::Args => write!(f, "too many or overlong arguments"),
             Self::ReservedArg(arg) => write!(f, "argument '{arg}' is not allowed"),
             Self::LogPath => write!(f, "log path is not an absolute .log file path"),
+            Self::CoreHash => write!(f, "expected core hash is not a hex SHA-256"),
         }
     }
 }
@@ -47,6 +50,8 @@ pub struct ValidStart {
     pub args: Vec<String>,
     /// The log file, if any.
     pub log_path: Option<String>,
+    /// SHA-256 the core must have, in lower-case hex, when the app sent one.
+    pub expected_core_sha256: Option<String>,
 }
 
 /// Check `request` against `expected_core_dir`, the caller's
@@ -67,10 +72,16 @@ pub fn validate_start(request: &StartCore, expected_core_dir: &str) -> Result<Va
         Some(_) => return Err(Invalid::LogPath),
         None => None,
     };
+    let expected_core_sha256 = match request.expected_core_sha256.as_deref() {
+        Some(hash) if crate::copy::is_sha256_hex(hash) => Some(hash.to_ascii_lowercase()),
+        Some(_) => return Err(Invalid::CoreHash),
+        None => None,
+    };
     Ok(ValidStart {
         core_dir: expected_core_dir.to_owned(),
         args,
         log_path,
+        expected_core_sha256,
     })
 }
 
@@ -247,6 +258,7 @@ mod tests {
             core_dir: core_dir.to_owned(),
             args: args.iter().map(|a| (*a).to_owned()).collect(),
             log_path: log.map(str::to_owned),
+            expected_core_sha256: None,
         }
     }
 
@@ -263,8 +275,28 @@ mod tests {
                 core_dir: CORE.to_owned(),
                 args: vec!["-m".to_owned()],
                 log_path: request.log_path.clone(),
+                expected_core_sha256: None,
             })
         );
+    }
+
+    #[test]
+    fn the_expected_core_hash_is_checked_and_lower_cased() {
+        let hash = "AB".repeat(32);
+        let mut request = start(CORE, &[], None);
+        request.expected_core_sha256 = Some(hash.clone());
+        assert_eq!(
+            validate_start(&request, CORE).map(|valid| valid.expected_core_sha256),
+            Ok(Some(hash.to_ascii_lowercase()))
+        );
+        for bad in ["", "ab", &"g".repeat(64), &"a".repeat(65)] {
+            request.expected_core_sha256 = Some(bad.to_owned());
+            assert_eq!(
+                validate_start(&request, CORE),
+                Err(Invalid::CoreHash),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -301,6 +333,7 @@ mod tests {
                 log_path: Some(
                     r"C:\Users\me\AppData\Roaming\com.zephyr.desktop\logs\core\a.log".to_owned()
                 ),
+                expected_core_sha256: None,
             })
         );
         assert_eq!(
