@@ -44,8 +44,20 @@ def updated_manifest(tag, release):
             lines.append(f'{system}-{arch} = {{ name = "{template}", sha256 = "{digest[7:]}", '
                          f'size = {size}{member} }}')
     lines.extend(["", "[mihomo.geodata]", 'source = "MetaCubeX/meta-rules-dat"',
-                  'files = ["geoip.dat", "geosite.dat", "Country.mmdb"]', ""])
-    return "\n".join(lines)
+                  'files = ["geoip.dat", "geosite.dat", "Country.mmdb"]'])
+    existing = MANIFEST.read_text(encoding="utf-8")
+    section = re.compile(r'^\[("?[A-Za-z0-9_-]+"?)\]$', re.MULTILINE)
+    matches = list(section.finditer(existing))
+    preserved = []
+    for index, match in enumerate(matches):
+        name = match.group(1).strip('"')
+        if name == "mihomo":
+            continue
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(existing)
+        preserved.append(existing[match.start():end].strip())
+    if preserved:
+        lines.extend(["", *preserved])
+    return "\n".join(lines) + "\n"
 
 
 def release_url(repo, tag, name):

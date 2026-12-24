@@ -33,6 +33,19 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pins.updated_manifest(tag, release)
 
+    def test_mihomo_refresh_preserves_extension_pins(self):
+        content = pins.MANIFEST.read_text(encoding='utf-8')
+        original = tomllib.loads(content)
+        entry = original['mihomo']
+        release = dict(tag_name=entry['version'], draft=False, prerelease=False, assets=[])
+        for asset in entry['assets'].values():
+            name = asset['name'].format(ver=entry['version'])
+            release['assets'].append(dict(name=name, digest='sha256:' + asset['sha256'],
+                                          size=asset['size'],
+                                          browser_download_url=pins.release_url(entry['repo'], entry['version'], name)))
+        refreshed = tomllib.loads(pins.updated_manifest(entry['version'], release))
+        self.assertEqual(refreshed['sing-box'], original['sing-box'])
+
     def test_reject_before_unpack(self):
         archive = self.root / 'artifact.gz'
         data = gzip.compress(b'kernel')
