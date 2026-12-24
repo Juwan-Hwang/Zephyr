@@ -3,13 +3,13 @@
  * Plugins & Scripts + Smart & Failover page logic.
  *
  * Complete UI integration for all 77 Prism Tauri commands.
- * Covers: Plugin lifecycle, Script engine, Sandbox config,
+ * Covers: Plugin lifecycle, Script engine, Script limits,
  * Smart scoring, Failover policy, KV store, Hooks, Permissions.
  */
 
 import * as prism from './prism.js';
 import { Bus, Events } from './events.js';
-import { showNotification, showConfirmModal } from './notifications.js';
+import { showNotification } from './notifications.js';
 import { t } from '../i18n.js';
 import { escapeHtml, escapeAttr } from '../utils/sanitize.js';
 import { queueSmartConfigWrite, smartEnabledOf, smartFormErrors } from './settings/auto-switch.js';
@@ -312,7 +312,7 @@ async function loadKvStore() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-//  Scripts Section — Execute / Validate / Sandbox / Limits / Grant/Revoke
+//  Scripts Section — Execute / Validate / Limits
 // ═══════════════════════════════════════════════════════════════════════
 
 function initScriptsSection() {
@@ -354,52 +354,9 @@ function initScriptsSection() {
         });
     }
 
-    // Sandbox config
-    const sandboxSaveBtn = document.getElementById('sandbox-save-btn');
-    let sandboxSaveInFlight = false;
-    if (sandboxSaveBtn) {
-        sandboxSaveBtn.addEventListener('click', async () => {
-            if (sandboxSaveInFlight) return;
-            sandboxSaveInFlight = true;
-            try {
-                // Fetch fresh server state before evaluating elevation
-                const freshConfig = await prism.scriptGetSandbox();
-
-                const allowNetwork = getCheckboxValue('sandbox-allow-network');
-                const allowFilesystem = getCheckboxValue('sandbox-allow-filesystem');
-                const allowChildProcess = getCheckboxValue('sandbox-allow-child-process');
-                const allowWorkers = getCheckboxValue('sandbox-allow-workers');
-
-                const isElevatingFs = Boolean(allowFilesystem && !freshConfig?.allowFilesystem);
-                const isElevatingCp = Boolean(allowChildProcess && !freshConfig?.allowChildProcess);
-
-                if (isElevatingFs || isElevatingCp) {
-                    const confirmed = await showConfirmModal(
-                        t('sandboxSecurityWarningTitle'),
-                        t('sandboxSecurityWarningDesc')
-                    );
-                    if (!confirmed) {
-                        await loadSandboxConfig();
-                        return;
-                    }
-                }
-
-                await prism.scriptSetSandbox({
-                    allowNetwork,
-                    allowFilesystem,
-                    allowChildProcess,
-                    allowWorkers,
-                });
-                showNotification('Sandbox config saved', 'success');
-                await loadSandboxConfig();
-            } catch (e) {
-                showNotification(String(e), 'error');
-            } finally {
-                sandboxSaveInFlight = false;
-            }
-        });
-    }
-    void loadSandboxConfig();
+    // Sandbox flags are not offered here: in clash-prism-script they only
+    // skip a static pre-check and never give scripts network, filesystem,
+    // child-process or worker access (the runtime has none of those APIs).
 
     // Limits config
     const limitsSaveBtn = document.getElementById('limits-save-btn');
@@ -418,23 +375,6 @@ function initScriptsSection() {
         });
     }
     void loadLimitsConfig();
-}
-
-async function loadSandboxConfig() {
-    try {
-        const sb = await prism.scriptGetSandbox();
-        setCheckboxValue('sandbox-allow-network', sb.allowNetwork);
-        setCheckboxValue('sandbox-allow-filesystem', sb.allowFilesystem);
-        setCheckboxValue('sandbox-allow-child-process', sb.allowChildProcess);
-        setCheckboxValue('sandbox-allow-workers', sb.allowWorkers);
-        // Show safety status
-        const safe = await prism.scriptIsSandboxSafe();
-        const indicator = document.getElementById('sandbox-safe-indicator');
-        if (indicator) {
-            indicator.textContent = safe ? '● Safe' : '● Unsafe';
-            indicator.className = `text-xs ${safe ? 'text-green-400' : 'text-red-400'}`;
-        }
-    } catch {}
 }
 
 async function loadLimitsConfig() {

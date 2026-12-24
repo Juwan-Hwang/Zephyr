@@ -25,7 +25,13 @@
 //!   caller's token, never taken from the request) into the service's
 //!   administrator-only directory, and run from there. The request carries no
 //!   executable path. The upstream core is not code-signed, so its identity
-//!   is not checked by signature; its SHA-256 is logged with every copy.
+//!   is not checked by signature. Instead the app hashes the core it means
+//!   to run and sends that SHA-256 with the start; the service reads the
+//!   file once, refuses it when its hash differs (a core swapped in between
+//!   the app's check and the service's read), and copies and runs exactly
+//!   the bytes it checked. It answers with that hash, which the app compares
+//!   again and ends the core on a difference (a service that predates the
+//!   check ignores the field). The hash is logged with every copy.
 //! * Files the caller names (the log file) and the core it copies are opened
 //!   while impersonating the caller's unelevated token, so the service can
 //!   never be used to read or write a file the caller could not.
