@@ -12,6 +12,14 @@ fn safe_archive_path(path: &str) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
+fn safe_release_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'_' | b'-'))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Sha256Hex(String);
@@ -103,11 +111,11 @@ impl Manifest {
                     || !repo
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            }) || entry.version.is_empty()
-                || entry.version.len() > 64
-                || entry.asset_version.as_ref().is_some_and(|version| {
-                    version.is_empty() || version.len() > 64 || version.contains(['/', '\\'])
-                })
+            }) || !safe_release_component(&entry.version)
+                || entry
+                    .asset_version
+                    .as_ref()
+                    .is_some_and(|version| !safe_release_component(version))
                 || entry.assets.is_empty()
                 || entry.assets.values().any(|asset| {
                     !matches!(asset.size, Some(1..))
@@ -197,6 +205,18 @@ mod tests {
     }
 
     #[test]
+    fn release_versions_reject_url_delimiters() {
+        for value in ["1.14.10#test", "1.14.10?test", "1.14:10", "../1.14.10"] {
+            let invalid = PINS.replace(
+                "asset_version = \"1.14.10\"",
+                &format!("asset_version = \"{value}\""),
+            );
+            assert!(Manifest::parse(&invalid).is_err(), "accepted {value:?}");
+        }
+        assert!(safe_release_component("v1.14.10-rc.1+build_2"));
+    }
+
+    #[test]
     fn sing_box_pin_covers_supported_desktop_platforms_and_companions() -> Result<(), ManifestError>
     {
         let manifest = Manifest::embedded()?;
@@ -219,20 +239,16 @@ mod tests {
             let asset = sing_box.assets.get(target).ok_or(ManifestError)?;
             assert!(asset.size.is_some_and(|size| size > 0));
             assert_eq!(asset.sha256.as_str().len(), 64);
-            assert!(
-                asset
-                    .member
-                    .as_ref()
-                    .is_some_and(|member| safe_archive_path(member))
-            );
+            assert!(asset
+                .member
+                .as_ref()
+                .is_some_and(|member| safe_archive_path(member)));
             if target.starts_with("linux-") || target.starts_with("windows-") {
                 assert_eq!(asset.extra.len(), 1);
-                assert!(
-                    asset
-                        .extra
-                        .first()
-                        .is_some_and(|path| safe_archive_path(path))
-                );
+                assert!(asset
+                    .extra
+                    .first()
+                    .is_some_and(|path| safe_archive_path(path)));
                 assert!(if target.starts_with("windows-") {
                     asset
                         .extra
