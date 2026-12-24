@@ -22,15 +22,16 @@ pub fn pinned_plan_for(kind: KernelKind, os: &str, arch: &str) -> Result<Install
     };
     let target = format!("{target_os}-{arch}");
     let asset = entry.assets.get(&target).ok_or(DistError::MissingAsset)?;
-    let name = asset.name.replace("{ver}", &entry.version);
+    let asset_version = entry.asset_version.as_deref().unwrap_or(&entry.version);
+    let name = asset.name.replace("{ver}", asset_version);
     let member = asset
         .member
         .as_ref()
-        .map(|path| path.replace("{ver}", &entry.version));
+        .map(|path| path.replace("{ver}", asset_version));
     let companions = asset
         .extra
         .iter()
-        .map(|path| path.replace("{ver}", &entry.version))
+        .map(|path| path.replace("{ver}", asset_version))
         .collect();
     let archive = if name.ends_with(".zip") {
         ArchiveKind::Zip
@@ -95,12 +96,49 @@ mod tests {
             let plan = pinned_plan_for(KernelKind::SingBox, os, arch)?;
             assert_eq!(plan.archive, archive);
             assert_eq!(plan.kind, KernelKind::SingBox);
-            assert!(plan
-                .url
-                .as_str()
-                .starts_with("https://github.com/SagerNet/sing-box/releases/download/v1.14.10/"));
+            let (name, member, companion) = match (os, arch) {
+                ("linux", "x86_64") => (
+                    "sing-box-1.14.10-linux-amd64.tar.gz",
+                    "sing-box-1.14.10-linux-amd64/sing-box",
+                    Some("sing-box-1.14.10-linux-amd64/libcronet.so"),
+                ),
+                ("linux", "aarch64") => (
+                    "sing-box-1.14.10-linux-arm64.tar.gz",
+                    "sing-box-1.14.10-linux-arm64/sing-box",
+                    Some("sing-box-1.14.10-linux-arm64/libcronet.so"),
+                ),
+                ("darwin", "x86_64") => (
+                    "sing-box-1.14.10-darwin-amd64.tar.gz",
+                    "sing-box-1.14.10-darwin-amd64/sing-box",
+                    None,
+                ),
+                ("darwin", "aarch64") => (
+                    "sing-box-1.14.10-darwin-arm64.tar.gz",
+                    "sing-box-1.14.10-darwin-arm64/sing-box",
+                    None,
+                ),
+                ("windows", "x86_64") => (
+                    "sing-box-1.14.10-windows-amd64.zip",
+                    "sing-box-1.14.10-windows-amd64/sing-box.exe",
+                    Some("sing-box-1.14.10-windows-amd64/libcronet.dll"),
+                ),
+                ("windows", "aarch64") => (
+                    "sing-box-1.14.10-windows-arm64.zip",
+                    "sing-box-1.14.10-windows-arm64/sing-box.exe",
+                    Some("sing-box-1.14.10-windows-arm64/libcronet.dll"),
+                ),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                plan.url.as_str(),
+                format!("https://github.com/SagerNet/sing-box/releases/download/v1.14.10/{name}")
+            );
+            assert_eq!(plan.member.as_deref(), Some(member));
             assert_eq!(plan.expected_sha256.as_str().len(), 64);
-            assert_eq!(plan.companions.len(), if os == "windows" { 0 } else { 1 });
+            assert_eq!(
+                plan.companions.as_slice(),
+                companion.into_iter().collect::<Vec<_>>()
+            );
         }
         Ok(())
     }

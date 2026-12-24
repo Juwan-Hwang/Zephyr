@@ -61,6 +61,9 @@ pub struct GeoSpec {
 #[serde(deny_unknown_fields)]
 pub struct KernelEntry {
     pub version: String,
+    /// Release tags may be prefixed while asset names omit that prefix.
+    #[serde(default)]
+    pub asset_version: Option<String>,
     pub repo: String,
     pub bundled: bool,
     pub assets: BTreeMap<String, AssetSpec>,
@@ -102,6 +105,9 @@ impl Manifest {
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
             }) || entry.version.is_empty()
                 || entry.version.len() > 64
+                || entry.asset_version.as_ref().is_some_and(|version| {
+                    version.is_empty() || version.len() > 64 || version.contains(['/', '\\'])
+                })
                 || entry.assets.is_empty()
                 || entry.assets.values().any(|asset| {
                     !matches!(asset.size, Some(1..))
@@ -168,10 +174,12 @@ mod tests {
             PINS.replacen(&format!("size = {size}"), "size = 0", 1),
             PINS.replacen(&format!(", size = {size}"), "", 1),
             PINS.replacen("bundled = true", "bundled = false", 1),
-            format!("{PINS}\n[\"sing-box\"]\nversion='1'\nrepo='a/b'\nbundled=true\n[\"sing-box\".assets]\nlinux = {{name='s-{{ver}}', sha256='{}', size=1}}", "a".repeat(64)),
         ] {
             assert!(Manifest::parse(&broken).is_err());
         }
+        let extra_bundled = PINS.replacen("bundled = false", "bundled = true", 1);
+        assert!(toml::from_str::<toml::Value>(&extra_bundled).is_ok());
+        assert!(Manifest::parse(&extra_bundled).is_err());
         Ok(())
     }
 
@@ -197,6 +205,7 @@ mod tests {
             .get(&KernelKind::SingBox)
             .ok_or(ManifestError)?;
         assert_eq!(sing_box.version, "v1.14.10");
+        assert_eq!(sing_box.asset_version.as_deref(), Some("1.14.10"));
         assert_eq!(sing_box.repo, "SagerNet/sing-box");
         assert!(!sing_box.bundled);
         for target in [
@@ -210,18 +219,33 @@ mod tests {
             let asset = sing_box.assets.get(target).ok_or(ManifestError)?;
             assert!(asset.size.is_some_and(|size| size > 0));
             assert_eq!(asset.sha256.as_str().len(), 64);
-            assert!(asset
-                .member
-                .as_ref()
-                .is_some_and(|member| safe_archive_path(member)));
-            if target.starts_with("windows-") {
-                assert!(asset.extra.is_empty());
-            } else {
+            assert!(
+                asset
+                    .member
+                    .as_ref()
+                    .is_some_and(|member| safe_archive_path(member))
+            );
+            if target.starts_with("linux-") || target.starts_with("windows-") {
                 assert_eq!(asset.extra.len(), 1);
-                assert!(asset
-                    .extra
-                    .first()
-                    .is_some_and(|path| safe_archive_path(path)));
+                assert!(
+                    asset
+                        .extra
+                        .first()
+                        .is_some_and(|path| safe_archive_path(path))
+                );
+                assert!(if target.starts_with("windows-") {
+                    asset
+                        .extra
+                        .first()
+                        .is_some_and(|path| path.ends_with("/libcronet.dll"))
+                } else {
+                    asset
+                        .extra
+                        .first()
+                        .is_some_and(|path| path.ends_with("/libcronet.so"))
+                });
+            } else {
+                assert!(asset.extra.is_empty());
             }
         }
         Ok(())
