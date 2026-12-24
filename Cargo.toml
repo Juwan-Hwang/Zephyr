@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/desktop/src-tauri", "crates/core", "crates/core-ffi", "crates/kernel", "crates/unlock"]
+members = ["apps/desktop/src-tauri", "crates/core", "crates/core-ffi", "crates/kernel", "crates/kernel-install", "crates/unlock"]
 resolver = "2"
 
 # 性能优先（默认）

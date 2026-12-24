@@ -5098,6 +5098,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "target-lexicon"
 version = "0.12.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7268,6 +7278,19 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "url",
  "zephyr-core",
+]
+
+[[package]]
+name = "zephyr-kernel-install"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "hex",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "zephyr-kernel",
+ "zip",
 ]
 
 [[package]]

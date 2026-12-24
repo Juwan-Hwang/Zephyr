@@ -1,0 +1,205 @@
+//! Offline verification and same-volume staging for desktop kernel extensions.
+#![forbid(unsafe_code)]
+
+use flate2::read::GzDecoder;
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, Cursor, Read, Write as _},
+    path::{Path, PathBuf},
+};
+use tempfile::TempDir;
+use zephyr_kernel::{
+    dist::{ArchiveKind, InstallPlan},
+    extension::pinned_plan,
+    BuildIdentity, CompanionFile, KernelKind, Platform,
+};
+
+const MAX_UNPACKED: u64 = 256 * 1024 * 1024;
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "kernel build integrity check failed")
+}
+
+/// Private candidate. Dropping it discards every file as a unit.
+pub struct StagedBuild {
+    dir: TempDir,
+    plan: InstallPlan,
+    identity: BuildIdentity,
+    companions: Vec<CompanionFile>,
+}
+
+impl StagedBuild {
+    /// Only embedded pins for the running target are accepted. A mirror cannot
+    /// provide paths, hashes or the name of the program to execute.
+    pub fn pinned(root: &Path, kind: KernelKind, bytes: &[u8]) -> io::Result<Self> {
+        let plan = pinned_plan(kind).map_err(io::Error::other)?;
+        Self::extract(root, plan, bytes)
+    }
+
+    fn extract(root: &Path, plan: InstallPlan, bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() as u64 != plan.size
+            || hex::encode(Sha256::digest(bytes)) != plan.expected_sha256.as_str()
+        {
+            return Err(invalid());
+        }
+        let staging = root.join(plan.kind.id()).join(".staging");
+        fs::create_dir_all(&staging)?;
+        let dir = tempfile::Builder::new().prefix("build-").tempdir_in(staging)?;
+        let mut files = Extraction {
+            dir: dir.path(),
+            pending: BTreeMap::from([(plan.member.as_deref().ok_or_else(invalid)?, plan.install_name)]),
+            remaining: MAX_UNPACKED,
+            hashes: BTreeMap::new(),
+        };
+        for path in &plan.companions {
+            // The manifest validates every component. Libraries must be adjacent
+            // to the executable; never join an archive-supplied path to the root.
+            let name = path.rsplit('/').next().ok_or_else(invalid)?;
+            if files.pending.insert(path, name).is_some() {
+                return Err(invalid());
+            }
+        }
+        match plan.archive {
+            ArchiveKind::TarGz => files.tar(bytes)?,
+            ArchiveKind::Zip => files.zip(bytes)?,
+            ArchiveKind::Gz => return Err(invalid()),
+        }
+        if !files.pending.is_empty() {
+            return Err(invalid());
+        }
+        let sha = files.hashes.remove(plan.install_name).ok_or_else(invalid)?;
+        let companions = files.hashes.into_iter().map(|(path, sha256)| CompanionFile { path, sha256 }).collect();
+        let identity = BuildIdentity::new(plan.kind, plan.version.clone(), Platform::current(), sha)
+            .ok_or_else(invalid)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(dir.path().join(plan.install_name), fs::Permissions::from_mode(0o700))?;
+        }
+        let candidate = Self { dir, plan, identity, companions };
+        candidate.verify()?;
+        Ok(candidate)
+    }
+
+    #[must_use]
+    pub const fn identity(&self) -> &BuildIdentity {
+        &self.identity
+    }
+
+    #[must_use]
+    pub fn executable(&self) -> PathBuf {
+        self.dir.path().join(self.plan.install_name)
+    }
+
+    /// Recheck disk contents immediately before consuming the candidate.
+    pub fn verify(&self) -> io::Result<()> {
+        verify_files(self.dir.path(), self.plan.install_name, &self.identity, &self.companions)
+    }
+}
+
+fn verify_files(dir: &Path, executable: &str, identity: &BuildIdentity, companions: &[CompanionFile]) -> io::Result<()> {
+    if !dir.symlink_metadata()?.is_dir() || fs::read_dir(dir)?.count() != companions.len() + 1 {
+        return Err(invalid());
+    }
+    for (name, expected) in std::iter::once((executable, &identity.executable_sha256))
+        .chain(companions.iter().map(|item| (item.path.as_str(), &item.sha256)))
+    {
+        let path = dir.join(name);
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_UNPACKED {
+            return Err(invalid());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let mode = if name == executable { 0o700 } else { 0o600 };
+            if meta.mode() & 0o7777 != mode || meta.nlink() != 1 {
+                return Err(invalid());
+            }
+        }
+        let mut digest = Sha256::new();
+        let mut file = File::open(path)?.take(MAX_UNPACKED + 1);
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            digest.update(buffer.get(..read).ok_or_else(invalid)?);
+        }
+        if hex::encode(digest.finalize()) != *expected {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+struct Extraction<'a> {
+    dir: &'a Path,
+    pending: BTreeMap<&'a str, &'a str>,
+    remaining: u64,
+    hashes: BTreeMap<String, String>,
+}
+
+impl Extraction<'_> {
+    fn tar(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut archive = tar::Archive::new(GzDecoder::new(bytes).take(MAX_UNPACKED + 1));
+        for entry in archive.entries()? {
+            let item = entry?;
+            let name = item.path_bytes().into_owned();
+            self.write(&name, item.header().entry_type().is_file(), item.size(), item)?;
+        }
+        if archive.into_inner().limit() == 0 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn zip(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        archive.validate_header_consistency()?;
+        for index in 0..archive.len() {
+            let item = archive.by_index(index)?;
+            let name = item.name_raw().to_owned();
+            let regular = item.is_file() && item.unix_mode().is_none_or(|mode| matches!(mode & 0o170000, 0 | 0o100000));
+            self.write(&name, regular, item.size(), item)?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, raw: &[u8], regular: bool, size: u64, mut input: impl Read) -> io::Result<()> {
+        let key = std::str::from_utf8(raw).map_err(|_encoding| invalid())?;
+        let Some(&name) = self.pending.get(key) else { return Ok(()) };
+        // Keep the key so a duplicate is rejected by create_new, even when
+        // two archive members would resolve to the same local filename.
+        if !regular || size == 0 || size > self.remaining {
+            return Err(invalid());
+        }
+        self.remaining -= size;
+        let mut options = File::options();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut output = options.create_new(true).write(true).open(self.dir.join(name))?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0; 16384];
+        let mut written = 0;
+        loop {
+            let n = input.read(&mut buffer)?;
+            if n == 0 { break; }
+            written += n as u64;
+            if written > size { return Err(invalid()); }
+            let chunk = buffer.get(..n).ok_or_else(invalid)?;
+            output.write_all(chunk)?;
+            digest.update(chunk);
+        }
+        if written != size { return Err(invalid()); }
+        output.sync_all()?;
+        self.hashes.insert(name.to_owned(), hex::encode(digest.finalize()));
+        Ok(())
+    }
+}
