@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  A minimal per-machine product that links the desktop app's TUN service
+  fragment (apps/desktop/src-tauri/windows/service.wxs) the way the Tauri
+  bundler's template does: a major upgrade scheduled after
+  InstallInitialize, and the fragment's component group in a feature. CI
+  compiles and links it with the same WiX version the bundler downloads,
+  ICE validation included, then checks where the actions landed.
+-->
+<?if $(sys.BUILDARCH)="x86"?>
+    <?define Win64 = "no" ?>
+    <?define PlatformProgramFilesFolder = "ProgramFilesFolder" ?>
+<?else?>
+    <?define Win64 = "yes" ?>
+    <?define PlatformProgramFilesFolder = "ProgramFiles64Folder" ?>
+<?endif?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="Zephyr fragment check"
+           Language="1033"
+           Version="1.0.0"
+           Manufacturer="Zephyr"
+           UpgradeCode="3F1E8C5A-6B0D-4E7A-9C21-5A7D2B9E4F10">
+    <Package Id="*" InstallerVersion="450" Compressed="yes" InstallScope="perMachine" />
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version is installed." />
+    <Media Id="1" Cabinet="app.cab" EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="$(var.PlatformProgramFilesFolder)">
+        <Directory Id="INSTALLDIR" Name="Zephyr fragment check">
+          <Component Id="Placeholder" Guid="7C4B2D91-0E5F-4A38-B6D2-9F1A3E8C5B47" Win64="$(var.Win64)">
+            <File Id="Placeholder" Source="placeholder.txt" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Level="1">
+      <ComponentRef Id="Placeholder" />
+    </Feature>
+    <Feature Id="External" AllowAdvertise="no" Absent="disallow">
+      <ComponentGroupRef Id="ZephyrServiceActions" />
+    </Feature>
+  </Product>
+</Wix>
