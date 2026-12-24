@@ -41,6 +41,12 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Com",
 ] }
 
+# build.rs embeds Windows version information (product name and version, the
+# same as the app's) into zephyr-service.exe, which code signing requires.
+[build-dependencies]
+serde_json = "1"
+tauri-winres = "0.3"
+
 [dev-dependencies]
 tempfile = "3"
 

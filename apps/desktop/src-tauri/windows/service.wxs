@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Zephyr MSI: the TUN service (crates/service, src/service_mode.rs), the
+  counterpart of the NSIS hooks in hooks.nsh.
+
+  Linked through bundle.windows.wix.fragmentPaths and pulled into the package
+  by the empty component group below (componentGroupRefs): WiX links a
+  fragment only when something in it is referenced.
+
+  * Before InstallValidate, on every run (install, upgrade, repair,
+    uninstall): ask the service to stop every core it runs, with the same
+    command as ZEPHYR_STOP_SERVICE_CORES in hooks.nsh. 128 is
+    CONTROL_STOP_CORES in the service; the accounts that installed the
+    service may send it without elevation, so it runs impersonated before
+    any file is replaced or removed, like the NSIS hook.
+  * A full uninstall (REMOVE="ALL" and not as part of an upgrade) also
+    removes the service, through its own "uninstall" command: it stops and
+    deletes the service and removes %ProgramData%\Zephyr, only when an
+    install made that directory. It runs deferred as LocalSystem (the MSI is
+    already elevated, so no prompt), and only when the service is registered:
+    only an administrator can register it, and its install secures
+    %ProgramData%\Zephyr, so the binary there is the one it put there.
+    The user's own data (%APPDATA%) is left alone.
+
+  Every action ignores its result: a missing service or a failed command
+  must not fail or roll back the install.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Fragment>
+    <ComponentGroup Id="ZephyrServiceActions" />
+
+    <!-- Set only when the service is registered (its ImagePath). -->
+    <Property Id="ZEPHYR_SERVICE_IMAGE" Secure="yes">
+      <RegistrySearch Id="ZephyrServiceImagePath"
+                      Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Services\ZephyrService"
+                      Name="ImagePath"
+                      Type="raw" />
+    </Property>
+
+    <!-- Quiet: no console window flashes. -->
+    <CustomAction Id="ZephyrStopServiceCores"
+                  BinaryKey="WixCA"
+                  DllEntry="WixQuietExec"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <CustomAction Id="ZephyrUninstallService"
+                  BinaryKey="WixCA"
+                  DllEntry="WixQuietExec"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <SetProperty Id="WixQuietExecCmdLine"
+                 Action="ZephyrSetStopServiceCoresCmd"
+                 Value="&quot;[SystemFolder]sc.exe&quot; control ZephyrService 128"
+                 Before="ZephyrStopServiceCores"
+                 Sequence="execute" />
+
+    <SetProperty Id="ZephyrUninstallService"
+                 Action="ZephyrSetUninstallServiceCmd"
+                 Value="&quot;[CommonAppDataFolder]Zephyr\service\zephyr-service.exe&quot; uninstall"
+                 Before="ZephyrUninstallService"
+                 Sequence="execute">
+      <![CDATA[(REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE AND ZEPHYR_SERVICE_IMAGE]]>
+    </SetProperty>
+
+    <InstallExecuteSequence>
+      <Custom Action="ZephyrStopServiceCores" Before="InstallValidate" />
+      <Custom Action="ZephyrUninstallService" Before="RemoveFiles">
+        <![CDATA[(REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE AND ZEPHYR_SERVICE_IMAGE]]>
+      </Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

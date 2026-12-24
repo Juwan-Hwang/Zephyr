@@ -96,6 +96,7 @@ mod tests {
         data_dir_sddl, grants_change, pipe_sddl, service_sddl, stop_cores_sc_args,
         PIPE_CLIENT_RIGHTS, PIPE_OPEN_RIGHTS, READ_EXECUTE_RIGHTS,
     };
+    use crate::protocol::SERVICE_NAME;
 
     #[test]
     fn only_read_and_execute_leave_a_directory_unchanged() {
@@ -182,5 +183,94 @@ mod tests {
         );
         let hooks = include_str!("../../../apps/desktop/src-tauri/windows/hooks.nsh");
         assert!(hooks.contains(&format!("sc.exe\" {}", stop_cores_sc_args().join(" "))));
+    }
+
+    /// The MSI's fragment (apps/desktop/src-tauri/windows/service.wxs), with
+    /// the XML quote entity resolved.
+    fn msi_fragment() -> String {
+        include_str!("../../../apps/desktop/src-tauri/windows/service.wxs").replace("&quot;", "\"")
+    }
+
+    /// The element of `fragment` that opens with `start` (up to its `>`).
+    fn element<'a>(fragment: &'a str, start: &str) -> &'a str {
+        let from = fragment.find(start).unwrap();
+        let len = fragment[from..].find('>').unwrap();
+        &fragment[from..from + len]
+    }
+
+    #[test]
+    fn the_msi_sends_the_same_stop_code_as_the_nsis_hook() {
+        let fragment = msi_fragment();
+        assert!(fragment.contains(&format!(
+            "\"[SystemFolder]sc.exe\" {}",
+            stop_cores_sc_args().join(" ")
+        )));
+        // Before files are checked for use, on every run.
+        assert!(fragment
+            .contains(r#"<Custom Action="ZephyrStopServiceCores" Before="InstallValidate" />"#));
+    }
+
+    #[test]
+    fn the_msi_removes_the_service_only_on_a_full_uninstall() {
+        let fragment = msi_fragment();
+        let command = format!(
+            r#""[CommonAppDataFolder]Zephyr\service\{}" uninstall"#,
+            crate::layout::SERVICE_BINARY
+        );
+        assert!(fragment.contains(&command), "{command}");
+        assert!(fragment.contains(&format!(
+            r#"Key="SYSTEM\CurrentControlSet\Services\{SERVICE_NAME}""#
+        )));
+        let uninstall = element(&fragment, r#"<CustomAction Id="ZephyrUninstallService""#);
+        assert!(uninstall.contains(r#"Execute="deferred""#));
+        assert!(uninstall.contains(r#"Impersonate="no""#));
+        // Not when an upgrade removes the old version, and only when the
+        // service is registered; the same for the command it runs.
+        let condition = r#"(REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE AND ZEPHYR_SERVICE_IMAGE"#;
+        assert_eq!(fragment.matches(condition).count(), 2);
+    }
+
+    #[test]
+    fn no_msi_service_action_can_fail_the_install() {
+        let fragment = msi_fragment();
+        let actions: Vec<&str> = fragment
+            .match_indices("<CustomAction ")
+            .map(|(at, _)| element(&fragment[at..], "<CustomAction "))
+            .collect();
+        assert_eq!(actions.len(), 2);
+        for action in actions {
+            assert!(action.contains(r#"Return="ignore""#), "{action}");
+        }
+    }
+
+    #[test]
+    fn the_msi_bundle_links_the_service_fragment() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../apps/desktop/src-tauri/tauri.conf.json"
+        ))
+        .unwrap();
+        let list = |key: &str| -> Vec<String> {
+            conf.pointer(&format!("/bundle/windows/wix/{key}"))
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // Relative to src-tauri, where the Tauri CLI runs the bundler.
+        assert!(list("fragmentPaths").contains(&"./windows/service.wxs".to_owned()));
+        // WiX links the fragment only through something it references.
+        let refs = list("componentGroupRefs");
+        assert!(!refs.is_empty());
+        let fragment = msi_fragment();
+        for id in refs {
+            assert!(
+                fragment.contains(&format!(r#"<ComponentGroup Id="{id}""#)),
+                "{id}"
+            );
+        }
     }
 }

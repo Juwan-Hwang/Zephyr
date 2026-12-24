@@ -98,6 +98,7 @@ mod tests {
             core_dir: String::new(),
             args: Vec::new(),
             log_path: None,
+            expected_core_sha256: None,
         });
         assert_eq!(request_timeout(&start), START_TIMEOUT);
         // The bounds the app was asked for: ~2 s to connect, ~5 s an answer,
