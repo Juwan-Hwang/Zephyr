@@ -47,7 +47,9 @@ class ManifestTests(unittest.TestCase):
         with patch.object(pins, 'MANIFEST', manifest):
             for header in ['[sing-box]  # stable', "['sing-box']", '[ sing-box ]']:
                 with self.subTest(header=header):
-                    variant = content.replace('[sing-box]', header)
+                    variant = content.replace('["sing-box"]', header, 1)
+                    self.assertNotEqual(variant, content)
+                    self.assertEqual(tomllib.loads(variant), tomllib.loads(content))
                     manifest.write_text(variant, encoding='utf-8')
                     updated = pins.updated_manifest(tag, release)
                     self.assertEqual(updated.partition(pins.MIHOMO_END)[2],
