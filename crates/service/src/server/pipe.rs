@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
     PIPE_WAIT,
 };
-use zephyr_service::copy::{install_core_copy, CopyError};
+use zephyr_service::copy::{install_core_copy, verify_core, CopyError};
 use zephyr_service::protocol::{
     decode_request, encode, read_frame, ErrorCode, Request, Response, StartCore, CORE_BINARY,
     MAX_FRAME_BYTES, PIPE_NAME, PROTOCOL_VERSION,
@@ -246,6 +246,16 @@ fn handle(caller: &Caller, request: Request, connection: u64) -> (Response, bool
     (response, true)
 }
 
+/// The answer for a core that could not be taken.
+fn copy_error(e: &CopyError) -> (ErrorCode, String) {
+    let code = match e {
+        CopyError::NotAnExecutable => ErrorCode::CoreMissing,
+        CopyError::HashMismatch { .. } => ErrorCode::CoreChanged,
+        CopyError::Io(_) => ErrorCode::Internal,
+    };
+    (code, e.to_string())
+}
+
 /// Start the caller's core (see the trust model in the library docs).
 fn start_core(
     state: &Runtime,
@@ -282,6 +292,11 @@ fn start_core(
     let source = Path::new(&valid.core_dir).join(CORE_BINARY);
     let bytes = launch::read_core_as_caller(&caller.token, &source)
         .map_err(|e| (ErrorCode::CoreMissing, e))?;
+    // Checked before anything acts on it: a core that is not the one the app
+    // hashed (replaced between the app's check and this read) is refused
+    // here, so it is neither run nor costs the running core its place.
+    let core =
+        verify_core(bytes, valid.expected_core_sha256.as_deref()).map_err(|e| copy_error(&e))?;
     let log = valid
         .log_path
         .as_deref()
@@ -302,10 +317,7 @@ fn start_core(
             format!("the running core {pid} did not exit"),
         )
     })?;
-    let copy = install_core_copy(&bytes, &dest).map_err(|e| match e {
-        CopyError::NotAnExecutable => (ErrorCode::CoreMissing, e.to_string()),
-        CopyError::Io(_) => (ErrorCode::Internal, e.to_string()),
-    })?;
+    let copy = install_core_copy(&core, &dest).map_err(|e| copy_error(&e))?;
     if copy.copied {
         super::log::write(&format!(
             "copied the core of {} (sha256 {})",

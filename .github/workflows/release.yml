@@ -295,10 +295,135 @@ jobs:
           fi
         shell: bash
 
+      # ── Code signing (SignPath) for the binaries inside the Windows bundles ──
+      # NSIS/MSI signing (further below) only signs the outer package: the
+      # files inside it keep whatever signature they had when they were
+      # packed.  zephyr-service.exe runs as LocalSystem from
+      # %ProgramData%\Zephyr and Zephyr.exe is the installed app, so both are
+      # signed here, BEFORE they are bundled: the app is compiled with
+      # `tauri build --no-bundle`, both binaries go through SignPath, and the
+      # bundles are then made from the signed files with
+      # `tauri bundle --no-binary-patching` (patching would rewrite the main
+      # exe and break its signature; Zephyr does not use the Tauri updater,
+      # which is all the patch is for).  zephyr-mihomo.exe is an upstream
+      # MetaCubeX build and must not be signed with this project's
+      # certificate (SignPath Foundation: "sign your own binaries only").
+      #
+      # Without SIGNPATH_API_TOKEN (forks) every SignPath step is skipped and
+      # the build ships unsigned; in the upstream repository a missing token
+      # fails the release instead of silently shipping unsigned binaries.
+      - name: Check SignPath availability (Windows)
+        id: signpath
+        if: matrix.platform == 'windows-latest'
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if [ -n "$SIGNPATH_API_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif [ "$REPOSITORY" = "Juwan-Hwang/Zephyr" ]; then
+            echo "::error::SIGNPATH_API_TOKEN is not set; refusing to publish unsigned Windows binaries"
+            exit 1
+          else
+            echo "::warning::SIGNPATH_API_TOKEN is not set (fork); Windows binaries and installers stay unsigned"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+        shell: bash
+
+      - name: Build Windows app binary (no bundle)
+        if: matrix.platform == 'windows-latest'
+        env:
+          BUILD_ARGS: ${{ matrix.args }}
+        run: |
+          BUILD_ARGS_ARRAY=()
+          if [[ -n "${BUILD_ARGS:-}" ]]; then
+            read -r -a BUILD_ARGS_ARRAY <<< "$BUILD_ARGS"
+          fi
+          pnpm --filter @zephyr/desktop tauri build --no-bundle "${BUILD_ARGS_ARRAY[@]}"
+        shell: bash
+
+      - name: Stage Windows binaries for signing
+        if: matrix.platform == 'windows-latest' && steps.signpath.outputs.enabled == 'true'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ -n "$TARGET" ]; then
+            APP_EXE="target/$TARGET/release/Zephyr.exe"
+          else
+            APP_EXE="target/release/Zephyr.exe"
+          fi
+          mkdir -p binaries-staging
+          cp -- "$APP_EXE" binaries-staging/Zephyr.exe
+          cp -- apps/desktop/src-tauri/service/zephyr-service.exe binaries-staging/zephyr-service.exe
+          ls -la binaries-staging/
+        shell: bash
+
+      - name: Upload unsigned Windows binaries for signing
+        if: matrix.platform == 'windows-latest' && steps.signpath.outputs.enabled == 'true'
+        id: upload-unsigned-binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zephyr-unsigned-binaries-windows-${{ matrix.arch }}
+          path: binaries-staging/*
+          if-no-files-found: error
+          retention-days: 3
+
+      # The artifact is a ZIP holding Zephyr.exe and zephyr-service.exe.  When
+      # the repository variable SIGNPATH_BINARIES_ARTIFACT_CONFIGURATION is set,
+      # that SignPath artifact configuration is used; otherwise the project's
+      # default one (the same as for the installers below).
+      - name: Sign Windows binaries with SignPath
+        if: matrix.platform == 'windows-latest' && steps.signpath.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: '480cc228-d09e-4d18-b654-4917b96a0611'
+          project-slug: 'Zephyr'
+          signing-policy-slug: 'release-signing'
+          artifact-configuration-slug: ${{ vars.SIGNPATH_BINARIES_ARTIFACT_CONFIGURATION }}
+          github-artifact-id: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: './signed-binaries'
+
+      - name: Verify signed Windows binaries and put them in place
+        if: matrix.platform == 'windows-latest' && steps.signpath.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $appExe = if ($env:TARGET) { "target/$($env:TARGET)/release/Zephyr.exe" } else { "target/release/Zephyr.exe" }
+          $destinations = @{
+            'Zephyr.exe'         = $appExe
+            'zephyr-service.exe' = 'apps/desktop/src-tauri/service/zephyr-service.exe'
+          }
+          foreach ($name in $destinations.Keys) {
+            $signed = Join-Path ./signed-binaries $name
+            if (-not (Test-Path $signed)) {
+              Write-Error "Missing signed binary: $name"
+              exit 1
+            }
+            $sig = Get-AuthenticodeSignature $signed
+            if ($sig.Status -ne 'Valid') {
+              Write-Error "Invalid signature for ${name}: $($sig.Status)"
+              exit 1
+            }
+            $signerName = $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+            if ($signerName -ne 'SignPath Foundation') {
+              Write-Error "Unexpected signer for ${name}: $signerName"
+              exit 1
+            }
+            Copy-Item -Force $signed $destinations[$name] -ErrorAction Stop
+            Write-Host "[OK] ${name}: Valid signature by SignPath Foundation -> $($destinations[$name])"
+          }
+          Remove-Item -Recurse -Force binaries-staging, signed-binaries
+
       - name: Create artifacts directory
         run: mkdir -p dist-artifacts
         shell: bash
 
+      # Windows bundles the binaries built (and signed) above; macOS and Linux
+      # build and bundle in one go as before.
       - name: Build Tauri app (Full)
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -309,7 +434,11 @@ jobs:
           if [[ -n "${BUILD_ARGS:-}" ]]; then
             read -r -a BUILD_ARGS_ARRAY <<< "$BUILD_ARGS"
           fi
-          pnpm --filter @zephyr/desktop tauri build "${BUILD_ARGS_ARRAY[@]}"
+          if [ "$PLATFORM" = "windows-latest" ]; then
+            pnpm --filter @zephyr/desktop tauri bundle --no-binary-patching "${BUILD_ARGS_ARRAY[@]}"
+          else
+            pnpm --filter @zephyr/desktop tauri build "${BUILD_ARGS_ARRAY[@]}"
+          fi
         shell: bash
 
       - name: Collect Windows Full artifacts
@@ -383,6 +512,8 @@ jobs:
           rm -rf apps/desktop/src-tauri/bundled/*
         shell: bash
 
+      # Lite differs from Full only in the bundled resources, so on Windows it
+      # re-bundles the same signed binaries instead of compiling again.
       - name: Build Tauri app (Lite)
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -393,7 +524,11 @@ jobs:
           if [[ -n "${BUILD_ARGS:-}" ]]; then
             read -r -a BUILD_ARGS_ARRAY <<< "$BUILD_ARGS"
           fi
-          pnpm --filter @zephyr/desktop tauri build "${BUILD_ARGS_ARRAY[@]}"
+          if [ "$PLATFORM" = "windows-latest" ]; then
+            pnpm --filter @zephyr/desktop tauri bundle --no-binary-patching "${BUILD_ARGS_ARRAY[@]}"
+          else
+            pnpm --filter @zephyr/desktop tauri build "${BUILD_ARGS_ARRAY[@]}"
+          fi
         shell: bash
 
       - name: Collect Windows Lite artifacts
@@ -493,13 +628,17 @@ jobs:
       # ── Code signing (SignPath) for Windows artifacts ──
       # Signs NSIS installers (.exe) and MSI packages (.msi) with the
       # release-signing policy.  Runs for both x64 and arm64 Windows builds.
+      # The portable exe is the Zephyr.exe already signed (and verified)
+      # before bundling, so it is not submitted a second time.
       # Reference: the verified test-signing workflow (.github/workflows/test-signing.yml).
       - name: Stage unsigned Windows artifacts for signing
         if: matrix.platform == 'windows-latest'
         run: |
           mkdir -p unsigned-staging
-          # All four Windows artifacts are expected from the build steps above.
+          # All four Windows packages are expected from the build steps above.
           # Fail immediately if any is missing or if multiple matches are found.
+          # This check also runs when SignPath is skipped (forks), so an
+          # unsigned release still cannot ship with a package missing.
           shopt -s nullglob
           case "${{ matrix.arch }}" in
             x64) ASSET_ARCH="windows-x86_64" ;;
@@ -511,7 +650,6 @@ jobs:
             "dist-artifacts/Zephyr_*_${ASSET_ARCH}-setup-lite.exe"
             "dist-artifacts/Zephyr_*_${ASSET_ARCH}*-full.msi"
             "dist-artifacts/Zephyr_*_${ASSET_ARCH}*-lite.msi"
-            "dist-artifacts/Zephyr_*_${{ matrix.arch }}-portable.exe"
           )
           for pattern in "${EXPECTED[@]}"; do
             mapfile -t files < <(compgen -G "$pattern")
@@ -531,7 +669,7 @@ jobs:
         shell: bash
 
       - name: Upload unsigned Windows artifacts for signing
-        if: matrix.platform == 'windows-latest'
+        if: matrix.platform == 'windows-latest' && steps.signpath.outputs.enabled == 'true'
         id: upload-unsigned-windows
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -541,7 +679,7 @@ jobs:
           retention-days: 3
 
       - name: Sign Windows artifacts with SignPath
-        if: matrix.platform == 'windows-latest'
+        if: matrix.platform == 'windows-latest' && steps.signpath.outputs.enabled == 'true'
         uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -554,7 +692,7 @@ jobs:
           output-artifact-directory: './signed-windows'
 
       - name: Verify and replace unsigned artifacts with signed ones
-        if: matrix.platform == 'windows-latest'
+        if: matrix.platform == 'windows-latest' && steps.signpath.outputs.enabled == 'true'
         shell: pwsh
         run: |
           Write-Host "Signed artifacts from SignPath:"
@@ -585,6 +723,113 @@ jobs:
           Remove-Item -Recurse -Force unsigned-staging, signed-windows
           Write-Host "Final Windows artifacts in dist-artifacts:"
           Get-ChildItem dist-artifacts/*.exe, dist-artifacts/*.msi -ErrorAction SilentlyContinue | Format-Table Name, Length
+
+      # End-to-end check that what users install is signed: the portable exe,
+      # and inside each MSI and each NSIS setup exe the very bytes of the
+      # signed Zephyr.exe and zephyr-service.exe.  Both kinds of package are
+      # unpacked with 7-Zip, not by running them: an MSI as its streams and
+      # then its cabinets (`msiexec /a` refuses a package for another
+      # platform, and the arm64 packages are built and checked on the x64
+      # runner), an NSIS installer with 7-Zip's NSIS reader.  Cabinet entries
+      # are named by WiX file keys, so the binaries are found by their SHA-256.
+      - name: Verify binaries inside the Windows packages are signed
+        if: matrix.platform == 'windows-latest' && steps.signpath.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          function Assert-SignPathSigned([string]$Path) {
+            $sig = Get-AuthenticodeSignature $Path
+            if ($sig.Status -ne 'Valid') {
+              Write-Error "Invalid signature for ${Path}: $($sig.Status)"
+              exit 1
+            }
+            $signerName = $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+            if ($signerName -ne 'SignPath Foundation') {
+              Write-Error "Unexpected signer for ${Path}: $signerName"
+              exit 1
+            }
+            Write-Host "[OK] ${Path}: Valid signature by SignPath Foundation"
+          }
+          $portable = @(Get-ChildItem "dist-artifacts/Zephyr_*_$($env:ARCH)-portable.exe")
+          if ($portable.Count -ne 1) {
+            Write-Error "Expected exactly 1 portable exe, found $($portable.Count)"
+            exit 1
+          }
+          Assert-SignPathSigned $portable[0].FullName
+          # The signed binaries the bundles were made from (put in place above).
+          $appExe = if ($env:TARGET) { "target/$($env:TARGET)/release/Zephyr.exe" } else { "target/release/Zephyr.exe" }
+          $signed = [ordered]@{
+            'Zephyr.exe'         = $appExe
+            'zephyr-service.exe' = 'apps/desktop/src-tauri/service/zephyr-service.exe'
+          }
+          $signedHashes = @{}
+          foreach ($name in $signed.Keys) {
+            Assert-SignPathSigned $signed[$name]
+            $signedHashes[$name] = (Get-FileHash -Algorithm SHA256 $signed[$name]).Hash
+          }
+          $packages = @(Get-ChildItem dist-artifacts/*.msi) + @(Get-ChildItem dist-artifacts/*-setup-*.exe)
+          if (@($packages | Where-Object { $_.Extension -eq '.exe' }).Count -eq 0) {
+            Write-Error "No NSIS setup exe found in dist-artifacts"
+            exit 1
+          }
+          foreach ($pkg in $packages) {
+            $out = Join-Path $env:RUNNER_TEMP ("pkg-" + [IO.Path]::GetFileNameWithoutExtension($pkg.Name))
+            $streams = Join-Path $out 'streams'
+            $files = Join-Path $out 'files'
+            New-Item -ItemType Directory -Force -Path $streams, $files | Out-Null
+            if ($pkg.Extension -eq '.msi') {
+              # -tCompound: the MSI's streams as they are. Left to detect the
+              # type, 7z opens an MSI with a single cabinet (Tauri's app.cab)
+              # as that cabinet and unpacks its files here instead.
+              & 7z x -tCompound -y "-o$streams" $pkg.FullName | Out-Null
+              if ($LASTEXITCODE -ne 0) {
+                Write-Error "7z could not unpack $($pkg.Name): exit $LASTEXITCODE"
+                exit 1
+              }
+              # Embedded cabinets start with "MSCF", whatever their stream name.
+              $cabinets = @(Get-ChildItem -Path $streams -Recurse -File | Where-Object {
+                $head = [byte[]]::new(4)
+                $stream = [IO.File]::OpenRead($_.FullName)
+                try { $read = $stream.Read($head, 0, 4) } finally { $stream.Dispose() }
+                $read -eq 4 -and [Text.Encoding]::ASCII.GetString($head) -eq 'MSCF'
+              })
+              if ($cabinets.Count -eq 0) {
+                Write-Error "No embedded cabinet found in $($pkg.Name)"
+                exit 1
+              }
+              foreach ($cab in $cabinets) {
+                $dest = Join-Path $files $cab.Name
+                & 7z x -tCab -y "-o$dest" $cab.FullName | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Error "7z could not unpack cabinet $($cab.Name) of $($pkg.Name): exit $LASTEXITCODE"
+                  exit 1
+                }
+              }
+            } else {
+              # 7-Zip reads NSIS installers (Tauri's LZMA-compressed ones
+              # included) and writes out the files they install.
+              & 7z x -tNsis -y "-o$files" $pkg.FullName | Out-Null
+              if ($LASTEXITCODE -ne 0) {
+                Write-Error "7z could not unpack $($pkg.Name): exit $LASTEXITCODE"
+                exit 1
+              }
+            }
+            $packed = @{}
+            foreach ($file in (Get-ChildItem -Path $files -Recurse -File)) {
+              $hash = (Get-FileHash -Algorithm SHA256 $file.FullName).Hash
+              if (-not $packed.ContainsKey($hash)) { $packed[$hash] = $file.FullName }
+            }
+            foreach ($name in $signed.Keys) {
+              if (-not $packed.ContainsKey($signedHashes[$name])) {
+                Write-Error "$($pkg.Name) does not carry the signed $name"
+                exit 1
+              }
+              Assert-SignPathSigned $packed[$signedHashes[$name]]
+            }
+            Remove-Item -Recurse -Force $out
+          }
 
       - name: Package Portable ZIP (Windows) from signed exe
         if: matrix.platform == 'windows-latest'
@@ -639,7 +884,18 @@ jobs:
       - name: Sign release artifacts
         env:
           MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          REPOSITORY: ${{ github.repository }}
         run: |
+          # Same rule as SignPath: a fork without the key publishes unsigned
+          # artifacts, the upstream repository refuses to.
+          if [ -z "$MINISIGN_PRIVATE_KEY" ]; then
+            if [ "$REPOSITORY" = "Juwan-Hwang/Zephyr" ]; then
+              echo "::error::MINISIGN_PRIVATE_KEY is not set; refusing to publish artifacts without minisign signatures"
+              exit 1
+            fi
+            echo "::warning::MINISIGN_PRIVATE_KEY is not set (fork); release artifacts get no .minisig"
+            exit 0
+          fi
           # Write private key to temp file (minisign requires a file path)
           KEY_FILE=$(mktemp)
           printf '%s' "$MINISIGN_PRIVATE_KEY" > "$KEY_FILE"
