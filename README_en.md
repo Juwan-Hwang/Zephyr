@@ -115,7 +115,7 @@ Zephyr implements defense-in-depth security measures:
 | **Network** | SSRF Protection | DNS validation before subscription/rule URL downloads; redirects to private addresses blocked |
 | **Network** | DNS Leak Prevention | TUN mode auto-injects `dns-hijack`, capturing all DNS traffic to Mihomo |
 | **Config** | Config Sanitization | Recursive removal of dangerous YAML fields, provider path traversal limits |
-| **Script** | Permission Control | Script execution constrained by resource limits and permission restrictions |
+| **Script** | Runtime Isolation | The script runtime exposes no network, filesystem, child-process, or worker API, and runs under time, memory, and other resource limits |
 | **Input** | Input Validation | IPC command entry points with length, format, and UTF-8 safety checks |
 | **Rate Limit** | Dual Rate Limiting | Fixed cooldown for standard commands + sliding window for Prism commands |
 | **File** | File Security | Secure permissions, UUID temp files, archive path traversal protection, symlink rejection, zip bomb detection |

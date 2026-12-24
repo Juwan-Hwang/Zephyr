@@ -96,6 +96,7 @@ mod tests {
         data_dir_sddl, grants_change, pipe_sddl, service_sddl, stop_cores_sc_args,
         PIPE_CLIENT_RIGHTS, PIPE_OPEN_RIGHTS, READ_EXECUTE_RIGHTS,
     };
+    use crate::protocol::SERVICE_NAME;
 
     #[test]
     fn only_read_and_execute_leave_a_directory_unchanged() {
@@ -182,5 +183,145 @@ mod tests {
         );
         let hooks = include_str!("../../../apps/desktop/src-tauri/windows/hooks.nsh");
         assert!(hooks.contains(&format!("sc.exe\" {}", stop_cores_sc_args().join(" "))));
+    }
+
+    /// The MSI's fragment (apps/desktop/src-tauri/windows/service.wxs), with
+    /// the XML quote entity resolved.
+    fn msi_fragment() -> String {
+        include_str!("../../../apps/desktop/src-tauri/windows/service.wxs").replace("&quot;", "\"")
+    }
+
+    /// The element of `fragment` that opens with `start` (up to its `>`).
+    fn element<'a>(fragment: &'a str, start: &str) -> &'a str {
+        let from = fragment.find(start).unwrap();
+        let len = fragment[from..].find('>').unwrap();
+        &fragment[from..from + len]
+    }
+
+    #[test]
+    fn the_msi_sends_the_same_stop_code_as_the_nsis_hook() {
+        let fragment = msi_fragment();
+        assert!(fragment.contains(&format!(
+            "\"[System64Folder]sc.exe\" {}",
+            stop_cores_sc_args().join(" ")
+        )));
+        // Before files are checked for use, on every run.
+        assert!(fragment
+            .contains(r#"<Custom Action="ZephyrStopServiceCores" Before="InstallValidate" />"#));
+    }
+
+    #[test]
+    fn the_msi_removes_the_service_only_on_a_full_uninstall() {
+        let fragment = msi_fragment();
+        let command = format!(
+            r#""[CommonAppDataFolder]Zephyr\service\{}" uninstall"#,
+            crate::layout::SERVICE_BINARY
+        );
+        assert!(fragment.contains(&command), "{command}");
+        assert!(fragment.contains(&format!(
+            r#"Key="SYSTEM\CurrentControlSet\Services\{SERVICE_NAME}""#
+        )));
+        let uninstall = element(&fragment, r#"<CustomAction Id="ZephyrUninstallService""#);
+        // Only once the uninstall has succeeded (a rollback keeps the
+        // service), as LocalSystem.
+        assert!(uninstall.contains(r#"Execute="commit""#));
+        assert!(uninstall.contains(r#"Impersonate="no""#));
+        // Not when an upgrade removes the old version, and only when the
+        // service is registered with the very command line its install
+        // gives it (the file the service manager runs as LocalSystem
+        // anyway); the same for the command it runs.
+        let own = r#"(REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE AND (ZEPHYRSERVICEIMAGE ~= ZephyrServiceOwnImage OR ZEPHYRSERVICEIMAGE ~= ZephyrServiceOwnImageExpand)"#;
+        assert_eq!(fragment.matches(own).count(), 2);
+        let image = format!(
+            r#"Value=""[CommonAppDataFolder]Zephyr\service\{}" run""#,
+            crate::layout::SERVICE_BINARY
+        );
+        assert!(
+            element(&fragment, r#"<SetProperty Id="ZephyrServiceOwnImage""#).contains(&image),
+            "{image}"
+        );
+        // AppSearch reads a REG_EXPAND_SZ value (what CreateService writes)
+        // with a "#%" prefix.
+        assert!(element(
+            &fragment,
+            r#"<SetProperty Id="ZephyrServiceOwnImageExpand""#
+        )
+        .contains(r##"Value="#%[ZephyrServiceOwnImage]""##));
+        // Any other registration (another ImagePath, or a binary that is
+        // gone) is stopped and deleted by net.exe and sc.exe, which run none
+        // of the service's files; stopping it first keeps sc delete from
+        // leaving a running service marked for deletion.
+        assert!(fragment.contains(&format!(r#""[System64Folder]net.exe" stop {SERVICE_NAME}"#)));
+        assert!(fragment.contains(&format!(
+            r#""[System64Folder]sc.exe" delete {SERVICE_NAME}"#
+        )));
+        let stop = element(&fragment, r#"<CustomAction Id="ZephyrStopService""#);
+        assert!(stop.contains(r#"Execute="commit""#));
+        assert!(stop.contains(r#"Impersonate="no""#));
+        let delete = element(&fragment, r#"<CustomAction Id="ZephyrDeleteService""#);
+        assert!(delete.contains(r#"Execute="commit""#));
+        assert!(delete.contains(r#"Impersonate="no""#));
+        let registered = r#"(REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE AND ZEPHYRSERVICEIMAGE]"#;
+        assert_eq!(fragment.matches(registered).count(), 4);
+        // The service's own command first, then the stop, then the delete:
+        // each has nothing left to do after the previous one.
+        assert!(fragment
+            .contains(r#"<Custom Action="ZephyrUninstallService" Before="ZephyrStopService">"#));
+        assert!(fragment
+            .contains(r#"<Custom Action="ZephyrStopService" Before="ZephyrDeleteService">"#));
+        assert!(
+            fragment.contains(r#"<Custom Action="ZephyrDeleteService" Before="InstallFinalize">"#)
+        );
+        // "Registered" comes from the registry search: a search property
+        // must be public (WiX rejects anything else) and Secure, or a full-UI
+        // uninstall, whose AppSearch runs on the client, never passes it to
+        // the elevated side and leaves the service behind.
+        let property = element(&fragment, r#"<Property Id="ZEPHYRSERVICEIMAGE""#);
+        assert!(property.contains(r#"Secure="yes""#), "{property}");
+        assert_eq!(fragment.matches("<Property ").count(), 1);
+    }
+
+    #[test]
+    fn no_msi_service_action_can_fail_the_install() {
+        let fragment = msi_fragment();
+        let actions: Vec<&str> = fragment
+            .match_indices("<CustomAction ")
+            .map(|(at, _)| element(&fragment[at..], "<CustomAction "))
+            .collect();
+        assert_eq!(actions.len(), 4);
+        for action in actions {
+            assert!(action.contains(r#"Return="ignore""#), "{action}");
+        }
+    }
+
+    #[test]
+    fn the_msi_bundle_links_the_service_fragment() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../apps/desktop/src-tauri/tauri.conf.json"
+        ))
+        .unwrap();
+        let list = |key: &str| -> Vec<String> {
+            conf.pointer(&format!("/bundle/windows/wix/{key}"))
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // Relative to src-tauri, where the Tauri CLI runs the bundler.
+        assert!(list("fragmentPaths").contains(&"./windows/service.wxs".to_owned()));
+        // WiX links the fragment only through something it references.
+        let refs = list("componentGroupRefs");
+        assert!(!refs.is_empty());
+        let fragment = msi_fragment();
+        for id in refs {
+            assert!(
+                fragment.contains(&format!(r#"<ComponentGroup Id="{id}""#)),
+                "{id}"
+            );
+        }
     }
 }
