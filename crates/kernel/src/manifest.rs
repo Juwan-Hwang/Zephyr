@@ -3,21 +3,22 @@ use crate::KernelKind;
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::OnceLock};
 
-fn safe_archive_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.contains(['\\', '\0'])
-        && !path.split('/').any(|component| component.contains(':'))
-        && std::path::Path::new(path)
-            .components()
-            .all(|component| matches!(component, std::path::Component::Normal(_)))
-}
-
-fn safe_release_component(value: &str) -> bool {
+fn safe_component(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 64
+        && !value.starts_with('.')
+        && !value.ends_with('.')
+        && !value.contains("..")
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'_' | b'-'))
+}
+
+fn safe_archive_path(path: &str) -> bool {
+    path.split('/').all(safe_component)
+}
+
+fn safe_release_component(value: &str) -> bool {
+    value.len() <= 64 && safe_component(value)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -56,6 +57,31 @@ pub struct AssetSpec {
     pub member: Option<String>,
     #[serde(default)]
     pub extra: Vec<String>,
+}
+
+impl AssetSpec {
+    pub(crate) fn expanded(&self, version: &str) -> Result<Self, ManifestError> {
+        let expand = |template: &str| template.replace("{ver}", version);
+        let name = expand(&self.name);
+        let member = self.member.as_deref().map(expand);
+        let extra: Vec<_> = self.extra.iter().map(|path| expand(path)).collect();
+        if !self.name.contains("{ver}")
+            || !safe_component(&name)
+            || !member
+                .iter()
+                .chain(&extra)
+                .all(|path| safe_archive_path(path))
+        {
+            return Err(ManifestError);
+        }
+        Ok(Self {
+            name,
+            member,
+            extra,
+            sha256: self.sha256.clone(),
+            size: self.size,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,14 +145,9 @@ impl Manifest {
                 || entry.assets.is_empty()
                 || entry.assets.values().any(|asset| {
                     !matches!(asset.size, Some(1..))
-                        || !asset.name.contains("{ver}")
-                        || asset.name.contains(['/', '\\'])
-                        || asset.name.contains("..")
                         || asset
-                            .member
-                            .as_ref()
-                            .is_some_and(|member| !safe_archive_path(member))
-                        || asset.extra.iter().any(|member| !safe_archive_path(member))
+                            .expanded(entry.asset_version.as_deref().unwrap_or(&entry.version))
+                            .is_err()
                 })
             {
                 return Err(ManifestError);
@@ -213,7 +234,27 @@ mod tests {
             );
             assert!(Manifest::parse(&invalid).is_err(), "accepted {value:?}");
         }
-        assert!(safe_release_component("v1.14.10-rc.1+build_2"));
+        let valid = PINS.replace("\"1.14.10\"", "\"1.14.10-rc.1+build_2\"");
+        assert_ne!(valid, PINS);
+        assert!(Manifest::parse(&valid).is_ok());
+    }
+
+    #[test]
+    fn validates_expanded_filenames_and_members() {
+        for (original, replacement) in [
+            (
+                "sing-box-{ver}-linux-arm64.tar.gz",
+                "pkg-{ver}#fragment.tar.gz",
+            ),
+            ("linux-arm64/sing-box\"", "linux-arm64/{unknown}/sing-box\""),
+            ("linux-arm64/libcronet.so", "linux-arm64/./libcronet.so"),
+            ("asset_version = \"1.14.10\"", "asset_version = \"..\""),
+        ] {
+            let invalid = PINS.replacen(original, replacement, 1);
+            assert_ne!(invalid, PINS);
+            assert!(toml::from_str::<Manifest>(&invalid).is_ok());
+            assert!(Manifest::parse(&invalid).is_err(), "accepted {replacement}");
+        }
     }
 
     #[test]
@@ -236,7 +277,11 @@ mod tests {
             "windows-x86_64",
             "windows-aarch64",
         ] {
-            let asset = sing_box.assets.get(target).ok_or(ManifestError)?;
+            let asset = sing_box
+                .assets
+                .get(target)
+                .ok_or(ManifestError)?
+                .expanded("1.14.10")?;
             assert!(asset.size.is_some_and(|size| size > 0));
             assert_eq!(asset.sha256.as_str().len(), 64);
             assert!(asset
