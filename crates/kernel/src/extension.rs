@@ -27,7 +27,7 @@ pub fn pinned_plan_for(kind: KernelKind, os: &str, arch: &str) -> Result<Install
         .member
         .as_ref()
         .map(|path| path.replace("{ver}", &entry.version));
-    let extra = asset
+    let companions = asset
         .extra
         .iter()
         .map(|path| path.replace("{ver}", &entry.version))
@@ -59,7 +59,8 @@ pub fn pinned_plan_for(kind: KernelKind, os: &str, arch: &str) -> Result<Install
         size: asset.size.ok_or(DistError::MissingIntegrity)?,
         archive,
         member,
-        extra,
+        extra: Vec::new(),
+        companions,
         install_name,
     })
 }
@@ -99,7 +100,7 @@ mod tests {
                 .as_str()
                 .starts_with("https://github.com/SagerNet/sing-box/releases/download/v1.14.10/"));
             assert_eq!(plan.expected_sha256.as_str().len(), 64);
-            assert_eq!(plan.extra.len(), if os == "windows" { 0 } else { 1 });
+            assert_eq!(plan.companions.len(), if os == "windows" { 0 } else { 1 });
         }
         Ok(())
     }

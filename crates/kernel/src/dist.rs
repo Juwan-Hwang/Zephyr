@@ -43,6 +43,8 @@ pub struct InstallPlan {
     pub archive: ArchiveKind,
     pub member: Option<String>,
     pub extra: Vec<String>,
+    /// Native libraries and other files required by this exact build.
+    pub companions: Vec<String>,
     pub install_name: &'static str,
 }
 
