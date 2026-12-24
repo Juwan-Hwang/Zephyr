@@ -121,6 +121,28 @@ fn start_error(error: &ClientError) -> String {
     }
 }
 
+/// Prefix of a start error that says the core the service ran (or was about
+/// to run) is not the file this app hashed: it changed in between. The core
+/// was ended, or never started; the start is not retried locally.
+pub const TUN_SERVICE_CORE_CHANGED: &str = "tun_service_core_changed";
+
+/// Check the hash the service reports for the core it started against the
+/// one this app computed before asking: `Err` (to end that core) when they
+/// differ, as when a service that predates the expected hash in the request
+/// ran a core replaced after the app's check. The caller ends the core and
+/// adds to the message whether that worked.
+#[cfg(any(target_os = "windows", test))]
+fn check_started_core(expected: &str, reported: &str) -> Result<(), String> {
+    if zephyr_service::copy::same_sha256(expected, reported) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{TUN_SERVICE_CORE_CHANGED}: TUN service: the core changed after the app checked it \
+             (expected sha256 {expected}, the service ran {reported})"
+        ))
+    }
+}
+
 const fn unsupported() -> TunServiceStatus {
     TunServiceStatus {
         state: "unsupported",
@@ -132,13 +154,13 @@ const fn unsupported() -> TunServiceStatus {
 
 #[cfg(target_os = "windows")]
 pub use windows::{
-    launcher_for, note_core_started, note_core_stopped, running_core_privileged,
+    hash_core, launcher_for, note_core_started, note_core_stopped, running_core_privileged,
     running_core_tun_capable, serves, spawn_core, stop_core, tun_capable, ServiceCore,
 };
 
 #[cfg(target_os = "windows")]
 mod windows {
-    use super::{probe_error, start_error, Probe, TunServiceStatus};
+    use super::{check_started_core, probe_error, start_error, Probe, TunServiceStatus};
     use crate::core_manager::core::core_process::CoreLauncher;
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
     use std::path::{Path, PathBuf};
@@ -501,9 +523,58 @@ mod windows {
         }
     }
 
+    /// How long to wait for a core that was ended to exit before saying so.
+    const KILL_CONFIRM_MS: u32 = 2_000;
+
+    /// The SHA-256 of the core at `exe`, read on a worker of its own so a
+    /// stalled read (an antivirus scan, a hung disk) cannot hold up the start
+    /// past `HASH_TIMEOUT`. A worker left behind only finishes its read; it
+    /// never sends anything to the service. One read runs at a time, so a
+    /// hung read cannot leave a thread behind per start attempt. Call it on a
+    /// blocking worker.
+    ///
+    /// # Errors
+    /// The core could not be read, or not within `HASH_TIMEOUT`, or the
+    /// previous read is still running.
+    pub fn hash_core(exe: &Path) -> Result<String, String> {
+        use zephyr_service::timeouts::HASH_TIMEOUT;
+        static HASHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if HASHING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return Err("TUN service: the previous core read is still running".to_owned());
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let path = exe.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("core-hash".to_owned())
+            .spawn(move || {
+                let result = zephyr_service::copy::sha256_file_hex(&path);
+                HASHING.store(false, std::sync::atomic::Ordering::Relaxed);
+                let _ = tx.send(result);
+            });
+        if let Err(e) = spawned {
+            HASHING.store(false, std::sync::atomic::Ordering::Relaxed);
+            return Err(format!("TUN service: could not hash the core: {e}"));
+        }
+        match rx.recv_timeout(HASH_TIMEOUT) {
+            Ok(Ok(hash)) => Ok(hash),
+            Ok(Err(e)) => Err(format!(
+                "TUN service: could not hash the core {}: {e}",
+                exe.display()
+            )),
+            Err(_) => Err(format!(
+                "TUN service: reading the core {} took longer than {} s",
+                exe.display(),
+                HASH_TIMEOUT.as_secs()
+            )),
+        }
+    }
+
     /// Have the service start the core in `core_dir` with `args`, its output
-    /// appended to `log_path`. Blocks, at most about
-    /// `CONNECT_TIMEOUT + REQUEST_TIMEOUT + START_TIMEOUT`.
+    /// appended to `log_path`. `expected` is the core's SHA-256 from
+    /// [`hash_core`], read by the caller before it asks (so a stop made while
+    /// the read ran can still cancel the start): the service refuses a file
+    /// that differs, and the hash it answers with is checked too. Blocks, at
+    /// most about `CONNECT_TIMEOUT + REQUEST_TIMEOUT + START_TIMEOUT`.
     ///
     /// # Errors
     /// The service's refusal, or (prefixed with
@@ -513,6 +584,7 @@ mod windows {
         core_dir: &Path,
         args: &[String],
         log_path: Option<&Path>,
+        expected: &str,
     ) -> Result<ServiceCore, String> {
         let fail = |during: &str, error: &ClientError| {
             if error.is_unreachable() {
@@ -529,12 +601,13 @@ mod windows {
             core_dir: plain(core_dir),
             args: args.to_vec(),
             log_path: log_path.map(plain),
+            expected_core_sha256: Some(expected.to_owned()),
         });
         match connection.request(&request) {
             Ok(Response::Started {
                 pid,
                 process_handle,
-                ..
+                core_sha256,
             }) => {
                 let raw = usize::try_from(process_handle)
                     .ok()
@@ -544,11 +617,33 @@ mod windows {
                 // for it to own; nothing else holds it.
                 let process =
                     unsafe { OwnedHandle::from_raw_handle(raw as *mut core::ffi::c_void) };
-                Ok(ServiceCore {
+                let mut core = ServiceCore {
                     process,
                     pid,
                     connection: Some(Box::new(connection)),
-                })
+                };
+                if let Err(changed) = check_started_core(expected, &core_sha256) {
+                    // End it through its handle at once; closing the
+                    // connection (in `kill`, or on drop) has the service let
+                    // go of it as well.
+                    return Err(match core.kill() {
+                        // Ending a process is asynchronous: "stopped" only
+                        // once it has exited.
+                        Ok(()) => match core.wait_for(KILL_CONFIRM_MS) {
+                            Ok(Some(_)) => format!("{changed}; it was stopped"),
+                            _ => format!("{changed}; it was told to stop"),
+                        },
+                        Err(e) => {
+                            crate::emit_warn!(
+                                Core,
+                                CORE_STOP_FAILED,
+                                "Could not end core {pid} that is not the checked core: {e}"
+                            );
+                            format!("{changed}; stopping it was not confirmed: {e}")
+                        }
+                    });
+                }
+                Ok(core)
             }
             Ok(other) => Err(format!("TUN service: {}", unexpected(&other))),
             // A start that timed out: dropping the connection makes the
@@ -822,8 +917,8 @@ pub async fn can_run_tun() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        probe_error, start_error, unsupported, with_core_stopped, Probe, TunServiceStatus,
-        CORE_STOPPED_PREFIX, TUN_SERVICE_UNREACHABLE,
+        check_started_core, probe_error, start_error, unsupported, with_core_stopped, Probe,
+        TunServiceStatus, CORE_STOPPED_PREFIX, TUN_SERVICE_CORE_CHANGED, TUN_SERVICE_UNREACHABLE,
     };
     use zephyr_service::client_error::ClientError;
     use zephyr_service::protocol::ErrorCode;
@@ -903,6 +998,34 @@ mod tests {
         assert_eq!(
             refused,
             "TUN service: invalid_request: argument '-d' is not allowed"
+        );
+    }
+
+    #[test]
+    fn a_core_other_than_the_one_hashed_is_refused_and_not_run_locally() {
+        let hash = zephyr_service::copy::sha256_hex(b"MZ core");
+        assert_eq!(check_started_core(&hash, &hash), Ok(()));
+        assert_eq!(
+            check_started_core(&hash, &hash.to_ascii_uppercase()),
+            Ok(())
+        );
+        let other = zephyr_service::copy::sha256_hex(b"MZ swapped");
+        let changed = check_started_core(&hash, &other).unwrap_err();
+        assert!(changed.starts_with(TUN_SERVICE_CORE_CHANGED), "{changed}");
+        assert!(changed.contains(&other), "{changed}");
+        // Not the unreachable prefix: the start does not fall back to a
+        // local core, and the service stays in use.
+        assert!(!changed.starts_with(TUN_SERVICE_UNREACHABLE));
+        // An answer without a usable hash never passes.
+        assert!(check_started_core(&hash, "").is_err());
+        // The service's own refusal is a refusal, not an unreachable service.
+        let refused = start_error(&ClientError::Service {
+            code: ErrorCode::CoreChanged,
+            message: "the core changed after the app checked it".to_owned(),
+        });
+        assert!(
+            refused.starts_with("TUN service: core_changed: "),
+            "{refused}"
         );
     }
 

@@ -2396,14 +2396,20 @@ async fn open_start_log(
 }
 
 /// Start the core once, its output going to `log`. Only the Windows
-/// service launcher awaits anything.
-#[cfg_attr(not(target_os = "windows"), allow(clippy::unused_async))]
+/// service launcher awaits anything; `user_stopped` lets it drop a start the
+/// user stopped while it read the core.
+#[cfg_attr(
+    not(target_os = "windows"),
+    allow(clippy::unused_async, unused_variables)
+)]
 async fn launch_core(
     launcher: CoreLauncher,
     exe_path: &Path,
     safe_custom_args: &[String],
     core_dir: &Path,
     log: Option<(std::fs::File, PathBuf)>,
+    expected_core_sha256: Option<&str>,
+    user_stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<CoreChild, String> {
     match launcher {
         CoreLauncher::Local => {
@@ -2423,10 +2429,44 @@ async fn launch_core(
             // The service runs its own copy of the core and appends to the
             // log file itself, opening it as this user.
             let log_path = log.map(|(_, path)| path);
+            // Hash the core this app means to run before asking the
+            // service; the read can take a while (an antivirus scan), so it
+            // runs on the blocking pool, bounded by `HASH_TIMEOUT`. A start
+            // hashes once and hands the same digest to every attempt, so a
+            // retry runs exactly the file the first attempt checked.
+            let expected = if let Some(hash) = expected_core_sha256 {
+                hash.to_owned()
+            } else {
+                let exe = core_dir.join(zephyr_service::protocol::CORE_BINARY);
+                match tokio::task::spawn_blocking(move || crate::service_mode::hash_core(&exe))
+                    .await
+                {
+                    Ok(Ok(hash)) => hash,
+                    Ok(Err(e)) => {
+                        // A stop the user made during that read could not see
+                        // this start: the start they no longer want asks the
+                        // service for nothing, and a failed read must not read
+                        // as a failed update.
+                        if user_stopped() {
+                            return Err(CORE_STOPPED_BEFORE_START.to_owned());
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        if user_stopped() {
+                            return Err(CORE_STOPPED_BEFORE_START.to_owned());
+                        }
+                        return Err(format!("Failed to hash mihomo for the TUN service: {e}"));
+                    }
+                }
+            };
+            if user_stopped() {
+                return Err(CORE_STOPPED_BEFORE_START.to_owned());
+            }
             let dir = core_dir.to_path_buf();
             let args = safe_custom_args.to_vec();
             tokio::task::spawn_blocking(move || {
-                crate::service_mode::spawn_core(&dir, &args, log_path.as_deref())
+                crate::service_mode::spawn_core(&dir, &args, log_path.as_deref(), &expected)
                     .map(CoreChild::Service)
             })
             .await
@@ -2435,6 +2475,7 @@ async fn launch_core(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // the start's inputs travel together
 async fn retry_spawn_after_cache_lock(
     launcher: CoreLauncher,
     exe_path: &Path,
@@ -2442,12 +2483,30 @@ async fn retry_spawn_after_cache_lock(
     core_dir: &Path,
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
+    expected_core_sha256: Option<&str>,
+    user_stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<(CoreChild, Option<PathBuf>), String> {
     let retry_log = open_start_log(app_data_dir, "retry").await?;
     let retry_log_path = retry_log.as_ref().map(|(_, path)| path.clone());
-    let mut retry_child = launch_core(launcher, exe_path, safe_custom_args, core_dir, retry_log)
-        .await
-        .map_err(|e| format!("{e} (on retry)"))?;
+    let mut retry_child = launch_core(
+        launcher,
+        exe_path,
+        safe_custom_args,
+        core_dir,
+        retry_log,
+        expected_core_sha256,
+        user_stopped,
+    )
+    .await
+    .map_err(|e| {
+        // The updater and the restart path match this marker exactly: a stop
+        // during the retry is still the user's stop, not a failed start.
+        if e == CORE_STOPPED_BEFORE_START {
+            e
+        } else {
+            format!("{e} (on retry)")
+        }
+    })?;
     // Only replace `attempted_log` when the retry actually opened a log;
     // otherwise keep the first attempt's existing diagnostic log path.
     if retry_log_path.is_some() {
@@ -2471,6 +2530,7 @@ async fn retry_spawn_after_cache_lock(
 /// Returns the successfully spawned core and the log file path, or an error string.
 /// `attempted_log` always holds the log of the latest attempt, so a failed start
 /// can still point the log viewer at the output of the run that failed.
+#[allow(clippy::too_many_arguments)] // the start's inputs travel together
 async fn spawn_with_cache_retry(
     launcher: CoreLauncher,
     exe_path: &Path,
@@ -2478,12 +2538,23 @@ async fn spawn_with_cache_retry(
     core_dir: &Path,
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
+    expected_core_sha256: Option<&str>,
+    user_stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<(CoreChild, Option<PathBuf>), String> {
     let log = open_start_log(app_data_dir, "run").await?;
     let log_path = log.as_ref().map(|(_, path)| path.clone());
     attempted_log.clone_from(&log_path);
 
-    let mut child = launch_core(launcher, exe_path, safe_custom_args, core_dir, log).await?;
+    let mut child = launch_core(
+        launcher,
+        exe_path,
+        safe_custom_args,
+        core_dir,
+        log,
+        expected_core_sha256,
+        user_stopped,
+    )
+    .await?;
 
     // Track the actual log file path (may change on retry)
     let mut actual_log_path = log_path.clone();
@@ -2511,6 +2582,8 @@ async fn spawn_with_cache_retry(
                 core_dir,
                 app_data_dir,
                 attempted_log,
+                expected_core_sha256,
+                user_stopped,
             )
             .await?;
             child = retry_child;
@@ -3708,6 +3781,38 @@ async fn start_core_locked(
     .await
     .map_err(|e| format!("Run config write task failed: {e}"))??;
 
+    // The service runs its own copy of the core, so hash the file this app
+    // means to run before the preflight: the file that passes the check is
+    // then the one the service is asked for, a replacement after this point
+    // is refused (core_changed), and the retry reuses the same digest instead
+    // of accepting a different file. The read can take a while (an antivirus
+    // scan), so it runs on the blocking pool, bounded by `HASH_TIMEOUT`.
+    #[cfg(target_os = "windows")]
+    let expected_core_sha256 = if launcher == CoreLauncher::Service {
+        let exe = paths.core_dir.join(zephyr_service::protocol::CORE_BINARY);
+        match tokio::task::spawn_blocking(move || crate::service_mode::hash_core(&exe)).await {
+            Ok(Ok(hash)) => Some(hash),
+            Ok(Err(e)) => {
+                // A stop during that read is the user's stop, not a failed
+                // update: the start they no longer want asks for nothing.
+                if user_stopped() {
+                    return Err(CORE_STOPPED_BEFORE_START.to_owned());
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                if user_stopped() {
+                    return Err(CORE_STOPPED_BEFORE_START.to_owned());
+                }
+                return Err(format!("Failed to hash mihomo for the TUN service: {e}"));
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "windows"))]
+    let expected_core_sha256: Option<String> = None;
+
     // Preflight: validate config with `mihomo -t` before spawning the process.
     // This catches syntax errors, missing proxy references, etc. early and prevents
     // the core from entering a crash-restart loop due to an invalid config.
@@ -4364,6 +4469,8 @@ async fn start_core_locked(
         &paths.core_dir,
         &paths.app_data_dir,
         &mut attempted_log,
+        expected_core_sha256.as_deref(),
+        &user_stopped,
     )
     .await;
     // The TUN service was ready a moment ago but did not answer the start in
@@ -4395,6 +4502,8 @@ async fn start_core_locked(
                 &paths.core_dir,
                 &paths.app_data_dir,
                 &mut attempted_log,
+                expected_core_sha256.as_deref(),
+                &user_stopped,
             )
             .await
         }

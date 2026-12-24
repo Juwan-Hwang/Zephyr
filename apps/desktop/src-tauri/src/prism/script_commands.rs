@@ -139,8 +139,14 @@ pub const MIN_RECURSION_DEPTH: u32 = 8;
 pub const MAX_RECURSION_DEPTH: u32 = 512;
 
 /// Set the sandbox configuration.
-/// Security: This is a sensitive operation that weakens script isolation.
-/// Changes are logged for audit purposes.
+///
+/// These flags never give scripts any capability: the `QuickJS` runtime has
+/// no network, filesystem, child-process or worker API at all. In
+/// clash-prism-script a `true` flag only skips the static pre-check that
+/// rejects scripts mentioning such APIs early with a clear error, and Zephyr
+/// runs every script with the strict pre-check regardless of these flags.
+/// The command is kept so existing callers keep working, and the change is
+/// logged as plain information rather than as a privilege grant.
 #[tauri::command]
 pub fn script_set_sandbox(
     state: State<PrismState>,
@@ -150,26 +156,37 @@ pub fn script_set_sandbox(
     allow_workers: bool,
 ) -> Result<(), String> {
     let mut lock = state.lock_inner()?;
-    let prev_fs = lock.sandbox_config.allow_filesystem;
-    let prev_cp = lock.sandbox_config.allow_child_process;
     lock.sandbox_config.allow_network = allow_network;
     lock.sandbox_config.allow_filesystem = allow_filesystem;
     lock.sandbox_config.allow_child_process = allow_child_process;
     lock.sandbox_config.allow_workers = allow_workers;
     drop(lock);
 
-    // High-visibility security audit logging for sensitive permission grants
-    let newly_elevated = (!prev_fs && allow_filesystem) || (!prev_cp && allow_child_process);
-    if newly_elevated {
-        emit_warn!(Prism, PRISM_SANDBOX_CHANGED,
-            "[SECURITY WARNING] High-privilege script sandbox permissions granted: filesystem={allow_filesystem}, child_process={allow_child_process}, network={allow_network}, workers={allow_workers}"
-        );
-    } else {
-        emit_info!(Prism, PRISM_SANDBOX_CHANGED,
-            "[SECURITY] Script sandbox config updated: network={allow_network}, filesystem={allow_filesystem}, child_process={allow_child_process}, workers={allow_workers}"
-        );
-    }
+    let message = sandbox_flags_log_message(
+        allow_network,
+        allow_filesystem,
+        allow_child_process,
+        allow_workers,
+    );
+    emit_info!(Prism, PRISM_SANDBOX_CHANGED, "{message}");
     Ok(())
+}
+
+/// Log line for a sandbox flag change. It states what the flags really are
+/// (static pre-check switches) so the log never reads as a privilege grant.
+pub(crate) fn sandbox_flags_log_message(
+    allow_network: bool,
+    allow_filesystem: bool,
+    allow_child_process: bool,
+    allow_workers: bool,
+) -> String {
+    format!(
+        "Script sandbox pre-check flags updated: skip_network_check={allow_network}, \
+         skip_filesystem_check={allow_filesystem}, skip_child_process_check={allow_child_process}, \
+         skip_workers_check={allow_workers}. These flags grant no capability: the script runtime \
+         has no network, filesystem, child-process or worker API, and Zephyr runs scripts with \
+         the strict pre-check."
+    )
 }
 
 /// Get the current script resource limits.
@@ -276,7 +293,10 @@ pub fn script_set_limits(
     Ok(())
 }
 
-/// Grant sandbox permissions to a specific plugin.
+/// Record per-plugin sandbox flags.
+///
+/// Like the global flags, these are bookkeeping only: the script runtime
+/// never reads them and they give the plugin no network or filesystem access.
 #[tauri::command]
 pub fn script_grant_plugin(
     state: State<PrismState>,
@@ -323,7 +343,9 @@ pub fn script_check_plugin_permission(
     Ok(lock.sandbox_config.is_plugin_permitted(&plugin_id, sp))
 }
 
-/// Get the sandbox safety status.
+/// Whether every sandbox pre-check flag is still at its strict default.
+/// `false` means only that some static pre-check would be skipped; scripts
+/// still have no network, filesystem, child-process or worker API.
 #[tauri::command]
 pub fn script_is_sandbox_safe(state: State<PrismState>) -> Result<bool, String> {
     let lock = state.lock_inner()?;
@@ -386,5 +408,82 @@ mod tests {
             );
         }
         assert!(validate_plugin_id("valid-plugin-id").is_ok());
+    }
+
+    #[test]
+    fn sandbox_flag_log_does_not_read_as_a_privilege_grant() {
+        let message = sandbox_flags_log_message(true, true, true, true);
+        assert!(!message.contains("SECURITY WARNING"), "{message}");
+        assert!(!message.contains("granted:"), "{message}");
+        assert!(message.contains("grant no capability"), "{message}");
+        assert!(message.contains("skip_filesystem_check=true"), "{message}");
+        assert!(
+            message.contains("skip_child_process_check=true"),
+            "{message}"
+        );
+    }
+
+    /// The honest wording rests on this: with every flag on, the runtime
+    /// still has no network, filesystem, child-process or worker API. Each
+    /// probe gets past the static pre-check (`require` is assembled at run
+    /// time, since the pre-check rejects the word itself whatever the flags)
+    /// and fails in the runtime: the name is not defined there, or the
+    /// runtime hardening disables it.
+    #[test]
+    fn relaxed_sandbox_flags_grant_scripts_no_runtime_capability() {
+        let relaxed = SandboxConfig {
+            allow_network: true,
+            allow_filesystem: true,
+            allow_child_process: true,
+            allow_workers: true,
+            ..SandboxConfig::strict()
+        };
+        let runtime = ScriptRuntime::new().sandbox(relaxed);
+        let config = serde_json::json!({});
+        // The runtime does run scripts: the failures below are its own.
+        let control = runtime.execute("const two = 1 + 1;", "relaxed-flags", &config);
+        assert!(control.success, "{:?}", control.error);
+        for script in [
+            "fetch('https://example.com');",
+            "new XMLHttpRequest();",
+            "new WebSocket('wss://example.com');",
+            "new Worker('x.js');",
+            "globalThis[['req', 'uire'].join('')]('fs');",
+            "globalThis[['req', 'uire'].join('')]('child_process');",
+            "std.loadFile('/etc/hosts');",
+            "os.exec(['whoami']);",
+            "process.exit(0);",
+        ] {
+            let result = runtime.execute(script, "relaxed-flags", &config);
+            assert!(!result.success, "{script} must fail");
+            let error = result.error.unwrap_or_default();
+            assert!(
+                !error.contains("脚本安全验证失败") && !error.contains("沙箱安全检查失败"),
+                "{script} must get past the pre-check and fail at run time: {error}"
+            );
+            assert!(
+                error.starts_with("ReferenceError") || error.contains("is disabled"),
+                "{script} must find no such API at run time: {error}"
+            );
+        }
+    }
+
+    /// Zephyr's runtimes are built without a sandbox override, so they keep
+    /// the strict pre-check whatever `script_set_sandbox` recorded.
+    #[test]
+    fn zephyr_script_runtime_keeps_strict_precheck() {
+        let runtime = ScriptRuntime::with_context(ScriptContext {
+            core_type: "mihomo".to_owned(),
+            core_version: String::new(),
+            platform: std::env::consts::OS.to_owned(),
+            profile_name: String::new(),
+        });
+        assert!(runtime.sandbox_config().is_safe());
+        let result = runtime.execute(
+            "fetch('https://example.com');",
+            "strict",
+            &serde_json::json!({}),
+        );
+        assert!(!result.success);
     }
 }
