@@ -7,8 +7,18 @@ import tomllib
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 import kernel_manifest as pins
+
+
+def release_for(entry, tag):
+    assets = []
+    for asset in entry['assets'].values():
+        name = asset['name'].format(ver=tag)
+        assets.append(dict(name=name, digest='sha256:' + asset['sha256'], size=asset['size'],
+                           browser_download_url=pins.release_url(entry['repo'], tag, name)))
+    return dict(tag_name=tag, draft=False, prerelease=False, assets=assets)
 
 
 class ManifestTests(unittest.TestCase):
@@ -22,12 +32,7 @@ class ManifestTests(unittest.TestCase):
         content = pins.MANIFEST.read_text(encoding='utf-8')
         entry = tomllib.loads(content)['mihomo']
         tag = entry['version']
-        release = dict(tag_name=tag, draft=False, prerelease=False, assets=[])
-        for asset in entry['assets'].values():
-            name = asset['name'].format(ver=tag)
-            release['assets'].append(dict(name=name, digest='sha256:' + asset['sha256'],
-                                          size=asset['size'],
-                                          browser_download_url=pins.release_url(entry['repo'], tag, name)))
+        release = release_for(entry, tag)
         self.assertEqual(pins.updated_manifest(tag, release), content)
         release['assets'][0]['digest'] = None
         with self.assertRaises(ValueError):
@@ -36,15 +41,25 @@ class ManifestTests(unittest.TestCase):
     def test_mihomo_refresh_preserves_extension_pins(self):
         content = pins.MANIFEST.read_text(encoding='utf-8')
         original = tomllib.loads(content)
-        entry = original['mihomo']
-        release = dict(tag_name=entry['version'], draft=False, prerelease=False, assets=[])
-        for asset in entry['assets'].values():
-            name = asset['name'].format(ver=entry['version'])
-            release['assets'].append(dict(name=name, digest='sha256:' + asset['sha256'],
-                                          size=asset['size'],
-                                          browser_download_url=pins.release_url(entry['repo'], entry['version'], name)))
-        refreshed = tomllib.loads(pins.updated_manifest(entry['version'], release))
-        self.assertEqual(refreshed['sing-box'], original['sing-box'])
+        tag = 'v99.10.1'
+        release = release_for(original.pop('mihomo'), tag)
+        manifest = self.root / 'kernels.toml'
+        with patch.object(pins, 'MANIFEST', manifest):
+            for header in ['[sing-box]  # stable', "['sing-box']", '[ sing-box ]']:
+                with self.subTest(header=header):
+                    variant = content.replace('[sing-box]', header)
+                    manifest.write_text(variant, encoding='utf-8')
+                    updated = pins.updated_manifest(tag, release)
+                    self.assertEqual(updated.partition(pins.MIHOMO_END)[2],
+                                     variant.partition(pins.MIHOMO_END)[2])
+                    refreshed = tomllib.loads(updated)
+                    self.assertEqual(refreshed.pop('mihomo')['version'], tag)
+                    self.assertEqual(refreshed, original)
+
+            misplaced = content.replace(pins.MIHOMO_END, '') + '\n' + pins.MIHOMO_END
+            manifest.write_text(misplaced, encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'other kernel pins'):
+                pins.updated_manifest(tag, release)
 
     def test_reject_before_unpack(self):
         archive = self.root / 'artifact.gz'
