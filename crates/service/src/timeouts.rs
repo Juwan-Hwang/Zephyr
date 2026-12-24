@@ -26,6 +26,10 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 /// antivirus scan can slow down) and starts it. Generous, but still bounded.
 pub const START_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The app hashing the core it is about to ask the service to start (tens
+/// of MB, which an antivirus scan can slow down), before it connects.
+pub const HASH_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// How long the answer to `request` may take, from sending it.
 #[must_use]
 pub const fn request_timeout(request: &Request) -> Duration {
@@ -98,6 +102,7 @@ mod tests {
             core_dir: String::new(),
             args: Vec::new(),
             log_path: None,
+            expected_core_sha256: None,
         });
         assert_eq!(request_timeout(&start), START_TIMEOUT);
         // The bounds the app was asked for: ~2 s to connect, ~5 s an answer,

@@ -1,4 +1,5 @@
 ; Zephyr NSIS installer hooks.
+; The MSI's counterpart is windows/service.wxs (a WiX fragment).
 
 ; Stop every core the Zephyr TUN service runs (src/service_mode.rs, crates/service)
 ; before files are replaced or removed, whichever way the installer was

@@ -14,6 +14,13 @@ use serde::{Deserialize, Serialize};
 use std::io::BufRead;
 
 /// Bumped whenever a request or response changes shape or meaning.
+///
+/// Not for an optional field both sides may leave out: a service that does
+/// not know it ignores it (no message here denies unknown fields), and an app
+/// copes with a service that ignored it. [`StartCore::expected_core_sha256`]
+/// is such a field, so adding it kept protocol 1 and spared every user a
+/// second UAC prompt to reinstall the service; the app checks the hash the
+/// service answers with as well, which covers a service that ignored it.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// The service's name in the service control manager.
@@ -67,6 +74,14 @@ pub struct StartCore {
     pub args: Vec<String>,
     /// File the core's output is appended to, when the app wants it.
     pub log_path: Option<String>,
+    /// SHA-256 (hex) of the core the app means to run, computed by the app
+    /// from its own core directory just before it asks. The service refuses
+    /// the start ([`ErrorCode::CoreChanged`]) when the file it reads differs,
+    /// before it stops the running core or copies anything: a core replaced
+    /// between the app's check and the service's read never runs elevated.
+    /// Left out by older apps; a service that predates it ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_core_sha256: Option<String>,
 }
 
 /// What the service answers.
@@ -77,6 +92,8 @@ pub enum Response {
     Hello { protocol: u32, version: String },
     /// The core runs. `process_handle` is a handle to it, already duplicated
     /// into the calling process (synchronize, query and terminate rights).
+    /// `core_sha256` is the SHA-256 of the file the service runs; the app
+    /// ends the core when it is not the one it asked for.
     Started {
         pid: u32,
         process_handle: u64,
@@ -105,6 +122,10 @@ pub enum ErrorCode {
     /// `zephyr-mihomo.exe` is missing from the core directory or is not an
     /// executable.
     CoreMissing,
+    /// The core in the core directory is not the one the app hashed
+    /// ([`StartCore::expected_core_sha256`]): it changed in between. Nothing
+    /// was started or stopped.
+    CoreChanged,
     /// Starting the core failed.
     LaunchFailed,
     /// Anything else on the service's side.
@@ -121,6 +142,7 @@ impl ErrorCode {
             Self::NotAdmin => "not_admin",
             Self::InvalidRequest => "invalid_request",
             Self::CoreMissing => "core_missing",
+            Self::CoreChanged => "core_changed",
             Self::LaunchFailed => "launch_failed",
             Self::Internal => "internal",
         }
@@ -253,6 +275,7 @@ mod tests {
             core_dir: r"C:\Users\me\AppData\Roaming\com.zephyr.desktop\core".to_owned(),
             args: vec!["-m".to_owned(), "line\nbreak".to_owned()],
             log_path: Some(r"C:\Users\me\x.log".to_owned()),
+            expected_core_sha256: Some("ab".repeat(32)),
         });
         for request in [
             Request::Hello {
@@ -307,6 +330,60 @@ mod tests {
             b"{\"type\":\"error\",\"code\":\"protocol_mismatch\",\"message\":\"\"}\n"
         );
         assert_eq!(ErrorCode::CoreMissing.as_str(), "core_missing");
+        assert_eq!(ErrorCode::CoreChanged.as_str(), "core_changed");
+        let line = encode(&Response::Error {
+            code: ErrorCode::CoreChanged,
+            message: String::new(),
+        })
+        .unwrap_or_default();
+        assert!(line.starts_with(b"{\"type\":\"error\",\"code\":\"core_changed\""));
+    }
+
+    /// `StartCore` as protocol 1 services shipped before the expected hash.
+    #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+    struct StartCoreBeforeHash {
+        core_dir: String,
+        args: Vec<String>,
+        log_path: Option<String>,
+    }
+
+    #[test]
+    fn the_expected_hash_keeps_the_protocol_compatible_both_ways() {
+        // An app without it: the field is left out on the wire, and a start
+        // without it still decodes (as no expectation).
+        let without = StartCore {
+            core_dir: "C:\\c".to_owned(),
+            args: Vec::new(),
+            log_path: None,
+            expected_core_sha256: None,
+        };
+        let line = encode(&Request::StartCore(without.clone())).unwrap_or_default();
+        assert!(!String::from_utf8_lossy(&line).contains("expected_core_sha256"));
+        let old_line = br#"{"type":"start_core","core_dir":"C:\\c","args":[],"log_path":null}"#;
+        assert_eq!(
+            decode_request(old_line).ok(),
+            Some(Request::StartCore(without))
+        );
+        // A service that predates it reads a start that carries it.
+        let with = encode(&Request::StartCore(StartCore {
+            core_dir: "C:\\c".to_owned(),
+            args: vec!["-m".to_owned()],
+            log_path: None,
+            expected_core_sha256: Some("0".repeat(64)),
+        }))
+        .unwrap_or_default();
+        let value: serde_json::Value =
+            serde_json::from_slice(with.strip_suffix(b"\n").unwrap_or_default())
+                .unwrap_or_default();
+        let old: Option<StartCoreBeforeHash> = serde_json::from_value(value).ok();
+        assert_eq!(
+            old,
+            Some(StartCoreBeforeHash {
+                core_dir: "C:\\c".to_owned(),
+                args: vec!["-m".to_owned()],
+                log_path: None,
+            })
+        );
     }
 
     #[test]

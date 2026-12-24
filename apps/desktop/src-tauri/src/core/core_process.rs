@@ -2396,14 +2396,19 @@ async fn open_start_log(
 }
 
 /// Start the core once, its output going to `log`. Only the Windows
-/// service launcher awaits anything.
-#[cfg_attr(not(target_os = "windows"), allow(clippy::unused_async))]
+/// service launcher awaits anything; `user_stopped` lets it drop a start the
+/// user stopped while it read the core.
+#[cfg_attr(
+    not(target_os = "windows"),
+    allow(clippy::unused_async, unused_variables)
+)]
 async fn launch_core(
     launcher: CoreLauncher,
     exe_path: &Path,
     safe_custom_args: &[String],
     core_dir: &Path,
     log: Option<(std::fs::File, PathBuf)>,
+    user_stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<CoreChild, String> {
     match launcher {
         CoreLauncher::Local => {
@@ -2423,10 +2428,24 @@ async fn launch_core(
             // The service runs its own copy of the core and appends to the
             // log file itself, opening it as this user.
             let log_path = log.map(|(_, path)| path);
+            // Hash the core this app means to run before asking the
+            // service; the read can take a while (an antivirus scan), so it
+            // runs on the blocking pool, bounded by `HASH_TIMEOUT`.
+            let exe = core_dir.join(zephyr_service::protocol::CORE_BINARY);
+            let expected =
+                tokio::task::spawn_blocking(move || crate::service_mode::hash_core(&exe))
+                    .await
+                    .map_err(|e| format!("Failed to hash mihomo for the TUN service: {e}"))??;
+            // A stop the user made during that read could not see this
+            // start: the start they no longer want asks the service for
+            // nothing.
+            if user_stopped() {
+                return Err(CORE_STOPPED_BEFORE_START.to_owned());
+            }
             let dir = core_dir.to_path_buf();
             let args = safe_custom_args.to_vec();
             tokio::task::spawn_blocking(move || {
-                crate::service_mode::spawn_core(&dir, &args, log_path.as_deref())
+                crate::service_mode::spawn_core(&dir, &args, log_path.as_deref(), &expected)
                     .map(CoreChild::Service)
             })
             .await
@@ -2442,12 +2461,20 @@ async fn retry_spawn_after_cache_lock(
     core_dir: &Path,
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
+    user_stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<(CoreChild, Option<PathBuf>), String> {
     let retry_log = open_start_log(app_data_dir, "retry").await?;
     let retry_log_path = retry_log.as_ref().map(|(_, path)| path.clone());
-    let mut retry_child = launch_core(launcher, exe_path, safe_custom_args, core_dir, retry_log)
-        .await
-        .map_err(|e| format!("{e} (on retry)"))?;
+    let mut retry_child = launch_core(
+        launcher,
+        exe_path,
+        safe_custom_args,
+        core_dir,
+        retry_log,
+        user_stopped,
+    )
+    .await
+    .map_err(|e| format!("{e} (on retry)"))?;
     // Only replace `attempted_log` when the retry actually opened a log;
     // otherwise keep the first attempt's existing diagnostic log path.
     if retry_log_path.is_some() {
@@ -2478,12 +2505,21 @@ async fn spawn_with_cache_retry(
     core_dir: &Path,
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
+    user_stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<(CoreChild, Option<PathBuf>), String> {
     let log = open_start_log(app_data_dir, "run").await?;
     let log_path = log.as_ref().map(|(_, path)| path.clone());
     attempted_log.clone_from(&log_path);
 
-    let mut child = launch_core(launcher, exe_path, safe_custom_args, core_dir, log).await?;
+    let mut child = launch_core(
+        launcher,
+        exe_path,
+        safe_custom_args,
+        core_dir,
+        log,
+        user_stopped,
+    )
+    .await?;
 
     // Track the actual log file path (may change on retry)
     let mut actual_log_path = log_path.clone();
@@ -2511,6 +2547,7 @@ async fn spawn_with_cache_retry(
                 core_dir,
                 app_data_dir,
                 attempted_log,
+                user_stopped,
             )
             .await?;
             child = retry_child;
@@ -4364,6 +4401,7 @@ async fn start_core_locked(
         &paths.core_dir,
         &paths.app_data_dir,
         &mut attempted_log,
+        &user_stopped,
     )
     .await;
     // The TUN service was ready a moment ago but did not answer the start in
@@ -4395,6 +4433,7 @@ async fn start_core_locked(
                 &paths.core_dir,
                 &paths.app_data_dir,
                 &mut attempted_log,
+                &user_stopped,
             )
             .await
         }

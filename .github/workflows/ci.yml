@@ -212,3 +212,93 @@ jobs:
       # linked target, so the desktop crate's lib test binary loads too.
       - name: Run Rust tests (debug)
         run: cargo test --workspace --locked
+
+  # ============================================================
+  # MSI：TUN 服务 WiX fragment（apps/desktop/src-tauri/windows/service.wxs）
+  # 用 tauri-bundler 下载的同一 WiX 3.14.1 编译、链接（含 ICE 校验），
+  # 并检查自定义动作在 InstallExecuteSequence 中的位置。
+  # ============================================================
+  msi-fragment:
+    name: MSI service fragment (WiX)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download WiX 3.14.1 (same archive and hash as tauri-bundler)
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\wix314-binaries.zip"
+          Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne "6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31") {
+            throw "unexpected WiX archive hash: $hash"
+          }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\wix"
+
+      # Windows PowerShell: late-bound calls into the WindowsInstaller COM
+      # object are unreliable under PowerShell 7 (DISP_E_TYPEMISMATCH).
+      - name: Compile, link and check the fragment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $wix = "$env:RUNNER_TEMP\wix"
+          $fragment = (Resolve-Path apps/desktop/src-tauri/windows/service.wxs).Path
+          $product = (Resolve-Path .github/wix/service-fragment-check.wxs).Path
+
+          function Invoke-Msi($object, [string]$name, [object[]]$arguments, [string]$kind = "InvokeMethod") {
+            $object.GetType().InvokeMember($name, $kind, $null, $object, $arguments)
+          }
+
+          foreach ($arch in "x64", "arm64") {
+            $out = "$env:RUNNER_TEMP\msi-$arch"
+            New-Item -ItemType Directory -Force $out | Out-Null
+            Set-Content "$out\placeholder.txt" "placeholder"
+            Push-Location $out
+            try {
+              & "$wix\candle.exe" -nologo -arch $arch -ext "$wix\WixUtilExtension.dll" $product $fragment
+              if ($LASTEXITCODE -ne 0) { throw "candle failed for $arch" }
+              & "$wix\light.exe" -nologo -ext "$wix\WixUtilExtension.dll" -ext "$wix\WixUIExtension.dll" -o check.msi service-fragment-check.wixobj service.wixobj
+              if ($LASTEXITCODE -ne 0) { throw "light failed for $arch" }
+            } finally {
+              Pop-Location
+            }
+
+            $installer = New-Object -ComObject WindowsInstaller.Installer
+            $db = Invoke-Msi $installer "OpenDatabase" @("$out\check.msi", 0)
+            $view = Invoke-Msi $db "OpenView" @("SELECT ``Action``, ``Sequence`` FROM ``InstallExecuteSequence``")
+            Invoke-Msi $view "Execute" @() | Out-Null
+            $seq = @{}
+            while ($record = Invoke-Msi $view "Fetch" @()) {
+              $seq[(Invoke-Msi $record "StringData" @(1) "GetProperty")] = [int](Invoke-Msi $record "IntegerData" @(2) "GetProperty")
+            }
+            Invoke-Msi $view "Close" @() | Out-Null
+            $seq.GetEnumerator() | Sort-Object Value | Format-Table -AutoSize | Out-String | Write-Host
+
+            $order = @(
+              @("ZephyrSetStopServiceCoresCmd", "ZephyrStopServiceCores"),
+              @("ZephyrStopServiceCores", "InstallValidate"),
+              @("InstallInitialize", "RemoveExistingProducts"),
+              @("RemoveExistingProducts", "ZephyrSetServiceOwnImage"),
+              @("ZephyrSetServiceOwnImage", "ZephyrSetServiceOwnImageExpand"),
+              @("ZephyrSetServiceOwnImageExpand", "ZephyrSetUninstallServiceCmd"),
+              @("ZephyrSetUninstallServiceCmd", "ZephyrUninstallService"),
+              @("InstallInitialize", "ZephyrUninstallService"),
+              @("ZephyrUninstallService", "ZephyrDeleteService"),
+              @("RemoveExistingProducts", "ZephyrSetDeleteServiceCmd"),
+              @("ZephyrSetDeleteServiceCmd", "ZephyrDeleteService"),
+              @("ZephyrDeleteService", "InstallFinalize")
+            )
+            foreach ($pair in $order) {
+              $first, $second = $pair
+              if (-not $seq.ContainsKey($first) -or -not $seq.ContainsKey($second)) {
+                throw "${arch}: $first or $second is missing from InstallExecuteSequence"
+              }
+              if ($seq[$first] -ge $seq[$second]) {
+                throw "${arch}: $first ($($seq[$first])) must run before $second ($($seq[$second]))"
+              }
+            }
+            Write-Host "${arch}: fragment links and its actions are in order"
+          }
