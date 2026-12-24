@@ -119,13 +119,21 @@ export async function scriptValidate(script) {
     return invoke(COMMANDS.SCRIPT.VALIDATE, { script });
 }
 
-/** Get the current sandbox configuration. */
+/** Get the current sandbox pre-check flags.
+ *  These flags grant scripts nothing: the runtime has no network, filesystem,
+ *  child-process or worker API. A `true` flag only means the static pre-check
+ *  for those API names would be skipped, and Zephyr runs scripts with the
+ *  strict pre-check regardless.
+ *  @returns {Promise<{ allowNetwork: boolean, allowFilesystem: boolean, allowChildProcess: boolean, allowWorkers: boolean }>}
+ */
 export async function scriptGetSandbox() {
     return invoke(COMMANDS.SCRIPT.GET_SANDBOX);
 }
 
-/** Set sandbox configuration.
- *  @param {object} config - { allowNetwork, allowFilesystem, allowChildProcess, allowWorkers }
+/** Set the sandbox pre-check flags (kept for compatibility).
+ *  Setting a flag to `true` does not let scripts use that API; see
+ *  {@link scriptGetSandbox}.
+ *  @param {{ allowNetwork: boolean, allowFilesystem: boolean, allowChildProcess: boolean, allowWorkers: boolean }} config
  */
 export async function scriptSetSandbox(config) {
     return invoke(COMMANDS.SCRIPT.SET_SANDBOX, config);
@@ -143,29 +151,35 @@ export async function scriptSetLimits(limits) {
     return invoke(COMMANDS.SCRIPT.SET_LIMITS, limits);
 }
 
-/** Grant a plugin permission to use the script engine.
+/** Record a plugin's sandbox pre-check flags.
+ *  Bookkeeping only: the script runtime never reads these, and they give the
+ *  plugin no network or filesystem access.
  *  @param {string} pluginId
+ *  @param {{ allowNetwork?: boolean, allowFilesystem?: boolean }} [flags]
  */
-export async function scriptGrantPlugin(pluginId) {
-    return invoke(COMMANDS.SCRIPT.GRANT_PLUGIN, { pluginId });
+export async function scriptGrantPlugin(pluginId, { allowNetwork = false, allowFilesystem = false } = {}) {
+    return invoke(COMMANDS.SCRIPT.GRANT_PLUGIN, { pluginId, allowNetwork, allowFilesystem });
 }
 
-/** Revoke a plugin's script engine permission.
+/** Drop a plugin's recorded sandbox pre-check flags.
  *  @param {string} pluginId
  */
 export async function scriptRevokePlugin(pluginId) {
     return invoke(COMMANDS.SCRIPT.REVOKE_PLUGIN, { pluginId });
 }
 
-/** Check if a plugin has script engine permission.
+/** Read one recorded sandbox pre-check flag for a plugin.
  *  @param {string} pluginId
+ *  @param {'network'|'filesystem'|'child_process'|'workers'} permission
  *  @returns {Promise<boolean>}
  */
-export async function scriptCheckPluginPermission(pluginId) {
-    return invoke(COMMANDS.SCRIPT.CHECK_PLUGIN_PERMISSION, { pluginId });
+export async function scriptCheckPluginPermission(pluginId, permission) {
+    return invoke(COMMANDS.SCRIPT.CHECK_PLUGIN_PERMISSION, { pluginId, permission });
 }
 
-/** Check if the current sandbox configuration is safe.
+/** Whether every sandbox pre-check flag is at its strict default.
+ *  `false` only means some static pre-check would be skipped; scripts still
+ *  have no network, filesystem, child-process or worker API.
  *  @returns {Promise<boolean>}
  */
 export async function scriptIsSandboxSafe() {

@@ -65,7 +65,9 @@
         "displayLanguageSelector": false
       },
       "wix": {
-        "language": "zh-CN"
+        "language": "zh-CN",
+        "fragmentPaths": ["./windows/service.wxs"],
+        "componentGroupRefs": ["ZephyrServiceActions"]
       }
     },
     "linux": {

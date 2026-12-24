@@ -14,6 +14,9 @@ Only the official Windows release artifacts are signed:
 
 - NSIS installer (`Zephyr_*_windows-x86_64-setup-full.exe`, `Zephyr_*_windows-aarch64-setup-full.exe`, `Zephyr_*_windows-x86_64-setup-lite.exe`, `Zephyr_*_windows-aarch64-setup-lite.exe`)
 - MSI package (`Zephyr_*_windows-x86_64*-full.msi`, `Zephyr_*_windows-aarch64*-full.msi`, `Zephyr_*_windows-x86_64*-lite.msi`, `Zephyr_*_windows-aarch64*-lite.msi`)
+- The application and service executables inside those packages (`Zephyr.exe`, `zephyr-service.exe`), signed before they are bundled, and the same signed `Zephyr.exe` inside the portable packages (`Zephyr_x64-portable.zip`, `Zephyr_arm64-portable.zip`)
+
+The bundled Mihomo core (`zephyr-mihomo.exe`) is an unmodified upstream build from [MetaCubeX](https://github.com/MetaCubeX/mihomo) and is not signed with this certificate. When both the app and the TUN service are this version or later, the service refuses to start the core unless its SHA-256 matches the one the app computed before starting it. A TUN service installed by an older version does not check the digest: it can start a replaced core, and the app then detects the mismatch from the digest the service reports and stops that core. An older app sends no digest, so the service has nothing to compare.
 
 Artifacts are built by GitHub Actions directly from the source in this repository and submitted to SignPath from that workflow only.
 
@@ -28,6 +31,20 @@ On Windows, check the signature with PowerShell:
 ```powershell
 Get-ChildItem .\Zephyr_*.exe, .\Zephyr_*.msi -File -ErrorAction SilentlyContinue | Get-AuthenticodeSignature
 ```
+
+To check the installed binaries, run this in the folder Zephyr was installed to:
+
+```powershell
+Get-AuthenticodeSignature -FilePath .\Zephyr.exe, .\service\zephyr-service.exe
+```
+
+Once the TUN service is installed, it runs from its own copy, so check that one too:
+
+```powershell
+Get-AuthenticodeSignature -FilePath "$env:ProgramData\Zephyr\service\zephyr-service.exe"
+```
+
+A missing file is reported as an error rather than skipped.
 
 The status must be **Valid** and the signer **SignPath Foundation**. You can also right-click the file → Properties → Digital Signatures.
 
