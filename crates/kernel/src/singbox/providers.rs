@@ -83,26 +83,30 @@ impl Expansion {
     }
 }
 
-// Mihomo decodes the field names inside these three kinds of maps
-// case-insensitively. Only normalize the working copy, after YAML merges.
-// Never fold provider IDs, member names, payloads, headers or host proofs.
-pub(super) fn normalize_fields(source: &mut Value) -> Result<(), TranslationIssue> {
-    fn normalize(node: &mut Value) -> Result<(), TranslationIssue> {
-        let fields = node.as_mapping_mut().ok_or(INVALID)?;
-        for (mut key, value) in std::mem::take(fields) {
-            if let Value::String(name) = &mut key {
-                if !name.starts_with("x-") && !name.starts_with("X-") {
-                    name.make_ascii_lowercase();
-                }
-            } else {
+// Work only on the merge-resolved copy. Nested values (including headers,
+// native payloads and patches) and names are opaque to this decoder.
+fn normalize(node: &mut Value) -> Result<(), TranslationIssue> {
+    let fields = node.as_mapping_mut().ok_or(INVALID)?;
+    for (mut key, value) in std::mem::take(fields) {
+        let Value::String(name) = &mut key else {
+            return Err(INVALID);
+        };
+        if !name.starts_with("x-") && !name.starts_with("X-") {
+            // Go's EqualFold also matches e.g. U+017F to 's'. Refuse
+            // unknown spellings instead of missing an effective constraint.
+            if !name.is_ascii() {
                 return Err(INVALID);
             }
-            if fields.insert(key, value).is_some() {
-                return Err(INVALID);
-            }
+            name.make_ascii_lowercase();
         }
-        Ok(())
+        if fields.insert(key, value).is_some() {
+            return Err(INVALID);
+        }
     }
+    Ok(())
+}
+
+pub(super) fn normalize_fields(source: &mut Value) -> Result<(), TranslationIssue> {
     for section in ["proxy-providers", "rule-providers"] {
         if let Some(map) = source.get_mut(section) {
             for node in map.as_mapping_mut().ok_or(INVALID)?.values_mut() {
@@ -364,6 +368,9 @@ pub(super) fn expand(
     if own > MAX_NODES {
         return Err(INVALID);
     }
+    for node in &mut proxies {
+        normalize(node)?;
+    }
     let mut sorted = proxies
         .iter()
         .enumerate()
@@ -400,7 +407,8 @@ pub(super) fn expand(
         }
         batches.insert(id, proxies.len()..proxies.len() + batch.len());
         let mut names = Vec::with_capacity(batch.len());
-        for (member, node) in batch.into_iter().enumerate() {
+        for (member, mut node) in batch.into_iter().enumerate() {
+            normalize(&mut node)?;
             if node
                 .get("type")
                 .and_then(Value::as_str)
@@ -491,6 +499,66 @@ mod tests {
         .map_err(|_issue| "translation")?
         .bind(BTreeMap::new())
         .map_err(|_issue| "binding")
+    }
+
+    #[test]
+    fn folded_fields_cannot_bypass_download_or_selection_policy() -> Result<(), TranslationIssue> {
+        for source in [
+            SOURCE.replace("type: http, url:", "type: http, ſize-limit: 12, url:"),
+            SOURCE.replace("use: [z,a]", "proxieſ: [E], use: [z,a]"),
+        ] {
+            assert_eq!(
+                super::plan::ProviderPlan::collect(&source, "p", [0; 32]).err(),
+                Some(INVALID)
+            );
+        }
+        let text = SOURCE.replace("name: G", "name: 组, x-注释: 明文");
+        let source = crate::singbox::render::document(&text)?;
+        assert_eq!(
+            source
+                .get("proxy-groups")
+                .and_then(|g| g.get(0))
+                .and_then(|group| group.get("x-注释"))
+                .and_then(Value::as_str),
+            Some("明文")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_case_dialers_are_audited_for_every_node_source() -> Result<(), &'static str> {
+        for tag in ["E", "P", "Q"] {
+            let with_field = |field: &str| {
+                let name = format!("name: {tag},");
+                let replacement = format!("{name} {field},");
+                candidate(
+                    &SOURCE.replace(&name, &replacement),
+                    &[("a", &BODY.replace(&name, &replacement))],
+                )
+            };
+            let config = with_field("<<: {Dialer-Proxy: B}")?;
+            let output: serde_json::Value =
+                serde_json::from_slice(config.bytes()).map_err(|_e| "json")?;
+            let node = output
+                .get("outbounds")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|items| {
+                    items.iter().find(|node| {
+                        node.get("tag").and_then(serde_json::Value::as_str) == Some(tag)
+                    })
+                })
+                .ok_or("missing node")?;
+            assert_eq!(node.get("detour"), Some(&json!("B")));
+            for invalid in [
+                "Dialer-Proxy: absent",
+                "Dialer-Proxy: B, dialer-proxy: DIRECT",
+                "<<: {Dialer-Proxy: B}, DIALER-PROXY: B",
+                "ſerver: other",
+            ] {
+                assert!(with_field(invalid).is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]
