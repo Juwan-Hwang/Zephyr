@@ -641,7 +641,10 @@ async function initApp() {
     onLeaveLogs: () => { import('./ui/logs.js').then(m => m.destroyLogsPage()).catch(() => {}); },
     onLeaveProxies: () => {
         import('./ui/observed-group.js').then(m => m.stopObservedGroupWatcher()).catch(() => {});
-        import('./ui/proxies.js').then(m => { if (m.stopProviderPoll) m.stopProviderPoll(); }).catch(() => {});
+        import('./ui/proxies.js').then(m => {
+            m.stopProviderPoll?.();
+            m.stopProxiesLiveSync?.();
+        }).catch(() => {});
     },
   };
   initNavigation(Object.fromEntries(Object.entries(navigationCallbacks).map(([key, callback]) =>

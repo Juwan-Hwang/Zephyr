@@ -42,7 +42,9 @@ import { currentProfile, followProfileName } from './active-profile.js';
 import { readRunningProfile } from './running-profile.js';
 import { fetchProxyGroups } from './proxy-groups.js';
 import { saveProxySelection } from './proxy-memory.js';
-import { invalidateProxiesCache, invalidateSettingsCache, invalidateConfigsCache, getSettingsCached } from './cache.js';
+import { invalidateProxiesCache, invalidateSettingsCache, invalidateConfigsCache, getSettingsCached, getProxiesCached } from './cache.js';
+import { createLiveSync, createIdleGate } from './live-sync.js';
+import { lastDelayOf } from './proxies-live.js';
 import { getRunConfigCached, invalidateRunConfigCache } from './run-config-cache.js';
 import { getSubscriptionUserAgent } from './settings.js';
 import { setHomeUnlockNode } from './unlock/entry.js';
@@ -53,7 +55,7 @@ import { createProcessIcon } from './process-icon.js';
 import { mirrorTunToggle } from './tun.js';
 import { lowerLatencyNodes, altsGroup, splitFlag, exitIpButton, exitIpKey, setExitIpButtonInfo } from './home-stats.js';
 import { exitIpFor, onExitIpRefreshed, retryFailedExitIp } from './exit-ip.js';
-import { exitIpSummary, closeNodeDetails, adoptNodeDetails, dropOrphanedNodeDetails } from './node-details.js';
+import { exitIpSummary, closeNodeDetails, adoptNodeDetails, dropOrphanedNodeDetails, nodeDetailsOpenIn } from './node-details.js';
 import { initHomeProfile } from './home-profile.js';
 import { isSpeedTestBusy, onSpeedTestChange, withSpeedTestGroup } from './speed-test.js';
 import { parseSubInfo, gb } from '../utils/sub-info.js';
@@ -869,6 +871,8 @@ function pickerIsCurrent() {
 let pickerGeneration = -1;
 let altsVersion = 0;
 let pendingOuterSwitches = 0;
+/** Nested-alternative switches still on their way (a background refresh waits for them). */
+let pendingNestedSwitches = 0;
 let pickerReadFailed = false;
 let nodeSelectionRevision = 0;
 let paintedNodeSelectionRevision = -1;
@@ -894,6 +898,8 @@ let _refreshInFlight = false;
 let _refreshQueued = false;
 /** @type {boolean} Whether the queued request needs forceInvalidate. */
 let _refreshQueuedForce = false;
+/** @type {boolean} Whether a queued request came from outside the background reads (its replay paints regardless). */
+let _refreshQueuedForeground = false;
 
 /**
  * Fetch subscription configs for picker tabs.
@@ -956,9 +962,16 @@ function buildHostMap(runConfig) {
  * @param {number} generation  latencyGeneration when the data was requested
  * @param {string|null} preferredGroupName selected before the fetch
  * @param {number} selectionRevision selected-node revision before the fetch
- * @returns {Promise<{ currentNodeName: string, proxyMap: Record<string, any>, hostMap: Record<string, {server?: string, port?: number|string}> } | null>}
+ * @param {() => boolean} [mayPaintCheck] a background refresh's check, made again
+ *   after each wait before the card or the picker changes; given, nothing is
+ *   painted early (the card changes only with the final paint, which the
+ *   baseline signature describes)
+ * @returns {Promise<{ currentNodeName: string, proxyMap: Record<string, any>, hostMap: Record<string, {server?: string, port?: number|string}> } | null | 'deferred'>}
+ *   'deferred': mayPaint said no; nothing was committed and nothing needs replaying
  */
-async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferredGroupName, selectionRevision) {
+async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferredGroupName, selectionRevision, mayPaintCheck) {
+    const earlyPaint = !mayPaintCheck;
+    const mayPaint = mayPaintCheck || (() => true);
     let proxyMap = /** @type {Record<string, any>} */ (/** @type {any} */ (proxyGroupsResult.data)?.proxies || {});
     let currentNodeName = proxyGroupsResult.current || '';
     const uiGroupName = proxyGroupsResult.uiGroupName || proxyGroupsResult.mainGroup || '';
@@ -970,7 +983,12 @@ async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferr
     // Not from data fetched before a restart or config change: a queued
     // refresh would then prefer that old group.
     if (selectionRevision !== nodeSelectionRevision || (appStore.get('uiGroupName') || null) !== preferredGroupName) return null;
-    if (uiGroupName && generation === latencyGeneration) appStore.set('uiGroupName', uiGroupName);
+    // A background refresh publishes the group only with its final paint: one
+    // that gives way to the user leaves the card, the picker and the shared
+    // group as they were, all three still in step.
+    const commitGroup = !!uiGroupName && generation === latencyGeneration;
+    if (earlyPaint && commitGroup) appStore.set('uiGroupName', uiGroupName);
+    // The group the store must still hold for this refresh to go on.
     const resolvedGroup = appStore.get('uiGroupName') || null;
 
     // Paint the latency now; the subscription and host lookups below are slower.
@@ -980,7 +998,7 @@ async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferr
     // the old servers' (the caller drops the data and reads again).
     let earlyLeaf = resolveLeafNode(currentNodeName, proxyMap) || currentNodeName;
     const firstShownLeaf = $('dz-node-name')?.dataset.leaf;
-    if (isActive && generation === latencyGeneration && earlyLeaf && proxyMap[earlyLeaf] && firstShownLeaf !== earlyLeaf) {
+    if (earlyPaint && isActive && generation === latencyGeneration && earlyLeaf && proxyMap[earlyLeaf] && firstShownLeaf !== earlyLeaf) {
         if (firstShownLeaf && firstShownLeaf !== earlyLeaf) forgetNodeIp();
         const alternatives = $('dz-node-alts-list');
         if (alternatives?.contains(document.activeElement)) $('dz-node-picker-btn')?.focus({ preventScroll: true });
@@ -989,7 +1007,7 @@ async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferr
         if (alts) alts.hidden = true;
         paintNodeIdentity(currentNodeName, earlyLeaf, proxyMap[earlyLeaf]);
     }
-    if (isActive && generation === latencyGeneration && earlyLeaf && proxyMap[earlyLeaf]) {
+    if (earlyPaint && isActive && generation === latencyGeneration && earlyLeaf && proxyMap[earlyLeaf]) {
         showNodeLatency(earlyLeaf, proxyMap[earlyLeaf]);
     }
     // A provider's nodes are not in raw /proxies: without their entry the card
@@ -1007,7 +1025,8 @@ async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferr
         }
     }
     const shownLeaf = $('dz-node-name')?.dataset.leaf;
-    if (isActive && generation === latencyGeneration && earlyLeaf && (!shownLeaf || shownLeaf === earlyLeaf)) {
+    if (!mayPaint()) return 'deferred';
+    if (earlyPaint && isActive && generation === latencyGeneration && earlyLeaf && (!shownLeaf || shownLeaf === earlyLeaf)) {
         showNodeLatency(earlyLeaf, proxyMap[earlyLeaf] || proxyMap[currentNodeName]);
     }
 
@@ -1018,6 +1037,10 @@ async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferr
     const runConfig = await getRunConfigCached();
     const hostMap = buildHostMap(runConfig);
     if (selectionRevision !== nodeSelectionRevision || generation !== latencyGeneration || (appStore.get('uiGroupName') || null) !== resolvedGroup) return null;
+    // The user opened the picker or came to the card meanwhile: leave the
+    // list they are looking at (the next background read tries again).
+    if (!mayPaint()) return 'deferred';
+    if (!earlyPaint && commitGroup) appStore.set('uiGroupName', uiGroupName);
 
     // Build the flat node list for the picker
     subConfigs = nextSubConfigs;
@@ -1049,15 +1072,19 @@ async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferr
 
 /**
  * Refresh node data from the backend.
- * @param {{ forceInvalidate?: boolean }} [opts] - pass forceInvalidate:true after
- *   subscription switch or CONFIG_UPDATED to bypass cache TTL.
+ * @param {{ forceInvalidate?: boolean, background?: boolean }} [opts] - pass forceInvalidate:true after
+ *   subscription switch or CONFIG_UPDATED to bypass cache TTL. background: a
+ *   live-sync refresh, which gives way when the user opened the picker during its reads.
+ * @returns {Promise<'deferred' | undefined>} 'deferred': a background refresh gave way to the user
  */
-async function refreshNodeData({ forceInvalidate = false } = {}) {
+async function refreshNodeData({ forceInvalidate = false, background = false } = {}) {
     if (!isActive) return;
     if (_refreshInFlight) {
         // Record this request so it can be replayed after the current one settles.
         _refreshQueued = true;
         _refreshQueuedForce = _refreshQueuedForce || forceInvalidate;
+        // The replay stays a background one only if every request it stands for was.
+        _refreshQueuedForeground = _refreshQueuedForeground || !background;
         return;
     }
     _refreshInFlight = true;
@@ -1088,22 +1115,34 @@ async function refreshNodeData({ forceInvalidate = false } = {}) {
         const proxyGroupsResult = await fetchProxyGroups({ preferredGroupName });
 
         if (!proxyGroupsResult) {
-            scheduleNodeRetry();
+            scheduleNodeRetry(background);
             return;
         }
+        // The user opened the picker or came to the card while this read
+        // waited: leave the list they are looking at; the next background
+        // read tries again (the baseline signature stays as painted).
+        // A picker opened on a group this read just found gone (its rows wait,
+        // disabled, for a read to commit) is not a reason to give way: the
+        // rows it would keep can never be picked.
+        const mayPaint = background ? () => consoleBackgroundMayPaint() || consoleStalePickerMayPaint() : undefined;
+        if (mayPaint && !mayPaint()) return giveWayToUser();
 
-        const built = await buildPickerFromProxyGroups(proxyGroupsResult, generation, preferredGroupName, selectionRevision);
+        const built = await buildPickerFromProxyGroups(proxyGroupsResult, generation, preferredGroupName, selectionRevision, mayPaint);
+        if (built === 'deferred') return giveWayToUser();
         if (!built || selectionRevision !== nodeSelectionRevision || generation !== latencyGeneration) {
             // Fetched before a restart or config change: drop it (its history
             // would bring back the old servers' delays) and read again.
             _refreshQueued = true;
             _refreshQueuedForce = true;
+            _refreshQueuedForeground = _refreshQueuedForeground || !background;
             return;
         }
         const { currentNodeName, proxyMap, hostMap } = built;
 
         // Update node card
         renderNodeCard(currentNodeName, proxyMap, hostMap);
+        // Background reads compare against what the card now shows.
+        consoleLiveSignature = consoleNodeSignature(proxyMap, pickerGroupName);
 
         // Consider success only if we got a real node name to display
         success = !!currentNodeName;
@@ -1111,7 +1150,7 @@ async function refreshNodeData({ forceInvalidate = false } = {}) {
         // If proxy-providers are still loading (no nodes yet), retry to
         // populate the picker once they finish downloading.
         if (!success && proxyGroupsResult.hasProxyProviders) {
-            scheduleNodeRetry();
+            scheduleNodeRetry(background);
             return;
         }
     } catch (e) {
@@ -1121,7 +1160,7 @@ async function refreshNodeData({ forceInvalidate = false } = {}) {
     if (success) {
         nodeRetryCount = 0;
     } else {
-        scheduleNodeRetry();
+        scheduleNodeRetry(background);
     }
     } finally {
         _refreshInFlight = false;
@@ -1130,17 +1169,34 @@ async function refreshNodeData({ forceInvalidate = false } = {}) {
         if (_refreshQueued) {
             _refreshQueued = false;
             const force = _refreshQueuedForce;
+            const replayBackground = !_refreshQueuedForeground;
             _refreshQueuedForce = false;
-            refreshNodeData({ forceInvalidate: force }).catch(() => {});
+            _refreshQueuedForeground = false;
+            refreshNodeData({ forceInvalidate: force, background: replayBackground }).catch(() => {});
         }
     }
+}
+
+/**
+ * A background refresh gave way to the user (whoever started it: the idle
+ * callback, a retry or a queued replay): the next background read tries the
+ * card again even if the groups look the same.
+ * @returns {'deferred'}
+ */
+function giveWayToUser() {
+    consoleRecoverShape = '';
+    return 'deferred';
 }
 
 /**
  * Schedule a retry for refreshNodeData with exponential backoff.
  * Resets retry count on deactivate / successful activate.
  */
-function scheduleNodeRetry() {
+/**
+ * @param {boolean} [background] the failed refresh was a background one: so
+ *   is its retry (it gives way to the user who opened the picker meanwhile)
+ */
+function scheduleNodeRetry(background = false) {
     if (!isActive) return;
     if (nodeRetryCount >= NODE_RETRY_DELAYS.length) {
         nodeRetryCount = 0;
@@ -1160,7 +1216,7 @@ function scheduleNodeRetry() {
     const delay = NODE_RETRY_DELAYS[nodeRetryCount++];
     nodeRetryTimer = setTimeout(() => {
         nodeRetryTimer = null;
-        void refreshNodeData();
+        void refreshNodeData({ background });
     }, delay);
 }
 
@@ -1637,6 +1693,7 @@ async function switchNestedAlt(group, name, drawnOuterGroup, drawnGeneration, dr
         return;
     }
     const networkUnchanged = noNetworkChangeSince();
+    pendingNestedSwitches++;
     try {
         const { ok, reason, maybeApplied, unchanged, selectionUnchanged, prepared: profileAtClick = '', seq: switchSeq } = await switchProxyResult(group, name, {
             prepare: profileForSwitch,
@@ -1647,6 +1704,7 @@ async function switchNestedAlt(group, name, drawnOuterGroup, drawnGeneration, dr
         });
         invalidateProxiesCache();
         if (unchanged) {
+            pendingNestedSwitches = Math.max(0, pendingNestedSwitches - 1);
             void refreshNodeData();
             return;
         }
@@ -1669,6 +1727,7 @@ async function switchNestedAlt(group, name, drawnOuterGroup, drawnGeneration, dr
         invalidateProxiesCache();
         notifySwitchFailed(error);
     }
+    pendingNestedSwitches = Math.max(0, pendingNestedSwitches - 1);
     void refreshNodeData();
 }
 
@@ -3024,6 +3083,12 @@ export function activateConsole() {
     if (logList) logList.replaceChildren();
     loadInitialLogs();
     if (!connPollTimer) connPollTimer = setInterval(pollConnections, 2000);
+    // The baseline is what this visit's refresh paints (refreshNodeData).
+    consoleLiveSignature = '';
+    consoleRecoverShape = '';
+    consoleLiveSync.start();
+    // Watch the card from now on, so use that began before a change is seen counts.
+    consoleIdleGate();
     // The node may have changed elsewhere (Proxies, the tray) while Console
     // was away: the unlock row offers nothing until this visit's read paints
     // the node in use again. A refresh still running from the previous
@@ -3039,11 +3104,210 @@ export function activateConsole() {
     });
 }
 
+// ── Live sync: the node card follows the core's background results ──────
+//
+// mihomo re-measures on its own (an Auto / Fallback group may move to
+// another node, health checks rewrite every node's history) and so do the
+// scheduled tests, with no event here: the node card, its latency and the
+// lower-latency list kept the read from when Console was opened. While
+// Console and the window are visible the shared /proxies cache is read
+// again every CONSOLE_LIVE_SYNC_MS; only when what the card shows changed
+// is the card read anew, and not while the user is working with it (the
+// node picker open, the pointer on the card or its list).
+
+const CONSOLE_LIVE_SYNC_MS = 30_000;
+/** What the card shows (set when refreshNodeData paints it), so only a change redraws it. */
+let consoleLiveSignature = '';
+/** The groups as the last refresh without a baseline found them (see syncConsoleLive). */
+let consoleRecoverShape = '';
+/** When the card was last read again for consoleRecoverShape (Date.now()). */
+let consoleRecoverAt = 0;
+/** How long an unchanged group shape waits before the card is read again. */
+const CONSOLE_RECOVER_RETRY_MS = 120_000;
+/** @type {import('./live-sync.js').IdleGate | null} */
+let consoleLiveGate = null;
+/** @type {(() => void) | null} */
+let consoleLiveCancel = null;
+
+/**
+ * What the node card shows of a /proxies read: the group's route to its
+ * node, that node's delay and the delays of the nodes the lower-latency
+ * list picks from. Exported for tests.
+ * @param {Record<string, any> | undefined} proxies
+ * @param {string} group
+ * @returns {string}
+ */
+export function consoleNodeSignature(proxies, group) {
+    if (!proxies || !group || !proxies[group]) return '';
+    const leaf = resolveLeafNode(group, proxies) || '';
+    const altGroup = altsGroup(proxies, group);
+    const members = Array.isArray(proxies[altGroup]?.all) ? proxies[altGroup].all : [];
+    // The node in use: its result with its time, since a newer check that
+    // repeats an older figure still wins over a local reading in latencyToShow.
+    // The other members show their figure alone: a health check that only
+    // stamps a new time on the same figure changes nothing on the card.
+    /** @param {string} name */
+    const figure = (name) => `${lastDelayOf(proxies[name]) ?? ''}`;
+    /** @param {string} name */
+    const result = (name) => {
+        const history = proxies[name]?.history;
+        const at = Array.isArray(history) && history.length > 0 ? history[history.length - 1]?.time ?? '' : '';
+        return `${figure(name)}@${at}`;
+    };
+    // What the picker and Compare show of a member besides its result: that
+    // it is there at all, its kind (a node a provider replaced under the same
+    // name) and, for a nested group, the leaf whose address it shows.
+    /** @param {string} name */
+    const entry = (name) => {
+        const p = proxies[name];
+        if (!p) return '-';
+        return `${p.type ?? ''}>${Array.isArray(p.all) ? resolveLeafNode(name, proxies) || '' : ''}`;
+    };
+    // The group the faster-node buttons switch: another nested selector with
+    // the same members is still another target.
+    // The picker and Compare list the shown group's own members: with a
+    // nested selector (Main -> Manual) a node added to Main changes neither
+    // the leaf nor Manual's members, so they count as well.
+    const own = altGroup !== group && Array.isArray(proxies[group]?.all) ? proxies[group].all : [];
+    // The group's kind and visibility: one that turns into an automatic group
+    // or is hidden can no longer be switched from the card.
+    return [group, proxies[group]?.type ?? '', proxies[group]?.hidden ? 'hidden' : '', proxies[group]?.now ?? '', altGroup, leaf, entry(leaf), result(leaf),
+        ...members.map((/** @type {string} */ name) => `${name}:${entry(name)}=${figure(name)}`),
+        ...own.map((/** @type {string} */ name) => `+${name}:${entry(name)}`)].join('\u0000');
+}
+
+function consoleShown() {
+    if (document.hidden || !isActive) return false;
+    const page = document.querySelector('[data-page="console"]');
+    return !!page && !page.classList.contains('hidden');
+}
+
+/**
+ * The user is working with the node card, or something else is redrawing it.
+ * @param {{ ignoreRefresh?: boolean, ignorePicker?: boolean }} [opts] ignoreRefresh: asked from inside
+ *   a refresh; ignorePicker: the open picker aside
+ */
+function consoleNodeBusy({ ignoreRefresh = false, ignorePicker = false } = {}) {
+    return (!ignorePicker && !$('dz-node-picker')?.classList.contains('dz-hidden'))
+        || pendingOuterSwitches > 0 || pendingNestedSwitches > 0 || (!ignoreRefresh && _refreshInFlight) || nodeRetryTimer !== null
+        || latencyProbes.size > 0 || manualLatencyTests.size > 0
+        // A latency test begun elsewhere (a full test on Proxies) still runs:
+        // its figures are half-way, so the card waits for the last of them.
+        || !!appStore.get('isTestingLatency') || isSpeedTestBusy()
+        // Update Now / a profile switch: the core passes through its startup
+        // selection before the saved one is restored; CONFIG_UPDATED repaints.
+        || !!appStore.get('isNetworkUpdating')
+        // The exit-address details opened from the card (it lives on <body>,
+        // outside the card the idle gate watches): a redraw would close it.
+        || nodeDetailsOpenIn(document.querySelector('.dz-node-wrap'));
+}
+
+/**
+ * A background refresh may still paint the card: Console is on screen, nothing
+ * else works on the card (its own refresh aside) and the pointer is not on it
+ * nor was it used just now.
+ */
+function consoleBackgroundMayPaint() {
+    return consoleShown() && !consoleNodeBusy({ ignoreRefresh: true }) && (consoleIdleGate()?.isQuiet() ?? true);
+}
+
+/**
+ * The open picker shows a group that is no longer the selected one (its rows
+ * are disabled until a read commits): a background refresh may draw it anew
+ * when nothing else is working on the card.
+ */
+function consoleStalePickerMayPaint() {
+    return consoleShown() && !pickerIsCurrent() && !$('dz-node-picker')?.classList.contains('dz-hidden')
+        && !consoleNodeBusy({ ignoreRefresh: true, ignorePicker: true });
+}
+
+/** The idle gate on the node card, made once per card element. */
+function consoleIdleGate() {
+    const wrap = /** @type {HTMLElement | null} */ (document.querySelector('.dz-node-wrap'));
+    if (!wrap) return null;
+    if (consoleLiveGate?.target !== wrap) {
+        consoleLiveGate?.dispose();
+        consoleLiveGate = createIdleGate(wrap, { isBusy: () => consoleNodeBusy() });
+    }
+    return consoleLiveGate;
+}
+
+/** One background read for Console. Exported for tests. */
+export async function syncConsoleLive() {
+    if (!consoleShown()) return;
+    // The subscription card's "updated 5 min ago" ages while Console stays open.
+    if (_subConfig) renderSubscriptionCard();
+    // The opening refresh (or its retries) still runs, or the user is on the card.
+    if (consoleNodeBusy()) return;
+    const group = pickerIsCurrent() ? pickerGroupName : '';
+    const generation = latencyGeneration;
+    const selection = nodeSelectionRevision;
+    const data = await getProxiesCached().then(getProxiesMerged);
+    if (!consoleShown() || generation !== latencyGeneration || selection !== nodeSelectionRevision) return;
+    if (!group || !consoleLiveSignature) {
+        // Nothing painted to compare with: the opening refresh gave up (the
+        // core was down, providers never came), or a background refresh gave
+        // way after choosing another group. Read the card again once the
+        // core's groups look different from the last such try.
+        // A failure outside /proxies (the core's config, the running
+        // profile) leaves the groups as they were: try again after a while.
+        const shape = consoleGroupsShape(data?.proxies);
+        if (!shape) return;
+        if (shape === consoleRecoverShape && Date.now() - consoleRecoverAt < CONSOLE_RECOVER_RETRY_MS) return;
+        consoleRecoverShape = shape;
+        consoleRecoverAt = Date.now();
+        refreshConsoleWhenIdle();
+        return;
+    }
+    const signature = consoleNodeSignature(data?.proxies, group);
+    // No change. The baseline moves only when a refresh paints the card, so a
+    // change that could not be shown (window hidden, picker opened) is tried
+    // again. A group that is gone (no signature) is a change too.
+    if (signature === consoleLiveSignature) return;
+    refreshConsoleWhenIdle();
+}
+
+/**
+ * What changed in the groups (not the delays): each entry's kind, members and choice.
+ * @param {Record<string, any> | undefined} proxies
+ */
+function consoleGroupsShape(proxies) {
+    if (!proxies) return '';
+    return Object.entries(proxies)
+        .map(([name, p]) => `${name}\u0002${p?.type ?? ''}\u0002${p?.now ?? ''}\u0002${Array.isArray(p?.all) ? p.all.join('\u0003') : ''}`)
+        .sort((a, b) => a.localeCompare(b))
+        .join('\u0000');
+}
+
+/** A background refresh of the card once the user is done with it. */
+function refreshConsoleWhenIdle() {
+    const gate = consoleIdleGate();
+    if (!gate) return;
+    consoleLiveCancel?.();
+    consoleLiveCancel = gate.whenIdle(() => {
+        consoleLiveCancel = null;
+        // Hidden before the user was done: nothing was tried, so the next read
+        // (once Console shows again) tries again.
+        if (!consoleShown()) { consoleRecoverShape = ''; return; }
+        void refreshNodeData({ background: true });
+    });
+}
+
+const consoleLiveSync = createLiveSync({
+    intervalMs: CONSOLE_LIVE_SYNC_MS,
+    isActive: consoleShown,
+    run: syncConsoleLive,
+    onError: (e) => consoleLogger.debug('background node read failed', e),
+});
+
 /**
  * Deactivate the console page (called when navigating away).
  */
 export function deactivateConsole() {
     isActive = false;
+    consoleLiveSync.stop();
+    consoleLiveCancel?.();
+    consoleLiveCancel = null;
     nodeIpAsk++;
     pendingNodeIpResume?.();
     pendingNodeIpResume = null;
