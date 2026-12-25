@@ -125,8 +125,14 @@ impl NativeAttachment {
             .map(|(name, content)| (name.clone(), content.as_slice()))
             .collect();
         build
-            .probe_if(active)
-            .map_err(|_error| AttachmentError::Probe)?
+            .probe_native_if(active)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::PermissionDenied {
+                    AttachmentError::Privilege
+                } else {
+                    AttachmentError::Probe
+                }
+            })?
             .check_native(&view, &files, active)
             .map_err(|_error| AttachmentError::Check)
     }

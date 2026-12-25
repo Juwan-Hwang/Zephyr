@@ -44,6 +44,17 @@ struct Permissions {
     capabilities: crate::linux::FileCapabilities,
 }
 
+impl Permissions {
+    fn require_native(self) -> io::Result<()> {
+        check_native_privileges()?;
+        #[cfg(target_os = "linux")]
+        if self.capabilities == crate::linux::FileCapabilities::Tun {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+}
+
 fn permissions(dir: &Path, plan: &zephyr_kernel::dist::InstallPlan) -> io::Result<Permissions> {
     let file = crate::verify_files(dir, plan)?;
     #[cfg(target_os = "linux")]
@@ -107,21 +118,32 @@ impl VerifiedBuild {
         active: &dyn Fn() -> bool,
         prior: Option<ProbeEvidence>,
     ) -> io::Result<ProbedBuild> {
-        self.probe_using(active, prior, |build| {
-            let home = build
-                .dir
-                .parent()
-                .and_then(Path::parent)
-                .ok_or_else(invalid)?;
-            probe(&build.executable(), build.identity(), home, active)
+        self.probe_using(active, prior, |build, _permissions| build.run_probe(active))
+    }
+
+    pub(crate) fn probe_native_if(self, active: &dyn Fn() -> bool) -> io::Result<ProbedBuild> {
+        // Even the version and minimal-config children must run without
+        // privileges when a user requests a native preflight.
+        self.probe_using(active, None, |build, permissions| {
+            permissions.require_native()?;
+            build.run_probe(active)
         })
+    }
+
+    fn run_probe(&self, active: &dyn Fn() -> bool) -> io::Result<BuildFeatures> {
+        let home = self
+            .dir
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(invalid)?;
+        probe(&self.executable(), self.identity(), home, active)
     }
 
     fn probe_using(
         self,
         active: &dyn Fn() -> bool,
         prior: Option<ProbeEvidence>,
-        run_probe: impl FnOnce(&Self) -> io::Result<BuildFeatures>,
+        run_probe: impl FnOnce(&Self, Permissions) -> io::Result<BuildFeatures>,
     ) -> io::Result<ProbedBuild> {
         check_active(active)?;
         let permissions = permissions(&self.dir, &self.plan)?;
@@ -132,7 +154,7 @@ impl VerifiedBuild {
             cached
         } else {
             ProbeEvidence {
-                features: run_probe(&self)?,
+                features: run_probe(&self, permissions)?,
                 permissions,
             }
         };
@@ -317,11 +339,26 @@ mod tests {
     use std::error::Error;
     use zephyr_kernel::{extension::pinned_plan, KernelKind};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_version_probe_cannot_inherit_a_tun_grant() {
+        let elevated = Permissions {
+            capabilities: crate::linux::FileCapabilities::Tun,
+        };
+        let mut children = 0;
+        let result = elevated.require_native().map(|()| children += 1);
+        assert_eq!(
+            result.err().map(|err| err.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(children, 0);
+    }
+
     #[test]
     fn unchanged_build_reuses_only_matching_process_evidence() -> Result<(), Box<dyn Error>> {
         let root = tempfile::tempdir()?;
         let calls = std::cell::Cell::new(0);
-        let run = |build: &VerifiedBuild| {
+        let run = |build: &VerifiedBuild, _permissions: Permissions| {
             calls.set(calls.get() + 1);
             Ok(BuildFeatures {
                 identity: build.identity().clone(),

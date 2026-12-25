@@ -226,18 +226,13 @@ pub fn check_native_privileges() -> io::Result<()> {
 
 impl ProbedBuild {
     fn verify_native_build(&self) -> io::Result<()> {
-        check_native_privileges()?;
         let current = permissions(&self.build.dir, &self.build.plan)?;
         if self.build.identity() != &self.evidence.features.identity
             || current != self.evidence.permissions
         {
             return Err(invalid());
         }
-        #[cfg(target_os = "linux")]
-        if current.capabilities == crate::linux::FileCapabilities::Tun {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        Ok(())
+        current.require_native()
     }
 
     /// The caller must obtain explicit local approval for the inspected bytes
