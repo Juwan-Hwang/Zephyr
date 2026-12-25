@@ -9,6 +9,7 @@ use std::{io, path::Path, sync::Arc};
 use tokio::time::{timeout_at, Instant};
 use zephyr_kernel::{
     control::{Fact, Mode, ProxyEndpoint, ProxyScheme, RuntimeFacts},
+    mihomo::Choices,
     ClashDialect, ClashRequest, Kernel,
 };
 use zephyr_kernel_install::recovery::{BundledLaunch, BundledSource, SealedSnapshot};
@@ -96,19 +97,45 @@ impl Capture {
         }
         Ok(Verified {
             capture: self,
-            launch,
+            launch: Arc::new(launch),
         })
     }
 }
 
 pub struct Verified {
     capture: Capture,
-    launch: BundledLaunch,
+    launch: Arc<BundledLaunch>,
 }
 
 impl Verified {
-    /// This path is restricted to ordinary non-TUN launches. A caller must
-    /// additionally verify choices, host intent and ownership at admission.
+    async fn choices(&self, deadline: Instant) -> Option<Choices> {
+        let saved = &self.capture;
+        let current = || saved.network == super::network::revision();
+        let read = |request: ClashRequest| async move {
+            ready::read_primary(
+                &saved.peer,
+                saved.port,
+                &saved.secret,
+                &request,
+                crate::core_manager::core::MAX_RESPONSE_SIZE,
+                deadline,
+                current,
+            )
+            .await
+        };
+        let proxies = read(ClashRequest::proxies()).await?;
+        let providers = read(ClashRequest::proxy_providers()).await?;
+        let text = Arc::clone(&saved.text);
+        let choices = tokio::task::spawn_blocking(move || {
+            Choices::read(text.delivered(), &proxies, &providers)
+        })
+        .await
+        .ok()??;
+        (current() && saved.peer.current()).then_some(choices)
+    }
+
+    /// This path is restricted to ordinary non-TUN launches. The host must
+    /// recheck the observations, intent and ownership at admission.
     pub async fn observe(&self, mode: Mode, deadline: Instant) -> Option<Observation<'_>> {
         let capture = &self.capture;
         let peer = &capture.peer;
@@ -156,12 +183,14 @@ impl Verified {
                 }
             }
             facts.endpoint = Fact::Observed(Some(capture.proxy));
+            let choices = self.choices(deadline).await?;
             (peer.current()
                 && capture.network == super::network::revision()
                 && Instant::now() < deadline)
                 .then_some(Observation {
                     verified: self,
                     facts,
+                    choices,
                 })
         })
         .await
@@ -191,10 +220,23 @@ impl Verified {
 
 pub struct Observation<'a> {
     verified: &'a Verified,
-    pub facts: RuntimeFacts,
+    facts: RuntimeFacts,
+    choices: Choices,
 }
 
 impl Observation<'_> {
+    /// Re-sample under mode ownership before irreversible handoff. A
+    /// successful authorization at an earlier preview is insufficient.
+    pub async fn reconfirm(&self, deadline: Instant) -> bool {
+        let Fact::Kernel(mode) = self.facts.mode else {
+            return false;
+        };
+        self.verified
+            .observe(mode, deadline)
+            .await
+            .is_some_and(|fresh| fresh.facts == self.facts && fresh.choices == self.choices)
+    }
+
     /// Caller supplies the independently captured profile and conditional
     /// host settings. Never read the mutable run file as the accepted base.
     pub fn seal(
@@ -206,12 +248,14 @@ impl Observation<'_> {
     ) -> io::Result<SealedSnapshot> {
         let launch = &self.verified.launch;
         let saved = &self.verified.capture;
-        if !saved.matches(launch) {
+        if context.is_empty() || !saved.matches(launch) {
             return Err(stale());
         }
+        let bound =
+            serde_json::to_vec(&(context, self.facts, &self.choices)).map_err(|_error| stale())?;
         BundledSource {
             profile: &saved.profile,
-            context,
+            context: &bound,
             original,
             base: saved.text.base(),
             effective: saved.text.effective(),
@@ -227,6 +271,28 @@ mod tests {
     use crate::kernel::supervisor::{ProcessOwner, Supervisor};
     use std::{fs, net::TcpListener, path::PathBuf, process::Stdio, time::Duration};
     use zephyr_kernel::Platform;
+
+    async fn select(verified: &Verified, member: &str, until: Instant) -> io::Result<()> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let capture = &verified.capture;
+        let mut stream = capture
+            .peer
+            .connect(capture.port, until)
+            .await
+            .ok_or_else(stale)?;
+        let request = ClashRequest::select("Route", member);
+        let body = request.body.as_ref().ok_or_else(stale)?.to_string();
+        let message = format!("PUT {} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", request.path_and_query(), capture.secret, body.len());
+        timeout_at(until, async {
+            stream.write_all(message.as_bytes()).await?;
+            let mut line = [0; 12];
+            stream.read_exact(&mut line).await?;
+            assert_eq!(&line, b"HTTP/1.1 204");
+            Ok(())
+        })
+        .await
+        .map_err(|_elapsed| io::ErrorKind::TimedOut)?
+    }
 
     #[tokio::test]
     #[ignore = "requires ZEPHYR_RELEASE_DIR with the official unpacked baseline"]
@@ -244,7 +310,7 @@ mod tests {
         let port = api.local_addr()?.port();
         let proxy = ProxyEndpoint::http(mixed.local_addr()?.port());
         let config = format!(
-            "external-controller: 127.0.0.1:{port}\nsecret: fixture\nmixed-port: {}\nallow-lan: false\nmode: rule\nrules: ['MATCH,REJECT']\n",
+            "external-controller: 127.0.0.1:{port}\nsecret: fixture\nmixed-port: {}\nallow-lan: false\nmode: rule\nproxy-providers: {{P: {{type: inline, payload: [{{name: Local, type: http, server: 127.0.0.1, port: 1}}]}}}}\nproxy-groups: [{{name: Route, type: select, use: [P], proxies: [REJECT]}}]\nrules: ['MATCH,Route']\n",
             proxy.port
         );
         fs::write(&launch.paths().rendered, &config)?;
@@ -286,6 +352,17 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
         };
         assert_eq!(observation.facts.endpoint, Fact::Observed(Some(proxy)));
+        assert_eq!(observation.choices.selected("Route"), Some("REJECT"));
+        assert!(observation.reconfirm(until).await);
+        select(&verified, "Local", until).await?;
+        assert!(!observation.reconfirm(until).await);
+        let changed = verified
+            .observe(Mode::Rule, until)
+            .await
+            .ok_or_else(stale)?;
+        assert_eq!(changed.choices.selected("Route"), Some("Local"));
+        select(&verified, "REJECT", until).await?;
+        assert!(observation.reconfirm(until).await);
         assert!(verified.observe(Mode::Direct, until).await.is_none());
         fs::write(&launch.paths().rendered, "mode: direct")?;
         let seal = || observation.seal(config.as_bytes(), b"intent", &[2; 32], [3; 16]);
