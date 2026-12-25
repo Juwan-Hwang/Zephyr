@@ -720,6 +720,48 @@ mod tests {
     }
 
     #[test]
+    fn last_registration_wins_for_same_root_without_losing_descendants() -> Result<(), RuleIssue> {
+        let base = SOURCE.replace("'RULE-SET,server,REJECT', ", "");
+        let root = "'FoO.invalid': '127.0.0.1:1253'";
+        let suffix = "'+.FOO.invalid': '127.0.0.1:1353'";
+        let child = "'.Foo.invalid': '127.0.0.1:1453'";
+        for (order, matcher, value) in [
+            ([root, suffix], "domain_suffix", "foo.invalid"),
+            ([suffix, root], "domain", "foo.invalid"),
+            ([root, child], "domain_suffix", ".foo.invalid"),
+            ([child, root], "domain", "foo.invalid"),
+        ] {
+            let text = format!("{base}dns:\n  enable: true\n  nameserver: ['127.0.0.1:1153']\n  nameserver-policy: {{{}}}\n", order.join(", "));
+            let mut candidate = managed_source(&text)?
+                .collect_rules([1; 32])?
+                .bind(BTreeMap::new())?;
+            assert!(candidate.audit_dns().is_ok());
+            let rules = candidate
+                .managed
+                .0
+                .output
+                .pointer_mut("/dns/rules")
+                .and_then(Value::as_array_mut)
+                .ok_or(RuleIssue::Missing)?;
+            assert_eq!(rules.len(), 2);
+            assert_eq!(
+                rules.first(),
+                Some(&json!({(matcher):[value],"server":"dns-2"}))
+            );
+            assert_eq!(
+                rules.last().and_then(|r| r.get("server")),
+                Some(&json!("dns-1"))
+            );
+            rules.reverse();
+            assert_eq!(
+                candidate.audit_dns(),
+                Err(crate::ImpactCode::ProtectionLost)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn specific_domains_win_within_but_never_across_provider_boundaries() -> Result<(), RuleIssue> {
         let base = SOURCE.replace("'RULE-SET,server,REJECT', ","").replace("type: http, behavior: domain, format: sing-box-json, url: 'https://lists.invalid/rules?secret=1'", "type: inline, behavior: domain, payload: ['foo.test.invalid']");
         let broad = "'+.invalid': '127.0.0.1:1253'";

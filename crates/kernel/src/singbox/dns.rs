@@ -258,7 +258,14 @@ fn matchers(patterns: &[&str], target: &str) -> Result<Json, ImpactCode> {
         if value.is_empty() {
             return Err(LOST);
         }
-        fields.entry(key).or_default().push(value);
+        // The source trie folds ordinary domain labels, including literal
+        // labels of a wildcard. Provider tags remain case sensitive.
+        let normalized = if key == "rule_set" {
+            value
+        } else {
+            value.to_ascii_lowercase()
+        };
+        fields.entry(key).or_default().push(normalized);
     }
     let mut rule = json!(fields);
     rule.as_object_mut()
@@ -285,7 +292,7 @@ pub(super) fn policy_members(pattern: &str) -> Result<Vec<String>, ImpactCode> {
         let member = match prefix {
             "geosite" => format!("geosite:{}", term.to_ascii_lowercase()),
             "rule-set" => format!("rule-set:{term}"),
-            _ => term.to_owned(),
+            _ => term.to_ascii_lowercase(),
         };
         if !seen.insert(member.clone()) {
             return Err(LOST);
@@ -319,6 +326,13 @@ fn synthesis(dns: &Yaml) -> Result<Option<Json>, ImpactCode> {
     ))
 }
 
+fn policy_root(rule: &Json) -> Option<&str> {
+    rule.pointer("/domain/0")
+        .or_else(|| rule.pointer("/domain_suffix/0"))?
+        .as_str()
+        .map(|name| name.trim_start_matches('.'))
+}
+
 // A contiguous group of ordinary domains is a longest-match lookup in
 // Mihomo. A provider starts a new group and must never be crossed by a sort.
 fn order_domains(rules: &mut [Json]) -> Result<(), ImpactCode> {
@@ -326,30 +340,25 @@ fn order_domains(rules: &mut [Json]) -> Result<(), ImpactCode> {
         if group.len() <= 1 {
             continue;
         }
-        let mut seen = BTreeSet::new();
-        for rule in group.iter() {
-            let exact = rule.get("domain").is_some();
-            let value = rule
-                .pointer("/domain/0")
-                .or_else(|| rule.pointer("/domain_suffix/0"))
-                .and_then(Json::as_str)
-                .ok_or(LOST)?;
-            // Wildcard overlaps and competing definitions for one trie key
-            // need more information than first-match priority can convey.
-            if value.contains('*')
-                || !seen.insert((exact, value.trim_start_matches('.').to_ascii_lowercase()))
-            {
+        // A later registration replaces the same trie key. In particular
+        // +.example registers both the root and its descendants. Trying the
+        // last entry first handles either overwrite order, and .example
+        // still matches only subdomains. Keep unrelated siblings stable.
+        let mut first = BTreeMap::new();
+        for (index, rule) in group.iter().enumerate() {
+            let name = policy_root(rule).ok_or(LOST)?;
+            if name.is_empty() || name.contains('*') {
                 return Err(LOST);
             }
+            first.entry(name.to_owned()).or_insert(index);
         }
+        group.reverse();
         group.sort_by_cached_key(|rule| {
-            let exact = rule.get("domain").is_some();
-            let name = rule
-                .pointer("/domain/0")
-                .or_else(|| rule.pointer("/domain_suffix/0"))
-                .and_then(Json::as_str)
-                .unwrap_or_default();
-            std::cmp::Reverse((name.trim_start_matches('.').split('.').count(), exact))
+            let name = policy_root(rule).unwrap_or_default();
+            (
+                std::cmp::Reverse(name.split('.').count()),
+                first.get(name).copied(),
+            )
         });
     }
     Ok(())
@@ -717,6 +726,31 @@ impl BoundRules {
         }
         if split_policy(source) {
             check_split_routes(output)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_address_filters_fold_only_domain_labels() -> Result<(), ImpactCode> {
+        for mode in ["whitelist", "blacklist"] {
+            let dns: Yaml = serde_yaml::from_str(&format!(
+                "fake-ip-filter-mode: {mode}\nfake-ip-filter: ['FoO.invalid', '+.BaR.test', '*.UP.invalid', 'rule-set:ServerA']"
+            )).map_err(|_e| LOST)?;
+            let rule = synthesis(&dns)?.ok_or(LOST)?;
+            let filter = rule.pointer("/rules/1").ok_or(LOST)?;
+            assert_eq!(filter.get("domain"), Some(&json!(["foo.invalid"])));
+            assert_eq!(filter.get("domain_suffix"), Some(&json!(["bar.test"])));
+            assert_eq!(
+                filter.get("domain_regex"),
+                Some(&json!([r"^[^.]+\.up\.invalid$"]))
+            );
+            assert_eq!(filter.get("rule_set"), Some(&json!(["ServerA"])));
+            assert_eq!(filter.get("invert").is_some(), mode == "blacklist");
         }
         Ok(())
     }
