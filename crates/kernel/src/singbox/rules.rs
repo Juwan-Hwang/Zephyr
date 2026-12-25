@@ -731,7 +731,7 @@ mod tests {
             ([root, child], "domain_suffix", ".foo.invalid"),
             ([child, root], "domain", "foo.invalid"),
         ] {
-            let text = format!("{base}dns:\n  enable: true\n  nameserver: ['127.0.0.1:1153']\n  nameserver-policy: {{{}}}\n", order.join(", "));
+            let text = format!("{base}dns:\n  enable: true\n  ipv6: true\n  nameserver: ['127.0.0.1:1153']\n  nameserver-policy: {{{}}}\n", order.join(", "));
             let mut candidate = managed_source(&text)?
                 .collect_rules([1; 32])?
                 .bind(BTreeMap::new())?;
@@ -769,7 +769,7 @@ mod tests {
         let exact = "'foo.test.invalid': '127.0.0.1:1453'";
         let set = "'rule-set:server': '127.0.0.1:1553'";
         let text = |items: &[&str]| {
-            format!("{base}dns:\n  enable: true\n  nameserver: ['127.0.0.1:1153']\n  nameserver-policy: {{{}}}\n",items.join(", "))
+            format!("{base}dns:\n  enable: true\n  ipv6: true\n  nameserver: ['127.0.0.1:1153']\n  nameserver-policy: {{{}}}\n",items.join(", "))
         };
         for (order, expected) in [
             (
@@ -817,7 +817,7 @@ mod tests {
     #[test]
     fn dns_policy_list_keeps_every_reference_and_its_resolver() -> Result<(), RuleIssue> {
         let base = SOURCE.replace("RULE-SET,server,REJECT", "IP-CIDR,127.0.0.0/8,REJECT");
-        let source = format!("{base}dns:\n  enable: true\n  nameserver: ['127.0.0.1:15353']\n  nameserver-policy: {{'rule-set:server,unused': '127.0.0.1:15354'}}\n");
+        let source = format!("{base}dns:\n  enable: true\n  ipv6: true\n  nameserver: ['127.0.0.1:15353']\n  nameserver-policy: {{'rule-set:server,unused': '127.0.0.1:15354'}}\n");
         let pending = managed_source(&source)?.collect_rules([1; 32])?;
         assert_eq!(pending.requests().len(), 2);
         let files = pending

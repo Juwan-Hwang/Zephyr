@@ -105,7 +105,9 @@ pub(super) fn mode_section(output: &Value) -> Result<std::ops::Range<usize>, Imp
         .enumerate()
         .filter(|(_, item)| item.get("clash_mode").is_some());
     let (start, first) = modes.next().ok_or(lost)?;
-    let (at, direct) = if first == &json!({"clash_mode":"direct","action":"resolve"}) {
+    let (at, direct) = if first == &json!({"clash_mode":"direct","action":"resolve"})
+        || first == &json!({"clash_mode":"direct","action":"resolve","strategy":"ipv4_only"})
+    {
         modes.next().filter(|(i, _)| *i == start + 1).ok_or(lost)?
     } else {
         (start, first)

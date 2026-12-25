@@ -247,7 +247,7 @@ impl BoundRules {
         else {
             return;
         };
-        let resolve = json!({"action":"resolve"});
+        let resolve = super::dns::resolve(&self.managed.0.source);
         if let Some(offset) = rules.iter().skip(target).position(|v| v == &resolve) {
             rules.remove(target + offset);
         }
@@ -350,7 +350,7 @@ impl BoundRules {
                 cursor.finish(batch.take(), index)?;
             }
             if needs_dns {
-                if cursor.rules.get(cursor.index) != Some(&json!({"action":"resolve"})) {
+                if cursor.rules.get(cursor.index) != Some(&super::dns::resolve(source)) {
                     if item.provider
                         && cursor
                             .rules
@@ -373,7 +373,7 @@ impl BoundRules {
         }
         cursor.finish(batch, rules.len())?;
         if super::dns::split_policy(source) && last_target == "DIRECT" && !resolved {
-            if cursor.rules.get(cursor.index) != Some(&json!({"action":"resolve"})) {
+            if cursor.rules.get(cursor.index) != Some(&super::dns::resolve(source)) {
                 return Err(RouteIssue {
                     source: rules.len(),
                     code: ImpactCode::ProtectionLost,

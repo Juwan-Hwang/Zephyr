@@ -128,6 +128,7 @@ struct Servers<'a> {
     targets: BTreeSet<&'a str>,
     expected: Vec<Json>,
     bootstrap: Option<String>,
+    source: &'a Yaml,
 }
 
 impl<'a> Servers<'a> {
@@ -168,7 +169,7 @@ impl<'a> Servers<'a> {
                 if host.parse::<IpAddr>().is_err() {
                     fields.insert(
                         "domain_resolver".to_owned(),
-                        json!(self.bootstrap.as_ref().ok_or(LOST)?),
+                        dial(self.source, self.bootstrap.as_ref().ok_or(LOST)?),
                     );
                 }
                 item
@@ -461,17 +462,115 @@ fn resolver_tag(node: &Json) -> Option<&str> {
     value.as_str().or_else(|| value.get("server")?.as_str())
 }
 
+// Incoming DNS questions and internal hostname lookups have independent
+// defaults in Mihomo. A global dns.strategy would also alter the other path.
+fn inbound_guards(source: &Yaml, dns: &Yaml) -> Result<Vec<Json>, ImpactCode> {
+    if dns
+        .get("ipv6")
+        .map_or(Ok(false), |v| v.as_bool().ok_or(LOST))?
+    {
+        return Ok(Vec::new());
+    }
+    let mut guards = Vec::new();
+    if listener(source)?.is_some() {
+        guards.push(json!({"inbound":["dns-in"],"query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"}));
+    }
+    if source
+        .get("tun")
+        .and_then(|t| t.get("enable"))
+        .and_then(Yaml::as_bool)
+        == Some(true)
+    {
+        guards.push(json!({"inbound":["tun-in"],"port":[53],"query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"}));
+    }
+    guards.push(
+        json!({"protocol":["dns"],"query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"}),
+    );
+    Ok(guards)
+}
+
+fn v4_only(source: &Yaml) -> bool {
+    source.get("ipv6").and_then(Yaml::as_bool) == Some(false)
+}
+
+pub(super) fn resolve(source: &Yaml) -> Json {
+    if v4_only(source) {
+        json!({"action":"resolve","strategy":"ipv4_only"})
+    } else {
+        json!({"action":"resolve"})
+    }
+}
+
+fn direct_resolve(source: &Yaml) -> Json {
+    if v4_only(source) {
+        json!({"clash_mode":"direct","action":"resolve","strategy":"ipv4_only"})
+    } else {
+        json!({"clash_mode":"direct","action":"resolve"})
+    }
+}
+
+fn dial(source: &Yaml, server: &str) -> Json {
+    if v4_only(source) {
+        json!({"server":server,"strategy":"ipv4_only"})
+    } else {
+        json!(server)
+    }
+}
+
+fn restrict_dials(source: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {
+    if !v4_only(source) {
+        return Ok(());
+    }
+    let plain = json!({"action":"resolve"});
+    for rule in output
+        .pointer_mut("/route/rules")
+        .and_then(Json::as_array_mut)
+        .ok_or(LOST)?
+    {
+        if rule == &plain {
+            *rule = resolve(source);
+        }
+    }
+    for server in output
+        .pointer_mut("/dns/servers")
+        .and_then(Json::as_array_mut)
+        .ok_or(LOST)?
+    {
+        if let Some(resolver) = server.get_mut("domain_resolver") {
+            *resolver = dial(source, resolver.as_str().ok_or(LOST)?);
+        }
+    }
+    Ok(())
+}
+
 // A default dial resolver bypasses the DNS rules. The converter puts its
 // bootstrap or node-only resolver there. Restrict it to proxy hostnames and
 // let the DNS router resolve split-policy destinations before direct dialing.
 pub(super) fn scope_resolvers(source: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {
+    restrict_dials(source, output)?;
     let Some(dns) = source
         .get("dns")
         .filter(|v| v.get("enable").and_then(Yaml::as_bool) == Some(true))
     else {
+        let default = output
+            .pointer_mut("/route/default_domain_resolver")
+            .ok_or(LOST)?;
+        *default = dial(source, default.as_str().ok_or(LOST)?);
         return Ok(());
     };
     prioritize(dns, output)?;
+    let guards = inbound_guards(source, dns)?;
+    if !guards.is_empty() {
+        output
+            .get_mut("dns")
+            .and_then(Json::as_object_mut)
+            .ok_or(LOST)?
+            .entry("rules")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or(LOST)?
+            .splice(0..0, guards);
+    }
     let main = output
         .pointer("/dns/final")
         .and_then(Json::as_str)
@@ -481,7 +580,7 @@ pub(super) fn scope_resolvers(source: &Yaml, output: &mut Json) -> Result<(), Im
         .pointer_mut("/route/default_domain_resolver")
         .ok_or(LOST)?;
     let proxy = default.as_str().ok_or(LOST)?.to_owned();
-    *default = json!(main);
+    *default = dial(source, &main);
     let dedicated = !strings(dns.get("proxy-server-nameserver"))?.is_empty();
     let native: BTreeSet<_> = source
         .get("proxies")
@@ -513,7 +612,7 @@ pub(super) fn scope_resolvers(source: &Yaml, output: &mut Json) -> Result<(), Im
             } else if dedicated {
                 node.as_object_mut()
                     .ok_or(LOST)?
-                    .insert("domain_resolver".to_owned(), json!(tag));
+                    .insert("domain_resolver".to_owned(), dial(source, tag));
             }
         }
     }
@@ -534,11 +633,8 @@ pub(super) fn scope_resolvers(source: &Yaml, output: &mut Json) -> Result<(), Im
         if unsafe_global {
             rules.splice(modes.start + 1..modes.end, [super::fallback::rule_guard()]);
         }
-        rules.insert(
-            modes.start,
-            json!({"clash_mode":"direct","action":"resolve"}),
-        );
-        let resolve = json!({"action":"resolve"});
+        rules.insert(modes.start, direct_resolve(source));
+        let resolve = resolve(source);
         if terminal && !rules.contains(&resolve) {
             rules.push(resolve);
         }
@@ -582,13 +678,13 @@ fn direct_paths(output: &Json) -> Result<BTreeSet<&str>, ImpactCode> {
 // Until a mixed selector can be tied to an authenticated live choice,
 // resolving it eagerly could disclose a proxied destination. Require an
 // earlier unconditional resolution or refuse this mode/path.
-fn check_split_routes(output: &Json) -> Result<(), ImpactCode> {
+fn check_split_routes(source: &Yaml, output: &Json) -> Result<(), ImpactCode> {
     let rules = output
         .pointer("/route/rules")
         .and_then(Json::as_array)
         .ok_or(LOST)?;
     let start = super::fallback::mode_section(output)?.start;
-    if rules.get(start) != Some(&json!({"clash_mode":"direct","action":"resolve"})) {
+    if rules.get(start) != Some(&direct_resolve(source)) {
         return Err(LOST);
     }
     let reachable = direct_paths(output)?;
@@ -599,7 +695,7 @@ fn check_split_routes(output: &Json) -> Result<(), ImpactCode> {
     // Rule must be safe even if the controller starts in Direct. Direct
     // already has a mandatory resolution before its dispatch. Global can
     // only be advertised when no selection can reach a direct outbound.
-    let resolve = json!({"action":"resolve"});
+    let resolve = resolve(source);
     for rule in rules {
         if rule.get("clash_mode").is_some() {
             continue;
@@ -641,9 +737,24 @@ impl BoundRules {
                 return Err(LOST);
             }
         }
+        if source.get("ipv6").is_some_and(|v| !v.is_bool()) {
+            return Err(LOST);
+        }
+        if v4_only(source) {
+            for item in ["outbounds", "endpoints"]
+                .into_iter()
+                .filter_map(|k| output.get(k)?.as_array())
+                .flatten()
+            {
+                if let Some(entry) = item.get("domain_resolver") {
+                    if entry != &dial(source, resolver_tag(item).ok_or(LOST)?) {
+                        return Err(LOST);
+                    }
+                }
+            }
+        }
         let resolver = output
             .pointer("/route/default_domain_resolver")
-            .and_then(Json::as_str)
             .ok_or(LOST)?;
         let Some(dns) = source
             .get("dns")
@@ -653,7 +764,8 @@ impl BoundRules {
             if local_match(source) {
                 servers.push(local_server());
             }
-            if resolver != "dns-local" || actual != &json!({"servers":servers,"final":"dns-local"})
+            if resolver != &dial(source, "dns-local")
+                || actual != &json!({"servers":servers,"final":"dns-local"})
             {
                 return Err(LOST);
             }
@@ -678,6 +790,7 @@ impl BoundRules {
             targets,
             expected: Vec::new(),
             bootstrap: None,
+            source,
         };
         if let Some(url) = single_resolver(dns.get("default-nameserver"))? {
             servers.bootstrap = Some(servers.server(url)?);
@@ -687,7 +800,8 @@ impl BoundRules {
             Some(url) => Some(servers.server(url)?),
             None => None,
         };
-        let rules = policies(&mut servers, dns)?;
+        let mut rules = inbound_guards(source, dns)?;
+        rules.extend(policies(&mut servers, dns)?);
         if local_match(source) {
             servers.expected.push(local_server());
         }
@@ -696,13 +810,7 @@ impl BoundRules {
         if !rules.is_empty() {
             fields.insert("rules".to_owned(), json!(rules));
         }
-        if !dns
-            .get("ipv6")
-            .map_or(Ok(false), |v| v.as_bool().ok_or(LOST))?
-        {
-            fields.insert("strategy".to_owned(), json!("ipv4_only"));
-        }
-        if actual != &expected || resolver != main {
+        if actual != &expected || resolver != &dial(source, &main) {
             return Err(LOST);
         }
         for node in ["outbounds", "endpoints"]
@@ -717,7 +825,7 @@ impl BoundRules {
             }
             if domain_node(node) && node.get("detour").is_none() {
                 let expected_tag = proxy.as_deref().unwrap_or(&main);
-                if resolver_tag(node).unwrap_or(resolver) != expected_tag
+                if resolver_tag(node).unwrap_or(&main) != expected_tag
                     || (proxy.is_none() && split_policy(source))
                 {
                     return Err(LOST);
@@ -725,7 +833,7 @@ impl BoundRules {
             }
         }
         if split_policy(source) {
-            check_split_routes(output)?;
+            check_split_routes(source, output)?;
         }
         Ok(())
     }
