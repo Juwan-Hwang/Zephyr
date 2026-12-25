@@ -19,10 +19,10 @@
  */
 
 import {
-    testProxy, getProxyRecord, getLatencyTestUrl, abortLatencyTests, speedTestPort, speedTestGeneration, speedTestReadyGeneration, selectSpeedTestNode, speedTestDownload, speedTestCancel, listen,
+    testProxy, getProxyRecord, getLatencyTestUrl, abortLatencyTests, speedTestPort, speedTestGeneration, speedTestReadyGeneration, selectSpeedTestNode, speedTestDownload, speedTestCancel, listen, expireProviderSnapshot,
 } from '../api.js';
 import { isRealOutboundNode } from './proxy-groups.js';
-import { getSettingsCached } from './cache.js';
+import { getSettingsCached, invalidateProxiesCache } from './cache.js';
 import { saveSettingsChecked } from './settings-helpers.js';
 import { proxyLogger } from '../utils/logger.js';
 import { Bus, Events } from './events.js';
@@ -122,7 +122,8 @@ export function reconcileSpeedResults(proxies) {
     let changed = false;
     for (const [name, entry] of results) {
         if (!Object.prototype.hasOwnProperty.call(proxies, name)) continue;
-        if (entry.state !== 'done' && !(entry.state === 'testing' && entry.nodeId)) continue;
+        // A failed download names the server it failed on when it got that far.
+        if (entry.state !== 'done' && !((entry.state === 'testing' || entry.state === 'failed') && entry.nodeId)) continue;
         if (entry.nodeId && entry.nodeId === speedNodeId(proxies[name])) continue;
         results.delete(name);
         run?.prev.delete(name);
@@ -130,7 +131,7 @@ export function reconcileSpeedResults(proxies) {
         if (entry.state === 'testing') void stopSpeedTest();
     }
     for (const [name, entry] of run?.prev ?? []) {
-        if (entry.state === 'done' && Object.prototype.hasOwnProperty.call(proxies, name)
+        if ((entry.state === 'done' || (entry.state === 'failed' && entry.nodeId)) && Object.prototype.hasOwnProperty.call(proxies, name)
             && (!entry.nodeId || entry.nodeId !== speedNodeId(proxies[name]))) run?.prev.delete(name);
     }
     if (changed) emit();
@@ -540,7 +541,7 @@ async function downloadEach(me, nodes, url, maxSecs, maxBytes, generation) {
                     me.wake();
                     return null;
                 }
-                return r.bytes > 0 ? { state: 'done', mbps: toMbps(r.peakBps), bps: r.peakBps, nodeId: entry.nodeId } : { state: 'failed' };
+                return r.bytes > 0 ? { state: 'done', mbps: toMbps(r.peakBps), bps: r.peakBps, nodeId: entry.nodeId } : { state: 'failed', nodeId: entry.nodeId };
             });
         } catch (err) {
             if (run !== me || me.cancelled) return;
@@ -551,7 +552,7 @@ async function downloadEach(me, nodes, url, maxSecs, maxBytes, generation) {
                 return;
             }
             proxyLogger.warn(`[speed-test] ${n} failed`, err);
-            out = { state: 'failed' };
+            out = { state: 'failed', nodeId: entry.nodeId };
         }
         // The run already ended (Stop did not wait for this step): it tidied up.
         if (run !== me || me.cancelled) return;
@@ -584,6 +585,11 @@ async function downloadEach(me, nodes, url, maxSecs, maxBytes, generation) {
             return;
         }
         results.set(n, out);
+        // A read cached before this result may still name the adapter it
+        // replaced: the next read is fresh, so it does not drop the result.
+        // A provider request begun before it is not joined either.
+        invalidateProxiesCache();
+        expireProviderSnapshot();
         me.activeNode = null;
         me.done++;
         emit(n);
