@@ -248,8 +248,42 @@ async fn fake_address(listen: u16, label: u8) -> Result<[u8; 4], Box<dyn std::er
         };
     assert!(size >= answer + 14);
     assert_eq!(&packet[answer..answer + 4], &[0, 1, 0, 1]);
-    assert_eq!(&packet[answer + 8..answer + 12], &[0, 4, 198, 18]);
+    assert_eq!(&packet[answer + 8..answer + 11], &[0, 4, 198]);
     Ok(packet[answer + 10..answer + 14].try_into()?)
+}
+
+// Both paths can return 502. Only the independent receiver distinguishes
+// rejection from a request sent to the wrong domain after a pool rollback.
+async fn verify_old_address(
+    mixed: u16,
+    receiver: &tokio::net::TcpListener,
+    address: [u8; 4],
+    forwarded: bool,
+) -> TestResult {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let target = std::net::Ipv4Addr::from(address);
+    let mut client = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, mixed)).await?;
+    client
+        .write_all(
+            format!("CONNECT {target}:8080 HTTP/1.1\r\nHost: {target}:8080\r\n\r\n").as_bytes(),
+        )
+        .await?;
+    if forwarded {
+        let (mut upstream, _) = timeout(Duration::from_secs(4), receiver.accept()).await??;
+        let mut request = [0; 22];
+        timeout(Duration::from_secs(4), upstream.read_exact(&mut request)).await??;
+        assert_eq!(&request, b"CONNECT b.invalid:8080");
+        upstream
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+    }
+    let mut status = [0; 12];
+    timeout(Duration::from_secs(5), client.read_exact(&mut status)).await??;
+    assert_eq!(&status, b"HTTP/1.1 502");
+    assert!(timeout(Duration::from_millis(150), receiver.accept())
+        .await
+        .is_err());
+    Ok(())
 }
 
 #[tokio::test]
@@ -268,6 +302,8 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     let dns = TcpListener::bind("127.0.0.1:0")?;
     let listener = UdpSocket::bind(dns.local_addr()?).await?;
     let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+    let receiver = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let outbound = receiver.local_addr()?.port();
     let listen = dns.local_addr()?.port();
     let port = controller.local_addr()?.port();
     let mixed = proxy.local_addr()?.port();
@@ -281,7 +317,8 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
             controller_port: port,
             secret: &secret,
         };
-        let text = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: '{secret}'\nrules: ['MATCH,DIRECT']\nprofile: {{store-fake-ip: {persist}}}\ndns: {{enable: true, enhanced-mode: fake-ip, listen: '127.0.0.1:{listen}', nameserver: ['{}']}}\n", upstream.local_addr()?);
+        let pool = if generation == 6 { 19 } else { 18 };
+        let text = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: '{secret}'\nproxies: [{{name: E, type: http, server: 127.0.0.1, port: {outbound}}}]\nrules: ['DOMAIN,a.invalid,REJECT','DOMAIN,b.invalid,E','MATCH,REJECT']\nprofile: {{store-fake-ip: {persist}}}\ndns: {{enable: true, enhanced-mode: fake-ip, fake-ip-range: '198.{pool}.0.1/16', listen: '127.0.0.1:{listen}', nameserver: ['{}']}}\n", upstream.local_addr()?);
         Ok(Arc::new(
             managed::prepare(
                 &text,
@@ -321,6 +358,9 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     let a = fake_address(listen, b'a').await?;
     let b = fake_address(listen, b'b').await?;
     assert_ne!(a, b);
+    assert_eq!(&a[..2], &[198, 18]);
+    verify_old_address(mixed, &receiver, a, false).await?;
+    verify_old_address(mixed, &receiver, b, true).await?;
     let second = make("primary", true, 2)?;
     let mut restart = check(&second)?;
     assert_ne!(restart.path(), original);
@@ -337,11 +377,24 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     let other = make("other", true, 3)?;
     let rollback = make("primary", true, 4)?;
     let transient = make("primary", false, 5)?;
+    let different_pool = make("primary", true, 6)?;
+    let original_pool = make("primary", true, 7)?;
+    let mut y_first = a;
+    let mut y_second = b;
+    y_first[1] = 19;
+    y_second[1] = 19;
     for (id, receipt, config, expected) in [
         (2, restart, second, [b, a]),
         (3, check(&other)?, other, [a, b]),
         (4, check(&rollback)?, rollback, [b, a]),
         (5, check(&transient)?, transient, [a, b]),
+        (
+            6,
+            check(&different_pool)?,
+            different_pool,
+            [y_first, y_second],
+        ),
+        (7, check(&original_pool)?, original_pool, [b, a]),
     ] {
         let owner = ProcessOwner::primary(id);
         let child = supervisor.start_checked(receipt, owner)?;
@@ -357,6 +410,10 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
             expected,
             "generation {id}"
         );
+        if id == 7 {
+            verify_old_address(mixed, &receiver, a, false).await?;
+            verify_old_address(mixed, &receiver, b, true).await?;
+        }
         child.terminate()?;
         assert_eq!(exits.try_recv()?.report.owner, owner);
     }
