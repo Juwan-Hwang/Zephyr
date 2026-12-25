@@ -96,8 +96,8 @@ def managed(executable, upstream, configure):
         yield wire, mixed
 
 
-def request(port, host, service):
-    with contextlib.closing(http.client.HTTPConnection(IP, port, timeout=3)) as connection:
+def request(port, host, service, *, timeout=3):
+    with contextlib.closing(http.client.HTTPConnection(IP, port, timeout=timeout)) as connection:
         connection.request('GET', f'http://{host}:{service}/')
         with connection.getresponse() as response:
             response.read()

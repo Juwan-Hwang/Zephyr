@@ -97,25 +97,53 @@ def lookup(port, domain, kind=28, *, tcp=False):
     return reply[offset + 10:offset + 10 + length]
 
 
+class RejectTunnel(socketserver.StreamRequestHandler):
+    timeout = 2
+
+    def handle(self):
+        line = self.rfile.readline(1024)
+        self.server.events.append(line.rsplit(b' ', 1)[0])
+        while self.rfile.readline(1024) not in (b'\r\n', b''):
+            pass
+        self.wfile.write(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+
+
+def ports(count):
+    selected = set()
+    while len(selected) < count:
+        selected.add(dual_port(socket.AF_INET, IP))
+    return selected
+
+
+def kernels(root):
+    pin = tomllib.loads(MANIFEST.read_text())['mihomo']
+    asset = pin['assets']['linux-' + platform.machine()]
+    archive = Path(os.environ['ZEPHYR_RELEASE_DIR']) / asset['name'].format(ver=pin['version'])
+    unpack(archive, asset, root / 'mihomo')
+    return pinned(Path(os.environ['ZEPHYR_SINGBOX_DIR']))
+
+
+def render_pair(fixtures, target, control):
+    subprocess.run([os.environ['ZEPHYR_RENDER_FIXTURE'], str(control), *fixtures],
+                   check=True, timeout=300)
+    for directory in fixtures:
+        for command in ([directory.parent / 'mihomo', '-d', directory, '-f', directory / 'config.yaml'],
+                        [target, 'run', '-c', 'config.json']):
+            yield directory, command
+
+
 @unittest.skipUnless(os.environ.get('ZEPHYR_RENDER_FIXTURE'), 'requires both pinned builds and renderer')
 class Managed(unittest.TestCase):
     def test_pinned_same_source(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             root = Path(tmp)
-            pin = tomllib.loads(MANIFEST.read_text())['mihomo']
-            asset = pin['assets']['linux-' + platform.machine()]
-            archive = Path(os.environ['ZEPHYR_RELEASE_DIR']) / asset['name'].format(ver=pin['version'])
-            unpack(archive, asset, root / 'mihomo')
-            target = pinned(Path(os.environ['ZEPHYR_SINGBOX_DIR']))
+            target = kernels(root)
             dns = stack.enter_context(serve(socketserver.UDPServer((IP, 0), Upstream)))
             dns.answers = {1: socket.inet_aton('127.0.0.2'), 28: V6}
             web = stack.enter_context(serve(socketserver.TCPServer(('127.0.0.2', 0), Receiver)))
             service = web.server_address[1]
             local = stack.enter_context(serve(socketserver.TCPServer((IP, service), Receiver)))
-            ports = set()
-            while len(ports) < 3:
-                ports.add(dual_port(socket.AF_INET, IP))
-            mixed, wire, control = ports
+            mixed, wire, control = ports(3)
             fixtures = []
             for scenario in ('ordinary', 'fake', 'hosts-off', 'node'):
                 directory = root / scenario
@@ -155,41 +183,87 @@ proxy-groups: [{{name: G, type: select, proxies: [E]}}]
 '''
                 (directory / 'config.yaml').write_text(source)
                 fixtures.append(directory)
-            subprocess.run([os.environ['ZEPHYR_RENDER_FIXTURE'], str(control), *fixtures],
-                           check=True, timeout=300)
-            for directory in fixtures:
-                for command in ([root / 'mihomo', '-d', directory, '-f', directory / 'config.yaml'],
-                                [target, 'run', '-c', 'config.json']):
-                    with self.subTest(case=directory.name, kernel=command[0].name), run(directory, command, control, mixed):
-                        dns.events.clear()
-                        web.events.clear()
-                        local.events.clear()
-                        if directory.name == 'node':
-                            self.assertEqual(controller(control, '/proxies/G')['now'], 'E')
-                            self.assertEqual(request(mixed, 'sample.invalid', 8081), 204)
-                            self.assertEqual(local.events, [b'CONNECT', b'GET'])
-                            self.assertEqual((dns.events, web.events), ([], []))
-                            continue
-                        if directory.name == 'hosts-off':
-                            self.assertEqual(lookup(wire, b'localhost', 1), socket.inet_aton('127.0.0.2'))
-                            self.assertEqual(len(dns.events), 1)
-                            continue
-                        self.assertEqual(lookup(wire, b'localhost', 1), socket.inet_aton(IP))
-                        self.assertEqual(lookup(wire, b'LOCALHOST', 1, tcp=True), socket.inet_aton(IP))
-                        self.assertIsNone(lookup(wire, b'localhost', tcp=True))
-                        self.assertIsNone(lookup(wire, b'synthetic.invalid'))
-                        self.assertEqual(dns.events, [])
-                        if directory.name == 'fake':
-                            self.assertEqual(lookup(wire, b'real.invalid'), V6)
-                            self.assertEqual(len(dns.events), 1)
-                            continue
-                        for host in ('localhost', 'child.blocked.invalid'):
-                            try:
-                                status = request(mixed, host, service)
-                            except http.client.RemoteDisconnected:
-                                continue
-                            self.assertGreaterEqual(status, 400)
-                        self.assertEqual((dns.events, local.events, web.events), ([], [], []))
-                        self.assertEqual(request(mixed, 'allowed.invalid', service), 204)
-                        self.assertEqual((local.events, web.events), ([], [b'GET']))
+            for directory, command in render_pair(fixtures, target, control):
+                with self.subTest(case=directory.name, kernel=command[0].name), run(directory, command, control, mixed):
+                    dns.events.clear()
+                    web.events.clear()
+                    local.events.clear()
+                    if directory.name == 'node':
+                        self.assertEqual(controller(control, '/proxies/G')['now'], 'E')
+                        self.assertEqual(request(mixed, 'sample.invalid', 8081), 204)
+                        self.assertEqual(local.events, [b'CONNECT', b'GET'])
+                        self.assertEqual((dns.events, web.events), ([], []))
+                        continue
+                    if directory.name == 'hosts-off':
+                        self.assertEqual(lookup(wire, b'localhost', 1), socket.inet_aton('127.0.0.2'))
                         self.assertEqual(len(dns.events), 1)
+                        continue
+                    self.assertEqual(lookup(wire, b'localhost', 1), socket.inet_aton(IP))
+                    self.assertEqual(lookup(wire, b'LOCALHOST', 1, tcp=True), socket.inet_aton(IP))
+                    self.assertIsNone(lookup(wire, b'localhost', tcp=True))
+                    self.assertIsNone(lookup(wire, b'synthetic.invalid'))
+                    self.assertEqual(dns.events, [])
+                    if directory.name == 'fake':
+                        self.assertEqual(lookup(wire, b'real.invalid'), V6)
+                        self.assertEqual(len(dns.events), 1)
+                        continue
+                    for host in ('localhost', 'child.blocked.invalid'):
+                        try:
+                            status = request(mixed, host, service)
+                        except http.client.RemoteDisconnected:
+                            continue
+                        self.assertGreaterEqual(status, 400)
+                    self.assertEqual((dns.events, local.events, web.events), ([], [], []))
+                    self.assertEqual(request(mixed, 'allowed.invalid', service), 204)
+                    self.assertEqual((local.events, web.events), ([], [b'GET']))
+                    self.assertEqual(len(dns.events), 1)
+
+    def test_pinned_required_hop(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp)
+            target = kernels(root)
+            first = stack.enter_context(serve(socketserver.TCPServer((IP, 0), RejectTunnel)))
+            exit_node = stack.enter_context(serve(socketserver.TCPServer((IP, 0), Receiver)))
+            direct = stack.enter_context(serve(socketserver.TCPServer((IP, 0), Receiver)))
+            mixed, control = ports(2)
+            via = {'name': 'B', 'type': 'http', 'server': IP, 'port': first.server_address[1]}
+            endpoint = {'name': 'E', 'type': 'http', 'server': IP,
+                        'port': exit_node.server_address[1], 'Dialer-Proxy': 'B'}
+            fixtures = []
+            for scenario in ('top', 'inline', 'file'):
+                directory = root / scenario
+                directory.mkdir()
+                group = {'name': 'G', 'type': 'select'}
+                source = {
+                    'mixed-port': mixed, 'external-controller': f'{IP}:{control}', 'secret': SECRET,
+                    'proxies': [via], 'proxy-groups': [group], 'rules': [HEALTH_RULE, 'MATCH,G'],
+                }
+                if scenario == 'top':
+                    source['proxies'].append(endpoint)
+                    group['proxies'] = ['E']
+                else:
+                    group['use'] = ['P']
+                    provider = {'type': scenario}
+                    source['proxy-providers'] = {'P': provider}
+                    if scenario == 'inline':
+                        provider['payload'] = [endpoint]
+                    else:
+                        provider['path'] = './nodes.yaml'
+                        (directory / 'nodes.yaml').write_text(json.dumps({'proxies': [endpoint]}))
+                (directory / 'config.yaml').write_text(json.dumps(source))
+                fixtures.append(directory)
+            for directory, command in render_pair(fixtures, target, control):
+                first.events.clear()
+                exit_node.events.clear()
+                direct.events.clear()
+                with self.subTest(case=directory.name, kernel=command[0].name), run(directory, command, control, mixed):
+                    self.assertEqual(controller(control, '/proxies/G')['now'], 'E')
+                    try:
+                        # The source retries rejected CONNECTs for several seconds.
+                        status = request(mixed, IP, direct.server_address[1], timeout=12)
+                    except http.client.RemoteDisconnected:
+                        pass
+                    else:
+                        self.assertGreaterEqual(status, 400)
+                    self.assertEqual(set(first.events), {f'CONNECT {IP}:{endpoint["port"]}'.encode()})
+                    self.assertEqual((exit_node.events, direct.events), ([], []))
