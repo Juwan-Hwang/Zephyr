@@ -130,6 +130,40 @@ pub fn read_provider_file(
     {
         return Err(invalid());
     }
+    #[cfg(unix)]
+    {
+        use std::{io::Seek as _, os::unix::fs::MetadataExt as _};
+        let changed = |m: &std::fs::Metadata| (m.ctime(), m.ctime_nsec());
+        // Replacement can detach this descriptor. Still read the complete
+        // old inode, never follow the pathname to its replacement.
+        // Some mounted filesystems report nlink=1 and update ctime on
+        // replacement. Require stability over the verification pass even
+        // when the first pass observed a metadata change.
+        if after.nlink() > 1 {
+            return Err(invalid());
+        }
+        // A sync tool can restore mtime, and ctime can be coarse. Compare a
+        // second bounded pass on the same descriptor, without a second Vec.
+        file.rewind()?;
+        for expected in bytes.chunks(block.len()) {
+            if !active() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let part = block.get_mut(..expected.len()).ok_or_else(invalid)?;
+            file.read_exact(part)?;
+            if part != expected {
+                return Err(invalid());
+            }
+        }
+        let final_meta = file.metadata()?;
+        if final_meta.len() != before.len()
+            || final_meta.modified()? != before.modified()?
+            || final_meta.nlink() > 1
+            || changed(&after) != changed(&final_meta)
+        {
+            return Err(invalid());
+        }
+    }
     if !active() {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -176,6 +210,53 @@ mod tests {
         fs::hard_link(&source, home.join("second"))?;
         assert!(read("nested/list").is_err());
         assert!(read("second").is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserved_mtime_cannot_mix_blocks_but_atomic_replacement_keeps_old_file() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("list");
+        let replacement = root.path().join("new");
+        let old = [vec![1; 16384], vec![2; 16384]].concat();
+        let new = [vec![2; 16384], vec![1; 16384]].concat();
+        for atomic in [false, true] {
+            fs::write(&path, &old)?;
+            let time = fs::metadata(&path)?.modified()?;
+            let calls = Cell::new(0);
+            let switched = Cell::new(false);
+            let overwrite = || -> io::Result<()> {
+                if atomic {
+                    fs::write(&replacement, &new)?;
+                    fs::rename(&replacement, &path)?;
+                } else {
+                    use std::io::Write as _;
+                    let mut file = File::options().write(true).open(&path)?;
+                    file.write_all(&new)?;
+                    file.set_modified(time)?;
+                }
+                switched.set(true);
+                Ok(())
+            };
+            let result = read_provider_file(root.path(), "list", LIMIT, &|| {
+                calls.set(calls.get() + 1);
+                calls.get() != 3 || overwrite().is_ok()
+            });
+            assert!(switched.get());
+            if atomic {
+                assert_eq!(result?, old);
+            } else {
+                assert_eq!(
+                    result.err().map(|e| e.kind()),
+                    Some(io::ErrorKind::InvalidInput)
+                );
+            }
+            assert_eq!(
+                read_provider_file(root.path(), "list", LIMIT, &|| true)?,
+                new
+            );
+        }
         Ok(())
     }
 
