@@ -514,6 +514,32 @@ mod tests {
     }
 
     #[test]
+    fn leading_dot_is_specific_to_domain_lists() -> Result<(), RuleIssue> {
+        for (target, fallback) in [("REJECT", "DIRECT"), ("DIRECT", "REJECT")] {
+            let source = classical("'DOMAIN-SUFFIX,.foo.invalid'")
+                .replace("server,REJECT", &format!("server,{target}"))
+                .replace("MATCH,DIRECT", &format!("MATCH,{fallback}"));
+            assert_eq!(
+                managed_source(&source)?.collect_rules([1; 32]).err(),
+                Some(RuleIssue::ProtectionLost)
+            );
+            let list = source
+                .replace("behavior: classical", "behavior: domain")
+                .replace("DOMAIN-SUFFIX,", "");
+            let candidate = managed_source(&list)?
+                .collect_rules([1; 32])?
+                .bind(BTreeMap::new())?;
+            assert!(candidate.audit_routes().is_ok());
+            let top = list.replace("RULE-SET,server,", "DOMAIN-SUFFIX,.foo.invalid,");
+            let candidate = managed_source(&top)?
+                .collect_rules([1; 32])?
+                .bind(BTreeMap::new())?;
+            assert!(candidate.audit_routes().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn inline_names_require_both_spellings_and_keep_provider_identity() -> Result<(), RuleIssue> {
         let source = classical("'DOMAIN,FoO.invalid','DOMAIN-SUFFIX,BAr.invalid','DOMAIN-KEYWORD,Baz','DOMAIN-REGEX,^FoO[.]invalid$'");
         let mut config = managed_source(&source)?;

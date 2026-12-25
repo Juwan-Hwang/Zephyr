@@ -179,7 +179,7 @@ impl<'a> Batch<'a> {
                 .ok_or(invalid)?;
             if super::domains::is_domain(next.field) {
                 items.extend(
-                    super::domains::values(next.field, next.operand.as_str().ok_or(invalid)?)
+                    super::domains::rule_values(next.field, next.operand.as_str().ok_or(invalid)?)
                         .ok_or(invalid)?,
                 );
             } else {

@@ -42,6 +42,15 @@ fn regex(raw: &str) -> Option<String> {
     non_dot.then(|| format!("(?i){body}[.]?$"))
 }
 
+// A leading dot means descendants in a domain list. In a DOMAIN-SUFFIX
+// rule (including classical providers) it is part of the operand instead.
+pub(super) fn rule_values(field: &str, raw: &str) -> Option<impl Iterator<Item = Value>> {
+    if field == "domain_suffix" && raw.starts_with('.') {
+        return None;
+    }
+    values(field, raw)
+}
+
 pub(super) fn values(field: &str, raw: &str) -> Option<impl Iterator<Item = Value>> {
     if raw.is_empty() || !raw.is_ascii() || raw.ends_with('.') {
         return None;

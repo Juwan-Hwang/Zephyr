@@ -224,9 +224,20 @@ fn host_port(authority: &str, default: u16) -> Result<(&str, u16), ImpactCode> {
     Ok((host, port))
 }
 
+// A leading dot and +. register subtrees. A wildcard inside that
+// subtree cannot be represented by a literal domain_suffix, even if
+// this is the only policy in its group.
+fn check_pattern(pattern: &str) -> Result<(), ImpactCode> {
+    if (pattern.starts_with('.') || pattern.starts_with("+.")) && pattern.contains('*') {
+        return Err(LOST);
+    }
+    Ok(())
+}
+
 fn matchers(patterns: &[&str], target: &str) -> Result<Json, ImpactCode> {
     let mut fields = BTreeMap::<&str, Vec<String>>::new();
     for &pattern in patterns {
+        check_pattern(pattern)?;
         let (key, value) = if let Some(category) = pattern.strip_prefix("geosite:") {
             (
                 "rule_set",
@@ -293,7 +304,10 @@ pub(super) fn policy_members(pattern: &str) -> Result<Vec<String>, ImpactCode> {
         let member = match prefix {
             "geosite" => format!("geosite:{}", term.to_ascii_lowercase()),
             "rule-set" => format!("rule-set:{term}"),
-            _ => term.to_ascii_lowercase(),
+            _ => {
+                check_pattern(term)?;
+                term.to_ascii_lowercase()
+            }
         };
         if !seen.insert(member.clone()) {
             return Err(LOST);
@@ -843,6 +857,22 @@ impl BoundRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_subtree_globs_are_never_literal_suffixes() -> Result<(), ImpactCode> {
+        for pattern in ["+.*.FoO.invalid", ".*.FoO.invalid", ".bar.*.invalid"] {
+            assert_eq!(policy_members(pattern), Err(LOST));
+            assert_eq!(matchers(&[pattern], "private"), Err(LOST));
+            for mode in ["whitelist", "blacklist"] {
+                let dns = serde_yaml::from_str(&format!(
+                    "fake-ip-filter-mode: {mode}\nfake-ip-filter: ['{pattern}']"
+                ))
+                .map_err(|_e| LOST)?;
+                assert_eq!(synthesis(&dns), Err(LOST));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn fake_address_filters_fold_only_domain_labels() -> Result<(), ImpactCode> {

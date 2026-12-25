@@ -82,7 +82,7 @@ pub(super) fn verify(provider: &Yaml, set: &Value) -> Result<bool, RuleIssue> {
                     json!([operand.trim()])
                 } else {
                     Value::Array(
-                        domains::values(field, operand.trim())
+                        domains::rule_values(field, operand.trim())
                             .ok_or(LOST)?
                             .collect(),
                     )
