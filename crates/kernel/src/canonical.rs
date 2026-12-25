@@ -11,8 +11,12 @@
 
 mod dependencies;
 mod projection;
+#[cfg(feature = "singbox")]
+mod variant;
 pub use dependencies::{analyze_dependencies, NodeMapping};
 pub use projection::Projection;
+#[cfg(feature = "singbox")]
+pub(crate) use variant::target_form;
 
 use serde_yaml::Value;
 use zephyr_core::config::sanitizer::merged_mapping_get;

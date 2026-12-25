@@ -435,7 +435,11 @@ impl BoundRules {
         let proxies = list(source, "proxies")?
             .iter()
             .enumerate()
-            .map(|(i, node)| proxy(node, i, &targets, &mut transports))
+            .map(|(i, node)| {
+                let form = crate::canonical::target_form(node, crate::KernelKind::SingBox.id())
+                    .ok_or(PathIssue::Proxy(i, ImpactCode::PathUnknown))?;
+                proxy(&form, i, &targets, &mut transports)
+            })
             .collect::<Result<_, _>>()?;
         let groups = list(source, "proxy-groups")?
             .iter()
@@ -580,6 +584,66 @@ mod tests {
             .ok_or(PathIssue::Graph)?
             .insert("detour".to_owned(), json!("B"));
         candidate.audit_paths(&[])?;
+        Ok(())
+    }
+
+    #[test]
+    fn target_patch_preserves_source_identity_and_requires_the_exact_destination(
+    ) -> Result<(), PathIssue> {
+        let with_patch = |patch: &str| {
+            SOURCE.replace(
+                "port: 1234",
+                &format!("port: 1234, x-variants: {{sing-box: {{{patch}}}}}"),
+            )
+        };
+        for (patch, field, wrong) in [
+            ("port: 55555", "server_port", json!(1234)),
+            ("server: new.invalid", "server", json!("elsewhere.invalid")),
+            (
+                "port: 55555, server: new.invalid",
+                "detour",
+                json!("DIRECT"),
+            ),
+        ] {
+            let mut candidate = bound(&with_patch(patch))?;
+            let paths = candidate.audit_paths(&[])?;
+            assert_eq!(paths.proxies.first(), Some(&Some(Location::Outbound(2))));
+            assert_eq!(
+                candidate
+                    .managed
+                    .0
+                    .source
+                    .get("proxies")
+                    .and_then(|v| v.get(0))
+                    .and_then(|v| v.get("port"))
+                    .and_then(Yaml::as_u64),
+                Some(1234)
+            );
+            *candidate
+                .managed
+                .0
+                .output
+                .pointer_mut(&format!("/outbounds/2/{field}"))
+                .ok_or(PathIssue::Graph)? = wrong;
+            assert!(candidate.audit_paths(&[]).is_err());
+        }
+        for bad in [
+            "name: renamed",
+            "dialer-proxy: DIRECT",
+            "port: null",
+            "type: direct",
+            "type: x-native",
+        ] {
+            assert!(bound(&with_patch(bad))
+                .and_then(|c| c.audit_paths(&[]))
+                .is_err());
+        }
+        let own = SOURCE.replace(
+            "port: 1234",
+            "port: 1234, x-origin: sing-box, x-variants: {clash: {port: 55555}}",
+        );
+        bound(&own)?.audit_paths(&[])?;
+        bound(SOURCE)?.audit_paths(&[])?;
         Ok(())
     }
 
