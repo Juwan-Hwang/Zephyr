@@ -5,7 +5,7 @@
  * Host commands unrelated to the kernel stay in api.js.
  */
 import { COMMANDS } from '@zephyr/shared';
-import { invoke } from './api.js';
+import { invoke, invokeWithStartTicket } from './api.js';
 
 export const transport = 'direct-clash';
 
@@ -61,8 +61,49 @@ export function preflightNativeKernel(operationId) {
 }
 
 /** @param {string} id The pending operation ID or its completed plan ID. */
-export function cancelNativePreflight(id) {
-    return invoke(COMMANDS.CANCEL_NATIVE_PREFLIGHT, { id });
+export function cancelKernelPreflight(id) {
+    return invoke(COMMANDS.CANCEL_KERNEL_PREFLIGHT, { id });
+}
+
+/** Check the confirmed profile. Only the host can choose its source and grants.
+ * @param {string} kind
+ * @param {AbortSignal} [signal]
+ */
+export async function preflightKernel(kind, signal) {
+    const aborted = () => new DOMException('Preflight cancelled', 'AbortError');
+    if (signal?.aborted) throw aborted();
+    /** @type {string | undefined} */
+    let ticket;
+    /** @type {Promise<boolean> | undefined} */
+    let cancellation;
+    /** @param {string} id */
+    const discard = async id => {
+        try { return await cancelKernelPreflight(id); }
+        catch { return false; } // The host expires abandoned plans independently.
+    };
+    const cancel = () => {
+        if (ticket) cancellation ??= discard(ticket);
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+        const ready = await invokeWithStartTicket(COMMANDS.PREFLIGHT_KERNEL, {
+            intent: { action: 'check', kind },
+        }, id => {
+            ticket = id;
+            if (signal?.aborted) cancel();
+        });
+        if (signal?.aborted) {
+            // Completion can beat the ticket or race a failed cancellation.
+            if (!await cancellation) await discard(ready.planId);
+            throw aborted();
+        }
+        return ready;
+    } catch (error) {
+        if (signal?.aborted) throw aborted();
+        throw error;
+    } finally {
+        signal?.removeEventListener('abort', cancel);
+    }
 }
 
 export {

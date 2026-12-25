@@ -174,6 +174,30 @@ function invoke(cmd, args) {
   return _t.invoke(cmd, args);
 }
 
+/** A Tauri Channel<String> with exactly one start ticket. The end frame
+ * can precede the message. Release the callback even on an IPC error.
+ * @param {string} command
+ * @param {object} args
+ * @param {(ticket: string) => void} onTicket
+ */
+export async function invokeWithStartTicket(command, args, onTicket) {
+  if (!_t?.transformCallback || !_t.unregisterCallback) throw new Error('[API] Tauri channel unavailable');
+  let listening = true;
+  /** @param {{index: number, message?: unknown, end?: boolean}} frame */
+  function handle(frame) {
+    if (!listening || frame?.index !== 0 || frame.end || typeof frame.message !== 'string' || !frame.message) return;
+    listening = false;
+    onTicket(frame.message);
+  }
+  const id = _t.transformCallback(handle);
+  try {
+    return await invoke(command, { ...args, onStarted: '__CHANNEL__' + id });
+  } finally {
+    listening = false;
+    _t.unregisterCallback(id);
+  }
+}
+
 /**
  * Whether the Tauri IPC bridge is available in this page. Callers
  * whose call is best-effort check this first instead of catching the

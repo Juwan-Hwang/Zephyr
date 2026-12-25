@@ -81,11 +81,11 @@ describe('direct Clash controller', () => {
         const { operationId } = await bridge.previewNativeKernel({ path: 'private.json' });
         expect(invoke.mock.calls).toEqual([['preview_native_kernel', undefined]]);
         const { planId } = await bridge.preflightNativeKernel(operationId);
-        expect(await bridge.cancelNativePreflight(planId)).toBe(true);
+        expect(await bridge.cancelKernelPreflight(planId)).toBe(true);
         expect(invoke.mock.calls).toEqual([
             ['preview_native_kernel', undefined],
             ['preflight_native_kernel', { operationId: 'op' }],
-            ['cancel_native_preflight', { id: 'plan' }],
+            ['cancel_kernel_preflight', { id: 'plan' }],
         ]);
     });
 
@@ -118,6 +118,81 @@ describe('direct Clash controller', () => {
         expect(saved).not.toContain('private-token');
         expect(await bridge.getKernelInfo()).toEqual({ kind: 'mihomo' });
         expect(invoke).toHaveBeenCalledTimes(2);
+    });
+});
+
+describe('managed kernel preflight', () => {
+    async function setup() {
+        const pending = Promise.withResolvers();
+        const invoke = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(true);
+        const transformCallback = vi.fn(() => 17);
+        const unregisterCallback = vi.fn();
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke, transformCallback, unregisterCallback });
+        vi.resetModules();
+        const { preflightKernel } = await import('../kernel-client.js');
+        const controller = new AbortController();
+        const check = () => preflightKernel('sing-box', controller.signal);
+        const send = frame => transformCallback.mock.calls[0][0](frame);
+        return { pending, invoke, unregisterCallback, controller, check, send, transformCallback };
+    }
+
+    it('sends only the check intent and releases its channel and signal on completion', async () => {
+        const { pending, invoke, unregisterCallback, controller, check, send } = await setup();
+        const result = check();
+        const ready = { planId: 'plan' };
+        pending.resolve(ready);
+        expect(await result).toBe(ready);
+        controller.abort();
+        send({ index: 0, message: 'late' });
+        expect(invoke.mock.calls).toEqual([['preflight_kernel', {
+            intent: { action: 'check', kind: 'sing-box' }, onStarted: '__CHANNEL__17',
+        }]]);
+        expect(unregisterCallback.mock.calls).toEqual([[17]]);
+    });
+
+    it('never starts an already aborted check', async () => {
+        const { check, invoke, controller, transformCallback } = await setup();
+        controller.abort();
+        await expect(check()).rejects.toMatchObject({ name: 'AbortError' });
+        expect(invoke).not.toHaveBeenCalled();
+        expect(transformCallback).not.toHaveBeenCalled();
+    });
+
+    it.each(['before', 'after'])('discards one operation on abort %s its ticket', async when => {
+        const { pending, invoke, unregisterCallback, controller, check, send } = await setup();
+        const result = check();
+        if (when === 'before') controller.abort();
+        send({ index: 1, end: true });
+        send({ index: 1, message: 'other' });
+        send({ index: 0, message: 'ticket' });
+        send({ index: 0, message: 'duplicate' });
+        if (when === 'after') controller.abort();
+        expect(invoke.mock.calls.slice(1)).toEqual([['cancel_kernel_preflight', { id: 'ticket' }]]);
+        pending.reject({ state: 'cancelled' });
+        await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+        expect(unregisterCallback.mock.calls).toEqual([[17]]);
+    });
+
+    it.each(['missing', 'failed'])('discards a late plan when ticket cancellation is %s', async when => {
+        const { pending, invoke, unregisterCallback, controller, check, send } = await setup();
+        const result = check();
+        if (when === 'failed') {
+            invoke.mockRejectedValueOnce(new Error('unavailable'));
+            send({ index: 0, message: 'ticket' });
+        }
+        controller.abort();
+        pending.resolve({ planId: 'late' });
+        await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+        expect(invoke).toHaveBeenLastCalledWith('cancel_kernel_preflight', { id: 'late' });
+        expect(unregisterCallback.mock.calls).toEqual([[17]]);
+    });
+
+    it('preserves a backend refusal and releases the channel without a ticket', async () => {
+        const { pending, unregisterCallback, check } = await setup();
+        const result = check();
+        pending.reject('protection');
+        await expect(result).rejects.toBe('protection');
+        expect(unregisterCallback.mock.calls).toEqual([[17]]);
     });
 });
 

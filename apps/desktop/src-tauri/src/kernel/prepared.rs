@@ -456,7 +456,7 @@ pub(crate) async fn preflight_native_kernel(
 }
 
 #[tauri::command]
-pub(crate) async fn cancel_native_preflight(app: AppHandle, id: String) -> Result<bool, Issue> {
+pub(crate) async fn cancel_kernel_preflight(app: AppHandle, id: String) -> Result<bool, Issue> {
     let token = Uuid::parse_str(&id).map_err(|_error| Issue::Stale)?;
     worker(move || PreparedChange::cancel(&app, token)).await
 }
