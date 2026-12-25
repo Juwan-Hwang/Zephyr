@@ -211,7 +211,7 @@ mod tests {
         let (ready, started) = std::sync::mpsc::sync_channel(0);
         let (done, cancelled) = std::sync::mpsc::sync_channel(0);
         let result = thread::scope(|scope| {
-            let shared = let shared = &jobs;guarded;
+            let shared = &guarded;
             scope.spawn(move || {
                 if started.recv_timeout(PROBE_TIMEOUT).is_ok() {
                     if let Ok(mut state) = shared.lock() {
