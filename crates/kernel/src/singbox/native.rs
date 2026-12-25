@@ -14,6 +14,7 @@ pub enum NativeIssue {
     InvalidDocument,
     Controller,
     Listener(usize),
+    Selector(usize),
     LocalResource,
     SystemChange,
     Dependency(usize),
@@ -45,6 +46,7 @@ impl<'a> NativeConfig<'a> {
     /// This operation does not open a file, contact a host or spawn a process.
     pub fn inspect(bytes: &'a [u8]) -> Result<Self, NativeIssue> {
         let mut view = document::parse(bytes).ok_or(NativeIssue::InvalidDocument)?;
+        super::slots::validate_selectors(&view).map_err(NativeIssue::Selector)?;
         let mut effects = NativeEffects {
             network_access: true,
             ..NativeEffects::default()

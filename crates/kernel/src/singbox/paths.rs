@@ -15,6 +15,7 @@ pub enum Location {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathIssue {
     Graph,
+    Selector(usize),
     Proxy(usize, ImpactCode),
     Group(usize, ImpactCode),
     Selection(usize),
@@ -30,6 +31,7 @@ pub struct Paths {
 type Index<'a> = BTreeMap<&'a str, (Location, &'a Json)>;
 
 fn index(output: &Json) -> Result<Index<'_>, PathIssue> {
+    super::slots::validate_selectors(output).map_err(PathIssue::Selector)?;
     validate_edges(output).map_err(|_issue| PathIssue::Graph)?;
     let mut result = BTreeMap::new();
     for section in ["outbounds", "endpoints"] {

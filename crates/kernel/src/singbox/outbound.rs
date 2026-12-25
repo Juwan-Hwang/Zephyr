@@ -18,6 +18,7 @@ pub enum OutboundIssue {
     InvalidShape,
     Resource,
     Reference,
+    Selector(usize),
 }
 
 /// This body may contain credentials. Keep it out of diagnostics and IPC.
