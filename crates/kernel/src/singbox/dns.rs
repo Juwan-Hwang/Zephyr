@@ -272,28 +272,41 @@ pub(super) fn policy_members(pattern: &str) -> Result<Vec<String>, ImpactCode> {
     Ok(members)
 }
 
-// Only address queries participate in synthesis. An exception skips the
-// synthetic answer and continues through the normal policy table, including
-// any dedicated server. A blanket return to the primary would disclose it.
-fn synthesis(dns: &Yaml) -> Result<Option<Json>, ImpactCode> {
+// The source answers SVCB and HTTPS locally on precisely the same domains
+// as fake addresses. Exceptions and other record types must still reach
+// their own policy resolver. Keep the shared predicate ahead of that table.
+fn synthesis(dns: &Yaml) -> Result<Option<[Json; 2]>, ImpactCode> {
     let only = match dns.get("fake-ip-filter-mode").map(Yaml::as_str) {
         Some(Some("whitelist")) => true,
         Some(Some("blacklist")) | None => false,
         _ => return Err(LOST),
     };
     let filters = strings(dns.get("fake-ip-filter"))?;
+    let mut addresses = json!({"query_type":["A","AAAA"]});
+    let mut services = json!({"query_type":[64,65]});
     if filters.is_empty() {
-        return Ok((!only).then(|| json!({"query_type":["A","AAAA"],"server":"dns-fakeip"})));
+        if only {
+            return Ok(None);
+        }
+    } else {
+        let mut condition = matchers(&filters, "dns-fakeip")?;
+        let fields = condition.as_object_mut().ok_or(LOST)?;
+        fields.remove("server");
+        if !only {
+            fields.insert("invert".to_owned(), json!(true));
+        }
+        let scoped = |query| json!({"type":"logical","mode":"and","rules":[query,condition]});
+        addresses = scoped(addresses);
+        services = scoped(services);
     }
-    let mut condition = matchers(&filters, "dns-fakeip")?;
-    let fields = condition.as_object_mut().ok_or(LOST)?;
-    fields.remove("server");
-    if !only {
-        fields.insert("invert".to_owned(), json!(true));
-    }
-    Ok(Some(
-        json!({"type":"logical","mode":"and","rules":[{"query_type":["A","AAAA"]},condition],"server":"dns-fakeip"}),
-    ))
+    addresses
+        .as_object_mut()
+        .ok_or(LOST)?
+        .insert("server".to_owned(), json!("dns-fakeip"));
+    let action = services.as_object_mut().ok_or(LOST)?;
+    action.insert("action".to_owned(), json!("predefined"));
+    action.insert("rcode".to_owned(), json!("NOERROR"));
+    Ok(Some([addresses, services]))
 }
 
 fn policy_root(rule: &Json) -> Option<&str> {
@@ -371,7 +384,7 @@ fn prioritize(dns: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {
         return Err(LOST);
     }
     rules.truncate(count);
-    rules.insert(0, synthetic);
+    rules.splice(..0, synthetic);
     Ok(())
 }
 
@@ -392,8 +405,8 @@ fn policies<'a>(servers: &mut Servers<'a>, dns: &'a Yaml) -> Result<Vec<Json>, I
             .push(json!({"type":"local","tag":"dns-local"}));
     }
     if dns.get("enhanced-mode").and_then(Yaml::as_str) == Some("fake-ip") {
-        if let Some(rule) = synthesis(dns)? {
-            rules.insert(0, rule);
+        if let Some(synthetic) = synthesis(dns)? {
+            rules.splice(..0, synthetic);
         }
         let range = dns
             .get("fake-ip-range")
@@ -920,7 +933,8 @@ mod tests {
             let dns: Yaml = serde_yaml::from_str(&format!(
                 "fake-ip-filter-mode: {mode}\nfake-ip-filter: ['FoO.invalid', '+.BaR.test', '*.UP.invalid', 'rule-set:ServerA']"
             )).map_err(|_e| LOST)?;
-            let rule = synthesis(&dns)?.ok_or(LOST)?;
+            let [rule, services] = synthesis(&dns)?.ok_or(LOST)?;
+            assert_eq!(services.pointer("/rules/1"), rule.pointer("/rules/1"));
             let filter = rule.pointer("/rules/1").ok_or(LOST)?;
             assert_eq!(filter.get("domain"), Some(&json!(["foo.invalid"])));
             assert_eq!(filter.get("domain_suffix"), Some(&json!(["bar.test"])));

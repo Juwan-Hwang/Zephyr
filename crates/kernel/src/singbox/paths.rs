@@ -1442,17 +1442,29 @@ mod tests {
                 invert
             );
             assert_eq!(first.get("server"), Some(&json!("dns-fakeip")));
+            let service = rules.get(1).ok_or(PathIssue::Graph)?;
+            assert_eq!(service.pointer("/rules/1"), first.pointer("/rules/1"));
             assert_eq!(
-                rules.get(1),
+                service.pointer("/rules/0/query_type"),
+                Some(&json!([64, 65]))
+            );
+            assert_eq!(service.get("action"), Some(&json!("predefined")));
+            assert_eq!(service.get("rcode"), Some(&json!("NOERROR")));
+            assert_eq!(
+                rules.get(2),
                 Some(&json!({"domain":["foo.invalid"],"server":"dns-1"}))
             );
-            rules.reverse();
+            rules.remove(1);
             assert_eq!(candidate.audit_dns(), Err(ImpactCode::ProtectionLost));
         }
         let default = bound(&text)?;
         assert_eq!(
             default.managed.0.output.pointer("/dns/rules/0"),
             Some(&json!({"server":"dns-fakeip","query_type":["A","AAAA"]}))
+        );
+        assert_eq!(
+            default.managed.0.output.pointer("/dns/rules/1"),
+            Some(&json!({"query_type":[64,65],"action":"predefined","rcode":"NOERROR"}))
         );
         Ok(())
     }
