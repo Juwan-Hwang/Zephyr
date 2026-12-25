@@ -172,7 +172,10 @@ async fn official_checked_child_retains_lease_until_exit() -> TestResult {
     let (supervisor, mut exits) = Supervisor::channel();
     let owner = ProcessOwner::primary(17);
     drop((controller, proxy, dns, listener));
-    let child = supervisor.start_checked(checked, owner)?;
+    // The initiating thread has actually retired before the first connection.
+    let child = std::thread::spawn(move || supervisor.start_checked(checked, owner))
+        .join()
+        .map_err(|_panic| "launch worker")??;
     let identity = child.identity().ok_or("missing process identity")?;
     let facts = child
         .confirm_managed(owner, config, deadline())

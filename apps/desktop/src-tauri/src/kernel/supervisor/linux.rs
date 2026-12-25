@@ -4,6 +4,49 @@ use std::io::{BufRead as _, BufReader};
 use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::path::Path;
 
+// PR_SET_PDEATHSIG refers to the creating *thread*. A runtime worker can
+// retire long before the application exits. Keep one process-wide creator
+// asleep on a channel, and send only the final spawn and handle registration
+// through it. Hashing, permission checks and all waits stay on the caller.
+struct Launch {
+    command: std::process::Command,
+    extension: Option<(super::Registration, zephyr_kernel_install::CheckedConfig)>,
+    reply: std::sync::mpsc::SyncSender<std::io::Result<super::ManagedChild>>,
+}
+
+fn creator() -> std::io::Result<std::sync::mpsc::SyncSender<Launch>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Launch>(1);
+    std::thread::Builder::new()
+        .name("kernel-launch".to_owned())
+        .spawn(move || {
+            for request in rx {
+                let child = super::Supervisor::create_child(request.command, request.extension);
+                // Dropping an unclaimed result reaps a cancelled start.
+                let _ = request.reply.send(child);
+            }
+        })?;
+    Ok(tx)
+}
+
+pub(super) fn launch(
+    command: std::process::Command,
+    extension: Option<(super::Registration, zephyr_kernel_install::CheckedConfig)>,
+) -> std::io::Result<super::ManagedChild> {
+    static CREATOR: std::sync::LazyLock<std::io::Result<std::sync::mpsc::SyncSender<Launch>>> =
+        std::sync::LazyLock::new(creator);
+    let unavailable = || std::io::Error::other("kernel creator unavailable");
+    let sender = CREATOR.as_ref().map_err(|_error| unavailable())?;
+    let (reply, receive) = std::sync::mpsc::sync_channel(1);
+    sender
+        .send(Launch {
+            command,
+            extension,
+            reply,
+        })
+        .map_err(|_error| unavailable())?;
+    receive.recv().map_err(|_error| unavailable())?
+}
+
 fn start_tick(stat: &[u8]) -> Option<u64> {
     // Field 2 (comm) may contain spaces, parentheses and non-UTF8 bytes.
     // The first token after its final ')' is field 3 (state).

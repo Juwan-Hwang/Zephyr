@@ -2127,11 +2127,11 @@ async fn read_optional_log_text(log_path: Option<&Path>) -> String {
 }
 
 async fn retry_spawn_after_cache_lock(
-    mut retry_cmd: Command,
+    retry_cmd: Command,
     retry_log_path: Option<PathBuf>,
     attempted_log: &mut Option<PathBuf>,
 ) -> Result<(ManagedChild, Option<PathBuf>), String> {
-    let retry_child = Supervisor::spawn(&mut retry_cmd)
+    let retry_child = Supervisor::spawn(retry_cmd)
         .map_err(|e| format!("Failed to spawn mihomo on retry: {e}"))?;
     // Only replace `attempted_log` when the retry actually opened a log;
     // otherwise keep the first attempt's existing diagnostic log path.
@@ -2190,11 +2190,10 @@ async fn spawn_with_cache_retry(
         }
     };
 
-    let (mut cmd, log_path) = attach_log(spawn_cmd(), "run").await?;
+    let (cmd, log_path) = attach_log(spawn_cmd(), "run").await?;
     attempted_log.clone_from(&log_path);
 
-    let mut child =
-        Supervisor::spawn(&mut cmd).map_err(|e| format!("Failed to spawn mihomo: {e}"))?;
+    let mut child = Supervisor::spawn(cmd).map_err(|e| format!("Failed to spawn mihomo: {e}"))?;
 
     // Track the actual log file path (may change on retry)
     let mut actual_log_path = log_path.clone();

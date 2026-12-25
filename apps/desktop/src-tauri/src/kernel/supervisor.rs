@@ -355,16 +355,39 @@ impl Supervisor {
         }
     }
 
-    fn spawn_untracked(command: &mut Command) -> std::io::Result<ManagedChild> {
-        Self::configure(command);
+    fn create_child(
+        mut command: Command,
+        extension: Option<(Registration, CheckedConfig)>,
+    ) -> std::io::Result<ManagedChild> {
+        Self::configure(&mut command);
         let child = command.spawn()?;
         #[cfg(target_os = "windows")]
         crate::core_manager::core::core_process::assign_core_to_job(&child);
-        Ok(ManagedChild::from(child))
+        let managed = ManagedChild::from(child);
+        if let Some((registration, checked)) = extension {
+            let mut process = lock(&managed.0);
+            process.registration = Some(registration);
+            process.checked = Some(Arc::new(checked));
+        }
+        Ok(managed)
     }
 
-    pub(crate) fn spawn(command: &mut Command) -> std::io::Result<ManagedChild> {
-        let managed = Self::spawn_untracked(command)?;
+    fn launch(
+        command: Command,
+        extension: Option<(Registration, CheckedConfig)>,
+    ) -> std::io::Result<ManagedChild> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::launch(command, extension)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::create_child(command, extension)
+        }
+    }
+
+    pub(crate) fn spawn(command: Command) -> std::io::Result<ManagedChild> {
+        let managed = Self::launch(command, None)?;
         if let Some(supervisor) = SUPERVISOR.get() {
             supervisor.track(&managed);
         }
@@ -391,18 +414,14 @@ impl Supervisor {
         checked: CheckedConfig,
         owner: ProcessOwner,
     ) -> std::io::Result<ManagedChild> {
-        let mut command = checked.run_command()?;
-        let child = Self::spawn_untracked(&mut command)?;
-        {
-            let mut process = lock(&child.0);
-            process.registration = Some(Registration {
-                owner,
-                kind: checked.identity().kind,
-                log: None,
-                exits: self.exits.clone(),
-            });
-            process.checked = Some(Arc::new(checked));
-        }
+        let command = checked.run_command()?;
+        let registration = Registration {
+            owner,
+            kind: checked.identity().kind,
+            log: None,
+            exits: self.exits.clone(),
+        };
+        let child = Self::launch(command, Some((registration, checked)))?;
         self.track(&child);
         Ok(child)
     }
@@ -570,6 +589,33 @@ mod tests {
         let mut child = command.spawn().unwrap();
         let input = child.stdin.take().unwrap();
         (child.into(), input)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retiring_the_request_thread_does_not_terminate_the_child() {
+        use std::io::Write as _;
+        let child = std::thread::spawn(|| {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "read line && exit 24"])
+                .stdin(Stdio::piped());
+            Supervisor::launch(command, None).unwrap()
+        })
+        .join()
+        .unwrap();
+        let (supervisor, mut exits) = Supervisor::channel();
+        supervisor.register(&child, ProcessOwner::primary(51), Kernel::default(), None);
+        let mut input = lock(&child.0).child.stdin.take().unwrap();
+        input.write_all(b"ready\n").unwrap();
+        drop(input);
+        let mut process = lock(&child.0);
+        let status = process.child.wait().unwrap();
+        process.publish(status);
+        drop(process);
+        assert_eq!(exits.try_recv().unwrap().report.code, Some(24));
+        child.terminate().unwrap();
+        assert!(exits.try_recv().is_err());
     }
 
     #[cfg(target_os = "linux")]
