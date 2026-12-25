@@ -4,14 +4,14 @@ use std::{
     fs,
     io::{self, Read as _},
     path::Path,
-    process::{Child, Command, Output, Stdio},
+    process::{Child, ChildStdout, Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
 use zephyr_kernel::{singbox::BuildFeatures, BuildIdentity};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_OUTPUT: u64 = 16 * 1024;
+const MAX_OUTPUT: usize = 16 * 1024;
 
 /// The minimal check does not authorize starting a profile.
 pub struct ProbedBuild {
@@ -223,22 +223,64 @@ fn bounded_output(
 }
 
 #[cfg(unix)]
+fn read_ready(pipe: &mut ChildStdout, buffer: &mut [u8]) -> io::Result<usize> {
+    pipe.read(buffer)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn read_ready(pipe: &mut ChildStdout, buffer: &mut [u8]) -> io::Result<usize> {
+    use std::{os::windows::io::AsRawHandle as _, ptr::null_mut};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let mut available = 0;
+    // SAFETY: pipe owns a live anonymous pipe handle for this call. The only
+    // output is a valid DWORD, and no bytes are copied into a caller buffer.
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::BrokenPipe {
+            Ok(0)
+        } else {
+            Err(error)
+        };
+    }
+    if available == 0 {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    // Only this thread owns the read end. No other reader can drain the
+    // reported bytes between PeekNamedPipe and ReadFile.
+    let count = buffer.len().min(available as usize);
+    pipe.read(buffer.get_mut(..count).ok_or_else(invalid)?)
+}
+
 fn collect(child: &mut Child, timeout: Duration, active: &dyn Fn() -> bool) -> io::Result<Output> {
-    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
     let started = Instant::now();
-    let pipe = child.stdout.take().ok_or_else(invalid)?;
-    fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
-    let mut reader = pipe.take(MAX_OUTPUT + 1);
+    let mut pipe = child.stdout.take().ok_or_else(invalid)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+        fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
+    }
     let mut stdout = Vec::new();
+    let mut buffer = [0; 4096];
     loop {
         check_active(active)?;
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        match reader.read_to_end(&mut stdout) {
-            Ok(_) if reader.limit() == 0 => return Err(invalid()),
-            Ok(_) => {
+        match read_ready(&mut pipe, &mut buffer) {
+            Ok(0) => {
                 if let Some(status) = child.try_wait()? {
                     return Ok(Output {
                         status,
@@ -247,50 +289,15 @@ fn collect(child: &mut Child, timeout: Duration, active: &dyn Fn() -> bool) -> i
                     });
                 }
             }
+            Ok(n) if n > MAX_OUTPUT - stdout.len() => return Err(invalid()),
+            Ok(n) => {
+                stdout.extend_from_slice(buffer.get(..n).ok_or_else(invalid)?);
+                continue;
+            }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(error),
         }
         thread::sleep(remaining.min(Duration::from_millis(10)));
-    }
-}
-
-#[cfg(not(unix))]
-use std::sync::mpsc;
-
-#[cfg(not(unix))]
-fn collect(child: &mut Child, timeout: Duration, active: &dyn Fn() -> bool) -> io::Result<Output> {
-    let started = Instant::now();
-    let pipe = child.stdout.take().ok_or_else(invalid)?;
-    let (sender, reader) = mpsc::sync_channel(1);
-    thread::Builder::new().spawn(move || {
-        let mut bytes = Vec::new();
-        let read = pipe.take(MAX_OUTPUT + 1).read_to_end(&mut bytes);
-        let _ = sender.send(read.map(|_| bytes));
-    })?;
-    let mut stdout = None;
-    loop {
-        check_active(active)?;
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        let step = remaining.min(Duration::from_millis(10));
-        if stdout.is_none() {
-            match reader.recv_timeout(step) {
-                Ok(Ok(bytes)) if bytes.len() as u64 <= MAX_OUTPUT => stdout = Some(bytes),
-                Ok(Err(error)) => return Err(error),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Err(invalid()),
-            }
-        }
-        if let Some(status) = child.try_wait()? {
-            return Ok(Output {
-                status,
-                stdout: stdout.ok_or_else(invalid)?,
-                stderr: Vec::new(),
-            });
-        }
-        thread::sleep(step);
     }
 }
 
@@ -398,6 +405,68 @@ mod tests {
             result.err().map(|e| e.kind()),
             Some(io::ErrorKind::Interrupted)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_stdout_is_closed_before_return() -> Result<(), Box<dyn Error>> {
+        use std::io::Write as _;
+        const ROLE: &str = "ZEPHYR_PROBE_FIXTURE";
+        let fixture = |role| -> io::Result<Command> {
+            let mut cmd = Command::new(std::env::current_exe()?);
+            cmd.args([
+                "--exact",
+                "probe::tests::inherited_stdout_is_closed_before_return",
+                "--nocapture",
+            ])
+            .env(ROLE, role);
+            Ok(cmd)
+        };
+        let wait_for = |path: &Path| -> io::Result<()> {
+            let start = Instant::now();
+            while !path.exists() {
+                if start.elapsed() > PROBE_TIMEOUT {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        };
+        match std::env::var(ROLE).as_deref() {
+            Ok("child") => {
+                fixture("descendant")?.status()?;
+                return Ok(());
+            }
+            Ok("descendant") => {
+                fs::write("ready", [])?;
+                wait_for(Path::new("return"))?;
+                let closed = io::stdout().write_all(b"still alive\n").is_err();
+                fs::write(if closed { "closed" } else { "leak" }, [])?;
+                // The test harness itself tries to print a result to stdout.
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+        for cancel in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let marker = |name| dir.path().join(name);
+            let started = Instant::now();
+            let result = bounded_output(
+                fixture("child")?.current_dir(dir.path()),
+                Duration::from_secs(2),
+                &|| !cancel || !marker("ready").exists(),
+            );
+            let expected = if cancel {
+                io::ErrorKind::Interrupted
+            } else {
+                io::ErrorKind::TimedOut
+            };
+            assert_eq!(result.err().map(|err| err.kind()), Some(expected));
+            assert!(started.elapsed() < PROBE_TIMEOUT);
+            assert!(marker("ready").exists());
+            fs::write(marker("return"), [])?;
+            wait_for(&marker("closed"))?;
+        }
         Ok(())
     }
 

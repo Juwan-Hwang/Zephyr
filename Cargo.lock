@@ -7291,6 +7291,7 @@ dependencies = [
  "sha2 0.11.3",
  "tar",
  "tempfile",
+ "windows-sys 0.61.2",
  "zephyr-kernel",
  "zip",
 ]

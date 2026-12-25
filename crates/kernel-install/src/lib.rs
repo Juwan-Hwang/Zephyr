@@ -1,5 +1,6 @@
 //! Offline verification and same-volume staging for desktop kernel extensions.
-#![forbid(unsafe_code)]
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 
 mod lease;
 pub use lease::{uninstall, RetiredBuild};
