@@ -876,6 +876,31 @@ mod tests {
     }
 
     #[test]
+    fn pending_signal_keeps_both_generations_and_refuses_reused_credentials(
+    ) -> Result<(), PathIssue> {
+        use crate::managed::PendingSignal;
+        use std::sync::Arc;
+        let audit = |source| {
+            bound(source)?
+                .finish(&[])
+                .map_err(|_error| PathIssue::Graph)
+        };
+        let old = Arc::new(audit(SOURCE)?);
+        let new = audit(&SOURCE.replace("MATCH,G", "MATCH,REJECT"))?;
+        let secret = "1234567890abcdef1234567890abcdef";
+        assert!(PendingSignal::prepare(Arc::clone(&old), &old, secret).is_none());
+        let original = old.host().ok_or(PathIssue::Graph)?.secret;
+        assert!(PendingSignal::prepare(Arc::clone(&old), &new, original).is_none());
+        let pending =
+            PendingSignal::prepare(Arc::clone(&old), &new, secret).ok_or(PathIssue::Graph)?;
+        assert!(pending.previous().bytes() == old.bytes());
+        assert!(pending.next().host().ok_or(PathIssue::Graph)?.secret == secret);
+        assert!(pending.next().bytes() != new.bytes());
+        assert_eq!(pending.next().effective_output(), new.effective_output());
+        Ok(())
+    }
+
+    #[test]
     fn shadow_tls_binds_one_private_transport_and_checks_its_dialer() -> Result<(), PathIssue> {
         let text = SOURCE.replace("type: socks5, server: a.invalid, port: 1234, dialer-proxy: B",
             "type: ss, server: a.invalid, port: 1234, cipher: aes-128-gcm, password: sample, plugin: shadow-tls, plugin-opts: {host: example.invalid, password: inner, version: 3}");

@@ -42,3 +42,46 @@ pub fn prepare(
     }
     managed.collect_rules(scope).map_err(PrepareIssue::Rules)
 }
+
+/// A same-process delivery awaiting the kernel's built-in validation. Both
+/// generations stay alive until the host has proved acceptance or recovery.
+/// This pair cannot be used as a checked launch receipt.
+pub struct PendingSignal {
+    previous: std::sync::Arc<AuditedConfig>,
+    next: AuditedConfig,
+}
+
+impl PendingSignal {
+    /// The host checks process ownership, authorization and the pinned build's
+    /// signal contract separately. Changed files require an isolated restart
+    /// until a complete second dependency set can be pinned in the live home.
+    #[must_use]
+    pub fn prepare(
+        previous: std::sync::Arc<AuditedConfig>,
+        candidate: &AuditedConfig,
+        fresh_secret: &str,
+    ) -> Option<Self> {
+        let host = previous.host()?;
+        if previous.build() != candidate.build()
+            || previous.profile_id() != candidate.profile_id()
+            || host.controller_port != candidate.host()?.controller_port
+            || host.secret == fresh_secret
+            || previous.effective_output() == candidate.effective_output()
+            || previous.files() != candidate.files()
+        {
+            return None;
+        }
+        let next = candidate.rotate_controller(fresh_secret).ok()?;
+        Some(Self { previous, next })
+    }
+
+    #[must_use]
+    pub fn previous(&self) -> &AuditedConfig {
+        &self.previous
+    }
+
+    #[must_use]
+    pub const fn next(&self) -> &AuditedConfig {
+        &self.next
+    }
+}
