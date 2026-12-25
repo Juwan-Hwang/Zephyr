@@ -54,6 +54,7 @@ dependencies = [
  "winreg",
  "zephyr-core",
  "zephyr-kernel",
+ "zephyr-kernel-install",
  "zephyr-unlock",
  "zip",
 ]

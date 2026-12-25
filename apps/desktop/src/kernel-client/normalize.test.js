@@ -26,6 +26,21 @@ describe('direct Clash controller', () => {
         expect(() => normalize({}, 'unknown')).toThrow();
     });
 
+    it('identifies installations by family and cancels only the issued ticket', async () => {
+        const invoke = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce('ticket').mockResolvedValueOnce(true);
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const bridge = await import('../kernel-client.js');
+        expect(await bridge.listKernels()).toEqual([]);
+        const ticket = await bridge.installKernel('sing-box');
+        expect(await bridge.cancelKernelInstall('sing-box', ticket)).toBe(true);
+        expect(invoke.mock.calls).toEqual([
+            ['list_kernels', undefined],
+            ['install_kernel', { kind: 'sing-box' }],
+            ['cancel_kernel_install', { kind: 'sing-box', ticket: 'ticket' }],
+        ]);
+    });
+
     it('keeps both streams unwrapped and touches no frame fields', () => {
         expect(client.getConnections).toBe(api.getConnections);
         expect(client.connectTraffic).toBe(traffic.connectTraffic);

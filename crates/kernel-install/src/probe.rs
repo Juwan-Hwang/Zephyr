@@ -22,8 +22,17 @@ pub struct ProbedBuild {
 impl StagedBuild {
     /// Verify again before execution and after both isolated checks.
     pub fn install(self) -> io::Result<ProbedBuild> {
+        self.install_if(|| true)
+    }
+
+    /// Only the current worker may commit, even if a blocking probe finished
+    /// after every subscriber cancelled and another transfer has started.
+    pub fn install_if(self, admit: impl FnOnce() -> bool) -> io::Result<ProbedBuild> {
         self.verify()?;
         let features = probe(&self.executable(), self.identity(), &self.home)?;
+        if !admit() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let plan = self.plan.clone();
         let identity = self.identity.clone();
         let dir = self.publish()?;

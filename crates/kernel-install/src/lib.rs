@@ -4,6 +4,7 @@
 #[cfg(target_os = "linux")]
 mod linux;
 mod probe;
+pub mod transfer;
 pub use probe::ProbedBuild;
 
 use flate2::read::GzDecoder;
@@ -28,6 +29,15 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "kernel build integrity check failed",
     )
+}
+
+/// Private download space on the destination volume. No archive path or URL is
+/// accepted from IPC. Dropping the guard also cleans up a cancelled transfer.
+pub fn download_workspace(root: &Path, kind: KernelKind) -> io::Result<TempDir> {
+    pinned_plan(kind).map_err(io::Error::other)?;
+    fs::create_dir_all(root)?;
+    let home = child_dir(root, kind.id())?;
+    private_workspace(&child_dir(&home, ".staging")?, "download-")
 }
 
 /// Private candidate. Dropping it discards every file as a unit.

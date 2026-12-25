@@ -163,6 +163,8 @@ pub(crate) struct Settings {
     custom_args: Vec<String>,
     #[serde(default)]
     kernel: zephyr_kernel::KernelSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kernel_mirror: Option<String>,
     #[serde(default)]
     kernel_args: std::collections::BTreeMap<zephyr_kernel::KernelKind, Vec<String>>,
     #[serde(default)]
@@ -2099,6 +2101,7 @@ fn patch_settings_blocking(
             modified = true;
         }
         patch_field!(custom_args);
+        patch_field!(kernel_mirror);
         if let Some(value) = map.get("sys_proxy_bypass") {
             if value.is_null() {
                 guard.sys_proxy_bypass.clear();
@@ -2995,6 +2998,7 @@ pub fn run() {
 
     builder = builder
         .manage(CoreState(Mutex::new(CoreData::new())))
+        .manage(kernel::install::Installations::default())
         .manage(TrayState::default())
         .manage(RateLimiter::new())
         .manage(ShortcutRegistry::default())
@@ -3578,6 +3582,9 @@ pub fn run() {
             get_flatpak_mode,
             set_ui_scale,
             kernel::commands::get_kernel_info,
+            kernel::install::list_kernels,
+            kernel::install::install_kernel,
+            kernel::install::cancel_kernel_install,
             start_core,
             stop_core,
             list_configs,

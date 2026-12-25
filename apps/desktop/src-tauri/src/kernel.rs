@@ -6,6 +6,7 @@
 
 pub(crate) mod commands;
 pub mod control;
+pub(crate) mod install;
 pub(crate) mod launch;
 pub(crate) mod preflight;
 pub(crate) mod reload;

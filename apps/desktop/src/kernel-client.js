@@ -13,6 +13,23 @@ export function getKernelInfo() {
     return invoke(COMMANDS.GET_KERNEL_INFO);
 }
 
+export function listKernels() {
+    return invoke(COMMANDS.LIST_KERNELS);
+}
+
+/** @param {string} kind */
+export function installKernel(kind) {
+    return invoke(COMMANDS.INSTALL_KERNEL, { kind });
+}
+
+/**
+ * @param {string} kind
+ * @param {string} ticket
+ */
+export function cancelKernelInstall(kind, ticket) {
+    return invoke(COMMANDS.CANCEL_KERNEL_INSTALL, { kind, ticket });
+}
+
 export {
     getConfig, patchConfig, reloadConfig, getProxies, getProxiesMerged,
     getProxyProviders, getProxyRecord, switchProxy, switchProxyResult,

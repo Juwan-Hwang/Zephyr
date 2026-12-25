@@ -457,10 +457,34 @@ async fn managed_proxy_endpoint(app: &tauri::AppHandle) -> Option<ProxyEndpoint>
         .and_then(|(endpoint, _ranges)| endpoint)
 }
 
+/// Stream into the installer's private workspace. Transport details never
+/// enter kernel IPC, and the caller validates the exact archive digest.
+pub(crate) async fn download_extension(
+    app: &tauri::AppHandle,
+    url: &str,
+    path: &std::path::Path,
+    size: u64,
+    mut progress: impl FnMut(u64) + Send,
+) -> Result<(), ()> {
+    let clients = build_github_client(Some(app)).await.map_err(|_client| ())?;
+    let received = stream_asset_to_file(
+        &clients,
+        url,
+        path,
+        size,
+        "extension download",
+        |bytes, _, _| progress(bytes),
+    )
+    .await
+    .map_err(|_transfer| ())?;
+    (received == size).then_some(()).ok_or(())
+}
+
 /// Build the clients used by *streamed* update/asset requests.
 async fn build_github_client(app: Option<&tauri::AppHandle>) -> Result<UpdateClients, String> {
     build_update_clients(app, || {
         reqwest::Client::builder()
+            .https_only(true)
             .user_agent(format!("Zephyr/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             // These clients stream multi-megabyte assets (`bytes_stream()`), and

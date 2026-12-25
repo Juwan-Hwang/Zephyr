@@ -27,6 +27,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 zephyr-core = { path = "../../../crates/core", version = "0.1.0" }
 zephyr-kernel = { path = "../../../crates/kernel", version = "0.1.0" }
+zephyr-kernel-install = { path = "../../../crates/kernel-install", version = "0.1.0" }
 zephyr-unlock = { path = "../../../crates/unlock", version = "0.1.0" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-autostart = "2"
