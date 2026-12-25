@@ -6,7 +6,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Read as _, Write as _},
+    io::{self, Read as _},
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
@@ -22,16 +22,7 @@ struct BoundFile {
 
 impl BoundFile {
     fn create(path: &Path, bytes: &[u8]) -> io::Result<Self> {
-        let mut options = File::options();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        crate::write_new_private_file(path, bytes)?;
         Ok(Self {
             len: bytes.len() as u64,
             digest: Sha256::digest(bytes).into(),
@@ -44,6 +35,8 @@ impl BoundFile {
             return Err(invalid());
         }
         let file = File::open(path)?;
+        #[cfg(windows)]
+        crate::windows::verify_file(&file)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
@@ -73,8 +66,35 @@ impl BoundFile {
     }
 }
 
+struct Workspace {
+    #[cfg(windows)]
+    protected: crate::windows::PrivateDirectory,
+    #[cfg_attr(windows, allow(dead_code))] // Drop the guard after the directory handle.
+    outer: TempDir,
+}
+
+impl Workspace {
+    fn new(parent: &Path) -> io::Result<Self> {
+        let outer = private_workspace(parent, ".candidate-")?;
+        Ok(Self {
+            #[cfg(windows)]
+            protected: crate::windows::PrivateDirectory::create(outer.path())?,
+            outer,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        #[cfg(windows)]
+        {
+            self.protected.path()
+        }
+        #[cfg(not(windows))]
+        self.outer.path()
+    }
+}
+
 struct Candidate {
-    directory: TempDir,
+    directory: Workspace,
     config: BoundFile,
     filename: &'static str,
     dependencies: BTreeMap<String, BoundFile>,
@@ -90,7 +110,7 @@ impl Candidate {
             return Err(invalid());
         }
         let spec = config.kind().extension_probe().ok_or_else(invalid)?;
-        let directory = private_workspace(parent, ".candidate-")?;
+        let directory = Workspace::new(parent)?;
         let mut remaining = MAX_TOTAL;
         let mut dependencies = BTreeMap::new();
         for (name, bytes) in approved {
@@ -115,6 +135,8 @@ impl Candidate {
     }
 
     fn verify(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        self.directory.protected.verify()?;
         let dir = self.directory.path();
         let meta = dir.symlink_metadata()?;
         if !meta.is_dir() || fs::read_dir(dir)?.count() != self.dependencies.len() + 1 {

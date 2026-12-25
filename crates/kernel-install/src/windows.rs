@@ -46,3 +46,291 @@ pub(super) fn elevated() -> io::Result<bool> {
     }
     Ok(elevation.TokenIsElevated != 0)
 }
+
+use std::{
+    ffi::{c_void, CStr, CString},
+    fs::File,
+    os::windows::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
+    path::{Path, PathBuf},
+};
+use windows_sys::Win32::{
+    Foundation::{LocalFree, ERROR_SUCCESS},
+    Security::{
+        Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorA, ConvertSidToStringSidA,
+            ConvertStringSecurityDescriptorToSecurityDescriptorA, GetSecurityInfo, SetSecurityInfo,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
+        },
+        GetSecurityDescriptorDacl, TokenUser, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_USER,
+    },
+    Storage::FileSystem::{
+        CreateDirectoryW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        READ_CONTROL,
+    },
+};
+
+/// Each successful conversion or GetSecurityInfo returns a LocalFree allocation.
+struct Local(*mut c_void);
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        // SAFETY: Only successful calls transferring ownership construct Local.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+fn denied() -> io::Error {
+    io::ErrorKind::PermissionDenied.into()
+}
+
+fn user_sid() -> io::Result<String> {
+    // The returned SID lives inside this buffer. Keep its TOKEN_USER header
+    // aligned and do not move the buffer before converting the SID.
+    #[repr(C)]
+    struct User {
+        header: TOKEN_USER,
+        sid: [u32; 17],
+    }
+    let token = process_token()?;
+    let mut user = User {
+        header: TOKEN_USER::default(),
+        sid: [0; 17],
+    };
+    let size = u32::try_from(std::mem::size_of::<User>()).map_err(io::Error::other)?;
+    let mut returned = 0;
+    // SAFETY: user has space for TOKEN_USER and SECURITY_MAX_SID_SIZE bytes.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            ptr::from_mut(&mut user).cast(),
+            size,
+            &mut returned,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut text = ptr::null_mut();
+    // SAFETY: TokenUser succeeded and its backing buffer is still in scope.
+    if unsafe { ConvertSidToStringSidA(user.header.User.Sid, &mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _owned = Local(text.cast());
+    // SAFETY: ConvertSidToStringSidA returned a terminated ASCII string.
+    unsafe { CStr::from_ptr(text.cast()) }
+        .to_str()
+        .map(str::to_owned)
+        .map_err(io::Error::other)
+}
+
+struct Descriptor(Local);
+
+impl Descriptor {
+    fn private(directory: bool) -> io::Result<Self> {
+        let sid = user_sid()?;
+        let flags = if directory { "OICI" } else { "" };
+        Self::parse(&format!("D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;{sid})"))
+    }
+
+    fn parse(sddl: &str) -> io::Result<Self> {
+        let text = CString::new(sddl).map_err(io::Error::other)?;
+        let mut out = ptr::null_mut();
+        // SAFETY: text is a terminated string and out receives the descriptor.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorA(
+                text.as_ptr().cast(),
+                SDDL_REVISION_1,
+                &mut out,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(Local(out)))
+    }
+
+    fn read(file: &File) -> io::Result<Self> {
+        let mut out = ptr::null_mut();
+        // SAFETY: The file remains open and out receives the complete descriptor.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut out,
+            )
+        };
+        if status != ERROR_SUCCESS || out.is_null() {
+            return Err(denied());
+        }
+        Ok(Self(Local(out)))
+    }
+
+    fn raw(&self) -> *mut c_void {
+        (self.0).0
+    }
+
+    fn apply(&self, file: &File) -> io::Result<()> {
+        let mut acl = ptr::null_mut();
+        let mut present = 0;
+        let mut defaulted = 0;
+        // SAFETY: All three outputs are writable and the descriptor owns the ACL.
+        if unsafe { GetSecurityDescriptorDacl(self.raw(), &mut present, &mut acl, &mut defaulted) }
+            == 0
+            || present == 0
+            || acl.is_null()
+        {
+            return Err(denied());
+        }
+        // SAFETY: The handle has WRITE_DAC. The descriptor owns the ACL throughout.
+        let status = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                acl,
+                ptr::null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    fn dacl(&self) -> io::Result<Vec<u8>> {
+        let mut text = ptr::null_mut();
+        // SAFETY: self owns a live descriptor and text is a writable out pointer.
+        if unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorA(
+                self.raw(),
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let _owned = Local(text.cast());
+        // SAFETY: The converter returns a terminated string owned by _owned.
+        let bytes = unsafe { CStr::from_ptr(text.cast()) }.to_bytes();
+        // Windows may retain the auto-inheritance history bit. Require the
+        // protected bit and exactly the same access entries in both cases.
+        let entries = bytes
+            .strip_prefix(b"D:PAI(")
+            .or_else(|| bytes.strip_prefix(b"D:P("))
+            .ok_or_else(denied)?;
+        Ok(entries.to_vec())
+    }
+
+    fn verify(&self, file: &File, directory: bool) -> io::Result<()> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file is open for attribute reads and info is a typed output.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+            || (!directory && info.nNumberOfLinks != 1)
+            || Self::read(file)?.dacl()? != self.dacl()?
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn protect(file: &File) -> io::Result<()> {
+    let policy = Descriptor::private(false)?;
+    policy.apply(file)?;
+    policy.verify(file, false)
+}
+
+pub(super) fn verify_file(file: &File) -> io::Result<()> {
+    Descriptor::private(false)?.verify(file, false)
+}
+
+/// The outer TempDir supplies uniqueness and cleanup only. Create the actual
+/// working directory with its private descriptor already installed. Retain a
+/// handle without delete sharing until the entire candidate is released.
+pub(super) struct PrivateDirectory {
+    handle: File,
+    path: PathBuf,
+}
+
+impl PrivateDirectory {
+    pub(super) fn create(parent: &Path) -> io::Result<Self> {
+        let path = parent.canonicalize()?.join("private");
+        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let policy = Descriptor::private(true)?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
+                .map_err(io::Error::other)?,
+            lpSecurityDescriptor: policy.raw(),
+            bInheritHandle: 0,
+        };
+        // SAFETY: name is terminated and policy owns the descriptor for this call.
+        if unsafe { CreateDirectoryW(name.as_ptr(), &raw const attrs) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = File::options()
+            .read(true)
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)?;
+        policy.verify(&handle, true)?;
+        Ok(Self { handle, path })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn verify(&self) -> io::Result<()> {
+        Descriptor::private(true)?.verify(&self.handle, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
+
+    #[test]
+    fn permissive_parent_does_not_grant_access_to_candidates() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let permissive = Descriptor::parse("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)(A;OICI;FR;;;BU)")?;
+        let root = File::options()
+            .read(true)
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(parent.path())?;
+        permissive.apply(&root)?;
+        let protected = PrivateDirectory::create(parent.path())?;
+        protected.verify()?;
+        for name in ["config.json", "rule.srs"] {
+            let path = protected.path().join(name);
+            crate::write_new_private_file(&path, b"payload")?;
+            let file = File::options()
+                .read(true)
+                .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | WRITE_DAC)
+                .open(path)?;
+            verify_file(&file)?;
+            permissive.apply(&file)?;
+            assert!(verify_file(&file).is_err());
+        }
+        Ok(())
+    }
+}

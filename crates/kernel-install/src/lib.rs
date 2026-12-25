@@ -7,6 +7,8 @@ pub use lease::{uninstall, RetiredBuild};
 #[cfg(target_os = "linux")]
 mod linux;
 pub mod plans;
+mod private;
+pub use private::write_new_private_file;
 mod probe;
 pub mod transfer;
 #[cfg(windows)]
