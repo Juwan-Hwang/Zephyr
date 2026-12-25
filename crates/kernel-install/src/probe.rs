@@ -282,15 +282,34 @@ pub fn version_output(command: &mut Command) -> io::Result<Output> {
     bounded_output(command, Duration::from_secs(3), &|| true)
 }
 
+/// The isolated primary check passes the verified executable as fd 0.
+/// Only the exit status may escape, never configuration diagnostics.
+#[cfg(target_os = "linux")]
+pub(crate) fn isolated_check(command: &mut Command, active: &dyn Fn() -> bool) -> io::Result<()> {
+    if !collect_output(command, PROBE_TIMEOUT, active)?
+        .status
+        .success()
+    {
+        return Err(invalid());
+    }
+    check_active(active)
+}
+
 fn bounded_output(
     command: &mut Command,
     timeout: Duration,
     active: &dyn Fn() -> bool,
 ) -> io::Result<Output> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    command.stdin(Stdio::null());
+    collect_output(command, timeout, active)
+}
+
+fn collect_output(
+    command: &mut Command,
+    timeout: Duration,
+    active: &dyn Fn() -> bool,
+) -> io::Result<Output> {
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
     check_active(active)?;
     let mut child = command.spawn()?;
     let result = collect(&mut child, timeout, active);

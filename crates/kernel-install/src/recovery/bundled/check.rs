@@ -1,0 +1,151 @@
+//! Linux rollback checks use the pinned static executable, an empty root
+//! and a private network namespace. No mutable state from the live home is
+//! mounted. Never retry without isolation when user namespaces are disabled.
+use super::{BundledLaunch, BundledSource};
+use crate::{
+    invalid, private_workspace,
+    probe::{isolated_check, MAX_DEPENDENCIES, MAX_TOTAL},
+    read_provider_file,
+    recovery::codec::DOCUMENT,
+    write_new_private_file, ProviderFile,
+};
+use sha2::Digest as _;
+use std::{
+    collections::BTreeMap, fs, io, os::unix::fs::MetadataExt as _, path::Path, process::Command,
+    sync::Arc,
+};
+use zephyr_kernel::{Kernel, LaunchMode};
+
+/// Non-serializable. Only this delivery and the files checked with it may
+/// take part in the handoff. Staging disappears before returning the receipt.
+pub struct BundledCheck {
+    launch: Arc<BundledLaunch>,
+    delivered: Box<[u8]>,
+    files: Vec<ProviderFile>,
+}
+
+fn isolated(launch: &BundledLaunch, work: &Path, active: &dyn Fn() -> bool) -> io::Result<()> {
+    let wrapper = Path::new("/usr/bin/bwrap");
+    let meta = wrapper.symlink_metadata()?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o6022 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let spec = Kernel::default()
+        .launch(launch.paths(), LaunchMode::Check, &[])
+        .map_err(|_args| invalid())?;
+    // Bind the checked handle via the inherited descriptor. Keep all
+    // profile text, dependency names and credentials off the command line.
+    let mut child = Command::new(wrapper);
+    child
+        .env_clear()
+        .current_dir(work)
+        .stdin(launch.executable.try_clone()?)
+        .args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/proc/self/fd/0",
+            "/kernel",
+            "--ro-bind",
+        ])
+        .arg(work)
+        .args(["/work", "--chdir", "/work", "--", "/kernel"])
+        .args(spec.args);
+    launch.confirm()?;
+    isolated_check(&mut child, active)
+}
+
+fn stage(
+    launch: &BundledLaunch,
+    work: &Path,
+    dependencies: &BTreeMap<String, [u8; 32]>,
+    active: &dyn Fn() -> bool,
+) -> io::Result<(Vec<ProviderFile>, Vec<ProviderFile>)> {
+    let mut live = Vec::new();
+    let mut staged = Vec::new();
+    let mut budget = MAX_TOTAL;
+    for (relative, digest) in dependencies {
+        // read_provider_file checks every component before we may use it
+        // below the private staging directory, including nested paths.
+        let home = &launch.paths().home;
+        let bytes = read_provider_file(home, relative, budget, active)?;
+        budget = budget.checked_sub(bytes.len() as u64).ok_or_else(invalid)?;
+        live.push(ProviderFile::verify(home, relative, *digest, active)?);
+        let path = work.join(relative);
+        fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
+        write_new_private_file(&path, &bytes)?;
+        staged.push(ProviderFile::verify(work, relative, *digest, active)?);
+    }
+    Ok((live, staged))
+}
+
+impl BundledCheck {
+    /// The host supplies the exact scoped dependency manifest from the
+    /// authenticated context. Missing, changed and unapproved paths fail
+    /// closed. Custom switches that could skip the check are not accepted.
+    pub fn prepare(
+        root: &Path,
+        launch: Arc<BundledLaunch>,
+        source: &BundledSource<'_>,
+        dependencies: &BTreeMap<String, [u8; 32]>,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let standard = Kernel::default()
+            .launch(launch.paths(), LaunchMode::Run, &[])
+            .map_err(|_args| invalid())?;
+        if standard != *launch.run()
+            || dependencies.len() > MAX_DEPENDENCIES
+            || !(1..=DOCUMENT).contains(&source.delivered.len())
+            || root.canonicalize()? == launch.paths().home.canonicalize()?
+        {
+            return Err(invalid());
+        }
+        source.verify_projection()?;
+        launch.confirm()?;
+        let directory = private_workspace(root, ".rollback-")?;
+        let work = directory.path();
+        let filename = super::name(&launch.paths().rendered)?;
+        write_new_private_file(&work.join(filename), source.delivered)?;
+        let (files, mut staged) = stage(&launch, work, dependencies, active)?;
+        staged.push(ProviderFile::verify(
+            work,
+            filename,
+            sha2::Sha256::digest(source.delivered).into(),
+            active,
+        )?);
+        isolated(&launch, work, active)?;
+        ProviderFile::confirm_batch(&staged, work)?;
+        drop(staged);
+        directory.close()?;
+        let receipt = Self {
+            launch,
+            files,
+            delivered: source.delivered.into(),
+        };
+        receipt.confirm()?;
+        Ok(receipt)
+    }
+
+    /// Short admission check. The caller separately revalidates profile,
+    /// host policy, choices and ownership of the retiring run.
+    pub fn confirm(&self) -> io::Result<()> {
+        self.launch.confirm()?;
+        ProviderFile::confirm_batch(&self.files, &self.launch.paths().home)
+    }
+
+    #[must_use]
+    pub fn launch(&self) -> &BundledLaunch {
+        &self.launch
+    }
+
+    #[must_use]
+    pub fn delivered(&self) -> &[u8] {
+        &self.delivered
+    }
+}

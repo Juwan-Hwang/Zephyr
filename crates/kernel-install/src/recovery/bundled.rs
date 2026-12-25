@@ -1,6 +1,10 @@
 //! Evidence for a disruptive handoff from an ordinary, unprivileged primary.
 //! Keep the actual file and working directory open across the admission wait.
 //! Ordinary startup and PUT do not construct this object.
+#[cfg(target_os = "linux")]
+mod check;
+#[cfg(target_os = "linux")]
+pub use check::BundledCheck;
 mod image;
 pub use image::{BundledImage, BundledSource};
 

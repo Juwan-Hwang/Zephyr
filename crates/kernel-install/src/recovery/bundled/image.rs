@@ -27,7 +27,7 @@ pub struct BundledSource<'a> {
 }
 
 impl BundledSource<'_> {
-    fn verify_projection(&self) -> io::Result<()> {
+    pub(super) fn verify_projection(&self) -> io::Result<()> {
         let rendered = Kernel::default().render(&RenderInput {
             canonical: Canonical::Text(self.effective),
             platform: Platform::current(),
@@ -205,17 +205,10 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official baseline archive"]
-    fn official_bundled_replay() -> io::Result<()> {
+    fn official(home: &std::path::Path) -> io::Result<std::path::PathBuf> {
         use std::{fs, io::Seek as _, os::unix::fs::PermissionsExt as _, path::PathBuf};
-        use zephyr_kernel::{
-            manifest::Manifest,
-            recovery::{Change, Run, Snapshot},
-        };
-        let dir = tempfile::tempdir()?;
-        let home = dir.path();
-        let source = sample();
+        use zephyr_kernel::manifest::Manifest;
+
         let exe = home.join(
             Kernel::default()
                 .descriptor()
@@ -242,6 +235,19 @@ mod tests {
         io::copy(&mut flate2::read::GzDecoder::new(archive), &mut output)?;
         output.set_permissions(fs::Permissions::from_mode(0o700))?;
         drop(output);
+        Ok(exe)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official baseline archive"]
+    fn official_bundled_replay() -> io::Result<()> {
+        use std::fs;
+        use zephyr_kernel::recovery::{Change, Run, Snapshot};
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let source = sample();
+        let exe = official(home)?;
         let verify = |args: &[String]| BundledLaunch::verify(home, &exe, args, &|| true);
         let launch = verify(&[])?;
         let key = [8; 32];
@@ -276,6 +282,57 @@ mod tests {
         fs::copy(&previous, &exe)?;
         assert!(launch.confirm().is_err());
         assert!(source.seal(&launch, &key, id).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires the official baseline archive and unprivileged bubblewrap"]
+    fn official_isolated_check() -> io::Result<()> {
+        use crate::recovery::BundledCheck;
+        use sha2::{Digest as _, Sha256};
+        use std::{collections::BTreeMap, fs, sync::Arc};
+
+        let root = tempfile::tempdir()?;
+        let live = tempfile::tempdir()?;
+        let home = live.path();
+        let exe = official(home)?;
+        let launch = Arc::new(BundledLaunch::verify(home, &exe, &[], &|| true)?);
+        let draft = &launch.paths().rendered;
+        fs::write(draft, b"unapplied")?;
+        let relative = "rules/local.yaml";
+        fs::create_dir(home.join("rules"))?;
+        let content = b"payload: ['+.invalid']\n";
+        fs::write(home.join(relative), content)?;
+        let pins = BTreeMap::from([(relative.to_owned(), Sha256::digest(content).into())]);
+        let prepare = |text: &str, deps: &BTreeMap<_, _>| {
+            BundledCheck::prepare(
+                root.path(),
+                Arc::clone(&launch),
+                &BundledSource {
+                    effective: text,
+                    delivered: text.as_bytes(),
+                    ..sample()
+                },
+                deps,
+                &|| true,
+            )
+        };
+        let text = "rule-providers:\n  local: {type: file, behavior: domain, path: rules/local.yaml}\nrules: ['RULE-SET,local,REJECT','MATCH,DIRECT']\n";
+        let checked = prepare(text, &pins)?;
+        assert_eq!(checked.delivered(), text.as_bytes());
+        assert!(prepare("rules: ['MATCH,missing']\n", &pins).is_err());
+        assert!(prepare(text, &BTreeMap::from([(relative.to_owned(), [0; 32])])).is_err());
+        assert!(prepare(text, &BTreeMap::from([("../other".to_owned(), [0; 32])])).is_err());
+        checked.confirm()?;
+        fs::rename(home.join(relative), home.join("old"))?;
+        fs::write(home.join(relative), content)?;
+        assert!(checked.confirm().is_err());
+        fs::remove_file(home.join(relative))?;
+        assert!(prepare(text, &pins).is_err());
+        assert_eq!(fs::read(draft)?, b"unapplied");
+        assert_eq!(fs::read_dir(root.path())?.count(), 0);
+        assert!(!home.join("cache.db").exists());
         Ok(())
     }
 }
