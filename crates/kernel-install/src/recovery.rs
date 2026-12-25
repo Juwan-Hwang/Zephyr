@@ -1,0 +1,242 @@
+//! One writer per installation. Only bounded, typed metadata goes into the
+//! journal. Hold this lease through reconciliation, never while preparing a
+//! candidate. All methods are blocking and belong on the blocking pool.
+use crate::{
+    invalid,
+    private::{create_or_open, identity, open_private},
+    write_new_private_file,
+};
+use sha2::{Digest as _, Sha256};
+use std::{
+    fs::{self, File},
+    io::{self, Read as _},
+    path::{Path, PathBuf},
+};
+use zephyr_kernel::recovery::{Error, Journal};
+
+const DIRECTORY: &str = ".recovery";
+const LOCK: &str = "owner";
+const RECORD: &str = "transition.v1";
+const LIMIT: u64 = 16 * 1024;
+
+pub struct Store {
+    owner: File,
+    root: PathBuf,
+    uncertain: bool,
+    #[cfg(windows)]
+    _directory: crate::windows::PrivateDirectory,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = self.owner.unlock();
+    }
+}
+
+impl Store {
+    /// Startup without any previous disruptive delivery needs no writes.
+    pub fn existing(home: &Path) -> io::Result<Option<Self>> {
+        match home.join(DIRECTORY).symlink_metadata() {
+            Ok(_) => Self::acquire(home).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn acquire(home: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        let root = crate::private::private_directory(home, DIRECTORY)?;
+        #[cfg(windows)]
+        let directory = crate::windows::PrivateDirectory::persistent(home, DIRECTORY)?;
+        #[cfg(windows)]
+        let root = directory.path().to_owned();
+        let owner = create_or_open(&root.join(LOCK))?;
+        owner.try_lock()?;
+        let store = Self {
+            owner,
+            root,
+            uncertain: false,
+            #[cfg(windows)]
+            _directory: directory,
+        };
+        store.verify()?;
+        Ok(store)
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        if identity(&self.owner)? != identity(&open_private(&self.root.join(LOCK))?)? {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Only a missing record is empty. A torn record, unrecognized field,
+    /// stale copy from another slot or permission failure must block startup.
+    pub fn read(&self) -> io::Result<Journal> {
+        self.read_slot(RECORD)?.map_or_else(
+            || Ok(Journal::default()),
+            |bytes| serde_json::from_slice(&bytes).map_err(|_malformed| invalid()),
+        )
+    }
+
+    /// Recheck the full expected record, including the stop flag. If syncing
+    /// the directory fails after rename the result is ambiguous. The caller
+    /// must reopen and reread before advancing. Do not assume the old state won.
+    pub fn update(
+        &mut self,
+        expected: &Journal,
+        advance: impl FnOnce(&Journal) -> Result<Journal, Error>,
+    ) -> io::Result<Journal> {
+        if self.read()? != *expected {
+            return Err(io::Error::other(Error::Stale));
+        }
+        let next = advance(expected).map_err(io::Error::other)?;
+        if Some(next.revision()) != expected.revision().checked_add(1) {
+            return Err(invalid());
+        }
+        let data = serde_json::to_vec(&next).map_err(|_encoding| invalid())?;
+        self.replace(RECORD, &data)?;
+        Ok(next)
+    }
+
+    fn read_slot(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        self.verify()?;
+        let file = match open_private(&self.root.join(name)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(invalid());
+        }
+        let (sum, body) = bytes.split_at_checked(32).ok_or_else(invalid)?;
+        if sum != checksum(name, body) {
+            return Err(invalid());
+        }
+        Ok(Some(body.to_vec()))
+    }
+
+    fn replace(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
+        if self.uncertain || data.len() as u64 > LIMIT - 32 {
+            return Err(invalid());
+        }
+        self.verify()?;
+        let temp = self.root.join("pending");
+        // A crash before rename can leave only this uncommitted file. Never
+        // promote it, even if its bytes happen to form a valid next record.
+        match open_private(&temp) {
+            Ok(file) => {
+                drop(file);
+                fs::remove_file(&temp)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut bytes = checksum(name, data).to_vec();
+        bytes.extend_from_slice(data);
+        write_new_private_file(&temp, &bytes)?;
+        self.verify()?;
+        let target = self.root.join(name);
+        self.uncertain = true;
+        #[cfg(unix)]
+        {
+            fs::rename(temp, target)?;
+            File::open(&self.root)?.sync_all()?;
+        }
+        #[cfg(windows)]
+        crate::windows::replace_synced(&temp, &target)?;
+        self.uncertain = false;
+        Ok(())
+    }
+}
+
+fn checksum(name: &str, data: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(name)
+        .chain_update([0])
+        .chain_update(data)
+        .finalize()
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zephyr_kernel::recovery::{Change, Resume, Run, Snapshot};
+
+    const TARGET: Change = Change {
+        operation: 12,
+        target: Snapshot {
+            id: [3; 16],
+            run: Run {
+                session: [4; 16],
+                instance: 11,
+                apply: 5,
+            },
+        },
+    };
+
+    #[test]
+    fn one_writer_and_no_resurrection_or_uncommitted_replay() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        assert!(Store::existing(home)?.is_none());
+        assert_eq!(fs::read_dir(home)?.count(), 0);
+        let mut owner = Store::acquire(home)?;
+        assert!(Store::acquire(home).is_err());
+        let initial = owner.read()?;
+        let prepared = owner.update(&initial, |j| j.prepare(TARGET, None))?;
+        let previous = fs::read(owner.root.join(RECORD))?;
+        let applying = owner.update(&prepared, |j| j.apply(TARGET, None))?;
+        write_new_private_file(&owner.root.join("pending"), &previous)?;
+        drop(owner);
+        let mut next = Store::existing(home)?.ok_or_else(invalid)?;
+        assert_eq!(next.read()?, applying);
+        assert!(next.update(&prepared, |j| j.apply(TARGET, None)).is_err());
+        next.update(&applying, Journal::stop)?;
+        assert!(next.update(&applying, |j| j.verified(TARGET)).is_err());
+        assert_eq!(next.read()?.resume(), Resume::Stopped);
+        assert!(!next.root.join("pending").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_or_misplaced_records_are_never_treated_as_a_fresh_start() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::acquire(dir.path())?;
+        store.update(&Journal::default(), |j| j.prepare(TARGET, None))?;
+        let path = store.root.join(RECORD);
+        let mut bytes = fs::read(&path)?;
+        bytes.pop();
+        fs::write(&path, bytes)?;
+        assert!(store.read().is_err());
+        assert!(store.update(&Journal::default(), Journal::stop).is_err());
+        store.replace("other.v1", &serde_json::to_vec(&Journal::default())?)?;
+        fs::copy(store.root.join("other.v1"), &path)?;
+        assert!(store.read().is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_replacement_links_and_loose_modes_revoke_write_authority() -> io::Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::acquire(dir.path())?;
+        let target = store.root.join(RECORD);
+        symlink(store.root.join(LOCK), &target)?;
+        assert!(store.update(&Journal::default(), Journal::stop).is_err());
+        fs::remove_file(&target)?;
+        store.update(&Journal::default(), Journal::stop)?;
+        assert_eq!(target.metadata()?.permissions().mode() & 0o777, 0o600);
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644))?;
+        assert!(store.read().is_err());
+        fs::remove_file(&target)?;
+        fs::remove_file(store.root.join(LOCK))?;
+        let _other = Store::acquire(dir.path())?;
+        assert!(store.update(&Journal::default(), Journal::stop).is_err());
+        Ok(())
+    }
+}

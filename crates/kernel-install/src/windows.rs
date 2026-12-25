@@ -290,7 +290,6 @@ impl PrivateDirectory {
         Self::open(parent, "private", false)
     }
 
-    #[cfg(feature = "singbox")]
     pub(super) fn persistent(parent: &Path, name: &str) -> io::Result<Self> {
         Self::open(parent, name, true)
     }
@@ -329,6 +328,27 @@ impl PrivateDirectory {
     pub(super) fn verify(&self) -> io::Result<()> {
         Descriptor::private(true)?.verify(&self.handle, true)
     }
+}
+
+/// Both paths are host-controlled children of the same verified directory.
+pub(super) fn replace_synced(source: &Path, target: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let source_wide: Vec<_> = source.as_os_str().encode_wide().chain([0]).collect();
+    let target_wide: Vec<_> = target.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: both UTF-16 buffers are terminated and remain live for this call.
+    let ok = unsafe {
+        MoveFileExW(
+            source_wide.as_ptr(),
+            target_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

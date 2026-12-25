@@ -11,6 +11,7 @@ mod linux;
 pub mod plans;
 mod private;
 mod provider_file;
+pub mod recovery;
 pub use private::write_new_private_file;
 pub use provider_file::{read_provider_file, ProviderFile};
 mod probe;
