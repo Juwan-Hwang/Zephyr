@@ -504,10 +504,15 @@ mod tests {
         let path = temp.path().join("cache.db");
         let file = std::fs::File::create(&path).unwrap();
         file.try_lock().unwrap();
+        let shared_description = file.try_clone().unwrap();
         assert!(remove_unused_cache(&path).is_err());
         assert!(path.exists());
+        // Parallel fork/exec tests may briefly share the open file description.
+        // Release the writer's lock explicitly before testing reclamation.
+        file.unlock().unwrap();
         drop(file);
         remove_unused_cache(&path).unwrap();
+        drop(shared_description);
         assert!(!path.exists());
         remove_unused_cache(&path).unwrap();
     }
