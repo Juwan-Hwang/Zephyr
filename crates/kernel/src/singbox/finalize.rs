@@ -97,10 +97,50 @@ impl AuditedConfig {
 }
 
 impl BoundRules {
+    fn restore_defaults(
+        &mut self,
+        paths: &Paths,
+        selections: &[Selection<'_>],
+    ) -> Result<(), AuditIssue> {
+        if paths.restore.is_empty() {
+            return Ok(());
+        }
+        let mut pending = BTreeMap::new();
+        for &index in &paths.restore {
+            let pair = selections.get(index).ok_or(AuditIssue::Translation)?;
+            pending.insert(pair.group, pair.member);
+        }
+        let output = &mut self.managed.0.output;
+        for item in output
+            .get_mut("outbounds")
+            .and_then(Value::as_array_mut)
+            .ok_or(AuditIssue::Translation)?
+        {
+            let tag = item
+                .get("tag")
+                .and_then(Value::as_str)
+                .ok_or(AuditIssue::Translation)?;
+            if let Some(member) = pending.remove(tag) {
+                item.as_object_mut()
+                    .ok_or(AuditIssue::Translation)?
+                    .insert("default".to_owned(), Value::from(member));
+            }
+        }
+        if !pending.is_empty() {
+            return Err(AuditIssue::Translation);
+        }
+        super::slots::validate_selectors(output)
+            .map_err(|index| AuditIssue::Path(PathIssue::Selector(index)))
+    }
+
     /// All checks run on the same frozen output. Count losses by source
     /// index, never by the number of diagnostics emitted for a node.
-    pub fn finish(self, selections: &[Selection<'_>]) -> Result<AuditedConfig, AuditIssue> {
+    pub fn finish(mut self, selections: &[Selection<'_>]) -> Result<AuditedConfig, AuditIssue> {
         let paths = self.audit_paths(selections).map_err(AuditIssue::Path)?;
+        // Prove the translator preserved source defaults first. The only
+        // permitted overrides are unique, audited selector/member pairs.
+        // Apply them before the first connection, including on GLOBAL.
+        self.restore_defaults(&paths, selections)?;
         let routes = self.audit_routes().map_err(AuditIssue::Route)?;
         let listeners = self.audit_listeners().map_err(AuditIssue::Listener)?;
         self.audit_dns().map_err(AuditIssue::Dns)?;

@@ -800,6 +800,64 @@ mod tests {
     }
 
     #[test]
+    fn only_verified_manual_and_opted_in_choices_become_initial_defaults() -> Result<(), PathIssue>
+    {
+        for remember in [false, true] {
+            let source = format!("{SOURCE}profile: {{store-selected: {remember}}}\n");
+            for origin in [
+                SelectionOrigin::Remembered,
+                SelectionOrigin::Manual,
+                SelectionOrigin::Automatic,
+            ] {
+                let selections = [
+                    selected("DIRECT", origin),
+                    Selection {
+                        group: "GLOBAL",
+                        member: "G",
+                        origin,
+                    },
+                ];
+                let result = bound(&source)?.finish(&selections);
+                if origin == SelectionOrigin::Remembered && !remember {
+                    assert_eq!(
+                        result.err(),
+                        Some(crate::managed::AuditIssue::Path(PathIssue::Selection(
+                            0,
+                            ImpactCode::SelectionLost
+                        )))
+                    );
+                    continue;
+                }
+                let config = result.map_err(|_issue| PathIssue::Graph)?;
+                assert_eq!(config.remember_selections(), remember);
+                let automatic = origin == SelectionOrigin::Automatic;
+                assert_eq!(
+                    config.paths().restore,
+                    if automatic { vec![] } else { vec![0, 1] }
+                );
+                let output: Json =
+                    serde_json::from_slice(config.bytes()).map_err(|_e| PathIssue::Graph)?;
+                let nodes = output
+                    .get("outbounds")
+                    .and_then(Json::as_array)
+                    .ok_or(PathIssue::Graph)?;
+                for (tag, initial, restored) in [("G", "A", "DIRECT"), ("GLOBAL", "DIRECT", "G")] {
+                    let node = nodes
+                        .iter()
+                        .find(|v| v.get("tag").and_then(Json::as_str) == Some(tag))
+                        .ok_or(PathIssue::Graph)?;
+                    let default = node
+                        .get("default")
+                        .or_else(|| node.pointer("/outbounds/0"))
+                        .and_then(Json::as_str);
+                    assert_eq!(default, Some(if automatic { initial } else { restored }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn automatic_observations_are_not_restorable_manual_choices() -> Result<(), PathIssue> {
         let rules = bound(&SOURCE.replace("type: select", "type: url-test"))?;
         let observation = selected("A", SelectionOrigin::Automatic);
