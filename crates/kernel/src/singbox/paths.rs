@@ -1076,6 +1076,35 @@ mod tests {
     }
 
     #[test]
+    fn dns_ipv6_is_opt_in_independent_of_top_level_and_listener_family() -> Result<(), PathIssue> {
+        for address in ["127.0.0.1:1053", "[::1]:1053"] {
+            for top in ["", "ipv6: true\n", "ipv6: false\n"] {
+                for flag in ["", "ipv6: false, ", "ipv6: true, "] {
+                    let config = format!("{SOURCE}{top}dns: {{{flag}enable: true, listen: '{address}', nameserver: ['127.0.0.1:15353']}}\n");
+                    let mut candidate = bound(&config)?;
+                    candidate.audit_dns().map_err(|_issue| PathIssue::Graph)?;
+                    let dns = candidate
+                        .managed
+                        .0
+                        .output
+                        .get_mut("dns")
+                        .and_then(Json::as_object_mut)
+                        .ok_or(PathIssue::Graph)?;
+                    if flag == "ipv6: true, " {
+                        assert!(dns
+                            .insert("strategy".to_owned(), json!("ipv4_only"))
+                            .is_none());
+                    } else {
+                        assert_eq!(dns.remove("strategy"), Some(json!("ipv4_only")));
+                    }
+                    assert_eq!(candidate.audit_dns(), Err(ImpactCode::ProtectionLost));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn local_dns_socket_requires_a_dedicated_rule_and_unoccupied_loopback() -> Result<(), PathIssue>
     {
         use crate::singbox::listeners::Protocol;

@@ -499,7 +499,10 @@ impl BoundRules {
         if !rules.is_empty() {
             fields.insert("rules".to_owned(), json!(rules));
         }
-        if dns.get("ipv6").and_then(Yaml::as_bool) == Some(false) {
+        if !dns
+            .get("ipv6")
+            .map_or(Ok(false), |v| v.as_bool().ok_or(LOST))?
+        {
             fields.insert("strategy".to_owned(), json!("ipv4_only"));
         }
         if actual != &expected || resolver != main {

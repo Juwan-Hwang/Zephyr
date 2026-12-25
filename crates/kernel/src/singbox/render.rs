@@ -196,6 +196,9 @@ pub fn translate(
             serde_yaml::to_string(working).map_err(|_error| TranslationIssue::InvalidSource)?;
         let (mut config, mut findings) = parse_source(working, &yaml, &opts.parse)?;
         if let Some(dns) = config.dns.as_mut().filter(|dns| dns.enable) {
+            // Mihomo suppresses AAAA by default, independently of the top-level
+            // IPv6 switch and the address family of the local DNS listener.
+            dns.ipv6.get_or_insert(false);
             for (pattern, _) in &mut dns.nameserver_policy {
                 *pattern = super::dns::policy_members(pattern)
                     .map_err(|_lost| TranslationIssue::InvalidSource)?
