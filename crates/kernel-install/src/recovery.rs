@@ -39,12 +39,18 @@ pub struct Store {
     owner: File,
     root: PathBuf,
     uncertain: bool,
+    retired: std::collections::BTreeSet<[u8; 16]>,
     #[cfg(windows)]
     _directory: crate::windows::PrivateDirectory,
 }
 
 impl Drop for Store {
     fn drop(&mut self) {
+        // The blocking worker has left the short admission section. Keep
+        // the original lease so no new writer can race reference checks.
+        if !self.uncertain {
+            let _ = self.reap_retired();
+        }
         let _ = self.owner.unlock();
     }
 }
@@ -153,6 +159,7 @@ impl Store {
             owner,
             root,
             uncertain: false,
+            retired: std::collections::BTreeSet::new(),
             #[cfg(windows)]
             _directory: directory,
         };
@@ -237,8 +244,14 @@ impl Store {
             references.push(item.references(self.root.parent().ok_or_else(invalid)?)?);
         }
         let data = serde_json::to_vec(&(&next, references)).map_err(|_encoding| invalid())?;
+        if !fresh.is_empty() {
+            self.reap_retired()?;
+            self.require_capacity(fresh)?;
+        }
         self.publish_snapshots(expected, &next, fresh)?;
         self.replace(RECORD, &data)?;
+        self.retired
+            .extend(current.snapshot_ids().difference(&keep).copied());
         Ok(next)
     }
 
@@ -335,13 +348,20 @@ mod tests {
         Store::request_stop(root.path())?;
         assert!(store.reconcile_stop().is_err());
         assert!(store.stop_requested()?);
+        // This is a test-owned handle, never passed to a child. Do not
+        // wait for unrelated concurrent forks to reach exec and close it.
+        #[cfg(unix)]
+        live.unlock()?;
         drop((store, live));
         for _ in 0..2 {
             let (writer, record) = Store::startup(root.path())?.ok_or_else(invalid)?;
             assert_eq!(record, empty);
             assert_eq!(record.resume(), Resume::Normal);
             assert!(!writer.stop_requested()?);
-            drop(primary_input(root.path())?);
+            let ordinary = primary_input(root.path())?;
+            #[cfg(unix)]
+            ordinary.unlock()?;
+            drop(ordinary);
         }
         Ok(())
     }

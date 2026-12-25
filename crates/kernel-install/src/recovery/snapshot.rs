@@ -5,7 +5,7 @@ use aes_gcm::{aead::Generate as _, AeadInOut as _, Aes256Gcm, KeyInit as _, Nonc
 use std::{
     fs,
     io::{self, Read as _},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use zephyr_kernel::recovery::{Change, Journal, Snapshot};
 
@@ -13,6 +13,9 @@ const PREFIX: &str = "snapshot.v1-";
 // Both dependency batches (32 + 128 MiB), three documents (48 MiB),
 // four metadata fields (4 MiB) and bounded managed record framing.
 const MAX_BYTES: u64 = 216 * 1024 * 1024;
+// At most three previous references plus two newly sealed images.
+// Leave room for one interrupted write, never grow without bound.
+const MAX_IMAGES: usize = 6;
 const NONCE: usize = 12;
 const OVERHEAD: u64 = 16 + NONCE as u64;
 
@@ -30,10 +33,37 @@ pub struct SealedSnapshot {
 }
 
 struct BuildPin {
-    root: PathBuf,
+    root: fs::File,
     digest: [u8; 32],
     _lease: crate::lease::Lease,
 }
+
+fn open_root(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{open, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(open(path, flags, Mode::empty())?.into())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+}
+
+#[cfg(unix)]
+use crate::private::identity as directory_id;
+#[cfg(windows)]
+use crate::windows::directory_identity as directory_id;
 
 impl SealedSnapshot {
     pub fn seal(key: &[u8; 32], id: [u8; 16], mut bytes: Vec<u8>) -> io::Result<Self> {
@@ -61,7 +91,7 @@ impl SealedSnapshot {
             .parent()
             .and_then(Path::parent)
             .ok_or_else(invalid)?;
-        let root = home.parent().ok_or_else(invalid)?.to_owned();
+        let root = open_root(home.parent().ok_or_else(invalid)?)?;
         let mut digest = [0; 32];
         hex::decode_to_slice(build.plan.expected_sha256.as_str(), &mut digest)
             .map_err(|_hex| invalid())?;
@@ -77,14 +107,71 @@ impl SealedSnapshot {
     }
 
     pub(super) fn references(&self, root: &Path) -> io::Result<([u8; 16], Vec<[u8; 32]>)> {
-        if self.builds.iter().any(|pin| pin.root != root) {
-            return Err(invalid());
+        if !self.builds.is_empty() {
+            let expected = directory_id(&open_root(root)?)?;
+            for pin in &self.builds {
+                if directory_id(&pin.root)? != expected {
+                    return Err(invalid());
+                }
+            }
         }
         Ok((self.id, self.builds.iter().map(|pin| pin.digest).collect()))
     }
 }
 
+fn snapshot_id(name: &std::ffi::OsStr) -> Option<[u8; 16]> {
+    let suffix = name.to_str()?.strip_prefix(PREFIX)?;
+    let mut id = [0; 16];
+    hex::decode_to_slice(suffix, &mut id).ok()?;
+    (hex::encode(id) == suffix).then_some(id)
+}
+
 impl Store {
+    /// No directory scan on cancellation or promotion. Normal cleanup
+    /// visits just the retired IDs on the blocking worker, before releasing
+    /// the writer or starting another large reservation. A later startup
+    /// can recover leftovers from an interrupted or failed unlink.
+    pub(super) fn reap_retired(&mut self) -> io::Result<()> {
+        if self.retired.is_empty() {
+            return Ok(());
+        }
+        if self.uncertain {
+            return Err(invalid());
+        }
+        let keep = self.read()?.snapshot_ids();
+        for &id in &self.retired {
+            if keep.contains(&id) {
+                continue;
+            }
+            self.verify()?;
+            let path = self.root.join(filename(id));
+            match open_private(&path) {
+                Ok(file) => drop(file),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+            fs::remove_file(path)?;
+        }
+        self.retired.clear();
+        Ok(())
+    }
+
+    /// Account for unreferenced files left behind by interrupted writes.
+    /// File count and a per-file ceiling bound aggregate storage together.
+    pub(super) fn require_capacity(&self, fresh: &[SealedSnapshot]) -> io::Result<()> {
+        let mut remaining = MAX_IMAGES.checked_sub(fresh.len()).ok_or_else(invalid)?;
+        for item in fs::read_dir(&self.root)? {
+            let entry = item?;
+            if snapshot_id(&entry.file_name()).is_some() {
+                remaining = remaining.checked_sub(1).ok_or(io::ErrorKind::StorageFull)?;
+                if entry.metadata()?.len() > MAX_BYTES + OVERHEAD {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Supply exactly the newly referenced material, including the base when
     /// leaving an unjournaled run. An existing snapshot cannot be replaced.
     pub fn reserve(
@@ -183,21 +270,19 @@ impl Store {
         let mut count = 0;
         for result in fs::read_dir(&self.root)? {
             let entry = result?;
-            let name = entry.file_name();
-            let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix(PREFIX)) else {
+            let Some(id) = snapshot_id(&entry.file_name()) else {
                 continue;
             };
-            let mut id = [0; 16];
-            if hex::decode_to_slice(suffix, &mut id).is_err()
-                || suffix != hex::encode(id)
-                || keep.contains(&id)
-            {
+            if keep.contains(&id) {
                 continue;
             }
             self.verify()?;
             drop(open_private(&entry.path())?);
             fs::remove_file(entry.path())?;
             count += 1;
+            if count == MAX_IMAGES {
+                break;
+            }
         }
         Ok(count)
     }
@@ -224,6 +309,59 @@ mod tests {
 
     fn sealed(s: Snapshot) -> io::Result<SealedSnapshot> {
         SealedSnapshot::seal(&KEY, s.id, DATA.to_vec())
+    }
+
+    #[test]
+    fn installation_identity_follows_the_directory_and_rejects_another_root() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let child = root.path().join("child");
+        fs::create_dir(&child)?;
+        let held = open_root(root.path())?;
+        let id = directory_id(&held)?;
+        assert_eq!(directory_id(&open_root(&root.path().canonicalize()?)?)?, id);
+        assert_eq!(directory_id(&open_root(&child.join(".."))?)?, id);
+        assert_ne!(directory_id(&open_root(other.path())?)?, id);
+        Ok(())
+    }
+
+    #[test]
+    fn cancellations_are_bounded_without_restart_and_keep_the_stable_image() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut store = Store::acquire(home.path())?;
+        let a = snapshot(1);
+        let b = snapshot(2);
+        let change = Change {
+            operation: 1,
+            target: b,
+        };
+        let reserved = store.reserve(&store.read()?, change, Some(a), &[sealed(a)?, sealed(b)?])?;
+        let applying = store.update(&reserved, |j| j.apply(change, Some(a)))?;
+        let mut journal = store.update(&applying, |j| j.verified(change))?;
+        for n in 3..=14 {
+            let target = snapshot(n);
+            let trial = Change {
+                operation: u64::from(n),
+                target,
+            };
+            let pending = store.reserve(&journal, trial, Some(b), &[sealed(target)?])?;
+            journal = store.update(&pending, |j| j.cancel(trial))?;
+            assert_eq!(store.read_snapshot(&KEY, a.id)?, DATA);
+            assert_eq!(store.read_snapshot(&KEY, b.id)?, DATA);
+            assert_eq!(
+                fs::read_dir(&store.root)?
+                    .flatten()
+                    .filter(|entry| snapshot_id(&entry.file_name()).is_some())
+                    .count(),
+                3
+            );
+        }
+        drop(store);
+        let mut next = Store::acquire(home.path())?;
+        assert_eq!(next.collect_snapshots()?, 0);
+        assert_eq!(next.read_snapshot(&KEY, a.id)?, DATA);
+        assert_eq!(next.read_snapshot(&KEY, b.id)?, DATA);
+        Ok(())
     }
 
     #[test]

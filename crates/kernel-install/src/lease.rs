@@ -261,7 +261,11 @@ mod tests {
             StagedBuild::extract(home, plan.clone(), &bytes)?.publish()?;
             Ok(VerifiedBuild::open_plan(home, plan)?)
         };
-        let old = install(b"old")?;
+        let installed = install(b"old")?;
+        let alias = home.join("child");
+        std::fs::create_dir(&alias)?;
+        let old = VerifiedBuild::open_plan(&alias.join(".."), installed.plan.clone())?;
+        drop(installed);
         let target = install(b"new")?;
         let other = install(b"unrelated")?.receipt();
         let snapshot = |n: u8| Snapshot {

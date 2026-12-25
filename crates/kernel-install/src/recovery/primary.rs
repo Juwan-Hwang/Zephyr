@@ -72,7 +72,13 @@ impl Store {
     /// obtain the actual lease in the launched process before execution.
     pub fn require_retired(&self) -> io::Result<()> {
         self.verify()?;
-        exclusive(&self.root.join(PRIMARY)).map(drop)
+        let probe = exclusive(&self.root.join(PRIMARY))?;
+        // This handle is only a probe. Unlike primary_input it can never
+        // reach a supervised process. Release even across unrelated forks.
+        #[cfg(unix)]
+        probe.unlock()?;
+        drop(probe);
+        Ok(())
     }
 }
 

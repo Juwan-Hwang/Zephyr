@@ -266,11 +266,20 @@ pub(super) fn verify_provider(file: &File) -> io::Result<(u64, u64)> {
 }
 
 fn file_identity(file: &File, links: u32) -> io::Result<(u64, u64)> {
+    object_identity(file, Some(links))
+}
+
+pub(super) fn directory_identity(file: &File) -> io::Result<(u64, u64)> {
+    object_identity(file, None)
+}
+
+fn object_identity(file: &File, links: Option<u32>) -> io::Result<(u64, u64)> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: The opened file remains live and the typed output is writable.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-        || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
-        || info.nNumberOfLinks != links
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != links.is_none()
+        || links.is_some_and(|count| info.nNumberOfLinks != count)
     {
         return Err(denied());
     }
