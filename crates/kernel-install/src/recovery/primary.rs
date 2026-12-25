@@ -3,15 +3,21 @@
 //! configuration from a file and see EOF on stdin. The child's open file
 //! description owns the Unix flock or the Windows deny-share reservation.
 //! Never explicitly unlock it from the parent or pass it to checks/helpers.
-use super::{invalid, write_new_private_file, Store, DIRECTORY, RECORD};
-use std::{fs::File, io, path::Path};
+use super::{invalid, open_private, write_new_private_file, Store, DIRECTORY, RECORD};
+use std::{
+    fs::File,
+    io::{self, Read as _},
+    path::Path,
+};
 
 const PRIMARY: &str = "primary.v1";
 
 pub(super) fn initialize(root: &Path) -> io::Result<()> {
-    // Once a transition exists, disappearance is ambiguous. Never recreate
-    // a missing lease while an untracked process could still own its inode.
-    if root.join(RECORD).try_exists()? || root.join(PRIMARY).try_exists()? {
+    // Once an unfinished transition exists, disappearance is ambiguous. A
+    // cancelled first reservation is different. Its normal, empty journal
+    // must be allowed to recreate the lease so ordinary launches do not stay
+    // blocked forever after the candidate was discarded.
+    if root.join(PRIMARY).try_exists()? || !record_allows_recreate(root)? {
         return Ok(());
     }
     match write_new_private_file(&root.join(PRIMARY), &[]) {
@@ -23,6 +29,31 @@ pub(super) fn initialize(root: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+fn record_allows_recreate(root: &Path) -> io::Result<bool> {
+    let path = root.join(RECORD);
+    let file = match open_private(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(super::LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > super::LIMIT {
+        return Err(invalid());
+    }
+    let (sum, body) = bytes.split_at_checked(32).ok_or_else(invalid)?;
+    if sum != super::checksum(RECORD, body) {
+        return Err(invalid());
+    }
+    let (journal, _): (
+        zephyr_kernel::recovery::Journal,
+        Vec<([u8; 16], Vec<[u8; 32]>)>,
+    ) = serde_json::from_slice(body).map_err(|_malformed| invalid())?;
+    Ok(journal.resume() == zephyr_kernel::recovery::Resume::Normal
+        && journal.active().is_none()
+        && journal.pending_start().is_none())
 }
 
 pub(crate) fn primary_input(home: &Path) -> io::Result<File> {
@@ -102,6 +133,19 @@ mod tests {
         std::fs::remove_file(path)?;
         assert!(Store::startup(home.path()).is_err());
         assert!(primary_input(home.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_first_reservation_recreates_the_ordinary_launch_lease() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut store = Store::acquire(home.path())?;
+        let stopped = store.update(&Journal::default(), Journal::stop)?;
+        store.update(&stopped, Journal::start_after_stop)?;
+        let path = store.root.join(PRIMARY);
+        std::fs::remove_file(&path)?;
+        drop(store);
+        assert!(primary_input(home.path()).is_ok());
         Ok(())
     }
 

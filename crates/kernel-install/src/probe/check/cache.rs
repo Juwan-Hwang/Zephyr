@@ -18,18 +18,17 @@ use crate::private::{identity, open_private, private_directory};
 #[cfg(unix)]
 use std::fs;
 
-// Hold the inode across readiness and HUP. The exclusive writer lease is
-// separate so a stale signal plan cannot retain it after the process exits.
-pub(super) struct Binding {
-    #[cfg(windows)]
-    _directory: crate::windows::PrivateDirectory,
-    database: File,
-    path: PathBuf,
-    link: PathBuf,
+// A second allocator must never reassign an address retained by a client.
+// Compare the containing networks, but preserve host bits for identity: the
+// same prefix with a different start has a different allocation history.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Pool {
+    start: u32,
+    bits: u8,
 }
 
-impl Binding {
-    pub(super) fn attach(home: &Path, work: &Path, name: &str) -> io::Result<(Self, File)> {
+impl Pool {
+    fn parse(name: &str) -> io::Result<(&str, Self)> {
         // The name is derived from audited metadata, never from user JSON.
         let (hash, pool) = name
             .strip_prefix("fakeip-")
@@ -45,6 +44,64 @@ impl Binding {
         {
             return Err(invalid());
         }
+        let mut bytes = [0; 5];
+        hex::decode_to_slice(pool, &mut bytes).map_err(|_hex| invalid())?;
+        let [a, b, c, d, bits] = bytes;
+        if bits > 32 {
+            return Err(invalid());
+        }
+        Ok((
+            hash,
+            Self {
+                start: u32::from_be_bytes([a, b, c, d]),
+                bits,
+            },
+        ))
+    }
+
+    fn check(self, dir: &Path, hash: &str) -> io::Result<()> {
+        let prefix = format!("fakeip-{hash}-");
+        for item in std::fs::read_dir(dir)? {
+            let leaf = item?.file_name();
+            let name = leaf.to_str().ok_or_else(invalid)?;
+            if !name.starts_with(&prefix) || !name.ends_with(".db") {
+                continue;
+            }
+            let (_, prior) = Self::parse(name)?;
+            let common = (prior.start ^ self.start).leading_zeros();
+            if prior != self && common >= u32::from(prior.bits.min(self.bits)) {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Read names only. Preflight cannot create a cache directory or take over a
+/// live database. Repeat under the profile writer lease before attaching it.
+pub(super) fn compatible(home: &Path, name: &str) -> io::Result<()> {
+    let (hash, pool) = Pool::parse(name)?;
+    let dir = home.join(".fake-ip");
+    match dir.symlink_metadata() {
+        Ok(meta) if meta.is_dir() && !meta.is_symlink() => pool.check(&dir, hash),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(invalid()),
+    }
+}
+
+// Hold the inode across readiness and HUP. The exclusive writer lease is
+// separate so a stale signal plan cannot retain it after the process exits.
+pub(super) struct Binding {
+    #[cfg(windows)]
+    _directory: crate::windows::PrivateDirectory,
+    database: File,
+    path: PathBuf,
+    link: PathBuf,
+}
+
+impl Binding {
+    pub(super) fn attach(home: &Path, work: &Path, name: &str) -> io::Result<(Self, File)> {
+        let (hash, range) = Pool::parse(name)?;
         #[cfg(unix)]
         let dir = private_directory(home, ".fake-ip")?;
         #[cfg(windows)]
@@ -53,6 +110,7 @@ impl Binding {
         let dir = protected.path();
         let lock = create_or_open(&dir.join(format!("{hash}.lock")))?;
         lock.try_lock()?;
+        range.check(&dir, hash)?;
         let path = dir.join(name);
         let link = work.join(name);
         #[cfg(unix)]
@@ -93,6 +151,42 @@ impl Binding {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+    #[test]
+    fn overlapping_allocators_are_blocked_before_and_after_retirement() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let work = tempfile::tempdir_in(home)?;
+        let next = tempfile::tempdir_in(home)?;
+        let name = |range: &str| format!("fakeip-{}-{range}.db", "a".repeat(64));
+        let original = name("c612000110");
+        compatible(home, &original)?;
+        assert!(!home.join(".fake-ip").exists());
+        let (binding, lease) = Binding::attach(home, work.path(), &original)?;
+        std::fs::write(&binding.link, b"previous")?;
+        let blocked = [
+            "c612000111",
+            "c61200010f",
+            "c612800111",
+            "c612000210",
+            "c612000100",
+            "c612000121",
+        ];
+        for pool in blocked {
+            assert!(compatible(home, &name(pool)).is_err());
+        }
+        compatible(home, &original)?;
+        compatible(home, &name("c613000110"))?;
+        lease.unlock()?;
+        drop(lease);
+        for pool in blocked {
+            assert!(Binding::attach(home, next.path(), &name(pool)).is_err());
+            assert!(!next.path().join(name(pool)).exists());
+        }
+        let (restored, _lock) = Binding::attach(home, next.path(), &original)?;
+        assert_eq!(std::fs::read(restored.link)?, b"previous");
+        Ok(())
+    }
 
     #[test]
     fn only_one_active_writer_per_profile_and_no_aliasing() -> io::Result<()> {

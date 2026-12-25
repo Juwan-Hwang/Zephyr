@@ -223,7 +223,7 @@ impl std::fmt::Display for CacheUnavailable {
 #[cfg(feature = "singbox")]
 impl std::error::Error for CacheUnavailable {}
 
-#[cfg(all(feature = "singbox", any(windows, test)))]
+#[cfg(feature = "singbox")]
 fn require_cache(result: io::Result<()>) -> io::Result<()> {
     result.map_err(|_error| io::Error::other(CacheUnavailable))
 }
@@ -393,6 +393,23 @@ impl CheckedConfig {
         Ok((command, lease))
     }
 
+    /// Recheck after waiting for lifecycle admission. Another plan may
+    /// have created a database after this candidate passed its self-check.
+    pub fn verify_cache_policy(&self) -> io::Result<()> {
+        #[cfg(feature = "singbox")]
+        if let Some(name) = self.database.as_deref() {
+            let root = self
+                .candidate
+                .directory
+                .outer
+                .path()
+                .parent()
+                .ok_or_else(invalid)?;
+            require_cache(cache::compatible(root, name))?;
+        }
+        Ok(())
+    }
+
     /// Verify that the process still sees the same private database inode.
     #[cfg(feature = "singbox")]
     pub fn verify_runtime_cache(&self) -> io::Result<()> {
@@ -408,6 +425,8 @@ impl CheckedConfig {
     pub fn verify(&self) -> io::Result<()> {
         self.probed.verify_check_build(self.policy)?;
         self.candidate.verify()?;
+        #[cfg(feature = "singbox")]
+        self.verify_cache_policy()?;
         #[cfg(all(windows, feature = "singbox"))]
         if let Some(name) = self.database.as_deref() {
             require_cache(cache::probe(self.working_directory(), name))?;
@@ -493,6 +512,7 @@ impl ProbedBuild {
             Candidate::write(root, config.build().identity.kind, config.bytes(), &files)
         })?;
         checked.database = config.fake_ip_database().map(str::to_owned);
+        checked.verify_cache_policy()?;
         #[cfg(windows)]
         if checked.database.is_some() {
             checked.verify()?;

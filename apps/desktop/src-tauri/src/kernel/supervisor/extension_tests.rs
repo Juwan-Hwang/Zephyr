@@ -323,6 +323,11 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
             secret: &secret,
         };
         let pool = if generation == 6 { 19 } else { 18 };
+        let prefix = match generation {
+            8 => 17,
+            9 => 15,
+            _ => 16,
+        };
         // Change only the upstream on the first restart. A new database
         // here would swap A and B when they are queried in reverse order.
         let resolver = if generation == 2 {
@@ -330,7 +335,7 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
         } else {
             &upstream
         };
-        let text = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: '{secret}'\nproxies: [{{name: E, type: http, server: 127.0.0.1, port: {outbound}}}]\nrules: ['DOMAIN,a.invalid,REJECT','DOMAIN,b.invalid,E','MATCH,REJECT']\nprofile: {{store-fake-ip: {persist}}}\ndns: {{enable: true, enhanced-mode: fake-ip, fake-ip-range: '198.{pool}.0.1/16', listen: '127.0.0.1:{listen}', nameserver: ['{}']}}\n", resolver.local_addr()?);
+        let text = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: '{secret}'\nproxies: [{{name: E, type: http, server: 127.0.0.1, port: {outbound}}}]\nrules: ['DOMAIN,a.invalid,REJECT','DOMAIN,b.invalid,E','MATCH,REJECT']\nprofile: {{store-fake-ip: {persist}}}\ndns: {{enable: true, enhanced-mode: fake-ip, fake-ip-range: '198.{pool}.0.1/{prefix}', listen: '127.0.0.1:{listen}', nameserver: ['{}']}}\n", resolver.local_addr()?);
         Ok(Arc::new(
             managed::prepare(
                 &text,
@@ -373,6 +378,16 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     assert_eq!(&a[..2], &[198, 18]);
     verify_old_address(mixed, &receiver, a, false).await?;
     verify_old_address(mixed, &receiver, b, true).await?;
+    for generation in [8, 9] {
+        let overlap = make("primary", true, generation)?;
+        let blocked = check(&overlap).err().ok_or("overlapping cache accepted")?;
+        assert!(zephyr_kernel_install::CheckedConfig::cache_unavailable(
+            &blocked
+        ));
+        assert_eq!(fake_address(listen, b'b').await?, b);
+        verify_old_address(mixed, &receiver, a, false).await?;
+        verify_old_address(mixed, &receiver, b, true).await?;
+    }
     let second = make("primary", true, 2)?;
     let mut restart = check(&second)?;
     assert_ne!(restart.path(), original);

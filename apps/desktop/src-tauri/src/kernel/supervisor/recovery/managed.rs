@@ -69,6 +69,7 @@ impl super::Reservation<Binding, providers::Candidate> {
             .checked
             .checked(accepted_stale)
             .map_err(|_stale| io::Error::from(io::ErrorKind::InvalidData))
+            .and_then(zephyr_kernel_install::CheckedConfig::verify_cache_policy)
             .and_then(|_| local(self.checked.audited(), retiring));
         if let Err(issue) = ready {
             self.cancel(store)?;
