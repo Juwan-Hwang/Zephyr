@@ -6,8 +6,8 @@ use sha2::{Digest as _, Sha256};
 use std::{path::PathBuf, sync::Arc};
 use tauri::Manager as _;
 use zephyr_kernel::{
-    managed::{PrepareIssue, ProviderRef, RuleIssue, TranslationIssue},
-    KernelKind,
+    managed::{AuditIssue, PathIssue, PrepareIssue, ProviderRef, RuleIssue, TranslationIssue},
+    ImpactCode, KernelKind,
 };
 
 #[derive(Deserialize)]
@@ -33,7 +33,73 @@ pub(crate) enum Blocked {
     ProviderSizeLimit(ProviderRef),
     HostSizeLimit,
     Protection,
+    Audit(AuditLocation),
     RuleSet,
+}
+
+// Keep all profile-controlled strings out of the IPC error. Indices refer
+// to the indicated section, never to the flattened provider list.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Section {
+    Rule,
+    Proxy,
+    ProxyProvider,
+    Group,
+    Selection,
+    Global,
+    OutputSelector,
+    Graph,
+    Listener,
+    Dns,
+    Resource,
+    Translation,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AuditLocation {
+    section: Section,
+    code: ImpactCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    member: Option<usize>,
+}
+
+impl From<AuditIssue> for AuditLocation {
+    fn from(issue: AuditIssue) -> Self {
+        let (section, code, index) = match issue {
+            AuditIssue::Route(route) => (Section::Rule, route.code, Some(route.source)),
+            AuditIssue::Provider(node, code) => {
+                return Self {
+                    section: Section::ProxyProvider,
+                    code,
+                    index: Some(node.provider),
+                    member: Some(node.member),
+                };
+            }
+            AuditIssue::Path(path) => match path {
+                PathIssue::Graph => (Section::Graph, ImpactCode::PathUnknown, None),
+                PathIssue::Selector(i) => {
+                    (Section::OutputSelector, ImpactCode::SelectionLost, Some(i))
+                }
+                PathIssue::Global(code) => (Section::Global, code, None),
+                PathIssue::Proxy(i, code) => (Section::Proxy, code, Some(i)),
+                PathIssue::Group(i, code) => (Section::Group, code, Some(i)),
+                PathIssue::Selection(i, code) => (Section::Selection, code, Some(i)),
+            },
+            AuditIssue::Listener(code) => (Section::Listener, code, None),
+            AuditIssue::Dns(code) => (Section::Dns, code, None),
+            AuditIssue::UnboundResource => (Section::Resource, ImpactCode::ProtectionLost, None),
+            AuditIssue::Translation => (Section::Translation, ImpactCode::PathUnknown, None),
+        };
+        Self {
+            section,
+            code,
+            index,
+            member: None,
+        }
+    }
 }
 
 impl From<Issue> for Blocked {
@@ -86,7 +152,8 @@ impl From<managed::Error> for Blocked {
                     }
                 }
                 Problem::Prepare(PrepareIssue::Unsupported) => Self::UnsupportedTarget,
-                Problem::Prepare(PrepareIssue::Host(_)) | Problem::Audit(_) => Self::Protection,
+                Problem::Prepare(PrepareIssue::Host(_)) => Self::Protection,
+                Problem::Audit(issue) => Self::Audit(issue.into()),
                 Problem::Prepare(PrepareIssue::Rules(_)) | Problem::Rule(_) => Self::RuleSet,
             },
         }
@@ -227,6 +294,51 @@ pub(crate) async fn preflight_kernel(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn audit_failures_only_serialize_coordinates_and_stable_codes() -> Result<(), serde_json::Error>
+    {
+        use zephyr_kernel::managed::{ProviderNode, RouteIssue};
+        let code = ImpactCode::ProtectionLost;
+        let encode = |issue| {
+            serde_json::to_value(Blocked::from(managed::Error::Prepare(
+                providers::Issue::Audit(issue),
+            )))
+        };
+        for source in [0, 17] {
+            assert_eq!(
+                encode(AuditIssue::Route(RouteIssue { source, code }))?,
+                json!({"audit":{"section":"rule","index":source,"code":"protection_lost"}})
+            );
+        }
+        for (issue, section) in [
+            (AuditIssue::Listener(code), "listener"),
+            (AuditIssue::Dns(code), "dns"),
+        ] {
+            assert_eq!(
+                encode(issue)?,
+                json!({"audit":{"section":section,"code":"protection_lost"}})
+            );
+        }
+        assert_eq!(
+            encode(AuditIssue::Path(PathIssue::Group(
+                5,
+                ImpactCode::GroupLosesExit
+            )))?,
+            json!({"audit":{"section":"group","index":5,"code":"group_loses_exit"}})
+        );
+        assert_eq!(
+            encode(AuditIssue::Provider(
+                ProviderNode {
+                    provider: 2,
+                    member: 8
+                },
+                ImpactCode::DialerLost
+            ))?,
+            json!({"audit":{"section":"proxy_provider","index":2,"member":8,"code":"dialer_lost"}})
+        );
+        Ok(())
+    }
 
     #[test]
     fn desktop_preflight_arguments_use_the_real_channel_parser() -> Result<(), serde_json::Error> {

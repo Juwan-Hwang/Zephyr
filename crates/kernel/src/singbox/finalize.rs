@@ -20,6 +20,7 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditIssue {
     Path(PathIssue),
+    Provider(super::ProviderNode, ImpactCode),
     Route(RouteIssue),
     Listener(ImpactCode),
     Dns(ImpactCode),
@@ -184,6 +185,17 @@ impl AuditedConfig {
 }
 
 impl BoundRules {
+    // Expanded indices are local to the translator. Resolve them before
+    // consuming the snapshot, including failures before Paths exists.
+    fn path_issue(&self, issue: PathIssue) -> AuditIssue {
+        if let PathIssue::Proxy(index, code) = issue {
+            if let Some(node) = self.managed.0.expansion.origins.get(&index) {
+                return AuditIssue::Provider(*node, code);
+            }
+        }
+        AuditIssue::Path(issue)
+    }
+
     fn restore_defaults(
         &mut self,
         paths: &Paths,
@@ -224,13 +236,17 @@ impl BoundRules {
     /// index, never by the number of diagnostics emitted for a node.
     pub fn finish(mut self, selections: &[VerifiedSelection]) -> Result<AuditedConfig, AuditIssue> {
         let pairs: Vec<_> = selections.iter().map(VerifiedSelection::pair).collect();
-        let paths = self.audit_paths(&pairs).map_err(AuditIssue::Path)?;
+        let paths = self
+            .audit_paths(&pairs)
+            .map_err(|issue| self.path_issue(issue))?;
         // Prove the translator preserved source defaults first. The only
         // permitted overrides are unique, audited selector/member pairs.
         // Apply them before the first connection, including on GLOBAL.
         self.restore_defaults(&paths, &pairs)?;
-        let graph = Graph::new(&self.managed).map_err(AuditIssue::Path)?;
-        graph.verify(&pairs, selections).map_err(AuditIssue::Path)?;
+        let graph = Graph::new(&self.managed).map_err(|issue| self.path_issue(issue))?;
+        graph
+            .verify(&pairs, selections)
+            .map_err(|issue| self.path_issue(issue))?;
         let routes = self.audit_routes().map_err(AuditIssue::Route)?;
         let listeners = self.checked_listeners().map_err(AuditIssue::Listener)?;
         self.audit_dns().map_err(AuditIssue::Dns)?;

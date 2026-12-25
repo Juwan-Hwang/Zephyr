@@ -983,19 +983,57 @@ mod tests {
         ] {
             let node = format!("{{name: A, type: vmess, uuid: 00000000-0000-4000-8000-000000000001, cipher: auto, server: 127.0.0.1, port: 1234, udp: true, {field}}}");
             let group = "proxy-groups: [{name: G, type: select, use: [P]}]";
-            for (text, files) in [
-                (format!("proxies: [{node}]\nproxy-groups: [{{name: G, type: select, proxies: [A]}}]"), vec![]),
-                (format!("proxy-providers: {{P: {{type: inline, payload: [{node}]}}}}\n{group}"), vec![]),
-                (format!("proxy-providers: {{P: {{type: file, path: ./list.yaml}}}}\n{group}"), vec![("P".to_owned(), format!("proxies: [{node}]").into_bytes())]),
-            ] {
-                let result = with_providers(&format!("{head}{text}\nrules: ['MATCH,G']\n"), Providers { proxies: files, ..Providers::default() });
-                let Some(value) = expected else { assert!(result.is_err()); continue };
+            let cases = [
+                (format!("proxies: [{node}]\nproxy-groups: [{{name: G, type: select, proxies: [A]}}]"), vec![], false),
+                (format!("proxy-providers: {{P: {{type: inline, payload: [{node}]}}}}\n{group}"), vec![], true),
+                (format!("proxy-providers: {{P: {{type: file, path: ./list.yaml}}}}\n{group}"), vec![("P".to_owned(), format!("proxies: [{node}]").into_bytes())], true),
+            ];
+            for (text, files, provider) in cases {
+                use crate::managed::{AuditIssue, ProviderNode};
+                let result = with_providers(
+                    &format!("{head}{text}\nrules: ['MATCH,G']\n"),
+                    Providers {
+                        proxies: files,
+                        ..Providers::default()
+                    },
+                );
+                let Some(value) = expected else {
+                    assert!(result.is_err());
+                    continue;
+                };
                 let mut candidate = result?;
                 candidate.audit_paths(&[])?;
-                let outbound = candidate.managed.0.output.get_mut("outbounds").and_then(Json::as_array_mut).and_then(|nodes| nodes.iter_mut().find(|node| node.get("tag") == Some(&json!("A")))).and_then(Json::as_object_mut).ok_or(PathIssue::Graph)?;
-                assert_eq!(outbound.get("alter_id").map_or(Some(0), Json::as_u64), Some(value));
+                let outbound = candidate
+                    .managed
+                    .0
+                    .output
+                    .get_mut("outbounds")
+                    .and_then(Json::as_array_mut)
+                    .and_then(|nodes| {
+                        nodes
+                            .iter_mut()
+                            .find(|node| node.get("tag") == Some(&json!("A")))
+                    })
+                    .and_then(Json::as_object_mut)
+                    .ok_or(PathIssue::Graph)?;
+                assert_eq!(
+                    outbound.get("alter_id").map_or(Some(0), Json::as_u64),
+                    Some(value)
+                );
                 outbound.insert("alter_id".to_owned(), json!(value + 1));
-                assert_eq!(candidate.audit_paths(&[]).err(), Some(PathIssue::Proxy(0, ImpactCode::ProtectionLost)));
+                let code = ImpactCode::ProtectionLost;
+                let issue = if provider {
+                    AuditIssue::Provider(
+                        ProviderNode {
+                            provider: 0,
+                            member: 0,
+                        },
+                        code,
+                    )
+                } else {
+                    AuditIssue::Path(PathIssue::Proxy(0, code))
+                };
+                assert_eq!(candidate.finish(&[]).err(), Some(issue));
             }
         }
         Ok(())

@@ -4,14 +4,15 @@ use crate::{singbox::render::translate, BuildFeatures, KernelKind};
 use std::sync::Arc;
 
 pub use crate::singbox::{
-    paths::{Selection, SelectionOrigin},
+    paths::{PathIssue, Selection, SelectionOrigin},
     post::{Host, HostIssue},
     render::{Providers, TranslationIssue},
+    routes::RouteIssue,
     rules::{BoundRules, Format as RuleFormat, PendingRules, RuleIssue, RuleKey},
     selection::{SelectorComparison, VerifiedSelection},
     speed::SpeedTest,
     AuditIssue, AuditedConfig, FetchPolicy, ModePolicy, NativeTrust, ProviderFormat, ProviderKey,
-    ProviderManifest, ProviderPlan, ProviderRef, ProviderSource, RuleBehavior,
+    ProviderManifest, ProviderNode, ProviderPlan, ProviderRef, ProviderSource, RuleBehavior,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
