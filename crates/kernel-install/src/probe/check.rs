@@ -2,6 +2,8 @@
 //! lease alive together so launch can use the same working directory.
 #[cfg(feature = "singbox")]
 mod cache;
+#[cfg(feature = "singbox")]
+pub(crate) use cache::CacheGuard;
 #[cfg(all(target_os = "linux", feature = "singbox"))]
 pub(super) mod signal;
 use super::{check_active, permissions, run, ProbedBuild, PROBE_TIMEOUT};
@@ -181,6 +183,8 @@ pub struct CheckedConfig {
     probed: ProbedBuild,
     policy: CheckPolicy,
     native_probes: Vec<zephyr_kernel::control::ProxyEndpoint>,
+    #[cfg(feature = "singbox")]
+    guard: Option<std::sync::Arc<CacheGuard>>,
     #[cfg(feature = "singbox")]
     pool: Option<[u8; 5]>,
     #[cfg(feature = "singbox")]
@@ -412,15 +416,8 @@ impl CheckedConfig {
     /// have created a database after this candidate passed its self-check.
     pub fn verify_cache_policy(&self) -> io::Result<()> {
         #[cfg(feature = "singbox")]
-        if let Some(pool) = self.pool {
-            let root = self
-                .candidate
-                .directory
-                .outer
-                .path()
-                .parent()
-                .ok_or_else(invalid)?;
-            require_cache(cache::compatible(root, pool, self.database.as_deref()))?;
+        if let Some(guard) = &self.guard {
+            require_cache(guard.confirm())?;
         }
         Ok(())
     }
@@ -441,7 +438,11 @@ impl CheckedConfig {
         let build = self.probed.build.hold_files()?;
         let names = std::iter::once(self.candidate.filename)
             .chain(self.candidate.dependencies.keys().map(String::as_str));
-        let candidate = crate::AdmissionFiles::directory(self.working_directory(), names)?;
+        let held = crate::AdmissionFiles::directory(self.working_directory(), names)?;
+        #[cfg(feature = "singbox")]
+        let candidate = held.with_cache(self.guard.clone());
+        #[cfg(not(feature = "singbox"))]
+        let candidate = held;
         self.verify()?;
         build.confirm()?;
         candidate.confirm()?;
@@ -541,7 +542,18 @@ impl ProbedBuild {
         })?;
         checked.pool = config.fake_ip_pool();
         checked.database = config.fake_ip_database().map(str::to_owned);
-        checked.verify_cache_policy()?;
+        if let Some(pool) = checked.pool {
+            let root = checked
+                .candidate
+                .directory
+                .outer
+                .path()
+                .parent()
+                .ok_or_else(invalid)?;
+            let guard = CacheGuard::capture(root, pool, checked.database.as_deref())
+                .map_err(|_error| io::Error::other(CacheUnavailable))?;
+            checked.guard = Some(std::sync::Arc::new(guard));
+        }
         #[cfg(windows)]
         if checked.database.is_some() {
             checked.verify()?;
@@ -586,6 +598,8 @@ impl ProbedBuild {
             candidate,
             policy,
             native_probes: Vec::new(),
+            #[cfg(feature = "singbox")]
+            guard: None,
             #[cfg(feature = "singbox")]
             pool: None,
             #[cfg(feature = "singbox")]

@@ -1,6 +1,8 @@
 //! Only an admitted launch may expose persistent fake addresses. The active
 //! database never participates in self-check and lives outside both the
 //! disposable candidate and the removable version directory.
+mod guard;
+pub(crate) use guard::CacheGuard;
 #[cfg(any(windows, test))]
 mod hardlink;
 use super::RuntimeLease;

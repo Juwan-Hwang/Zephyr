@@ -367,14 +367,19 @@ impl PrivateDirectory {
                 return Err(error);
             }
         }
+        let handle = Self::existing(&path)?;
+        Ok(Self { handle, path })
+    }
+
+    pub(crate) fn existing(path: &Path) -> io::Result<File> {
         let handle = File::options()
             .read(true)
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(&path)?;
-        policy.verify(&handle, true)?;
-        Ok(Self { handle, path })
+            .open(path)?;
+        Descriptor::private(true)?.verify(&handle, true)?;
+        Ok(handle)
     }
 
     pub(super) fn path(&self) -> &Path {

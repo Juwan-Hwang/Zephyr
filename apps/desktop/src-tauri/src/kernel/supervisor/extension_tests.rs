@@ -399,6 +399,20 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     let second = make("primary", true, 2)?;
     let mut restart = check(&second)?;
     assert_ne!(restart.path(), original);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let files = restart.verify_for_admission()?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o750))?;
+        assert!(restart.verify_cache_policy().is_err());
+        assert!(files.iter().any(|file| file.confirm().is_err()));
+        verify_old_address(mixed, &receiver, a, false).await?;
+        verify_old_address(mixed, &receiver, b, true).await?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        for file in files {
+            file.confirm()?;
+        }
+    }
     assert!(!restart.working_directory().join(database).exists());
     assert_eq!(
         restart.run_command().err().map(|error| error.kind()),
@@ -1550,19 +1564,39 @@ fn native_direct(
     )?)
 }
 
-struct HandoffFixture<const N: usize> {
+struct HandoffFixture {
     root: tempfile::TempDir,
     source: String,
     mixed: u16,
     protected: tokio::net::TcpListener,
     control: tokio::net::TcpListener,
-    candidates: [crate::kernel::providers::Candidate; N],
+    checked: crate::kernel::providers::Candidate,
+    repeat: ManagedFixture,
 }
 
-async fn handoff_fixture<const N: usize>() -> Result<HandoffFixture<N>, Box<dyn std::error::Error>>
-{
+struct ManagedFixture {
+    input: Arc<crate::kernel::providers::Input>,
+    evidence: zephyr_kernel_install::ProbeEvidence,
+    policy: Arc<crate::kernel::providers::Policy>,
+}
+
+impl ManagedFixture {
+    fn prepare(self, root: &Path) -> std::io::Result<crate::kernel::providers::Candidate> {
+        let build = zephyr_kernel_install::VerifiedBuild::open(root, KernelKind::SingBox)?
+            .probe_reusing(&|| true, Some(self.evidence))?;
+        tokio::runtime::Handle::current()
+            .block_on(crate::kernel::providers::Store::default().check(
+                self.policy,
+                self.input,
+                build,
+                Arc::new(|| true),
+            ))
+            .map_err(|_issue| std::io::Error::other("next delivery"))
+    }
+}
+
+async fn handoff_fixture() -> Result<HandoffFixture, Box<dyn std::error::Error>> {
     use crate::kernel::providers;
-    use zephyr_kernel_install::VerifiedBuild;
     let root = tempfile::tempdir()?;
     let kind = KernelKind::SingBox;
     let plan = pinned_plan(kind)?;
@@ -1605,12 +1639,7 @@ async fn handoff_fixture<const N: usize>() -> Result<HandoffFixture<N>, Box<dyn 
         )
     };
     let evidence = build.evidence.clone();
-    let mut candidates = vec![prepare(build).await.map_err(|_error| "first delivery")?];
-    for _ in 1..N {
-        let other = VerifiedBuild::open(root.path(), kind)?
-            .probe_reusing(&|| true, Some(evidence.clone()))?;
-        candidates.push(prepare(other).await.map_err(|_error| "next delivery")?);
-    }
+    let checked = prepare(build).await.map_err(|_error| "first delivery")?;
     drop((proxy, controller, resolver));
     Ok(HandoffFixture {
         root,
@@ -1618,9 +1647,12 @@ async fn handoff_fixture<const N: usize>() -> Result<HandoffFixture<N>, Box<dyn 
         mixed,
         protected,
         control,
-        candidates: candidates
-            .try_into()
-            .map_err(|_count| "number of candidates")?,
+        checked,
+        repeat: ManagedFixture {
+            input,
+            evidence,
+            policy,
+        },
     })
 }
 
@@ -1689,23 +1721,26 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         mixed,
         protected,
         control,
-        candidates: [first, second],
+        checked: first,
+        repeat,
     } = handoff_fixture().await?;
     let file = root.path().join("domains.yaml");
     let bytes = first.audited().bytes().to_vec();
     let key = [4; 32];
     let binding = first.binding(Sha256::digest(source.as_bytes()).into(), None, 1);
-    let candidate = |owner, checked| {
-        ManagedCandidate::prepare(source.as_bytes(), checked, &key, owner, binding.clone())
-    };
     let backup = first.seal(source.as_bytes(), &binding, &key, [81; 16])?;
-    let old = candidate(ProcessOwner::primary(1), first)?;
+    let old = ManagedCandidate::prepare(
+        source.as_bytes(),
+        first,
+        &key,
+        ProcessOwner::primary(1),
+        binding.clone(),
+    )?;
     let middle = native_direct(root.path(), mixed, &key, ProcessOwner::primary(3))?;
     let conflicts = [
         native_direct(root.path(), mixed, &key, ProcessOwner::primary(5))?,
         native_direct(root.path(), mixed, &key, ProcessOwner::primary(5))?,
     ];
-    let next = candidate(ProcessOwner::primary(5), second)?;
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let (supervisor, mut exits) = Supervisor::channel();
         use crate::core_manager::{core::session::NativeOwner, CoreData};
@@ -1829,6 +1864,14 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
             &protected,
         )?;
         let observing = store.read()?;
+        // Capture the current private cache and dependencies after B is live.
+        let next = ManagedCandidate::prepare(
+            source.as_bytes(),
+            repeat.prepare(root.path())?,
+            &key,
+            ProcessOwner::primary(5),
+            binding,
+        )?;
         let mut applying_next = next
             .reserve(&mut store, &observing, Some(trial_snapshot), None)?
             .preflight(
@@ -1925,7 +1968,8 @@ async fn official_observing_managed_exit_restores_native() -> TestResult {
         mixed,
         protected,
         control,
-        candidates: [checked],
+        checked,
+        ..
     } = handoff_fixture().await?;
     let key = [6; 32];
     let old = native_direct(root.path(), mixed, &key, ProcessOwner::primary(1))?;
@@ -2134,7 +2178,8 @@ async fn official_cold_retry_reauthorizes_previous_snapshot_at_limit() -> TestRe
         mixed,
         protected,
         control,
-        candidates: [checked],
+        checked,
+        ..
     } = handoff_fixture().await?;
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let key = [27; 32];

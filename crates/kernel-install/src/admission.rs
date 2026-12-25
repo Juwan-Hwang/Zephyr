@@ -22,6 +22,8 @@ struct Held {
 pub struct AdmissionFiles {
     directory: PathBuf,
     held: Vec<Held>,
+    #[cfg(feature = "singbox")]
+    cache: Option<std::sync::Arc<crate::probe::CacheGuard>>,
     private_snapshot: bool,
 }
 
@@ -45,6 +47,8 @@ impl AdmissionFiles {
         let mut files = Self {
             directory: path.to_owned(),
             held: Vec::new(),
+            #[cfg(feature = "singbox")]
+            cache: None,
             private_snapshot,
         };
         for name in names {
@@ -67,9 +71,22 @@ impl AdmissionFiles {
         }
     }
 
+    #[cfg(feature = "singbox")]
+    pub(crate) fn with_cache(
+        mut self,
+        cache: Option<std::sync::Arc<crate::probe::CacheGuard>>,
+    ) -> Self {
+        self.cache = cache;
+        self
+    }
+
     /// Confirm all paths and handles, including replacement, chmod and
     /// in-place edits, without rehashing large binaries under host locks.
     pub fn confirm(&self) -> io::Result<()> {
+        #[cfg(feature = "singbox")]
+        if let Some(cache) = &self.cache {
+            cache.confirm()?;
+        }
         let metadata = self.directory.symlink_metadata()?;
         if !metadata.is_dir()
             || (!self.private_snapshot && fs::read_dir(&self.directory)?.count() != self.held.len())

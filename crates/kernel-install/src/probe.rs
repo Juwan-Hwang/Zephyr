@@ -2,6 +2,8 @@
 #[cfg(all(target_os = "linux", feature = "singbox"))]
 pub use check::signal::{SignalWrite, StagedSignal};
 mod check;
+#[cfg(feature = "singbox")]
+pub(crate) use check::CacheGuard;
 pub use check::{check_native_privileges, CheckedConfig, RuntimeLease};
 pub(crate) use check::{MAX_DEPENDENCIES, MAX_TOTAL};
 

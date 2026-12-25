@@ -97,10 +97,12 @@ fn candidate(name: &str) -> io::Result<&str> {
     Ok(name)
 }
 
-fn recover(home: &Path, path: &Path, record: &Path) -> io::Result<File> {
-    let database = linked_file(path, true)?;
-    database.try_lock()?;
-    let expected = cache_identity(&database)?;
+fn recorded_link(
+    home: &Path,
+    path: &Path,
+    record: &Path,
+    expected: (u64, u64),
+) -> io::Result<std::path::PathBuf> {
     let mut text = String::new();
     open_private(record)?.take(129).read_to_string(&mut text)?;
     let (key, leaf) = text.split_once('/').ok_or_else(invalid)?;
@@ -116,6 +118,27 @@ fn recover(home: &Path, path: &Path, record: &Path) -> io::Result<File> {
         return Err(invalid());
     }
     let link = work.join(path.file_name().ok_or_else(invalid)?);
+    Ok(link)
+}
+
+// A running child legitimately holds a second name. Allow delete sharing
+// while observing it so retirement can remove the candidate directory.
+pub(super) fn inspect(path: &Path) -> io::Result<(File, (u64, u64))> {
+    let database = linked_file(path, true)?;
+    let id = cache_identity(&database)?;
+    let home = path.parent().and_then(Path::parent).ok_or_else(invalid)?;
+    let link = recorded_link(home, path, &path.with_extension("location"), id)?;
+    if cache_identity(&linked_file(&link, true)?)? != id {
+        return Err(invalid());
+    }
+    Ok((database, id))
+}
+
+fn recover(home: &Path, path: &Path, record: &Path) -> io::Result<File> {
+    let database = linked_file(path, true)?;
+    database.try_lock()?;
+    let expected = cache_identity(&database)?;
+    let link = recorded_link(home, path, record, expected)?;
     #[cfg(windows)]
     crate::windows::remove_cache_link(&link, expected)?;
     #[cfg(unix)]
@@ -198,6 +221,9 @@ mod tests {
         crate::write_new_private_file(&path, b"addresses")?;
         let file = attach(&path, &first)?;
         file.try_lock()?;
+        let (observed, id) = inspect(&path)?;
+        assert_eq!(id, cache_identity(&file)?);
+        drop(observed);
         probe(&b, name)?;
         assert!(attach(&path, &second).is_err());
         verify(&file, &path, &first)?;
@@ -206,6 +232,7 @@ mod tests {
         let record = path.with_extension("location");
         let location = fs::read(&record)?;
         fs::write(&record, b"invalid/../../other")?;
+        assert!(inspect(&path).is_err());
         assert!(attach(&path, &second).is_err());
         assert_eq!(fs::read(&first)?, b"addresses");
         fs::write(&record, location)?;
