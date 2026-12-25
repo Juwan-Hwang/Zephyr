@@ -64,6 +64,8 @@ jobs:
           grep -E '^test_pinned_dns_inbound .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_same_source .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_required_hop .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_mixed_payload .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_upstream_hosts .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_independent_aaaa_and_dials .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_root_dot_and_rejection .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
 

@@ -97,6 +97,43 @@ def lookup(port, domain, kind=28, *, tcp=False):
     return reply[offset + 10:offset + 10 + length]
 
 
+# Frame a real A question and distinguish its intended receiver from the
+# kernel's configured resolver by both the returned address and event log.
+QUESTION = bytes.fromhex('000101000001000000000000') + b'\x03tcp\x07invalid\x00\x00\x01\x00\x01'
+ANSWER = (bytes.fromhex('000181800001000100000000') + QUESTION[12:] +
+          bytes.fromhex('c00c000100010000001e0004') + socket.inet_aton('127.0.0.9'))
+
+
+def framed(data):
+    return struct.pack('!H', len(data)) + data
+
+
+class DnsDestination(socketserver.StreamRequestHandler):
+    timeout = 3
+
+    def handle(self):
+        frame = self.rfile.read(len(QUESTION) + 2)
+        self.server.events.append(frame)
+        if frame == framed(QUESTION):
+            self.wfile.write(framed(ANSWER))
+
+
+def tunnel(mixed, receiver, payload, length):
+    with socket.create_connection((IP, mixed), timeout=4) as sock, sock.makefile('rb') as stream:
+        dest = f'{IP}:{receiver.server_address[1]}'
+        sock.sendall(f'CONNECT {dest} HTTP/1.1\r\nHost: {dest}\r\n\r\n'.encode())
+        status = stream.readline(1024).split()
+        if len(status) < 2 or status[1] != b'200':
+            raise ValueError('missing CONNECT handshake')
+        while stream.readline(1024) not in (b'\r\n', b''):
+            pass
+        try:
+            sock.sendall(payload)
+            return stream.read(length)
+        except (BrokenPipeError, ConnectionResetError):
+            return b''
+
+
 class RejectTunnel(socketserver.StreamRequestHandler):
     timeout = 2
 
@@ -267,3 +304,91 @@ proxy-groups: [{{name: G, type: select, proxies: [E]}}]
                         self.assertGreaterEqual(status, 400)
                     self.assertEqual(set(first.events), {f'CONNECT {IP}:{endpoint["port"]}'.encode()})
                     self.assertEqual((exit_node.events, direct.events), ([], []))
+
+    def test_pinned_mixed_payload(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp)
+            target = kernels(root)
+            dns = stack.enter_context(serve(socketserver.UDPServer((IP, 0), Upstream)))
+            dns.answers = {1: socket.inet_aton('127.0.0.2')}
+            dest = stack.enter_context(serve(socketserver.TCPServer((IP, 0), DnsDestination)))
+            web = stack.enter_context(serve(socketserver.TCPServer((IP, 0), Receiver)))
+            mixed, control = ports(2)
+            fixtures = []
+            for scenario, rules in {
+                'direct': ['MATCH,DIRECT'],
+                'reject': ['DOMAIN,sample.invalid,DIRECT', 'MATCH,REJECT'],
+                'port': [f'DST-PORT,{dest.server_address[1]},REJECT', 'MATCH,DIRECT'],
+            }.items():
+                directory = root / scenario
+                directory.mkdir()
+                source = {
+                    'mixed-port': mixed, 'external-controller': f'{IP}:{control}', 'secret': SECRET,
+                    'dns': {'enable': True, 'nameserver': [f'{IP}:{dns.server_address[1]}']},
+                    'rules': [HEALTH_RULE, *rules],
+                }
+                if scenario == 'port':
+                    source['sniffer'] = {'enable': False}
+                (directory / 'config.yaml').write_text(json.dumps(source))
+                fixtures.append(directory)
+            for directory, command in render_pair(fixtures, target, control):
+                dns.events.clear()
+                dest.events.clear()
+                web.events.clear()
+                with self.subTest(case=directory.name, kernel=command[0].name), run(directory, command, control, mixed):
+                    answer = tunnel(mixed, dest, framed(QUESTION), len(ANSWER) + 2)
+                    allow_dns = directory.name == 'direct'
+                    self.assertEqual(answer, framed(ANSWER) if allow_dns else b'')
+                    self.assertEqual(dest.events, [framed(QUESTION)] if allow_dns else [])
+                    get = b'GET / HTTP/1.1\r\nHost: sample.invalid\r\nConnection: close\r\n\r\n'
+                    status = tunnel(mixed, web, get, 12)
+                    allow_web = directory.name != 'reject'
+                    self.assertEqual(status, b'HTTP/1.1 204' if allow_web else b'')
+                    self.assertEqual(web.events, [b'GET'] if allow_web else [])
+                    self.assertEqual(dns.events, [])
+
+    def test_pinned_upstream_hosts(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp)
+            target = kernels(root)
+
+            def bind(ip, answer, port=0):
+                server = stack.enter_context(serve(socketserver.UDPServer((ip, port), Upstream)))
+                server.answers = {1: socket.inet_aton(answer)}
+                return server
+
+            other = '127.0.0.2'
+            primary = bind(IP, IP)
+            port = primary.server_address[1]
+            secondary = bind(other, other, port)
+            bootstrap = bind(IP, other)
+            mixed, wire, control = ports(3)
+            fixtures = []
+            for scenario, hostname in [('lower', 'localhost'), ('upper', 'LOCALHOST'),
+                                       ('root', 'localhost.'), ('policy', 'LOCALHOST')]:
+                directory = root / scenario
+                directory.mkdir()
+                dns = {
+                    'enable': True, 'listen': f'{IP}:{wire}', 'nameserver': [f'{hostname}:{port}'],
+                    'default-nameserver': [f'{IP}:{bootstrap.server_address[1]}'],
+                }
+                if scenario == 'policy':
+                    dns['nameserver'] = [f'{other}:{port}']
+                    dns['nameserver-policy'] = {'sample.invalid': f'{hostname}:{port}'}
+                source = {
+                    'mixed-port': mixed, 'external-controller': f'{IP}:{control}', 'secret': SECRET,
+                    'ipv6': False, 'dns': dns, 'rules': [HEALTH_RULE, 'MATCH,DIRECT'],
+                }
+                (directory / 'config.yaml').write_text(json.dumps(source))
+                fixtures.append(directory)
+            for directory, command in render_pair(fixtures, target, control):
+                for receiver in (primary, secondary, bootstrap):
+                    receiver.events.clear()
+                with self.subTest(case=directory.name, kernel=command[0].name), run(directory, command, control, mixed):
+                    rooted = directory.name == 'root'
+                    answer = lookup(wire, b'sample.invalid', 1)
+                    self.assertEqual(answer, socket.inet_aton(other if rooted else IP))
+                    expected = [(b'\x06sample\x07invalid\0', 1, 1)]
+                    self.assertEqual(primary.events, [] if rooted else expected)
+                    self.assertEqual(secondary.events, expected if rooted else [])
+                    self.assertEqual(bootstrap.events, [(b'\x09localhost\0', 1, 1)] if rooted else [])
