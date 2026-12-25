@@ -35,7 +35,7 @@ vi.mock('../cache.js', () => ({
 }));
 import { invoke } from '../../api.js';
 import { Bus, Events } from '../events.js';
-import { initSubscriptionSettings } from './subscriptions.js';
+import { initSubscriptionSettings, refreshSubscriptionAges } from './subscriptions.js';
 
 const profile = (/** @type {number} */ usedGb) => ({
     name: 'a.yaml',
@@ -548,5 +548,43 @@ describe('scheduled subscription update', () => {
         Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'a.yaml' });
         await settle();
         expect(usage(list)).toBe('14');
+    });
+});
+
+describe('relative times on an open list', () => {
+    beforeEach(() => {
+        document.body.innerHTML = '';
+        vi.mocked(invoke).mockClear();
+    });
+
+    it('ages "updated ... ago" and "days left" in place, with no read or redraw', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            const now = Date.parse('2026-12-26T09:00:00Z');
+            vi.setSystemTime(now);
+            const sec = Math.floor(now / 1000);
+            configs = [{ ...profile(14), last_updated: sec, sub_info: `upload=0; download=${14 * GB}; total=${100 * GB}; expire=${sec + 2 * 86400 - 60}` }];
+            staleConfigs = configs;
+            const { list, ctl } = mount();
+            await ctl.renderConfigs(true);
+            const timeEl = /** @type {HTMLElement} */ (list.querySelector('[data-updated-at]'));
+            const expEl = /** @type {HTMLElement} */ (list.querySelector('[data-expire]'));
+            const card = list.firstElementChild;
+            const before = timeEl.textContent;
+            const daysBefore = expEl.textContent;
+            const reads = listReads();
+
+            vi.setSystemTime(now + 2 * 86400 * 1000);
+            refreshSubscriptionAges(list);
+
+            expect(timeEl.textContent).not.toBe(before);
+            expect(expEl.textContent).not.toBe(daysBefore);
+            expect(expEl.dataset.tone).toBe('danger');
+            expect(list.firstElementChild).toBe(card);
+            expect(listReads()).toBe(reads);
+            ctl.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
