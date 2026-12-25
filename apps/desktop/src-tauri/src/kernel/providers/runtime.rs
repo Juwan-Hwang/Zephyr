@@ -63,6 +63,7 @@ impl Runtime {
         url: &str,
         ranges: &FakeIpRanges,
         deadline: Instant,
+        max_bytes: u64,
     ) -> Result<Result<Vec<u8>, DependencyError>, Failure> {
         with_normal_download(global_mode_restore_path(&self.app), async {
             let (observed_port, secret) =
@@ -82,6 +83,7 @@ impl Runtime {
                 DependencyRoute::Proxy(endpoint),
                 deadline,
                 ranges,
+                max_bytes,
             )
             .await)
         })

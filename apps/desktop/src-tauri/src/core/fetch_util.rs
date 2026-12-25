@@ -320,7 +320,7 @@ pub fn build_http_client(config: HttpClientConfig) -> Result<reqwest::Client, St
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Text,
-    Dependency,
+    Dependency(u64),
 }
 
 fn build_client(config: HttpClientConfig, purpose: Purpose) -> Result<reqwest::Client, String> {
@@ -342,7 +342,7 @@ fn build_client(config: HttpClientConfig, purpose: Purpose) -> Result<reqwest::C
             fake_ip_ranges: config.fake_ip_ranges.clone(),
         }));
     }
-    if config.proxy_url.is_some() || purpose == Purpose::Dependency {
+    if config.proxy_url.is_some() || matches!(purpose, Purpose::Dependency(_)) {
         // Check every hop before it can access another source or use a proxy.
         client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
     }
@@ -844,6 +844,7 @@ pub async fn fetch_dependency(
     route: DependencyRoute<'_>,
     deadline: tokio::time::Instant,
     ranges: &zephyr_core::config::FakeIpRanges,
+    max_bytes: u64,
 ) -> Result<Vec<u8>, DependencyError> {
     let (host, port, private) =
         validate_url_basic(url).map_err(|_error| DependencyError::Policy)?;
@@ -869,15 +870,22 @@ pub async fn fetch_dependency(
                 5,
                 deadline,
                 ranges,
-                Purpose::Dependency,
+                Purpose::Dependency(max_bytes),
             )
             .await
             .map_err(DependencyError::from),
             DependencyRoute::Proxy(endpoint) => {
                 verify_proxy_destination(app, &host, port, deadline, ranges).await?;
-                try_proxy_download(url, endpoint, app, deadline, ranges, Purpose::Dependency)
-                    .await
-                    .map_err(DependencyError::from)
+                try_proxy_download(
+                    url,
+                    endpoint,
+                    app,
+                    deadline,
+                    ranges,
+                    Purpose::Dependency(max_bytes),
+                )
+                .await
+                .map_err(DependencyError::from)
             }
         }
     };
@@ -1227,7 +1235,7 @@ async fn fetch_body(
                 .map_err(|_err| {
                     DownloadError::Transport("Invalid Location header encoding".to_owned())
                 })?;
-            if purpose == Purpose::Dependency {
+            if matches!(purpose, Purpose::Dependency(_)) {
                 check_dependency_redirect(resp.url(), loc, allowed_private_host.is_some())?;
             }
             let next_url = validate_redirect_hop(
@@ -1266,7 +1274,7 @@ async fn fetch_body(
     }
 
     // An unsolicited partial success could silently truncate a rule list.
-    if purpose == Purpose::Dependency
+    if matches!(purpose, Purpose::Dependency(_))
         && (response.status() != reqwest::StatusCode::OK
             || response
                 .headers()
@@ -1277,13 +1285,19 @@ async fn fetch_body(
         ));
     }
 
+    let limit = match purpose {
+        Purpose::Text => MAX_RESPONSE_SIZE,
+        Purpose::Dependency(max_bytes) => usize::try_from(max_bytes)
+            .unwrap_or(usize::MAX)
+            .min(MAX_RESPONSE_SIZE),
+    };
     // Check Content-Length before reading body
     // Use unwrap_or(usize::MAX) so that on 32-bit systems where u64 > usize::MAX,
     // the check correctly triggers an error instead of passing.
     if let Some(len) = response.content_length() {
-        if usize::try_from(len).unwrap_or(usize::MAX) > MAX_RESPONSE_SIZE {
+        if usize::try_from(len).unwrap_or(usize::MAX) > limit {
             return Err(DownloadError::RouteIndependent(format!(
-                "Response body exceeds maximum size of {MAX_RESPONSE_SIZE} bytes"
+                "Response body exceeds maximum size of {limit} bytes"
             )));
         }
     }
@@ -1296,7 +1310,7 @@ async fn fetch_body(
     let initial_capacity = content_length
         .and_then(|l| usize::try_from(l).ok())
         .unwrap_or(0)
-        .min(MAX_RESPONSE_SIZE);
+        .min(limit);
     let mut bytes = Vec::with_capacity(initial_capacity);
 
     let mut stream = response.bytes_stream();
@@ -1309,9 +1323,9 @@ async fn fetch_body(
     {
         let chunk = chunk_result
             .map_err(|e| DownloadError::Transport(format!("Failed to read chunk: {e}")))?;
-        if bytes.len() + chunk.len() > MAX_RESPONSE_SIZE {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
             return Err(DownloadError::RouteIndependent(format!(
-                "Response exceeded size limit of {MAX_RESPONSE_SIZE} bytes"
+                "Response exceeded size limit of {limit} bytes"
             )));
         }
         bytes.extend_from_slice(&chunk);
@@ -1341,7 +1355,7 @@ mod tests {
             DependencyRoute::Proxy(ProxyEndpoint::http(1)),
         ] {
             assert_eq!(
-                fetch_dependency(None, &url, route, deadline, &ranges).await,
+                fetch_dependency(None, &url, route, deadline, &ranges, u64::MAX).await,
                 Err(DependencyError::Policy)
             );
         }
@@ -1362,6 +1376,7 @@ mod tests {
             },
             deadline,
             &ranges,
+            5,
         );
         let (sent, result) =
             tokio::time::timeout_at(deadline, async { tokio::join!(receive, download) }).await?;
@@ -1382,6 +1397,45 @@ mod tests {
         ] {
             assert!(check_dependency_redirect(&base, next, false).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn private_dependency_stops_on_oversized_headers_or_chunk_before_eof(
+    ) -> std::io::Result<()> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for response in [
+            "Content-Length: 6\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n",
+        ] {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/list", server.local_addr()?);
+            let ranges = zephyr_core::config::FakeIpRanges::default();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let send = async {
+                let (mut conn, _) = server.accept().await?;
+                let mut request = [0; 2048];
+                let _count = conn.read(&mut request).await?;
+                conn.write_all(format!("HTTP/1.1 200 OK\r\n{response}").as_bytes())
+                    .await?;
+                // Keep the incomplete response open until the client decides.
+                Ok::<_, std::io::Error>(conn)
+            };
+            let download = fetch_dependency(
+                None,
+                &url,
+                DependencyRoute::Direct {
+                    approved_private_url: Some(&url),
+                },
+                deadline,
+                &ranges,
+                5,
+            );
+            let (socket, result) =
+                tokio::time::timeout_at(deadline, async { tokio::join!(send, download) }).await?;
+            drop(socket?);
+            assert_eq!(result, Err(DependencyError::Response));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1416,6 +1470,7 @@ mod tests {
                 },
                 deadline,
                 &ranges,
+                u64::MAX,
             );
             let (sent, result) =
                 tokio::time::timeout_at(deadline, async { tokio::join!(receive, download) })

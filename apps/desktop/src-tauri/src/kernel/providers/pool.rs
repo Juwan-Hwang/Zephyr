@@ -89,7 +89,8 @@ impl Freshness {
 type Transfer = BoxFuture<'static, Result<Sample, Failure>>;
 pub(super) type Flight = (u64, Option<u64>);
 struct Index<K> {
-    pending: BTreeMap<(Flight, K), WeakShared<Transfer>>,
+    // Only share transfers that will stop at the same byte boundary.
+    pending: BTreeMap<(Flight, K, u64), WeakShared<Transfer>>,
     checked: BTreeMap<K, Sample>,
     sequence: u64,
     evicted_through: u64,
@@ -117,13 +118,19 @@ impl<K> Default for Pool<K> {
 }
 
 impl<K: Ord + Clone + Send + Sync> Pool<K> {
-    fn join<F, Fut>(&self, key: &K, flight: Flight, fetch: F) -> Result<Shared<Transfer>, Failure>
+    fn join<F, Fut>(
+        &self,
+        key: &K,
+        flight: Flight,
+        max_bytes: u64,
+        fetch: F,
+    ) -> Result<Shared<Transfer>, Failure>
     where
         F: FnOnce(OwnedSemaphorePermit) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Vec<u8>, Failure>> + Send,
     {
         let mut index = self.index.lock().map_err(|_e| Failure::Busy)?;
-        let pending_key = (flight, key.clone());
+        let pending_key = (flight, key.clone(), max_bytes);
         if let Some(existing) = index
             .pending
             .get(&pending_key)
@@ -142,6 +149,9 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
         let slots = Arc::clone(&self.slots);
         let future = async move {
             let bytes = fetch(slots.acquire_owned().await.map_err(|_e| Failure::Busy)?).await?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(Failure::Limit);
+            }
             if bytes.is_empty() {
                 return Err(Failure::Invalid);
             }
@@ -167,6 +177,7 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
         key: &K,
         flight: Flight,
         interval: Option<Duration>,
+        max_bytes: u64,
         fetch: F,
     ) -> Result<Loaded, Failure>
     where
@@ -200,6 +211,7 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
             .map_err(|_e| Failure::Busy)?
             .checked
             .get(key)
+            .filter(|sample| sample.bytes.len() as u64 <= max_bytes)
             .cloned();
         if let Some(sample) = previous.as_ref() {
             if sample.fetched.elapsed() < duration {
@@ -210,7 +222,7 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
                 });
             }
         }
-        match self.join(key, flight, fetch)?.await {
+        match self.join(key, flight, max_bytes, fetch)?.await {
             Ok(sample) => Ok(Loaded {
                 interval,
                 sample,
@@ -281,21 +293,53 @@ mod tests {
     use std::task::Poll;
 
     #[tokio::test]
+    async fn budgets_isolate_flights_and_apply_to_fresh_and_stale_hits() -> Result<(), Failure> {
+        let pool = Pool::default();
+        let flight = (1, None);
+        let interval = Some(Duration::from_secs(60));
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let mut strict = Box::pin(pool.load(&1, flight, interval, 1, move |_| async move {
+            receive.await.map_err(|_e| Failure::Cancelled)
+        }));
+        assert!(matches!(futures_util::poll!(&mut strict), Poll::Pending));
+        let mut other = Box::pin(pool.load(&1, flight, interval, 2, |_| async { Ok(vec![1, 2]) }));
+        let Poll::Ready(Ok(loaded)) = futures_util::poll!(&mut other) else {
+            return Err(Failure::Busy);
+        };
+        send.send(vec![1, 2]).map_err(|_e| Failure::Cancelled)?;
+        assert!(matches!(strict.await, Err(Failure::Limit)));
+        pool.remember(&1, &loaded.sample);
+        let offline = |_| async { Err(Failure::Offline) };
+        for freshness in [interval, Some(Duration::ZERO)] {
+            assert!(matches!(
+                pool.load(&1, flight, freshness, 1, offline).await,
+                Err(Failure::Offline)
+            ));
+            let hit = pool.load(&1, flight, freshness, 2, offline).await?;
+            assert_eq!(&*hit.sample.bytes, &[1, 2]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn file_read_after_replacement_or_deletion_cannot_join_old_read() -> Result<(), Failure> {
         let pool = Pool::default();
         let (send, receive) = tokio::sync::oneshot::channel();
-        let mut old = Box::pin(pool.load(&1, (1, None), None, move |_permit| async move {
-            receive.await.map_err(|_e| Failure::Cancelled)
-        }));
+        let mut old =
+            Box::pin(
+                pool.load(&1, (1, None), None, u64::MAX, move |_permit| async move {
+                    receive.await.map_err(|_e| Failure::Cancelled)
+                }),
+            );
         assert!(matches!(futures_util::poll!(&mut old), Poll::Pending));
         send.send(vec![1]).map_err(|_e| Failure::Cancelled)?;
         for flight in [(1, None), (2, None)] {
             let current = pool
-                .load(&1, flight, None, |_| async { Ok(vec![2]) })
+                .load(&1, flight, None, u64::MAX, |_| async { Ok(vec![2]) })
                 .await?;
             assert_eq!(&*current.sample.bytes, &[2]);
             assert!(matches!(
-                pool.load(&1, flight, None, |_| async { Err(Failure::File) })
+                pool.load(&1, flight, None, u64::MAX, |_| async { Err(Failure::File) })
                     .await,
                 Err(Failure::File)
             ));
@@ -311,28 +355,32 @@ mod tests {
             let interval = Some(Duration::from_secs(10));
             let flight = (1, None);
             let old = pool
-                .load(&1, flight, interval, |_| async { Ok(vec![1]) })
+                .load(&1, flight, interval, u64::MAX, |_| async { Ok(vec![1]) })
                 .await?;
             let new = pool
-                .load(&1, flight, interval, |_| async { Ok(vec![2]) })
+                .load(&1, flight, interval, u64::MAX, |_| async { Ok(vec![2]) })
                 .await?;
             pool.insert(&1, &new.sample, entries, capacity);
             let other = pool
-                .load(&2, flight, interval, |_| async { Ok(vec![3]) })
+                .load(&2, flight, interval, u64::MAX, |_| async { Ok(vec![3]) })
                 .await?;
             pool.insert(&2, &other.sample, entries, capacity);
             pool.remember(&1, &old.sample);
             assert!(matches!(
-                pool.load(&1, flight, interval, |_| async { Err(Failure::Offline) })
-                    .await,
+                pool.load(&1, flight, interval, u64::MAX, |_| async {
+                    Err(Failure::Offline)
+                })
+                .await,
                 Err(Failure::Offline)
             ));
             let refreshed = pool
-                .load(&1, flight, interval, |_| async { Ok(vec![4]) })
+                .load(&1, flight, interval, u64::MAX, |_| async { Ok(vec![4]) })
                 .await?;
             pool.remember(&1, &refreshed.sample);
             let hit = pool
-                .load(&1, flight, interval, |_| async { Err(Failure::Offline) })
+                .load(&1, flight, interval, u64::MAX, |_| async {
+                    Err(Failure::Offline)
+                })
                 .await?;
             assert_eq!(&*hit.sample.bytes, &[4]);
         }
@@ -344,29 +392,37 @@ mod tests {
         let pool = Pool::default();
         let interval = Some(Duration::from_secs(10));
         let (send, receive) = tokio::sync::oneshot::channel();
-        let mut first = Box::pin(
-            pool.load(&1, (1, None), interval, move |_permit| async move {
-                receive.await.map_err(|_e| Failure::Cancelled)
+        let mut first = Box::pin(pool.load(
+            &1,
+            (1, None),
+            interval,
+            u64::MAX,
+            move |_permit| async move { receive.await.map_err(|_e| Failure::Cancelled) },
+        ));
+        assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));
+        let mut second = Box::pin(
+            pool.load(&1, (1, None), interval, u64::MAX, |_permit| async {
+                Err(Failure::Invalid)
             }),
         );
-        assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));
-        let mut second = Box::pin(pool.load(&1, (1, None), interval, |_permit| async {
-            Err(Failure::Invalid)
-        }));
         assert!(matches!(futures_util::poll!(&mut second), Poll::Pending));
         let newer = pool
-            .load(&1, (2, None), interval, |_permit| async { Ok(vec![9]) })
+            .load(&1, (2, None), interval, u64::MAX, |_permit| async {
+                Ok(vec![9])
+            })
             .await?;
         assert_eq!(&*newer.sample.bytes, &[9]);
         drop(first);
         send.send(vec![7]).map_err(|_e| Failure::Cancelled)?;
         assert_eq!(&*second.await?.sample.bytes, &[7]);
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let mut last = Box::pin(
-            pool.load(&2, (1, None), interval, move |_permit| async move {
-                receiver.await.map_err(|_e| Failure::Cancelled)
-            }),
-        );
+        let mut last = Box::pin(pool.load(
+            &2,
+            (1, None),
+            interval,
+            u64::MAX,
+            move |_permit| async move { receiver.await.map_err(|_e| Failure::Cancelled) },
+        ));
         assert!(matches!(futures_util::poll!(&mut last), Poll::Pending));
         drop(last);
         assert!(sender.is_closed());
@@ -379,29 +435,37 @@ mod tests {
         let interval = Some(Duration::from_secs(10));
         let offline = |_slot| async { Err(Failure::Offline) };
         let first = pool
-            .load(&1, (1, None), interval, |_slot| async { Ok(vec![1]) })
+            .load(&1, (1, None), interval, u64::MAX, |_slot| async {
+                Ok(vec![1])
+            })
             .await?;
         assert!(matches!(
-            pool.load(&1, (1, None), interval, offline).await,
+            pool.load(&1, (1, None), interval, u64::MAX, offline).await,
             Err(Failure::Offline)
         ));
         let second = pool
-            .load(&1, (1, None), interval, |_slot| async { Ok(vec![2]) })
+            .load(&1, (1, None), interval, u64::MAX, |_slot| async {
+                Ok(vec![2])
+            })
             .await?;
         pool.remember(&1, &second.sample);
         pool.remember(&1, &first.sample);
-        let hit = pool.load(&1, (2, None), interval, offline).await?;
+        let hit = pool
+            .load(&1, (2, None), interval, u64::MAX, offline)
+            .await?;
         assert!(!hit.stale && Arc::ptr_eq(&hit.sample.bytes, &second.sample.bytes));
         assert!(matches!(
-            pool.load(&2, (1, None), interval, offline).await,
+            pool.load(&2, (1, None), interval, u64::MAX, offline).await,
             Err(Failure::Offline)
         ));
         assert!(matches!(
-            pool.load(&1, (1, None), None, offline).await,
+            pool.load(&1, (1, None), None, u64::MAX, offline).await,
             Err(Failure::Offline)
         ));
         tokio::time::advance(Duration::from_secs(10)).await;
-        let expired = pool.load(&1, (1, None), interval, offline).await?;
+        let expired = pool
+            .load(&1, (1, None), interval, u64::MAX, offline)
+            .await?;
         assert!(expired.stale && Arc::ptr_eq(&expired.sample.bytes, &second.sample.bytes));
         for error in [
             Failure::Policy,
@@ -410,7 +474,7 @@ mod tests {
             Failure::StaleRun,
         ] {
             assert!(
-                matches!(pool.load(&1, (1,None), interval, move |_slot| async move { Err(error) }).await, Err(e) if e == error)
+                matches!(pool.load(&1, (1,None), interval, u64::MAX, move |_slot| async move { Err(error) }).await, Err(e) if e == error)
             );
         }
         Ok(())
@@ -422,14 +486,16 @@ mod tests {
         let fetch = |_| async { Ok(vec![1]) };
         let flight = (1, None);
         let interval = Some(Duration::from_secs(10));
-        let first = pool.load(&1, flight, interval, fetch).await?;
+        let first = pool.load(&1, flight, interval, u64::MAX, fetch).await?;
         pool.remember(&1, &first.sample);
         tokio::time::advance(Duration::from_secs(12)).await;
         let stale = pool
-            .load(&1, flight, interval, |_| async { Err(Failure::Offline) })
+            .load(&1, flight, interval, u64::MAX, |_| async {
+                Err(Failure::Offline)
+            })
             .await?;
-        let other = pool.load(&2, flight, interval, fetch).await?;
-        let file = pool.load(&3, flight, None, fetch).await?;
+        let other = pool.load(&2, flight, interval, u64::MAX, fetch).await?;
+        let file = pool.load(&3, flight, None, u64::MAX, fetch).await?;
         let review = || Freshness::capture([&stale, &other, &file].into_iter());
         let approval = review();
         assert_eq!(approval.stale.len(), 1);
@@ -449,7 +515,7 @@ mod tests {
         let pool = Pool::default();
         let mut loads = Vec::new();
         for key in 0..=PARALLEL {
-            let mut transfer = pool.join(&key, (1, None), |slot| async move {
+            let mut transfer = pool.join(&key, (1, None), u64::MAX, |slot| async move {
                 std::future::pending::<()>().await;
                 drop(slot);
                 Err(Failure::Cancelled)

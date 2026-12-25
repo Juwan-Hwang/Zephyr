@@ -4894,6 +4894,7 @@ mod tests {
                     DependencyRoute::Proxy(endpoint),
                     Instant::now() + timeout,
                     &zephyr_core::config::FakeIpRanges::default(),
+                    u64::MAX,
                 )
                 .await
             })

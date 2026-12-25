@@ -95,7 +95,12 @@ impl Policy {
         Ok(())
     }
 
-    async fn fetch(&self, key: &Key, permit: OwnedSemaphorePermit) -> Result<Vec<u8>, Failure> {
+    async fn fetch(
+        &self,
+        key: &Key,
+        permit: OwnedSemaphorePermit,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, Failure> {
         let url = match key {
             Key::Provider(k) => match &k.source {
                 ProviderSource::File(path) => {
@@ -136,11 +141,14 @@ impl Policy {
             },
             direct_deadline,
             &self.ranges,
+            max_bytes,
         )
         .await;
         let result = match (direct, fallback) {
             (Err(DependencyError::Transport | DependencyError::Deadline), Some(runtime)) => {
-                runtime.retry(url, &self.ranges, deadline).await?
+                runtime
+                    .retry(url, &self.ranges, deadline, max_bytes)
+                    .await?
             }
             (other, _) => other,
         };
@@ -219,13 +227,18 @@ impl Store {
             policy.validate(&key)?;
             jobs.push(async move {
                 let duration = key.file().is_none().then_some(request.interval);
+                let max_bytes = request.max_bytes.min(limit as u64);
                 let scope = Arc::clone(policy);
                 let source = key.clone();
                 let item = self
                     .pool
-                    .load(&key, policy.flight(), duration, move |slot| async move {
-                        scope.fetch(&source, slot).await
-                    })
+                    .load(
+                        &key,
+                        policy.flight(),
+                        duration,
+                        max_bytes,
+                        move |slot| async move { scope.fetch(&source, slot, max_bytes).await },
+                    )
                     .await?;
                 Ok::<_, Failure>((k.clone(), item))
             });
@@ -511,7 +524,13 @@ mod tests {
             format: ProviderFormat::Proxies,
             detour: None,
         };
-        let requests = BTreeMap::from([(key.clone(), Duration::from_secs(20))]);
+        let requests = BTreeMap::from([(
+            key.clone(),
+            managed::FetchPolicy {
+                interval: Duration::from_secs(20),
+                max_bytes: u64::MAX,
+            },
+        )]);
         let store = Store::default();
         let read = |limit| store.batch(&policy, &requests, Key::Provider, limit);
         let first = read(3).await?;
@@ -703,9 +722,13 @@ mod tests {
         tokio::time::advance(Duration::from_secs(3601)).await;
         let refreshed = store
             .pool
-            .load(&key, policy.flight(), interval, move |_| async move {
-                Ok(body.as_bytes().to_vec())
-            })
+            .load(
+                &key,
+                policy.flight(),
+                interval,
+                u64::MAX,
+                move |_| async move { Ok(body.as_bytes().to_vec()) },
+            )
             .await
             .map_err(|_e| "refresh")?;
         let fetched = refreshed.sample.fetched;
@@ -715,7 +738,7 @@ mod tests {
         assert!(
             store
                 .pool
-                .load(&key, policy.flight(), interval, offline)
+                .load(&key, policy.flight(), interval, u64::MAX, offline)
                 .await
                 .map_err(|_e| "old")?
                 .stale
@@ -725,7 +748,7 @@ mod tests {
             .ok_or("warm miss")?;
         let hit = store
             .pool
-            .load(&key, policy.flight(), interval, offline)
+            .load(&key, policy.flight(), interval, u64::MAX, offline)
             .await
             .map_err(|_e| "hit")?;
         assert!(!hit.stale);
@@ -822,9 +845,13 @@ mod tests {
         fs::write(&local, b"payload: [local.invalid]\n")?;
         let replacement = store
             .pool
-            .load(&key, policy.flight(), Some(Duration::ZERO), |_| async {
-                Ok(body.replace("remote.invalid", "new.invalid").into_bytes())
-            })
+            .load(
+                &key,
+                policy.flight(),
+                Some(Duration::ZERO),
+                u64::MAX,
+                |_| async { Ok(body.replace("remote.invalid", "new.invalid").into_bytes()) },
+            )
             .await
             .map_err(|_e| "refresh")?;
         store.pool.remember(&key, &replacement.sample);
