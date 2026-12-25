@@ -388,6 +388,14 @@ impl VerifiedBuild {
 /// Return the actual executable handle only after all companion checks pass.
 /// Linux authorization must inspect this same file description.
 fn verify_files(dir: &Path, plan: &InstallPlan) -> io::Result<File> {
+    verify_files_with(dir, plan, admission::Pass::Full)
+}
+
+fn verify_files_with(
+    dir: &Path,
+    plan: &InstallPlan,
+    pass: admission::Pass<'_>,
+) -> io::Result<File> {
     if !dir.symlink_metadata()?.is_dir() || fs::read_dir(dir)?.count() != plan.files.len() {
         return Err(invalid());
     }
@@ -417,7 +425,6 @@ fn verify_files(dir: &Path, plan: &InstallPlan) -> io::Result<File> {
                 return Err(invalid());
             }
         }
-        let mut digest = Sha256::new();
         let opened = File::open(path)?;
         #[cfg(target_os = "linux")]
         {
@@ -434,20 +441,25 @@ fn verify_files(dir: &Path, plan: &InstallPlan) -> io::Result<File> {
                 return Err(invalid());
             }
         }
-        let mut file = opened.take(MAX_UNPACKED + 1);
-        let mut buffer = [0_u8; 8192];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
+        if pass.needs_digest(name, &opened)? {
+            let mut digest = Sha256::new();
+            let mut file = (&opened).take(MAX_UNPACKED + 1);
+            let mut buffer = [0_u8; 8192];
+            loop {
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                #[cfg(test)]
+                admission::HASHED.set(admission::HASHED.get() + read as u64);
+                digest.update(buffer.get(..read).ok_or_else(invalid)?);
             }
-            digest.update(buffer.get(..read).ok_or_else(invalid)?);
-        }
-        if hex::encode(digest.finalize()) != expected.as_str() {
-            return Err(invalid());
+            if hex::encode(digest.finalize()) != expected.as_str() {
+                return Err(invalid());
+            }
         }
         if name == plan.install_name {
-            executable = Some(file.into_inner());
+            executable = Some(opened);
         }
     }
     executable.ok_or_else(invalid)

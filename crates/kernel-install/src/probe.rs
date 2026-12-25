@@ -82,7 +82,15 @@ impl Permissions {
 }
 
 fn permissions(dir: &Path, plan: &zephyr_kernel::dist::InstallPlan) -> io::Result<Permissions> {
-    let file = crate::verify_files(dir, plan)?;
+    permissions_with(dir, plan, crate::admission::Pass::Full)
+}
+
+fn permissions_with(
+    dir: &Path,
+    plan: &zephyr_kernel::dist::InstallPlan,
+    pass: crate::admission::Pass<'_>,
+) -> io::Result<Permissions> {
+    let file = crate::verify_files_with(dir, plan, pass)?;
     #[cfg(target_os = "linux")]
     let capabilities = crate::linux::inspect(&file)?;
     drop(file);

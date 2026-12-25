@@ -6,8 +6,8 @@ mod cache;
 pub(crate) use cache::CacheGuard;
 #[cfg(all(target_os = "linux", feature = "singbox"))]
 pub(super) mod signal;
-use super::{check_active, permissions, run, ProbedBuild, PROBE_TIMEOUT};
-use crate::{invalid, private_workspace};
+use super::{check_active, permissions_with, run, ProbedBuild, PROBE_TIMEOUT};
+use crate::{admission::Pass, invalid, private_workspace};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
@@ -36,7 +36,7 @@ impl BoundFile {
         })
     }
 
-    fn verify(&self, path: &Path) -> io::Result<()> {
+    fn verify(&self, path: &Path, pass: Pass<'_>) -> io::Result<()> {
         let meta = path.symlink_metadata()?;
         if !meta.is_file() || meta.len() != self.len {
             return Err(invalid());
@@ -56,6 +56,13 @@ impl BoundFile {
                 return Err(invalid());
             }
         }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(invalid)?;
+        if !pass.needs_digest(name, &file)? {
+            return Ok(());
+        }
         let mut hash = Sha256::new();
         let mut reader = file.take(self.len + 1);
         let mut buffer = [0; 8192];
@@ -64,6 +71,8 @@ impl BoundFile {
             if n == 0 {
                 break;
             }
+            #[cfg(test)]
+            crate::admission::HASHED.set(crate::admission::HASHED.get() + n as u64);
             hash.update(buffer.get(..n).ok_or_else(invalid)?);
         }
         if reader.limit() != 1 || <[u8; 32]>::from(hash.finalize()) != self.digest {
@@ -157,6 +166,10 @@ impl Candidate {
     }
 
     fn verify(&self) -> io::Result<()> {
+        self.verify_with(Pass::Full)
+    }
+
+    fn verify_with(&self, pass: Pass<'_>) -> io::Result<()> {
         #[cfg(windows)]
         self.directory.protected.verify()?;
         let dir = self.directory.path();
@@ -171,9 +184,9 @@ impl Candidate {
                 return Err(invalid());
             }
         }
-        self.config.verify(&dir.join(self.filename))?;
+        self.config.verify(&dir.join(self.filename), pass)?;
         for (name, file) in &self.dependencies {
-            file.verify(&dir.join(name))?;
+            file.verify(&dir.join(name), pass)?;
         }
         Ok(())
     }
@@ -405,10 +418,11 @@ impl CheckedConfig {
         use std::process::Stdio;
         if let Some(pins) = &self.launch {
             pins.confirm()?;
-        }
-        self.verify()?;
-        if let Some(pins) = &self.launch {
+            let [build, candidate] = &pins.files;
+            self.verify_with(Pass::Launch(build), Pass::Launch(candidate))?;
             pins.confirm()?;
+        } else {
+            self.verify()?;
         }
         let spec = self.identity().kind.extension_probe().ok_or_else(invalid)?;
         let mut command = super::isolated_command(
@@ -479,7 +493,7 @@ impl CheckedConfig {
         let candidate = held.with_cache(self.guard.clone());
         #[cfg(not(feature = "singbox"))]
         let candidate = held;
-        self.verify()?;
+        self.verify_with(Pass::Capture(&build), Pass::Capture(&candidate))?;
         build.confirm()?;
         candidate.confirm()?;
         let launch = Arc::new(LaunchPins {
@@ -500,14 +514,18 @@ impl CheckedConfig {
     /// Recheck before admission. Neither prior self-check nor a display label
     /// permits changed files, a changed build or a new Linux grant.
     pub fn verify(&self) -> io::Result<()> {
-        self.probed.verify_check_build(self.policy)?;
-        self.candidate.verify()?;
+        self.verify_with(Pass::Full, Pass::Full)
+    }
+
+    fn verify_with(&self, build: Pass<'_>, candidate: Pass<'_>) -> io::Result<()> {
+        self.probed.verify_check_build_with(self.policy, build)?;
+        self.candidate.verify_with(candidate)?;
         #[cfg(feature = "singbox")]
         self.verify_cache_policy()?;
         #[cfg(all(windows, feature = "singbox"))]
         if let Some(name) = self.database.as_deref() {
             require_cache(cache::probe(self.working_directory(), name))?;
-            self.candidate.verify()?;
+            self.candidate.verify_with(candidate)?;
         }
         Ok(())
     }
@@ -534,7 +552,11 @@ pub fn check_native_privileges() -> io::Result<()> {
 
 impl ProbedBuild {
     fn verify_check_build(&self, policy: CheckPolicy) -> io::Result<()> {
-        let current = permissions(&self.build.dir, &self.build.plan)?;
+        self.verify_check_build_with(policy, Pass::Full)
+    }
+
+    fn verify_check_build_with(&self, policy: CheckPolicy, pass: Pass<'_>) -> io::Result<()> {
+        let current = permissions_with(&self.build.dir, &self.build.plan, pass)?;
         if self.build.identity() != &self.evidence.features.identity
             || current != self.evidence.permissions
         {
@@ -692,6 +714,31 @@ mod tests {
             assert_eq!(result.is_ok(), expected);
             assert_eq!(started, expected);
         }
+    }
+
+    #[test]
+    fn large_attachment_read_budget_depends_on_operating_system_protection() -> io::Result<()> {
+        use crate::admission::HASHED;
+        let root = tempfile::tempdir()?;
+        let rules = vec![42; 4 * 1024 * 1024];
+        let files = BTreeMap::from([("large.srs".to_owned(), rules.as_slice())]);
+        let candidate = Candidate::write(root.path(), KernelKind::SingBox, b"{}", &files)?;
+        let held = crate::AdmissionFiles::directory(
+            candidate.directory.path(),
+            [candidate.filename, "large.srs"].into_iter(),
+        )?;
+        let size = rules.len() as u64 + 2;
+        HASHED.set(0);
+        candidate.verify_with(Pass::Capture(&held))?;
+        assert_eq!(HASHED.replace(0), size);
+        held.confirm()?;
+        assert_eq!(HASHED.get(), 0);
+        candidate.verify_with(Pass::Launch(&held))?;
+        assert_eq!(HASHED.replace(0), if cfg!(windows) { 0 } else { size });
+        drop(held);
+        candidate.verify()?;
+        assert_eq!(HASHED.replace(0), size);
+        Ok(())
     }
 
     #[test]
@@ -997,8 +1044,16 @@ mod tests {
         assert!(fs::read(receipt.path())? == original);
         assert!(fs::read(receipt.working_directory().join("local.json"))? == dependency);
         let attachment_path = receipt.working_directory().join("local.json");
+        crate::admission::HASHED.set(0);
         let admission = receipt.verify_for_admission()?;
+        let full = crate::admission::HASHED.replace(0);
+        assert!(full > (original.len() + dependency.len()) as u64);
         admission.confirm()?;
+        assert_eq!(crate::admission::HASHED.get(), 0);
+        drop(receipt.primary_command()?);
+        let launch = crate::admission::HASHED.replace(0);
+        eprintln!("admission_bytes={full} launch_bytes={launch}");
+        assert_eq!(launch, if cfg!(windows) { 0 } else { full });
         #[cfg(unix)]
         {
             // Identical bytes with a new identity after retirement must fail.

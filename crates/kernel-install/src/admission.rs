@@ -16,6 +16,60 @@ struct Held {
     file: File,
     name: String,
     version: Version,
+    immutable: bool,
+}
+
+// Windows open_below denies write and delete sharing. A Unix descriptor
+// alone is not an immutable snapshot, even when ctime and mtime match.
+#[cfg(windows)]
+const fn protected(_: &File) -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn protected(file: &File) -> bool {
+    use rustix::fs::{statx, AtFlags, StatxAttributes, StatxFlags};
+    statx(file, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS).is_ok_and(|stat| {
+        stat.stx_attributes_mask.contains(StatxAttributes::VERITY)
+            && stat.stx_attributes.contains(StatxAttributes::VERITY)
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+const fn protected(_: &File) -> bool {
+    false
+}
+
+/// Each digest must be taken on the very identity retained for launch.
+/// Checking only before and after hashing would allow a transient rename.
+#[derive(Clone, Copy)]
+pub(crate) enum Pass<'a> {
+    Full,
+    Capture(&'a AdmissionFiles),
+    Launch(&'a AdmissionFiles),
+}
+
+impl Pass<'_> {
+    pub(crate) fn needs_digest(self, name: &str, file: &File) -> io::Result<bool> {
+        let pins = match self {
+            Self::Full => return Ok(true),
+            Self::Capture(pins) | Self::Launch(pins) => pins,
+        };
+        let held = pins
+            .held
+            .iter()
+            .find(|entry| entry.name == name)
+            .ok_or_else(invalid)?;
+        if Version::read(file)? != held.version {
+            return Err(invalid());
+        }
+        Ok(matches!(self, Self::Capture(_)) || !held.immutable || !protected(&held.file))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Only the installer can construct a set. It does not authorize launch.
@@ -55,6 +109,7 @@ impl AdmissionFiles {
             let file = files.open(name)?;
             let version = Version::read(&file)?;
             files.held.push(Held {
+                immutable: !private_snapshot && protected(&file),
                 file,
                 name: name.to_owned(),
                 version,
