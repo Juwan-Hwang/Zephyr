@@ -1,6 +1,10 @@
 //! Facts advertised by a particular sing-box binary. These are build features,
 //! not observations of a running controller or validation of a user's profile.
 
+mod document;
+mod native;
+pub use native::{NativeConfig, NativeEffects, NativeIssue};
+
 use crate::{BuildFeatures, Feature, ProbeSpec};
 use crate::{BuildIdentity, KernelKind, KernelVersion, Platform};
 
