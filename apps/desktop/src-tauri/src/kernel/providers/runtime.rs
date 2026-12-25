@@ -3,10 +3,7 @@
 use super::{fetch_dependency, DependencyError, DependencyRoute, Failure, FakeIpRanges, Policy};
 use crate::{
     core_manager::{
-        core::{
-            subscription::{global_mode_restore_path, with_normal_download},
-            ProxyEndpoint,
-        },
+        core::subscription::{global_mode_restore_path, with_normal_download},
         CoreData, CoreState,
     },
     kernel::state::RunRef,
@@ -16,26 +13,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 use tauri::{AppHandle, Manager as _};
 use tokio::time::Instant;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Route {
-    instance: u64,
-    run: Option<RunRef>,
-    endpoint: Option<ProxyEndpoint>,
-}
-
-impl Route {
-    fn read(core: &CoreData) -> Result<Self, Failure> {
-        let run = core.run_ref();
-        if core.runtime_reload_unconfirmed() || core.started_at().is_some() != run.is_some() {
-            return Err(Failure::StaleRun);
-        }
-        Ok(Self {
-            instance: core.instance_revision(),
-            run,
-            endpoint: run.and_then(|_| core.last_proxy_endpoint()),
-        })
-    }
-}
+use super::session::{Route, Source};
 
 pub(super) struct Runtime {
     app: AppHandle,
@@ -44,7 +22,9 @@ pub(super) struct Runtime {
 
 impl Runtime {
     pub(super) const fn running(&self) -> bool {
-        self.route.run.is_some() && self.route.endpoint.is_some()
+        matches!(self.route.source, Source::Ordinary)
+            && self.route.run.is_some()
+            && self.route.endpoint.is_some()
     }
 
     fn inspect<T>(&self, read: impl FnOnce(&CoreData) -> T) -> Result<T, Failure> {
@@ -105,24 +85,14 @@ impl Policy {
         let state = app.state::<CoreState>();
         let core = state.0.lock().map_err(|_e| Failure::Busy)?;
         let route = Route::read(&core)?;
-        let ranges = Self::effective_ranges(&core)?;
+        let ranges = route.ranges(&core)?;
         drop(core);
-        let mut policy = Self::new(profile, home, files, private, ranges);
+        let mut policy = route.policy(profile, home, files, private, ranges);
         policy.runtime = Some(Runtime {
             app: app.clone(),
             route,
         });
         Ok(policy)
-    }
-
-    fn effective_ranges(core: &CoreData) -> Result<FakeIpRanges, Failure> {
-        match core.applied() {
-            Some(applied) => applied.dns.ranges.clone().ok_or(Failure::StaleRun),
-            None if core.started_at().is_none() && !core.runtime_reload_unconfirmed() => {
-                Ok(FakeIpRanges::default())
-            }
-            None => Err(Failure::StaleRun),
-        }
     }
 
     pub(super) fn run(&self) -> Option<RunRef> {
@@ -148,12 +118,16 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zephyr_kernel::control::ProxyEndpoint;
 
     #[test]
     fn capture_uses_applied_ranges_across_overlays_with_a_constant_base() -> Result<(), Failure> {
         let mut core = CoreData::new();
         core.set_started_at(Some(std::time::Instant::now()));
-        assert_eq!(Policy::effective_ranges(&core), Err(Failure::StaleRun));
+        assert_eq!(
+            Route::read(&core).and_then(|r| r.ranges(&core)),
+            Err(Failure::StaleRun)
+        );
         let base = "dns: {<<: {fake-ip-range: 192.0.2.4/24}}";
         let mut apply = |yaml: &str, overlay: bool, address: &str| -> Result<_, Failure> {
             let mut route = crate::speed_test::route_from_config(yaml);
@@ -168,7 +142,7 @@ mod tests {
             assert_ne!(previous, core.run_ref());
             assert_eq!(core.confirmed_runtime_config(), Some(base));
             assert_eq!(core.dns_overlay_applied(), overlay);
-            let ranges = Policy::effective_ranges(&core)?;
+            let ranges = Route::read(&core).and_then(|r| r.ranges(&core))?;
             assert!(ranges.contains_host_literal(address));
             Ok(Policy::new(
                 "profile".to_owned(),

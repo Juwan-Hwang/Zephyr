@@ -1157,6 +1157,9 @@ fn check_managed_publication(
     let mut active = state.lock().unwrap();
     assert_eq!(active.run_ref(), Some(first_run));
     assert!(active.native_session().is_none());
+    let policy =
+        crate::kernel::providers::Policy::session_fixture(&active, "fixture".into()).unwrap();
+    assert!(!policy.local_only());
     assert!(active.take_process().is_none());
     active.set_last_secret("stale".to_owned());
     active.set_last_port(Some(1));
@@ -1577,16 +1580,25 @@ struct HandoffFixture {
 struct ManagedFixture {
     input: Arc<crate::kernel::providers::Input>,
     evidence: zephyr_kernel_install::ProbeEvidence,
-    policy: Arc<crate::kernel::providers::Policy>,
 }
 
 impl ManagedFixture {
-    fn prepare(self, root: &Path) -> std::io::Result<crate::kernel::providers::Candidate> {
+    fn prepare(
+        self,
+        root: &Path,
+        state: &std::sync::Mutex<crate::core_manager::CoreData>,
+    ) -> std::io::Result<crate::kernel::providers::Candidate> {
+        let policy = crate::kernel::providers::Policy::session_fixture(
+            &state.lock().unwrap(),
+            root.to_owned(),
+        )
+        .unwrap();
+        assert!(policy.local_only());
         let build = zephyr_kernel_install::VerifiedBuild::open(root, KernelKind::SingBox)?
             .probe_reusing(&|| true, Some(self.evidence))?;
         tokio::runtime::Handle::current()
             .block_on(crate::kernel::providers::Store::default().check(
-                self.policy,
+                Arc::new(policy),
                 self.input,
                 build,
                 Arc::new(|| true),
@@ -1648,11 +1660,7 @@ async fn handoff_fixture() -> Result<HandoffFixture, Box<dyn std::error::Error>>
         protected,
         control,
         checked,
-        repeat: ManagedFixture {
-            input,
-            evidence,
-            policy,
-        },
+        repeat: ManagedFixture { input, evidence },
     })
 }
 
@@ -1867,7 +1875,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         // Capture the current private cache and dependencies after B is live.
         let next = ManagedCandidate::prepare(
             source.as_bytes(),
-            repeat.prepare(root.path())?,
+            repeat.prepare(root.path(), &state)?,
             &key,
             ProcessOwner::primary(5),
             binding,

@@ -1,0 +1,105 @@
+//! Capture the route and synthetic ranges from a single confirmed generation.
+use super::{Failure, FakeIpRanges, Policy};
+use crate::{
+    core_manager::{core::session::Mode, CoreData},
+    kernel::state::RunRef,
+};
+use std::{collections::BTreeSet, path::PathBuf};
+use zephyr_kernel::control::ProxyEndpoint;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Ordinary,
+    Native,
+    #[cfg(target_os = "linux")]
+    Managed(Option<[u8; 5]>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Route {
+    pub instance: u64,
+    pub run: Option<RunRef>,
+    pub endpoint: Option<ProxyEndpoint>,
+    pub source: Source,
+}
+
+impl Route {
+    pub(super) fn read(core: &CoreData) -> Result<Self, Failure> {
+        let run = core.run_ref();
+        if core.runtime_reload_unconfirmed() || core.started_at().is_some() != run.is_some() {
+            return Err(Failure::StaleRun);
+        }
+        let source = if let Some(session) = core.extension_session() {
+            let child = core.process().ok_or(Failure::StaleRun)?;
+            if session.owner.run.instance != core.instance_revision()
+                || session.owner.run.durable().ok() != Some(session.snapshot.run)
+            {
+                return Err(Failure::StaleRun);
+            }
+            match &session.mode {
+                Mode::Native { .. } if child.native_current(session.owner) => Source::Native,
+                #[cfg(target_os = "linux")]
+                Mode::Managed { audited, .. } if child.managed_current(session.owner, audited) => {
+                    Source::Managed(audited.fake_ip_pool())
+                }
+                _ => return Err(Failure::StaleRun),
+            }
+        } else {
+            Source::Ordinary
+        };
+        Ok(Self {
+            instance: core.instance_revision(),
+            run,
+            endpoint: run.and_then(|_| core.last_proxy_endpoint()),
+            source,
+        })
+    }
+
+    pub(super) fn ranges(self, core: &CoreData) -> Result<FakeIpRanges, Failure> {
+        match self.source {
+            Source::Ordinary if self.run.is_some() => core
+                .applied()
+                .filter(|applied| Some(applied.run) == self.run)
+                .and_then(|applied| applied.dns.ranges.clone())
+                .ok_or(Failure::StaleRun),
+            #[cfg(target_os = "linux")]
+            Source::Managed(Some([a, b, c, d, bits])) => FakeIpRanges::default()
+                .with_ipv4_pool([a, b, c, d].into(), bits)
+                .ok_or(Failure::StaleRun),
+            _ => Ok(FakeIpRanges::default()),
+        }
+    }
+
+    pub(super) fn policy(
+        self,
+        profile: String,
+        home: PathBuf,
+        files: BTreeSet<String>,
+        private: BTreeSet<String>,
+        ranges: FakeIpRanges,
+    ) -> Policy {
+        let mut policy = Policy::new(profile, home, files, private, ranges);
+        // A native file supplies neither a trusted resolver nor permission to
+        // reach the network. Check this before joining any in-flight request.
+        policy.local_only = self.source == Source::Native;
+        policy
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Policy {
+    pub(crate) fn session_fixture(core: &CoreData, home: PathBuf) -> Result<Self, Failure> {
+        let route = Route::read(core)?;
+        Ok(route.policy(
+            "test".to_owned(),
+            home,
+            BTreeSet::from(["domains.yaml".to_owned()]),
+            BTreeSet::new(),
+            route.ranges(core)?,
+        ))
+    }
+
+    pub(crate) const fn local_only(&self) -> bool {
+        self.local_only
+    }
+}

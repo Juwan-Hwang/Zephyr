@@ -2043,6 +2043,19 @@ impl FakeIpRanges {
         Some(ranges)
     }
 
+    /// Also reject an observed IPv4 allocator while retaining the standard
+    /// synthetic ranges. An invalid prefix cannot authorize a download.
+    #[must_use]
+    pub fn with_ipv4_pool(mut self, start: std::net::Ipv4Addr, prefix: u8) -> Option<Self> {
+        let shift = 32_u8.checked_sub(prefix)?;
+        let mask = u32::MAX.checked_shl(u32::from(shift)).unwrap_or_default();
+        let network = (u32::from(start) & mask, prefix);
+        if !self.v4.contains(&network) {
+            self.v4.push(network);
+        }
+        Some(self)
+    }
+
     /// Canonical network addresses and prefix lengths for scoped caches.
     pub fn networks(&self) -> impl Iterator<Item = (IpAddr, u8)> + '_ {
         self.v4
@@ -5002,6 +5015,22 @@ mod tests {
             v6_result.unwrap_err(),
             PublicHostAddrError::NoAddresses(_)
         ));
+    }
+
+    #[test]
+    fn fake_ip_ranges_include_observed_pool_and_reserved_addresses() {
+        let start = std::net::Ipv4Addr::new(192, 0, 2, 9);
+        let ranges = FakeIpRanges::default().with_ipv4_pool(start, 24).unwrap();
+        for host in [
+            "192.0.2.22",
+            "[::ffff:192.0.2.9]",
+            "198.18.0.10",
+            "fdfe:dcba:9876::1",
+        ] {
+            assert!(ranges.contains_host_literal(host));
+        }
+        assert!(!ranges.contains_host_literal("192.0.3.1"));
+        assert!(ranges.with_ipv4_pool(start, 33).is_none());
     }
 
     #[test]

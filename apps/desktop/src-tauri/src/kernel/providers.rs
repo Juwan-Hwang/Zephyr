@@ -5,6 +5,7 @@ mod pool;
 pub mod recovery;
 mod render;
 mod runtime;
+mod session;
 use crate::core_manager::core::fetch_util::{fetch_dependency, DependencyError, DependencyRoute};
 pub use effective::{Effective, Launch, Retention, Running};
 use futures_util::{stream, StreamExt as _};
@@ -32,6 +33,7 @@ pub struct Policy {
     files: BTreeSet<String>,
     private: BTreeSet<String>,
     ranges: FakeIpRanges,
+    local_only: bool,
     runtime: Option<runtime::Runtime>,
     scope: [u8; 32],
 }
@@ -87,6 +89,7 @@ impl Policy {
             files,
             private,
             ranges,
+            local_only: false,
             runtime: None,
             scope: hash.finalize().into(),
         }
@@ -97,7 +100,8 @@ impl Policy {
             Key::Provider(k) => (&k.profile_id, k.scope, &k.detour),
             Key::Rule(k) => (&k.profile_id, k.scope, &k.detour),
         };
-        if profile != &self.profile
+        if (self.local_only && key.file().is_none())
+            || profile != &self.profile
             || scope != self.scope
             || !matches!(detour.as_deref(), None | Some("DIRECT"))
             || key.file().is_some_and(|file| !self.files.contains(file))
@@ -600,6 +604,33 @@ mod tests {
             assert_eq!(result.err(), Some(Issue::ProviderSizeLimit(declaration)));
         }
         Ok(())
+    }
+
+    #[test]
+    fn native_session_has_no_network_authority_even_with_an_explicit_private_grant() {
+        let url = "http://127.0.0.1/rules".to_owned();
+        let mut policy = Policy::new(
+            "test".to_owned(),
+            PathBuf::new(),
+            BTreeSet::from(["nodes".to_owned()]),
+            BTreeSet::from([url.clone()]),
+            FakeIpRanges::default(),
+        );
+        let request = |source| {
+            Key::Provider(ProviderKey {
+                profile_id: "test".to_owned(),
+                scope: policy.scope,
+                source,
+                format: ProviderFormat::Proxies,
+                detour: None,
+            })
+        };
+        let remote = request(ProviderSource::Http(url));
+        let local = request(ProviderSource::File("nodes".to_owned()));
+        assert!(policy.validate(&remote).is_ok());
+        policy.local_only = true;
+        assert_eq!(policy.validate(&remote), Err(Failure::Policy));
+        assert!(policy.validate(&local).is_ok());
     }
 
     #[tokio::test]
