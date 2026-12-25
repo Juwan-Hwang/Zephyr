@@ -148,6 +148,7 @@ impl Store {
         };
         store.verify()?;
         primary::initialize(&store.root)?;
+        store.reconcile_retry()?;
         Ok(store)
     }
 
@@ -282,6 +283,19 @@ impl Store {
         crate::windows::replace_synced(&temp, &target)?;
         self.uncertain = false;
         Ok(())
+    }
+
+    pub(super) fn remove_slot(&mut self, name: &str) -> io::Result<()> {
+        self.verify()?;
+        match fs::remove_file(self.root.join(name)) {
+            Ok(()) => {
+                #[cfg(unix)]
+                File::open(&self.root)?.sync_all()?;
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 

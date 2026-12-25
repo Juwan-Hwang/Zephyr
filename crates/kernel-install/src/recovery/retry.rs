@@ -15,6 +15,7 @@ const MINUTE: u64 = 60_000;
 const DAY: u64 = 24 * 60 * MINUTE;
 const DAILY_LIMIT: usize = 10;
 const BURST: usize = 3;
+const PENDING: &str = "retry-pending.v1";
 
 /// No route from a probe or candidate exit to ordinary self-healing. Helpers
 /// may retry only on fresh demand, never from an exit timer.
@@ -55,6 +56,16 @@ fn millis() -> io::Result<u64> {
 
 struct History(Vec<(u64, Run)>);
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    installation: (u64, u64),
+    slot: String,
+    revision: u64,
+    run: Run,
+    stamp: u64,
+}
+
 impl History {
     fn recent(&self, now: u64) -> usize {
         self.0
@@ -76,6 +87,37 @@ impl History {
 }
 
 impl Store {
+    pub(super) fn reconcile_retry(&mut self) -> io::Result<()> {
+        let Some(data) = self.read_slot(PENDING)? else {
+            return Ok(());
+        };
+        let pending: Pending = serde_json::from_slice(&data).map_err(|_bad| invalid())?;
+        if pending.installation != super::identity(&self.owner)?
+            || pending.slot.is_empty()
+            || pending.slot == PENDING
+        {
+            return Err(invalid());
+        }
+        let journal = self.read()?;
+        if journal.revision() != pending.revision
+            || journal.resume() != Resume::Normal
+            || self.stop_requested()?
+        {
+            return Err(invalid());
+        }
+        let mut history = self.history(&pending.slot, pending.run, pending.stamp)?;
+        if !history.0.contains(&(pending.stamp, pending.run)) {
+            if history.limit(pending.stamp).is_some() {
+                return Err(invalid());
+            }
+            history.0.push((pending.stamp, pending.run));
+            history.0.sort_unstable_by_key(|(stamp, _)| *stamp);
+            let bytes = serde_json::to_vec(&history.0).map_err(|_encoding| invalid())?;
+            self.replace(&pending.slot, &bytes)?;
+        }
+        self.remove_slot(PENDING)
+    }
+
     fn history(&self, slot: &str, run: Run, now: u64) -> io::Result<History> {
         let Some(data) = self.read_slot(slot)? else {
             return Ok(History(Vec::new()));
@@ -143,6 +185,7 @@ impl Store {
     /// Consume a ticket once. The supervisor must also guard live ownership,
     /// user stop, network generation and (for a helper) continued demand.
     pub fn charge(&mut self, ticket: Retry) -> io::Result<()> {
+        self.reconcile_retry()?;
         self.admit(ticket, millis()?, Instant::now())
     }
 
@@ -166,9 +209,19 @@ impl Store {
         {
             return Err(invalid());
         }
+        let pending = Pending {
+            installation: ticket.installation,
+            slot: ticket.slot.clone(),
+            revision: ticket.revision,
+            run: ticket.run,
+            stamp: now,
+        };
+        let marker = serde_json::to_vec(&pending).map_err(|_encoding| invalid())?;
+        self.replace(PENDING, &marker)?;
         history.0.push((now, ticket.run));
         let bytes = serde_json::to_vec(&history.0).map_err(|_encoding| invalid())?;
-        self.replace(&ticket.slot, &bytes)
+        self.replace(&ticket.slot, &bytes)?;
+        self.remove_slot(PENDING)
     }
 }
 
@@ -307,6 +360,34 @@ mod tests {
             .admit(pending, 3001, due + Duration::from_secs(2))
             .is_err());
         assert!(ticket(&store, 3, 5000, clock).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_charge_is_reconciled_idempotently_on_reopen() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let clock = Instant::now();
+        let store = Store::acquire(home.path())?;
+        let retry = ticket(&store, 1, 0, clock)?;
+        let pending = Pending {
+            installation: retry.installation,
+            slot: retry.slot.clone(),
+            revision: retry.revision,
+            run: retry.run,
+            stamp: 1000,
+        };
+        let marker = serde_json::to_vec(&pending).map_err(|_encoding| invalid())?;
+        let mut store = store;
+        store.replace(PENDING, &marker)?;
+        drop(store);
+        let reopened = Store::acquire(home.path())?;
+        let data = reopened.read_slot(&retry.slot)?.ok_or_else(invalid)?;
+        let history: Vec<(u64, Run)> = serde_json::from_slice(&data).map_err(|_bad| invalid())?;
+        assert_eq!(history, vec![(1000, retry.run)]);
+        assert!(reopened.read_slot(PENDING)?.is_none());
+        drop(reopened);
+        let reopened = Store::acquire(home.path())?;
+        assert!(reopened.read_slot(PENDING)?.is_none());
         Ok(())
     }
 }
