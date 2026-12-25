@@ -9,6 +9,9 @@ use super::{
     ExitReport, ProcessOwner, ProcessRole, Supervisor,
 };
 #[cfg(target_os = "linux")]
+use crate::core_manager::core::session::ManagedAccess;
+use crate::core_manager::core::session::RecoveryAccess;
+#[cfg(target_os = "linux")]
 use crate::kernel::providers::recovery::{Binding, Delivery, Saved};
 use std::{collections::BTreeSet, net::SocketAddr, path::Path, time::Instant};
 use zephyr_kernel::{
@@ -30,6 +33,24 @@ impl ExitReport {
             && self.owner.role == ProcessRole::Primary
             && self.class == ExitClass::Unknown
             && (self.code.is_none() || (cfg!(windows) && self.code.is_some_and(|c| c < 0)))
+    }
+}
+
+/// The published policy travels with the prepared replay. Only the
+/// authenticated fallback may need a different installation receipt.
+pub(crate) enum Restart {
+    Native(Box<PreparedRetry>),
+    #[cfg(target_os = "linux")]
+    Managed(Box<PreparedRetry<Binding, Delivery>>, ManagedAccess),
+}
+
+impl Restart {
+    pub(crate) fn previous(&self) -> Snapshot {
+        match self {
+            Self::Native(plan) => plan.previous(),
+            #[cfg(target_os = "linux")]
+            Self::Managed(plan, _) => plan.previous(),
+        }
     }
 }
 
@@ -129,6 +150,49 @@ impl RetryRequest {
     #[must_use]
     pub fn due(&self) -> Option<Instant> {
         self.ticket.as_ref().map(Retry::due)
+    }
+
+    pub(crate) fn prepare_current(
+        self,
+        store: Store,
+        root: &Path,
+        key: &[u8; 32],
+        policy: RecoveryAccess,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Restart, Failure> {
+        match policy {
+            RecoveryAccess::Native(expected) => {
+                let plan = self.prepare(store, root, key, active)?;
+                if plan
+                    .material
+                    .as_ref()
+                    .is_some_and(|m| m.binding != expected)
+                {
+                    return Err(Failure::Frozen);
+                }
+                Ok(Restart::Native(Box::new(plan)))
+            }
+            #[cfg(target_os = "linux")]
+            RecoveryAccess::Managed {
+                binding,
+                receipt,
+                access,
+            } => {
+                let plan = self.prepare_managed(
+                    store,
+                    key,
+                    |saved| {
+                        if saved != &binding {
+                            return Err(std::io::ErrorKind::InvalidData.into());
+                        }
+                        (access.authorize)(saved)?;
+                        VerifiedBuild::reopen(root, &saved.build, Some(&receipt))
+                    },
+                    active,
+                )?;
+                Ok(Restart::Managed(Box::new(plan), access))
+            }
+        }
     }
 
     pub fn prepare(

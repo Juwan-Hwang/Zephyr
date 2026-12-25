@@ -5,35 +5,41 @@ use super::{
     Lifecycle, NativeBinding, NativeOwner, Store, Supervisor,
 };
 use crate::{
-    core_manager::core::core_process::user_stop_count,
-    kernel::supervisor::{retry::RetryRequest, ExitReport},
+    core_manager::core::{core_process::user_stop_count, session::RecoveryAccess},
+    kernel::supervisor::{
+        retry::{Restart, RetryRequest},
+        ExitReport,
+    },
 };
 use std::{path::Path, time::Duration};
 use tauri::Manager as _;
 use zephyr_kernel::recovery::Snapshot;
 
 #[derive(Clone)]
-struct NativeExit {
+struct ExtensionExit {
     report: ExitReport,
     stop_epoch: u64,
 }
 
-impl NativeExit {
-    fn current(&self, app: &AppHandle) -> Result<Snapshot, Failure> {
+impl ExtensionExit {
+    fn current(&self, app: &AppHandle) -> Result<(Snapshot, RecoveryAccess), Failure> {
         if user_stopped_since(self.stop_epoch) {
             return Err(Failure::Stopped);
         }
         let slot = app.state::<CoreState>();
         let state = slot.0.lock().map_err(|_lock| Failure::Frozen)?;
-        let active = state.native_session().ok_or(Failure::Stale)?;
-        if active.owner != self.report.owner {
+        let active = state.extension_session().ok_or(Failure::Stale)?;
+        if active.owner != self.report.owner
+            || state.run_ref() != Some(active.owner.run)
+            || state.runtime_reload_unconfirmed()
+        {
             return Err(Failure::Stale);
         }
         let child = state.process().ok_or(Failure::Stale)?;
         if !matches!(child.try_wait(), Ok(Some(status)) if status.code() == self.report.code) {
             return Err(Failure::Stale);
         }
-        let snapshot = active.snapshot;
+        let snapshot = (active.snapshot, active.recovery_access());
         drop(state);
         Ok(snapshot)
     }
@@ -61,10 +67,10 @@ impl NativeExit {
         }
         let check_app = app.clone();
         let (death, plan, key, home) = tokio::task::spawn_blocking(move || {
-            pending.current(&check_app)?;
+            let (_, access) = pending.current(&check_app)?;
             eligible(&check_app).map_err(|_permission| Failure::Frozen)?;
             let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
-            let plan = retry.prepare(writer(&path)?, &path, &key, &|| {
+            let plan = retry.prepare_current(writer(&path)?, &path, &key, access, &|| {
                 !user_stopped_since(pending.stop_epoch)
             })?;
             Ok::<_, Failure>((pending, plan, key, path))
@@ -76,17 +82,11 @@ impl NativeExit {
             .map_err(|_busy| Failure::Frozen)?;
         let handle = app.clone();
         tokio::task::spawn_blocking(move || {
-            let previous = death.current(&handle)?;
+            let (previous, _) = death.current(&handle)?;
             if previous != plan.previous() {
                 return Err(Failure::Stale);
             }
             eligible(&handle).map_err(|_permission| Failure::Frozen)?;
-            let slot = handle.state::<CoreState>();
-            let stopping = || user_stopped_since(death.stop_epoch);
-            let allowed = |binding: &NativeBinding| authorize(&handle, binding);
-            let mut host =
-                NativeOwner::capture(&slot.0, previous.run.instance, &stopping, &allowed)
-                    .map_err(|_owner| Failure::Stale)?;
             let mut store = Store::existing(&home)
                 .map_err(|issue| {
                     if issue.kind() == std::io::ErrorKind::WouldBlock {
@@ -96,12 +96,15 @@ impl NativeExit {
                     }
                 })?
                 .ok_or(Failure::Stale)?;
-            let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
-            let admission = lifecycle
-                .with_config(|| Ok(plan.admit(&mut store, supervisor, &mut host)))
-                .map_err(|_busy| Failure::Frozen)??;
-            let live = admission.launch(&home, &key, &mut host)?;
-            host.publish(live).map_err(|_evidence| Failure::Frozen)?;
+            Admission {
+                app: &handle,
+                lifecycle: &lifecycle,
+                home: &home,
+                key: &key,
+                stop_epoch: death.stop_epoch,
+                revision: previous.run.instance,
+            }
+            .launch(plan, &mut store)?;
             Ok(if due.is_some() {
                 "restarted"
             } else {
@@ -110,6 +113,77 @@ impl NativeExit {
         })
         .await
         .map_err(|_worker| Failure::Frozen)?
+    }
+}
+
+/// Shared by a stable process exit and a reconciled cold restart. Only
+/// admission is under the config lock. The outer lifecycle covers publication.
+pub(super) struct Admission<'a> {
+    pub app: &'a AppHandle,
+    pub lifecycle: &'a Lifecycle,
+    pub home: &'a Path,
+    pub key: &'a [u8; 32],
+    pub stop_epoch: u64,
+    pub revision: u64,
+}
+
+impl Admission<'_> {
+    pub(super) fn launch(&self, restart: Restart, store: &mut Store) -> Result<(), Failure> {
+        let slot = self.app.state::<CoreState>();
+        let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
+        let stopping = || user_stopped_since(self.stop_epoch);
+        match restart {
+            Restart::Native(plan) => {
+                let allowed = |binding: &NativeBinding| authorize(self.app, binding);
+                let mut host = NativeOwner::capture(&slot.0, self.revision, &stopping, &allowed)
+                    .map_err(|_owner| Failure::Stale)?;
+                let admission = self
+                    .lifecycle
+                    .with_config(|| Ok(plan.admit(store, supervisor, &mut host)))
+                    .map_err(|_busy| Failure::Frozen)??;
+                let live = admission.launch(self.home, self.key, &mut host)?;
+                self.check_stop(store)?;
+                host.publish(live).map_err(|_evidence| Failure::Frozen)
+            }
+            #[cfg(target_os = "linux")]
+            Restart::Managed(plan, access) => {
+                use crate::{
+                    core_manager::core::session::SessionOwner,
+                    kernel::{
+                        providers::recovery::Binding, supervisor::recovery::managed::ManagedRun,
+                    },
+                };
+                let allowed = |binding: &Binding| {
+                    eligible(self.app).map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
+                    (access.authorize)(binding)
+                };
+                let mut host = SessionOwner::<ManagedRun>::capture(
+                    &slot.0,
+                    self.revision,
+                    &stopping,
+                    &allowed,
+                )
+                .map_err(|_owner| Failure::Stale)?;
+                let admission = self
+                    .lifecycle
+                    .with_config(|| Ok(plan.admit(store, supervisor, &mut host)))
+                    .map_err(|_busy| Failure::Frozen)??;
+                let live =
+                    admission.launch_managed(self.key, access.resolve.as_ref(), &mut host)?;
+                self.check_stop(store)?;
+                host.publish_with(live, access.clone())
+                    .map_err(|_evidence| Failure::Frozen)
+            }
+        }
+    }
+
+    fn check_stop(&self, store: &Store) -> Result<(), Failure> {
+        if store.stop_requested().map_err(|_io| Failure::Frozen)?
+            || user_stopped_since(self.stop_epoch)
+        {
+            return Err(Failure::Stopped);
+        }
+        Ok(())
     }
 }
 
@@ -134,7 +208,7 @@ pub(crate) fn dispatch(app: &AppHandle, report: &ExitReport) {
     }
     let handle = app.clone();
     let run = report.owner.run;
-    let death = NativeExit {
+    let death = ExtensionExit {
         report: report.clone(),
         stop_epoch: user_stop_count(),
     };

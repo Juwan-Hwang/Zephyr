@@ -1132,23 +1132,16 @@ fn check_managed_restart(
     previous: &managed::AuditedConfig,
     mixed: u16,
 ) -> std::io::Result<()> {
-    use super::retry::RetryRequest;
-    use zephyr_kernel_install::{recovery::Store, VerifiedBuild};
-    let (owner, snapshot, stop, receipt, access) = {
+    use super::retry::{Restart, RetryRequest};
+    use zephyr_kernel_install::recovery::Store;
+    let (owner, snapshot, stop, policy) = {
         let slot = state.lock().unwrap();
         let session = slot.extension_session().unwrap();
-        let crate::core_manager::core::session::Mode::Managed {
-            receipt, access, ..
-        } = &session.mode
-        else {
-            panic!("missing checked build receipt");
-        };
         let target = (
             session.owner,
             session.snapshot,
             session.stop_request(),
-            Arc::clone(receipt),
-            access.clone(),
+            session.recovery_access(),
         );
         let child = Arc::clone(&slot.process().unwrap().0);
         drop(slot);
@@ -1177,19 +1170,12 @@ fn check_managed_restart(
             .unwrap()
             .saturating_duration_since(std::time::Instant::now()),
     );
-    let plan = request
-        .prepare_managed(
-            Store::acquire(root)?,
-            key,
-            |binding| {
-                (access.authorize)(binding)?;
-                // Expensive verification must not monopolize the writer.
-                drop(Store::acquire(root)?);
-                VerifiedBuild::reopen(root, &binding.build, Some(&receipt))
-            },
-            &|| true,
-        )
-        .unwrap();
+    let Restart::Managed(plan, access) = request
+        .prepare_current(Store::acquire(root)?, root, key, policy, &|| true)
+        .unwrap()
+    else {
+        panic!("lost managed retry policy");
+    };
     let mut host = ManagedSlot::capture(state, owner.run.instance, &|| false, &|_| Ok(()))?;
     assert_eq!(host.snapshot(), Some(plan.previous()));
     let mut writer = Store::acquire(root)?;
@@ -1296,8 +1282,13 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let pid = live.child.identity();
         let first_run = live.owner.run;
         let archived = Arc::clone(&live.audited);
+        let retry_root = root.path().to_owned();
         let access = crate::core_manager::core::session::ManagedAccess {
-            authorize: Arc::new(allowed),
+            authorize: Arc::new(move |saved| {
+                // Offline preparation releases the writer before this recheck.
+                drop(Store::acquire(&retry_root)?);
+                allowed(saved)
+            }),
             resolve: Arc::new(|_| panic!("live retry must use its own receipt")),
         };
         host.slot.publish_with(live, access.clone())?;
