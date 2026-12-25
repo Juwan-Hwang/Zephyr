@@ -7,7 +7,7 @@ use super::{
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, time::Duration};
 use zephyr_kernel::{
-    recovery::{Journal, Resume, Snapshot, Stage, Transition},
+    recovery::{Change, Journal, Resume, Snapshot, Stage, Transition},
     KernelKind,
 };
 use zephyr_kernel_install::{
@@ -33,6 +33,9 @@ impl NativeBinding {
         key: &[u8; 32],
         id: [u8; 16],
     ) -> io::Result<SealedSnapshot> {
+        if checked.native_revision() != Some(self.source_revision) || self.profile.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         source.seal_native(checked, key, id, &serde_json::to_vec(self)?)
     }
 }
@@ -66,6 +69,144 @@ pub struct NativeRun {
     pub snapshot: Snapshot,
     pub binding: NativeBinding,
     pub evidence: NativeObservation,
+}
+
+/// The encrypted material and the launch receipt cannot be substituted
+/// between reservation and delivery. The outer lifecycle owns the writer.
+pub struct NativeCandidate {
+    change: Change,
+    owner: ProcessOwner,
+    checked: CheckedConfig,
+    binding: NativeBinding,
+    material: SealedSnapshot,
+}
+
+impl NativeCandidate {
+    /// On the blocking pool before lifecycle admission. Bind the source once,
+    /// with the receipt that will actually be handed to the supervisor.
+    pub fn prepare(
+        source: &NativeAttachment,
+        checked: CheckedConfig,
+        key: &[u8; 32],
+        owner: ProcessOwner,
+        binding: NativeBinding,
+    ) -> io::Result<Self> {
+        if owner.role != ProcessRole::Primary || owner.run != RunRef::new(owner.run.instance, 0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let target = Snapshot {
+            id: uuid::Uuid::new_v4().into_bytes(),
+            run: owner.run.durable().map_err(io::Error::other)?,
+        };
+        let material = binding.seal(source, &checked, key, target.id)?;
+        Ok(Self {
+            change: Change {
+                operation: owner.operation,
+                target,
+            },
+            owner,
+            checked,
+            binding,
+            material,
+        })
+    }
+
+    /// Performs large immutable writes before entering the short file section.
+    /// Supply the base image only for a previously unjournaled process.
+    pub fn reserve(
+        self,
+        store: &mut Store,
+        current: &Journal,
+        base: Option<Snapshot>,
+        previous: Option<SealedSnapshot>,
+    ) -> io::Result<NativeReservation> {
+        let mut fresh = Vec::from_iter(previous);
+        fresh.push(self.material);
+        let expected = store.reserve(current, self.change, base, &fresh)?;
+        Ok(NativeReservation {
+            expected,
+            change: self.change,
+            owner: self.owner,
+            checked: self.checked,
+            binding: self.binding,
+            base,
+        })
+    }
+}
+
+pub struct NativeReservation {
+    expected: Journal,
+    change: Change,
+    owner: ProcessOwner,
+    checked: CheckedConfig,
+    binding: NativeBinding,
+    base: Option<Snapshot>,
+}
+
+impl NativeReservation {
+    pub fn cancel(self, store: &mut Store) -> io::Result<()> {
+        store.update(&self.expected, |j| j.cancel(self.change))?;
+        Ok(())
+    }
+
+    /// Call under the short admission guard after revalidating the source,
+    /// intent, stop epoch, endpoint ownership and current process generation.
+    pub fn begin(self, store: &mut Store) -> io::Result<NativeApplying> {
+        let expected = store.update(&self.expected, |j| j.apply(self.change, self.base))?;
+        Ok(NativeApplying {
+            expected,
+            candidate: self,
+        })
+    }
+}
+
+pub struct NativeApplying {
+    expected: Journal,
+    candidate: NativeReservation,
+}
+
+impl NativeApplying {
+    #[must_use]
+    pub const fn change(&self) -> Change {
+        self.candidate.change
+    }
+
+    /// Any error after Applying is owned by this transaction. Reconcile the
+    /// durable record before attempting another launch or allowing publication.
+    pub fn launch(
+        self,
+        store: &mut Store,
+        supervisor: &Supervisor,
+        host: &mut impl NativeHost,
+    ) -> io::Result<NativeRun> {
+        let NativeReservation {
+            owner,
+            checked,
+            binding,
+            change,
+            ..
+        } = self.candidate;
+        if store.read()? != self.expected {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let transition = self.expected.active().ok_or(io::ErrorKind::InvalidData)?;
+        let launch = || -> io::Result<NativeRun> {
+            host.authorize(&binding)?;
+            if host.stopping() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            host.retire(transition)?;
+            supervisor.start_native(checked, binding, owner, change.target, host)
+        };
+        let result = launch();
+        if host.stopping() {
+            store.update(&self.expected, Journal::stop)?;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let live = result?;
+        store.update(&self.expected, |j| j.verified(change))?;
+        Ok(live)
+    }
 }
 
 pub struct Rollback<'a> {
@@ -169,6 +310,24 @@ impl Supervisor {
         host.authorize(&binding)?;
         let build = VerifiedBuild::open(root, KernelKind::SingBox)?;
         let (_, checked) = image.recheck(build, &|| !host.stopping())?;
+        self.start_native(checked, binding, owner, snapshot, host)
+    }
+
+    fn start_native(
+        &self,
+        checked: CheckedConfig,
+        binding: NativeBinding,
+        owner: ProcessOwner,
+        snapshot: Snapshot,
+        host: &mut impl NativeHost,
+    ) -> io::Result<NativeRun> {
+        if checked.native_revision() != Some(binding.source_revision)
+            || owner.role != ProcessRole::Primary
+            || owner.run != RunRef::new(snapshot.run.instance, 0)
+            || owner.run.durable().ok() != Some(snapshot.run)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         host.authorize(&binding)?;
         if host.stopping() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -200,7 +359,6 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zephyr_kernel::recovery::Change;
 
     #[derive(Default)]
     struct Host {

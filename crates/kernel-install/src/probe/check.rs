@@ -312,6 +312,22 @@ impl CheckedConfig {
         hex::encode(hash.finalize())
     }
 
+    /// A native profile revision includes the exact main document, comments
+    /// and all approved relative dependency names and bytes. It never serves
+    /// as proof that the current filesystem still contains those bytes.
+    #[must_use]
+    pub fn native_revision(&self) -> Option<[u8; 32]> {
+        self.native_probes()?;
+        Some(
+            Sha256::new()
+                .chain_update(b"zephyr/native/profile/v1")
+                .chain_update(self.candidate.config.digest)
+                .chain_update(self.dependencies_sha256())
+                .finalize()
+                .into(),
+        )
+    }
+
     /// Construct only the adapter's exact invocation. The supervisor must
     /// keep this receipt alive for the child lifetime, including readiness
     /// and shutdown. A pending signal has no launch authority.

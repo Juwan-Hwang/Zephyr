@@ -500,7 +500,7 @@ async fn official_native_recovery() -> TestResult {
     use super::native::NativeObservation;
     use super::recovery::{NativeBinding, NativeHost, Rollback};
     use std::io;
-    use zephyr_kernel::recovery::{Change, Resume, Snapshot};
+    use zephyr_kernel::recovery::{Journal, Resume, Snapshot};
     use zephyr_kernel_install::{recovery::Store, NativeSource, VerifiedBuild};
     let root = tempfile::tempdir()?;
     let kind = KernelKind::SingBox;
@@ -540,24 +540,20 @@ async fn official_native_recovery() -> TestResult {
         id: [1; 16],
         run: owner.run.durable()?,
     };
-    let b = Snapshot {
-        id: [2; 16],
-        run: next.run.durable()?,
-    };
-    let change = Change {
-        operation: 2,
-        target: b,
-    };
     assert!(old.seal_native(&other, &key, a.id, b"a").is_err());
     let prior = NativeBinding {
         profile: "older".to_owned(),
-        source_revision: [1; 32],
+        source_revision: checked.native_revision().ok_or("revision")?,
         intent_revision: 1,
     };
-    let fresh = [
-        prior.seal(&old, &checked, &key, a.id)?,
-        second.seal_native(&other, &key, b.id, b"b")?,
-    ];
+    let previous = prior.seal(&old, &checked, &key, a.id)?;
+    assert!(prior.seal(&second, &other, &key, a.id).is_err());
+    let binding = NativeBinding {
+        profile: "trial".to_owned(),
+        source_revision: other.native_revision().ok_or("revision")?,
+        intent_revision: 2,
+    };
+    let candidate = super::recovery::NativeCandidate::prepare(&second, other, &key, next, binding)?;
     drop((old, second, listener));
     let first = supervisor.start_checked(checked, owner)?;
     assert!(!first.primary_peer(owner.run).current());
@@ -567,45 +563,64 @@ async fn official_native_recovery() -> TestResult {
         .is_none());
     let evidence = Some(NativeObservation::LocalHandshakes(1));
     assert_eq!(first.confirm_native(owner, deadline()).await, evidence);
-    let reservation = store.reserve(&store.read()?, change, Some(a), &fresh)?;
+    let reservation =
+        candidate.reserve(&mut store, &Journal::default(), Some(a), Some(previous))?;
     assert_eq!(first.confirm_native(owner, deadline()).await, evidence);
-    store.update(&reservation, |j| j.apply(change, Some(a)))?;
-    first.terminate()?;
-    let second_child = supervisor.start_checked(other, next)?;
-    assert_eq!(
-        second_child.confirm_native(next, deadline()).await,
-        Some(NativeObservation::ProcessOnly)
-    );
-    let applying = store.read()?;
-    assert_eq!(applying.resume(), Resume::RollBack);
-    let watching = store.update(&applying, |j| j.verified(change))?;
-    let trial = super::recovery::NativeRun {
-        child: second_child,
-        owner: next,
-        snapshot: b,
-        binding: NativeBinding {
-            profile: "trial".to_owned(),
-            source_revision: [2; 32],
-            intent_revision: 2,
-        },
-        evidence: NativeObservation::ProcessOnly,
-        started_at: std::time::Instant::now(),
-    };
+    let delivery = reservation.begin(&mut store)?;
+    let change = delivery.change();
+    assert_eq!(store.read()?.resume(), Resume::RollBack);
+    struct Apply {
+        child: Option<ManagedChild>,
+        committed: bool,
+    }
+    impl NativeHost for Apply {
+        fn stopping(&self) -> bool {
+            false
+        }
+        fn retire(&mut self, transition: &zephyr_kernel::recovery::Transition) -> io::Result<()> {
+            assert_eq!(transition.displaced.unwrap().run.instance, 1);
+            self.child.take().unwrap().terminate()
+        }
+        fn authorize(&self, current: &NativeBinding) -> io::Result<()> {
+            assert_eq!(current.intent_revision, 2);
+            assert_eq!(current.profile, "trial");
+            Ok(())
+        }
+        fn commit(&mut self, current: &NativeBinding) -> io::Result<()> {
+            self.authorize(current)?;
+            assert!(self.child.is_none() && !self.committed);
+            self.committed = true;
+            Ok(())
+        }
+    }
+    let (trial, mut writer, monitor) = tokio::task::spawn_blocking(move || {
+        let mut applying = Apply {
+            child: Some(first),
+            committed: false,
+        };
+        let trial = delivery.launch(&mut store, &supervisor, &mut applying)?;
+        assert!(applying.committed);
+        Ok::<_, io::Error>((trial, store, supervisor))
+    })
+    .await??;
+    assert_eq!(trial.evidence, NativeObservation::ProcessOnly);
+    let watching = writer.read()?;
+    assert_eq!(watching.resume(), Resume::VerifyTarget);
     let mut window = super::native::NativeWindow::begin(&trial).ok_or("missing window")?;
     assert_eq!(window.change(), change);
     assert_eq!(
         window.tick().await,
         Some(zephyr_kernel::recovery::Health::Pending)
     );
-    assert!(window.promote(&mut store).is_err());
-    assert_eq!(store.read()?, watching);
+    assert!(window.promote(&mut writer).is_err());
+    assert_eq!(writer.read()?, watching);
     let mut late_window = super::native::NativeWindow::begin(&trial).ok_or("lost window")?;
     super::lock(&trial.child.0).stop(true)?;
     assert_eq!(
         late_window.tick().await,
         Some(zephyr_kernel::recovery::Health::Restore)
     );
-    drop(store);
+    drop(writer);
     let (mut reopened, interrupted) = Store::startup(root.path())?.ok_or("missing transition")?;
     assert_eq!(interrupted.resume(), Resume::VerifyTarget);
     struct Host {
@@ -644,7 +659,7 @@ async fn official_native_recovery() -> TestResult {
             store: &mut reopened,
             expected: &interrupted,
             owner: restored,
-            supervisor: &supervisor,
+            supervisor: &monitor,
         }
         .native(&home, &key, &mut host, false)
         .expect("verified recovery");
