@@ -39,6 +39,7 @@ vi.mock('./cache.js', () => ({
     invalidateConfigsCache: vi.fn(),
     getSettingsCached: vi.fn().mockResolvedValue({}),
     getConfigsCached: vi.fn().mockResolvedValue({ configs: [] }),
+    getProxiesCached: vi.fn().mockResolvedValue({ proxies: {} }),
 }));
 
 vi.mock('./run-config-cache.js', () => ({
@@ -912,6 +913,139 @@ describe('subscription card: scheduled update', () => {
         } finally {
             fresh.deactivateConsole();
             vi.mocked(api.invoke).mockImplementation((cmd) => Promise.resolve(cmd === 'list_configs' ? [] : {}));
+            document.body.innerHTML = '';
+        }
+    });
+});
+
+describe('Console follows the core\'s background results', () => {
+    const map = () => ({
+        Main: { type: 'Selector', now: 'Auto', all: ['Auto', 'JP 01'] },
+        Auto: { type: 'URLTest', now: 'HK 01', all: ['HK 01', 'JP 01'] },
+        'HK 01': { name: 'HK 01', type: 'Vmess', history: [{ delay: 50 }] },
+        'JP 01': { name: 'JP 01', type: 'Vmess', history: [{ delay: 80 }] },
+        'US 01': { name: 'US 01', type: 'Vmess', history: [{ delay: 90 }] },
+    });
+
+    it('changes the node signature with what the card shows, and only with that', async () => {
+        const { consoleNodeSignature } = await import('./console-home.js');
+        const base = consoleNodeSignature(map(), 'Main');
+        expect(base).not.toBe('');
+        const moved = map(); moved.Auto.now = 'JP 01';
+        expect(consoleNodeSignature(moved, 'Main')).not.toBe(base);
+        const slower = map(); slower['HK 01'].history.push({ delay: 0 });
+        expect(consoleNodeSignature(slower, 'Main')).not.toBe(base);
+        const unrelated = map(); unrelated['US 01'].history.push({ delay: 300 });
+        expect(consoleNodeSignature(unrelated, 'Main')).toBe(base);
+        // A newer check that repeats the figure is still a newer result.
+        const again = map(); again['HK 01'].history = [{ delay: 50, time: '2026-12-25T13:00:00Z' }];
+        const later = map(); later['HK 01'].history = [{ delay: 50, time: '2026-12-25T13:05:00Z' }];
+        expect(consoleNodeSignature(later, 'Main')).not.toBe(consoleNodeSignature(again, 'Main'));
+        // Another nested selector listing the same nodes is another target
+        // for the faster-node buttons.
+        const twin = map();
+        twin.Main = { type: 'Selector', now: 'S1', all: ['S1', 'S2'] };
+        twin.S1 = { type: 'Selector', now: 'HK 01', all: ['HK 01', 'JP 01'] };
+        twin.S2 = { type: 'Selector', now: 'HK 01', all: ['HK 01', 'JP 01'] };
+        const moved2 = structuredClone(twin); moved2.Main.now = 'S2';
+        expect(consoleNodeSignature(moved2, 'Main')).not.toBe(consoleNodeSignature(twin, 'Main'));
+        // A node added to the outer group of a nested selector is a new
+        // picker and Compare entry, though the leaf and Auto stay the same.
+        const added = map(); added.Main.all.push('US 01');
+        expect(consoleNodeSignature(added, 'Main')).not.toBe(base);
+        // A member replaced under the same name by another kind of node, a
+        // member that was missing and is now listed, or a nested group that
+        // routes to another leaf (its address shows in the picker).
+        const replaced = map(); replaced['JP 01'].type = 'Trojan';
+        expect(consoleNodeSignature(replaced, 'Main')).not.toBe(base);
+        const partial = map(); delete partial['JP 01'];
+        expect(consoleNodeSignature(map(), 'Main')).not.toBe(consoleNodeSignature(partial, 'Main'));
+        const nested = map();
+        nested.Main = { type: 'Selector', now: 'JP 01', all: ['JP 01', 'Auto'] };
+        nested.Auto = { type: 'URLTest', all: ['HK 01', 'US 01'], now: 'HK 01', history: [] };
+        const nestedMoved = structuredClone(nested); nestedMoved.Auto.now = 'US 01';
+        expect(consoleNodeSignature(nestedMoved, 'Main')).not.toBe(consoleNodeSignature(nested, 'Main'));
+        expect(consoleNodeSignature(map(), 'Missing')).toBe('');
+        expect(consoleNodeSignature(undefined, 'Main')).toBe('');
+    });
+
+    it('reads the node card again when an Auto group moved to another node in the background', async () => {
+        document.body.innerHTML = '<div data-page="console"></div><div data-page="home" class="hidden"></div>';
+        vi.resetModules();
+        const groups = await import('./proxy-groups.js');
+        const proxies = await import('./proxies.js');
+        const state = await import('./state.js');
+        const cache = await import('./cache.js');
+        let data = { proxies: map() };
+        const read = vi.spyOn(groups, 'fetchProxyGroups').mockImplementation(async () => /** @type {any} */ ({
+            uiGroupName: 'Main', mainGroup: 'Main', current: 'Auto', proxies: ['Auto', 'JP 01'], data,
+        }));
+        const sync = vi.spyOn(proxies, 'syncCoreConfig').mockResolvedValue(undefined);
+        vi.mocked(cache.getProxiesCached).mockImplementation(async () => data);
+        state.appStore.set({ uiGroupName: 'Main', currentOutboundMode: 'rule', isNetworkUpdating: false });
+        const fresh = await import('./console-home.js');
+        vi.useFakeTimers();
+        try {
+            fresh.activateConsole();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(document.getElementById('dz-node-name')?.dataset.leaf).toBe('HK 01');
+            const reads = read.mock.calls.length;
+            // Nothing changed: the background read leaves the card alone.
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(read.mock.calls.length).toBe(reads);
+            // The core's url-test moved Auto to JP 01 on its own.
+            data = { proxies: { ...map(), Auto: { type: 'URLTest', now: 'JP 01', all: ['HK 01', 'JP 01'] } } };
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(read.mock.calls.length).toBeGreaterThan(reads);
+            expect(document.getElementById('dz-node-name')?.dataset.leaf).toBe('JP 01');
+            // The shown group is gone from the core: the card is read again too.
+            const before = read.mock.calls.length;
+            const { Main: _gone, ...rest } = map();
+            data = { proxies: rest };
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(read.mock.calls.length).toBeGreaterThan(before);
+        } finally {
+            fresh.deactivateConsole();
+            read.mockRestore(); sync.mockRestore();
+            vi.mocked(cache.getProxiesCached).mockReset().mockResolvedValue({ proxies: {} });
+            vi.clearAllTimers(); vi.useRealTimers();
+            document.body.innerHTML = '';
+        }
+    });
+    it('reads the card again once the core comes back after the opening refresh gave up', async () => {
+        document.body.innerHTML = '<div data-page="console"></div><div data-page="home" class="hidden"></div>';
+        vi.resetModules();
+        const groups = await import('./proxy-groups.js');
+        const proxies = await import('./proxies.js');
+        const state = await import('./state.js');
+        const cache = await import('./cache.js');
+        /** @type {any} */
+        let data = null;
+        const read = vi.spyOn(groups, 'fetchProxyGroups').mockImplementation(async () => (data ? /** @type {any} */ ({
+            uiGroupName: 'Main', mainGroup: 'Main', current: 'Auto', proxies: ['Auto', 'JP 01'], data,
+        }) : null));
+        const sync = vi.spyOn(proxies, 'syncCoreConfig').mockResolvedValue(undefined);
+        vi.mocked(cache.getProxiesCached).mockImplementation(async () => data || { proxies: {} });
+        state.appStore.set({ uiGroupName: 'Main', currentOutboundMode: 'rule', isNetworkUpdating: false });
+        const fresh = await import('./console-home.js');
+        vi.useFakeTimers();
+        try {
+            fresh.activateConsole();
+            // The opening refresh and its retries all find nothing.
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(document.getElementById('dz-node-name')?.dataset.leaf).toBeFalsy();
+            data = { proxies: map() };
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(document.getElementById('dz-node-name')?.dataset.leaf).toBe('HK 01');
+            // Painted: from now on only a change reads it again.
+            const reads = read.mock.calls.length;
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(read.mock.calls.length).toBe(reads);
+        } finally {
+            fresh.deactivateConsole();
+            read.mockRestore(); sync.mockRestore();
+            vi.mocked(cache.getProxiesCached).mockReset().mockResolvedValue({ proxies: {} });
+            vi.clearAllTimers(); vi.useRealTimers();
             document.body.innerHTML = '';
         }
     });
