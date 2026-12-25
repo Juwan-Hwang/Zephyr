@@ -282,7 +282,9 @@ mod tests {
             .admit(pending, 1000, clock + Duration::from_secs(1))
             .is_err());
         assert!(ticket(&store, 2, 1000, clock).is_err());
-        assert!(store.read_slot("retry-sing-box-primary.v1")?.is_none());
+        assert!(store
+            .read_slot(&format!("retry-{}-primary.v1", SingBox.id()))?
+            .is_none());
         Ok(())
     }
 

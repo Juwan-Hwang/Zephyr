@@ -40,7 +40,7 @@ pub struct NativePlan {
     sockets: BTreeSet<(SocketAddr, NativeTransport)>,
 }
 
-fn notice(effects: &NativeEffects, replacing: bool) -> String {
+fn notice(name: &str, effects: &NativeEffects, replacing: bool) -> String {
     let count = effects.listeners.len();
     let sets = effects.local_rule_sets;
     let controller = if effects.private_controller {
@@ -53,7 +53,7 @@ fn notice(effects: &NativeEffects, replacing: bool) -> String {
     } else {
         "There is no running process to restore if startup fails."
     };
-    format!("Run the selected sing-box configuration unchanged?\n\n{interruption}\n\nLoopback listeners {count}\nPrivate controller {controller}\nLocal rule sets {sets}\n\nThe configuration can access the network. Zephyr will keep an encrypted recovery copy. No elevation, managed TUN or automatic system proxy changes. Only continue if you trust these files.")
+    format!("Run the selected {name} configuration unchanged?\n\n{interruption}\n\nLoopback listeners {count}\nPrivate controller {controller}\nLocal rule sets {sets}\n\nThe configuration can access the network. Zephyr will keep an encrypted recovery copy. No elevation, managed TUN or automatic system proxy changes. Only continue if you trust these files.")
 }
 
 pub(super) fn eligible(app: &AppHandle) -> Result<(), Issue> {
@@ -90,10 +90,11 @@ impl NativePlan {
             .try_lock_owned()
             .map_err(|_busy| Issue::Busy)?;
         ticket.check().map_err(Issue::from)?;
+        let name = checked.identity().kind.id();
         let consent = app
             .dialog()
-            .message(notice(view.effects(), base.run.is_some()))
-            .title("Zephyr · sing-box")
+            .message(notice(name, view.effects(), base.run.is_some()))
+            .title(format!("Zephyr · {name}"))
             .buttons(MessageDialogButtons::OkCancel)
             .blocking_show();
         drop(dialog);
@@ -283,10 +284,11 @@ mod tests {
             network_access: true,
             ..NativeEffects::default()
         };
-        let first = notice(&effects, false);
+        let first = notice("candidate", &effects, false);
+        assert!(first.contains("selected candidate configuration"));
         assert!(first.contains("no running process"));
         assert!(first.contains("Private controller yes"));
-        let switch = notice(&effects, true);
+        let switch = notice("candidate", &effects, true);
         assert!(switch.contains("interrupt"));
         assert!(!switch.contains("no running process"));
     }
