@@ -284,7 +284,7 @@ mod tests {
         assert!(Binding::attach(home, next.path(), &other).is_err());
         assert!(transient(home, [198, 18, 0, 1, 16]).is_err());
         let disjoint = other.replace("c612", "c613");
-        let (unrelated, _lock) = Binding::attach(home, next.path(), let (unrelated, _lock) = Binding::attach(home, next.path(), &other)disjoint)?;
+        let (unrelated, _lock) = Binding::attach(home, next.path(), &disjoint)?;
         assert_eq!(unrelated.database.metadata()?.len(), 0);
         drop(lease);
         let (reopened, _lease) = attach(next.path())?;
