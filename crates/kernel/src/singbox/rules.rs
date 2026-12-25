@@ -672,6 +672,59 @@ mod tests {
     }
 
     #[test]
+    fn specific_domains_win_within_but_never_across_provider_boundaries() -> Result<(), RuleIssue> {
+        let base = SOURCE.replace("'RULE-SET,server,REJECT', ","").replace("type: http, behavior: domain, format: sing-box-json, url: 'https://lists.invalid/rules?secret=1'", "type: inline, behavior: domain, payload: ['foo.test.invalid']");
+        let broad = "'+.invalid': '127.0.0.1:1253'";
+        let narrow = "'+.test.invalid': '127.0.0.1:1353'";
+        let exact = "'foo.test.invalid': '127.0.0.1:1453'";
+        let set = "'rule-set:server': '127.0.0.1:1553'";
+        let text = |items: &[&str]| {
+            format!("{base}dns:\n  enable: true\n  nameserver: ['127.0.0.1:1153']\n  nameserver-policy: {{{}}}\n",items.join(", "))
+        };
+        for (order, expected) in [
+            (
+                [broad, narrow, exact, set],
+                ["dns-3", "dns-2", "dns-1", "dns-4"],
+            ),
+            (
+                [exact, narrow, broad, set],
+                ["dns-1", "dns-2", "dns-3", "dns-4"],
+            ),
+            (
+                [broad, set, narrow, exact],
+                ["dns-1", "dns-2", "dns-4", "dns-3"],
+            ),
+            (
+                [set, broad, exact, narrow],
+                ["dns-1", "dns-3", "dns-4", "dns-2"],
+            ),
+        ] {
+            let mut candidate = managed_source(&text(&order))?
+                .collect_rules([1; 32])?
+                .bind(BTreeMap::new())?;
+            assert!(candidate.audit_dns().is_ok());
+            let rules = candidate
+                .managed
+                .0
+                .output
+                .pointer_mut("/dns/rules")
+                .and_then(Value::as_array_mut)
+                .ok_or(RuleIssue::Missing)?;
+            assert!(rules
+                .iter()
+                .map(|v| v.get("server").and_then(Value::as_str))
+                .eq(expected.map(Some)));
+            rules.reverse();
+            assert_eq!(
+                candidate.audit_dns(),
+                Err(crate::ImpactCode::ProtectionLost)
+            );
+        }
+        assert!(managed_source(&text(&[broad, "'*.invalid': '127.0.0.1:1353'"])).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn dns_policy_list_keeps_every_reference_and_its_resolver() -> Result<(), RuleIssue> {
         let base = SOURCE.replace("RULE-SET,server,REJECT", "IP-CIDR,127.0.0.0/8,REJECT");
         let source = format!("{base}dns:\n  enable: true\n  nameserver: ['127.0.0.1:15353']\n  nameserver-policy: {{'rule-set:server,unused': '127.0.0.1:15354'}}\n");

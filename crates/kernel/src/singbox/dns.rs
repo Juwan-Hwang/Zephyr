@@ -309,17 +309,48 @@ fn synthesis(dns: &Yaml) -> Result<Option<Json>, ImpactCode> {
     ))
 }
 
-fn prioritize_synthesis(dns: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {
-    if dns.get("enhanced-mode").and_then(Yaml::as_str) != Some("fake-ip") {
-        return Ok(());
+// A contiguous group of ordinary domains is a longest-match lookup in
+// Mihomo. A provider starts a new group and must never be crossed by a sort.
+fn order_domains(rules: &mut [Json]) -> Result<(), ImpactCode> {
+    for group in rules.split_mut(|r| r.get("rule_set").is_some()) {
+        if group.len() <= 1 {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        for rule in group.iter() {
+            let exact = rule.get("domain").is_some();
+            let value = rule
+                .pointer("/domain/0")
+                .or_else(|| rule.pointer("/domain_suffix/0"))
+                .and_then(Json::as_str)
+                .ok_or(LOST)?;
+            // Wildcard overlaps and competing definitions for one trie key
+            // need more information than first-match priority can convey.
+            if value.contains('*')
+                || !seen.insert((exact, value.trim_start_matches('.').to_ascii_lowercase()))
+            {
+                return Err(LOST);
+            }
+        }
+        group.sort_by_cached_key(|rule| {
+            let exact = rule.get("domain").is_some();
+            let name = rule
+                .pointer("/domain/0")
+                .or_else(|| rule.pointer("/domain_suffix/0"))
+                .and_then(Json::as_str)
+                .unwrap_or_default();
+            std::cmp::Reverse((name.trim_start_matches('.').split('.').count(), exact))
+        });
     }
-    let Some(first) = synthesis(dns)? else {
-        return Ok(());
+    Ok(())
+}
+
+fn prioritize(dns: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {
+    let first = if dns.get("enhanced-mode").and_then(Yaml::as_str) == Some("fake-ip") {
+        synthesis(dns)?
+    } else {
+        None
     };
-    let rules = output
-        .pointer_mut("/dns/rules")
-        .and_then(Json::as_array_mut)
-        .ok_or(LOST)?;
     // Keep the converter's server assignments and check them independently
     // against the original policy after the final rule-set binding.
     let mut count = 0usize;
@@ -330,6 +361,17 @@ fn prioritize_synthesis(dns: &Yaml, output: &mut Json) -> Result<(), ImpactCode>
                 .ok_or(LOST)?;
         }
     }
+    if count == 0 && first.is_none() {
+        return Ok(());
+    }
+    let rules = output
+        .pointer_mut("/dns/rules")
+        .and_then(Json::as_array_mut)
+        .ok_or(LOST)?;
+    order_domains(rules.get_mut(..count).ok_or(LOST)?)?;
+    let Some(synthetic) = first else {
+        return Ok(());
+    };
     if rules.len() <= count
         || rules
             .last()
@@ -340,7 +382,7 @@ fn prioritize_synthesis(dns: &Yaml, output: &mut Json) -> Result<(), ImpactCode>
         return Err(LOST);
     }
     rules.truncate(count);
-    rules.insert(0, first);
+    rules.insert(0, synthetic);
     Ok(())
 }
 
@@ -355,6 +397,7 @@ fn policies<'a>(servers: &mut Servers<'a>, dns: &'a Yaml) -> Result<Vec<Json>, I
             }
         }
     }
+    order_domains(&mut rules)?;
     if servers.bootstrap.is_none() {
         servers
             .expected
@@ -410,7 +453,7 @@ pub(super) fn scope_resolvers(source: &Yaml, output: &mut Json) -> Result<(), Im
     else {
         return Ok(());
     };
-    prioritize_synthesis(dns, output)?;
+    prioritize(dns, output)?;
     let main = output
         .pointer("/dns/final")
         .and_then(Json::as_str)
