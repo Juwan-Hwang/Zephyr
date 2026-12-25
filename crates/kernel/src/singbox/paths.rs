@@ -530,6 +530,7 @@ impl BoundRules {
             self.managed.0.expansion.own,
         )?;
         check_automatic_groups(source, &targets)?;
+        let remember = super::post::remember(source).map_err(|_issue| PathIssue::Graph)?;
         let mut restore = Vec::new();
         let mut pending = BTreeSet::new();
         for (i, selection) in selections.iter().enumerate() {
@@ -545,7 +546,9 @@ impl BoundRules {
                 return Err(lost);
             }
             if selection.requires_restore() {
-                if node.get("type").and_then(Json::as_str) != Some("selector")
+                if (selection.origin == SelectionOrigin::Remembered && !remember)
+                    || (self.managed.2.is_some() && selection.group == "ZEPHYR-SPEED-TEST")
+                    || node.get("type").and_then(Json::as_str) != Some("selector")
                     || !pending.insert(selection.group)
                 {
                     return Err(lost);

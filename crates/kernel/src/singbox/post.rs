@@ -6,11 +6,13 @@ use crate::{
 };
 use serde_json::{json, Value as Json};
 use serde_yaml::Value as Yaml;
+use sha2::{Digest as _, Sha256};
 
 /// Values injected by the desktop for this snapshot. No Debug or IPC.
 pub struct Host<'a> {
     pub profile_id: &'a str,
     pub controller_port: u16,
+    /// Fresh per delivery, including restart and rollback.
     pub secret: &'a str,
 }
 
@@ -20,9 +22,6 @@ pub enum HostIssue {
     Mode,
     Selection(usize),
     Cache,
-    /// Disable store-fake-ip or explicitly opt in to store-selected. The
-    /// target cannot persist fake addresses without persisting selections.
-    SelectionCacheConflict,
     SpeedTestProviders,
     Logging,
     Protection,
@@ -75,7 +74,7 @@ impl Translation {
         {
             return Err(HostIssue::Cache);
         }
-        apply_cache(&mut self, host.profile_id)?;
+        apply_cache(&mut self, host)?;
         super::dns::scope_resolvers(&self.source, &mut self.output)
             .map_err(|_issue| HostIssue::Protection)?;
         super::dns::supply_local_address(&self.source, &mut self.output)
@@ -132,21 +131,27 @@ impl Translation {
     }
 }
 
-// The target always restores selectors from an enabled cache, even when
-// it was created solely for fake-IP. Never open an old profile database if
-// the current source opts out of remembered selections.
-fn apply_cache(translation: &mut Translation, profile_id: &str) -> Result<(), HostIssue> {
-    let profile = translation.source.get("profile").filter(|v| !v.is_null());
-    if profile.is_some_and(|v| !v.is_mapping()) {
-        return Err(HostIssue::Cache);
-    }
-    let enabled = |key: &str| {
-        profile
-            .and_then(|v| v.get(key))
-            .map_or(Ok(true), |v| v.as_bool().ok_or(HostIssue::Cache))
+// 1.14 keeps mode and selection under cache_id, but fake addresses belong
+// to the entire database. Never open the prior control namespace. Selection
+// recovery comes from host-verified pairs, independently of mode and fake IP.
+pub(super) fn remember(source: &Yaml) -> Result<bool, HostIssue> {
+    let Some(profile) = source.get("profile").filter(|v| !v.is_null()) else {
+        return Ok(true);
     };
-    let selected = enabled("store-selected")?;
-    let fake_ip = enabled("store-fake-ip")?
+    let fields = profile.as_mapping().ok_or(HostIssue::Cache)?;
+    fields
+        .get("store-selected")
+        .map_or(Ok(true), |v| v.as_bool().ok_or(HostIssue::Cache))
+}
+
+fn apply_cache(translation: &mut Translation, host: &Host<'_>) -> Result<(), HostIssue> {
+    remember(&translation.source)?;
+    let persist = translation
+        .source
+        .get("profile")
+        .and_then(|v| v.get("store-fake-ip"))
+        .map_or(Ok(true), |v| v.as_bool().ok_or(HostIssue::Cache))?;
+    let fake_ip = persist
         && translation.source.get("dns").is_some_and(|dns| {
             dns.get("enable").and_then(Yaml::as_bool) == Some(true)
                 && dns.get("enhanced-mode").and_then(Yaml::as_str) == Some("fake-ip")
@@ -156,21 +161,17 @@ fn apply_cache(translation: &mut Translation, profile_id: &str) -> Result<(), Ho
         .get_mut("experimental")
         .and_then(Json::as_object_mut)
         .ok_or(HostIssue::Cache)?;
-    if !selected {
-        if fake_ip {
-            return Err(HostIssue::SelectionCacheConflict);
-        }
-        experimental.remove("cache_file");
-        return Ok(());
+    experimental.remove("cache_file");
+    if fake_ip {
+        let profile = hex::encode(Sha256::digest(host.profile_id.as_bytes()));
+        let epoch = Sha256::new()
+            .chain_update(b"zephyr/managed/control-cache/v1")
+            .chain_update(host.secret.as_bytes())
+            .finalize();
+        experimental.insert("cache_file".to_owned(),json!({
+            "enabled":true,"store_fakeip":true,"path":format!("fakeip-{profile}.db"),"cache_id":hex::encode(epoch)
+        }));
     }
-    // Relative to the isolated -D directory. A preview must never open the
-    // live database, even if the checker creates files.
-    experimental.insert(
-        "cache_file".to_owned(),
-        json!({
-            "enabled":true,"store_fakeip":fake_ip,"path":"cache.db","cache_id":profile_id
-        }),
-    );
     Ok(())
 }
 
@@ -376,15 +377,34 @@ mod tests {
             for fake_ip in [true, false] {
                 let text = format!("{CONFIG}profile: {{store-selected: {selected}, store-fake-ip: {fake_ip}}}\ndns: {{enable: true, enhanced-mode: fake-ip, nameserver: [127.0.0.1]}}\n");
                 let result = translated(&text, Platform::Linux)?.apply_host(&HOST);
-                if !selected && fake_ip {
-                    assert_eq!(result.err(), Some(HostIssue::SelectionCacheConflict));
-                    continue;
-                }
                 let managed = result?;
                 let cache = managed.0.output.pointer("/experimental/cache_file");
-                assert_eq!(cache.is_some(), selected);
+                assert_eq!(cache.is_some(), fake_ip);
+                assert_eq!(remember(&managed.0.source)?, selected);
                 if let Some(settings) = cache {
-                    assert_eq!(settings.get("store_fakeip"), Some(&json!(fake_ip)));
+                    assert_eq!(settings.get("store_fakeip"), Some(&json!(true)));
+                    let other = Host {
+                        secret: "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+                        ..HOST
+                    };
+                    let rotated =
+                        translated(&text.replace(HOST.secret, other.secret), Platform::Linux)?
+                            .apply_host(&other)?;
+                    let second = rotated
+                        .0
+                        .output
+                        .pointer("/experimental/cache_file")
+                        .ok_or(HostIssue::Cache)?;
+                    assert_eq!(settings.get("path"), second.get("path"));
+                    assert_ne!(settings.get("cache_id"), second.get("cache_id"));
+                    let unrelated = translated(&text, Platform::Linux)?.apply_host(&Host {
+                        profile_id: "other",
+                        ..HOST
+                    })?;
+                    assert_ne!(
+                        settings.get("path"),
+                        unrelated.0.output.pointer("/experimental/cache_file/path")
+                    );
                 }
             }
         }
@@ -458,14 +478,7 @@ mod tests {
                 output.pointer("/experimental/clash_api/access_control_allow_origin"),
                 Some(&json!([origin]))
             );
-            assert_eq!(
-                output.pointer("/experimental/cache_file/path"),
-                Some(&json!("cache.db"))
-            );
-            assert_eq!(
-                output.pointer("/experimental/cache_file/cache_id"),
-                Some(&json!("profile-a"))
-            );
+            assert!(output.pointer("/experimental/cache_file").is_none());
             assert_eq!(output.pointer("/route/find_process"), Some(&json!(true)));
             assert_eq!(
                 output.get("log"),
