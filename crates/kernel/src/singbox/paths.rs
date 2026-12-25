@@ -1,0 +1,322 @@
+//! Compare the actual outbound graph with the canonical snapshot. Only indices
+//! and reason codes may leave the backend, never endpoint or selection names.
+use super::{rules::BoundRules, slots::validate_edges};
+use crate::ImpactCode;
+use serde_json::Value as Json;
+use serde_yaml::Value as Yaml;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Location {
+    Outbound(usize),
+    Endpoint(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathIssue {
+    Graph,
+    Proxy(usize, ImpactCode),
+    Group(usize, ImpactCode),
+    Selection(usize),
+}
+
+/// Indices in each vector refer to the corresponding source sequence. Missing
+/// nodes still need to be checked against routes, DNS and listener policies.
+pub struct Paths {
+    pub proxies: Vec<Option<Location>>,
+    pub groups: Vec<Location>,
+}
+
+type Index<'a> = BTreeMap<&'a str, (Location, &'a Json)>;
+
+fn index(output: &Json) -> Result<Index<'_>, PathIssue> {
+    validate_edges(output).map_err(|_issue| PathIssue::Graph)?;
+    let mut result = BTreeMap::new();
+    for section in ["outbounds", "endpoints"] {
+        let Some(list) = output.get(section) else {
+            continue;
+        };
+        for (i, node) in list.as_array().ok_or(PathIssue::Graph)?.iter().enumerate() {
+            let tag = node
+                .get("tag")
+                .and_then(Json::as_str)
+                .ok_or(PathIssue::Graph)?;
+            let location = if section == "endpoints" {
+                Location::Endpoint(i)
+            } else {
+                Location::Outbound(i)
+            };
+            result.insert(tag, (location, node));
+        }
+    }
+    let (_, direct) = result.get("DIRECT").ok_or(PathIssue::Graph)?;
+    if direct.get("type").and_then(Json::as_str) != Some("direct") || direct.get("detour").is_some()
+    {
+        return Err(PathIssue::Graph);
+    }
+    Ok(result)
+}
+
+fn list<'a>(source: &'a Yaml, key: &str) -> Result<&'a [Yaml], PathIssue> {
+    match source.get(key) {
+        Some(value) => value
+            .as_sequence()
+            .map(Vec::as_slice)
+            .ok_or(PathIssue::Graph),
+        None => Ok(&[]),
+    }
+}
+
+fn proxy(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Option<Location>, PathIssue> {
+    let name = node
+        .get("name")
+        .and_then(Yaml::as_str)
+        .ok_or(PathIssue::Graph)?;
+    let Some(&(location, actual)) = targets.get(name) else {
+        return Ok(None);
+    };
+    let kind = node
+        .get("type")
+        .and_then(Yaml::as_str)
+        .ok_or(PathIssue::Graph)?;
+    let real = actual
+        .get("type")
+        .and_then(Json::as_str)
+        .ok_or(PathIssue::Graph)?;
+    if real == "direct" && kind != "direct" {
+        return Err(PathIssue::Proxy(i, ImpactCode::ImplicitDirect));
+    }
+    if matches!(real, "selector" | "urltest") {
+        return Err(PathIssue::Proxy(i, ImpactCode::PathUnknown));
+    }
+    let native = kind == crate::canonical::NATIVE_TYPE;
+    let expected = if native {
+        node.get("outbound").and_then(|o| o.get("detour"))
+    } else {
+        node.get("dialer-proxy")
+    };
+    let detour = expected
+        .map(|v| v.as_str().ok_or(PathIssue::Graph))
+        .transpose()?
+        .filter(|s| !s.is_empty());
+    if detour != actual.get("detour").and_then(Json::as_str) {
+        return Err(PathIssue::Proxy(i, ImpactCode::DialerLost));
+    }
+    if !native {
+        if let Some(server) = node.get("server") {
+            let destination = if real == "wireguard" {
+                actual.pointer("/peers/0/address")
+            } else {
+                actual.get("server")
+            };
+            if server.as_str().is_none() || server.as_str() != destination.and_then(Json::as_str) {
+                return Err(PathIssue::Proxy(i, ImpactCode::PathUnknown));
+            }
+        }
+        if let Some(port) = node.get("port") {
+            let destination = if real == "wireguard" {
+                actual.pointer("/peers/0/port")
+            } else {
+                actual.get("server_port")
+            };
+            let number = port.as_u64().or_else(|| port.as_str()?.parse::<u64>().ok());
+            if number.is_none() || number != destination.and_then(Json::as_u64) {
+                return Err(PathIssue::Proxy(i, ImpactCode::PathUnknown));
+            }
+        }
+    }
+    Ok(Some(location))
+}
+
+fn group(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Location, PathIssue> {
+    let issue = |code| PathIssue::Group(i, code);
+    let name = node
+        .get("name")
+        .and_then(Yaml::as_str)
+        .ok_or(PathIssue::Graph)?;
+    let &(location, actual) = targets
+        .get(name)
+        .ok_or_else(|| issue(ImpactCode::GroupLosesExit))?;
+    let kind = match node.get("type").and_then(Yaml::as_str) {
+        Some("select") => "selector",
+        Some("url-test" | "fallback" | "load-balance" | "smart") => "urltest",
+        _ => return Err(issue(ImpactCode::PathUnknown)),
+    };
+    if actual.get("type").and_then(Json::as_str) != Some(kind)
+        || [
+            "use",
+            "filter",
+            "exclude-filter",
+            "exclude-type",
+            "include-all",
+            "include-all-proxies",
+            "include-all-providers",
+            "dialer-proxy",
+        ]
+        .iter()
+        .any(|key| node.get(*key).is_some_and(|v| v.as_bool() != Some(false)))
+    {
+        return Err(issue(ImpactCode::PathUnknown));
+    }
+    let expected = list(node, "proxies")?;
+    let members = actual
+        .get("outbounds")
+        .and_then(Json::as_array)
+        .ok_or_else(|| issue(ImpactCode::GroupLosesExit))?;
+    if expected.is_empty() || members.is_empty() {
+        return Err(issue(ImpactCode::GroupLosesExit));
+    }
+    if !expected
+        .iter()
+        .map(Yaml::as_str)
+        .eq(members.iter().map(Json::as_str))
+    {
+        let reason = if members.first().and_then(Json::as_str) == Some("DIRECT")
+            && expected.first().and_then(Yaml::as_str) != Some("DIRECT")
+        {
+            ImpactCode::ImplicitDirect
+        } else if expected
+            .iter()
+            .any(|entry| matches!(entry.as_str(), Some("REJECT" | "REJECT-DROP")))
+        {
+            ImpactCode::RejectionWeakened
+        } else {
+            ImpactCode::GroupLosesExit
+        };
+        return Err(issue(reason));
+    }
+    let first = expected.first().and_then(Yaml::as_str);
+    if actual.get("default").is_some_and(|v| v.as_str() != first)
+        || node.get("default").is_some_and(|v| v.as_str() != first)
+    {
+        return Err(issue(ImpactCode::SelectionLost));
+    }
+    Ok(location)
+}
+
+impl BoundRules {
+    /// Check every remembered and currently selected pair, including GLOBAL.
+    /// Route checks must still prove that every missing node is unreferenced.
+    pub fn audit_paths(&self, selections: &[(&str, &str)]) -> Result<Paths, PathIssue> {
+        let source = &self.managed.0.source;
+        let targets = index(&self.managed.0.output)?;
+        let proxies = list(source, "proxies")?
+            .iter()
+            .enumerate()
+            .map(|(i, node)| proxy(node, i, &targets))
+            .collect::<Result<_, _>>()?;
+        let groups = list(source, "proxy-groups")?
+            .iter()
+            .enumerate()
+            .map(|(i, node)| group(node, i, &targets))
+            .collect::<Result<_, _>>()?;
+        for (i, (name, selected)) in selections.iter().enumerate() {
+            let valid = targets
+                .get(name)
+                .and_then(|(_, v)| v.get("outbounds"))
+                .and_then(Json::as_array)
+                .is_some_and(|items| items.iter().any(|v| v.as_str() == Some(*selected)));
+            if !valid {
+                return Err(PathIssue::Selection(i));
+            }
+        }
+        Ok(Paths { proxies, groups })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::singbox::{
+        post::Host,
+        render::{tests::build, translate, Providers},
+        NativeTrust,
+    };
+    use serde_json::json;
+
+    const SOURCE: &str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies:\n  - {name: A, type: socks5, server: a.invalid, port: 1234, dialer-proxy: B}\n  - {name: B, type: socks5, server: b.invalid, port: 4321}\nproxy-groups: [{type: select, name: G, proxies: [A, DIRECT]}]\nrules: ['MATCH,G']\n";
+
+    fn bound(text: &str) -> Result<BoundRules, PathIssue> {
+        let build_info = build("1.14.10").map_err(|_error| PathIssue::Graph)?;
+        translate(
+            text,
+            &build_info,
+            Providers::default(),
+            NativeTrust::Unconfirmed,
+        )
+        .map_err(|_error| PathIssue::Graph)?
+        .apply_host(&Host {
+            profile_id: "a",
+            controller_port: 19090,
+            secret: "abcdefghijklmnopqrstuvwxyz012345",
+        })
+        .map_err(|_error| PathIssue::Graph)?
+        .collect_rules([1; 32])
+        .map_err(|_error| PathIssue::Graph)?
+        .bind(BTreeMap::new())
+        .map_err(|_error| PathIssue::Graph)
+    }
+
+    #[test]
+    fn maps_actual_tags_and_checks_both_selected_and_remembered_paths() -> Result<(), PathIssue> {
+        let rules = bound(SOURCE)?;
+        let paths = rules.audit_paths(&[("G", "A"), ("G", "DIRECT")])?;
+        assert_eq!(paths.groups, vec![Location::Outbound(0)]);
+        assert_eq!(
+            paths.proxies,
+            vec![Some(Location::Outbound(2)), Some(Location::Outbound(3))]
+        );
+        assert_eq!(
+            rules.audit_paths(&[("G", "B")]).err(),
+            Some(PathIssue::Selection(0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lost_proxy_cannot_turn_into_a_group_with_implicit_direct() -> Result<(), PathIssue> {
+        let lost = SOURCE.replace(
+            "type: socks5, server: a.invalid",
+            "type: unknown, server: a.invalid",
+        );
+        for source in [lost.clone(), lost.replace("A, DIRECT", "A")] {
+            assert_eq!(
+                bound(&source)?.audit_paths(&[]).err(),
+                Some(PathIssue::Group(0, ImpactCode::ImplicitDirect))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_chain_default_or_endpoint_is_not_a_valid_substitute() -> Result<(), PathIssue> {
+        for (path, value, expected) in [
+            (
+                "/outbounds/2/detour",
+                json!("DIRECT"),
+                PathIssue::Proxy(0, ImpactCode::DialerLost),
+            ),
+            ("/outbounds/2/detour", json!("G"), PathIssue::Graph),
+            (
+                "/outbounds/3/server",
+                json!("a.invalid"),
+                PathIssue::Proxy(1, ImpactCode::PathUnknown),
+            ),
+            (
+                "/outbounds/0/default",
+                json!("DIRECT"),
+                PathIssue::Group(0, ImpactCode::SelectionLost),
+            ),
+        ] {
+            let mut candidate = bound(SOURCE)?;
+            *candidate
+                .managed
+                .0
+                .output
+                .pointer_mut(path)
+                .ok_or(PathIssue::Graph)? = value;
+            assert_eq!(candidate.audit_paths(&[]).err(), Some(expected));
+        }
+        Ok(())
+    }
+}

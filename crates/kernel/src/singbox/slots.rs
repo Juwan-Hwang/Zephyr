@@ -83,7 +83,7 @@ fn contains_marker(value: &Json) -> bool {
 
 // Include group membership in the cycle check. A detour into a selector
 // containing the original node is recursive even when it is not selected yet.
-fn validate_edges(output: &Json) -> Result<(), OutboundIssue> {
+pub(super) fn validate_edges(output: &Json) -> Result<(), OutboundIssue> {
     let mut graph = BTreeMap::new();
     for key in ["outbounds", "endpoints"] {
         let Some(items) = output.get(key) else {
