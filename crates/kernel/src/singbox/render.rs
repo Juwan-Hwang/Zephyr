@@ -321,6 +321,14 @@ pub fn translate(
         convert(&source)?
     };
     check_features(&output, build)?;
+    if !expansion.unused.is_empty() {
+        report.diagnostics.push(KernelDiagnostic {
+            severity: Severity::Info,
+            kind: DiagKind::Stripped,
+            location: "proxy-providers".to_owned(),
+            message: "Unused providers omitted".to_owned(),
+        });
+    }
     Ok(Translation {
         source,
         build: build.clone(),

@@ -86,8 +86,23 @@ impl Render {
 }
 
 impl KeyInputs {
+    fn speed(&self) -> Option<managed::SpeedTest<'_>> {
+        self.input.speed.as_ref().map(|proof| managed::SpeedTest {
+            owner: &proof.owner,
+            username: &proof.username,
+            password: &proof.password,
+            port: proof.port,
+        })
+    }
+
     fn collect(&self) -> Result<ProviderPlan, Issue> {
-        ProviderPlan::collect(&self.input.source, &self.profile, self.scope).map_err(Issue::Source)
+        ProviderPlan::collect_with_speed(
+            &self.input.source,
+            &self.profile,
+            self.scope,
+            self.speed().as_ref(),
+        )
+        .map_err(Issue::Source)
     }
 
     fn translate(
@@ -101,12 +116,7 @@ impl KeyInputs {
             secret: &input.secret,
             profile_id: &self.profile,
         };
-        let speed = input.speed.as_ref().map(|proof| managed::SpeedTest {
-            owner: &proof.owner,
-            username: &proof.username,
-            password: &proof.password,
-            port: proof.port,
-        });
+        let speed = self.speed();
         let trust = if input.approved_native_revision.is_some_and(|revision| {
             revision == <[u8; 32]>::from(Sha256::digest(input.source.as_bytes()))
         }) {

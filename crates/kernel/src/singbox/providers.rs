@@ -20,6 +20,7 @@ pub struct ProviderNode {
 pub(super) struct Expansion {
     pub own: usize,
     pub repeated: Vec<RepeatedMember>,
+    pub unused: Vec<usize>,
     pub automatic: Vec<usize>,
     pub origins: BTreeMap<usize, ProviderNode>,
     pub sources: BTreeMap<usize, [u8; 32]>,
@@ -240,10 +241,51 @@ fn expand_group(
     Ok(())
 }
 
+// Use the same coordinates during request planning and expansion. Implicit
+// GLOBAL and include-all-proxies contain only locally declared nodes.
+fn consumers(source: &Value) -> Result<BTreeSet<usize>, TranslationIssue> {
+    let mut definitions = BTreeMap::new();
+    if let Some(value) = source.get("proxy-providers") {
+        let mapping = value
+            .as_mapping()
+            .filter(|m| m.len() <= 256)
+            .ok_or(INVALID)?;
+        for (index, key) in mapping.keys().enumerate() {
+            definitions.insert(
+                key.as_str().filter(|v| !v.is_empty()).ok_or(INVALID)?,
+                index,
+            );
+        }
+    }
+    let mut used = BTreeSet::new();
+    if let Some(groups) = source.get("proxy-groups") {
+        for node in groups.as_sequence().ok_or(INVALID)? {
+            let enabled = |key: &str| {
+                node.get(key)
+                    .map_or(Ok(false), |v| v.as_bool().ok_or(INVALID))
+            };
+            if enabled("include-all")? || enabled("include-all-providers")? {
+                used.extend(definitions.values().copied());
+            } else if let Some(list) = node.get("use") {
+                for tag in list.as_sequence().ok_or(INVALID)? {
+                    used.insert(
+                        *definitions
+                            .get(tag.as_str().ok_or(INVALID)?)
+                            .ok_or(INVALID)?,
+                    );
+                }
+            }
+        }
+    }
+    Ok(used)
+}
+
 pub(super) fn expand(
     source: &mut Value,
     supplied: Vec<(String, Vec<u8>)>,
 ) -> Result<Expansion, TranslationIssue> {
+    let used = consumers(source)?;
+    let mut unused = Vec::new();
     let mut remaining = MAX_BYTES;
     let mut bodies = BTreeMap::new();
     for (key, body) in supplied {
@@ -281,6 +323,10 @@ pub(super) fn expand(
     sorted.sort_unstable();
     let (local_tags, mut automatic): (Vec<_>, Vec<_>) = sorted.into_iter().unzip();
     for (provider, (key, definition)) in definitions_map.iter().enumerate() {
+        if !used.contains(&provider) {
+            unused.push(provider);
+            continue;
+        }
         let id = key.as_str().filter(|v| !v.is_empty()).ok_or(INVALID)?;
         if ["override", "filter", "exclude-filter", "exclude-type"]
             .iter()
@@ -351,6 +397,7 @@ pub(super) fn expand(
     Ok(Expansion {
         own,
         repeated: Vec::new(),
+        unused,
         origins,
         sources,
         automatic,
@@ -540,7 +587,15 @@ mod tests {
             ),
         ] {
             let source = SOURCE.replace("use: [z,a]", spec);
-            let config = candidate(&source, &[("a", BODY)])?;
+            let supplied = [("a", BODY)];
+            let config = candidate(
+                &source,
+                if spec.contains("default-selected") {
+                    &[]
+                } else {
+                    &supplied
+                },
+            )?;
             let output: serde_json::Value =
                 serde_json::from_slice(config.bytes()).map_err(|_e| "output")?;
             assert_eq!(output.pointer("/outbounds/0/outbounds"), Some(&expected));
@@ -599,7 +654,7 @@ mod tests {
     #[test]
     fn provider_nodes_cannot_supply_unresolved_static_references() {
         for source in [
-            SOURCE.replace("use: [z,a]", "proxies: [Q]"),
+            SOURCE.replace("use: [z,a]", "proxies: [Q], use: [a]"),
             SOURCE.replace("MATCH,G", "MATCH,Q"),
             SOURCE.replace("use: [z,a]", "proxies: [Q], x-zephyr-owner: forged")
                 .replace("name: G,", "name: ZEPHYR-SPEED-TEST,")

@@ -55,7 +55,7 @@ pub struct SpeedTest<'a> {
     pub port: u16,
 }
 
-fn owned(source: &Yaml, proof: &SpeedTest<'_>) -> Result<usize, HostIssue> {
+pub(super) fn owned(source: &Yaml, proof: &SpeedTest<'_>) -> Result<usize, HostIssue> {
     if proof.owner.is_empty()
         || proof.username.is_empty()
         || proof.password.is_empty()
@@ -270,10 +270,16 @@ mod tests {
         let source = CONFIG.replace("proxies: [{name: E,", "proxies: [{name: Z, type: http, server: 127.0.0.1, port: 11081}, {name: E,")
             + "proxy-providers:\n  z: {type: inline, payload: [{name: A, type: http, server: 127.0.0.1, port: 11082}]}\n  a: {type: http, url: 'https://list.invalid/'}\n";
         let run = |text: &str, body: &str, proof: Option<&SpeedTest<'_>>| {
-            let providers = Providers {
-                proxies: vec![("a".to_owned(), body.as_bytes().to_owned())],
-                ..Providers::default()
-            };
+            let plan =
+                crate::managed::ProviderPlan::collect_with_speed(text, "local", [0; 32], proof)
+                    .map_err(|_issue| "plan")?;
+            assert_eq!(plan.requests().len(), 1);
+            let data = plan
+                .requests()
+                .keys()
+                .map(|key| (key.clone(), std::sync::Arc::from(body.as_bytes())))
+                .collect();
+            let providers = plan.bind(data).map_err(|_issue| "provider")?;
             crate::managed::prepare(
                 text,
                 &features,
@@ -299,13 +305,16 @@ mod tests {
             assert_eq!(output.pointer("/outbounds/0/outbounds"), Some(&expected));
             assert_eq!(output.pointer("/outbounds/0/default"), Some(&json!("REJECT")));
         }
-        assert!(run(&source, first, None).is_err());
-        assert!(run(
-            &source.replace("password: private", "password: forged"),
-            first,
-            Some(&PROOF)
-        )
-        .is_err());
+        assert_eq!(run(&source, first, None).err(), Some("plan"));
+        assert_eq!(
+            run(
+                &source.replace("password: private", "password: forged"),
+                first,
+                Some(&PROOF)
+            )
+            .err(),
+            Some("plan")
+        );
         Ok(())
     }
 

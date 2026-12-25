@@ -162,6 +162,15 @@ impl ProviderPlan {
         profile_id: &str,
         scope: [u8; 32],
     ) -> Result<Self, TranslationIssue> {
+        Self::collect_with_speed(text, profile_id, scope, None)
+    }
+
+    pub fn collect_with_speed(
+        text: &str,
+        profile_id: &str,
+        scope: [u8; 32],
+        speed: Option<&crate::singbox::speed::SpeedTest<'_>>,
+    ) -> Result<Self, TranslationIssue> {
         if profile_id.trim().is_empty()
             || profile_id.len() > 256
             || profile_id.chars().any(char::is_control)
@@ -169,6 +178,17 @@ impl ProviderPlan {
             return Err(INVALID);
         }
         let source = crate::singbox::render::document(text)?;
+        // A subscription marker cannot authorize even the first request.
+        if let Some(proof) = speed {
+            crate::singbox::speed::owned(&source, proof).map_err(|_issue| INVALID)?;
+        } else if let Some(groups) = source.get("proxy-groups") {
+            for group in groups.as_sequence().ok_or(INVALID)? {
+                if super::host_group(group)? {
+                    return Err(INVALID);
+                }
+            }
+        }
+        let used = super::consumers(&source)?;
         let referenced = snapshot::referenced(&source)?;
         let mut public = BTreeSet::from(["DIRECT", "GLOBAL"]);
         for kind in ["proxies", "proxy-groups"] {
@@ -187,13 +207,15 @@ impl ProviderPlan {
             let Some(value) = source.get(key) else {
                 continue;
             };
-            for (id, node) in value
+            for (index, (id, node)) in value
                 .as_mapping()
                 .filter(|m| m.len() <= 256)
                 .ok_or(INVALID)?
+                .iter()
+                .enumerate()
             {
                 let tag = id.as_str().filter(|v| !v.is_empty()).ok_or(INVALID)?;
-                if !proxies && !referenced.contains(tag) {
+                if (proxies && !used.contains(&index)) || (!proxies && !referenced.contains(tag)) {
                     continue;
                 }
                 let Some(format) = format(node, proxies)? else {
@@ -305,6 +327,78 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn unused_sources_never_schedule_io_or_renumber_referenced_members() -> Result<(), &'static str>
+    {
+        let build = crate::singbox::render::tests::build("1.14.10").map_err(|_e| "build")?;
+        let host = Host {
+            profile_id: "p",
+            controller_port: 19090,
+            secret: "abcdefghijklmnopqrstuvwxyz012345",
+        };
+        let prefix = SOURCE.split_once("proxy-providers:").ok_or("prefix")?.0;
+        let definitions = "proxy-providers:\n  unused: {type: http, url: 'https://unused.invalid/'}\n  pool: {type: file, path: ./local/nodes.yaml}\n";
+        let cases = [
+            ("", 0),
+            ("proxy-groups: [{name: G, type: select, proxies: [DIRECT], include-all-proxies: true}]\n", 0),
+            ("proxy-groups: [{name: G, type: select, use: [pool]}]\n", 1),
+        ];
+        for (group, count) in cases {
+            let text = format!("{prefix}{definitions}{group}rules: ['MATCH,DIRECT']\n");
+            let plan = ProviderPlan::collect(&text, "p", [1; 32]).map_err(|_e| "plan")?;
+            assert_eq!(plan.requests().len(), count);
+            if count == 1 {
+                let missing = ProviderPlan::collect(&text, "p", [1; 32]).map_err(|_e| "plan")?;
+                assert!(missing.bind(BTreeMap::new()).is_err());
+            }
+            let data = bodies(&plan);
+            let providers = plan.bind(data).map_err(|_e| "bind")?;
+            let audit = prepare(
+                &text,
+                &build,
+                providers,
+                NativeTrust::Unconfirmed,
+                &host,
+                None,
+                [1; 32],
+            )
+            .map_err(|_e| "prepare")?
+            .bind(BTreeMap::new())
+            .map_err(|_e| "rules")?
+            .finish(&[])
+            .map_err(|_e| "audit")?;
+            assert_eq!(audit.providers().len(), count);
+            assert_eq!(
+                audit.paths().unused_providers,
+                if count == 0 { vec![0, 1] } else { vec![0] }
+            );
+            assert_eq!(
+                audit.paths().providers.get(&0).map(|v| v.provider),
+                (count == 1).then_some(1)
+            );
+            assert!(!format!("{:?}", audit.report()).contains("unused.invalid"));
+        }
+        for key in ["include-all", "include-all-providers"] {
+            let text = format!(
+                "{prefix}{definitions}proxy-groups: [{{name: G, type: select, {key}: true}}]\n"
+            );
+            assert_eq!(
+                ProviderPlan::collect(&text, "p", [1; 32])
+                    .map_err(|_e| "all")?
+                    .requests()
+                    .len(),
+                2
+            );
+        }
+        assert!(ProviderPlan::collect(
+            &SOURCE.replace("use: [pool]", "use: [missing]"),
+            "p",
+            [1; 32]
+        )
+        .is_err());
+        Ok(())
     }
 
     #[test]
