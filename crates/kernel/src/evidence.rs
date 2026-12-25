@@ -34,7 +34,7 @@ impl AuthorizationEvidence {
     }
 }
 
-/// Identity of the exact executable whose capabilities were measured.
+/// Identity of the complete build whose capabilities were measured.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BuildIdentity {
     pub kind: KernelKind,
@@ -42,6 +42,8 @@ pub struct BuildIdentity {
     pub platform: Platform,
     /// Lowercase SHA-256 of the installed executable bytes.
     pub executable_sha256: String,
+    /// Trusted archive digest. A companion-only update invalidates the build.
+    pub archive_sha256: String,
 }
 
 /// One non-executable file that belongs to an installed kernel build.
@@ -68,7 +70,7 @@ impl InstalledBuild {
     pub fn has_valid_file_set(&self) -> bool {
         let expected: std::collections::BTreeSet<_> = self.expected_companions.iter().collect();
         let mut observed = std::collections::BTreeSet::new();
-        valid_sha256(&self.identity.executable_sha256)
+        self.identity.valid()
             && self
                 .expected_companions
                 .iter()
@@ -85,20 +87,26 @@ impl InstalledBuild {
 }
 
 impl BuildIdentity {
+    fn valid(&self) -> bool {
+        valid_sha256(&self.executable_sha256) && valid_sha256(&self.archive_sha256)
+    }
+
     /// Reject malformed digests instead of allowing an unbound capability fact.
     pub fn new(
         kind: KernelKind,
         version: KernelVersion,
         platform: Platform,
         executable_sha256: impl Into<String>,
+        archive_sha256: impl Into<String>,
     ) -> Option<Self> {
-        let normalized_digest = executable_sha256.into().to_ascii_lowercase();
-        valid_sha256(&normalized_digest).then_some(Self {
+        let identity = Self {
             kind,
             version,
             platform,
-            executable_sha256: normalized_digest,
-        })
+            executable_sha256: executable_sha256.into().to_ascii_lowercase(),
+            archive_sha256: archive_sha256.into().to_ascii_lowercase(),
+        };
+        identity.valid().then_some(identity)
     }
 }
 
@@ -118,7 +126,7 @@ impl ProfileValidation {
     #[must_use]
     pub fn matches(&self, build: &BuildIdentity, profile_id: &str, source_sha256: &str) -> bool {
         &self.build == build
-            && valid_sha256(&self.build.executable_sha256)
+            && self.build.valid()
             && valid_sha256(&self.source_sha256)
             && valid_sha256(source_sha256)
             && self.profile_id == profile_id
@@ -150,6 +158,7 @@ mod tests {
             KernelVersion::parse_token("1.14.10")?,
             Platform::Linux,
             "A".repeat(64),
+            "e".repeat(64),
         )
         .ok_or_else(|| "valid digest rejected".into())
     }
@@ -157,7 +166,14 @@ mod tests {
     #[test]
     fn rejects_invalid_build_digest() -> Result<(), Box<dyn Error>> {
         let version = KernelVersion::parse_token("1.14.10")?;
-        assert!(BuildIdentity::new(KernelKind::SingBox, version, Platform::Linux, "bad").is_none());
+        assert!(BuildIdentity::new(
+            KernelKind::SingBox,
+            version,
+            Platform::Linux,
+            "bad",
+            "e".repeat(64)
+        )
+        .is_none());
         Ok(())
     }
 
@@ -179,6 +195,7 @@ mod tests {
             KernelVersion::parse_token("1.14.10")?,
             Platform::Linux,
             "d".repeat(64),
+            "e".repeat(64),
         )
         .ok_or("valid digest rejected")?;
         assert!(!evidence.matches(&other_build, "profile-a", &"b".repeat(64)));
@@ -253,6 +270,9 @@ mod tests {
             ..validation.clone()
         };
         assert!(!malformed_build.matches(&malformed_build.build, "profile-a", &"b".repeat(64)));
+        let mut malformed_archive = validation.clone();
+        malformed_archive.build.archive_sha256.clear();
+        assert!(!malformed_archive.matches(&malformed_archive.build, "profile-a", &"b".repeat(64)));
         let malformed_render = ProfileValidation {
             rendered_sha256: "bad".to_owned(),
             ..validation

@@ -101,6 +101,7 @@ mod tests {
             KernelVersion::parse_token("v1.14.10")?,
             Platform::Linux,
             "a".repeat(64),
+            "b".repeat(64),
         )
         .ok_or_else(|| "invalid test digest".into())
     }

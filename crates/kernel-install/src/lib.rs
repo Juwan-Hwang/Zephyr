@@ -184,6 +184,7 @@ fn pinned_identity(plan: &InstallPlan) -> io::Result<BuildIdentity> {
         plan.version.clone(),
         Platform::current(),
         hash.as_str(),
+        plan.expected_sha256.as_str(),
     )
     .ok_or_else(invalid)
 }

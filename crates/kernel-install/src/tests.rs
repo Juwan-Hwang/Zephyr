@@ -51,7 +51,23 @@ fn publishes_complete_sets_and_preserves_previous_library() -> TestResult {
     assert_eq!(fs::read_dir(&first)?.count(), 2);
     assert_eq!(stage()?.publish()?, first);
     let (other, second) = fixture(b"next", false)?;
-    let next = StagedBuild::extract(root.path(), other, &second)?.publish()?;
+    let next = StagedBuild::extract(root.path(), other.clone(), &second)?.publish()?;
+    let original = VerifiedBuild::open_plan(root.path(), plan.clone())?;
+    let replacement = VerifiedBuild::open_plan(root.path(), other)?;
+    assert_eq!(
+        original.identity().executable_sha256,
+        replacement.identity().executable_sha256
+    );
+    assert_ne!(original.identity(), replacement.identity());
+    let validation = zephyr_kernel::ProfileValidation {
+        build: original.identity().clone(),
+        profile_id: "local".to_owned(),
+        source_sha256: "b".repeat(64),
+        rendered_sha256: "c".repeat(64),
+        validated_at_unix_ms: 42,
+    };
+    assert!(validation.matches(original.identity(), "local", &validation.source_sha256));
+    assert!(!validation.matches(replacement.identity(), "local", &validation.source_sha256));
     assert_ne!(first, next);
     assert_eq!(fs::read(first.join("lib.so"))?, b"first");
     assert_eq!(fs::read(next.join("lib.so"))?, b"next");
