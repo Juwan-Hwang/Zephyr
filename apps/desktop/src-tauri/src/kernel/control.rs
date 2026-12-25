@@ -5,6 +5,9 @@
 //! request description into a request on that client, so every controller
 //! URL and body in the app is built in one place.
 
+#[cfg(target_os = "linux")]
+pub mod ready;
+
 use zephyr_kernel::{ClashRequest, HttpMethod};
 
 /// The controller of the running kernel: always loopback, with the secret

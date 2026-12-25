@@ -40,6 +40,10 @@ reqwest = { version = "0.13", features = ["json", "stream", "gzip", "brotli", "d
 zip = "9.0"
 flate2 = "1"
 futures-util = "0.3"
+# The readiness client must use the exact socket verified by the supervisor.
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tempfile = "3"
 rand = { version = "0.10.1", features = ["thread_rng", "alloc"] }
 base64 = "0.23"
@@ -50,7 +54,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-window-state = "2"
 regex = "1"
-tokio = { version = "1", features = ["rt", "macros", "time", "sync", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "fs", "io-util", "net"] }
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 aes-gcm = "0.11"

@@ -1,0 +1,242 @@
+//! Local readiness evidence only. Keep the original TCP connection after
+//! peer verification. No DNS, environment proxy, redirects or pooled sockets.
+use crate::kernel::supervisor::ManagedChild;
+use http_body_util::{BodyExt as _, Empty, Limited};
+use hyper::{body::Bytes, client::conn::http1, header, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+    time::{timeout_at, Instant},
+};
+use zephyr_kernel::{
+    control::{Fact, ProxyScheme, RuntimeFacts},
+    managed::AuditedConfig,
+    ClashDialect, ClashRequest,
+};
+
+// Keep control response bytes private. Do not propagate a transport error
+// containing request headers or a body containing user-defined names.
+async fn get(
+    stream: TcpStream,
+    secret: &str,
+    request: &ClashRequest,
+    status: StatusCode,
+    limit: usize,
+) -> Option<Bytes> {
+    let host = stream.peer_addr().ok()?;
+    let mut bearer = header::HeaderValue::from_str(&format!("Bearer {secret}")).ok()?;
+    bearer.set_sensitive(true);
+    let message = Request::get(request.path_and_query())
+        .header(header::HOST, host.to_string())
+        .header(header::CONNECTION, "close")
+        .header(header::AUTHORIZATION, bearer)
+        .body(Empty::<Bytes>::new())
+        .ok()?;
+    let (mut sender, connection) = http1::Builder::new()
+        .max_buf_size(32 * 1024)
+        .handshake(TokioIo::new(stream))
+        .await
+        .ok()?;
+    let read = async {
+        let response = sender.send_request(message).await.ok()?;
+        if response.status() != status {
+            return None;
+        }
+        Some(
+            Limited::new(response.into_body(), limit)
+                .collect()
+                .await
+                .ok()?
+                .to_bytes(),
+        )
+    };
+    // Poll both halves in this future. Cancellation drops the verified socket
+    // even while waiting for a response from a stalled controller.
+    tokio::pin!(read);
+    tokio::select! {
+        body = &mut read => body,
+        result = connection => {
+            result.ok()?;
+            read.await
+        }
+    }
+}
+
+// Neither exchange supplies a destination. Only accept the pinned build's
+// local protocol response after verifying the serving process.
+async fn handshake(mut stream: TcpStream, scheme: ProxyScheme) -> Option<()> {
+    let (request, expected): (&[u8], &[u8]) = match scheme {
+        ProxyScheme::Socks5h => (b"\x05\x01\x00", b"\x05\x00"),
+        ProxyScheme::Http => (
+            b"OPTIONS * HTTP/1.1\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 12\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBad Request\n",
+        ),
+    };
+    stream.write_all(request).await.ok()?;
+    let mut response = vec![0; expected.len()];
+    stream.read_exact(&mut response).await.ok()?;
+    (response == expected).then_some(())
+}
+
+/// A signal must invalidate the previous generation's credential on the
+/// same controller. A new process must reject an invalid challenge too.
+pub enum Start<'a> {
+    Spawn,
+    Signal { previous: &'a AuditedConfig },
+}
+
+/// Sample one generation, without publishing it. A missing sample is
+/// inconclusive. The lifecycle owner must still verify TUN state, the
+/// operation and the child handle at commit time.
+pub async fn initial(
+    child: &ManagedChild,
+    config: &AuditedConfig,
+    start: Start<'_>,
+    deadline: Instant,
+) -> Option<RuntimeFacts> {
+    let host = config.host()?;
+    let port = host.controller_port;
+    let reject = match start {
+        Start::Spawn => "invalid-challenge",
+        Start::Signal { previous } => {
+            let old = previous.host()?;
+            if old.controller_port != port || old.secret == host.secret {
+                return None;
+            }
+            old.secret
+        }
+    };
+    timeout_at(deadline, async {
+        let request = ClashRequest::get_configs();
+        let settings = get(
+            child.connect_loopback(port, deadline).await?,
+            host.secret,
+            &request,
+            StatusCode::OK,
+            64 * 1024,
+        )
+        .await?;
+        get(
+            child.connect_loopback(port, deadline).await?,
+            reject,
+            &request,
+            StatusCode::UNAUTHORIZED,
+            4096,
+        )
+        .await?;
+        let configs = serde_json::from_slice(&settings).ok()?;
+        let policy = config.modes();
+        if !policy.confirmed(policy.initial(), &configs) {
+            return None;
+        }
+        let mut facts = config
+            .expected_facts()
+            .read_configs(ClashDialect::SingBox, &configs);
+        if let Fact::Expected(Some(endpoint)) = facts.endpoint {
+            handshake(
+                child.connect_loopback(endpoint.port, deadline).await?,
+                endpoint.scheme,
+            )
+            .await?;
+            facts.endpoint = Fact::Observed(Some(endpoint));
+        }
+        let groups = get(
+            child.connect_loopback(port, deadline).await?,
+            host.secret,
+            &ClashRequest::proxies(),
+            StatusCode::OK,
+            crate::core_manager::core::MAX_RESPONSE_SIZE,
+        )
+        .await?;
+        (config.confirms_initial_groups(&groups) && Instant::now() < deadline).then_some(facts)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io, net::Ipv4Addr, time::Duration};
+    use tokio::net::TcpListener;
+
+    async fn pair() -> io::Result<(TcpStream, TcpStream)> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let client = TcpStream::connect(listener.local_addr()?).await?;
+        let (peer, _) = listener.accept().await?;
+        Ok((client, peer))
+    }
+
+    #[tokio::test]
+    async fn only_the_requested_status_and_bounded_body_are_evidence() -> io::Result<()> {
+        for (status, expected, limit, success) in [
+            ("200 OK", StatusCode::OK, 2, true),
+            ("200 OK", StatusCode::OK, 1, false),
+            ("401 Unauthorized", StatusCode::UNAUTHORIZED, 2, true),
+            ("403 Forbidden", StatusCode::UNAUTHORIZED, 2, false),
+            ("200 OK", StatusCode::UNAUTHORIZED, 2, false),
+            ("302 Found", StatusCode::OK, 2, false),
+        ] {
+            let (client, mut peer) = pair().await?;
+            let server = async {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(peer.read_u8().await?);
+                }
+                let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                assert!(text.starts_with("get /configs http/1.1\r\n"));
+                assert!(text.contains("\r\nauthorization: bearer sample\r\n"));
+                peer.write_all(format!("HTTP/1.1 {status}\r\nLocation: /redirect\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{{\r\n1\r\n}}\r\n0\r\n\r\n").as_bytes()).await
+            };
+            let request = ClashRequest::get_configs();
+            let (sent, body) =
+                tokio::join!(server, get(client, "sample", &request, expected, limit));
+            sent?;
+            assert_eq!(body.as_deref(), success.then_some(b"{}".as_slice()));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probes_never_submit_a_destination_or_accept_a_bare_socket() -> io::Result<()> {
+        for (scheme, request, reply, valid) in [
+            (
+                ProxyScheme::Socks5h,
+                b"\x05\x01\x00".as_slice(),
+                b"\x05\x00".as_slice(),
+                true,
+            ),
+            (ProxyScheme::Socks5h, b"\x05\x01\x00", b"\x05\x02", false),
+            (
+                ProxyScheme::Http,
+                b"OPTIONS * HTTP/1.1\r\nConnection: close\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\n\r\n",
+                false,
+            ),
+        ] {
+            let (client, mut peer) = pair().await?;
+            let server = async {
+                let mut bytes = vec![0; request.len()];
+                peer.read_exact(&mut bytes).await?;
+                assert_eq!(bytes, request);
+                peer.write_all(reply).await?;
+                peer.shutdown().await?;
+                let mut extra = Vec::new();
+                peer.read_to_end(&mut extra).await
+            };
+            let (extra, result) = tokio::join!(server, handshake(client, scheme));
+            assert_eq!(extra?, 0);
+            assert_eq!(result.is_some(), valid);
+        }
+        let (client, _peer) = pair().await?;
+        assert!(tokio::time::timeout(
+            Duration::from_millis(50),
+            handshake(client, ProxyScheme::Http)
+        )
+        .await
+        .is_err());
+        Ok(())
+    }
+}
