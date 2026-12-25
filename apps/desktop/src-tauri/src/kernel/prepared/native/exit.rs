@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     core_manager::core::core_process::user_stop_count,
-    kernel::supervisor::{retry::NativeRetry, ExitReport},
+    kernel::supervisor::{retry::RetryRequest, ExitReport},
 };
 use std::{path::Path, time::Duration};
 use tauri::Manager as _;
@@ -43,7 +43,7 @@ impl NativeExit {
         let (pending, retry, path) = tokio::task::spawn_blocking(move || {
             self.current(&schedule_app)?;
             let store = writer(&root)?;
-            let retry = NativeRetry::schedule(&store, &self.report)?;
+            let retry = RetryRequest::schedule(&store, &self.report)?;
             Ok::<_, Failure>((self, retry, root))
         })
         .await

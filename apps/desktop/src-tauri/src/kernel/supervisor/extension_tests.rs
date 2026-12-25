@@ -770,7 +770,7 @@ async fn official_native_recovery() -> TestResult {
     assert_eq!(exit.owner, restored);
     assert!(exit.abrupt_primary());
     let writer = Store::acquire(root.path())?;
-    let retry = super::retry::NativeRetry::schedule(&writer, &exit).unwrap();
+    let retry = super::retry::RetryRequest::schedule(&writer, &exit).unwrap();
     drop(writer);
     let due = retry.due().unwrap();
     tokio::time::sleep_until(due.into()).await;
@@ -791,7 +791,7 @@ async fn official_native_recovery() -> TestResult {
         assert_eq!(current.evidence, evidence);
         assert!(replacement.run.instance > restored.run.instance);
         host.publish(current)?;
-        assert!(super::retry::NativeRetry::schedule(&store, &exit).is_err());
+        assert!(super::retry::RetryRequest::schedule(&store, &exit).is_err());
         Ok::<_, io::Error>((state_lock, replacement))
     })
     .await??;
@@ -824,7 +824,7 @@ async fn official_native_recovery() -> TestResult {
 #[tokio::test]
 #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
 async fn official_cold_recovery_stop_during_last_authorization() -> TestResult {
-    use super::{recovery::NativeBinding, retry::NativeRetry};
+    use super::{recovery::NativeBinding, retry::RetryRequest};
     use crate::core_manager::{core::session::NativeOwner, CoreData};
     use std::{cell::Cell, io, sync::Mutex};
     use zephyr_kernel::recovery::{Change, Journal, Observation, Resume, Snapshot};
@@ -878,7 +878,7 @@ async fn official_cold_recovery_stop_during_last_authorization() -> TestResult {
     writer.update(&watching, |j| j.promote(&window))?;
     drop(writer);
     let (store, stable) = Store::startup(root.path())?.unwrap();
-    let retry = NativeRetry::startup(&store, stable).unwrap();
+    let retry = RetryRequest::startup(&store, stable).unwrap();
     drop(store);
     tokio::time::sleep_until(retry.due().unwrap().into()).await;
     let (supervisor, mut exits) = Supervisor::channel();
@@ -925,7 +925,7 @@ async fn official_cold_recovery_stop_during_last_authorization() -> TestResult {
     assert_eq!(exit.owner, owner);
     let (lease, record) = Store::startup(root.path())?.unwrap();
     assert_eq!(record.resume(), Resume::Stopped);
-    assert!(NativeRetry::startup(&lease, record).is_err());
+    assert!(RetryRequest::startup(&lease, record).is_err());
     Ok(())
 }
 
@@ -1001,6 +1001,85 @@ fn check_managed_publication(
     stop
 }
 
+/// The original provider file is gone. Restart the very same authenticated
+/// recovery image, then reject its late exit and its stale stop request.
+fn check_managed_restart(
+    state: &std::sync::Mutex<crate::core_manager::CoreData>,
+    supervisor: &Supervisor,
+    exits: &mut tokio::sync::mpsc::UnboundedReceiver<super::PendingExit>,
+    root: &Path,
+    key: &[u8; 32],
+    bytes: &[u8],
+    mixed: u16,
+) -> std::io::Result<()> {
+    use super::retry::RetryRequest;
+    use zephyr_kernel_install::{recovery::Store, VerifiedBuild};
+    let (owner, snapshot, stop) = {
+        let slot = state.lock().unwrap();
+        let session = slot.extension_session().unwrap();
+        let target = (session.owner, session.snapshot, session.stop_request());
+        let child = Arc::clone(&slot.process().unwrap().0);
+        drop(slot);
+        super::lock(&child).child.kill()?;
+        target
+    };
+    let exit = tokio::runtime::Handle::current().block_on(async {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            let report = tokio::time::timeout_at(limit, exits.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .report;
+            if report.owner == owner {
+                break report;
+            }
+            assert!(report.requested);
+        }
+    });
+    assert!(exit.abrupt_primary());
+    let request = RetryRequest::schedule(&Store::acquire(root)?, &exit).unwrap();
+    std::thread::sleep(
+        request
+            .due()
+            .unwrap()
+            .saturating_duration_since(std::time::Instant::now()),
+    );
+    let plan = request
+        .prepare_managed(
+            Store::acquire(root)?,
+            key,
+            |binding| {
+                assert_eq!(binding.profile, "test");
+                // Expensive verification must not monopolize the writer.
+                drop(Store::acquire(root)?);
+                VerifiedBuild::open(root, KernelKind::SingBox)
+            },
+            &|| true,
+        )
+        .unwrap();
+    let mut host = ManagedSlot::capture(state, owner.run.instance, &|| false, &|_| Ok(()))?;
+    assert_eq!(host.snapshot(), Some(plan.previous()));
+    let mut writer = Store::acquire(root)?;
+    let admission = plan.admit(&mut writer, supervisor, &mut host).unwrap();
+    let replacement = admission
+        .launch_managed(key, |_| panic!("unexpected fallback"), &mut host)
+        .unwrap();
+    assert_eq!(replacement.snapshot.id, snapshot.id);
+    let run = replacement.owner.run;
+    assert!(run.instance > owner.run.instance);
+    host.publish(replacement)?;
+    assert!(RetryRequest::schedule(&writer, &exit).is_err());
+    assert!(stop.execute(&mut writer, state).is_err());
+    check_managed_publication(state, run, mixed, bytes).execute(&mut writer, state)?;
+    writer.require_retired()?;
+    assert_eq!(
+        writer.read()?.resume(),
+        zephyr_kernel::recovery::Resume::Stopped
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
 async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> TestResult {
@@ -1064,7 +1143,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
     let next = candidate(ProcessOwner::primary(3), second)?;
     drop((proxy, controller));
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        let (supervisor, _exits) = Supervisor::channel();
+        let (supervisor, mut exits) = Supervisor::channel();
         use crate::core_manager::{core::session::NativeOwner, CoreData};
         let state = std::sync::Mutex::new(CoreData::new());
         let allowed = |binding: &Binding| {
@@ -1136,14 +1215,17 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         assert!(late_stop.execute(&mut store, &state).is_err());
         assert!(window.promote(&mut store).is_err());
         assert_eq!(runtime.block_on(window.tick()), None);
-        let stop = {
-            let active = state.lock().unwrap();
-            assert_eq!(active.run_ref(), Some(restored));
-            active.extension_session().unwrap().stop_request()
-        };
-        stop.execute(&mut store, &state)?;
-        store.require_retired()?;
-        assert_eq!(store.read()?.resume(), Resume::Stopped);
+        assert_eq!(state.lock().unwrap().run_ref(), Some(restored));
+        drop(store);
+        check_managed_restart(
+            &state,
+            &supervisor,
+            &mut exits,
+            root.path(),
+            &key,
+            &bytes,
+            mixed,
+        )?;
         assert!(state.lock().unwrap().run_ref().is_none());
         Ok(())
     })

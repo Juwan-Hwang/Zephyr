@@ -111,29 +111,37 @@ impl Rollback<'_, '_> {
         host: &mut impl SessionHost<Binding, ManagedRun>,
         crash_loop: bool,
     ) -> Result<ManagedRun, Failure> {
-        self.claim(host, crash_loop)?.execute_with(
-            host,
-            |store, supervisor, owner, snapshot, lifecycle| {
-                let saved = Saved::open(store, key, snapshot.id)?;
-                let binding = saved.binding().clone();
-                lifecycle.authorize(&binding)?;
-                let build = resolve(&binding)?;
-                let delivery = saved.replay(build, &binding, &|| {
-                    !lifecycle.stopping() && matches!(store.stop_requested(), Ok(false))
-                })?;
-                if store.stop_requested()? {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                let live =
-                    supervisor.start_managed(delivery, binding, owner, snapshot, lifecycle)?;
-                Ok((live.snapshot, live))
-            },
-        )
+        self.claim(host, crash_loop)?
+            .execute_managed(key, resolve, host)
+    }
+}
+
+impl super::ClaimedRollback<'_> {
+    pub(in crate::kernel::supervisor) fn execute_managed(
+        self,
+        key: &[u8; 32],
+        resolve: impl FnOnce(&Binding) -> io::Result<VerifiedBuild>,
+        host: &mut impl SessionHost<Binding, ManagedRun>,
+    ) -> Result<ManagedRun, Failure> {
+        self.execute_with(host, |store, supervisor, owner, snapshot, lifecycle| {
+            let saved = Saved::open(store, key, snapshot.id)?;
+            let binding = saved.binding().clone();
+            lifecycle.authorize(&binding)?;
+            let build = resolve(&binding)?;
+            let delivery = saved.replay(build, &binding, &|| {
+                !lifecycle.stopping() && matches!(store.stop_requested(), Ok(false))
+            })?;
+            if store.stop_requested()? {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let live = supervisor.start_managed(delivery, binding, owner, snapshot, lifecycle)?;
+            Ok((live.snapshot, live))
+        })
     }
 }
 
 impl Supervisor {
-    fn start_managed(
+    pub(in crate::kernel::supervisor) fn start_managed(
         &self,
         delivery: Delivery,
         binding: Binding,

@@ -1,11 +1,15 @@
-//! A stable native exit can only restart its own sealed image. Observation
+//! A stable primary exit can only restart its own sealed image. Observation
 //! failures are exclusively owned by the transition's observation task.
+#[cfg(target_os = "linux")]
+use super::recovery::managed::ManagedRun;
 use super::{
     native::check_listeners,
     network,
     recovery::{ClaimedRollback, Failure, NativeBinding, NativeRun, Rollback, SessionHost},
     ExitReport, ProcessOwner, ProcessRole, Supervisor,
 };
+#[cfg(target_os = "linux")]
+use crate::kernel::providers::recovery::{Binding, Delivery, Saved};
 use std::{collections::BTreeSet, net::SocketAddr, path::Path, time::Instant};
 use zephyr_kernel::{
     recovery::{Journal, Resume, Snapshot, Stage},
@@ -29,14 +33,14 @@ impl ExitReport {
     }
 }
 
-pub struct NativeRetry {
+pub struct RetryRequest {
     expected: Journal,
     previous: Snapshot,
     owner: ProcessOwner,
     ticket: Option<Retry>,
 }
 
-impl NativeRetry {
+impl RetryRequest {
     /// A clean application exit persists a stop. An interrupted session must
     /// prove retirement and use the same durable limits as a live retry.
     /// Never treat a second call in this session as an application restart.
@@ -115,17 +119,9 @@ impl NativeRetry {
         key: &[u8; 32],
         active: &dyn Fn() -> bool,
     ) -> Result<PreparedRetry, Failure> {
-        let revision = network::revision();
-        if store.read().map_err(|_error| Failure::Frozen)? != self.expected
-            || store.stop_requested().map_err(|_io| Failure::Frozen)?
-            || !active()
-        {
-            return Err(Failure::Stale);
-        }
-        let material = if self.ticket.is_some() {
-            let image = NativeImage::open(&store, key, self.previous.id)
-                .map_err(|_error| Failure::Frozen)?;
-            drop(store);
+        self.prepare_with(store, active, |writer, id| {
+            let image = NativeImage::open(&writer, key, id).map_err(|_error| Failure::Frozen)?;
+            drop(writer);
             let binding: NativeBinding =
                 serde_json::from_slice(image.context()).map_err(|_error| Failure::Frozen)?;
             let build =
@@ -141,11 +137,56 @@ impl NativeRetry {
                 .map_err(|_error| Failure::Frozen)?
                 .bindings()
                 .clone();
-            Some(Box::new(Material {
+            Ok(Material {
                 checked,
                 binding,
                 sockets,
-            }))
+            })
+        })
+    }
+
+    /// Release the installation journal before resolving or probing the
+    /// saved build. A different profile cannot lend its authorization.
+    #[cfg(target_os = "linux")]
+    pub fn prepare_managed(
+        self,
+        store: Store,
+        key: &[u8; 32],
+        resolve: impl FnOnce(&Binding) -> std::io::Result<VerifiedBuild>,
+        active: &dyn Fn() -> bool,
+    ) -> Result<PreparedRetry<Binding, Delivery>, Failure> {
+        self.prepare_with(store, active, |writer, id| {
+            let saved = Saved::open(&writer, key, id).map_err(|_io| Failure::Frozen)?;
+            drop(writer);
+            let binding = saved.binding().clone();
+            let build = resolve(&binding).map_err(|_io| Failure::Frozen)?;
+            let checked = saved
+                .replay(build, &binding, active)
+                .map_err(|_io| Failure::Frozen)?;
+            let sockets = checked.audited.loopback_bindings().ok_or(Failure::Frozen)?;
+            Ok(Material {
+                checked,
+                binding,
+                sockets,
+            })
+        })
+    }
+
+    fn prepare_with<B, D>(
+        self,
+        store: Store,
+        active: &dyn Fn() -> bool,
+        read: impl FnOnce(Store, [u8; 16]) -> Result<Material<B, D>, Failure>,
+    ) -> Result<PreparedRetry<B, D>, Failure> {
+        let revision = network::revision();
+        if store.read().map_err(|_error| Failure::Frozen)? != self.expected
+            || store.stop_requested().map_err(|_io| Failure::Frozen)?
+            || !active()
+        {
+            return Err(Failure::Stale);
+        }
+        let material = if self.ticket.is_some() {
+            Some(Box::new(read(store, self.previous.id)?))
         } else {
             None
         };
@@ -157,19 +198,19 @@ impl NativeRetry {
     }
 }
 
-struct Material {
-    checked: CheckedConfig,
-    binding: NativeBinding,
+struct Material<B, D> {
+    checked: D,
+    binding: B,
     sockets: BTreeSet<(SocketAddr, NativeTransport)>,
 }
 
-pub struct PreparedRetry {
-    request: NativeRetry,
+pub struct PreparedRetry<B = NativeBinding, D = CheckedConfig> {
+    request: RetryRequest,
     revision: u64,
-    material: Option<Box<Material>>,
+    material: Option<Box<Material<B, D>>>,
 }
 
-impl PreparedRetry {
+impl<B, D> PreparedRetry<B, D> {
     #[must_use]
     pub const fn previous(&self) -> Snapshot {
         self.request.previous
@@ -177,13 +218,13 @@ impl PreparedRetry {
 
     /// Revalidate under the short admission guard. Charge exactly one retry,
     /// or claim a single fallback if a stable run exhausted either budget.
-    pub fn admit<'a>(
+    pub fn admit<'a, R>(
         self,
         store: &'a mut Store,
         supervisor: &'a Supervisor,
-        host: &mut impl SessionHost,
-    ) -> Result<AdmittedRetry<'a>, Failure> {
-        let NativeRetry {
+        host: &mut impl SessionHost<B, R>,
+    ) -> Result<AdmittedRetry<'a, B, D>, Failure> {
+        let RetryRequest {
             expected,
             previous,
             owner,
@@ -235,28 +276,83 @@ impl PreparedRetry {
     }
 }
 
-enum Action<'a> {
+enum Action<'a, B, D> {
     Restart {
         store: &'a mut Store,
         supervisor: &'a Supervisor,
         expected: Box<Journal>,
         owner: ProcessOwner,
-        material: Box<Material>,
+        material: Box<Material<B, D>>,
     },
     Restore(Box<ClaimedRollback<'a>>),
     Repair(zephyr_kernel::recovery::Transition),
 }
 
 #[must_use]
-pub struct AdmittedRetry<'a>(Action<'a>);
+pub struct AdmittedRetry<'a, B, D>(Action<'a, B, D>);
 
-impl AdmittedRetry<'_> {
+impl AdmittedRetry<'_, NativeBinding, CheckedConfig> {
     pub fn launch(
         self,
         root: &Path,
         key: &[u8; 32],
         host: &mut impl SessionHost,
     ) -> Result<NativeRun, Failure> {
+        self.launch_with(
+            host,
+            |supervisor, material, owner, snapshot, lifecycle| {
+                let live = supervisor.start_native(
+                    material.checked,
+                    material.binding,
+                    owner,
+                    snapshot,
+                    lifecycle,
+                )?;
+                Ok((live.snapshot, live))
+            },
+            |claimed, lifecycle| claimed.execute(root, key, lifecycle),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AdmittedRetry<'_, Binding, Delivery> {
+    pub fn launch_managed(
+        self,
+        key: &[u8; 32],
+        resolve: impl FnOnce(&Binding) -> std::io::Result<VerifiedBuild>,
+        host: &mut impl SessionHost<Binding, ManagedRun>,
+    ) -> Result<ManagedRun, Failure> {
+        self.launch_with(
+            host,
+            |supervisor, material, owner, snapshot, lifecycle| {
+                let live = supervisor.start_managed(
+                    material.checked,
+                    material.binding,
+                    owner,
+                    snapshot,
+                    lifecycle,
+                )?;
+                Ok((live.snapshot, live))
+            },
+            |claimed, lifecycle| claimed.execute_managed(key, resolve, lifecycle),
+        )
+    }
+}
+
+impl<B, D> AdmittedRetry<'_, B, D> {
+    fn launch_with<R, H: SessionHost<B, R>>(
+        self,
+        host: &mut H,
+        start: impl FnOnce(
+            &Supervisor,
+            Material<B, D>,
+            ProcessOwner,
+            Snapshot,
+            &mut H,
+        ) -> std::io::Result<(Snapshot, R)>,
+        restore: impl FnOnce(ClaimedRollback<'_>, &mut H) -> Result<R, Failure>,
+    ) -> Result<R, Failure> {
         let (store, supervisor, expected, owner, material) = match self.0 {
             Action::Restart {
                 store,
@@ -265,7 +361,7 @@ impl AdmittedRetry<'_> {
                 owner,
                 material,
             } => (store, supervisor, expected, owner, material),
-            Action::Restore(claimed) => return claimed.execute(root, key, host),
+            Action::Restore(claimed) => return restore(*claimed, host),
             Action::Repair(transition) => {
                 host.retire(&transition).map_err(|_error| Failure::Frozen)?;
                 return Err(Failure::RecoveryFailed);
@@ -281,7 +377,11 @@ impl AdmittedRetry<'_> {
             if store.stop_requested()? {
                 return Err(std::io::ErrorKind::Interrupted.into());
             }
-            supervisor.start_native(material.checked, material.binding, owner, snapshot, host)
+            let (proof, live) = start(supervisor, *material, owner, snapshot, host)?;
+            if proof != snapshot {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            Ok(live)
         });
         if host.stopping() || store.stop_requested().map_err(|_io| Failure::Frozen)? {
             store
@@ -291,7 +391,7 @@ impl AdmittedRetry<'_> {
         }
         store
             .update(&expected, |j| match &result {
-                Ok(live) => j.restarted(previous, live.snapshot),
+                Ok(_) => j.restarted(previous, snapshot),
                 Err(_) => j.restart_failed(previous),
             })
             .map_err(|_error| Failure::Frozen)?;
@@ -322,12 +422,12 @@ mod tests {
         let pending = store.reserve(&Journal::default(), change, None, &[image])?;
         let applying = store.update(&pending, |j| j.apply(change, None))?;
         let watching = store.update(&applying, |j| j.verified(change))?;
-        assert!(NativeRetry::startup(&store, watching.clone()).is_err());
+        assert!(RetryRequest::startup(&store, watching.clone()).is_err());
         let now = Instant::now();
         let mut observation = Observation::new(change, now);
         observation.sample(change, now + Duration::from_secs(10), true)?;
         let stable = store.update(&watching, |j| j.promote(&observation))?;
-        let retry = NativeRetry::startup(&store, stable.clone()).unwrap();
+        let retry = RetryRequest::startup(&store, stable.clone()).unwrap();
         assert!(retry.due().is_some());
         assert_eq!(retry.owner.operation, change.operation);
         assert_eq!(retry.previous, target);
@@ -337,11 +437,11 @@ mod tests {
         };
         let current = store.update(&stable, |j| j.restarted(target, verified))?;
         assert!(matches!(
-            NativeRetry::startup(&store, stable),
+            RetryRequest::startup(&store, stable),
             Err(Failure::Stale)
         ));
         assert!(matches!(
-            NativeRetry::startup(&store, current),
+            RetryRequest::startup(&store, current),
             Err(Failure::Stale)
         ));
         Store::request_stop(home.path())?;
@@ -351,7 +451,7 @@ mod tests {
         ));
         let (writer, stopped) = Store::startup(home.path())?.unwrap();
         assert!(matches!(
-            NativeRetry::startup(&writer, stopped),
+            RetryRequest::startup(&writer, stopped),
             Err(Failure::Stale)
         ));
         Ok(())

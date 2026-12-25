@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     core_manager::core::core_process::user_stop_count,
-    kernel::supervisor::retry::{NativeRetry, PreparedRetry},
+    kernel::supervisor::retry::{PreparedRetry, RetryRequest},
 };
 use std::{path::Path, time::Duration};
 use tauri::Manager as _;
@@ -137,7 +137,7 @@ fn reconcile(
     eligible(app).map_err(|_permission| Failure::Frozen)?;
     let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
     let plan = if journal.resume() == Resume::Normal {
-        let retry = NativeRetry::startup(&store, journal)?;
+        let retry = RetryRequest::startup(&store, journal)?;
         drop(store);
         if let Some(due) = retry.due() {
             std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
