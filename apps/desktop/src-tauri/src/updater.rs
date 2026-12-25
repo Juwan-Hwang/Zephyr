@@ -497,6 +497,38 @@ pub(crate) async fn discover_kernel_release(
     zephyr_kernel::compat::discover(kind, location).ok()
 }
 
+/// Only a worker with a matching discovery result may request a digest. Never
+/// follow a redirect, route metadata through a mirror or return raw API errors.
+pub(crate) async fn extension_update(
+    app: &tauri::AppHandle,
+    kind: zephyr_kernel::KernelKind,
+    tag: &str,
+) -> Result<zephyr_kernel::extension::LatestPlan, zephyr_kernel_install::transfer::Failure> {
+    use zephyr_kernel::extension::{release_api, LatestRelease};
+    use zephyr_kernel_install::transfer::Failure;
+    let url = release_api(kind).map_err(|_manifest| Failure::Store)?;
+    let clients = build_update_clients(Some(app), || {
+        reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(format!("Zephyr/{}", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .no_proxy()
+    })
+    .await
+    .map_err(|_client| Failure::Download)?;
+    let body = clients
+        .get_text(&url)
+        .await
+        .map_err(|_response| Failure::Download)?;
+    let release: LatestRelease =
+        serde_json::from_str(&body).map_err(|_metadata| Failure::Integrity)?;
+    release
+        .plan(kind, tag)
+        .map_err(|_metadata| Failure::Integrity)
+}
+
 /// Stream into the installer's private workspace. Transport details never
 /// enter kernel IPC, and the caller validates the exact archive digest.
 pub(crate) async fn download_extension(

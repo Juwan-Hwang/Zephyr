@@ -18,7 +18,7 @@ use zephyr_kernel::{
 };
 use zephyr_kernel_install::{
     transfer::{Failure, Progress, Transfers, Worker},
-    ProbeEvidence, StagedBuild, VerifiedBuild,
+    BuildReceipt, ProbeEvidence, ProbedBuild, StagedBuild, VerifiedBuild,
 };
 
 type Presence = Result<bool, Failure>;
@@ -31,7 +31,45 @@ struct State {
     present: BTreeMap<KernelKind, Presence>,
     lookup: BTreeMap<KernelKind, Arc<OnceCell<Presence>>>,
     latest: BTreeMap<KernelKind, ReleaseHint>,
+    // An absent entry denotes the pinned channel. A concurrent request for a
+    // different build must never receive the current worker's completion.
+    update_target: BTreeMap<KernelKind, String>,
+    updates: BTreeMap<KernelKind, BTreeMap<String, UpdateInstall>>,
     discovery: BTreeMap<KernelKind, uuid::Uuid>,
+}
+
+struct UpdateInstall {
+    receipt: BuildReceipt,
+    retired: bool,
+    verified: bool,
+}
+
+impl State {
+    fn check_request(&self, kind: KernelKind, tag: Option<&str>) -> Result<(), &'static str> {
+        if self.removing.contains(&kind)
+            || (self.jobs.progress(kind).is_some_and(Progress::pending)
+                && self.update_target.get(&kind).map(String::as_str) != tag)
+        {
+            return Err("KERNEL_STORE_BUSY");
+        }
+        if let Some(tag) = tag {
+            let hint = self
+                .latest
+                .get(&kind)
+                .filter(|latest| latest.tag == tag && latest.newer_than_pin)
+                .ok_or("KERNEL_CHECK_SUPERSEDED")?;
+            if hint.compatibility != Compatibility::Supported {
+                return Err("KERNEL_RENDERER_UNSUPPORTED");
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Request {
+    tag: Option<String>,
+    receipt: Option<BuildReceipt>,
+    prior: Option<ProbeEvidence>,
 }
 
 #[derive(Clone, Default)]
@@ -91,6 +129,36 @@ impl Installations {
         Ok(existing)
     }
 
+    fn record(
+        &self,
+        worker: Worker,
+        root: &std::path::Path,
+        probed: ProbedBuild,
+    ) -> Result<ProbeEvidence, Failure> {
+        let mut state = self.0.lock().map_err(|_poison| Failure::Store)?;
+        if !state.jobs.active(worker)
+            || state.jobs.progress(worker.kind) != Some(&Progress::Publishing)
+        {
+            return Err(Failure::Cancelled);
+        }
+        if let Some(tag) = state.update_target.get(&worker.kind).cloned() {
+            if probed.build.identity().version.raw != tag {
+                return Err(Failure::Integrity);
+            }
+            state.updates.entry(worker.kind).or_default().insert(
+                tag,
+                UpdateInstall {
+                    receipt: probed.build.receipt(),
+                    retired: false,
+                    verified: true,
+                },
+            );
+        }
+        drop(state);
+        super::version_cache::record(root, &probed.build);
+        Ok(probed.evidence)
+    }
+
     fn advance(&self, worker: Worker, progress: Progress) -> bool {
         let Ok(mut state) = self.0.lock() else {
             return false;
@@ -100,6 +168,9 @@ impl Installations {
         let accepted = state.jobs.advance(worker, progress);
         if accepted && finished {
             state.interrupt.remove(&worker.kind);
+            if state.update_target.contains_key(&worker.kind) {
+                return true;
+            }
             state.lookup.remove(&worker.kind);
             if installed {
                 state.present.insert(worker.kind, Ok(true));
@@ -147,6 +218,8 @@ pub(crate) struct Listing {
     pinned_version: String,
     compatibility: Compatibility,
     latest: Option<ReleaseHint>,
+    requested_update: Option<String>,
+    installed_updates: Vec<String>,
     download_bytes: Option<u64>,
     installed: Option<bool>,
     progress: &'static str,
@@ -191,13 +264,20 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
         };
         let presence = state.present.get(&kind).copied();
         let installed = presence.and_then(Result::ok);
-        let failure = presence
-            .and_then(Result::err)
-            .or_else(|| match state.jobs.progress(kind) {
-                Some(Progress::Failed(reason)) => Some(*reason),
-                _ => None,
-            });
+        let failure = match state.jobs.progress(kind) {
+            Some(Progress::Failed(reason)) => Some(*reason),
+            _ => presence.and_then(Result::err),
+        };
         let latest = state.latest.get(&kind).cloned();
+        let requested_update = state.update_target.get(&kind).cloned();
+        let installed_updates = state
+            .updates
+            .get(&kind)
+            .into_iter()
+            .flatten()
+            .filter(|(_, update)| !update.retired && update.verified)
+            .map(|(tag, _)| tag.clone())
+            .collect();
         drop(state);
         result.push(Listing {
             kind,
@@ -205,6 +285,8 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             pinned_version: entry.version.clone(),
             compatibility: renderer_supports(kind, &version),
             latest,
+            requested_update,
+            installed_updates,
             download_bytes: plan.map(|asset| asset.size),
             installed,
             progress,
@@ -226,12 +308,11 @@ pub(crate) async fn check_kernel_update(
     developer_access()?;
     let store = app.state::<Installations>();
     let request = uuid::Uuid::new_v4();
-    store
-        .0
-        .lock()
-        .map_err(|_poison| "KERNEL_STORE_BUSY")?
-        .discovery
-        .insert(kind, request);
+    {
+        let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+        state.latest.remove(&kind);
+        state.discovery.insert(kind, request);
+    }
     let hint = updater::discover_kernel_release(&app, kind).await;
     let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
     if state.discovery.get(&kind) != Some(&request) {
@@ -245,7 +326,11 @@ pub(crate) async fn check_kernel_update(
 }
 
 #[tauri::command]
-pub(crate) fn install_kernel(app: AppHandle, kind: KernelKind) -> Result<String, &'static str> {
+pub(crate) fn install_kernel(
+    app: AppHandle,
+    kind: KernelKind,
+    latest_tag: Option<String>,
+) -> Result<String, &'static str> {
     developer_access()?;
     let plan = pinned_plan(kind).map_err(|_error| "KERNEL_NO_EXTENSION")?;
     if renderer_supports(kind, &plan.version) != Compatibility::Supported {
@@ -256,9 +341,7 @@ pub(crate) fn install_kernel(app: AppHandle, kind: KernelKind) -> Result<String,
     let store = app.state::<Installations>().inner().clone();
     let started = {
         let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
-        if state.removing.contains(&kind) {
-            return Err("KERNEL_STORE_BUSY");
-        }
+        state.check_request(kind, latest_tag.as_deref())?;
         let prior = if let Some(Progress::Installed(evidence)) = state.jobs.progress(kind) {
             Some(evidence.clone())
         } else {
@@ -267,12 +350,35 @@ pub(crate) fn install_kernel(app: AppHandle, kind: KernelKind) -> Result<String,
         state.jobs.subscribe(kind, ticket.as_u128()).map(|worker| {
             let interrupt = Arc::new(Notify::new());
             state.interrupt.insert(kind, Arc::clone(&interrupt));
-            (worker, interrupt, prior)
+            let receipt = if let Some(tag) = &latest_tag {
+                state.update_target.insert(kind, tag.clone());
+                state
+                    .updates
+                    .get_mut(&kind)
+                    .and_then(|updates| updates.get_mut(tag))
+                    .filter(|entry| !entry.retired)
+                    .map(|entry| {
+                        entry.verified = false;
+                        entry.receipt.clone()
+                    })
+            } else {
+                state.update_target.remove(&kind);
+                None
+            };
+            (
+                worker,
+                interrupt,
+                Request {
+                    tag: latest_tag,
+                    prior,
+                    receipt,
+                },
+            )
         })
     };
-    if let Some((worker, interrupt, prior)) = started {
+    if let Some((worker, interrupt, request)) = started {
         tauri::async_runtime::spawn(async move {
-            let result = prepare(&app, &store, worker, &plan, directory, &interrupt, prior).await;
+            let result = prepare(&app, &store, worker, &plan, directory, &interrupt, request).await;
             store.advance(
                 worker,
                 result.map_or_else(Progress::Failed, Progress::Installed),
@@ -295,27 +401,59 @@ pub(crate) fn cancel_kernel_install(
 }
 
 #[tauri::command]
-pub(crate) async fn uninstall_kernel(app: AppHandle, kind: KernelKind) -> Result<(), &'static str> {
+pub(crate) async fn uninstall_kernel(
+    app: AppHandle,
+    kind: KernelKind,
+    latest_tag: Option<String>,
+) -> Result<(), &'static str> {
     developer_access()?;
     pinned_plan(kind).map_err(|_error| "KERNEL_NO_EXTENSION")?;
     let directory = root(&app)?;
     let store = app.state::<Installations>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        {
+        let receipt = {
             let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+            let receipt = latest_tag
+                .as_ref()
+                .map(|tag| {
+                    state
+                        .updates
+                        .get(&kind)
+                        .and_then(|updates| updates.get(tag))
+                        .map(|entry| entry.receipt.clone())
+                        .ok_or("KERNEL_BUILD_UNKNOWN")
+                })
+                .transpose()?;
             if state.jobs.progress(kind).is_some_and(Progress::pending)
                 || !state.removing.insert(kind)
             {
                 return Err("KERNEL_STORE_BUSY");
             }
-        }
-        let retired = zephyr_kernel_install::uninstall(&directory, kind);
+            receipt
+        };
+        let retired = match receipt {
+            Some(update) => update.uninstall(&directory),
+            None => zephyr_kernel_install::uninstall(&directory, kind),
+        };
         {
             let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
             if retired.is_ok() {
-                state.jobs.forget(kind);
-                state.lookup.remove(&kind);
-                state.present.insert(kind, Ok(false));
+                if state.update_target.get(&kind) == latest_tag.as_ref() {
+                    state.jobs.forget(kind);
+                    state.update_target.remove(&kind);
+                }
+                if let Some(tag) = &latest_tag {
+                    if let Some(entry) = state
+                        .updates
+                        .get_mut(&kind)
+                        .and_then(|updates| updates.get_mut(tag))
+                    {
+                        entry.retired = true;
+                    }
+                } else {
+                    state.lookup.remove(&kind);
+                    state.present.insert(kind, Ok(false));
+                }
             }
         }
         let result = match retired {
@@ -347,16 +485,27 @@ async fn prepare(
     plan: &InstallPlan,
     directory: PathBuf,
     interrupt: &Notify,
-    prior: Option<ProbeEvidence>,
+    request: Request,
 ) -> Result<ProbeEvidence, Failure> {
+    let Request {
+        tag,
+        prior,
+        receipt,
+    } = request;
     let kind = worker.kind;
+    let update = tag.is_some();
     let local = directory.clone();
     let local_jobs = store.clone();
     let existing = tauri::async_runtime::spawn_blocking(move || {
         if !local_jobs.active(worker) {
             return Err(Failure::Cancelled);
         }
-        let Some(checked) = VerifiedBuild::lookup(&local, kind)? else {
+        let local_build = match receipt {
+            Some(receipt) => receipt.lookup(&local)?,
+            None if update => None,
+            None => VerifiedBuild::lookup(&local, kind)?,
+        };
+        let Some(checked) = local_build else {
             return Ok(None);
         };
         let probed = checked
@@ -365,14 +514,25 @@ async fn prepare(
         if !local_jobs.advance(worker, Progress::Publishing) {
             return Err(Failure::Cancelled);
         }
-        super::version_cache::record(&local, &probed.build);
-        Ok(Some(probed.evidence))
+        local_jobs.record(worker, &local, probed).map(Some)
     })
     .await
     .map_err(|_join| Failure::Store)?;
     if let Some(features) = store.after_inspection(worker, existing)? {
         return Ok(features);
     }
+    let latest = if let Some(tag) = tag {
+        Some(tokio::select! {
+            biased;
+            () = interrupt.notified() => return Err(Failure::Cancelled),
+            result = updater::extension_update(app, kind, &tag) => result?,
+        })
+    } else {
+        None
+    };
+    let plan = latest
+        .as_ref()
+        .map_or(plan, zephyr_kernel::extension::LatestPlan::artifact);
     let mirror = app
         .state::<SettingsState>()
         .0
@@ -417,7 +577,10 @@ async fn prepare(
         if !jobs.active(worker) {
             return Err(Failure::Cancelled);
         }
-        let candidate = StagedBuild::stage(&directory, kind, &bytes)?;
+        let candidate = match latest {
+            Some(update) => StagedBuild::latest(&directory, &update, &bytes)?,
+            None => StagedBuild::stage(&directory, kind, &bytes)?,
+        };
         drop(bytes);
         let mut publishing = false;
         let installed = candidate
@@ -436,8 +599,7 @@ async fn prepare(
                     Failure::Probe
                 }
             })?;
-        super::version_cache::record(&directory, &installed.build);
-        Ok(installed.evidence)
+        jobs.record(worker, &directory, installed)
     })
     .await
     .map_err(|_join| Failure::Store)?
@@ -467,6 +629,44 @@ fn download_url(plan: &InstallPlan, mirror: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tickets_share_only_the_same_compatible_discovered_build() -> Result<(), &'static str> {
+        let mut state = State::default();
+        let kind = KernelKind::SingBox;
+        let tag = "v1.14.11";
+        assert!(state.check_request(kind, Some(tag)).is_err());
+        state.latest.insert(
+            kind,
+            ReleaseHint {
+                tag: tag.to_owned(),
+                compatibility: Compatibility::Supported,
+                newer_than_pin: true,
+            },
+        );
+        state.check_request(kind, Some(tag))?;
+        assert!(state.check_request(kind, Some("v1.14.12")).is_err());
+        let worker = state.jobs.subscribe(kind, 1).ok_or("worker")?;
+        assert_eq!(
+            state.check_request(kind, Some(tag)),
+            Err("KERNEL_STORE_BUSY")
+        );
+        state.update_target.insert(kind, tag.to_owned());
+        assert_eq!(state.check_request(kind, None), Err("KERNEL_STORE_BUSY"));
+        state.check_request(kind, Some(tag))?;
+        assert!(state.jobs.subscribe(kind, 2).is_none());
+        assert!(state.jobs.cancel(kind, 1));
+        assert!(state.jobs.active(worker));
+        assert!(state.jobs.cancel(kind, 2));
+        state.check_request(kind, None)?;
+        state.latest.get_mut(&kind).ok_or("hint")?.compatibility =
+            Compatibility::TooNew { maximum: (1, 14) };
+        assert_eq!(
+            state.check_request(kind, Some(tag)),
+            Err("KERNEL_RENDERER_UNSUPPORTED")
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn overlapping_reads_share_work_and_cannot_undo_retirement() -> Result<(), &'static str> {
