@@ -77,6 +77,11 @@ fn open_below(home: &Path, relative: &str) -> io::Result<File> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path.join(last))?;
     crate::windows::verify_provider(&file)?;
+    for parent in &held {
+        if parent.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid());
+        }
+    }
     Ok(file)
 }
 
