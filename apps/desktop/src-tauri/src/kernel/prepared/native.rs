@@ -20,7 +20,7 @@ use crate::{
             Failure, NativeApplying, NativeBinding, NativeCandidate, Rollback, SessionHost as _,
         },
         retry::{FallbackCheck, Standby},
-        ProcessOwner, Supervisor,
+        OwnedPid, ProcessOwner, Supervisor,
     },
 };
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
@@ -136,7 +136,7 @@ impl NativePlan {
         app: &AppHandle,
         base: Base,
         sockets: &BTreeSet<(SocketAddr, NativeTransport)>,
-    ) -> Result<Option<Snapshot>, Issue> {
+    ) -> Result<(Option<Snapshot>, Option<OwnedPid>), Issue> {
         let slot = app.state::<CoreState>();
         let state = slot.0.lock().map_err(|_poison| Issue::Unavailable)?;
         base.require(Base::capture(&state)?)?;
@@ -153,7 +153,7 @@ impl NativePlan {
         let retiring = None;
         drop(state);
         check_listeners(sockets, retiring).map_err(|_error| Issue::Occupied)?;
-        Ok(snapshot)
+        Ok((snapshot, retiring))
     }
 
     /// On a blocking worker. Never hold the file lock during large writes,
@@ -171,7 +171,7 @@ impl NativePlan {
             sockets,
         } = self;
         ticket.check().map_err(Issue::from)?;
-        let previous = Self::current(app, base, &sockets)?;
+        let (previous, retiring) = Self::current(app, base, &sockets)?;
         let journal = if previous.is_none() {
             store.reconcile_stop()
         } else {
@@ -187,16 +187,15 @@ impl NativePlan {
         let result = (|| {
             let lifecycle = tokio::runtime::Handle::current().block_on(Lifecycle::acquire(app))?;
             eligible(app)?;
-            if Self::current(app, base, &sockets)? != previous {
-                return Err(Issue::Stale.into());
-            }
             let applying = lifecycle.with_config(|| {
-                base.require(Base::read(app)?)?;
+                if Self::current(app, base, &sockets)? != (previous, retiring) {
+                    return Err(Issue::Stale.into());
+                }
                 ticket.admit().map_err(Issue::from)?;
                 Ok(pending
                     .take()
                     .ok_or(Issue::Stale)?
-                    .begin(store)
+                    .begin(store, retiring)
                     .map_err(|_error| Issue::Recovery)?)
             })?;
             Ok((lifecycle, applying))

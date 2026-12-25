@@ -579,7 +579,7 @@ async fn reject_damaged_handoffs(
             // Edit after the expensive pass, during the lifecycle lock wait.
             let ready = verified?;
             fs::write(&config, b"[]")?;
-            assert!(ready.begin(store).is_err());
+            assert!(ready.begin(store, first.identity()).is_err());
         }
         assert_eq!(store.read()?.resume(), Resume::Normal);
         assert_eq!(store.read()?.active(), stable.active());
@@ -733,7 +733,7 @@ async fn official_native_recovery() -> TestResult {
                 },
             },
         )?
-        .begin(&mut store)?;
+        .begin(&mut store, first.identity())?;
     let change = delivery.change();
     assert_eq!(store.read()?.resume(), Resume::RollBack);
     let slot = std::sync::Mutex::new(crate::core_manager::CoreData::new());
@@ -1616,6 +1616,57 @@ async fn handoff_fixture<const N: usize>() -> Result<HandoffFixture<N>, Box<dyn 
     })
 }
 
+fn reject_unavailable_fallback(
+    store: &mut zephyr_kernel_install::recovery::Store,
+    fallback: &FallbackCheck<'_>,
+    archived: &managed::AuditedConfig,
+    mixed: u16,
+    pid: Option<super::OwnedPid>,
+    conflicts: [super::recovery::NativeCandidate; 2],
+    protected: &tokio::net::TcpListener,
+) -> std::io::Result<()> {
+    let observing = store.read()?;
+    let trial_snapshot = observing.active().unwrap().change.target;
+    let runtime = tokio::runtime::Handle::current();
+    // B owns the shared mixed port. A separate process may have claimed
+    // A's controller or DNS socket since it was last the stable primary.
+    let api = archived.host().unwrap().controller_port;
+    let dns = archived
+        .loopback_bindings()
+        .unwrap()
+        .into_iter()
+        .find(|(addr, transport)| {
+            addr.port() != mixed && *transport == zephyr_kernel::NativeTransport::Udp
+        })
+        .unwrap()
+        .0;
+    for (index, candidate) in conflicts.into_iter().enumerate() {
+        let early = (index == 0)
+            .then(|| TcpListener::bind(("127.0.0.1", api)))
+            .transpose()?;
+        let store_state = store.read()?;
+        let ready = candidate
+            .reserve(store, &store_state, Some(trial_snapshot), None)?
+            .preflight(store, fallback)?;
+        let late = (index == 1)
+            .then(|| std::net::UdpSocket::bind(dns))
+            .transpose()?;
+        assert_eq!(
+            ready.begin(store, pid).err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::AddrInUse)
+        );
+        drop((early, late));
+        let after = store.read()?;
+        assert_eq!(after.active(), observing.active());
+        assert_eq!(
+            after.resume(),
+            zephyr_kernel::recovery::Resume::VerifyTarget
+        );
+        runtime.block_on(check_destination(mixed, protected, true))?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
 async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> TestResult {
@@ -1642,6 +1693,10 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
     let backup = first.seal(source.as_bytes(), &binding, &key, [81; 16])?;
     let old = candidate(ProcessOwner::primary(1), first)?;
     let middle = native_direct(root.path(), mixed, &key, ProcessOwner::primary(3))?;
+    let conflicts = [
+        native_direct(root.path(), mixed, &key, ProcessOwner::primary(5))?,
+        native_direct(root.path(), mixed, &key, ProcessOwner::primary(5))?,
+    ];
     let next = candidate(ProcessOwner::primary(5), second)?;
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let (supervisor, mut exits) = Supervisor::channel();
@@ -1709,6 +1764,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         runtime.block_on(check_destination(mixed, &protected, false))?;
         let child = ManagedChild(Arc::clone(&state.lock().unwrap().process().unwrap().0));
         runtime.block_on(temporary_direct(&child, &archived))?;
+        let retiring = child.identity();
         drop(child);
         // B has a different protocol, no controller and no managed rules.
         // Its timer remains pending when C supersedes it.
@@ -1724,7 +1780,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
                     authorize: &|_| panic!("wrong protocol"),
                 },
             )?
-            .begin(&mut store)?;
+            .begin(&mut store, retiring)?;
         let middle_standby = applying_middle.take_standby().unwrap();
         let trial = applying_middle.launch(&mut store, &supervisor, &mut displaced)?;
         let mut trial_window = super::observe::StabilityWindow::native(&trial).unwrap();
@@ -1750,6 +1806,21 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         )?;
         let old_policy = host.slot.stable(&observing)?;
         assert_eq!(old_policy.as_ref().unwrap().snapshot, base);
+        reject_unavailable_fallback(
+            &mut store,
+            &FallbackCheck {
+                root: root.path(),
+                key: &key,
+                source: old_policy.as_deref(),
+                authorize: &|_| panic!("wrong protocol"),
+            },
+            &archived,
+            mixed,
+            pid,
+            conflicts,
+            &protected,
+        )?;
+        let observing = store.read()?;
         let mut applying_next = next
             .reserve(&mut store, &observing, Some(trial_snapshot), None)?
             .preflight(
@@ -1874,7 +1945,7 @@ async fn official_observing_managed_exit_restores_native() -> TestResult {
                     authorize: &|_| panic!("no fallback"),
                 },
             )?
-            .begin(&mut store)?;
+            .begin(&mut store, None)?;
         let first = applying.launch(&mut store, &supervisor, &mut native)?;
         let base = first.snapshot;
         let saved = first.binding.clone();

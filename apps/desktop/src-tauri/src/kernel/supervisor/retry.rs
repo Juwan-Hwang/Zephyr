@@ -643,16 +643,19 @@ impl FallbackCheck<'_> {
 }
 
 impl Standby {
-    pub(super) fn confirm(&self) -> std::io::Result<()> {
-        let files = match &self.delivery {
-            StandbyDelivery::Native(plan) => &plan.files,
+    pub(super) fn confirm(&self, retiring: Option<super::OwnedPid>) -> std::io::Result<()> {
+        let (files, sockets) = match &self.delivery {
+            StandbyDelivery::Native(plan) => (&plan.files, &plan.sockets),
             #[cfg(target_os = "linux")]
             StandbyDelivery::Managed(plan, access) => {
                 (access.authorize)(&plan.binding)?;
                 plan.checked.checked.verify_cache_policy()?;
-                &plan.files
+                (&plan.files, &plan.sockets)
             }
         };
+        // During A -> B -> C, A may require ports neither B nor C uses.
+        // Only the process actually leaving the foreground may own a conflict.
+        check_listeners(sockets, retiring)?;
         files.iter().try_for_each(AdmissionFiles::confirm)
     }
 

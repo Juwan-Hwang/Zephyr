@@ -241,12 +241,20 @@ impl<B, D> Ready<B, D> {
         self.pending.cancel(store)
     }
 
-    fn apply(self, store: &mut Store) -> io::Result<Applying<B, D>> {
+    fn apply(
+        self,
+        store: &mut Store,
+        retiring: Option<super::OwnedPid>,
+    ) -> io::Result<Applying<B, D>> {
         if let Err(error) = self
             .files
             .iter()
             .try_for_each(AdmissionFiles::confirm)
-            .and_then(|()| self.standby.iter().try_for_each(Standby::confirm))
+            .and_then(|()| {
+                self.standby
+                    .iter()
+                    .try_for_each(|old| old.confirm(retiring))
+            })
         {
             self.cancel(store)?;
             return Err(error);
@@ -278,8 +286,12 @@ impl Reservation<NativeBinding, CheckedConfig> {
 }
 
 impl Ready<NativeBinding, CheckedConfig> {
-    pub fn begin(self, store: &mut Store) -> io::Result<NativeApplying> {
-        self.apply(store)
+    pub fn begin(
+        self,
+        store: &mut Store,
+        retiring: Option<super::OwnedPid>,
+    ) -> io::Result<NativeApplying> {
+        self.apply(store, retiring)
     }
 }
 

@@ -92,7 +92,7 @@ impl super::Ready<Binding, providers::Candidate> {
             self.cancel(store)?;
             return Err(issue);
         }
-        self.apply(store)
+        self.apply(store, retiring)
     }
 }
 
