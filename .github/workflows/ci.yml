@@ -65,6 +65,7 @@ jobs:
           grep -E '^test_pinned_same_source .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_udp_policy .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_shadowsocks_udp_policy .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_tunneled_udp_policy .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_ingress_and_intervals .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_service_records .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_enhanced_mode_case .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"

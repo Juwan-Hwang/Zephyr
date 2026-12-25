@@ -164,6 +164,57 @@ class Datagrams(unittest.TestCase):
                         for server, sizes in expected.items():
                             self.assertEqual(server.events, sizes, route)
 
+    def test_pinned_tunneled_udp_policy(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp)
+            target = kernels(root)
+            fixture = root / 'tunneled'
+            fixture.mkdir()
+            mixed, control = ports(2)
+            proxies, cases = [], []
+            rules = [HEALTH_RULE]
+            uuid = '00000000-0000-4000-8000-000000000001'
+            for option in (None, False, True):
+                for kind, fields in [('vmess', dict(uuid=uuid, cipher='auto', alterId=0)),
+                                     ('vless', dict(uuid=uuid)),
+                                     ('trojan', dict(password='fixture', sni='sample.invalid'))]:
+                    proxy = stack.enter_context(serve(socketserver.ThreadingTCPServer((IP, 0), FirstByte)))
+                    direct = stack.enter_context(serve(socketserver.UDPServer((IP, 0), PacketSize)))
+                    name = kind + str(option)
+                    node = dict(name=name, type=kind, server=IP, port=proxy.server_address[1], **fields)
+                    if option is not None:
+                        node['udp'] = option
+                    proxies.append(node)
+                    rules.append(f'DST-PORT,{direct.server_address[1]},{name}')
+                    cases.append((name, direct, proxy, option))
+            source = {'mixed-port': mixed, 'external-controller': f'{IP}:{control}', 'secret': SECRET,
+                      'proxies': proxies, 'rules': [*rules, 'MATCH,REJECT']}
+            (fixture / 'config.yaml').write_text(json.dumps(source))
+            for directory, command in render_pair([fixture], target, control):
+                with self.subTest(kernel=command[0].name), run(directory, command, control, mixed):
+                    for _, direct, proxy, _ in cases:
+                        direct.events.clear()
+                        proxy.events.clear()
+                    contacted = set()
+                    for name, direct, proxy, enabled in cases:
+                        port = direct.server_address[1]
+                        header = bytes([0, 0, 0, 1]) + socket.inet_aton(IP) + struct.pack('!H', port)
+                        self.assertIsNone(datagram(mixed, header + b'sample'))
+                        if enabled:
+                            contacted.add(name)
+                        # A closed test peer can cause retries. Check the set of
+                        # actual recipients without storing any handshake data.
+                        self.assertEqual({n for n, _, p, _ in cases if p.events}, contacted, name)
+                        self.assertFalse(any(d.events for _, d, _, _ in cases), name)
+
+
+class FirstByte(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(3)
+        with contextlib.suppress(OSError):
+            if self.request.recv(1):
+                self.server.events.append(True)
+
 
 class PacketSize(socketserver.BaseRequestHandler):
     def handle(self):

@@ -41,18 +41,21 @@ impl<'a> Networks<'a> {
                 }
                 Some("http") => Support::Tcp,
                 Some("direct" | "block") => Support::Both,
-                Some("shadowsocks") => match node.get("network") {
-                    Some(network) if network == "tcp" => Support::Tcp,
-                    None => Support::Both,
-                    _ => Support::Unknown,
-                },
-                Some("socks") => match node.get("network") {
-                    Some(network) if network == "tcp" => Support::Tcp,
-                    None if node.get("version").and_then(Value::as_str) == Some("5") => {
-                        Support::Both
+                Some(protocol)
+                    if super::super::paths::OPT_IN_DATAGRAMS
+                        .iter()
+                        .any(|&(_, kind)| protocol == kind) =>
+                {
+                    match node.get("network") {
+                        Some(network) if network == "tcp" => Support::Tcp,
+                        None if protocol != "socks"
+                            || node.get("version").and_then(Value::as_str) == Some("5") =>
+                        {
+                            Support::Both
+                        }
+                        _ => Support::Unknown,
                     }
-                    _ => Support::Unknown,
-                },
+                }
                 _ => Support::Unknown,
             };
             ready.push((tag, support));

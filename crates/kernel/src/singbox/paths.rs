@@ -191,14 +191,19 @@ fn equivalent_direct(source: &Yaml, node: &Yaml, actual: &Json, targets: &Index<
 
 // Source protocols whose default differs from the target. Keep the target
 // type with the name so no patch can turn another protocol into this one.
-const fn opt_in_datagrams(kind: &str) -> Option<&'static str> {
-    if kind.eq_ignore_ascii_case("socks5") {
-        Some("socks")
-    } else if kind.eq_ignore_ascii_case("ss") || kind.eq_ignore_ascii_case("shadowsocks") {
-        Some("shadowsocks")
-    } else {
-        None
-    }
+pub(super) const OPT_IN_DATAGRAMS: &[(&str, &str)] = &[
+    ("socks5", "socks"),
+    ("ss", "shadowsocks"),
+    ("shadowsocks", "shadowsocks"),
+    ("vmess", "vmess"),
+    ("vless", "vless"),
+    ("trojan", "trojan"),
+];
+
+fn opt_in_datagrams(kind: &str) -> Option<&'static str> {
+    OPT_IN_DATAGRAMS
+        .iter()
+        .find_map(|&(source, target)| kind.eq_ignore_ascii_case(source).then_some(target))
 }
 
 // Apply the source UDP default after variant replay. A target patch can
@@ -216,7 +221,7 @@ pub(super) fn bind_datagram_network(source: &Yaml, output: &mut Json) {
         else {
             continue;
         };
-        if form.get("udp").is_none() {
+        if form.get("udp").is_none_or(|v| v.as_bool() == Some(false)) {
             if let (Some(name), Some(protocol)) = (
                 node.get("name").and_then(Yaml::as_str),
                 form.get("type")
@@ -936,6 +941,63 @@ mod tests {
                     rules.audit_paths(&[]).err(),
                     Some(PathIssue::Proxy(0, ImpactCode::ProtectionLost))
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tunneled_datagrams_require_explicit_permission_after_variant_replay() -> Result<(), PathIssue>
+    {
+        for protocol in [
+            "vmess, uuid: 00000000-0000-4000-8000-000000000001, alterId: 0, cipher: auto",
+            "vless, uuid: 00000000-0000-4000-8000-000000000001",
+            "trojan, password: fixture, sni: sample.invalid",
+        ] {
+            for (udp, enabled) in [
+                ("", false),
+                (", udp: false", false),
+                (", udp: true", true),
+                (", udp: true, x-variants: {sing-box: {udp: false}}", false),
+                (", udp: false, x-variants: {sing-box: {udp: true}}", true),
+            ] {
+                let text = SOURCE
+                    .replace("[A, DIRECT]", "[A]")
+                    .replace(", udp: true, dialer-proxy: B", udp)
+                    .replacen("type: socks5", &format!("type: {protocol}"), 1);
+                for target in ["A", "G"] {
+                    let terminal = bound(&text.replace("MATCH,G", &format!("MATCH,{target}")))?;
+                    terminal.audit_paths(&[])?;
+                    assert_eq!(
+                        terminal.audit_fallback().is_ok(),
+                        enabled,
+                        "{protocol} {udp}"
+                    );
+                    let mut rules = bound(&text.replace(
+                        "'MATCH,G'",
+                        &format!("'DST-PORT,1234,{target}', 'MATCH,REJECT'"),
+                    ))?;
+                    rules.audit_paths(&[])?;
+                    rules.audit_routes().map_err(|_error| PathIssue::Graph)?;
+                    let output = &mut rules.managed.0.output;
+                    assert_eq!(
+                        output.pointer("/route/rules/3/network"),
+                        (!enabled).then(|| json!(["tcp"])).as_ref()
+                    );
+                    let node = output
+                        .pointer_mut("/outbounds/2")
+                        .and_then(Json::as_object_mut)
+                        .ok_or(PathIssue::Graph)?;
+                    if enabled {
+                        node.insert("network".to_owned(), json!("tcp"));
+                    } else {
+                        assert_eq!(node.remove("network"), Some(json!("tcp")));
+                    }
+                    assert_eq!(
+                        rules.audit_paths(&[]).err(),
+                        Some(PathIssue::Proxy(0, ImpactCode::ProtectionLost))
+                    );
+                }
             }
         }
         Ok(())
