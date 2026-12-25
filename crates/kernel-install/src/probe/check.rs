@@ -189,6 +189,23 @@ enum CheckPolicy {
 }
 
 impl CheckedConfig {
+    /// Match the original external self-check, including the control secret
+    /// and every attachment. Only valid for initial launch, never after HUP.
+    #[cfg(feature = "singbox")]
+    #[must_use]
+    pub fn checked_managed(&self, config: &zephyr_kernel::managed::AuditedConfig) -> bool {
+        matches!(self.policy, CheckPolicy::Managed)
+            && config.build() == self.probed.evidence.features()
+            && self.candidate.config.digest == <[u8; 32]>::from(Sha256::digest(config.bytes()))
+            && self.candidate.dependencies.len() == config.files().len()
+            && self.candidate.dependencies.iter().all(|(name, file)| {
+                config
+                    .files()
+                    .get(name)
+                    .is_some_and(|bytes| file.digest == <[u8; 32]>::from(Sha256::digest(bytes)))
+            })
+    }
+
     #[must_use]
     pub const fn identity(&self) -> &BuildIdentity {
         self.probed.build.identity()
@@ -472,6 +489,12 @@ mod tests {
         let config = prepare(&features)?;
         let image = verified.build.executable().canonicalize()?;
         let checked = verified.check_managed(&config, &|| true)?;
+        assert!(checked.checked_managed(&config));
+        assert!(!checked.checked_managed(&prepare(&other)?));
+        let rotated = config
+            .rotate_controller("1234567890abcdef1234567890abcdef")
+            .map_err(|_issue| "rotate")?;
+        assert!(!checked.checked_managed(&rotated));
         let command = checked.run_command()?;
         assert_eq!(command.get_program(), image);
         assert_eq!(command.get_current_dir(), Some(checked.working_directory()));

@@ -1,6 +1,7 @@
 //! Desktop entry point for offline preparation. No bytes leave the adapter
 //! until dependencies, policy and the build-specific checks are complete.
 use crate::{singbox::render::translate, BuildFeatures, KernelKind};
+use std::sync::Arc;
 
 pub use crate::singbox::{
     paths::{Selection, SelectionOrigin},
@@ -47,8 +48,8 @@ pub fn prepare(
 /// generations stay alive until the host has proved acceptance or recovery.
 /// This pair cannot be used as a checked launch receipt.
 pub struct PendingSignal {
-    previous: std::sync::Arc<AuditedConfig>,
-    next: AuditedConfig,
+    previous: Arc<AuditedConfig>,
+    next: Arc<AuditedConfig>,
 }
 
 impl PendingSignal {
@@ -57,7 +58,7 @@ impl PendingSignal {
     /// until a complete second dependency set can be pinned in the live home.
     #[must_use]
     pub fn prepare(
-        previous: std::sync::Arc<AuditedConfig>,
+        previous: Arc<AuditedConfig>,
         candidate: &AuditedConfig,
         fresh_secret: &str,
     ) -> Option<Self> {
@@ -71,7 +72,7 @@ impl PendingSignal {
         {
             return None;
         }
-        let next = candidate.rotate_controller(fresh_secret).ok()?;
+        let next = Arc::new(candidate.rotate_controller(fresh_secret).ok()?);
         Some(Self { previous, next })
     }
 
@@ -81,7 +82,7 @@ impl PendingSignal {
     }
 
     #[must_use]
-    pub const fn next(&self) -> &AuditedConfig {
+    pub const fn next(&self) -> &Arc<AuditedConfig> {
         &self.next
     }
 }
