@@ -14,8 +14,7 @@ use zephyr_kernel::{
     dist::InstallPlan,
     extension::pinned_plan,
     manifest::Manifest,
-    singbox::BuildFeatures,
-    KernelKind, KernelVersion,
+    BuildFeatures, KernelKind, KernelVersion,
 };
 use zephyr_kernel_install::{
     transfer::{Failure, Progress, Transfers, Worker},

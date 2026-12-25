@@ -8,7 +8,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use zephyr_kernel::{singbox::BuildFeatures, BuildIdentity};
+use zephyr_kernel::{BuildFeatures, BuildIdentity};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTPUT: usize = 16 * 1024;
@@ -154,18 +154,24 @@ fn probe(
     active: &dyn Fn() -> bool,
 ) -> io::Result<BuildFeatures> {
     check_active(active)?;
+    let spec = identity.kind.extension_probe().ok_or_else(invalid)?;
     let absolute = executable.canonicalize()?;
     let work = crate::private_workspace(home, ".probe-")?;
-    let output = run(&absolute, work.path(), &["version"], PROBE_TIMEOUT, active)?;
+    let output = run(
+        &absolute,
+        work.path(),
+        spec.version_args,
+        PROBE_TIMEOUT,
+        active,
+    )?;
     check_active(active)?;
     let version = std::str::from_utf8(&output.stdout).map_err(|_encoding| invalid())?;
-    let features =
-        BuildFeatures::parse(version, identity, std::env::consts::ARCH).ok_or_else(invalid)?;
-    fs::write(work.path().join("minimal.json"), b"{}")?;
+    let features = (spec.parse)(version, identity, std::env::consts::ARCH).ok_or_else(invalid)?;
+    fs::write(work.path().join(spec.filename), spec.minimal)?;
     run(
         &absolute,
         work.path(),
-        &["check", "-c", "minimal.json"],
+        spec.check_args,
         PROBE_TIMEOUT,
         active,
     )?;
@@ -540,7 +546,7 @@ mod tests {
             .features
             .advertised
             .as_ref()
-            .is_some_and(|tags| tags.contains(&zephyr_kernel::singbox::Feature::ClashApi)));
+            .is_some_and(|tags| tags.contains(&zephyr_kernel::Feature::ClashApi)));
         Ok(())
     }
 }
