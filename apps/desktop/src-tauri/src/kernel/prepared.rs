@@ -436,12 +436,13 @@ pub(crate) async fn preflight_native_kernel(
     install::developer_access().map_err(|_error| Issue::Unavailable)?;
     let store = app.state::<Previews>();
     let plan_id = Uuid::new_v4();
-    let (operation, draft) = store
-        .plans
-        .approve_work(NATIVE, id.as_u128(), plan_id.as_u128())?;
+    let (operation, approved) =
+        store
+            .plans
+            .approve_work(NATIVE, id.as_u128(), plan_id.as_u128())?;
     let active = operation.observer();
     let handle = app.clone();
-    let (draft, checked) = worker(move || check(&handle, draft, &active)).await?;
+    let (draft, checked) = worker(move || check(&handle, approved, &active)).await?;
     draft.base.require(Base::read(&app)?)?;
     let summary = Ready::new(plan_id, checked.identity(), None);
     let deadline = operation.publish(PreparedChange {

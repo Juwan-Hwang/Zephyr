@@ -2511,10 +2511,12 @@ async fn apply_runtime_dns_inner(
                         || core.last_port() != Some(port)
                         || core.last_secret() != secret
                         || core.started_at() != instance;
+                    let starting = crate::prism::pipeline::core_start_in_progress();
+                    drop(core);
                     if retired {
                         return Err(DNS_UPDATE_RETIRED.to_owned());
                     }
-                    if crate::prism::pipeline::core_start_in_progress() {
+                    if starting {
                         return Err(
                             "DNS update outcome is unconfirmed; core changed during confirmation"
                                 .to_owned(),

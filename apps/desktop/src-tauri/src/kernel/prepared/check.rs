@@ -3,7 +3,7 @@
 use super::{install, managed, providers, AppHandle, Base, CoreData, CoreState, Issue, Ready};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use tauri::Manager as _;
 use zephyr_kernel::{
     managed::{AuditIssue, PathIssue, PrepareIssue, ProviderRef, RuleIssue, TranslationIssue},
@@ -219,8 +219,8 @@ impl Snapshot {
                 selections: Vec::new(),
             }),
             home,
-            files: Default::default(),
-            private_urls: Default::default(),
+            files: BTreeSet::new(),
+            private_urls: BTreeSet::new(),
             build: None,
         })
     }
