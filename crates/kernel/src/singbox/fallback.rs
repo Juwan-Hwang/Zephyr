@@ -75,7 +75,7 @@ impl BoundRules {
 // The controller discovers available modes from the rules and its default.
 // When starting outside Rule, explicitly identify the remaining policy as
 // Rule-only. Unexpected modes cannot fall through to a permissive MATCH.
-fn rule_guard() -> Value {
+pub(super) fn rule_guard() -> Value {
     json!({"clash_mode":"rule","invert":true,"action":"reject"})
 }
 
@@ -115,7 +115,8 @@ pub(super) fn mode_section(output: &Value) -> Result<std::ops::Range<usize>, Imp
         || start.checked_sub(1).and_then(|i| rules.get(i))
             != Some(&json!({"protocol":"dns", "action":"hijack-dns"}))
         || direct != &json!({"clash_mode":"direct", "outbound":"DIRECT"})
-        || global != &json!({"clash_mode":"global", "outbound":"GLOBAL"})
+        || (global != &json!({"clash_mode":"global", "outbound":"GLOBAL"})
+            && (at == start || global != &rule_guard()))
     {
         return Err(lost);
     }
@@ -123,6 +124,8 @@ pub(super) fn mode_section(output: &Value) -> Result<std::ops::Range<usize>, Imp
         .pointer("/experimental/clash_api/default_mode")
         .and_then(Value::as_str)
     {
+        Some("rule" | "direct") if global == &rule_guard() => end + 1,
+        Some("global") if global == &rule_guard() => return Err(lost),
         Some("rule") => end + 1,
         Some("global" | "direct") if modes.next() == Some((end + 1, &rule_guard())) => end + 2,
         _ => return Err(lost),
@@ -131,4 +134,65 @@ pub(super) fn mode_section(output: &Value) -> Result<std::ops::Range<usize>, Imp
         return Err(lost);
     }
     Ok(start..boundary)
+}
+
+/// Frozen with the audited bytes. A successful PATCH alone is never proof
+/// that the controller accepted the mode or advertises the required set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModePolicy {
+    initial: &'static str,
+    global: bool,
+}
+
+impl ModePolicy {
+    pub(super) fn read(output: &Value) -> Result<Self, ImpactCode> {
+        let initial = match output
+            .pointer("/experimental/clash_api/default_mode")
+            .and_then(Value::as_str)
+        {
+            Some("rule") => "rule",
+            Some("direct") => "direct",
+            Some("global") => "global",
+            _ => return Err(ImpactCode::ProtectionLost),
+        };
+        let global = output
+            .pointer("/route/rules")
+            .and_then(Value::as_array)
+            .ok_or(ImpactCode::ProtectionLost)?
+            .iter()
+            .any(|v| v.get("clash_mode").and_then(Value::as_str) == Some("global"));
+        Ok(Self { initial, global })
+    }
+
+    #[must_use]
+    pub const fn initial(self) -> &'static str {
+        self.initial
+    }
+
+    #[must_use]
+    pub fn allows(self, mode: &str) -> bool {
+        matches!(mode, "rule" | "direct") || (mode == "global" && self.global)
+    }
+
+    pub fn patch(self, mode: &str) -> Result<crate::ClashRequest, ImpactCode> {
+        if !self.allows(mode) {
+            return Err(ImpactCode::ProtectionLost);
+        }
+        Ok(crate::ClashRequest::patch_mode(mode))
+    }
+
+    #[must_use]
+    pub fn confirmed(self, mode: &str, configs: &Value) -> bool {
+        self.allows(mode)
+            && configs.get("mode").and_then(Value::as_str) == Some(mode)
+            && configs
+                .get("mode-list")
+                .and_then(Value::as_array)
+                .is_some_and(|list| {
+                    list.len() == 2 + usize::from(self.global)
+                        && ["rule", "direct", "global"].iter().all(|name| {
+                            self.allows(name) == list.iter().any(|v| v.as_str() == Some(name))
+                        })
+                })
+    }
 }

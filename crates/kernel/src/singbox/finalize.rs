@@ -27,6 +27,7 @@ pub enum AuditIssue {
 /// attached files travel with the bytes, which still require target self-check.
 pub struct AuditedConfig {
     build: BuildFeatures,
+    modes: super::fallback::ModePolicy,
     profile_id: String,
     bytes: Vec<u8>,
     files: BTreeMap<String, Arc<[u8]>>,
@@ -38,6 +39,11 @@ pub struct AuditedConfig {
 }
 
 impl AuditedConfig {
+    #[must_use]
+    pub const fn modes(&self) -> super::fallback::ModePolicy {
+        self.modes
+    }
+
     #[must_use]
     pub const fn build(&self) -> &BuildFeatures {
         &self.build
@@ -144,6 +150,8 @@ impl BoundRules {
             serde_json::to_vec(&translation.output).map_err(|_error| AuditIssue::Translation)?;
         Ok(AuditedConfig {
             build: translation.build,
+            modes: super::fallback::ModePolicy::read(&translation.output)
+                .map_err(AuditIssue::Dns)?,
             profile_id: self.managed.1,
             bytes,
             files: self.files,

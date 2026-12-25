@@ -501,12 +501,25 @@ pub(super) fn scope_resolvers(source: &Yaml, output: &mut Json) -> Result<(), Im
     }
     if split_policy(source) {
         let terminal = output.pointer("/route/final").and_then(Json::as_str) == Some("DIRECT");
-        let start = super::fallback::mode_section(output)?.start;
+        let modes = super::fallback::mode_section(output)?;
+        let unsafe_global = direct_paths(output)?.contains("GLOBAL")
+            && output
+                .pointer("/experimental/clash_api/default_mode")
+                .and_then(Json::as_str)
+                != Some("global");
         let rules = output
             .pointer_mut("/route/rules")
             .and_then(Json::as_array_mut)
             .ok_or(LOST)?;
-        rules.insert(start, json!({"clash_mode":"direct","action":"resolve"}));
+        // Do not advertise an unsafe mode even to a client that bypasses
+        // the host's policy check. Preserve the selector for Rule traffic.
+        if unsafe_global {
+            rules.splice(modes.start + 1..modes.end, [super::fallback::rule_guard()]);
+        }
+        rules.insert(
+            modes.start,
+            json!({"clash_mode":"direct","action":"resolve"}),
+        );
         let resolve = json!({"action":"resolve"});
         if terminal && !rules.contains(&resolve) {
             rules.push(resolve);
@@ -515,18 +528,7 @@ pub(super) fn scope_resolvers(source: &Yaml, output: &mut Json) -> Result<(), Im
     Ok(())
 }
 
-// Until a mixed selector can be tied to an authenticated live choice,
-// resolving it eagerly could disclose a proxied destination. Require an
-// earlier unconditional resolution or refuse this mode/path.
-fn check_split_routes(output: &Json) -> Result<(), ImpactCode> {
-    let rules = output
-        .pointer("/route/rules")
-        .and_then(Json::as_array)
-        .ok_or(LOST)?;
-    let start = super::fallback::mode_section(output)?.start;
-    if rules.get(start) != Some(&json!({"clash_mode":"direct","action":"resolve"})) {
-        return Err(LOST);
-    }
+fn direct_paths(output: &Json) -> Result<BTreeSet<&str>, ImpactCode> {
     let mut parents = BTreeMap::<&str, Vec<&str>>::new();
     let mut direct = Vec::new();
     for node in output
@@ -556,21 +558,35 @@ fn check_split_routes(output: &Json) -> Result<(), ImpactCode> {
             direct.extend(parents.remove(tag).unwrap_or_default());
         }
     }
-    let mode = output
-        .pointer("/experimental/clash_api/default_mode")
-        .and_then(Json::as_str)
+    Ok(reachable)
+}
+
+// Until a mixed selector can be tied to an authenticated live choice,
+// resolving it eagerly could disclose a proxied destination. Require an
+// earlier unconditional resolution or refuse this mode/path.
+fn check_split_routes(output: &Json) -> Result<(), ImpactCode> {
+    let rules = output
+        .pointer("/route/rules")
+        .and_then(Json::as_array)
         .ok_or(LOST)?;
+    let start = super::fallback::mode_section(output)?.start;
+    if rules.get(start) != Some(&json!({"clash_mode":"direct","action":"resolve"})) {
+        return Err(LOST);
+    }
+    let reachable = direct_paths(output)?;
+    let modes = super::fallback::ModePolicy::read(output)?;
+    if modes.allows("global") == reachable.contains("GLOBAL") {
+        return Err(LOST);
+    }
+    // Rule must be safe even if the controller starts in Direct. Direct
+    // already has a mandatory resolution before its dispatch. Global can
+    // only be advertised when no selection can reach a direct outbound.
     let resolve = json!({"action":"resolve"});
-    let direct_mode = json!({"clash_mode":"direct","action":"resolve"});
     for rule in rules {
-        if rule
-            .get("clash_mode")
-            .and_then(Json::as_str)
-            .is_some_and(|m| m != mode)
-        {
+        if rule.get("clash_mode").is_some() {
             continue;
         }
-        if rule == &resolve || rule == &direct_mode {
+        if rule == &resolve {
             return Ok(());
         }
         if rule
@@ -596,6 +612,17 @@ impl BoundRules {
         let source = &self.managed.0.source;
         let output = &self.managed.0.output;
         let actual = output.get("dns").ok_or(LOST)?;
+        if !split_policy(source) {
+            let start = super::fallback::mode_section(output)?.start;
+            let first = output
+                .pointer("/route/rules")
+                .and_then(Json::as_array)
+                .and_then(|v| v.get(start))
+                .ok_or(LOST)?;
+            if first.get("action").is_some() {
+                return Err(LOST);
+            }
+        }
         let resolver = output
             .pointer("/route/default_domain_resolver")
             .and_then(Json::as_str)

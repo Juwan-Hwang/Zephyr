@@ -1041,6 +1041,36 @@ mod tests {
     }
 
     #[test]
+    fn split_resolver_restricts_all_modes_and_requires_readback() -> Result<(), PathIssue> {
+        let source = SOURCE.replace("MATCH,G", "MATCH,DIRECT") + "dns:\n  enable: true\n  nameserver: ['127.0.0.1:1153']\n  proxy-server-nameserver: ['127.0.0.1:1253']\n  nameserver-policy: {'+.policy.invalid': '127.0.0.1:1353'}\n";
+        for initial in ["rule", "direct"] {
+            let text = format!("{source}mode: {initial}\n");
+            let checked = bound(&text)?
+                .finish(&[])
+                .map_err(|_issue| PathIssue::Graph)?;
+            let modes = checked.modes();
+            assert_eq!(modes.initial(), initial);
+            assert!(modes.patch("global").is_err());
+            assert!(modes.patch("direct").is_ok());
+            let reply = json!({"mode":"rule","mode-list":["direct","rule"]});
+            assert!(modes.confirmed("rule", &reply));
+            assert!(!modes.confirmed("direct", &reply));
+            assert!(!modes.confirmed(
+                "rule",
+                &json!({"mode":"rule","mode-list":["direct","global","rule"]})
+            ));
+            assert!(bound(&text.replace("MATCH,DIRECT", "MATCH,G"))?
+                .finish(&[])
+                .is_err());
+        }
+        let ordinary = bound(SOURCE)?
+            .finish(&[])
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert!(ordinary.modes().patch("global").is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn dns_server_detour_bootstrap_policy_and_fake_ip_are_not_interchangeable(
     ) -> Result<(), PathIssue> {
         let source = format!("{SOURCE}dns:\n  enable: true\n  ipv6: false\n  default-nameserver: ['[::1]:1053']\n  nameserver: ['https://resolver.test:8443/q#G']\n  proxy-server-nameserver: ['tcp://127.0.0.1:15353']\n  nameserver-policy: {{'+.local': 'tcp://127.0.0.1:15353'}}\n  enhanced-mode: fake-ip\n  fake-ip-filter: ['*.lan', '+.internal']\n");

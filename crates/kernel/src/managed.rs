@@ -8,7 +8,7 @@ pub use crate::singbox::{
     render::{Providers, TranslationIssue},
     rules::{PendingRules, RuleIssue},
     speed::SpeedTest,
-    AuditIssue, AuditedConfig, NativeTrust,
+    AuditIssue, AuditedConfig, ModePolicy, NativeTrust,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

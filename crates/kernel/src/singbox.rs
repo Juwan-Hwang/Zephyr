@@ -7,6 +7,8 @@ mod document;
 #[cfg(feature = "singbox")]
 mod fallback;
 #[cfg(feature = "singbox")]
+pub use fallback::ModePolicy;
+#[cfg(feature = "singbox")]
 mod finalize;
 #[cfg(feature = "singbox")]
 pub use finalize::{AuditIssue, AuditedConfig};
