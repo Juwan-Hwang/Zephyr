@@ -7320,6 +7320,7 @@ dependencies = [
 name = "zephyr-kernel-install"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "flate2",
  "hex",
  "rustix",

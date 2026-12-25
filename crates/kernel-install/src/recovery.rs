@@ -2,6 +2,7 @@
 //! journal. Hold this lease through reconciliation, never while preparing a
 //! candidate. All methods are blocking and belong on the blocking pool.
 mod retry;
+mod snapshot;
 use crate::{
     invalid,
     private::{create_or_open, identity, open_private},
@@ -9,6 +10,7 @@ use crate::{
 };
 pub use retry::{Limit, Retry, RetryRole};
 use sha2::{Digest as _, Sha256};
+pub use snapshot::SealedSnapshot;
 use std::{
     fs::{self, File},
     io::{self, Read as _},
@@ -89,7 +91,16 @@ impl Store {
         expected: &Journal,
         advance: impl FnOnce(&Journal) -> Result<Journal, Error>,
     ) -> io::Result<Journal> {
-        if self.read()? != *expected {
+        self.commit(expected, &[], advance)
+    }
+
+    fn commit(
+        &mut self,
+        expected: &Journal,
+        fresh: &[SealedSnapshot],
+        advance: impl FnOnce(&Journal) -> Result<Journal, Error>,
+    ) -> io::Result<Journal> {
+        if self.uncertain || self.read()? != *expected {
             return Err(io::Error::other(Error::Stale));
         }
         let next = advance(expected).map_err(io::Error::other)?;
@@ -97,6 +108,7 @@ impl Store {
             return Err(invalid());
         }
         let data = serde_json::to_vec(&next).map_err(|_encoding| invalid())?;
+        self.publish_snapshots(expected, &next, fresh)?;
         self.replace(RECORD, &data)?;
         Ok(next)
     }
@@ -180,6 +192,10 @@ mod tests {
         },
     };
 
+    fn material() -> io::Result<SealedSnapshot> {
+        SealedSnapshot::seal(&[8; 32], TARGET.target.id, vec![1])
+    }
+
     #[test]
     fn one_writer_and_no_resurrection_or_uncommitted_replay() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -189,7 +205,7 @@ mod tests {
         let mut owner = Store::acquire(home)?;
         assert!(Store::acquire(home).is_err());
         let initial = owner.read()?;
-        let prepared = owner.update(&initial, |j| j.prepare(TARGET, None))?;
+        let prepared = owner.reserve(&initial, TARGET, None, &[material()?])?;
         let previous = fs::read(owner.root.join(RECORD))?;
         let applying = owner.update(&prepared, |j| j.apply(TARGET, None))?;
         write_new_private_file(&owner.root.join("pending"), &previous)?;
@@ -208,7 +224,7 @@ mod tests {
     fn corrupt_or_misplaced_records_are_never_treated_as_a_fresh_start() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::acquire(dir.path())?;
-        store.update(&Journal::default(), |j| j.prepare(TARGET, None))?;
+        store.reserve(&Journal::default(), TARGET, None, &[material()?])?;
         let path = store.root.join(RECORD);
         let mut bytes = fs::read(&path)?;
         bytes.pop();
