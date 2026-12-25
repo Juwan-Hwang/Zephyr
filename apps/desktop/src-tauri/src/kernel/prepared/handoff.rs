@@ -166,7 +166,7 @@ impl ManagedPlan {
         app: &AppHandle,
         read: impl FnOnce() -> Result<Arc<Request>, Issue>,
         authorize: impl Fn(&Binding) -> io::Result<()>,
-        resolve: impl FnOnce(&Binding) -> io::Result<VerifiedBuild>,
+        resolve: impl Fn(&Binding) -> io::Result<VerifiedBuild>,
         observe: impl FnOnce(StabilityWindow, u64),
     ) -> Result<HandoffResult, HandoffError> {
         if !startup::can_enter(app) {

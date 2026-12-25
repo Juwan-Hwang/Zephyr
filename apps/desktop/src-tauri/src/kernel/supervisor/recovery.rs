@@ -295,7 +295,36 @@ impl<'a> Rollback<'a, '_> {
         host: &mut impl SessionHost,
         crash_loop: bool,
     ) -> Result<NativeRun, Failure> {
+        self.preflight_native(root, key, host)?;
         self.claim(host, crash_loop)?.execute(root, key, host)
+    }
+
+    fn preflight_native(
+        &self,
+        root: &Path,
+        key: &[u8; 32],
+        host: &mut impl SessionHost,
+    ) -> Result<(), Failure> {
+        let snapshot = self
+            .expected
+            .active()
+            .and_then(|transition| transition.fallback)
+            .ok_or(Failure::Stale)?;
+        let image = NativeImage::open(self.store, key, snapshot.id)
+            .map_err(|_io| Failure::RecoveryFailed)?;
+        let binding: NativeBinding =
+            serde_json::from_slice(image.context()).map_err(|_error| Failure::RecoveryFailed)?;
+        host.authorize(&binding)
+            .map_err(|_io| Failure::RecoveryFailed)?;
+        if host.stopping() {
+            return Err(Failure::Stopped);
+        }
+        let build = VerifiedBuild::open(root, KernelKind::SingBox)
+            .map_err(|_io| Failure::RecoveryFailed)?;
+        image
+            .recheck(build, &|| !host.stopping())
+            .map_err(|_io| Failure::RecoveryFailed)?;
+        Ok(())
     }
 
     /// For a live observation this only checks the exact generation and
