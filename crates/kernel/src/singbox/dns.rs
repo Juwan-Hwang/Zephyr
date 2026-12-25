@@ -403,12 +403,9 @@ fn policies<'a>(servers: &mut Servers<'a>, dns: &'a Yaml) -> Result<Vec<Json>, I
         let range = dns
             .get("fake-ip-range")
             .map_or(Ok("198.18.0.1/16"), |v| v.as_str().ok_or(LOST))?;
-        let mut fake = json!({"type":"fakeip","tag":"dns-fakeip","inet4_range":range});
-        if let Some(v6) = dns.get("fake-ip-range6") {
-            fake.as_object_mut()
-                .ok_or(LOST)?
-                .insert("inet6_range".to_owned(), json!(v6.as_str().ok_or(LOST)?));
-        }
+        // The synthetic branch still accepts both query types. Without an
+        // IPv6 pool, sing-box returns an empty AAAA without a real lookup.
+        let fake = json!({"type":"fakeip","tag":"dns-fakeip","inet4_range":range});
         servers.expected.push(fake);
     }
     Ok(rules)

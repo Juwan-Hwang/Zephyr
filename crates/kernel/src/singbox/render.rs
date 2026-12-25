@@ -241,6 +241,9 @@ pub fn translate(
             // The converter maps this to a global strategy, which would also
             // restrict application and proxy lookups. Scope it in apply_host.
             dns.ipv6 = None;
+            // The pinned Mihomo does not enable AAAA synthesis just because
+            // fake-ip-range6 is present. Preserve real AAAA on filter hits.
+            dns.fake_ip_range6 = None;
             for (pattern, _) in &mut dns.nameserver_policy {
                 *pattern = super::dns::policy_members(pattern)
                     .map_err(|_lost| TranslationIssue::InvalidSource)?

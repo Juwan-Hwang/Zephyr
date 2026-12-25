@@ -1371,6 +1371,49 @@ mod tests {
     }
 
     #[test]
+    fn configured_v6_pool_does_not_enable_synthetic_aaaa_or_disable_real_exceptions(
+    ) -> Result<(), PathIssue> {
+        let base = SOURCE
+            .replace("MATCH,G", "MATCH,DIRECT")
+            .replace("b.invalid", "127.0.0.1");
+        for pool in [
+            "",
+            "  fake-ip-range6: '2001:db8::1/64'",
+            "  fake-ip-range6: 'fd00::1/64'",
+        ] {
+            let text = format!("{base}ipv6: true\ndns:\n  enable: true\n  ipv6: true\n  enhanced-mode: fake-ip\n  nameserver: ['127.0.0.1:1153']\n  fake-ip-filter: ['real.invalid']\n{pool}\n");
+            let mut candidate = bound(&text)?;
+            assert_eq!(candidate.audit_dns(), Ok(()));
+            let output = &mut candidate.managed.0.output;
+            assert_eq!(
+                output.pointer("/dns/rules/0/rules/0/query_type"),
+                Some(&json!(["A", "AAAA"]))
+            );
+            assert_eq!(
+                output.pointer("/dns/rules/0/rules/1/domain"),
+                Some(&json!(["real.invalid"]))
+            );
+            assert_eq!(
+                output.pointer("/dns/rules/0/rules/1/invert"),
+                Some(&json!(true))
+            );
+            let fake = output
+                .pointer_mut("/dns/servers")
+                .and_then(Json::as_array_mut)
+                .and_then(|list| {
+                    list.iter_mut()
+                        .find(|v| v.get("type") == Some(&json!("fakeip")))
+                })
+                .and_then(Json::as_object_mut)
+                .ok_or(PathIssue::Graph)?;
+            assert!(!fake.contains_key("inet6_range"));
+            fake.insert("inet6_range".to_owned(), json!("fd00::1/64"));
+            assert_eq!(candidate.audit_dns(), Err(ImpactCode::ProtectionLost));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn incoming_aaaa_requires_both_dns_and_global_ipv6_on_either_listener_family(
     ) -> Result<(), PathIssue> {
         for address in ["127.0.0.1:1053", "[::1]:1053"] {
