@@ -208,6 +208,40 @@ impl ForegroundRun for ManagedRun {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl ForegroundRun for crate::kernel::supervisor::bundled::Restored {
+    type Binding = crate::kernel::supervisor::bundled::Binding;
+    type Access = ();
+
+    fn accepts(_: &Mode) -> bool {
+        // Displacing an extension requires an explicit journal snapshot.
+        false
+    }
+
+    fn identity(&self) -> (ProcessOwner, Snapshot, &Self::Binding) {
+        (self.owner, self.snapshot, &self.binding)
+    }
+
+    fn current(&self) -> bool {
+        self.current()
+    }
+
+    fn into_state(self, (): ()) -> CoreData {
+        CoreData {
+            instance_revision: self.owner.run.instance,
+            process: Some(self.child),
+            started_at: Some(self.started_at),
+            last_port: Some(self.binding.port),
+            last_secret: self.binding.secret,
+            last_custom_args: Some(Vec::new()),
+            last_config_path: self.applied.text.profile.as_ref().map(|p| p.name.clone()),
+            runtime_facts: self.facts,
+            applied: Some(self.applied),
+            ..CoreData::new()
+        }
+    }
+}
+
 impl CoreData {
     #[must_use]
     pub const fn extension_session(&self) -> Option<&ExtensionSession> {
@@ -487,8 +521,8 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
             return Err(changed());
         }
         let published = state.publish_extension(self.revision, live, access);
-        if published.is_ok() {
-            state.extension.as_mut().ok_or_else(changed)?.fallback = fallback;
+        if let (Ok(()), Some(extension)) = (&published, &mut state.extension) {
+            extension.fallback = fallback;
         }
         drop(state);
         published.map_err(|_retire| changed())?;

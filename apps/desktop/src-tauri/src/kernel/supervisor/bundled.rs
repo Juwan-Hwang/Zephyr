@@ -9,7 +9,7 @@ use crate::{
     core_manager::CoreData,
     kernel::{
         control::ready,
-        state::{AcceptedText, ProfileSource},
+        state::{AcceptedText, AppliedConfig, EffectiveDns, ProfileSource},
     },
 };
 use sha2::{Digest as _, Sha256};
@@ -330,14 +330,14 @@ fn topology(choices: &Choices) -> io::Result<[u8; 32]> {
 
 /// Private intent from the sealed image. Never expose this object to the
 /// webview or treat archived settings as fresh runtime observations.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub snapshot: Snapshot,
     pub host: [u8; 32],
     dependencies: BTreeMap<String, [u8; 32]>,
-    port: u16,
-    secret: String,
+    pub(crate) port: u16,
+    pub(crate) secret: String,
     proxy: ProxyEndpoint,
     mode: Mode,
     overlay: bool,
@@ -412,6 +412,7 @@ impl Fallback {
     ) -> io::Result<Standby> {
         let files = self.verify_reserved(store, key)?;
         let standby = Standby {
+            dns: effective_dns(&self.text, self.binding.overlay)?,
             delivery: self.check.bind(active)?,
             files,
             text: self.text,
@@ -423,7 +424,16 @@ impl Fallback {
     }
 }
 
+fn effective_dns(text: &AcceptedText, overlay: bool) -> io::Result<EffectiveDns> {
+    let yaml = serde_yaml::from_str(text.delivered()).map_err(|_parse| stale())?;
+    Ok(EffectiveDns {
+        ranges: zephyr_core::config::FakeIpRanges::confirmed(&yaml),
+        overlay,
+    })
+}
+
 pub struct Standby {
+    dns: EffectiveDns,
     delivery: BundledDelivery,
     files: AdmissionFiles,
     text: Arc<AcceptedText>,
@@ -491,6 +501,7 @@ impl RecoveryIntent<'_> {
             );
         }
         let standby = Standby {
+            dns: effective_dns(&text, binding.overlay)?,
             delivery: check.bind(active)?,
             files,
             text: Arc::new(text),
@@ -511,8 +522,18 @@ pub struct Restored {
     pub started_at: std::time::Instant,
     pub snapshot: Snapshot,
     pub binding: Binding,
-    pub text: Arc<AcceptedText>,
+    pub(crate) applied: AppliedConfig,
     pub facts: RuntimeFacts,
+    network: u64,
+}
+
+impl Restored {
+    pub(crate) fn current(&self) -> bool {
+        self.network == network::revision()
+            && self.applied.run == self.owner.run
+            && self.applied.text.profile.is_some()
+            && self.child.primary_peer(self.owner.run).current()
+    }
 }
 
 impl Standby {
@@ -645,7 +666,13 @@ impl Standby {
             started_at,
             snapshot,
             binding: self.binding,
-            text: self.text,
+            applied: AppliedConfig {
+                run: owner.run,
+                text: self.text,
+                report: self.delivery.report().clone(),
+                dns: self.dns,
+            },
+            network: self.network,
             facts,
         })
     }
@@ -687,31 +714,6 @@ mod tests {
     use super::*;
     use std::{fs, net::TcpListener, path::PathBuf, process::Stdio, time::Duration};
     use zephyr_kernel::Platform;
-
-    #[derive(Default)]
-    struct Host {
-        retired: bool,
-        committed: bool,
-    }
-
-    impl SessionHost<Binding, Restored> for Host {
-        fn stopping(&self) -> bool {
-            false
-        }
-        fn retire(&mut self, _: &zephyr_kernel::recovery::Transition) -> io::Result<()> {
-            self.retired = true;
-            Ok(())
-        }
-        fn authorize(&self, binding: &Binding) -> io::Result<()> {
-            (binding.host == [1; 32]).then_some(()).ok_or_else(stale)
-        }
-        fn commit(&mut self, live: &Restored) -> io::Result<()> {
-            assert!(self.retired);
-            assert_eq!(live.facts.mode, Fact::Kernel(Mode::Global));
-            self.committed = true;
-            Ok(())
-        }
-    }
 
     async fn select(verified: &Verified, member: &str, until: Instant) -> io::Result<()> {
         let capture = &verified.capture;
@@ -992,11 +994,19 @@ mod tests {
                 owner,
                 supervisor: &supervisor,
             };
-            let mut host = Host::default();
+            let slot = std::sync::Mutex::new(CoreData::new());
+            let allowed =
+                |binding: &Binding| (binding.host == [1; 32]).then_some(()).ok_or_else(stale);
+            let mut host = crate::core_manager::core::session::SessionOwner::<Restored>::capture(
+                &slot,
+                0,
+                &|| false,
+                &allowed,
+            )?;
             let live = rollback
                 .bundled(standby, &mut host, false)
                 .map_err(|_failure| stale())?;
-            assert!(host.retired && host.committed);
+            assert_eq!(live.facts.mode, Fact::Kernel(Mode::Global));
             assert!(reopened.require_retired().is_err());
             assert_eq!(
                 reopened
@@ -1005,15 +1015,22 @@ mod tests {
                     .and_then(zephyr_kernel::recovery::Transition::current),
                 Some(live.snapshot)
             );
-            Ok::<_, io::Error>(live)
+            host.publish_with(live, ())?;
+            let mut published = slot.into_inner().map_err(|_lock| stale())?;
+            assert!(published.extension_session().is_none());
+            assert_eq!(published.run_ref(), Some(owner.run));
+            assert!(Capture::read(&published).is_some());
+            assert_eq!(published.last_config_path(), Some("sample"));
+            assert_eq!(published.last_proxy_endpoint(), Some(proxy));
+            Ok::<_, io::Error>((published.take_process().ok_or_else(stale)?, owner))
         })
         .await
         .map_err(io::Error::other)??;
-        assert_eq!(restored.facts.mode, Fact::Kernel(Mode::Global));
+        let (restored_child, restored_owner) = restored;
         assert_eq!(fs::read_to_string(&launch.paths().rendered)?, config);
         // The snapshot intentionally restores Global. Prove the rule set
         // still governs traffic after returning to Rule on that same child.
-        let peer = restored.child.primary_peer(restored.owner.run);
+        let peer = restored_child.primary_peer(restored_owner.run);
         ready::write_primary(
             &peer,
             port,
@@ -1025,6 +1042,6 @@ mod tests {
         .await
         .ok_or_else(stale)?;
         exercise_local_rule(proxy).await?;
-        restored.child.terminate()
+        restored_child.terminate()
     }
 }

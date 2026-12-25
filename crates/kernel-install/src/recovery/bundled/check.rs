@@ -21,6 +21,7 @@ use zephyr_kernel::{Kernel, LaunchMode};
 pub struct BundledCheck {
     launch: Arc<BundledLaunch>,
     delivered: Box<[u8]>,
+    report: zephyr_kernel::RenderReport,
     files: Vec<ProviderFile>,
     copies: BTreeMap<String, Vec<u8>>,
 }
@@ -119,7 +120,7 @@ impl BundledCheck {
         {
             return Err(invalid());
         }
-        source.verify_projection()?;
+        let report = source.verify_projection()?;
         let required =
             zephyr_kernel::mihomo::rollback_files(source.delivered).ok_or_else(invalid)?;
         if !required.iter().eq(dependencies.keys()) {
@@ -153,6 +154,7 @@ impl BundledCheck {
             files,
             copies,
             delivered: source.delivered.into(),
+            report,
         };
         receipt.confirm()?;
         Ok(receipt)
@@ -239,6 +241,11 @@ impl BundledCheck {
 }
 
 impl BundledDelivery {
+    #[must_use]
+    pub const fn report(&self) -> &zephyr_kernel::RenderReport {
+        &self.check.report
+    }
+
     pub fn confirm(&self) -> io::Result<()> {
         self.check.confirm()?;
         let paths = self.check.launch.paths();

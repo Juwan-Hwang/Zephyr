@@ -32,7 +32,7 @@ pub struct BundledSource<'a> {
 }
 
 impl BundledSource<'_> {
-    pub(super) fn verify_projection(&self) -> io::Result<()> {
+    pub(super) fn verify_projection(&self) -> io::Result<zephyr_kernel::RenderReport> {
         let rendered = Kernel::default().render(&RenderInput {
             canonical: Canonical::Text(self.effective),
             platform: Platform::current(),
@@ -45,7 +45,7 @@ impl BundledSource<'_> {
         if expected != self.delivered {
             return Err(invalid());
         }
-        Ok(())
+        Ok(rendered.report().clone())
     }
 
     #[cfg(any(target_os = "linux", test))]
