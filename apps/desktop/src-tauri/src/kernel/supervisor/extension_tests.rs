@@ -1974,3 +1974,213 @@ async fn official_observing_managed_exit_restores_native() -> TestResult {
     .await??;
     Ok(())
 }
+
+// Prime two installation-wide debits while there is no foreground process.
+// The first cold launch will consume the third, forcing the next real exit
+// through the single stable fallback without a test-only budget override.
+fn seed_cold_limit(
+    root: &Path,
+    key: &[u8; 32],
+    source: &str,
+    checked: &crate::kernel::providers::Candidate,
+) -> std::io::Result<()> {
+    use sha2::{Digest as _, Sha256};
+    use zephyr_kernel::recovery::{Change, Journal, Observation, Run, Snapshot};
+    use zephyr_kernel_install::recovery::{RetryRole, Store};
+    let mut store = Store::acquire(root)?;
+    let mut session = ProcessOwner::primary(1)
+        .run
+        .durable()
+        .map_err(std::io::Error::other)?
+        .session;
+    session[0] ^= 1;
+    let run = |instance| Run {
+        session,
+        instance,
+        apply: 0,
+    };
+    let old = Snapshot {
+        id: [92; 16],
+        run: run(5),
+    };
+    let change = Change {
+        operation: 7,
+        target: Snapshot {
+            id: [93; 16],
+            run: run(7),
+        },
+    };
+    let seal = |snapshot: Snapshot| {
+        let binding = checked.binding(
+            Sha256::digest(source.as_bytes()).into(),
+            None,
+            snapshot.run.instance,
+        );
+        checked.seal(source.as_bytes(), &binding, key, snapshot.id)
+    };
+    let images = [seal(old)?, seal(change.target)?];
+    for instance in [1, 3] {
+        let ticket = store
+            .retry(KernelKind::SingBox, RetryRole::Primary, run(instance))?
+            .unwrap();
+        std::thread::sleep(
+            ticket
+                .due()
+                .saturating_duration_since(std::time::Instant::now()),
+        );
+        store.charge(ticket)?;
+    }
+    let pending = store.reserve(&Journal::default(), change, Some(old), &images)?;
+    let applying = store.update(&pending, |j| j.apply(change, Some(old)))?;
+    let observing = store.update(&applying, |j| j.verified(change))?;
+    let now = std::time::Instant::now();
+    let mut samples = Observation::new(change, now);
+    samples
+        .sample(change, now + Duration::from_secs(10), true)
+        .map_err(std::io::Error::other)?;
+    store.update(&observing, |j| j.promote(&samples))?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
+async fn official_cold_retry_reauthorizes_previous_snapshot_at_limit() -> TestResult {
+    use super::retry::{Restart, RetryRequest};
+    use crate::core_manager::{core::session::ManagedAccess, CoreData};
+    use zephyr_kernel::recovery::Stage;
+    use zephyr_kernel_install::{recovery::Store, VerifiedBuild};
+    let HandoffFixture {
+        root: dir,
+        source,
+        mixed,
+        protected,
+        control,
+        candidates: [checked],
+    } = handoff_fixture().await?;
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let key = [27; 32];
+        let root = dir.path();
+        seed_cold_limit(root, &key, &source, &checked)?;
+        drop(checked);
+        let (supervisor, mut exits) = Supervisor::channel();
+        let slot = std::sync::Mutex::new(CoreData::new());
+        let authorize = |revision| {
+            let path = root.to_owned();
+            ManagedAccess {
+                authorize: Arc::new(move |saved| {
+                    assert_eq!(saved.intent_revision, revision);
+                    Ok(())
+                }),
+                resolve: Arc::new(move |saved| {
+                    assert_eq!(saved.intent_revision, revision);
+                    drop(Store::acquire(&path)?);
+                    VerifiedBuild::reopen(&path, &saved.build, None)
+                }),
+            }
+        };
+        let (store, stable) = Store::startup(root)?.unwrap();
+        let request = RetryRequest::startup(&store, stable).unwrap();
+        let fallback = request.cold_fallback();
+        drop(store);
+        std::thread::sleep(
+            request
+                .due()
+                .unwrap()
+                .saturating_duration_since(std::time::Instant::now()),
+        );
+        let Restart::Managed(plan, access) = request
+            .prepare_cold(
+                Store::acquire(root)?,
+                root,
+                &key,
+                |saved| {
+                    assert_eq!(saved.intent_revision, 7);
+                    Ok(authorize(7))
+                },
+                &|| true,
+            )
+            .unwrap()
+        else {
+            panic!("expected managed restart")
+        };
+        let mut writer = Store::acquire(root)?;
+        let mut host = ManagedSlot::capture(&slot, 0, &|| false, access.authorize.as_ref())?;
+        let live = plan
+            .admit(&mut writer, &supervisor, &mut host)
+            .unwrap()
+            .launch_managed(&mut host)
+            .unwrap();
+        let owner = live.owner;
+        assert_eq!(live.snapshot.id, [93; 16]);
+        let current = Arc::clone(&live.audited);
+        host.publish_retry(live, access.clone(), fallback)?;
+        let sources = slot.lock().unwrap().extension_session().unwrap().sources();
+        let exit = crash_primary(&slot, &mut exits, owner)?;
+        let scheduled = RetryRequest::schedule(&writer, &exit).unwrap();
+        assert!(scheduled.due().is_none());
+        let denied = scheduled.prepare_current(
+            writer,
+            root,
+            &key,
+            &sources,
+            |saved| {
+                assert_eq!(saved.intent_revision, 5);
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            },
+            &|| true,
+        );
+        assert!(matches!(denied, Err(super::recovery::Failure::Frozen)));
+
+        let reader = Store::acquire(root)?;
+        assert_eq!(reader.read()?.active().unwrap().stage, Stage::Stable);
+        let request = RetryRequest::schedule(&reader, &exit).unwrap();
+        let Restart::Managed(plan, prior) = request
+            .prepare_current(
+                reader,
+                root,
+                &key,
+                &sources,
+                |saved| {
+                    assert_eq!(saved.intent_revision, 5);
+                    Ok(authorize(5))
+                },
+                &|| true,
+            )
+            .unwrap()
+        else {
+            panic!("expected managed fallback")
+        };
+        let mut writer = Store::acquire(root)?;
+        let mut host = ManagedSlot::capture(
+            &slot,
+            owner.run.instance,
+            &|| false,
+            prior.authorize.as_ref(),
+        )?;
+        let restored = plan
+            .admit(&mut writer, &supervisor, &mut host)
+            .unwrap()
+            .launch_managed(&mut host)
+            .unwrap();
+        assert_eq!(restored.snapshot.id, [92; 16]);
+        assert_eq!(restored.binding.intent_revision, 5);
+        assert_rotation(&current, &restored.audited);
+        let run = restored.snapshot.run;
+        host.publish_retry(restored, prior.clone(), None)?;
+        assert_eq!(writer.read()?.active().unwrap().stage, Stage::Restored(run));
+        assert!(RetryRequest::schedule(&writer, &exit).is_err());
+        let runtime = tokio::runtime::Handle::current();
+        runtime.block_on(check_destination(mixed, &control, true))?;
+        runtime.block_on(check_destination(mixed, &protected, false))?;
+        let stop = slot
+            .lock()
+            .unwrap()
+            .extension_session()
+            .unwrap()
+            .stop_request();
+        stop.execute(&mut writer, &slot)?;
+        writer.require_retired()
+    })
+    .await??;
+    Ok(())
+}
