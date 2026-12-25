@@ -245,11 +245,10 @@ impl Plan {
         writer: &mut Store,
     ) -> Result<(), Failure> {
         let app = admission.app;
-        let lifecycle = admission.lifecycle;
         let stopping = || user_stopped_since(admission.stop_epoch);
         match self {
-            Plan::Restart(prepared) => admission.launch(prepared, writer)?,
-            Plan::Restore(expected, owner, protocol) => {
+            Self::Restart(prepared) => admission.launch(prepared, writer)?,
+            Self::Restore(expected, owner, protocol) => {
                 let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
                 let rollback = Rollback {
                     store: writer,
@@ -263,7 +262,8 @@ impl Plan {
                         let allowed = |binding: &NativeBinding| authorize(app, binding);
                         let mut host = NativeOwner::capture(&slot.0, 0, &stopping, &allowed)
                             .map_err(|_owner| Failure::Stale)?;
-                        let claimed = lifecycle
+                        let claimed = admission
+                            .lifecycle
                             .with_config(|| Ok(rollback.claim(&mut host, false)))
                             .map_err(|_lock| Failure::Frozen)??;
                         let live = claimed.execute(admission.home, admission.key, &mut host)?;
@@ -286,7 +286,8 @@ impl Plan {
                         let mut host =
                             SessionOwner::<ManagedRun>::capture(&slot.0, 0, &stopping, &allowed)
                                 .map_err(|_owner| Failure::Stale)?;
-                        let claimed = lifecycle
+                        let claimed = admission
+                            .lifecycle
                             .with_config(|| Ok(rollback.claim(&mut host, false)))
                             .map_err(|_lock| Failure::Frozen)??;
                         let live = claimed.execute_managed(
