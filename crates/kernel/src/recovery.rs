@@ -131,6 +131,8 @@ impl Transition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reservation {
+    #[serde(default)]
+    after_stop: bool,
     change: Change,
     base: Option<Snapshot>,
 }
@@ -162,7 +164,7 @@ impl<'de> Deserialize<'de> for Journal {
             active,
         } = Record::deserialize(decoder)?;
         if active.is_some_and(|t| !t.valid())
-            || prepared.is_some_and(|p| !valid_reservation(active, p))
+            || prepared.is_some_and(|p| (p.after_stop && !stopped) || !valid_reservation(active, p))
         {
             return Err(serde::de::Error::custom(Error::Invalid));
         }
@@ -177,6 +179,9 @@ impl<'de> Deserialize<'de> for Journal {
 
 fn valid_reservation(active: Option<Transition>, pending: Reservation) -> bool {
     let target = pending.change.target;
+    if pending.after_stop {
+        return pending.base.is_none() && active.is_none_or(|t| !t.conflicts(target));
+    }
     if pending
         .base
         .is_some_and(|b| b.run == target.run || b.id == target.id)
@@ -273,13 +278,41 @@ impl Journal {
         if self.active.is_some_and(|t| t.current().is_none()) {
             return Err(Error::Frozen);
         }
-        let pending = Reservation { change, base };
+        let pending = Reservation {
+            after_stop: false,
+            change,
+            base,
+        };
         if !valid_reservation(self.active, pending) {
             return Err(Error::Stale);
         }
         let mut next = self.next()?;
         next.prepared = Some(pending);
         Ok(next)
+    }
+
+    /// Reserve an explicit launch only after the host verified an empty slot.
+    /// A crash or cancellation before admission must leave the stop in force.
+    pub fn prepare_after_stop(&self, change: Change) -> Result<Self, Error> {
+        if !self.stopped || self.prepared.is_some() {
+            return Err(Error::Frozen);
+        }
+        let pending = Reservation {
+            after_stop: true,
+            change,
+            base: None,
+        };
+        if !valid_reservation(self.active, pending) {
+            return Err(Error::Stale);
+        }
+        let mut next = self.next()?;
+        next.prepared = Some(pending);
+        Ok(next)
+    }
+
+    #[must_use]
+    pub fn pending_start(&self) -> Option<Change> {
+        self.prepared.filter(|p| p.after_stop).map(|p| p.change)
     }
 
     pub fn cancel(&self, change: Change) -> Result<Self, Error> {
@@ -292,11 +325,20 @@ impl Journal {
     }
 
     pub fn apply(&self, change: Change, base: Option<Snapshot>) -> Result<Self, Error> {
-        if self.stopped || self.prepared != Some(Reservation { change, base }) {
+        if self.prepared
+            != Some(Reservation {
+                after_stop: self.stopped,
+                change,
+                base,
+            })
+        {
             return Err(Error::Stale);
         }
         let mut next = self.cancel(change)?;
-        let fallback = if let Some(active) = self.active {
+        let fallback = if self.stopped {
+            next.stopped = false;
+            None
+        } else if let Some(active) = self.active {
             if base != active.current() {
                 return Err(Error::Stale);
             }
@@ -426,6 +468,9 @@ impl Journal {
     pub fn stop(&self) -> Result<Self, Error> {
         let mut next = self.next()?;
         next.stopped = true;
+        if next.pending_start().is_some() {
+            next.prepared = None;
+        }
         Ok(next)
     }
 

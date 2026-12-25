@@ -181,6 +181,7 @@ fn every_referenced_generation_and_snapshot_is_reserved_even_after_restart() -> 
         assert_eq!(observed.prepare(alias, base), Err(Error::Stale));
         let mut forged = observed.clone();
         forged.prepared = Some(Reservation {
+            after_stop: false,
             change: alias,
             base,
         });
@@ -289,5 +290,27 @@ fn interrupted_restore_rebinds_once_per_session_and_cannot_rearm_rollback() -> T
         Err(Error::Stale)
     );
     rebound.prepare(change(5), Some(verified))?;
+    Ok(())
+}
+
+#[test]
+fn stopped_reservation_never_reactivates_before_admission() -> Test {
+    let old = change(1);
+    let new = change(2);
+    let stopped = Journal::default()
+        .prepare(old, None)?
+        .apply(old, None)?
+        .verified(old)?
+        .stop()?;
+    let pending = stopped.prepare_after_stop(new)?;
+    restart(&pending, Resume::Stopped)?;
+    assert_eq!(pending.active(), stopped.active());
+    assert_eq!(pending.pending_start(), Some(new));
+    assert_eq!(pending.cancel(new)?.resume(), Resume::Stopped);
+    assert_eq!(pending.stop()?.apply(new, None), Err(Error::Stale));
+    let live = pending.apply(new, None)?;
+    restart(&live, Resume::RollBack)?;
+    assert_eq!(live.active().ok_or(Error::Stale)?.fallback, None);
+    assert_eq!(live.snapshot_ids().len(), 1);
     Ok(())
 }
