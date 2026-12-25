@@ -41,6 +41,18 @@ pub struct Request {
     pub build: Option<BuildReceipt>,
 }
 
+impl Request {
+    pub(super) fn require(&self, current: &Self) -> Result<(), Issue> {
+        if self.intent == Intent::Check {
+            return Err(Issue::CheckOnly);
+        }
+        if self != current {
+            return Err(Issue::Stale);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     State(Issue),
@@ -206,5 +218,62 @@ impl Operation {
             .map_err(Issue::from)?;
         store.expire(NATIVE, self.plan.as_u128(), deadline);
         Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> Request {
+        Request {
+            intent: Intent::Activate,
+            sequence: 17,
+            profile: "private-profile".to_owned(),
+            source_revision: [5; 32],
+            selection_revision: 4,
+            input: Arc::new(providers::Input {
+                source: "private-source".into(),
+                controller_port: 19090,
+                launch: providers::Launch::default(),
+                secret: "private-secret".to_owned(),
+                approved_native_revision: None,
+                speed: None,
+                selections: Vec::new(),
+            }),
+            home: PathBuf::from("private-home"),
+            files: BTreeSet::from(["private-file".to_owned()]),
+            private_urls: BTreeSet::from(["private-url".to_owned()]),
+            build: None,
+        }
+    }
+
+    #[test]
+    fn admission_requires_the_exact_executable_intent() {
+        let original = request();
+        assert_eq!(original.require(&request()), Ok(()));
+        let mut check = request();
+        check.intent = Intent::Check;
+        assert_eq!(check.require(&check), Err(Issue::CheckOnly));
+        let changes: [fn(&mut Request); 9] = [
+            |r| r.intent = Intent::Restart,
+            |r| r.sequence += 1,
+            |r| r.profile.push('2'),
+            |r| r.source_revision = [6; 32],
+            |r| r.selection_revision += 1,
+            |r| r.home.push("other"),
+            |r| r.files.clear(),
+            |r| r.private_urls.clear(),
+            |r| {
+                if let Some(input) = Arc::get_mut(&mut r.input) {
+                    input.secret.push('2');
+                }
+            },
+        ];
+        for change in changes {
+            let mut current = request();
+            change(&mut current);
+            assert_eq!(original.require(&current), Err(Issue::Stale));
+        }
     }
 }

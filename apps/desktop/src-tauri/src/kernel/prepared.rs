@@ -14,7 +14,7 @@ use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
 use uuid::Uuid;
 use zephyr_kernel::{KernelKind, NativeEffects, NativeIssue};
 use zephyr_kernel_install::{
-    plans::{PlanError, Plans, Work, PLAN_TTL},
+    plans::{Claim, PlanError, Plans, Work, PLAN_TTL},
     AttachmentError, CheckedConfig, NativeAttachment, NativeSource, VerifiedBuild,
 };
 
@@ -35,6 +35,7 @@ pub enum Issue {
     Build,
     Probe,
     Check,
+    CheckOnly,
     Expired,
     Unconfirmed,
 }
@@ -165,32 +166,89 @@ impl Ready {
     }
 }
 
-impl PreparedChange {
-    /// Consume the opaque ID exactly once. The lifecycle owner still needs
-    /// to revalidate the immutable inputs, generation and files at admission.
-    pub fn take(app: &AppHandle, id: Uuid) -> Result<Self, Issue> {
-        let change = app.state::<Previews>().plans.take(NATIVE, id.as_u128())?;
-        change.base.require(Base::read(app)?)?;
-        Ok(change)
-    }
+/// The candidate stays private and cancellable during authorization and disk
+/// checks. Only the final lifecycle owner can consume it for delivery.
+pub struct Admission {
+    claim: Claim<PreparedChange, NativeDraft>,
+    accepted_stale: bool,
+}
 
+impl PreparedChange {
     pub fn cancel(app: &AppHandle, id: Uuid) -> Result<bool, Issue> {
         Ok(app.state::<Previews>().plans.cancel(NATIVE, id.as_u128())?)
     }
 
-    pub fn revalidate(
-        &self,
-        app: &AppHandle,
-        current: Option<&managed::Request>,
-    ) -> Result<&Delivery, Issue> {
-        self.base.require(Base::read(app)?)?;
+    fn require(&self, base: Base, current: Option<&managed::Request>) -> Result<(), Issue> {
+        self.base.require(base)?;
         match (&self.delivery, current) {
-            (Delivery::Native { .. }, None) => Ok(&self.delivery),
-            (Delivery::Managed { request, .. }, Some(intent)) if request.as_ref() == intent => {
-                Ok(&self.delivery)
-            }
+            (Delivery::Native { .. }, None) => Ok(()),
+            (Delivery::Managed { request, .. }, Some(intent)) => request.require(intent),
             _ => Err(Issue::Stale),
         }
+    }
+
+    /// Blocking file checks stay outside lifecycle locks. No downloads or
+    /// new grants are allowed. The plan ID binds stale consent to this review.
+    pub fn verify(
+        app: &AppHandle,
+        id: Uuid,
+        current: Option<&managed::Request>,
+        accepted_stale: bool,
+    ) -> Result<Admission, managed::Error> {
+        let claim = app
+            .state::<Previews>()
+            .plans
+            .claim(NATIVE, id.as_u128())
+            .map_err(Issue::from)?;
+        let change = claim.candidate();
+        change.require(Base::read(app)?, current)?;
+        let receipt = match &change.delivery {
+            Delivery::Native { checked, .. } => Some(checked.as_ref()),
+            Delivery::Managed { request, decision } => {
+                decision.verify_files(&request.home, &request.files)?;
+                match decision {
+                    providers::Decision::CheckPassed(candidate) => {
+                        Some(candidate.checked(accepted_stale)?)
+                    }
+                    providers::Decision::Retain(_) => None,
+                }
+            }
+        };
+        if let Some(checked) = receipt {
+            checked.verify().map_err(|_e| Issue::Check)?;
+        }
+        Ok(Admission {
+            claim,
+            accepted_stale,
+        })
+    }
+}
+
+impl Admission {
+    /// Call under lifecycle ownership with a fresh snapshot and observation.
+    /// Neither the verification worker nor a stale preview can publish a run.
+    pub fn admit(
+        self,
+        app: &AppHandle,
+        current: Option<&managed::Request>,
+        observed: Option<&providers::Running>,
+    ) -> Result<Delivery, managed::Error> {
+        let change = self.claim.candidate();
+        change.require(Base::read(app)?, current)?;
+        if let Delivery::Managed { decision, .. } = &change.delivery {
+            match decision {
+                providers::Decision::CheckPassed(candidate) => {
+                    candidate.checked(self.accepted_stale)?;
+                }
+                providers::Decision::Retain(keep) => {
+                    let running = observed
+                        .filter(|run| Some(run.run) == change.base.run)
+                        .ok_or(Issue::Stale)?;
+                    keep.revalidate(running)?;
+                }
+            }
+        }
+        Ok(self.claim.admit().map_err(Issue::from)?.delivery)
     }
 }
 
