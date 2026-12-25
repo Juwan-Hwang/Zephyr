@@ -314,6 +314,16 @@ pub(crate) fn safe_redirect_policy(
 /// - Optional DNS pinning (`resolve_pin`)
 /// - `.no_proxy()` by default to prevent system proxy leaks
 pub fn build_http_client(config: HttpClientConfig) -> Result<reqwest::Client, String> {
+    build_client(config, Purpose::Text)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Text,
+    Dependency,
+}
+
+fn build_client(config: HttpClientConfig, purpose: Purpose) -> Result<reqwest::Client, String> {
     // .no_proxy() by default to prevent system proxy leaks (SSRF attack surface reduction).
     // A proxy is only added if explicitly configured via config.proxy_url.
     let mut client_builder = reqwest::Client::builder()
@@ -331,8 +341,9 @@ pub fn build_http_client(config: HttpClientConfig) -> Result<reqwest::Client, St
             allowed_private_host: config.allowed_private_host.clone(),
             fake_ip_ranges: config.fake_ip_ranges.clone(),
         }));
-    } else {
-        // Disable automatic redirects on proxied clients to enforce hop-by-hop destination validation
+    }
+    if config.proxy_url.is_some() || purpose == Purpose::Dependency {
+        // Check every hop before it can access another source or use a proxy.
         client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
     }
 
@@ -688,6 +699,7 @@ pub async fn fetch_url_content(
         direct_conn_timeout_secs,
         direct_body_deadline,
         &fake_ip_ranges,
+        Purpose::Text,
     )
     .await;
 
@@ -784,6 +796,7 @@ pub async fn fetch_url_content(
                 app,
                 overall_deadline,
                 &fake_ip_ranges,
+                Purpose::Text,
             )
             .await
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
@@ -856,14 +869,15 @@ pub async fn fetch_dependency(
                 5,
                 deadline,
                 ranges,
+                Purpose::Dependency,
             )
             .await
             .map_err(DependencyError::from),
             DependencyRoute::Proxy(endpoint) => {
                 verify_proxy_destination(app, &host, port, deadline, ranges).await?;
-                try_proxy_download(url, endpoint, app, deadline, ranges)
+                try_proxy_download(url, endpoint, app, deadline, ranges, Purpose::Dependency)
                     .await
-                    .map_err(|_error| DependencyError::Transport)
+                    .map_err(DependencyError::from)
             }
         }
     };
@@ -899,6 +913,7 @@ async fn try_direct_download(
     conn_timeout_secs: u64,
     body_deadline: tokio::time::Instant,
     fake_ip_ranges: &zephyr_core::config::FakeIpRanges,
+    purpose: Purpose,
 ) -> Result<Vec<u8>, DownloadError> {
     let private_suffix_host = user_entered_private && !trusted_private_literal;
     let resolve_pin = if trusted_private_literal {
@@ -936,7 +951,7 @@ async fn try_direct_download(
         fake_ip_ranges: fake_ip_ranges.clone(),
         ..Default::default()
     };
-    let client = build_http_client(config).map_err(DownloadError::Transport)?;
+    let client = build_client(config, purpose).map_err(DownloadError::Transport)?;
     fetch_body(
         &client,
         url,
@@ -946,6 +961,7 @@ async fn try_direct_download(
         None,
         allowed_private_host.as_deref(),
         fake_ip_ranges,
+        purpose,
     )
     .await
 }
@@ -1009,11 +1025,14 @@ async fn try_proxy_download(
     app: Option<&tauri::AppHandle>,
     deadline: tokio::time::Instant,
     fake_ip_ranges: &zephyr_core::config::FakeIpRanges,
-) -> Result<Vec<u8>, String> {
+    purpose: Purpose,
+) -> Result<Vec<u8>, DownloadError> {
     let proxy_url = proxy_endpoint.proxy_url();
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return Err("skipped due to deadline exhaustion".to_owned());
+        return Err(DownloadError::Transport(
+            "skipped due to deadline exhaustion".to_owned(),
+        ));
     }
     let timeout_secs = remaining.as_secs().max(1);
 
@@ -1025,7 +1044,7 @@ async fn try_proxy_download(
         connect_timeout_secs: timeout_secs,
         ..Default::default()
     };
-    let client = build_http_client(config)?;
+    let client = build_client(config, purpose).map_err(DownloadError::Transport)?;
     fetch_body(
         &client,
         url,
@@ -1035,9 +1054,9 @@ async fn try_proxy_download(
         app,
         None,
         fake_ip_ranges,
+        purpose,
     )
     .await
-    .map_err(|e| e.to_string())
 }
 
 /// Format an error and its source chain into a combined string.
@@ -1146,6 +1165,26 @@ fn classify_send_error(chain: &str) -> DownloadError {
     }
 }
 
+/// A private grant is for one exact URL. Even a relative redirect on that
+/// server would allow the remote document to choose a different resource.
+fn check_dependency_redirect(
+    current: &reqwest::Url,
+    location: &str,
+    private: bool,
+) -> Result<(), DownloadError> {
+    let denied = || DownloadError::Ssrf("Unauthorized dependency redirect".to_owned());
+    let next = current.join(location).map_err(|_err| denied())?;
+    if private
+        || (current.scheme() == "https" && next.scheme() != "https")
+        || !next.username().is_empty()
+        || next.password().is_some()
+        || next.fragment().is_some()
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 /// Fetch body from a response with size limiting.
 ///
 /// `header_deadline` bounds connection setup and response headers (including
@@ -1160,6 +1199,7 @@ async fn fetch_body(
     app: Option<&tauri::AppHandle>,
     allowed_private_host: Option<&str>,
     fake_ip_ranges: &zephyr_core::config::FakeIpRanges,
+    purpose: Purpose,
 ) -> Result<Vec<u8>, DownloadError> {
     let mut current_url = url.to_owned();
     let mut redirect_count = 0;
@@ -1187,6 +1227,9 @@ async fn fetch_body(
                 .map_err(|_err| {
                     DownloadError::Transport("Invalid Location header encoding".to_owned())
                 })?;
+            if purpose == Purpose::Dependency {
+                check_dependency_redirect(resp.url(), loc, allowed_private_host.is_some())?;
+            }
             let next_url = validate_redirect_hop(
                 &current_url,
                 loc,
@@ -1220,6 +1263,18 @@ async fn fetch_body(
         } else {
             Err(DownloadError::Transport(msg))
         };
+    }
+
+    // An unsolicited partial success could silently truncate a rule list.
+    if purpose == Purpose::Dependency
+        && (response.status() != reqwest::StatusCode::OK
+            || response
+                .headers()
+                .contains_key(reqwest::header::CONTENT_RANGE))
+    {
+        return Err(DownloadError::RouteIndependent(
+            "Incomplete dependency".to_owned(),
+        ));
     }
 
     // Check Content-Length before reading body
@@ -1312,6 +1367,62 @@ mod tests {
             tokio::time::timeout_at(deadline, async { tokio::join!(receive, download) }).await?;
         sent?;
         assert_eq!(result, Ok(b"SRS\x00\xff".to_vec()));
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_redirect_checks_precede_follow_up_dns() {
+        let base = reqwest::Url::parse("https://example.org/file?secret=1").unwrap();
+        assert!(check_dependency_redirect(&base, "../next", false).is_ok());
+        assert!(check_dependency_redirect(&base, "../next", true).is_err());
+        for next in [
+            "http://example.org",
+            "//user:pass@example.org/",
+            "/#fragment",
+        ] {
+            assert!(check_dependency_redirect(&base, next, false).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn private_dependency_does_not_follow_or_accept_partial_responses() -> std::io::Result<()>
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for (status, issue) in [
+            ("302 Found\r\nLocation: /another", DependencyError::Policy),
+            ("206 Partial Content", DependencyError::Response),
+            (
+                "200 OK\r\nContent-Range: bytes 0-0/5",
+                DependencyError::Response,
+            ),
+        ] {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/allowed", server.local_addr()?);
+            let ranges = zephyr_core::config::FakeIpRanges::default();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let receive = async {
+                let (mut conn, _) = server.accept().await?;
+                let mut request = [0; 2048];
+                let _count = conn.read(&mut request).await?;
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 1\r\nConnection: close\r\n\r\na");
+                conn.write_all(response.as_bytes()).await
+            };
+            let download = fetch_dependency(
+                None,
+                &url,
+                DependencyRoute::Direct {
+                    approved_private_url: Some(&url),
+                },
+                deadline,
+                &ranges,
+            );
+            let (sent, result) =
+                tokio::time::timeout_at(deadline, async { tokio::join!(receive, download) })
+                    .await?;
+            sent?;
+            assert_eq!(result, Err(issue));
+        }
         Ok(())
     }
 
