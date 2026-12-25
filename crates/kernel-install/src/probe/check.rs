@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
-use zephyr_kernel::{BuildIdentity, NativeConfig};
+use zephyr_kernel::{BuildIdentity, KernelKind, NativeConfig};
 
 pub(crate) const MAX_DEPENDENCIES: usize = 256;
 pub(crate) const MAX_TOTAL: u64 = 128 * 1024 * 1024;
@@ -109,12 +109,27 @@ impl Candidate {
         if approved.len() > MAX_DEPENDENCIES || !config.dependencies().iter().eq(approved.keys()) {
             return Err(invalid());
         }
-        let spec = config.kind().extension_probe().ok_or_else(invalid)?;
+        Self::write(parent, config.kind(), config.bytes(), approved)
+    }
+
+    fn write(
+        parent: &Path,
+        kind: KernelKind,
+        config: &[u8],
+        approved: &BTreeMap<String, &[u8]>,
+    ) -> io::Result<Self> {
+        let spec = kind.extension_probe().ok_or_else(invalid)?;
+        if approved.len() > MAX_DEPENDENCIES || config.is_empty() {
+            return Err(invalid());
+        }
         let directory = Workspace::new(parent)?;
         let mut remaining = MAX_TOTAL;
         let mut dependencies = BTreeMap::new();
         for (name, bytes) in approved {
-            if bytes.is_empty() {
+            if bytes.is_empty()
+                || name.contains(['/', '\\', ':'])
+                || matches!(name.as_str(), "" | "." | "..")
+            {
                 return Err(invalid());
             }
             remaining = remaining
@@ -125,7 +140,7 @@ impl Candidate {
                 BoundFile::create(&directory.path().join(name), bytes)?,
             );
         }
-        let file = BoundFile::create(&directory.path().join(spec.filename), config.bytes())?;
+        let file = BoundFile::create(&directory.path().join(spec.filename), config)?;
         Ok(Self {
             directory,
             config: file,
@@ -161,6 +176,14 @@ impl Candidate {
 pub struct CheckedConfig {
     probed: ProbedBuild,
     candidate: Candidate,
+    policy: CheckPolicy,
+}
+
+#[derive(Clone, Copy)]
+enum CheckPolicy {
+    Native,
+    #[cfg(feature = "singbox")]
+    Managed,
 }
 
 impl CheckedConfig {
@@ -200,7 +223,7 @@ impl CheckedConfig {
     /// Recheck before admission. Neither prior self-check nor a display label
     /// permits changed files, a changed build or a new Linux grant.
     pub fn verify(&self) -> io::Result<()> {
-        self.probed.verify_native_build()?;
+        self.probed.verify_check_build(self.policy)?;
         self.candidate.verify()
     }
 }
@@ -225,14 +248,20 @@ pub fn check_native_privileges() -> io::Result<()> {
 }
 
 impl ProbedBuild {
-    fn verify_native_build(&self) -> io::Result<()> {
+    fn verify_check_build(&self, policy: CheckPolicy) -> io::Result<()> {
         let current = permissions(&self.build.dir, &self.build.plan)?;
         if self.build.identity() != &self.evidence.features.identity
             || current != self.evidence.permissions
         {
             return Err(invalid());
         }
-        current.require_native()
+        match policy {
+            CheckPolicy::Native => current.require_native(),
+            // Existing TUN grants were measured at probe and compared above.
+            // A preview must never acquire new privileges.
+            #[cfg(feature = "singbox")]
+            CheckPolicy::Managed => check_native_privileges(),
+        }
     }
 
     /// The caller must obtain explicit local approval for the inspected bytes
@@ -247,17 +276,55 @@ impl ProbedBuild {
         if config.kind() != self.build.identity().kind {
             return Err(invalid());
         }
-        let spec = config.kind().extension_probe().ok_or_else(invalid)?;
+        self.check_candidate(CheckPolicy::Native, active, |root| {
+            Candidate::native(root, config, approved)
+        })
+    }
+
+    /// Only accept final output from the policy audit and the same probed
+    /// build, including advertised capabilities. Never write to the live home.
+    #[cfg(feature = "singbox")]
+    pub fn check_managed(
+        self,
+        config: &zephyr_kernel::managed::AuditedConfig,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<CheckedConfig> {
+        check_active(active)?;
+        if config.build() != self.evidence.features() {
+            return Err(invalid());
+        }
+        self.check_candidate(CheckPolicy::Managed, active, |root| {
+            let files = config
+                .files()
+                .iter()
+                .map(|(name, bytes)| (name.clone(), bytes.as_ref()))
+                .collect();
+            Candidate::write(root, config.build().identity.kind, config.bytes(), &files)
+        })
+    }
+
+    fn check_candidate(
+        self,
+        policy: CheckPolicy,
+        active: &dyn Fn() -> bool,
+        stage: impl FnOnce(&Path) -> io::Result<Candidate>,
+    ) -> io::Result<CheckedConfig> {
+        let spec = self
+            .build
+            .identity()
+            .kind
+            .extension_probe()
+            .ok_or_else(invalid)?;
         let root = self
             .build
             .dir
             .parent()
             .and_then(Path::parent)
             .ok_or_else(invalid)?;
-        self.verify_native_build()?;
-        let candidate = Candidate::native(root, config, approved)?;
+        self.verify_check_build(policy)?;
+        let candidate = stage(root)?;
         check_active(active)?;
-        self.verify_native_build()?;
+        self.verify_check_build(policy)?;
         candidate.verify()?;
         run(
             &self.build.executable().canonicalize()?,
@@ -270,6 +337,7 @@ impl ProbedBuild {
         let checked = CheckedConfig {
             probed: self,
             candidate,
+            policy,
         };
         checked.verify()?;
         check_active(active)?;
@@ -281,7 +349,7 @@ impl ProbedBuild {
 mod tests {
     use super::*;
     use std::error::Error;
-    use zephyr_kernel::{extension::pinned_plan, KernelKind};
+    use zephyr_kernel::extension::pinned_plan;
 
     #[test]
     fn native_work_requires_positive_evidence_of_ordinary_privilege() {
@@ -322,6 +390,75 @@ mod tests {
         assert!(!dir.exists());
         approved.insert("../other.srs".to_owned(), b"unexpected");
         assert!(Candidate::native(root.path(), &config, &approved).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "singbox")]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official host archive"]
+    fn official_managed_check_binds_build_profile_and_final_dependency(
+    ) -> Result<(), Box<dyn Error>> {
+        use zephyr_kernel::{managed, Feature};
+        let home = tempfile::tempdir()?;
+        let kind = KernelKind::SingBox;
+        let plan = pinned_plan(kind)?;
+        let name = plan
+            .url
+            .path()
+            .rsplit('/')
+            .next()
+            .ok_or("missing filename")?;
+        let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+        let archive = fs::read(Path::new(&releases).join(name))?;
+        let probed = crate::StagedBuild::pinned(home.path(), kind, &archive)?.install()?;
+        let source = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies: []\nrule-providers:\n  remote: {type: http, behavior: domain, format: sing-box-json, url: 'https://lists.invalid/rules'}\nrules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']\n";
+        let host = managed::Host {
+            profile_id: "test",
+            controller_port: 19090,
+            secret: "abcdefghijklmnopqrstuvwxyz012345",
+        };
+        let features = probed.evidence.features().clone();
+        let prepare = |build: &zephyr_kernel::BuildFeatures| {
+            let pending = managed::prepare(
+                source,
+                build,
+                managed::Providers::default(),
+                managed::NativeTrust::Unconfirmed,
+                &host,
+                None,
+                [1; 32],
+            )
+            .map_err(|_issue| "translation")?;
+            let key = pending
+                .requests()
+                .keys()
+                .next()
+                .cloned()
+                .ok_or("missing request")?;
+            let body = br#"{"version":3,"rules":[{"domain":["fixture.invalid"]}]}"#;
+            pending
+                .bind(BTreeMap::from([(key, body.as_slice().into())]))
+                .map_err(|_issue| "binding")?
+                .finish(&[])
+                .map_err(|_issue| "audit")
+        };
+        let mut other = features.clone();
+        other.advertised = Some(vec![Feature::ClashApi]);
+        assert_ne!(features, other);
+        assert!(probed.check_managed(&prepare(&other)?, &|| true).is_err());
+        let verified = crate::VerifiedBuild::open(home.path(), kind)?.probe()?;
+        let config = prepare(&features)?;
+        let checked = verified.check_managed(&config, &|| true)?;
+        checked.verify()?;
+        assert!(fs::read(checked.path())? == config.bytes());
+        assert_eq!(config.files().len(), 1);
+        let (path, body) = config.files().first_key_value().ok_or("missing file")?;
+        let dependency = checked.working_directory().join(path);
+        assert!(fs::read(&dependency)? == body.as_ref());
+        fs::write(&dependency, b"{}")?;
+        assert!(checked.verify().is_err());
+        drop(checked);
+        assert!(!dependency.exists());
         Ok(())
     }
 
