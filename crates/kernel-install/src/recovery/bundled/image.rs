@@ -291,7 +291,7 @@ mod tests {
     fn official_isolated_check() -> io::Result<()> {
         use crate::recovery::BundledCheck;
         use sha2::{Digest as _, Sha256};
-        use std::{collections::BTreeMap, fs, sync::Arc};
+        use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt as _, sync::Arc};
 
         let root = tempfile::tempdir()?;
         let live = tempfile::tempdir()?;
@@ -325,6 +325,31 @@ mod tests {
         assert!(prepare(text, &BTreeMap::from([(relative.to_owned(), [0; 32])])).is_err());
         assert!(prepare(text, &BTreeMap::from([("../other".to_owned(), [0; 32])])).is_err());
         checked.confirm()?;
+        assert!(prepare(text, &pins)?.bind(&|| true).is_err());
+        assert_eq!(fs::read(draft)?, b"unapplied");
+        fs::remove_file(draft)?;
+        let mut delivery = prepare(text, &pins)?.bind(&|| true)?;
+        assert!(delivery.installed().is_err());
+        assert!(delivery.install(&|| false).is_err());
+        assert!(!draft.exists());
+        fs::write(draft, b"newer")?;
+        assert!(delivery.install(&|| true).is_err());
+        assert_eq!(fs::read(draft)?, b"newer");
+        fs::remove_file(draft)?;
+        delivery.install(&|| true)?;
+        assert!(Arc::ptr_eq(delivery.installed()?, &launch));
+        assert_eq!(fs::read(draft)?, text.as_bytes());
+        let mut reused = prepare(text, &pins)?.bind(&|| true)?;
+        reused.install(&|| true)?;
+        delivery.confirm()?;
+        fs::rename(draft, home.join("previous"))?;
+        crate::write_new_private_file(draft, text.as_bytes())?;
+        assert!(reused.installed().is_err());
+        assert!(delivery.confirm().is_err());
+        fs::set_permissions(draft, fs::Permissions::from_mode(0o644))?;
+        assert!(prepare(text, &pins)?.bind(&|| true).is_err());
+        fs::remove_file(draft)?;
+        fs::write(draft, b"unapplied")?;
         fs::rename(home.join(relative), home.join("old"))?;
         fs::write(home.join(relative), content)?;
         assert!(checked.confirm().is_err());

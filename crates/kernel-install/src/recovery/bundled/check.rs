@@ -149,3 +149,99 @@ impl BundledCheck {
         &self.delivered
     }
 }
+
+/// The ordinary run file may contain an unapplied draft. A handoff may reuse
+/// an exact private copy or recreate a missing one, never displace a draft.
+pub struct BundledDelivery {
+    check: BundledCheck,
+    file: Option<ProviderFile>,
+}
+
+impl BundledCheck {
+    fn pin(&self, active: &dyn Fn() -> bool) -> io::Result<ProviderFile> {
+        let paths = self.launch.paths();
+        let file = ProviderFile::verify(
+            &paths.home,
+            super::name(&paths.rendered)?,
+            sha2::Sha256::digest(&self.delivered).into(),
+            active,
+        )?;
+        file.require_private()?;
+        Ok(file)
+    }
+
+    /// Before retirement, bind the current file version or prove absence.
+    /// A different draft blocks the operation while the old process is live.
+    pub fn bind(self, active: &dyn Fn() -> bool) -> io::Result<BundledDelivery> {
+        self.confirm()?;
+        let file = match self.pin(active) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let delivery = BundledDelivery { check: self, file };
+        delivery.confirm()?;
+        Ok(delivery)
+    }
+}
+
+impl BundledDelivery {
+    pub fn confirm(&self) -> io::Result<()> {
+        self.check.confirm()?;
+        let paths = self.check.launch.paths();
+        if let Some(file) = &self.file {
+            file.require_private()?;
+            ProviderFile::confirm_batch(std::slice::from_ref(file), &paths.home)
+        } else {
+            match paths.rendered.symlink_metadata() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                _ => Err(invalid()),
+            }
+        }
+    }
+
+    /// Only after the recovery owner has proved retirement. A concurrent
+    /// creator wins, even if it creates a file with the intended contents.
+    pub fn install(&mut self, active: &dyn Fn() -> bool) -> io::Result<()> {
+        use std::io::Write as _;
+        self.confirm()?;
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if self.file.is_none() {
+            let paths = self.check.launch.paths();
+            let mut temp = tempfile::NamedTempFile::new_in(&paths.home)?;
+            temp.write_all(&self.check.delivered)?;
+            temp.as_file().sync_all()?;
+            let staged = ProviderFile::verify(
+                &paths.home,
+                super::name(temp.path())?,
+                sha2::Sha256::digest(&self.check.delivered).into(),
+                active,
+            )?;
+            self.confirm()?;
+            staged.require_private()?;
+            ProviderFile::confirm_batch(std::slice::from_ref(&staged), &paths.home)?;
+            if !active() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let installed = temp
+                .persist_noclobber(&paths.rendered)
+                .map_err(|e| e.error)?;
+            self.check.launch.home.sync_all()?;
+            let pinned = self.check.pin(active)?;
+            if !pinned.same_file(&installed)? {
+                return Err(invalid());
+            }
+            self.file = Some(pinned);
+        }
+        self.confirm()
+    }
+
+    /// An absent path can pass preflight but cannot authorize a launch.
+    pub fn installed(&self) -> io::Result<&Arc<BundledLaunch>> {
+        self.file.as_ref().ok_or_else(invalid)?;
+        self.confirm()?;
+        Ok(&self.check.launch)
+    }
+}

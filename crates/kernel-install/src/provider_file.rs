@@ -217,6 +217,21 @@ impl Version {
 }
 
 impl ProviderFile {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn same_file(&self, other: &File) -> io::Result<bool> {
+        Ok(self.version == Version::read(other)?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn require_private(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = self.held.metadata()?;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o7777 != 0o600 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     pub fn verify(
         home: &Path,
         relative: &str,
