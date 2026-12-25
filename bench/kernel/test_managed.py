@@ -257,6 +257,38 @@ proxy-groups: [{{name: G, type: select, proxies: [E]}}]
                     self.assertEqual((local.events, web.events), ([], [b'GET']))
                     self.assertEqual(len(dns.events), 1)
 
+    def test_pinned_enhanced_mode_case(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp)
+            target = kernels(root)
+            dns = stack.enter_context(serve(socketserver.UDPServer((IP, 0), Upstream)))
+            dns.answers = {1: socket.inet_aton('127.0.0.2'), 28: V6}
+            mixed, wire, control = ports(3)
+            fixtures = []
+            for mode in ('fake-ip', 'Fake-IP', 'FAKE-IP', 'redir-host'):
+                directory = root / mode
+                directory.mkdir()
+                source = {
+                    'mixed-port': mixed, 'external-controller': f'{IP}:{control}', 'secret': SECRET,
+                    'ipv6': True, 'rules': ['MATCH,DIRECT'],
+                    'dns': {'enable': True, 'ipv6': True, 'listen': f'{IP}:{wire}',
+                            'nameserver': [f'{IP}:{dns.server_address[1]}'], 'enhanced-mode': mode},
+                }
+                (directory / 'config.yaml').write_text(json.dumps(source))
+                fixtures.append(directory)
+            for directory, command in render_pair(fixtures, target, control):
+                with self.subTest(mode=directory.name, kernel=command[0].name), run(directory, command, control, mixed):
+                    dns.events.clear()
+                    kinds = (1, 28, 64, 65)
+                    answers = [lookup(wire, b'test.invalid', kind) for kind in kinds]
+                    if directory.name == 'redir-host':
+                        self.assertEqual(answers, [dns.answers.get(kind) for kind in kinds])
+                        self.assertEqual(dns.events, [(b'\x04test\x07invalid\0', kind, 1) for kind in kinds])
+                    else:
+                        self.assertEqual(dns.events, [])
+                        self.assertTrue(answers[0] and answers[0].startswith(bytes([198, 18])))
+                        self.assertEqual(answers[1:], [None, None, None])
+
     def test_pinned_service_records(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             root = Path(tmp)

@@ -24,6 +24,7 @@ pub enum TranslationIssue {
     UnsupportedBuild,
     MissingFeature(Feature),
     InvalidSource,
+    DnsEnhancedMode,
     Provider,
     ProviderSizeLimit(super::ProviderRef),
     GroupExpansionLimit(usize),
@@ -206,6 +207,20 @@ pub(super) fn document(text: &str) -> Result<Yaml, TranslationIssue> {
         .map_err(|_error| TranslationIssue::InvalidSource)?;
     if !source.is_mapping() {
         return Err(TranslationIssue::InvalidSource);
+    }
+    // The source accepts mixed case. Normalize once on the merged working
+    // document, before provider planning, rendering, DNS and cache policy.
+    if let Some(value) = source
+        .get_mut("dns")
+        .and_then(|dns| dns.get_mut("enhanced-mode"))
+    {
+        let Yaml::String(mode) = value else {
+            return Err(TranslationIssue::DnsEnhancedMode);
+        };
+        mode.make_ascii_lowercase();
+        if !matches!(mode.as_str(), "fake-ip" | "redir-host" | "normal") {
+            return Err(TranslationIssue::DnsEnhancedMode);
+        }
     }
     super::providers::normalize_fields(&mut source)?;
     Ok(source)

@@ -22,6 +22,7 @@ pub(crate) enum Blocked {
     State(Issue),
     UnsupportedTarget,
     Source,
+    DnsEnhancedMode,
     MissingPermission,
     Dependency,
     Translation,
@@ -76,6 +77,7 @@ impl From<managed::Error> for Blocked {
                         TranslationIssue::ProviderSizeLimit(at) => Self::ProviderSizeLimit(at),
                         TranslationIssue::Provider => Self::Dependency,
                         TranslationIssue::InvalidSource => Self::Source,
+                        TranslationIssue::DnsEnhancedMode => Self::DnsEnhancedMode,
                         TranslationIssue::MissingFeature(_)
                         | TranslationIssue::UnsupportedBuild
                         | TranslationIssue::AmbiguousName

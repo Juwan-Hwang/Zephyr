@@ -1844,6 +1844,39 @@ mod tests {
     }
 
     #[test]
+    fn enhanced_mode_is_shared_by_dns_routes_and_database_after_merge() -> Result<(), PathIssue> {
+        use crate::singbox::render::{document, TranslationIssue};
+        let source = |mode: &str| {
+            format!("{SOURCE}ipv6: true\nbase: &base {{enhanced-mode: {mode}}}\ndns: {{<<: *base, enable: true, ipv6: true, listen: '127.0.0.1:1053', nameserver: ['127.0.0.1:1153']}}\n")
+        };
+        let audit = |mode: &str| {
+            bound(&source(mode))?
+                .finish(&[])
+                .map_err(|_error| PathIssue::Graph)
+        };
+        for (mode, expected) in [("fake-ip", true), ("redir-host", false)] {
+            let canonical = audit(mode)?;
+            assert_eq!(canonical.fake_ip_database().is_some(), expected);
+            for spelling in [
+                mode.to_ascii_uppercase(),
+                mode.replace('i', "I").replace('f', "F"),
+            ] {
+                assert!(audit(&spelling)?.bytes() == canonical.bytes());
+                let before_ip = source(&spelling)
+                    .replace("'MATCH,G'", "'IP-CIDR,192.0.2.0/24,REJECT','MATCH,G'");
+                assert_eq!(bound(&before_ip)?.audit_routes().is_err(), expected);
+            }
+        }
+        for malformed in ["[]", "true", "'fake-ip '", "'other'"] {
+            assert_eq!(
+                document(&source(malformed)).err(),
+                Some(TranslationIssue::DnsEnhancedMode)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fake_addresses_precede_real_policies_and_exceptions_keep_their_resolver(
     ) -> Result<(), PathIssue> {
         let text = SOURCE.replace("MATCH,G", "MATCH,DIRECT").replace("b.invalid","127.0.0.1") + "dns:\n  enable: true\n  use-hosts: false\n  ipv6: true\n  enhanced-mode: fake-ip\n  nameserver: ['127.0.0.1:1153']\n  nameserver-policy: {'foo.invalid': '127.0.0.1:1353'}\n";
