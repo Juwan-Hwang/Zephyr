@@ -331,6 +331,48 @@ fn proxy(
     Ok(Some(location))
 }
 
+// The pinned kernel accepts a longer period in check, but refuses to
+// start when the default thirty-minute idle timeout is shorter than it.
+// Preserve the period. Only extend the timeout where strictly necessary.
+fn idle_timeout(seconds: u64) -> Option<String> {
+    (seconds > 1800).then(|| format!("{seconds}s"))
+}
+
+pub(super) fn bind_test_intervals(output: &mut Json) {
+    for item in output
+        .get_mut("outbounds")
+        .and_then(Json::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if item.get("type").and_then(Json::as_str) != Some("urltest") {
+            continue;
+        }
+        let interval = item
+            .get("interval")
+            .and_then(Json::as_str)
+            .and_then(|value| value.strip_suffix('s')?.parse().ok());
+        if let Some(timeout) = interval.and_then(idle_timeout) {
+            if let Some(fields) = item.as_object_mut() {
+                fields
+                    .entry("idle_timeout")
+                    .or_insert(Json::String(timeout));
+            }
+        }
+    }
+}
+
+fn interval_matches(node: &Yaml, actual: &Json) -> bool {
+    let Some(raw) = node.get("interval") else {
+        return actual.get("interval").is_none() && actual.get("idle_timeout").is_none();
+    };
+    let Some(seconds) = raw.as_u64().filter(|v| *v > 0 && u32::try_from(*v).is_ok()) else {
+        return false;
+    };
+    actual.get("interval") == Some(&Json::String(format!("{seconds}s")))
+        && actual.get("idle_timeout") == idle_timeout(seconds).map(Json::String).as_ref()
+}
+
 fn group(source: &Yaml, node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Location, PathIssue> {
     let issue = |code| PathIssue::Group(i, code);
     let name = node
@@ -346,6 +388,7 @@ fn group(source: &Yaml, node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Lo
         _ => return Err(issue(ImpactCode::PathUnknown)),
     };
     if actual.get("type").and_then(Json::as_str) != Some(kind)
+        || (kind == "urltest" && !interval_matches(node, actual))
         || [
             "use",
             "filter",
@@ -2224,6 +2267,47 @@ mod tests {
                 .pointer_mut(path)
                 .ok_or(PathIssue::Graph)? = json!("changed");
             assert_eq!(candidate.audit_fallback(), Err(ImpactCode::ProtectionLost));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_interval_must_fit_the_final_idle_timeout() -> Result<(), PathIssue> {
+        for seconds in [300, 1799, 1800, 1801, 3600] {
+            let text = SOURCE.replace(
+                "type: select",
+                &format!("type: url-test, interval: {seconds}"),
+            );
+            let mut rules = bound(&text)?;
+            rules.audit_paths(&[])?;
+            let group = rules
+                .managed
+                .0
+                .output
+                .get_mut("outbounds")
+                .and_then(Json::as_array_mut)
+                .and_then(|items| {
+                    items
+                        .iter_mut()
+                        .find(|item| item.get("tag") == Some(&json!("G")))
+                })
+                .and_then(Json::as_object_mut)
+                .ok_or(PathIssue::Graph)?;
+            assert_eq!(group.get("interval"), Some(&json!(format!("{seconds}s"))));
+            if seconds > 1800 {
+                assert_eq!(
+                    group.remove("idle_timeout"),
+                    Some(json!(format!("{seconds}s")))
+                );
+            } else {
+                assert!(group
+                    .insert("idle_timeout".to_owned(), json!("1s"))
+                    .is_none());
+            }
+            assert!(matches!(
+                rules.audit_paths(&[]),
+                Err(PathIssue::Group(0, _))
+            ));
         }
         Ok(())
     }
