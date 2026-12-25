@@ -19,12 +19,16 @@ use zephyr_kernel::{
 const MAX_UNPACKED: u64 = 256 * 1024 * 1024;
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "kernel build integrity check failed")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "kernel build integrity check failed",
+    )
 }
 
 /// Private candidate. Dropping it discards every file as a unit.
 pub struct StagedBuild {
     dir: TempDir,
+    home: PathBuf,
     plan: InstallPlan,
     identity: BuildIdentity,
     companions: Vec<CompanionFile>,
@@ -44,12 +48,22 @@ impl StagedBuild {
         {
             return Err(invalid());
         }
-        let staging = root.join(plan.kind.id()).join(".staging");
-        fs::create_dir_all(&staging)?;
-        let dir = tempfile::Builder::new().prefix("build-").tempdir_in(staging)?;
+        fs::create_dir_all(root)?;
+        let home = child_dir(root, plan.kind.id())?;
+        let staging = child_dir(&home, ".staging")?;
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.prefix("build-").tempdir_in(staging)?;
         let mut files = Extraction {
             dir: dir.path(),
-            pending: BTreeMap::from([(plan.member.as_deref().ok_or_else(invalid)?, plan.install_name)]),
+            members: BTreeMap::from([(
+                plan.member.as_deref().ok_or_else(invalid)?,
+                plan.install_name,
+            )]),
             remaining: MAX_UNPACKED,
             hashes: BTreeMap::new(),
         };
@@ -57,7 +71,7 @@ impl StagedBuild {
             // The manifest validates every component. Libraries must be adjacent
             // to the executable; never join an archive-supplied path to the root.
             let name = path.rsplit('/').next().ok_or_else(invalid)?;
-            if files.pending.insert(path, name).is_some() {
+            if files.members.insert(path, name).is_some() {
                 return Err(invalid());
             }
         }
@@ -66,19 +80,33 @@ impl StagedBuild {
             ArchiveKind::Zip => files.zip(bytes)?,
             ArchiveKind::Gz => return Err(invalid()),
         }
-        if !files.pending.is_empty() {
+        if files.hashes.len() != files.members.len() {
             return Err(invalid());
         }
         let sha = files.hashes.remove(plan.install_name).ok_or_else(invalid)?;
-        let companions = files.hashes.into_iter().map(|(path, sha256)| CompanionFile { path, sha256 }).collect();
-        let identity = BuildIdentity::new(plan.kind, plan.version.clone(), Platform::current(), sha)
-            .ok_or_else(invalid)?;
+        let companions = files
+            .hashes
+            .into_iter()
+            .map(|(path, sha256)| CompanionFile { path, sha256 })
+            .collect();
+        let identity =
+            BuildIdentity::new(plan.kind, plan.version.clone(), Platform::current(), sha)
+                .ok_or_else(invalid)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(dir.path().join(plan.install_name), fs::Permissions::from_mode(0o700))?;
+            fs::set_permissions(
+                dir.path().join(plan.install_name),
+                fs::Permissions::from_mode(0o700),
+            )?;
         }
-        let candidate = Self { dir, plan, identity, companions };
+        let candidate = Self {
+            dir,
+            home,
+            plan,
+            identity,
+            companions,
+        };
         candidate.verify()?;
         Ok(candidate)
     }
@@ -95,17 +123,80 @@ impl StagedBuild {
 
     /// Recheck disk contents immediately before consuming the candidate.
     pub fn verify(&self) -> io::Result<()> {
-        verify_files(self.dir.path(), self.plan.install_name, &self.identity, &self.companions)
+        verify_files(
+            self.dir.path(),
+            self.plan.install_name,
+            &self.identity,
+            &self.companions,
+        )
+    }
+
+    /// Publish the complete build in an immutable, same-volume directory.
+    pub fn publish(self) -> io::Result<PathBuf> {
+        self.verify()?;
+        let versions = child_dir(&self.home, "versions")?;
+        // A library-only replacement must not alias an earlier build.
+        let destination = versions.join(self.plan.expected_sha256.as_str());
+        #[cfg(unix)]
+        File::open(self.dir.path())?.sync_all()?;
+        if !destination.try_exists()? {
+            // Leave the guard armed until rename succeeds. A concurrent publisher
+            // can win the race, in which case verify its entire build below.
+            match fs::rename(self.dir.path(), &destination) {
+                Ok(()) => {
+                    let _published = self.dir.keep();
+                    #[cfg(unix)]
+                    File::open(&versions)?.sync_all()?;
+                    return Ok(destination);
+                }
+                Err(error) if !destination.try_exists()? => return Err(error),
+                Err(_) => {}
+            }
+        }
+        verify_files(
+            &destination,
+            self.plan.install_name,
+            &self.identity,
+            &self.companions,
+        )?;
+        Ok(destination)
     }
 }
 
-fn verify_files(dir: &Path, executable: &str, identity: &BuildIdentity, companions: &[CompanionFile]) -> io::Result<()> {
+fn child_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    let path = parent.join(name);
+    match fs::create_dir(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if !path.symlink_metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    Ok(path)
+}
+
+fn verify_files(
+    dir: &Path,
+    executable: &str,
+    identity: &BuildIdentity,
+    companions: &[CompanionFile],
+) -> io::Result<()> {
     if !dir.symlink_metadata()?.is_dir() || fs::read_dir(dir)?.count() != companions.len() + 1 {
         return Err(invalid());
     }
-    for (name, expected) in std::iter::once((executable, &identity.executable_sha256))
-        .chain(companions.iter().map(|item| (item.path.as_str(), &item.sha256)))
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt as _;
+        if dir.symlink_metadata()?.permissions().mode() & 0o7777 != 0o700 {
+            return Err(invalid());
+        }
+    }
+    for (name, expected) in std::iter::once((executable, &identity.executable_sha256)).chain(
+        companions
+            .iter()
+            .map(|item| (item.path.as_str(), &item.sha256)),
+    ) {
         let path = dir.join(name);
         let meta = path.symlink_metadata()?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_UNPACKED {
@@ -138,7 +229,7 @@ fn verify_files(dir: &Path, executable: &str, identity: &BuildIdentity, companio
 
 struct Extraction<'a> {
     dir: &'a Path,
-    pending: BTreeMap<&'a str, &'a str>,
+    members: BTreeMap<&'a str, &'a str>,
     remaining: u64,
     hashes: BTreeMap<String, String>,
 }
@@ -149,7 +240,12 @@ impl Extraction<'_> {
         for entry in archive.entries()? {
             let item = entry?;
             let name = item.path_bytes().into_owned();
-            self.write(&name, item.header().entry_type().is_file(), item.size(), item)?;
+            self.write(
+                &name,
+                item.header().entry_type().is_file(),
+                item.size(),
+                item,
+            )?;
         }
         if archive.into_inner().limit() == 0 {
             return Err(invalid());
@@ -163,15 +259,26 @@ impl Extraction<'_> {
         for index in 0..archive.len() {
             let item = archive.by_index(index)?;
             let name = item.name_raw().to_owned();
-            let regular = item.is_file() && item.unix_mode().is_none_or(|mode| matches!(mode & 0o170000, 0 | 0o100000));
+            let regular = item.is_file()
+                && item
+                    .unix_mode()
+                    .is_none_or(|mode| matches!(mode & 0o170000, 0 | 0o100000));
             self.write(&name, regular, item.size(), item)?;
         }
         Ok(())
     }
 
-    fn write(&mut self, raw: &[u8], regular: bool, size: u64, mut input: impl Read) -> io::Result<()> {
+    fn write(
+        &mut self,
+        raw: &[u8],
+        regular: bool,
+        size: u64,
+        mut input: impl Read,
+    ) -> io::Result<()> {
         let key = std::str::from_utf8(raw).map_err(|_encoding| invalid())?;
-        let Some(&name) = self.pending.get(key) else { return Ok(()) };
+        let Some(&name) = self.members.get(key) else {
+            return Ok(());
+        };
         // Keep the key so a duplicate is rejected by create_new, even when
         // two archive members would resolve to the same local filename.
         if !regular || size == 0 || size > self.remaining {
@@ -184,22 +291,35 @@ impl Extraction<'_> {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        let mut output = options.create_new(true).write(true).open(self.dir.join(name))?;
+        let mut output = options
+            .create_new(true)
+            .write(true)
+            .open(self.dir.join(name))?;
         let mut digest = Sha256::new();
         let mut buffer = [0; 16384];
         let mut written = 0;
         loop {
             let n = input.read(&mut buffer)?;
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             written += n as u64;
-            if written > size { return Err(invalid()); }
+            if written > size {
+                return Err(invalid());
+            }
             let chunk = buffer.get(..n).ok_or_else(invalid)?;
             output.write_all(chunk)?;
             digest.update(chunk);
         }
-        if written != size { return Err(invalid()); }
+        if written != size {
+            return Err(invalid());
+        }
         output.sync_all()?;
-        self.hashes.insert(name.to_owned(), hex::encode(digest.finalize()));
+        self.hashes
+            .insert(name.to_owned(), hex::encode(digest.finalize()));
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

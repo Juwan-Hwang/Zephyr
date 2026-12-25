@@ -1,0 +1,114 @@
+use super::*;
+use flate2::{write::GzEncoder, Compression};
+use std::error::Error;
+use zephyr_kernel::extension::pinned_plan_for;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+fn fixture(library: &[u8], duplicate: bool) -> TestResult<(InstallPlan, Vec<u8>)> {
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (member, data) in [
+        ("pkg/core", &b"test kernel"[..]),
+        ("pkg/license", b"ignored"),
+        ("pkg/lib.so", library),
+        ("pkg/core", if duplicate { b"second" } else { &[][..] }),
+    ] {
+        if !data.is_empty() {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o777);
+            header.set_cksum();
+            tar.append_data(&mut header, member, data)?;
+        }
+    }
+    let bytes = tar.into_inner()?.finish()?;
+    let mut plan = pinned_plan_for(KernelKind::SingBox, "linux", "aarch64")?;
+    plan.member = Some("pkg/core".to_owned());
+    plan.companions = vec!["pkg/lib.so".to_owned()];
+    plan.size = bytes.len() as u64;
+    plan.expected_sha256 = hex::encode(Sha256::digest(&bytes)).try_into()?;
+    Ok((plan, bytes))
+}
+
+#[test]
+fn publishes_complete_sets_and_preserves_previous_library() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (plan, bytes) = fixture(b"first", false)?;
+    let stage = || StagedBuild::extract(root.path(), plan.clone(), &bytes);
+    let first = stage()?.publish()?;
+    assert_eq!(fs::read(first.join("sing-box"))?, b"test kernel");
+    assert_eq!(fs::read(first.join("lib.so"))?, b"first");
+    assert_eq!(fs::read_dir(&first)?.count(), 2);
+    assert_eq!(stage()?.publish()?, first);
+    let (other, second) = fixture(b"next", false)?;
+    let next = StagedBuild::extract(root.path(), other, &second)?.publish()?;
+    assert_ne!(first, next);
+    assert_eq!(fs::read(first.join("lib.so"))?, b"first");
+    assert_eq!(fs::read(next.join("lib.so"))?, b"next");
+    fs::write(first.join("lib.so"), b"wrong")?;
+    assert!(stage()?.publish().is_err());
+    assert_eq!(fs::read(first.join("lib.so"))?, b"wrong");
+    Ok(())
+}
+
+#[test]
+fn rejects_unpinned_incomplete_or_duplicate_files_without_leaving_candidates() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (plan, mut bytes) = fixture(b"first", false)?;
+    bytes.reverse();
+    assert!(StagedBuild::extract(root.path(), plan, &bytes).is_err());
+    assert_eq!(fs::read_dir(root.path())?.count(), 0);
+    for (spec, archive) in [fixture(b"", false)?, fixture(b"first", true)?] {
+        assert!(StagedBuild::extract(root.path(), spec, &archive).is_err());
+    }
+    assert_eq!(
+        fs::read_dir(root.path().join("sing-box/.staging"))?.count(),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_changes_between_staging_and_publication() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (plan, bytes) = fixture(b"first", false)?;
+    let candidate = StagedBuild::extract(root.path(), plan, &bytes)?;
+    let exe = candidate.executable();
+    fs::write(&exe, b"altered")?;
+    assert!(candidate.publish().is_err());
+    assert!(!exe.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlinked_store_and_insecure_modes() -> TestResult {
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    let root = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let (plan, bytes) = fixture(b"first", false)?;
+    let stage = || StagedBuild::extract(root.path(), plan.clone(), &bytes);
+    symlink(outside.path(), root.path().join("sing-box"))?;
+    assert!(stage().is_err());
+    assert_eq!(fs::read_dir(outside.path())?.count(), 0);
+    fs::remove_file(root.path().join("sing-box"))?;
+    let candidate = stage()?;
+    fs::set_permissions(candidate.executable(), fs::Permissions::from_mode(0o777))?;
+    assert!(candidate.publish().is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR containing official pinned archives"]
+fn official_archive_staging() -> TestResult {
+    let releases = PathBuf::from(std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?);
+    let root = tempfile::tempdir()?;
+    for os in ["linux", "darwin", "windows"] {
+        let plan = pinned_plan_for(KernelKind::SingBox, os, "aarch64")?;
+        let name = plan.url.path().rsplit('/').next().ok_or("no filename")?;
+        let bytes = fs::read(releases.join(name))?;
+        let candidate = StagedBuild::extract(root.path(), plan, &bytes)?;
+        assert!(candidate.publish()?.is_dir());
+    }
+    Ok(())
+}
