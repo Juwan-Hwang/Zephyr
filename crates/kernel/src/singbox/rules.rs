@@ -1,5 +1,7 @@
 //! Collect actual route and DNS references after conversion, then replace the
 //! referenced remote definitions with immutable, scope-bound local files.
+mod origins;
+use self::origins::Origin;
 use super::post::Managed;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -182,6 +184,7 @@ fn request(
 
 impl Managed {
     pub fn collect_rules(mut self, scope: [u8; 32]) -> Result<PendingRules, RuleIssue> {
+        let mut origins = Origin::collect(&self.0.source)?;
         let mut tags = BTreeSet::new();
         for section in ["/route/rules", "/dns/rules"] {
             if let Some(list) = self.0.output.pointer(section) {
@@ -207,14 +210,17 @@ impl Managed {
                 if !tags.remove(tag) {
                     continue;
                 }
+                let origin = origins.remove(tag).ok_or(RuleIssue::InvalidDefinition)?;
                 match set.get("type").and_then(Value::as_str) {
                     Some("inline")
-                        if set
-                            .get("rules")
-                            .and_then(Value::as_array)
-                            .is_some_and(|rules| !rules.is_empty()) => {}
+                        if matches!(origin, Origin::Provider(_))
+                            && set
+                                .get("rules")
+                                .and_then(Value::as_array)
+                                .is_some_and(|rules| !rules.is_empty()) => {}
                     Some("remote") => {
-                        let (key, interval) = request(set, self.profile_id(), scope)?;
+                        let (mut key, mut interval) = request(set, self.profile_id(), scope)?;
+                        origin.verify(&mut key, &mut interval)?;
                         targets.insert(tag.to_owned(), key.clone());
                         requests
                             .entry(key)
@@ -226,7 +232,7 @@ impl Managed {
                 kept.push(set.clone());
             }
         }
-        if !tags.is_empty() {
+        if !tags.is_empty() || !origins.is_empty() {
             return Err(RuleIssue::Missing);
         }
         if let Some(list) = self.0.output.pointer_mut("/route/rule_set") {
@@ -319,9 +325,13 @@ mod tests {
     const JSON: &[u8] = br#"{"version":3,"rules":[{"domain":["example.invalid"]}]}"#;
 
     fn managed() -> Result<Managed, RuleIssue> {
+        managed_source(SOURCE)
+    }
+
+    fn managed_source(source: &str) -> Result<Managed, RuleIssue> {
         let build_info = build("1.14.10").map_err(|_error| RuleIssue::InvalidDefinition)?;
         translate(
-            SOURCE,
+            source,
             &build_info,
             Providers::default(),
             NativeTrust::Unconfirmed,
@@ -422,8 +432,69 @@ mod tests {
     }
 
     #[test]
+    fn geo_lists_must_come_from_the_requested_category() -> Result<(), RuleIssue> {
+        let geo = SOURCE.replace("RULE-SET,server", "GEOSITE,CN");
+        let request = key(&managed_source(&geo)?.collect_rules([1; 32])?)?;
+        assert_eq!(request.url, submorph::output::rulesets::geosite_srs("cn"));
+        let collision = geo.replace("server:", "geosite-cn:");
+        assert_eq!(
+            managed_source(&collision)?.collect_rules([1; 32]).err(),
+            Some(RuleIssue::Ambiguous)
+        );
+        let mut wrong = managed_source(&geo)?;
+        let sets = wrong
+            .0
+            .output
+            .pointer_mut("/route/rule_set")
+            .and_then(Value::as_array_mut)
+            .ok_or(RuleIssue::Missing)?;
+        let entry = sets
+            .iter_mut()
+            .find(|v| v.get("tag").and_then(Value::as_str) == Some("geosite-cn"))
+            .ok_or(RuleIssue::Missing)?;
+        *entry.get_mut("url").ok_or(RuleIssue::Missing)? = json!("https://lists.invalid/other.srs");
+        assert_eq!(
+            wrong.collect_rules([1; 32]).err(),
+            Some(RuleIssue::InvalidDefinition)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_refresh_and_direct_and_rejects_lost_detours_or_guessed_urls(
+    ) -> Result<(), RuleIssue> {
+        let explicit = SOURCE.replace(
+            "behavior: domain",
+            "behavior: domain, interval: 720, proxy: DIRECT",
+        );
+        let pending = managed_source(&explicit)?.collect_rules([1; 32])?;
+        let source = key(&pending)?;
+        assert_eq!(source.detour.as_deref(), Some("DIRECT"));
+        assert_eq!(
+            pending.requests().get(&source),
+            Some(&Duration::from_secs(720))
+        );
+        let wrong = explicit.replace("proxy: DIRECT", "proxy: missing");
+        assert_eq!(
+            managed_source(&wrong)?.collect_rules([1; 32]).err(),
+            Some(RuleIssue::InvalidDefinition)
+        );
+        let mapped = SOURCE.replace("format: sing-box-json, url: 'https://lists.invalid/rules?secret=1'", "format: mrs, url: 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs'");
+        assert!(key(&managed_source(&mapped)?.collect_rules([1; 32])?)?
+            .url
+            .ends_with("/sing/geo/geosite/cn.srs"));
+        let other = mapped.replace("raw.githubusercontent.com", "example.invalid");
+        assert_eq!(
+            managed_source(&other)?.collect_rules([1; 32]).err(),
+            Some(RuleIssue::InvalidDefinition)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn nested_dns_only_references_share_download_and_earliest_refresh() -> Result<(), RuleIssue> {
         let mut translated = managed()?;
+        translated.0.source = serde_yaml::from_str("dns: {enable: true, nameserver-policy: {'rule-set:../first': 1.1.1.1, 'rule-set:second': 1.1.1.1}}\nrule-providers:\n  ../first: {format: srs, url: 'https://rules.invalid/x', interval: 120}\n  second: {format: srs, url: 'https://rules.invalid/x', interval: 60}").map_err(|_error| RuleIssue::InvalidDefinition)?;
         translated.0.output = json!({"route":{"rules":[],"rule_set":[
             {"type":"remote","tag":"../first","format":"binary","url":"https://rules.invalid/x","update_interval":"120s"},
             {"type":"remote","tag":"second","format":"binary","url":"https://rules.invalid/x","update_interval":"60s"}
