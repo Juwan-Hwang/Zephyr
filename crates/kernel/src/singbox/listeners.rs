@@ -101,6 +101,20 @@ fn binding(tag: &str, target: &str) -> Json {
     }
 }
 
+// All managed listeners currently bind TCP, including the UDP-capable
+// mixed, DNS and transparent inbounds. A wildcard IPv6 bind may also claim
+// the corresponding IPv4 port, depending on platform socket defaults.
+fn overlaps(left: SocketAddr, right: SocketAddr) -> bool {
+    if left.port() != right.port() {
+        return false;
+    }
+    let a = left.ip().to_canonical();
+    let b = right.ip().to_canonical();
+    a == b
+        || (a.is_unspecified() && (a.is_ipv6() || b.is_ipv4()))
+        || (b.is_unspecified() && (b.is_ipv6() || a.is_ipv4()))
+}
+
 impl BoundRules {
     /// Include the exact prefix before the generic DNS and mode rules. Extra
     /// inbounds, discarded access controls and unclaimed overrides all block.
@@ -141,10 +155,13 @@ impl BoundRules {
             let (node, fact) = socket(protocol, tag, listen, number, auth)?;
             if inbounds.next() != Some(&node)
                 || !tags.insert(tag.to_owned())
-                || !addresses.insert(fact.address)
+                || addresses
+                    .iter()
+                    .any(|address| overlaps(*address, fact.address))
             {
                 return Err(LOST);
             }
+            addresses.insert(fact.address);
             result.push(fact);
             Ok(())
         };

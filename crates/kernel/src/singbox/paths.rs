@@ -557,6 +557,22 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_and_mapped_listener_conflicts_include_the_controller() -> Result<(), PathIssue> {
+        for address in ["0.0.0.0", "::", "::ffff:127.0.0.1", "127.0.0.2"] {
+            for port in [17890, 19090, 17891] {
+                let text = format!("{SOURCE}listeners: [{{type: http, listen: '{address}', name: extra, port: {port}}}]\n");
+                let candidate = bound(&text)?;
+                assert_eq!(
+                    candidate.audit_listeners().is_ok(),
+                    address == "127.0.0.2" || port == 17891,
+                    "{address} {port}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_expected_sockets_users_and_pre_dns_bindings_are_accepted() -> Result<(), PathIssue> {
         let source = format!("{SOURCE}authentication: ['global:pass:with:colons']\nlisteners: [{{type: mixed, listen: '::1', name: probe, port: 7891, users: [{{username: local, password: token}}], proxy: G}}]\n");
         let listeners = bound(&source)?
