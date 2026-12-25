@@ -35,9 +35,10 @@ impl From<OutboundIssue> for TranslationIssue {
 /// Opaque intermediate. Contains secrets, no Debug, serialization or byte access.
 pub struct Translation {
     pub(super) source: Yaml,
-    pub(super) identity: crate::BuildIdentity,
+    pub(super) build: BuildFeatures,
     pub(super) output: Json,
     pub(super) report: RenderReport,
+    pub(super) unsupported: BTreeSet<usize>,
 }
 
 impl Translation {
@@ -187,6 +188,7 @@ pub fn translate(
     }
     check_names(&source)?;
     let mut report = RenderReport::default();
+    let mut unsupported = BTreeSet::new();
     let convert = |working: &Yaml| -> Result<Json, TranslationIssue> {
         let yaml =
             serde_yaml::to_string(working).map_err(|_error| TranslationIssue::InvalidSource)?;
@@ -210,6 +212,33 @@ pub fn translate(
         let target = submorph::target_by_id(KernelKind::SingBox.id())
             .ok_or(TranslationIssue::UnsupportedBuild)?;
         let result = submorph::convert_config(&config, findings, target.as_ref(), &opts);
+        let rejected: BTreeSet<_> = result
+            .diagnostics
+            .items
+            .iter()
+            .filter(|item| {
+                item.kind == submorph::Kind::Unsupported
+                    && item.severity == submorph::Severity::Error
+            })
+            .map(|item| item.location.as_str())
+            .collect();
+        if !rejected.is_empty() {
+            for (index, node) in working
+                .get("proxies")
+                .and_then(Yaml::as_sequence)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let name = node
+                    .get("name")
+                    .and_then(Yaml::as_str)
+                    .ok_or(TranslationIssue::InvalidSource)?;
+                if rejected.contains(submorph::diag::proxy_loc(name).as_str()) {
+                    unsupported.insert(index);
+                }
+            }
+        }
         report.diagnostics = result.diagnostics.items.iter().map(diagnostic).collect();
         let mut output: Json = serde_json::from_str(&result.output)
             .map_err(|_error| TranslationIssue::InvalidOutput)?;
@@ -243,9 +272,10 @@ pub fn translate(
     check_features(&output, build)?;
     Ok(Translation {
         source,
-        identity: build.identity.clone(),
+        build: build.clone(),
         output,
         report,
+        unsupported,
     })
 }
 

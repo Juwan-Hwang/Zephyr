@@ -40,7 +40,7 @@ pub struct Managed(
 impl Managed {
     #[must_use]
     pub const fn identity(&self) -> &BuildIdentity {
-        &self.0.identity
+        &self.0.build.identity
     }
 
     #[must_use]
@@ -327,7 +327,7 @@ fn verify_controller(translation: &mut Translation, host: &Host<'_>) -> Result<(
     {
         return Err(HostIssue::Mode);
     }
-    let origin = match translation.identity.platform {
+    let origin = match translation.build.identity.platform {
         Platform::Windows => "http://tauri.localhost",
         Platform::MacOs | Platform::Linux => "tauri://localhost",
     };

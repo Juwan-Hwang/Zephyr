@@ -572,6 +572,51 @@ mod tests {
     }
 
     #[test]
+    fn final_bytes_require_all_audits_and_only_count_each_loss_once() -> Result<(), PathIssue> {
+        let source = SOURCE.replace("proxy-groups:", "  - {name: secret-node, type: unsupported, server: hidden.invalid, port: 77}\nproxy-groups:");
+        let accepted = bound(&source)?
+            .finish(&[selected("A", SelectionOrigin::Manual)])
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert_eq!(accepted.profile_id(), "a");
+        assert_eq!(accepted.paths().restore, vec![0]);
+        assert_eq!(accepted.listeners().len(), 1);
+        assert_eq!(accepted.report().impacts.len(), 1);
+        assert!(!format!("{:?}", accepted.report()).contains("secret-node"));
+        let bytes = std::str::from_utf8(accepted.bytes()).map_err(|_error| PathIssue::Graph)?;
+        assert!(!bytes.contains("hidden.invalid"));
+        assert!(accepted.manifest().is_empty() && accepted.files().is_empty());
+        for (path, bad) in [
+            ("/outbounds/2/server", json!("elsewhere.invalid")),
+            ("/route/final", json!("DIRECT")),
+            ("/inbounds/0/listen", json!("0.0.0.0")),
+            ("/dns/final", json!("unexpected")),
+        ] {
+            let mut candidate = bound(SOURCE)?;
+            *candidate
+                .managed
+                .0
+                .output
+                .pointer_mut(path)
+                .ok_or(PathIssue::Graph)? = bad;
+            assert!(candidate.finish(&[]).is_err());
+        }
+        let mut external = bound(SOURCE)?;
+        external
+            .managed
+            .0
+            .output
+            .pointer_mut("/outbounds/2")
+            .and_then(Json::as_object_mut)
+            .ok_or(PathIssue::Graph)?
+            .insert("certificate_path".to_owned(), json!("other.pem"));
+        assert_eq!(
+            external.finish(&[]).err(),
+            Some(crate::managed::AuditIssue::UnboundResource)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn shadow_tls_binds_one_private_transport_and_checks_its_dialer() -> Result<(), PathIssue> {
         let text = SOURCE.replace("type: socks5, server: a.invalid, port: 1234, dialer-proxy: B",
             "type: ss, server: a.invalid, port: 1234, cipher: aes-128-gcm, password: sample, plugin: shadow-tls, plugin-opts: {host: example.invalid, password: inner, version: 3}");

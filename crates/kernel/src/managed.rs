@@ -3,11 +3,12 @@
 use crate::{singbox::render::translate, BuildFeatures, KernelKind};
 
 pub use crate::singbox::{
+    paths::{Selection, SelectionOrigin},
     post::{Host, HostIssue},
     render::{Providers, TranslationIssue},
     rules::{PendingRules, RuleIssue},
     speed::SpeedTest,
-    NativeTrust,
+    AuditIssue, AuditedConfig, NativeTrust,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

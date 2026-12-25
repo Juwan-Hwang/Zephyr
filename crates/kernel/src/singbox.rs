@@ -7,6 +7,10 @@ mod document;
 #[cfg(feature = "singbox")]
 mod fallback;
 #[cfg(feature = "singbox")]
+mod finalize;
+#[cfg(feature = "singbox")]
+pub use finalize::{AuditIssue, AuditedConfig};
+#[cfg(feature = "singbox")]
 mod guards;
 #[cfg(feature = "singbox")]
 pub mod listeners;
