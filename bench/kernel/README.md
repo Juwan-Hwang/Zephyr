@@ -29,5 +29,7 @@ python3 -B bench/kernel/baseline.py "$KERNEL_DIR" --rounds 30 > "$LOG_DIR/mihomo
 将 ZEPHYR_SINGBOX_DIR 指向已解出的官方构建目录。测试按 kernels.toml 验证程序和配套库摘要，在隔离目录运行 check 和 run。分别通过 127.0.0.1 和 ::1 向 DNS 入口发 UDP、TCP 查询。独立 UDP 上游只回答两个固定的 .invalid 问题，核对每个请求的去向、应答与次数。此项使用手写最小配置，覆盖监听与劫持语义。桌面翻译和 TUN 实流需另测。
 
 ~~~sh
-ZEPHYR_SINGBOX_DIR="$KERNEL_DIR" python3 -B -m unittest discover -s bench/kernel -p test_dns.py
+ZEPHYR_SINGBOX_DIR="$KERNEL_DIR" python3 -B -m unittest discover -s bench/kernel
 ~~~
+
+`test_resolution.py` 使用仅返回 ::1 的回环 DNS 上游和 IPv6 HTTP 接收端。四种入站与拨号 IPv6 组合各测直连、显式解析、HTTP 节点，核对 AAAA 应答、上游查询、代理 CONNECT 和实际到达次数。此处为固定版本手写配置实验，渲染器单测另核对两层开关缺省值和显式值的组合。

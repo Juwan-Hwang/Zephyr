@@ -59,6 +59,7 @@ jobs:
           # The DNS fixture verifies both extracted file digests before execution.
           python3 -B -m unittest discover -v -s bench/kernel 2>&1 | tee "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_dns_inbound .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_independent_aaaa_and_dials .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
 
   # ============================================================
   # 前端：i18n 检查 + ESLint + typecheck + vitest
