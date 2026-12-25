@@ -95,6 +95,32 @@ def resources(pid):
     return result
 
 
+def confirmed(sample, sent, deadline):
+    return sample['route'] == 'B' and sample['start'] >= sent and sample['end'] <= deadline
+
+
+def request_ok(sample, sent, acknowledged):
+    if acknowledged is not None and sample['start'] >= acknowledged:
+        return sample['route'] == 'B'
+    if sample['end'] < sent:
+        return sample['route'] == 'A'
+    return sample['route'] in ('A', 'B')
+
+
+def handoff(samples, sent, acknowledged, deadline):
+    for item in samples:
+        item['ok'] = request_ok(item, sent, acknowledged)
+    row = {'sent': sent, 'acknowledged': acknowledged, 'deadline': deadline,
+           'failures': sum(not item['ok'] for item in samples), 'requests': samples}
+    earliest = min((item['end'] for item in samples if confirmed(item, sent, deadline)), default=None)
+    if earliest is None:
+        return dict(row, error='ReloadTimeout')
+    previous = [item['end'] for item in samples if item['route'] == 'A' and item['end'] <= earliest]
+    if not previous:
+        return dict(row, error='MissingBeforeSample')
+    return dict(row, reload_ms=(earliest - sent) / 1e6, gap_ms=(earliest - max(previous)) / 1e6)
+
+
 def measure(process, proxy, control, secret, updated, dest, start, force):
     cold_attempts = 0
     while clock() - start < 10_000_000_000 and process.poll() is None:
@@ -117,15 +143,21 @@ def measure(process, proxy, control, secret, updated, dest, start, force):
         try:
             time.sleep(0.12)
             sent = clock()
-            replace(control, secret, updated, force)
-            acknowledged = clock()
+            deadline = sent + 2_000_000_000
+            ack = {}
+            acknowledged = None
+            try:
+                replace(control, secret, updated, force)
+                acknowledged = clock()
+                ack['ack_ms'] = (acknowledged - sent) / 1e6
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                ack['control_error'] = type(error).__name__
             try:
                 survived = request(old) == 'A'
             except (OSError, ValueError, EOFError):
                 survived = False
-            deadline = clock() + 2_000_000_000
             while clock() < deadline:
-                if any(f.done() and f.result()['route'] == 'B' for f in tuple(pending)):
+                if any(f.done() and confirmed(f.result(), sent, deadline) for f in tuple(pending)):
                     break
                 time.sleep(0.005)
             time.sleep(0.12)
@@ -133,22 +165,14 @@ def measure(process, proxy, control, secret, updated, dest, start, force):
             stop.set()
             worker.join()
     samples = [future.result() for future in pending]
-    successes = [s for s in samples if s['route'] == 'B' and s['start'] >= sent]
-    if not successes:
-        raise TimeoutError
-    earliest = min(s['end'] for s in successes)
-    previous = [s['end'] for s in samples if s['route'] == 'A' and s['end'] <= earliest]
-    if not previous:
-        raise ValueError('missing before sample')
-    failures = sum(s['route'] not in ('A', 'B') or
-                   (s['start'] >= acknowledged and s['route'] != 'B') or
-                   (s['end'] < sent and s['route'] != 'A') for s in samples)
+    try:
+        usage = resources(process.pid)
+    except (OSError, ValueError, IndexError) as error:
+        usage = {'resource_error': type(error).__name__}
     return {
         'cold_ms': (first['end'] - start) / 1e6, 'cold_attempts': cold_attempts,
-        'reload_ms': (earliest - sent) / 1e6, 'ack_ms': (acknowledged - sent) / 1e6,
-        'gap_ms': (earliest - max(previous)) / 1e6, 'survived': survived,
-        'sent': sent, 'acknowledged': acknowledged,
-        'failures': failures, 'requests': samples, **resources(process.pid),
+        **ack, 'survived': survived,
+        **handoff(samples, sent, acknowledged, deadline), **usage,
     }
 
 
@@ -178,7 +202,7 @@ def run(binary, force):
                     process.kill()
                     process.wait()
         except (OSError, EOFError, ValueError, KeyError, http.client.HTTPException) as error:
-            result = {'error': type(error).__name__, 'failures': 1}
+            result = {'error': type(error).__name__, 'failures': 0}
         result.update(bypass=direct.connections, rejected=a.rejected + b.rejected)
         return result
 
@@ -189,16 +213,30 @@ def summarize(rows):
         if not data:
             return None
         return {f'p{p}': data[math.ceil(len(data) * p / 100) - 1] for p in (50, 95)}
-    summary = {key: stats(row[key] for row in rows if key in row)
-               for key in ('cold_ms', 'reload_ms', 'gap_ms', 'cpu_ms', 'Pss_KiB', 'VmHWM_KiB')}
-    summary['request_ms'] = stats((s['end'] - s['start']) / 1e6 for row in rows
-                                  for s in row.get('requests', []) if s['route'] in ('A', 'B'))
+
+    def incomplete(row):
+        return any(key in row for key in ('error', 'control_error', 'resource_error'))
+
+    def success(row):
+        return (not incomplete(row) and row.get('survived') and not row['failures']
+                and not row['rejected'] and not row['bypass']
+                and all(item['ok'] for item in row.get('requests', [])))
+
+    def distribution(group):
+        values = {key: stats(row[key] for row in group if key in row)
+                  for key in ('cold_ms', 'reload_ms', 'gap_ms', 'cpu_ms', 'Pss_KiB', 'VmHWM_KiB')}
+        values['request_ms'] = stats((s['end'] - s['start']) / 1e6 for row in group
+                                     for s in row.get('requests', []))
+        return values
+
+    good = [row for row in rows if success(row)]
+    summary = {'all': distribution(rows), 'success': distribution(good), 'successful_rounds': len(good)}
     for key in ('bypass', 'rejected', 'failures'):
         summary[key] = sum(row[key] for row in rows)
     summary['survived'] = sum(row.get('survived', False) for row in rows)
-    summary['incomplete_rounds'] = sum('error' in row for row in rows)
-    summary['failed_rounds'] = sum(bool(row['failures'] or row['rejected'] or row['bypass']
-                                        or not row.get('survived')) for row in rows)
+    summary['incomplete_rounds'] = sum(incomplete(row) for row in rows)
+    summary['reload_timeouts'] = sum(row.get('error') == 'ReloadTimeout' for row in rows)
+    summary['failed_rounds'] = len(rows) - len(good)
     return summary
 
 
@@ -219,5 +257,4 @@ if __name__ == '__main__':
         print(json.dumps({'round': index + 1, **rows[-1]}), flush=True)
     totals = summarize(rows)
     print(json.dumps({'summary': totals}), flush=True)
-    raise SystemExit(int(any(totals[key] for key in ('failures', 'bypass', 'rejected'))
-                         or totals['survived'] != args.rounds))
+    raise SystemExit(int(totals['failed_rounds'] > 0))
