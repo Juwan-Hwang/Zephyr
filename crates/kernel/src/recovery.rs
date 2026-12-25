@@ -63,6 +63,15 @@ impl Transition {
             || self.fallback.is_some_and(|s| s.run == run)
     }
 
+    // A new apply number on the same process can prove a signal, never a
+    // recovery launch. Instance revisions increase within each app session.
+    fn fresh_process(&self, run: Run) -> bool {
+        [Some(self.change.target), self.displaced, self.fallback]
+            .into_iter()
+            .flatten()
+            .all(|s| s.run.session != run.session || s.run.instance < run.instance)
+    }
+
     fn conflicts(&self, target: Snapshot) -> bool {
         self.uses_run(target.run)
             || self.current().is_some_and(|s| s.run == target.run)
@@ -90,7 +99,7 @@ impl Transition {
         }
         match self.stage {
             Stage::Restoring(run) | Stage::Restored(run) => {
-                self.fallback.is_some() && !self.uses_run(run)
+                self.fallback.is_some() && self.fresh_process(run)
             }
             Stage::StartFailed => self.fallback.is_none(),
             Stage::Applying | Stage::Observing | Stage::Stable | Stage::RecoveryFailed => true,
@@ -337,8 +346,11 @@ impl Journal {
             matches!(active.stage, Stage::Applying | Stage::Observing)
         };
         if !allowed
-            || active.uses_run(run)
-            || self.prepared.is_some_and(|p| p.change.target.run == run)
+            || !active.fresh_process(run)
+            || self.prepared.is_some_and(|p| {
+                p.change.target.run.session == run.session
+                    && p.change.target.run.instance >= run.instance
+            })
         {
             return Err(Error::Stale);
         }
@@ -351,6 +363,45 @@ impl Journal {
         };
         let mut next = self.advance(change, active.stage, stage)?;
         next.prepared = None;
+        Ok(next)
+    }
+
+    /// Resume an interrupted restore only after the host has proved the old
+    /// process is gone. The retry belongs to the same transaction and keeps
+    /// its original fallback. An in-session failure must finish as failed.
+    pub fn resume_restore(&self, change: Change, retired: Run, run: Run) -> Result<Self, Error> {
+        let active = self.active.ok_or(Error::Stale)?;
+        if retired.session == run.session || !active.fresh_process(run) {
+            return Err(Error::Stale);
+        }
+        self.advance(change, Stage::Restoring(retired), Stage::Restoring(run))
+    }
+
+    /// After a verified restart of the exact stable material, move ownership
+    /// to the new process. A restored run stays restored: a subsequent crash
+    /// cannot re-arm the fallback and cause a loop between two builds.
+    pub fn restarted(&self, previous: Snapshot, verified: Snapshot) -> Result<Self, Error> {
+        let active = self.active.ok_or(Error::Stale)?;
+        if self.resume() != Resume::Normal
+            || active.current() != Some(previous)
+            || previous.id != verified.id
+            || (previous.run.session == verified.run.session
+                && previous.run.instance >= verified.run.instance)
+            || !active.fresh_process(verified.run)
+        {
+            return Err(Error::Stale);
+        }
+        let mut next = self.next()?;
+        let transition = next.active.as_mut().ok_or(Error::Stale)?;
+        match active.stage {
+            Stage::Stable => transition.change.target = verified,
+            Stage::Restored(_) => transition.stage = Stage::Restored(verified.run),
+            Stage::Applying
+            | Stage::Observing
+            | Stage::Restoring(_)
+            | Stage::RecoveryFailed
+            | Stage::StartFailed => return Err(Error::Stale),
+        }
         Ok(next)
     }
 

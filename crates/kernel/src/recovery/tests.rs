@@ -137,6 +137,19 @@ fn stable_target_retains_previous_good_for_one_crash_loop_recovery() -> Test {
     );
     let stable = observing.promote(&samples)?;
     restart(&stable, Resume::Normal)?;
+    let replacement = Snapshot { run, ..b.target };
+    let new_owner = stable.restarted(b.target, replacement)?;
+    restart(&new_owner, Resume::Normal)?;
+    assert_eq!(
+        new_owner.restore(b, change(4).target.run, true),
+        Err(Error::Stale)
+    );
+    let fresh = Change {
+        target: replacement,
+        ..b
+    };
+    let retry = new_owner.restore(fresh, change(4).target.run, true)?;
+    assert_eq!(retry.active().and_then(|t| t.fallback), a);
     assert_eq!(stable.restore(b, run, false), Err(Error::Stale));
     let attempt = stable.restore(b, run, true)?;
     assert_eq!(attempt.active().and_then(|a| a.fallback), a);
@@ -218,5 +231,63 @@ fn retention_follows_the_durable_record_even_during_stop_and_restoration() -> Te
     let d = change(5);
     let fourth = done.prepare(d, Some(restored))?.apply(d, Some(restored))?;
     assert_eq!(fourth.snapshot_ids(), BTreeSet::from([a.id, d.target.id]));
+    Ok(())
+}
+
+#[test]
+fn interrupted_restore_rebinds_once_per_session_and_cannot_rearm_rollback() -> Test {
+    let old = change(1).target;
+    let b = change(2);
+    let applying = Journal::default()
+        .prepare(b, Some(old))?
+        .apply(b, Some(old))?;
+    let same_process = Run {
+        apply: 2,
+        ..b.target.run
+    };
+    assert_eq!(applying.restore(b, same_process, false), Err(Error::Stale));
+    let retired = change(3).target.run;
+    let restoring = applying.restore(b, retired, false)?;
+    assert_eq!(
+        restoring.resume_restore(b, retired, change(4).target.run),
+        Err(Error::Stale)
+    );
+    let run = Run {
+        session: [2; 16],
+        instance: 1,
+        apply: 1,
+    };
+    assert_eq!(
+        restoring.stop()?.resume_restore(b, retired, run),
+        Err(Error::Stale)
+    );
+    let resumed = restoring.resume_restore(b, retired, run)?;
+    restart(&resumed, Resume::VerifyRestore(run))?;
+    assert_eq!(resumed.finish_restore(b, retired, None), Err(Error::Stale));
+    let a = Snapshot { run, ..old };
+    let done = resumed.finish_restore(b, run, Some(a))?;
+    let verified = Snapshot {
+        run: Run { instance: 2, ..run },
+        ..a
+    };
+    assert_eq!(
+        done.restarted(
+            a,
+            Snapshot {
+                id: b.target.id,
+                ..verified
+            }
+        ),
+        Err(Error::Stale)
+    );
+    let rebound = done.restarted(a, verified)?;
+    restart(&rebound, Resume::Normal)?;
+    assert_eq!(rebound.restarted(a, verified), Err(Error::Stale));
+    assert_eq!(rebound.restarted(verified, a), Err(Error::Stale));
+    assert_eq!(
+        rebound.restore(b, change(4).target.run, true),
+        Err(Error::Stale)
+    );
+    rebound.prepare(change(5), Some(verified))?;
     Ok(())
 }
