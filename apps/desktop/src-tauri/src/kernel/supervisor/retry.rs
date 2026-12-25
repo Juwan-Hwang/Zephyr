@@ -37,6 +37,27 @@ pub struct NativeRetry {
 }
 
 impl NativeRetry {
+    /// A clean application exit persists a stop. An interrupted session must
+    /// prove retirement and use the same durable limits as a live retry.
+    /// Never treat a second call in this session as an application restart.
+    pub fn startup(store: &Store, expected: Journal) -> Result<Self, Failure> {
+        if expected.resume() != Resume::Normal
+            || store.read().map_err(|_io| Failure::Frozen)? != expected
+        {
+            return Err(Failure::Stale);
+        }
+        let active = expected.active().ok_or(Failure::Stale)?;
+        let previous = active.current().ok_or(Failure::Stale)?;
+        let owner = ProcessOwner {
+            operation: active.change.operation,
+            ..ProcessOwner::primary(1)
+        };
+        if owner.run.durable().map_err(|_id| Failure::Frozen)?.session == previous.run.session {
+            return Err(Failure::Stale);
+        }
+        Self::issue(store, expected, previous, owner)
+    }
+
     /// Read the retry history without charging it. Release the writer before
     /// waiting for the due time or performing the full build check.
     pub fn schedule(store: &Store, exit: &ExitReport) -> Result<Self, Failure> {
@@ -50,10 +71,6 @@ impl NativeRetry {
         {
             return Err(Failure::Stale);
         }
-        let ticket = store
-            .retry(exit.kind, RetryRole::Primary, previous.run)
-            .map_err(|_error| Failure::Frozen)?
-            .ok();
         let owner = ProcessOwner {
             operation: exit.owner.operation,
             ..ProcessOwner::primary(
@@ -64,6 +81,20 @@ impl NativeRetry {
                     .ok_or(Failure::Frozen)?,
             )
         };
+        Self::issue(store, expected, previous, owner)
+    }
+
+    fn issue(
+        store: &Store,
+        expected: Journal,
+        previous: Snapshot,
+        owner: ProcessOwner,
+    ) -> Result<Self, Failure> {
+        store.require_retired().map_err(|_io| Failure::Frozen)?;
+        let ticket = store
+            .retry(KernelKind::SingBox, RetryRole::Primary, previous.run)
+            .map_err(|_error| Failure::Frozen)?
+            .ok();
         Ok(Self {
             expected,
             previous,
@@ -85,7 +116,10 @@ impl NativeRetry {
         active: &dyn Fn() -> bool,
     ) -> Result<PreparedRetry, Failure> {
         let revision = network::revision();
-        if store.read().map_err(|_error| Failure::Frozen)? != self.expected || !active() {
+        if store.read().map_err(|_error| Failure::Frozen)? != self.expected
+            || store.stop_requested().map_err(|_io| Failure::Frozen)?
+            || !active()
+        {
             return Err(Failure::Stale);
         }
         let material = if self.ticket.is_some() {
@@ -161,6 +195,10 @@ impl PreparedRetry {
             || host.stopping()
         {
             return Err(Failure::Stale);
+        }
+        store.require_retired().map_err(|_io| Failure::Frozen)?;
+        if store.stop_requested().map_err(|_io| Failure::Frozen)? {
+            return Err(Failure::Stopped);
         }
         let action = match (ticket, self.material) {
             (Some(permit), Some(material)) => {
@@ -255,5 +293,64 @@ impl AdmittedRetry<'_> {
             })
             .map_err(|_error| Failure::Frozen)?;
         result.map_err(|_error| Failure::RecoveryFailed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use zephyr_kernel::recovery::{Change, Observation};
+    use zephyr_kernel_install::recovery::SealedSnapshot;
+
+    #[test]
+    fn cold_recovery_needs_a_different_session_and_honors_a_late_stop(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let mut store = Store::acquire(home.path())?;
+        let mut run = ProcessOwner::primary(99).run.durable()?;
+        run.session[0] ^= 1;
+        let target = Snapshot { id: [7; 16], run };
+        let change = Change {
+            operation: 42,
+            target,
+        };
+        let image = SealedSnapshot::seal(&[0; 32], target.id, vec![1])?;
+        let pending = store.reserve(&Journal::default(), change, None, &[image])?;
+        let applying = store.update(&pending, |j| j.apply(change, None))?;
+        let watching = store.update(&applying, |j| j.verified(change))?;
+        assert!(NativeRetry::startup(&store, watching.clone()).is_err());
+        let now = Instant::now();
+        let mut observation = Observation::new(change, now);
+        observation.sample(change, now + Duration::from_secs(10), true)?;
+        let stable = store.update(&watching, |j| j.promote(&observation))?;
+        let retry = NativeRetry::startup(&store, stable.clone()).unwrap();
+        assert!(retry.due().is_some());
+        assert_eq!(retry.owner.operation, change.operation);
+        assert_eq!(retry.previous, target);
+        let verified = Snapshot {
+            run: retry.owner.run.durable()?,
+            ..target
+        };
+        let current = store.update(&stable, |j| j.restarted(target, verified))?;
+        assert!(matches!(
+            NativeRetry::startup(&store, stable),
+            Err(Failure::Stale)
+        ));
+        assert!(matches!(
+            NativeRetry::startup(&store, current),
+            Err(Failure::Stale)
+        ));
+        Store::request_stop(home.path())?;
+        assert!(matches!(
+            retry.prepare(store, home.path(), &[0; 32], &|| true),
+            Err(Failure::Stale)
+        ));
+        let (writer, stopped) = Store::startup(home.path())?.unwrap();
+        assert!(matches!(
+            NativeRetry::startup(&writer, stopped),
+            Err(Failure::Stale)
+        ));
+        Ok(())
     }
 }
