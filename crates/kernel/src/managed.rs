@@ -10,7 +10,7 @@ pub use crate::singbox::{
     selection::{SelectorComparison, VerifiedSelection},
     speed::SpeedTest,
     AuditIssue, AuditedConfig, FetchPolicy, ModePolicy, NativeTrust, ProviderFormat, ProviderKey,
-    ProviderManifest, ProviderPlan, ProviderSource, RuleBehavior,
+    ProviderManifest, ProviderPlan, ProviderRef, ProviderSource, RuleBehavior,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -29,8 +29,8 @@ mod providers;
 #[cfg(feature = "singbox")]
 pub use providers::{
     plan::{
-        FetchPolicy, ProviderFormat, ProviderKey, ProviderManifest, ProviderPlan, ProviderSource,
-        RuleBehavior,
+        FetchPolicy, ProviderFormat, ProviderKey, ProviderManifest, ProviderPlan, ProviderRef,
+        ProviderSource, RuleBehavior,
     },
     ProviderNode,
 };

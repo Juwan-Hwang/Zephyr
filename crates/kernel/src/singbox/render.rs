@@ -25,7 +25,7 @@ pub enum TranslationIssue {
     MissingFeature(Feature),
     InvalidSource,
     Provider,
-    ProviderSizeLimit,
+    ProviderSizeLimit(super::ProviderRef),
     GroupExpansionLimit(usize),
     AmbiguousMember(usize),
     RepeatedAutomaticMember(usize),
@@ -49,6 +49,7 @@ pub struct Translation {
     pub(super) speed_warnings: Option<super::speed::MemberWarnings>,
     pub(super) unsupported: BTreeSet<usize>,
     pub(super) providers: ProviderManifest,
+    pub(super) rule_indices: std::collections::BTreeMap<String, usize>,
     pub(super) expansion: super::providers::Expansion,
 }
 
@@ -226,6 +227,16 @@ pub fn translate(
     } else {
         (document(text)?, ProviderManifest::new())
     };
+    // Expansion can remove unreferenced external lists. Keep declaration
+    // positions from before that pruning for the post-conversion batch.
+    let rule_indices = source
+        .get("rule-providers")
+        .and_then(Yaml::as_mapping)
+        .into_iter()
+        .flat_map(serde_yaml::Mapping::keys)
+        .enumerate()
+        .filter_map(|(i, name)| Some((name.as_str()?.to_owned(), i)))
+        .collect();
     super::rules::snapshot::expand(&mut source, providers.rules)?;
     let mut expansion = super::providers::expand(&mut source, providers.proxies)?;
     check_names(&source)?;
@@ -342,6 +353,7 @@ pub fn translate(
         unsupported,
         expansion,
         providers: manifest,
+        rule_indices,
     })
 }
 

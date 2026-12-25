@@ -773,7 +773,12 @@ pub async fn fetch_url_content(
             {
                 return match e {
                     DownloadError::Ssrf(msg) | DownloadError::LocalDnsSsrf(msg) => Err(msg),
-                    msg => Err(format!("Direct: {direct_err}; Proxy: skipped, {msg}")),
+                    msg @ (DownloadError::Transport(_)
+                    | DownloadError::HttpStatus(..)
+                    | DownloadError::SizeLimit(_)
+                    | DownloadError::RouteIndependent(_)) => {
+                        Err(format!("Direct: {direct_err}; Proxy: skipped, {msg}"))
+                    }
                 };
             }
 

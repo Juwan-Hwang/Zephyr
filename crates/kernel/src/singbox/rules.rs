@@ -4,7 +4,7 @@ mod inline;
 mod origins;
 pub(super) mod snapshot;
 use self::origins::Origin;
-use super::{post::Managed, FetchPolicy};
+use super::{post::Managed, FetchPolicy, ProviderRef};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -24,6 +24,7 @@ pub enum RuleIssue {
     InvalidContent,
     ProtectionLost,
     Limit,
+    ProviderSizeLimit(ProviderRef),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -245,23 +246,26 @@ impl Managed {
                         {
                             return Err(RuleIssue::InvalidDefinition);
                         }
-                        let max_bytes = if let Origin::Provider(node) = origin {
+                        let (max_bytes, declaration) = if let Origin::Provider(node) = origin {
+                            let index = *self.0.rule_indices.get(tag).ok_or(RuleIssue::Missing)?;
+                            let declaration = ProviderRef::Rule(index);
                             let limit = super::providers::plan::size_limit(node)
-                                .map_err(|_e| RuleIssue::Limit)?;
+                                .ok_or(RuleIssue::ProviderSizeLimit(declaration))?;
                             // A transformed upstream format has different byte boundaries.
                             if limit != u64::MAX
                                 && node.get("url").and_then(serde_yaml::Value::as_str)
                                     != Some(key.url.as_str())
                             {
-                                return Err(RuleIssue::Limit);
+                                return Err(RuleIssue::ProviderSizeLimit(declaration));
                             }
-                            limit
+                            (limit, Some(declaration))
                         } else {
-                            u64::MAX
+                            (u64::MAX, None)
                         };
                         let policy = FetchPolicy {
                             interval,
                             max_bytes,
+                            declaration,
                         };
                         targets.insert(tag.to_owned(), key.clone());
                         requests
@@ -335,7 +339,9 @@ impl PendingRules {
         for (key, bytes) in contents {
             let policy = self.requests.remove(&key).ok_or(RuleIssue::Missing)?;
             if bytes.len() as u64 > policy.max_bytes {
-                return Err(RuleIssue::Limit);
+                return Err(RuleIssue::ProviderSizeLimit(
+                    policy.declaration.ok_or(RuleIssue::Missing)?,
+                ));
             }
             remaining = remaining.checked_sub(bytes.len()).ok_or(RuleIssue::Limit)?;
             let mut ip = None;
@@ -443,6 +449,24 @@ mod tests {
     }
 
     #[test]
+    fn shared_remote_rule_keeps_original_index_after_pruning() -> Result<(), RuleIssue> {
+        let text = SOURCE.replace("  server:", "  dropped: {type: http, behavior: domain, url: 'https://unused.invalid/a'}\n  server:")
+            .replace("  unused:", "  strict: {size-limit: 1, type: http, behavior: domain, format: sing-box-json, url: 'https://lists.invalid/rules?secret=1'}\n  unused:")
+            .replace("'MATCH,DIRECT'", "'RULE-SET,strict,REJECT', 'MATCH,DIRECT'");
+        let pending = managed_source(&text)?.collect_rules([1; 32])?;
+        let source = key(&pending)?;
+        let policy = pending.requests().get(&source).ok_or(RuleIssue::Missing)?;
+        assert_eq!(policy.declaration, Some(ProviderRef::Rule(2)));
+        assert_eq!(policy.max_bytes, 1);
+        let result = pending.bind(BTreeMap::from([(source, Arc::from(JSON))]));
+        assert_eq!(
+            result.err(),
+            Some(RuleIssue::ProviderSizeLimit(ProviderRef::Rule(2)))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn remote_rule_bytes_also_obey_declared_limits() -> Result<(), RuleIssue> {
         for (field, limit, allowed) in [
             ("size-limit", 0, true),
@@ -453,7 +477,10 @@ mod tests {
             let pending = managed_source(&text)?.collect_rules([1; 32])?;
             let source = key(&pending)?;
             let result = pending.bind(BTreeMap::from([(source, Arc::from(JSON))]));
-            assert_eq!(result.err(), (!allowed).then_some(RuleIssue::Limit));
+            assert_eq!(
+                result.err(),
+                (!allowed).then_some(RuleIssue::ProviderSizeLimit(ProviderRef::Rule(0)))
+            );
         }
         Ok(())
     }
@@ -928,6 +955,8 @@ mod tests {
     fn nested_dns_only_references_share_download_and_earliest_refresh() -> Result<(), RuleIssue> {
         let mut translated = managed()?;
         translated.0.source = serde_yaml::from_str("dns: {enable: true, nameserver-policy: {'rule-set:../first': 1.1.1.1, 'rule-set:second': 1.1.1.1}}\nrule-providers:\n  ../first: {format: srs, url: 'https://rules.invalid/x', interval: 120}\n  second: {format: srs, url: 'https://rules.invalid/x', interval: 60}").map_err(|_error| RuleIssue::InvalidDefinition)?;
+        translated.0.rule_indices =
+            BTreeMap::from([("../first".to_owned(), 0), ("second".to_owned(), 1)]);
         translated.0.output = json!({"route":{"rules":[],"rule_set":[
             {"type":"remote","tag":"../first","format":"binary","url":"https://rules.invalid/x","update_interval":"120s"},
             {"type":"remote","tag":"second","format":"binary","url":"https://rules.invalid/x","update_interval":"60s"}

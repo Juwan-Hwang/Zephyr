@@ -44,18 +44,32 @@ pub struct ProviderKey {
     pub detour: Option<String>,
 }
 
+/// Zero-based declaration in the original mapping. Neither the name nor the
+/// URL can appear in this diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderRef {
+    Proxy(usize),
+    Rule(usize),
+}
+
 /// A single batch needs every alias. Use the earliest refresh and the
 /// strictest HTTP budget, including when repeating a cached render.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FetchPolicy {
     pub interval: Duration,
     pub max_bytes: u64,
+    /// None for generated geo lists without a provider declaration.
+    pub declaration: Option<ProviderRef>,
 }
 
 impl FetchPolicy {
     pub(in crate::singbox) fn combine(&mut self, other: Self) {
         self.interval = self.interval.min(other.interval);
-        self.max_bytes = self.max_bytes.min(other.max_bytes);
+        if (other.max_bytes, other.declaration) < (self.max_bytes, self.declaration) {
+            self.max_bytes = other.max_bytes;
+            self.declaration = other.declaration;
+        }
     }
 }
 
@@ -65,7 +79,7 @@ pub struct ProviderPlan {
     source: Value,
     revision: [u8; 32],
     requests: BTreeMap<ProviderKey, FetchPolicy>,
-    names: Vec<(String, ProviderKey, u64)>,
+    names: Vec<(String, ProviderKey)>,
 }
 
 pub(in crate::singbox) struct Snapshot {
@@ -76,11 +90,11 @@ pub(in crate::singbox) struct Snapshot {
 
 /// Zero and absence mean no additional per-source limit. Never truncate
 /// input to fit, as that could split a rule or silently drop a rejection.
-pub(in crate::singbox) fn size_limit(node: &Value) -> Result<u64, TranslationIssue> {
+pub(in crate::singbox) fn size_limit(node: &Value) -> Option<u64> {
     match node.get("size-limit").map_or(Some(0), Value::as_u64) {
-        Some(0) => Ok(u64::MAX),
-        Some(limit) if i64::try_from(limit).is_ok() => Ok(limit),
-        _ => Err(TranslationIssue::ProviderSizeLimit),
+        Some(0) => Some(u64::MAX),
+        Some(limit) if i64::try_from(limit).is_ok() => Some(limit),
+        _ => None,
     }
 }
 
@@ -257,19 +271,27 @@ impl ProviderPlan {
                     .map_or(Some(86400), Value::as_u64)
                     .filter(|n| *n > 0 && u32::try_from(*n).is_ok())
                     .ok_or(INVALID)?;
+                let declaration = if proxies {
+                    ProviderRef::Proxy(index)
+                } else {
+                    ProviderRef::Rule(index)
+                };
                 let max_bytes = match &request.source {
-                    ProviderSource::Http(_) => size_limit(node)?,
+                    ProviderSource::Http(_) => {
+                        size_limit(node).ok_or(TranslationIssue::ProviderSizeLimit(declaration))?
+                    }
                     ProviderSource::File(_) => u64::MAX,
                 };
                 let policy = FetchPolicy {
                     interval: Duration::from_secs(seconds),
                     max_bytes,
+                    declaration: Some(declaration),
                 };
                 requests
                     .entry(request.clone())
                     .and_modify(|prior| prior.combine(policy))
                     .or_insert(policy);
-                names.push((tag.to_owned(), request, max_bytes));
+                names.push((tag.to_owned(), request));
             }
         }
         Ok(Self {
@@ -295,17 +317,20 @@ impl ProviderPlan {
         let mut manifest = ProviderManifest::new();
         let mut remaining = MAX_BYTES;
         let mut providers = Providers::default();
-        for (name, key, limit) in self.names {
+        for (name, key) in self.names {
             let bytes = contents
                 .get(&key)
                 .filter(|v| !v.is_empty())
                 .ok_or(INVALID)?;
-            if bytes.len() as u64 > limit {
-                return Err(TranslationIssue::ProviderSizeLimit);
+            // Use the strictest declaration even if an earlier alias also overflowed.
+            let policy = *self.requests.get(&key).ok_or(INVALID)?;
+            if bytes.len() as u64 > policy.max_bytes {
+                return Err(TranslationIssue::ProviderSizeLimit(
+                    policy.declaration.ok_or(INVALID)?,
+                ));
             }
             // Count expanded aliases against the budget before allocating.
             remaining = remaining.checked_sub(bytes.len()).ok_or(INVALID)?;
-            let policy = *self.requests.get(&key).ok_or(INVALID)?;
             let format = key.format;
             manifest
                 .entry(key)
@@ -460,9 +485,23 @@ mod tests {
             let data = bodies(&pending);
             assert_eq!(
                 pending.bind(data).err(),
-                Some(TranslationIssue::ProviderSizeLimit)
+                Some(TranslationIssue::ProviderSizeLimit(ProviderRef::Rule(0)))
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_budget_uses_declaration_index_including_unused_entries() -> Result<(), TranslationIssue>
+    {
+        let text = SOURCE.replace("  pool: {type: file, path: ./local/nodes.yaml}",
+            "  skipped: {type: file, path: unused}\n  pool: {type: http, url: 'https://private.invalid/a', size-limit: 1}");
+        let plan = ProviderPlan::collect(&text, "p", [1; 32])?;
+        let data = bodies(&plan);
+        assert_eq!(
+            plan.bind(data).err(),
+            Some(TranslationIssue::ProviderSizeLimit(ProviderRef::Proxy(1)))
+        );
         Ok(())
     }
 
@@ -491,7 +530,9 @@ mod tests {
                 let data = bodies(&plan);
                 assert_eq!(
                     plan.bind(data).err(),
-                    (!file && !allowed).then_some(TranslationIssue::ProviderSizeLimit)
+                    (!file && !allowed).then_some(TranslationIssue::ProviderSizeLimit(
+                        ProviderRef::Rule(usize::from(field == "interval: 30"))
+                    ))
                 );
             }
         }
@@ -499,7 +540,7 @@ mod tests {
             let text = SOURCE.replace("interval: 30", &format!("size-limit: {value}"));
             assert_eq!(
                 ProviderPlan::collect(&text, "p", [1; 32]).err(),
-                Some(TranslationIssue::ProviderSizeLimit)
+                Some(TranslationIssue::ProviderSizeLimit(ProviderRef::Rule(1)))
             );
         }
         Ok(())

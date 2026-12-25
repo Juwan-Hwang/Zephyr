@@ -221,14 +221,15 @@ impl Store {
         requests: &BTreeMap<K, managed::FetchPolicy>,
         wrap: fn(K) -> Key,
         limit: usize,
-    ) -> Result<Batch<K>, Failure> {
+    ) -> Result<Batch<K>, Issue> {
         let mut jobs = Vec::with_capacity(requests.len());
         for (k, request) in requests {
             let key = wrap(k.clone());
             policy.validate(&key)?;
             jobs.push(async move {
                 let duration = key.file().is_none().then_some(request.interval);
-                let max_bytes = request.max_bytes.min(limit as u64);
+                let host_limit = limit.min(crate::core_manager::core::MAX_RESPONSE_SIZE) as u64;
+                let max_bytes = request.max_bytes.min(host_limit);
                 let scope = Arc::clone(policy);
                 let source = key.clone();
                 let item = self
@@ -240,8 +241,18 @@ impl Store {
                         max_bytes,
                         move |slot| async move { scope.fetch(&source, slot, max_bytes).await },
                     )
-                    .await?;
-                Ok::<_, Failure>((k.clone(), item))
+                    .await
+                    .map_err(|error| {
+                        // Each waiter owns its source location, even when other
+                        // revisions share the transport result.
+                        if error == Failure::BodyLimit && request.max_bytes <= host_limit {
+                            if let Some(declaration) = request.declaration {
+                                return Issue::ProviderSizeLimit(declaration);
+                            }
+                        }
+                        Issue::Fetch(error)
+                    })?;
+                Ok::<_, Issue>((k.clone(), item))
             });
         }
         let mut pending = stream::iter(jobs).buffer_unordered(PARALLEL);
@@ -282,6 +293,7 @@ pub struct Speed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Issue {
     Fetch(Failure),
+    ProviderSizeLimit(managed::ProviderRef),
     Source(managed::TranslationIssue),
     Prepare(managed::PrepareIssue),
     Rule(managed::RuleIssue),
@@ -507,7 +519,69 @@ mod tests {
     use zephyr_kernel::managed::ProviderFormat;
 
     #[tokio::test]
-    async fn exact_file_authority_budget_and_edits() -> Result<(), Failure> {
+    async fn http_size_errors_retain_only_the_waiting_declaration() -> std::io::Result<()> {
+        use managed::ProviderRef;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/private?token=hidden", server.local_addr()?);
+        let policy = Arc::new(Policy::new(
+            "profile".to_owned(),
+            PathBuf::new(),
+            BTreeSet::new(),
+            BTreeSet::from([url.clone()]),
+            FakeIpRanges::default(),
+        ));
+        let store = Store::default();
+        for declaration in [
+            ProviderRef::Proxy(5),
+            ProviderRef::Rule(2),
+            ProviderRef::Rule(7),
+        ] {
+            let source = match declaration {
+                ProviderRef::Proxy(_) => Key::Provider(ProviderKey {
+                    profile_id: policy.profile.clone(),
+                    scope: policy.scope,
+                    source: ProviderSource::Http(url.clone()),
+                    format: ProviderFormat::Proxies,
+                    detour: None,
+                }),
+                ProviderRef::Rule(_) => Key::Rule(RuleKey {
+                    profile_id: policy.profile.clone(),
+                    scope: policy.scope,
+                    url: url.clone(),
+                    format: managed::RuleFormat::Source,
+                    detour: None,
+                }),
+            };
+            let requests = BTreeMap::from([(
+                source,
+                managed::FetchPolicy {
+                    interval: Duration::from_secs(60),
+                    max_bytes: 5,
+                    declaration: Some(declaration),
+                },
+            )]);
+            let serve = async {
+                let (mut conn, _) = server.accept().await?;
+                let mut request = [0; 2048];
+                let _count = conn.read(&mut request).await?;
+                conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef",
+                )
+                .await
+            };
+            let batch = store.batch(&policy, &requests, std::convert::identity, RULE_BYTES);
+            let (sent, result) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, batch) })
+                    .await?;
+            sent?;
+            assert_eq!(result.err(), Some(Issue::ProviderSizeLimit(declaration)));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exact_file_authority_budget_and_edits() -> Result<(), Issue> {
         let home = tempfile::tempdir().map_err(|_e| Failure::File)?;
         let file = home.path().join("source");
         fs::write(&file, b"abc").map_err(|_e| Failure::File)?;
@@ -530,12 +604,13 @@ mod tests {
             managed::FetchPolicy {
                 interval: Duration::from_secs(20),
                 max_bytes: u64::MAX,
+                declaration: Some(managed::ProviderRef::Proxy(0)),
             },
         )]);
         let store = Store::default();
         let read = |limit| store.batch(&policy, &requests, Key::Provider, limit);
         let first = read(3).await?;
-        assert!(matches!(read(2).await, Err(Failure::Limit)));
+        assert!(matches!(read(2).await, Err(Issue::Fetch(Failure::Limit))));
         first.promote(&store, Key::Provider);
         fs::write(&file, b"def").map_err(|_e| Failure::File)?;
         assert_eq!(read(3).await?.contents()[&key].as_ref(), b"def");

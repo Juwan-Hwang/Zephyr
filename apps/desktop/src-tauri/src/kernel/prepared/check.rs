@@ -6,7 +6,7 @@ use sha2::{Digest as _, Sha256};
 use std::{path::PathBuf, sync::Arc};
 use tauri::Manager as _;
 use zephyr_kernel::{
-    managed::{PrepareIssue, TranslationIssue},
+    managed::{PrepareIssue, ProviderRef, RuleIssue, TranslationIssue},
     KernelKind,
 };
 
@@ -28,7 +28,8 @@ pub(crate) enum Blocked {
     GroupExpansionLimit(usize),
     RepeatedAutomaticMember(usize),
     AmbiguousMember(usize),
-    ProviderSizeLimit,
+    ProviderSizeLimit(ProviderRef),
+    HostSizeLimit,
     Protection,
     RuleSet,
 }
@@ -45,11 +46,16 @@ impl From<managed::Error> for Blocked {
         match error {
             managed::Error::State(issue) => Self::State(issue),
             managed::Error::Prepare(problem) => match problem {
+                Problem::ProviderSizeLimit(at)
+                | Problem::Rule(RuleIssue::ProviderSizeLimit(at))
+                | Problem::Prepare(PrepareIssue::Rules(RuleIssue::ProviderSizeLimit(at))) => {
+                    Self::ProviderSizeLimit(at)
+                }
                 Problem::Check => Self::State(Issue::Check),
                 Problem::Worker => Self::State(Issue::Unavailable),
                 Problem::Fetch(failure) => match failure {
                     Failure::Policy => Self::MissingPermission,
-                    Failure::BodyLimit => Self::ProviderSizeLimit,
+                    Failure::BodyLimit => Self::HostSizeLimit,
                     Failure::Busy => Self::State(Issue::Busy),
                     Failure::Cancelled => Self::State(Issue::Cancelled),
                     Failure::StaleRun => Self::State(Issue::Stale),
@@ -65,7 +71,7 @@ impl From<managed::Error> for Blocked {
                             Self::RepeatedAutomaticMember(i)
                         }
                         TranslationIssue::AmbiguousMember(i) => Self::AmbiguousMember(i),
-                        TranslationIssue::ProviderSizeLimit => Self::ProviderSizeLimit,
+                        TranslationIssue::ProviderSizeLimit(at) => Self::ProviderSizeLimit(at),
                         TranslationIssue::Provider => Self::Dependency,
                         TranslationIssue::InvalidSource => Self::Source,
                         TranslationIssue::MissingFeature(_)
@@ -294,6 +300,27 @@ mod tests {
             serde_json::to_value(blocked)?,
             json!({"ambiguous_member":7})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn download_and_binding_limits_have_the_same_redacted_response() -> Result<(), serde_json::Error>
+    {
+        let at = ProviderRef::Rule(7);
+        for issue in [
+            providers::Issue::ProviderSizeLimit(at),
+            providers::Issue::Source(TranslationIssue::ProviderSizeLimit(at)),
+            providers::Issue::Rule(RuleIssue::ProviderSizeLimit(at)),
+            providers::Issue::Prepare(PrepareIssue::Rules(RuleIssue::ProviderSizeLimit(at))),
+        ] {
+            let blocked = Blocked::from(managed::Error::Prepare(issue));
+            assert_eq!(
+                serde_json::to_value(blocked)?,
+                json!({"provider_size_limit":{"rule":7}})
+            );
+        }
+        let host = Blocked::from(managed::Error::from(providers::Failure::BodyLimit));
+        assert_eq!(serde_json::to_value(host)?, json!("host_size_limit"));
         Ok(())
     }
 
