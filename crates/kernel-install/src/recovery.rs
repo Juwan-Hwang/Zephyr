@@ -21,6 +21,7 @@ use zephyr_kernel::recovery::{Error, Journal};
 const DIRECTORY: &str = ".recovery";
 const LOCK: &str = "owner";
 const RECORD: &str = "transition.v1";
+const STOP: &str = "stop.v1";
 const LIMIT: u64 = 16 * 1024;
 
 // The protected archive references are part of the same atomic rename as
@@ -59,7 +60,7 @@ impl Store {
         let Some(mut store) = Self::existing(home)? else {
             return Ok(None);
         };
-        let mut journal = store.read()?;
+        let mut journal = store.reconcile_stop()?;
         let pending = if let zephyr_kernel::recovery::Resume::Discard(change) = journal.resume() {
             Some(change)
         } else {
@@ -70,6 +71,48 @@ impl Store {
         }
         store.collect_snapshots()?;
         Ok(Some((store, journal)))
+    }
+
+    /// User stop and application exit cannot wait behind a handoff writer.
+    /// The empty marker conveys only a veto, never permission to launch.
+    /// Ordinary installations with no disruptive operation write nothing.
+    pub fn request_stop(home: &Path) -> io::Result<()> {
+        match home.join(DIRECTORY).join(RECORD).symlink_metadata() {
+            Ok(meta) if meta.is_file() => (),
+            Ok(_) => return Err(invalid()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        #[cfg(unix)]
+        let root = crate::private::private_directory(home, DIRECTORY)?;
+        #[cfg(windows)]
+        let directory = crate::windows::PrivateDirectory::persistent(home, DIRECTORY)?;
+        #[cfg(windows)]
+        let root = directory.path();
+        create_or_open(&root.join(STOP))?.sync_all()?;
+        #[cfg(unix)]
+        File::open(root)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Fold a veto into the journal before deleting it. A crash on either
+    /// side of the rename is safe. Only startup and an explicit admission
+    /// may consume it, with the in-memory stop epoch still checked at apply.
+    pub fn reconcile_stop(&mut self) -> io::Result<Journal> {
+        let journal = self.read()?;
+        let marker = self.root.join(STOP);
+        match open_private(&marker) {
+            Ok(file) if file.metadata()?.len() == 0 => drop(file),
+            Ok(_) => return Err(invalid()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(journal),
+            Err(error) => return Err(error),
+        }
+        let stopped = self.update(&journal, Journal::stop)?;
+        self.verify()?;
+        fs::remove_file(marker)?;
+        #[cfg(unix)]
+        File::open(&self.root)?.sync_all()?;
+        Ok(stopped)
     }
 
     pub fn acquire(home: &Path) -> io::Result<Self> {
@@ -312,14 +355,36 @@ mod tests {
                 }
             );
             assert_eq!(lease.read_snapshot(&[8; 32], TARGET.target.id)?, [1]);
-            assert_eq!(
-                lease.read_snapshot(&[8; 32], later.target.id).is_ok(),
-                stopped
-            );
+            assert!(lease.read_snapshot(&[8; 32], later.target.id).is_err());
             assert!(Store::startup(home).is_err());
             drop(lease);
             assert_eq!(Store::startup(home)?.ok_or_else(invalid)?.1, resumed);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stop_during_exclusive_handoff_survives_a_late_commit_and_restart() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        Store::request_stop(home)?;
+        assert_eq!(fs::read_dir(home)?.count(), 0);
+        let mut store = Store::acquire(home)?;
+        let ready = store.reserve(&store.read()?, TARGET, None, &[material()?])?;
+        let applying = store.update(&ready, |j| j.apply(TARGET, None))?;
+        Store::request_stop(home)?;
+        Store::request_stop(home)?;
+        let observed = store.update(&applying, |j| j.verified(TARGET))?;
+        drop(store);
+        let (mut writer, journal) = Store::startup(home)?.ok_or_else(invalid)?;
+        assert_eq!(journal.resume(), Resume::Stopped);
+        assert_eq!(journal.active(), observed.active());
+        assert_eq!(writer.reconcile_stop()?, journal);
+        assert!(!writer.root.join(STOP).exists());
+        Store::request_stop(home)?;
+        let repeated = writer.reconcile_stop()?;
+        assert_eq!(repeated.resume(), Resume::Stopped);
+        assert!(repeated.revision() > journal.revision());
         Ok(())
     }
 

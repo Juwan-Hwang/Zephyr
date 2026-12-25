@@ -479,13 +479,13 @@ impl Journal {
         self.advance(change, Stage::Restoring(run), stage)
     }
 
-    /// Retain the references until owned resources have actually been retired.
+    /// Retain the active references until owned resources have actually been
+    /// retired. A reservation has no side effects and must not survive a stop,
+    /// otherwise it prevents an explicit new start after a crash.
     pub fn stop(&self) -> Result<Self, Error> {
         let mut next = self.next()?;
         next.stopped = true;
-        if next.pending_start().is_some() {
-            next.prepared = None;
-        }
+        next.prepared = None;
         Ok(next)
     }
 
