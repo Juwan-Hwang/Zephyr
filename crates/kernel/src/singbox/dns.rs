@@ -11,6 +11,79 @@ use std::{
 
 const LOST: ImpactCode = ImpactCode::ProtectionLost;
 
+// Mihomo has localhost available for address matching even when a rule
+// forbids a network lookup. Do not resolve other names as a side effect.
+pub(super) fn local_match(source: &Yaml) -> bool {
+    let skip = |line: &str| {
+        line.rsplit_once(',')
+            .is_some_and(|(_, flag)| flag.trim().eq_ignore_ascii_case("no-resolve"))
+    };
+    let inner: BTreeSet<_> = source
+        .get("rule-providers")
+        .and_then(Yaml::as_mapping)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, provider)| {
+            provider
+                .get("payload")?
+                .as_sequence()?
+                .iter()
+                .filter_map(Yaml::as_str)
+                .any(skip)
+                .then(|| name.as_str())
+                .flatten()
+        })
+        .collect();
+    source
+        .get("rules")
+        .and_then(Yaml::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(Yaml::as_str)
+        .any(|line| {
+            let mut parts = line.split(',').map(str::trim);
+            match parts
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase()
+                .as_str()
+            {
+                "RULE-SET" => skip(line) || parts.next().is_some_and(|tag| inner.contains(tag)),
+                "IP-CIDR" | "IP-CIDR6" | "IP6-CIDR" | "GEOIP" => skip(line),
+                _ => false,
+            }
+        })
+}
+
+fn local_server() -> Json {
+    json!({"type":"hosts","tag":"local-hosts","predefined":{"localhost":"127.0.0.1"}})
+}
+
+pub(super) fn local_rule() -> Json {
+    json!({"domain":["localhost"],"action":"resolve","server":"local-hosts"})
+}
+
+pub(super) fn supply_local_address(source: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {
+    if !local_match(source) {
+        return Ok(());
+    }
+    if source.get("hosts").is_some() {
+        return Err(LOST);
+    }
+    let at = super::fallback::mode_boundary(output)?;
+    output
+        .pointer_mut("/dns/servers")
+        .and_then(Json::as_array_mut)
+        .ok_or(LOST)?
+        .push(local_server());
+    output
+        .pointer_mut("/route/rules")
+        .and_then(Json::as_array_mut)
+        .ok_or(LOST)?
+        .insert(at, local_rule());
+    Ok(())
+}
+
 pub(super) fn listener(source: &Yaml) -> Result<Option<SocketAddr>, ImpactCode> {
     let Some(value) = source
         .get("dns")
@@ -452,9 +525,11 @@ impl BoundRules {
             .get("dns")
             .filter(|node| node.get("enable").and_then(Yaml::as_bool) != Some(false))
         else {
-            if resolver != "dns-local"
-                || actual
-                    != &json!({"servers":[{"type":"local","tag":"dns-local"}],"final":"dns-local"})
+            let mut servers = vec![json!({"type":"local","tag":"dns-local"})];
+            if local_match(source) {
+                servers.push(local_server());
+            }
+            if resolver != "dns-local" || actual != &json!({"servers":servers,"final":"dns-local"})
             {
                 return Err(LOST);
             }
@@ -494,6 +569,9 @@ impl BoundRules {
             None => None,
         };
         let rules = policies(&mut servers, dns, &main)?;
+        if local_match(source) {
+            servers.expected.push(local_server());
+        }
         let mut expected = json!({"servers":servers.expected,"final":main});
         let fields = expected.as_object_mut().ok_or(LOST)?;
         if !rules.is_empty() {

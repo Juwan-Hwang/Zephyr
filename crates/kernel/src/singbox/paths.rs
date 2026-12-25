@@ -1457,6 +1457,40 @@ mod tests {
     }
 
     #[test]
+    fn no_resolve_only_supplies_the_known_local_address() -> Result<(), PathIssue> {
+        let source = SOURCE.replace(
+            "'MATCH,G'",
+            "'IP-CIDR,127.0.0.0/8,REJECT,no-resolve','MATCH,DIRECT'",
+        );
+        for extra in ["", "dns: {enable: true, nameserver: ['127.0.0.1:15353']}\n"] {
+            let text = format!("{source}{extra}");
+            let mut candidate = bound(&text)?;
+            assert!(candidate.audit_routes().is_ok());
+            assert!(candidate.audit_dns().is_ok());
+            *candidate
+                .managed
+                .0
+                .output
+                .pointer_mut("/route/rules/4/domain/0")
+                .ok_or(PathIssue::Graph)? = json!("sample.invalid");
+            assert!(candidate.audit_routes().is_err());
+            let server = candidate
+                .managed
+                .0
+                .output
+                .pointer_mut("/dns/servers")
+                .and_then(Json::as_array_mut)
+                .and_then(|v| v.last_mut())
+                .ok_or(PathIssue::Graph)?;
+            *server
+                .pointer_mut("/predefined/localhost")
+                .ok_or(PathIssue::Graph)? = json!("192.0.2.1");
+            assert!(candidate.audit_dns().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn protection_requires_both_udp_filters_and_exact_port_order() -> Result<(), PathIssue> {
         let source = SOURCE.replace("'MATCH,G'", "'AND,((NETWORK,UDP),(DST-PORT,3478)),G','AND,((DST-PORT,19302),(NETWORK,UDP)),G','DST-PORT,53,REJECT','DST-PORT,853,REJECT','GEOIP,LAN,DIRECT,no-resolve','MATCH,G'");
         let mut candidate = bound(&source)?;
@@ -1468,7 +1502,7 @@ mod tests {
             .managed
             .0
             .output
-            .pointer_mut("/route/rules/5/rules/0/port/0")
+            .pointer_mut("/route/rules/6/rules/0/port/0")
             .ok_or(PathIssue::Graph)? = json!(80);
         assert_eq!(
             candidate.audit_routes().err().map(|issue| issue.source),

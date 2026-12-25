@@ -295,6 +295,15 @@ impl BoundRules {
             index: mode_boundary(output).map_err(|code| RouteIssue { source: 0, code })?,
             spans: Vec::new(),
         };
+        if super::dns::local_match(source) {
+            if cursor.rules.get(cursor.index) != Some(&super::dns::local_rule()) {
+                return Err(RouteIssue {
+                    source: 0,
+                    code: ImpactCode::ProtectionLost,
+                });
+            }
+            cursor.index += 1;
+        }
         let tags = self.managed.0.public_tags();
         if !matches!(last_target, "REJECT" | "REJECT-DROP") && !tags.contains(last_target) {
             return Err(RouteIssue {

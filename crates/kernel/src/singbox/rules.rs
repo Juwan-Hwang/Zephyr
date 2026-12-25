@@ -450,7 +450,7 @@ mod tests {
                     .pointer_mut("/route/rules")
                     .and_then(Value::as_array_mut)
                     .ok_or(RuleIssue::Missing)?;
-                let at = if resolve && !no_resolve { 5 } else { 6 };
+                let at = if resolve && !no_resolve { 5 } else { 6 } + usize::from(no_resolve);
                 assert_eq!(rules.remove(at), json!({"action":"resolve"}));
                 assert_eq!(
                     candidate.audit_routes().err().map(|issue| issue.code),
@@ -477,7 +477,7 @@ mod tests {
                     .bind(BTreeMap::new())?;
                 assert!(bound.audit_routes().is_ok());
                 assert_eq!(
-                    bound.managed.0.output.pointer("/route/rules/4/rule_set/0"),
+                    bound.managed.0.output.pointer("/route/rules/5/rule_set/0"),
                     Some(&json!("server"))
                 );
             }

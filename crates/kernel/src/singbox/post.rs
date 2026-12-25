@@ -78,6 +78,8 @@ impl Translation {
         apply_cache(&mut self, host.profile_id)?;
         super::dns::scope_resolvers(&self.source, &mut self.output)
             .map_err(|_issue| HostIssue::Protection)?;
+        super::dns::supply_local_address(&self.source, &mut self.output)
+            .map_err(|_issue| HostIssue::Protection)?;
         if let Some(address) =
             super::dns::listener(&self.source).map_err(|_issue| HostIssue::Protection)?
         {
