@@ -23,6 +23,10 @@ const LOCK: &str = "owner";
 const RECORD: &str = "transition.v1";
 const LIMIT: u64 = 16 * 1024;
 
+// The protected archive references are part of the same atomic rename as
+// their snapshots. No profile data, execution authority or path is recorded.
+type References = Vec<([u8; 16], Vec<[u8; 32]>)>;
+
 pub struct Store {
     owner: File,
     root: PathBuf,
@@ -77,10 +81,39 @@ impl Store {
     /// Only a missing record is empty. A torn record, unrecognized field,
     /// stale copy from another slot or permission failure must block startup.
     pub fn read(&self) -> io::Result<Journal> {
-        self.read_slot(RECORD)?.map_or_else(
-            || Ok(Journal::default()),
-            |bytes| serde_json::from_slice(&bytes).map_err(|_malformed| invalid()),
-        )
+        self.record().map(|(journal, _pins)| journal)
+    }
+
+    fn record(&self) -> io::Result<(Journal, References)> {
+        let Some(bytes) = self.read_slot(RECORD)? else {
+            return Ok((Journal::default(), Vec::new()));
+        };
+        let (journal, references): (Journal, References) =
+            serde_json::from_slice(&bytes).map_err(|_malformed| invalid())?;
+        let mut ids = journal.snapshot_ids();
+        if references.len() != ids.len()
+            || references
+                .iter()
+                .any(|(id, pins)| !ids.remove(id) || pins.len() > 2)
+        {
+            return Err(invalid());
+        }
+        Ok((journal, references))
+    }
+
+    /// Called with the exclusive archive lease. A missing record is empty,
+    /// while an unreadable record blocks removal, including during repair.
+    pub(crate) fn permits_removal(
+        &self,
+        digest: &zephyr_kernel::manifest::Sha256Hex,
+    ) -> io::Result<()> {
+        let mut archive = [0; 32];
+        hex::decode_to_slice(digest.as_str(), &mut archive).map_err(|_hex| invalid())?;
+        let (_, references) = self.record()?;
+        if references.iter().any(|(_, pins)| pins.contains(&archive)) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(())
     }
 
     /// Recheck the full expected record, including the stop flag. If syncing
@@ -100,14 +133,20 @@ impl Store {
         fresh: &[SealedSnapshot],
         advance: impl FnOnce(&Journal) -> Result<Journal, Error>,
     ) -> io::Result<Journal> {
-        if self.uncertain || self.read()? != *expected {
+        let (current, mut references) = self.record()?;
+        if self.uncertain || current != *expected {
             return Err(io::Error::other(Error::Stale));
         }
         let next = advance(expected).map_err(io::Error::other)?;
         if Some(next.revision()) != expected.revision().checked_add(1) {
             return Err(invalid());
         }
-        let data = serde_json::to_vec(&next).map_err(|_encoding| invalid())?;
+        let keep = next.snapshot_ids();
+        references.retain(|(id, _)| keep.contains(id));
+        for item in fresh {
+            references.push(item.references(self.root.parent().ok_or_else(invalid)?)?);
+        }
+        let data = serde_json::to_vec(&(&next, references)).map_err(|_encoding| invalid())?;
         self.publish_snapshots(expected, &next, fresh)?;
         self.replace(RECORD, &data)?;
         Ok(next)

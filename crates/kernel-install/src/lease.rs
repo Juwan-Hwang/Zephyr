@@ -222,6 +222,13 @@ fn retire(
     let file = lock_file(&home, digest)?;
     file.try_lock()?;
     let exclusive = Lease(file);
+    // Retired names are never executable. Leave their cleanup available even
+    // if a newer installation now owns the same digest. Both locks are try-only.
+    if !cleanup_only {
+        if let Some(store) = crate::recovery::Store::existing(root)? {
+            store.permits_removal(digest)?;
+        }
+    }
     let retired = child_dir(&home, ".retired")?.join(name);
     if !cleanup_only && is_directory(&target)? {
         if is_directory(&retired)? {
@@ -241,6 +248,68 @@ mod tests {
     use super::*;
     use crate::{StagedBuild, VerifiedBuild};
     use std::error::Error;
+
+    #[test]
+    fn rollback_pins_survive_restart_and_release_only_after_retirement(
+    ) -> Result<(), Box<dyn Error>> {
+        use crate::recovery::{SealedSnapshot, Store};
+        use zephyr_kernel::recovery::{Change, Journal, Run, Snapshot};
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let install = |lib: &[u8]| -> Result<_, Box<dyn Error>> {
+            let (plan, bytes) = crate::tests::fixture(lib, false)?;
+            StagedBuild::extract(home, plan.clone(), &bytes)?.publish()?;
+            Ok(VerifiedBuild::open_plan(home, plan)?)
+        };
+        let old = install(b"old")?;
+        let target = install(b"new")?;
+        let other = install(b"unrelated")?.receipt();
+        let snapshot = |n: u8| Snapshot {
+            id: [n; 16],
+            run: Run {
+                session: [2; 16],
+                instance: u64::from(n),
+                apply: 0,
+            },
+        };
+        let base = Some(snapshot(1));
+        let change = Change {
+            operation: 2,
+            target: snapshot(2),
+        };
+        let seal = |n: u8| SealedSnapshot::seal(&[1; 32], snapshot(n).id, vec![n]);
+        let pair = [seal(1)?.pin(&old)?, seal(2)?.pin(&target)?];
+        let builds = [old.receipt(), target.receipt()];
+        drop((old, target));
+        let assert_protected = || {
+            for build in &builds {
+                assert_eq!(
+                    build.uninstall(home).err().map(|e| e.kind()),
+                    Some(io::ErrorKind::WouldBlock)
+                );
+            }
+        };
+        assert_protected();
+        let wrong = tempfile::tempdir()?;
+        assert!(Store::acquire(wrong.path())?
+            .reserve(&Journal::default(), change, base, &pair)
+            .is_err());
+        let mut store = Store::acquire(home)?;
+        let prepared = store.reserve(&Journal::default(), change, base, &pair)?;
+        drop((pair, store));
+        assert_protected();
+        other.uninstall(home)?.cleanup()?;
+        let mut resumed = Store::acquire(home)?;
+        let applying = resumed.update(&prepared, |j| j.apply(change, base))?;
+        let stopped = resumed.update(&applying, Journal::stop)?;
+        drop(resumed);
+        assert_protected();
+        Store::acquire(home)?.update(&stopped, Journal::start_after_stop)?;
+        for build in builds {
+            build.uninstall(home)?.cleanup()?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn interrupted_publication_can_be_found_and_retired_offline() -> Result<(), Box<dyn Error>> {

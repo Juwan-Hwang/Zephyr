@@ -69,7 +69,7 @@ impl NativeAttachment {
         check_native_privileges()?;
         let build = checked.checked_native(&self.source, &self.files)?;
         let bytes = self.encode(&launch(build)?, context)?;
-        SealedSnapshot::seal(key, id, bytes)
+        SealedSnapshot::seal(key, id, bytes)?.pin(build)
     }
 
     fn encode(&self, build: &[u8], context: &[u8]) -> io::Result<Vec<u8>> {

@@ -5,6 +5,7 @@ use aes_gcm::{aead::Generate as _, AeadInOut as _, Aes256Gcm, KeyInit as _, Nonc
 use std::{
     fs,
     io::{self, Read as _},
+    path::{Path, PathBuf},
 };
 use zephyr_kernel::recovery::{Change, Journal, Snapshot};
 
@@ -23,6 +24,13 @@ fn filename(id: [u8; 16]) -> String {
 pub struct SealedSnapshot {
     id: [u8; 16],
     bytes: Vec<u8>,
+    builds: Vec<BuildPin>,
+}
+
+struct BuildPin {
+    root: PathBuf,
+    digest: [u8; 32],
+    _lease: crate::lease::Lease,
 }
 
 impl SealedSnapshot {
@@ -36,7 +44,41 @@ impl SealedSnapshot {
             .encrypt_in_place(&nonce, filename(id).as_bytes(), &mut bytes)
             .map_err(|_seal| invalid())?;
         bytes.extend_from_slice(&nonce);
-        Ok(Self { id, bytes })
+        Ok(Self {
+            id,
+            bytes,
+            builds: Vec::new(),
+        })
+    }
+
+    /// Keep a shared lease until the journal has acquired the reference.
+    /// A locally discovered slot alone cannot register a build.
+    pub(crate) fn pin(mut self, build: &crate::VerifiedBuild) -> io::Result<Self> {
+        let home = build
+            .dir
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(invalid)?;
+        let root = home.parent().ok_or_else(invalid)?.to_owned();
+        let mut digest = [0; 32];
+        hex::decode_to_slice(build.plan.expected_sha256.as_str(), &mut digest)
+            .map_err(|_hex| invalid())?;
+        if self.builds.len() >= 2 || self.builds.iter().any(|pin| pin.digest == digest) {
+            return Err(invalid());
+        }
+        self.builds.push(BuildPin {
+            root,
+            digest,
+            _lease: crate::lease::acquire(home, &build.plan)?,
+        });
+        Ok(self)
+    }
+
+    pub(super) fn references(&self, root: &Path) -> io::Result<([u8; 16], Vec<[u8; 32]>)> {
+        if self.builds.iter().any(|pin| pin.root != root) {
+            return Err(invalid());
+        }
+        Ok((self.id, self.builds.iter().map(|pin| pin.digest).collect()))
     }
 }
 

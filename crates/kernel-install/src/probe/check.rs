@@ -735,12 +735,18 @@ mod tests {
         ];
         let reserved = store.reserve(&store.read()?, change, Some(old), &pair)?;
         store.update(&reserved, |j| j.apply(change, Some(old)))?;
-        drop((store, snapshot));
+        drop((store, snapshot, pair));
         fs::write(&path, b"{}")?;
         assert!(checked.run_command().is_err());
         drop(checked);
         assert!(!path.exists());
-        let reopened = Store::acquire(home.path())?;
+        assert_eq!(
+            crate::uninstall(home.path(), kind)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        let mut reopened = Store::acquire(home.path())?;
         let image = crate::NativeImage::open(&reopened, &key, old.id)?;
         assert!(image.context() == b"old profile");
         let (recovered, receipt) =
@@ -749,6 +755,9 @@ mod tests {
         assert!(fs::read(receipt.path())? == original);
         assert!(fs::read(receipt.working_directory().join("local.json"))? == dependency);
         drop(receipt);
+        let stopped = reopened.update(&reopened.read()?, zephyr_kernel::recovery::Journal::stop)?;
+        reopened.update(&stopped, zephyr_kernel::recovery::Journal::start_after_stop)?;
+        drop(reopened);
         crate::uninstall(home.path(), kind)?.cleanup()?;
         Ok(())
     }
