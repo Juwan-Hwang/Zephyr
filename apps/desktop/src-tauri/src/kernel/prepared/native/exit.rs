@@ -87,9 +87,12 @@ impl ExtensionExit {
         })
         .await
         .map_err(|_worker| Failure::Frozen)??;
-        let lifecycle = Lifecycle::acquire(app).await.map_err(|issue| match issue {
-            Issue::Busy => Failure::Busy,
-            _ => Failure::Frozen,
+        let lifecycle = Lifecycle::acquire(app).await.map_err(|issue| {
+            if issue == Issue::Busy {
+                Failure::Busy
+            } else {
+                Failure::Frozen
+            }
         })?;
         let handle = app.clone();
         tokio::task::spawn_blocking(move || {

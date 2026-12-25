@@ -100,9 +100,12 @@ fn try_admit_retry<T>(
 ) -> Result<T, Failure> {
     // Only a lock miss before the callback can requeue an exit. In particular,
     // a failed journal write after charging a retry must remain frozen.
-    try_publish(files, || Ok(admit())).map_err(|issue| match issue {
-        managed::Error::State(Issue::Busy) => Failure::Busy,
-        _ => Failure::Frozen,
+    try_publish(files, || Ok(admit())).map_err(|issue| {
+        if issue == managed::Error::State(Issue::Busy) {
+            Failure::Busy
+        } else {
+            Failure::Frozen
+        }
     })?
 }
 
