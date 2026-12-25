@@ -1,6 +1,7 @@
 //! Scoped, read-only preparation. The source and the rendered config never
 //! grant access to a local path, private URL or temporary global mode.
 mod pool;
+mod render;
 mod runtime;
 use crate::core_manager::core::fetch_util::{fetch_dependency, DependencyError, DependencyRoute};
 use futures_util::{stream, StreamExt as _};
@@ -179,7 +180,10 @@ impl Key {
 }
 
 #[derive(Default)]
-pub struct Store(Pool<Key>);
+pub struct Store {
+    pool: Pool<Key>,
+    cache: render::Cache,
+}
 
 struct Batch<K>(BTreeMap<K, Loaded>);
 
@@ -197,7 +201,7 @@ impl<K: Ord + Clone> Batch<K> {
             if item.stale {
                 expired.push(item.sample.fetched);
             } else if key.file().is_none() {
-                store.0.remember(&key, &item.sample);
+                store.pool.remember(&key, &item.sample);
             }
         }
     }
@@ -221,7 +225,7 @@ impl Store {
                 let scope = Arc::clone(policy);
                 let source = key.clone();
                 let item = self
-                    .0
+                    .pool
                     .load(&key, policy.flight(), duration, move |slot| async move {
                         scope.fetch(&source, slot).await
                     })
@@ -243,6 +247,7 @@ impl Store {
 }
 
 /// The desktop takes one immutable source snapshot before leaving the locks.
+#[derive(PartialEq, Eq)]
 pub struct Input {
     pub source: Arc<str>,
     pub controller_port: u16,
@@ -253,6 +258,7 @@ pub struct Input {
     pub selections: Vec<(String, String, managed::SelectionOrigin)>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Speed {
     pub owner: String,
     pub username: String,
@@ -279,6 +285,7 @@ impl From<Failure> for Issue {
 
 pub struct Candidate {
     audited: managed::AuditedConfig,
+    controller_secret: String,
     checked: CheckedConfig,
     expired: Vec<Instant>,
     // Retain the exact provider payloads even if newer entries replace them.
@@ -289,6 +296,11 @@ impl Candidate {
     #[must_use]
     pub const fn audited(&self) -> &managed::AuditedConfig {
         &self.audited
+    }
+
+    #[must_use]
+    pub fn controller_secret(&self) -> &str {
+        &self.controller_secret
     }
 
     #[must_use]
@@ -358,77 +370,28 @@ impl Store {
         build: ProbedBuild,
         active: &Active,
     ) -> Result<Candidate, Issue> {
-        let source = Arc::clone(&input.source);
-        let profile = policy.profile.clone();
-        let scope = policy.scope;
-        let plan = work(active, move || {
-            ProviderPlan::collect(&source, &profile, scope).map_err(Issue::Source)
-        })
-        .await?;
-        let providers = self
-            .batch(policy, plan.requests(), Key::Provider, PROVIDER_BYTES)
-            .await?;
-        let contents = providers.contents();
-        let snapshot = Arc::clone(input);
-        let features = build.evidence.features().clone();
-        let profile_id = policy.profile.clone();
-        let pending = work(active, move || {
-            let host = managed::Host {
-                controller_port: snapshot.controller_port,
-                secret: &snapshot.secret,
-                profile_id: &profile_id,
-            };
-            let speed = snapshot.speed.as_ref().map(|proof| managed::SpeedTest {
-                owner: &proof.owner,
-                username: &proof.username,
-                password: &proof.password,
-                port: proof.port,
-            });
-            let trust = if snapshot.approved_native_revision.is_some_and(|revision| {
-                revision == <[u8; 32]>::from(Sha256::digest(snapshot.source.as_bytes()))
-            }) {
-                managed::NativeTrust::ApprovedSnapshot
-            } else {
-                managed::NativeTrust::Unconfirmed
-            };
-            let inputs = plan.bind(contents).map_err(Issue::Source)?;
-            managed::prepare(
-                &snapshot.source,
-                &features,
-                inputs,
-                trust,
-                &host,
-                speed.as_ref(),
-                scope,
-            )
-            .map_err(Issue::Prepare)
-        })
-        .await?;
-        let rules = self
-            .batch(policy, pending.requests(), Key::Rule, RULE_BYTES)
-            .await?;
-        let attachments = rules.contents();
-        let choices = Arc::clone(input);
+        use rand::RngExt as _;
+        let render::Snapshot {
+            render,
+            providers,
+            rules,
+        } = self.render(policy, input, &build.evidence, active).await?;
         let live = Arc::clone(active);
-        let (audited, checked) = work(active, move || {
-            let selections: Vec<_> = choices
-                .selections
-                .iter()
-                .map(|(group, member, origin)| managed::Selection {
-                    group,
-                    member,
-                    origin: *origin,
-                })
+        let cached = Arc::clone(&render);
+        let (audited, checked, controller_secret) = work(active, move || {
+            let secret: String = rand::rng()
+                .sample_iter(rand::distr::Alphanumeric)
+                .take(32)
+                .map(char::from)
                 .collect();
-            let audited = pending
-                .bind(attachments)
-                .map_err(Issue::Rule)?
-                .finish(&selections)
+            let audited = cached
+                .template
+                .rotate_controller(&secret)
                 .map_err(Issue::Audit)?;
             let checked = build
                 .check_managed(&audited, &*live)
                 .map_err(|_e| Issue::Check)?;
-            Ok((audited, checked))
+            Ok((audited, checked, secret))
         })
         .await?;
         if !active() {
@@ -438,8 +401,10 @@ impl Store {
         let mut expired = Vec::new();
         providers.checked(self, Key::Provider, &mut expired);
         rules.checked(self, Key::Rule, &mut expired);
+        self.cache.remember(&render);
         Ok(Candidate {
             audited,
+            controller_secret,
             checked,
             expired,
             providers,
@@ -572,6 +537,7 @@ mod tests {
             conn.write_all(response.as_bytes()).await
         };
         let store = Store::default();
+        let evidence = build.evidence.clone();
         let check = Box::pin(store.check(
             Arc::clone(&policy),
             Arc::clone(&input),
@@ -616,6 +582,48 @@ mod tests {
             .await
             .map_err(|e| format!("second check {e:?}"))?;
         assert!(second.stale_ages().is_empty());
+        // Explicit checks always validate fresh bytes. A hit shares the
+        // immutable audit, with no second conversion or stale file reuse.
+        assert!(std::ptr::eq(
+            first.audited().paths(),
+            second.audited().paths()
+        ));
+        assert!(first.controller_secret() != second.controller_secret());
+        assert_eq!(
+            first.audited().effective_output(),
+            second.audited().effective_output()
+        );
+        assert_ne!(
+            checked.rendered_sha256(),
+            second
+                .checked(false)
+                .map_err(|_e| "stale")?
+                .rendered_sha256()
+        );
+        let active: Active = Arc::new(|| true);
+        let refresh = || store.render(&policy, &input, &evidence, &active);
+        fs::write(&local, b"payload: [changed.invalid]\n")?;
+        let edited = refresh().await.map_err(|e| format!("local change {e:?}"))?;
+        assert_ne!(
+            edited.render.template.effective_output(),
+            first.audited().effective_output()
+        );
+        fs::write(&local, b"payload: [local.invalid]\n")?;
+        let rule = first.audited().manifest().keys().next().ok_or("rule key")?;
+        let key = Key::Rule(rule.clone());
+        let replacement = store
+            .pool
+            .load(&key, policy.flight(), None, |_| async {
+                Ok(body.replace("remote.invalid", "new.invalid").into_bytes())
+            })
+            .await
+            .map_err(|_e| "refresh")?;
+        store.pool.remember(&key, &replacement.sample);
+        let changed = refresh().await.map_err(|e| format!("rule change {e:?}"))?;
+        assert_ne!(
+            changed.render.template.effective_output(),
+            first.audited().effective_output()
+        );
         fs::remove_file(local)?;
         assert!(matches!(
             store

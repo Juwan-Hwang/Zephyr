@@ -1,0 +1,239 @@
+//! Process-local, one-entry render cache. A hit may reuse an audit only.
+//! It grants neither permission to start nor evidence about a running process.
+use super::{
+    managed, work, Active, Batch, Failure, Input, Issue, Key, Policy, ProviderKey, ProviderPlan,
+    RuleKey, Store, PROVIDER_BYTES, RULE_BYTES,
+};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use zephyr_kernel_install::ProbeEvidence;
+
+// The immutable injected YAML covers effective preferences, platform-specific
+// injections and ports. The translator and policy are fixed by this executable.
+// Keep structural boundaries (including optional approvals and proof fields),
+// not a concatenation of user-controlled strings. Payloads are checked below.
+#[derive(PartialEq, Eq)]
+struct KeyInputs {
+    input: Arc<Input>,
+    profile: String,
+    scope: [u8; 32],
+    evidence: ProbeEvidence,
+}
+
+pub(super) struct Render {
+    key: KeyInputs,
+    pub(super) template: managed::AuditedConfig,
+}
+
+#[derive(Default)]
+pub(super) struct Cache(Mutex<Option<Arc<Render>>>);
+
+impl Cache {
+    fn last(&self) -> Option<Arc<Render>> {
+        self.0.lock().ok()?.clone()
+    }
+
+    pub(super) fn remember(&self, rendered: &Arc<Render>) {
+        if let Ok(mut slot) = self.0.lock() {
+            let displaced = slot.replace(Arc::clone(rendered));
+            drop(slot);
+            drop(displaced);
+        }
+    }
+}
+
+pub(super) struct Snapshot {
+    pub(super) render: Arc<Render>,
+    pub(super) providers: Batch<ProviderKey>,
+    pub(super) rules: Batch<RuleKey>,
+}
+
+fn requests<K: Ord + Clone, V>(manifest: &BTreeMap<K, (Duration, V)>) -> BTreeMap<K, Duration> {
+    manifest
+        .iter()
+        .map(|(k, (interval, _))| (k.clone(), *interval))
+        .collect()
+}
+
+impl Render {
+    fn same_providers(&self, batch: &Batch<ProviderKey>) -> bool {
+        let manifest = self.template.providers();
+        manifest.len() == batch.0.len()
+            && manifest.iter().all(|(key, (_, digest))| {
+                batch.0.get(key).is_some_and(|item| {
+                    <[u8; 32]>::from(Sha256::digest(&item.sample.bytes)) == *digest
+                })
+            })
+    }
+
+    fn same_rules(&self, batch: &Batch<RuleKey>) -> bool {
+        let manifest = self.template.manifest();
+        manifest.len() == batch.0.len()
+            && manifest.iter().all(|(key, (_, path))| {
+                let Some(previous) = self.template.files().get(path) else {
+                    return false;
+                };
+                batch.0.get(key).is_some_and(|item| {
+                    Arc::ptr_eq(&item.sample.bytes, previous) || item.sample.bytes == *previous
+                })
+            })
+    }
+}
+
+impl KeyInputs {
+    fn collect(&self) -> Result<ProviderPlan, Issue> {
+        ProviderPlan::collect(&self.input.source, &self.profile, self.scope).map_err(Issue::Source)
+    }
+
+    fn translate(
+        &self,
+        plan: ProviderPlan,
+        providers: &Batch<ProviderKey>,
+    ) -> Result<managed::PendingRules, Issue> {
+        let input = &self.input;
+        let host = managed::Host {
+            controller_port: input.controller_port,
+            secret: &input.secret,
+            profile_id: &self.profile,
+        };
+        let speed = input.speed.as_ref().map(|proof| managed::SpeedTest {
+            owner: &proof.owner,
+            username: &proof.username,
+            password: &proof.password,
+            port: proof.port,
+        });
+        let trust = if input.approved_native_revision.is_some_and(|revision| {
+            revision == <[u8; 32]>::from(Sha256::digest(input.source.as_bytes()))
+        }) {
+            managed::NativeTrust::ApprovedSnapshot
+        } else {
+            managed::NativeTrust::Unconfirmed
+        };
+        managed::prepare(
+            &input.source,
+            self.evidence.features(),
+            plan.bind(providers.contents()).map_err(Issue::Source)?,
+            trust,
+            &host,
+            speed.as_ref(),
+            self.scope,
+        )
+        .map_err(Issue::Prepare)
+    }
+
+    fn finish(
+        self,
+        pending: managed::PendingRules,
+        rules: &Batch<RuleKey>,
+    ) -> Result<Render, Issue> {
+        let selections: Vec<_> = self
+            .input
+            .selections
+            .iter()
+            .map(|(group, member, origin)| managed::Selection {
+                group,
+                member,
+                origin: *origin,
+            })
+            .collect();
+        let template = pending
+            .bind(rules.contents())
+            .map_err(Issue::Rule)?
+            .finish(&selections)
+            .map_err(Issue::Audit)?;
+        Ok(Render {
+            key: self,
+            template,
+        })
+    }
+}
+
+impl Store {
+    pub(super) async fn render(
+        &self,
+        policy: &Arc<Policy>,
+        input: &Arc<Input>,
+        evidence: &ProbeEvidence,
+        active: &Active,
+    ) -> Result<Snapshot, Issue> {
+        let inputs = KeyInputs {
+            input: Arc::clone(input),
+            profile: policy.profile.clone(),
+            scope: policy.scope,
+            evidence: evidence.clone(),
+        };
+        let last = self.cache.last();
+        let (key, prior, plan, sources) = work(active, move || {
+            if let Some(prior) = last.filter(|render| render.key == inputs) {
+                let sources = requests(prior.template.providers());
+                Ok((inputs, Some(prior), None, sources))
+            } else {
+                let plan = inputs.collect()?;
+                let sources = plan.requests().clone();
+                Ok((inputs, None, Some(plan), sources))
+            }
+        })
+        .await?;
+        let downloaded = self
+            .batch(policy, &sources, Key::Provider, PROVIDER_BYTES)
+            .await?;
+        // A changed provider can change the set of rule references. Do not
+        // contact the previous rule origins until all providers match.
+        let (providers, reusable) = work(active, move || {
+            let reusable = prior.filter(|old| old.same_providers(&downloaded));
+            Ok((downloaded, reusable))
+        })
+        .await?;
+        let prefetched = if let Some(old) = reusable {
+            let wanted = requests(old.template.manifest());
+            let batch = self.batch(policy, &wanted, Key::Rule, RULE_BYTES).await?;
+            let (render, rules, identical) = work(active, move || {
+                let identical = old.same_rules(&batch);
+                Ok((old, batch, identical))
+            })
+            .await?;
+            if identical {
+                return Ok(Snapshot {
+                    render,
+                    providers,
+                    rules,
+                });
+            }
+            Some((wanted, rules))
+        } else {
+            None
+        };
+        let (checked_key, pending, bound) = work(active, move || {
+            let collected = match plan {
+                Some(value) => value,
+                None => key.collect()?,
+            };
+            if collected.requests() != &sources {
+                return Err(Failure::Policy.into());
+            }
+            let pending = key.translate(collected, &providers)?;
+            Ok((key, pending, providers))
+        })
+        .await?;
+        let rules = match prefetched {
+            Some((wanted, rules)) if &wanted == pending.requests() => rules,
+            _ => {
+                self.batch(policy, pending.requests(), Key::Rule, RULE_BYTES)
+                    .await?
+            }
+        };
+        work(active, move || {
+            let render = Arc::new(checked_key.finish(pending, &rules)?);
+            Ok(Snapshot {
+                render,
+                providers: bound,
+                rules,
+            })
+        })
+        .await
+    }
+}
