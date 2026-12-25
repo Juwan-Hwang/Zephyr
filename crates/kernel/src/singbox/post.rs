@@ -165,14 +165,11 @@ pub(super) fn fake_ip_database(
         .get("profile")
         .and_then(|v| v.get("store-fake-ip"))
         .map_or(Ok(true), |v| v.as_bool().ok_or(HostIssue::Cache))?;
-    let fake_ip = persist
-        && source.get("dns").is_some_and(|dns| {
-            dns.get("enable").and_then(Yaml::as_bool) == Some(true)
-                && dns.get("enhanced-mode").and_then(Yaml::as_str) == Some("fake-ip")
-        });
-    Ok(fake_ip.then(|| {
+    let pool = super::dns::pool(source).map_err(|_invalid| HostIssue::Cache)?;
+    Ok(pool.filter(|_| persist).map(|address| {
         let profile = hex::encode(Sha256::digest(profile_id.as_bytes()));
-        format!("fakeip-{profile}.db")
+        let range = hex::encode(address);
+        format!("fakeip-{profile}-{range}.db")
     }))
 }
 

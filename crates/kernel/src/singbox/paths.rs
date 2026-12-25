@@ -1117,6 +1117,26 @@ mod tests {
         let secret = "1234567890abcdef1234567890abcdef";
         assert!(persistent.fake_ip_database().is_some());
         assert!(transient.fake_ip_database().is_none());
+        let different_pool = |range: &str| {
+            source.replace(
+                "enable: true,",
+                &format!("enable: true, fake-ip-range: '{range}',"),
+            )
+        };
+        assert_eq!(
+            persistent.fake_ip_database(),
+            audit(&different_pool("198.18.0.1/16"))?.fake_ip_database()
+        );
+        for range in ["198.19.0.1/16", "198.18.0.1/17"] {
+            let text = different_pool(range);
+            let changed = audit(&text)?;
+            assert_ne!(persistent.fake_ip_database(), changed.fake_ip_database());
+            assert!(PendingSignal::prepare(Arc::clone(&persistent), &changed, secret).is_none());
+            let without_store = audit(&format!("{text}profile: {{store-fake-ip: false}}\n"))?;
+            assert!(
+                PendingSignal::prepare(Arc::clone(&transient), &without_store, secret).is_none()
+            );
+        }
         assert!(PendingSignal::prepare(Arc::clone(&persistent), &transient, secret).is_none());
         assert!(PendingSignal::prepare(transient, &persistent, secret).is_none());
         let next = audit(&source.replace("MATCH,G", "MATCH,REJECT"))?;

@@ -42,6 +42,7 @@ struct Audit {
     remember: bool,
     profile_id: String,
     fake_ip_database: Option<String>,
+    pool: Option<[u8; 5]>,
     files: BTreeMap<String, Arc<[u8]>>,
     providers: ProviderManifest,
     manifest: BTreeMap<RuleKey, (FetchPolicy, String)>,
@@ -135,6 +136,10 @@ impl AuditedConfig {
     #[must_use]
     pub fn fake_ip_database(&self) -> Option<&str> {
         self.audit.fake_ip_database.as_deref()
+    }
+
+    pub(crate) fn fake_ip_pool(&self) -> Option<[u8; 5]> {
+        self.audit.pool
     }
 
     #[must_use]
@@ -308,6 +313,7 @@ impl BoundRules {
                 controller_port: listeners.controller_port,
                 profile_id: self.managed.1,
                 fake_ip_database,
+                pool: super::dns::pool(&translation.source).map_err(AuditIssue::Dns)?,
                 files: self.files,
                 providers: translation.providers,
                 manifest: self.manifest,

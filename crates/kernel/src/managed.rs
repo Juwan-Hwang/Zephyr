@@ -69,6 +69,7 @@ impl PendingSignal {
             || host.secret == fresh_secret
             || previous.effective_output() == candidate.effective_output()
             || previous.fake_ip_database() != candidate.fake_ip_database()
+            || previous.fake_ip_pool() != candidate.fake_ip_pool()
             || previous.files() != candidate.files()
         {
             return None;

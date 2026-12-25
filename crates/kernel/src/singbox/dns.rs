@@ -388,6 +388,29 @@ fn prioritize(dns: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {
     Ok(())
 }
 
+fn pool_range(dns: &Yaml) -> Result<&str, ImpactCode> {
+    dns.get("fake-ip-range")
+        .map_or(Ok("198.18.0.1/16"), |v| v.as_str().ok_or(LOST))
+}
+
+/// The pinned target receives only an IPv4 pool. Include the actual starting
+/// address (even its host bits) and prefix length, independent of spelling.
+pub(super) fn pool(source: &Yaml) -> Result<Option<[u8; 5]>, ImpactCode> {
+    let Some(dns) = source.get("dns").filter(|dns| {
+        dns.get("enable").and_then(Yaml::as_bool) == Some(true)
+            && dns.get("enhanced-mode").and_then(Yaml::as_str) == Some("fake-ip")
+    }) else {
+        return Ok(None);
+    };
+    let (address, prefix) = pool_range(dns)?.split_once('/').ok_or(LOST)?;
+    let [a, b, c, d] = address
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_address| LOST)?
+        .octets();
+    let bits = prefix.parse::<u8>().ok().filter(|n| *n <= 32).ok_or(LOST)?;
+    Ok(Some([a, b, c, d, bits]))
+}
+
 fn policies<'a>(servers: &mut Servers<'a>, dns: &'a Yaml) -> Result<Vec<Json>, ImpactCode> {
     let mut rules = Vec::new();
     if let Some(items) = dns.get("nameserver-policy") {
@@ -408,9 +431,7 @@ fn policies<'a>(servers: &mut Servers<'a>, dns: &'a Yaml) -> Result<Vec<Json>, I
         if let Some(synthetic) = synthesis(dns)? {
             rules.splice(..0, synthetic);
         }
-        let range = dns
-            .get("fake-ip-range")
-            .map_or(Ok("198.18.0.1/16"), |v| v.as_str().ok_or(LOST))?;
+        let range = pool_range(dns)?;
         // The synthetic branch still accepts both query types. Without an
         // IPv6 pool, sing-box returns an empty AAAA without a real lookup.
         let fake = json!({"type":"fakeip","tag":"dns-fakeip","inet4_range":range});

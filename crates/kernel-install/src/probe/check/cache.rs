@@ -25,11 +25,18 @@ pub(super) struct Binding {
 impl Binding {
     pub(super) fn attach(home: &Path, work: &Path, name: &str) -> io::Result<(Self, File)> {
         // The name is derived from audited metadata, never from user JSON.
-        let hash = name
+        let (hash, pool) = name
             .strip_prefix("fakeip-")
             .and_then(|value| value.strip_suffix(".db"))
+            .and_then(|value| value.split_once('-'))
             .ok_or_else(invalid)?;
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if hash.len() != 64
+            || pool.len() != 10
+            || !hash
+                .bytes()
+                .chain(pool.bytes())
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
             return Err(invalid());
         }
         #[cfg(unix)]
@@ -82,7 +89,7 @@ mod tests {
         let home = root.path();
         let work = tempfile::tempdir_in(home)?;
         let next = tempfile::tempdir_in(home)?;
-        let name = format!("fakeip-{}.db", "a".repeat(64));
+        let name = format!("fakeip-{}-c612000110.db", "a".repeat(64));
         let attach = |dir: &Path| Binding::attach(home, dir, &name);
         let (binding, lease) = attach(work.path())?;
         fs::write(&binding.link, b"first")?;
@@ -90,7 +97,14 @@ mod tests {
             attach(next.path()).err().map(|error| error.kind()),
             Some(io::ErrorKind::WouldBlock)
         );
-        let other = format!("fakeip-{}.db", "b".repeat(64));
+        let changed = name.replace("c612", "c613");
+        assert_eq!(
+            Binding::attach(home, next.path(), &changed)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        let other = format!("fakeip-{}-c612000110.db", "b".repeat(64));
         let (unrelated, _lock) = Binding::attach(home, next.path(), &other)?;
         assert_eq!(unrelated.database.metadata()?.len(), 0);
         lease.unlock()?;
@@ -113,7 +127,7 @@ mod tests {
         let work = tempfile::tempdir_in(home)?;
         let attach = |name: &str| Binding::attach(home, work.path(), name);
         assert!(attach("../relative").is_err());
-        let name = format!("fakeip-{}.db", "c".repeat(64));
+        let name = format!("fakeip-{}-c612000110.db", "c".repeat(64));
         let dir = home.join(".fake-ip");
         symlink(work.path(), &dir)?;
         assert!(attach(&name).is_err());
