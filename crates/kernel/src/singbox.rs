@@ -13,6 +13,8 @@ pub mod post;
 #[cfg(feature = "singbox")]
 pub mod render;
 #[cfg(feature = "singbox")]
+pub mod routes;
+#[cfg(feature = "singbox")]
 pub mod rules;
 mod slots;
 pub use native::{NativeConfig, NativeEffects, NativeIssue};

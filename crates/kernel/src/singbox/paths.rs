@@ -360,6 +360,83 @@ mod tests {
     }
 
     #[test]
+    fn ordered_routes_retain_source_ranges_and_fail_closed_on_policy_changes(
+    ) -> Result<(), PathIssue> {
+        use crate::singbox::routes::{RouteIssue, RouteSpan};
+        let source = SOURCE.replace("'MATCH,G'", "'DOMAIN,a.test,REJECT','DOMAIN-SUFFIX,b.test,REJECT','DOMAIN,a.test,REJECT','DOMAIN,c.test,G','IP-CIDR,192.0.2.0/24,G','NETWORK,UDP,REJECT-DROP','MATCH,DIRECT'");
+        let routes = bound(&source)?
+            .audit_routes()
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert_eq!(
+            routes,
+            vec![
+                RouteSpan {
+                    source: 0..3,
+                    target: 4
+                },
+                RouteSpan {
+                    source: 3..4,
+                    target: 5
+                },
+                RouteSpan {
+                    source: 4..5,
+                    target: 7
+                },
+                RouteSpan {
+                    source: 5..6,
+                    target: 8
+                }
+            ]
+        );
+        for (path, value, index, code) in [
+            (
+                "/route/rules/4/domain_suffix",
+                json!(["elsewhere.test"]),
+                0,
+                ImpactCode::RejectionWeakened,
+            ),
+            (
+                "/route/rules/5/outbound",
+                json!("DIRECT"),
+                3,
+                ImpactCode::ImplicitDirect,
+            ),
+            (
+                "/route/rules/6/action",
+                json!("sniff"),
+                4,
+                ImpactCode::ProtectionLost,
+            ),
+            (
+                "/route/rules/8/method",
+                json!("default"),
+                5,
+                ImpactCode::RejectionWeakened,
+            ),
+        ] {
+            let mut candidate = bound(&source)?;
+            *candidate
+                .managed
+                .0
+                .output
+                .pointer_mut(path)
+                .ok_or(PathIssue::Graph)? = value;
+            assert_eq!(
+                candidate.audit_routes().err(),
+                Some(RouteIssue {
+                    source: index,
+                    code
+                })
+            );
+        }
+        for rule in ["IP-ASN,100,G", "DOMAIN,lost.test,missing", "MATCH,DIRECT"] {
+            let candidate = bound(&SOURCE.replace("'MATCH,G'", &format!("'{rule}','MATCH,G'")))?;
+            assert!(candidate.audit_routes().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn terminal_route_must_preserve_explicit_direct_and_reject_actions() -> Result<(), PathIssue> {
         for target in ["DIRECT", "G", "REJECT", "REJECT-DROP"] {
             let mut rules = bound(&SOURCE.replace("MATCH,G", &format!("MATCH,{target}")))?;
