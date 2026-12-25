@@ -1,5 +1,6 @@
 //! Process identity uses the kernel's boot-relative start tick, never wall time.
 use super::OwnedPid;
+use std::io::{BufRead as _, BufReader};
 use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::path::Path;
 
@@ -21,6 +22,62 @@ pub(super) fn identity(pid: u32) -> Option<OwnedPid> {
         pid,
         started_at: start_tick(&data)?,
     })
+}
+
+// /proc encodes each address word in native byte order. A dual-stack
+// listener can accept our IPv4 client through an IPv4-mapped IPv6 socket.
+fn loopback(mapped: bool) -> String {
+    let ip = u32::from_ne_bytes(std::net::Ipv4Addr::LOCALHOST.octets());
+    if mapped {
+        let marker = u32::from_ne_bytes([0, 0, 255, 255]);
+        format!("0000000000000000{marker:08X}{ip:08X}")
+    } else {
+        format!("{ip:08X}")
+    }
+}
+
+fn accepted_inode(server: u16, client: u16, mapped: bool) -> Option<u64> {
+    let table = if mapped {
+        "/proc/self/net/tcp6"
+    } else {
+        "/proc/self/net/tcp"
+    };
+    let ip = loopback(mapped);
+    let local = format!("{ip}:{server:04X}");
+    let remote = format!("{ip}:{client:04X}");
+    let mut rows = BufReader::new(std::fs::File::open(table).ok()?);
+    let mut row = String::new();
+    while rows.read_line(&mut row).ok()? != 0 {
+        let mut fields = row.split_ascii_whitespace().skip(1);
+        if fields.next() == Some(local.as_str())
+            && fields.next() == Some(remote.as_str())
+            && fields.next() == Some("01")
+        {
+            // Inode zero means the connection is still on the accept queue.
+            return fields.nth(5)?.parse::<u64>().ok().filter(|n| *n != 0);
+        }
+        row.clear();
+    }
+    None
+}
+
+/// The caller holds the connected client socket across this observation.
+/// Checking only the listening port would admit a different accepted peer
+/// during a restart or when several listeners share the port.
+pub(super) fn owns_peer(process: OwnedPid, server: u16, client: u16) -> bool {
+    if server == client || identity(process.pid) != Some(process) {
+        return false;
+    }
+    let Some(inode) =
+        accepted_inode(server, client, false).or_else(|| accepted_inode(server, client, true))
+    else {
+        return false;
+    };
+    let socket = std::path::PathBuf::from(format!("socket:[{inode}]"));
+    std::fs::read_dir(format!("/proc/{}/fd", process.pid)).is_ok_and(|fds| {
+        fds.flatten()
+            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == socket))
+    }) && identity(process.pid) == Some(process)
 }
 
 /// Re-check the image and cwd between two observations of the same process.
@@ -79,6 +136,32 @@ pub(super) fn pidfd(pid: u32) -> Option<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_accepted_socket_of_the_recorded_process_counts(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let owner = identity(std::process::id()).ok_or("no process identity")?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let server = listener.local_addr()?.port();
+        let connection = TcpStream::connect(listener.local_addr()?)?;
+        let client = connection.local_addr()?.port();
+        assert!(!owns_peer(owner, server, client));
+        let (accepted, _) = listener.accept()?;
+        assert!(owns_peer(owner, server, client));
+        assert!(!owns_peer(
+            OwnedPid {
+                started_at: owner.started_at + 1,
+                ..owner
+            },
+            server,
+            client
+        ));
+        assert!(!owns_peer(owner, server, server));
+        drop(accepted);
+        assert!(!owns_peer(owner, server, client));
+        Ok(())
+    }
+
     #[test]
     fn stat_comm_can_contain_closing_parentheses_and_spaces() {
         assert_eq!(

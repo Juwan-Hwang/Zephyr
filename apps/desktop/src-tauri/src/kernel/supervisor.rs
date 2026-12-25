@@ -173,6 +173,49 @@ impl From<Child> for ManagedChild {
 }
 
 impl ManagedChild {
+    /// Open a fresh connection without sending application data until the
+    /// accepted endpoint belongs to this exact child. Never wait on the
+    /// process mutex across I/O, or extend the caller's readiness budget.
+    #[cfg(target_os = "linux")]
+    pub async fn connect_loopback(
+        &self,
+        port: u16,
+        deadline: tokio::time::Instant,
+    ) -> Option<tokio::net::TcpStream> {
+        use std::net::Ipv4Addr;
+        if port == 0 {
+            return None;
+        }
+        tokio::time::timeout_at(deadline, async {
+            let owner = self.0.try_lock().ok()?.identity?;
+            let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .ok()?;
+            let local = stream.local_addr().ok()?;
+            if local.ip() != Ipv4Addr::LOCALHOST {
+                return None;
+            }
+            // connect can complete before the peer dequeues the socket.
+            for wait_ms in [0, 5, 20] {
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+                if tokio::task::spawn_blocking(move || linux::owns_peer(owner, port, local.port()))
+                    .await
+                    .ok()?
+                {
+                    let mut process = self.0.try_lock().ok()?;
+                    return (!process.requested && process.try_wait().ok()?.is_none())
+                        .then_some(stream);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     pub fn try_wait(&self) -> std::io::Result<Option<ExitStatus>> {
         lock(&self.0).try_wait()
     }
