@@ -3,7 +3,7 @@
 #![cfg_attr(windows, deny(unsafe_code))]
 
 mod attachment;
-pub use attachment::{AttachmentError, NativeAttachment, NativeSource};
+pub use attachment::{AttachmentError, NativeAttachment, NativeImage, NativeSource};
 mod lease;
 pub use lease::{recover_updates, uninstall, RetiredBuild, UpdateSlot};
 #[cfg(target_os = "linux")]

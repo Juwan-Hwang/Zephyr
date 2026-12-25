@@ -1,6 +1,8 @@
 //! The native picker passes an explicit selection. In particular, a path from
 //! inside a document can never cause a sibling file to be opened automatically.
+mod image;
 use crate::{check_native_privileges, CheckedConfig, VerifiedBuild};
+pub use image::NativeImage;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,

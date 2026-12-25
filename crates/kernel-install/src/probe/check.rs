@@ -234,6 +234,25 @@ impl CheckedConfig {
         matches!(error.get_ref(), Some(cause) if cause.is::<CacheUnavailable>())
     }
 
+    pub(crate) fn checked_native(
+        &self,
+        source: &[u8],
+        files: &BTreeMap<String, Vec<u8>>,
+    ) -> io::Result<&crate::VerifiedBuild> {
+        if !matches!(self.policy, CheckPolicy::Native)
+            || self.candidate.config.digest != <[u8; 32]>::from(Sha256::digest(source))
+            || self.candidate.dependencies.len() != files.len()
+            || !self.candidate.dependencies.iter().all(|(name, file)| {
+                files
+                    .get(name)
+                    .is_some_and(|bytes| file.digest == <[u8; 32]>::from(Sha256::digest(bytes)))
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(&self.probed.build)
+    }
+
     /// Match the original external self-check, including the control secret
     /// and every attachment. Only valid for initial launch, never after HUP.
     #[cfg(feature = "singbox")]
@@ -678,10 +697,47 @@ mod tests {
                 .map(|error| error.kind()),
             Some(io::ErrorKind::WouldBlock)
         );
+        use crate::recovery::Store;
+        use zephyr_kernel::recovery::{Change, Run, Snapshot};
+        let run = |instance| Run {
+            session: [1; 16],
+            instance,
+            apply: 1,
+        };
+        let old = Snapshot {
+            id: [1; 16],
+            run: run(1),
+        };
+        let target = Snapshot {
+            id: [2; 16],
+            run: run(2),
+        };
+        let change = Change {
+            operation: 8,
+            target,
+        };
+        let key = [7; 32];
+        let mut store = Store::acquire(home.path())?;
+        let pair = [
+            snapshot.seal_native(&checked, &key, old.id, b"old profile")?,
+            snapshot.seal_native(&checked, &key, target.id, b"new profile")?,
+        ];
+        let reserved = store.reserve(&store.read()?, change, Some(old), &pair)?;
+        store.update(&reserved, |j| j.apply(change, Some(old)))?;
+        drop((store, snapshot));
         fs::write(&path, b"{}")?;
         assert!(checked.run_command().is_err());
         drop(checked);
         assert!(!path.exists());
+        let reopened = Store::acquire(home.path())?;
+        let image = crate::NativeImage::open(&reopened, &key, old.id)?;
+        assert!(image.context() == b"old profile");
+        let (recovered, receipt) =
+            image.recheck(VerifiedBuild::open(home.path(), kind)?, &|| true)?;
+        assert!(recovered.inspect().map_err(|_issue| "reinspect")?.bytes() == original);
+        assert!(fs::read(receipt.path())? == original);
+        assert!(fs::read(receipt.working_directory().join("local.json"))? == dependency);
+        drop(receipt);
         crate::uninstall(home.path(), kind)?.cleanup()?;
         Ok(())
     }
