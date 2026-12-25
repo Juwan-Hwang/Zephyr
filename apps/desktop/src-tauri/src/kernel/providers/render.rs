@@ -161,6 +161,12 @@ impl KeyInputs {
 }
 
 impl Store {
+    /// The installer checks all files and permissions before accepting this
+    /// process-local receipt for another operation.
+    pub(crate) fn probe_evidence(&self) -> Option<ProbeEvidence> {
+        self.cache.last().map(|prior| prior.key.evidence.clone())
+    }
+
     pub(super) async fn render(
         &self,
         policy: &Arc<Policy>,

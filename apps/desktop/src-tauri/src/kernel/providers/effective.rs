@@ -114,6 +114,10 @@ impl Snapshot {
 }
 
 impl Retention {
+    pub(crate) fn audited(&self) -> &managed::AuditedConfig {
+        &self.render.template
+    }
+
     pub fn revalidate(&self, observed: &Running) -> Result<&RenderReport, Failure> {
         if !observed.permits(Some(self.run), &self.render.effective) {
             return Err(Failure::StaleRun);

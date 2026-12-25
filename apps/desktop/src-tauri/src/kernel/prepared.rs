@@ -1,6 +1,7 @@
 //! Backend-owned preflight. Neither a selected file nor a successful check
 //! commits an intent, writes a profile or changes a running session.
-use super::{install, state::RunRef};
+pub mod managed;
+use super::{install, providers, state::RunRef};
 use crate::core_manager::{CoreData, CoreState};
 use serde::Serialize;
 use std::{
@@ -13,7 +14,7 @@ use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
 use uuid::Uuid;
 use zephyr_kernel::{KernelKind, NativeEffects, NativeIssue};
 use zephyr_kernel_install::{
-    plans::{PlanError, Plans, PLAN_TTL},
+    plans::{PlanError, Plans, Work, PLAN_TTL},
     AttachmentError, CheckedConfig, NativeAttachment, NativeSource, VerifiedBuild,
 };
 
@@ -21,7 +22,7 @@ const NATIVE: KernelKind = KernelKind::SingBox;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Issue {
+pub enum Issue {
     Cancelled,
     Busy,
     Unavailable,
@@ -104,19 +105,29 @@ struct NativeDraft {
     base: Base,
 }
 
-/// The native source revision is the exact byte snapshot. All names and
-/// routes map to themselves. `CheckedConfig` owns the matching file hashes,
-/// capabilities, authorization, installation lease and working directory.
-/// The only delivery allowed for this intent is an ordinary process start.
-struct PreparedChange {
-    draft: NativeDraft,
-    checked: CheckedConfig,
+/// Neither the source nor the delivery receipt can be manufactured by IPC.
+pub struct PreparedChange {
+    base: Base,
+    delivery: Delivery,
+}
+
+pub enum Delivery {
+    /// The exact original bytes and selected files. Ordinary process only.
+    Native {
+        source: NativeAttachment,
+        checked: Box<CheckedConfig>,
+    },
+    Managed {
+        request: Arc<managed::Request>,
+        decision: providers::Decision,
+    },
 }
 
 #[derive(Default)]
 pub(crate) struct Previews {
     plans: Arc<Plans<PreparedChange, NativeDraft>>,
     picker: Mutex<()>,
+    dependencies: providers::Store,
 }
 
 #[derive(Serialize)]
@@ -129,23 +140,57 @@ pub(crate) struct Preview {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Ready {
+pub struct Ready {
     plan_id: String,
     kind: KernelKind,
     version: String,
     expires_in_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed: Option<managed::Review>,
 }
 
-impl PreparedChange {
-    fn summary(&self, id: Uuid, current: Base) -> Result<Ready, Issue> {
-        self.draft.base.require(current)?;
-        let identity = self.checked.identity();
-        Ok(Ready {
+impl Ready {
+    fn new(
+        id: Uuid,
+        identity: &zephyr_kernel::BuildIdentity,
+        managed: Option<managed::Review>,
+    ) -> Self {
+        Self {
             plan_id: id.to_string(),
             kind: identity.kind,
             version: identity.version.raw.clone(),
             expires_in_seconds: PLAN_TTL.as_secs(),
-        })
+            managed,
+        }
+    }
+}
+
+impl PreparedChange {
+    /// Consume the opaque ID exactly once. The lifecycle owner still needs
+    /// to revalidate the immutable inputs, generation and files at admission.
+    pub fn take(app: &AppHandle, id: Uuid) -> Result<Self, Issue> {
+        let change = app.state::<Previews>().plans.take(NATIVE, id.as_u128())?;
+        change.base.require(Base::read(app)?)?;
+        Ok(change)
+    }
+
+    pub fn cancel(app: &AppHandle, id: Uuid) -> Result<bool, Issue> {
+        Ok(app.state::<Previews>().plans.cancel(NATIVE, id.as_u128())?)
+    }
+
+    pub fn revalidate(
+        &self,
+        app: &AppHandle,
+        current: Option<&managed::Request>,
+    ) -> Result<&Delivery, Issue> {
+        self.base.require(Base::read(app)?)?;
+        match (&self.delivery, current) {
+            (Delivery::Native { .. }, None) => Ok(&self.delivery),
+            (Delivery::Managed { request, .. }, Some(intent)) if request.as_ref() == intent => {
+                Ok(&self.delivery)
+            }
+            _ => Err(Issue::Stale),
+        }
     }
 }
 
@@ -279,8 +324,15 @@ fn check(app: &AppHandle, id: u128) -> Result<Ready, Issue> {
                 Issue::Cancelled
             }
         })?;
-        let change = PreparedChange { draft, checked };
-        let summary = change.summary(plan_id, Base::read(app)?)?;
+        draft.base.require(Base::read(app)?)?;
+        let summary = Ready::new(plan_id, checked.identity(), None);
+        let change = PreparedChange {
+            base: draft.base,
+            delivery: Delivery::Native {
+                source: draft.source,
+                checked: Box::new(checked),
+            },
+        };
         let deadline = store.plans.publish(operation, change)?;
         store.expire(NATIVE, plan_id.as_u128(), deadline);
         Ok(summary)
@@ -318,13 +370,7 @@ pub(crate) async fn preflight_native_kernel(
 #[tauri::command]
 pub(crate) async fn cancel_native_preflight(app: AppHandle, id: String) -> Result<bool, Issue> {
     let token = Uuid::parse_str(&id).map_err(|_error| Issue::Stale)?;
-    worker(move || {
-        Ok(app
-            .state::<Previews>()
-            .plans
-            .cancel(NATIVE, token.as_u128())?)
-    })
-    .await
+    worker(move || PreparedChange::cancel(&app, token)).await
 }
 
 #[cfg(test)]
