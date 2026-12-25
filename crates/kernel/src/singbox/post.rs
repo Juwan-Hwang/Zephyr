@@ -20,6 +20,9 @@ pub enum HostIssue {
     Mode,
     Selection(usize),
     Cache,
+    /// Disable store-fake-ip or explicitly opt in to store-selected. The
+    /// target cannot persist fake addresses without persisting selections.
+    SelectionCacheConflict,
     Logging,
     Protection,
     Process,
@@ -64,13 +67,7 @@ impl Translation {
         {
             return Err(HostIssue::Cache);
         }
-        if let Some(value) = self.output.pointer_mut("/experimental/cache_file") {
-            let cache = value.as_object_mut().ok_or(HostIssue::Cache)?;
-            // Relative to the kernel's isolated -D directory. A preview must
-            // never open the live database even if the checker creates files.
-            cache.insert("path".to_owned(), json!("cache.db"));
-            cache.insert("cache_id".to_owned(), json!(host.profile_id));
-        }
+        apply_cache(&mut self, host.profile_id)?;
         if let Some(address) =
             super::dns::listener(&self.source).map_err(|_issue| HostIssue::Protection)?
         {
@@ -121,6 +118,48 @@ impl Translation {
         }
         Ok(Managed(self, host.profile_id.to_owned()))
     }
+}
+
+// The target always restores selectors from an enabled cache, even when
+// it was created solely for fake-IP. Never open an old profile database if
+// the current source opts out of remembered selections.
+fn apply_cache(translation: &mut Translation, profile_id: &str) -> Result<(), HostIssue> {
+    let profile = translation.source.get("profile").filter(|v| !v.is_null());
+    if profile.is_some_and(|v| !v.is_mapping()) {
+        return Err(HostIssue::Cache);
+    }
+    let enabled = |key: &str| {
+        profile
+            .and_then(|v| v.get(key))
+            .map_or(Ok(true), |v| v.as_bool().ok_or(HostIssue::Cache))
+    };
+    let selected = enabled("store-selected")?;
+    let fake_ip = enabled("store-fake-ip")?
+        && translation.source.get("dns").is_some_and(|dns| {
+            dns.get("enable").and_then(Yaml::as_bool) == Some(true)
+                && dns.get("enhanced-mode").and_then(Yaml::as_str) == Some("fake-ip")
+        });
+    let experimental = translation
+        .output
+        .get_mut("experimental")
+        .and_then(Json::as_object_mut)
+        .ok_or(HostIssue::Cache)?;
+    if !selected {
+        if fake_ip {
+            return Err(HostIssue::SelectionCacheConflict);
+        }
+        experimental.remove("cache_file");
+        return Ok(());
+    }
+    // Relative to the isolated -D directory. A preview must never open the
+    // live database, even if the checker creates files.
+    experimental.insert(
+        "cache_file".to_owned(),
+        json!({
+            "enabled":true,"store_fakeip":fake_ip,"path":"cache.db","cache_id":profile_id
+        }),
+    );
+    Ok(())
 }
 
 // Mihomo's built-in selector is independent of the first user group. Reserve
@@ -313,6 +352,46 @@ mod tests {
             NativeTrust::Unconfirmed,
         )
         .map_err(|_error| HostIssue::InvalidOutput)
+    }
+
+    #[test]
+    fn fake_ip_persistence_cannot_override_selection_opt_out() -> Result<(), HostIssue> {
+        for selected in [true, false] {
+            for fake_ip in [true, false] {
+                let text = format!("{CONFIG}profile: {{store-selected: {selected}, store-fake-ip: {fake_ip}}}\ndns: {{enable: true, enhanced-mode: fake-ip, nameserver: [127.0.0.1]}}\n");
+                let result = translated(&text, Platform::Linux)?.apply_host(&HOST);
+                if !selected && fake_ip {
+                    assert_eq!(result.err(), Some(HostIssue::SelectionCacheConflict));
+                    continue;
+                }
+                let managed = result?;
+                let cache = managed.0.output.pointer("/experimental/cache_file");
+                assert_eq!(cache.is_some(), selected);
+                if let Some(settings) = cache {
+                    assert_eq!(settings.get("store_fakeip"), Some(&json!(fake_ip)));
+                }
+            }
+        }
+        let mut disabled = translated(
+            &format!("{CONFIG}profile: {{store-selected: false, store-fake-ip: true}}\n"),
+            Platform::Linux,
+        )?;
+        disabled
+            .output
+            .get_mut("experimental")
+            .and_then(Json::as_object_mut)
+            .ok_or(HostIssue::Cache)?
+            .insert(
+                "cache_file".to_owned(),
+                json!({"enabled":true,"cache_id":HOST.profile_id}),
+            );
+        assert!(disabled
+            .apply_host(&HOST)?
+            .0
+            .output
+            .pointer("/experimental/cache_file")
+            .is_none());
+        Ok(())
     }
 
     #[test]
