@@ -92,6 +92,7 @@ struct Index<K> {
     pending: BTreeMap<(Flight, K), WeakShared<Transfer>>,
     checked: BTreeMap<K, Sample>,
     sequence: u64,
+    evicted_through: u64,
     size: usize,
 }
 
@@ -107,6 +108,7 @@ impl<K> Default for Pool<K> {
                 pending: BTreeMap::new(),
                 checked: BTreeMap::new(),
                 sequence: 0,
+                evicted_through: 0,
                 size: 0,
             }),
             slots: Arc::new(Semaphore::new(PARALLEL)),
@@ -171,6 +173,27 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
         F: FnOnce(OwnedSemaphorePermit) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Vec<u8>, Failure>> + Send,
     {
+        let Some(duration) = interval else {
+            let bytes = fetch(
+                Arc::clone(&self.slots)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_e| Failure::Busy)?,
+            )
+            .await?;
+            if bytes.is_empty() {
+                return Err(Failure::Invalid);
+            }
+            return Ok(Loaded {
+                interval,
+                sample: Sample {
+                    bytes: bytes.into(),
+                    fetched: Instant::now(),
+                    sequence: 0,
+                },
+                stale: false,
+            });
+        };
         let previous = self
             .index
             .lock()
@@ -178,7 +201,7 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
             .checked
             .get(key)
             .cloned();
-        if let (Some(duration), Some(sample)) = (interval, previous.as_ref()) {
+        if let Some(sample) = previous.as_ref() {
             if sample.fetched.elapsed() < duration {
                 return Ok(Loaded {
                     interval,
@@ -193,7 +216,7 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
                 sample,
                 stale: false,
             }),
-            Err(Failure::Offline) if interval.is_some() => Ok(Loaded {
+            Err(Failure::Offline) => Ok(Loaded {
                 interval,
                 sample: previous.ok_or(Failure::Offline)?,
                 stale: true,
@@ -205,10 +228,15 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
     /// Promote only after the complete target self-check. Late checks cannot
     /// replace newer bytes. Eviction never invalidates a plan's owning Arc.
     pub fn remember(&self, key: &K, sample: &Sample) {
+        self.insert(key, sample, MAX_ENTRIES, CAPACITY);
+    }
+
+    fn insert(&self, key: &K, sample: &Sample, entries: usize, capacity: usize) {
         let Ok(mut index) = self.index.lock() else {
             return;
         };
-        if sample.bytes.len() > CAPACITY
+        if sample.sequence <= index.evicted_through
+            || sample.bytes.len() > capacity
             || index
                 .checked
                 .get(key)
@@ -219,15 +247,26 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
         if let Some(old) = index.checked.remove(key) {
             index.size -= old.bytes.len();
         }
-        while index.checked.len() >= MAX_ENTRIES || index.size + sample.bytes.len() > CAPACITY {
+        while index.checked.len() >= entries || index.size + sample.bytes.len() > capacity {
             let oldest = index
                 .checked
                 .iter()
                 .min_by_key(|(_, item)| item.sequence)
                 .map(|(k, _)| k.clone());
+            if oldest
+                .as_ref()
+                .and_then(|k| index.checked.get(k))
+                .is_some_and(|v| v.sequence >= sample.sequence)
+            {
+                index.evicted_through = sample.sequence;
+                return;
+            }
             let Some(old) = oldest.and_then(|k| index.checked.remove(&k)) else {
                 return;
             };
+            // Bounded high-water mark. This can skip caching an unrelated
+            // slow check, but cannot resurrect a superseded sample.
+            index.evicted_through = index.evicted_through.max(old.sequence);
             index.size -= old.bytes.len();
         }
         index.size += sample.bytes.len();
@@ -242,28 +281,92 @@ mod tests {
     use std::task::Poll;
 
     #[tokio::test]
-    async fn first_waiter_can_leave_and_last_waiter_cancels() -> Result<(), Failure> {
+    async fn file_read_after_replacement_or_deletion_cannot_join_old_read() -> Result<(), Failure> {
         let pool = Pool::default();
         let (send, receive) = tokio::sync::oneshot::channel();
-        let mut first = Box::pin(pool.load(&1, (1, None), None, move |_permit| async move {
+        let mut old = Box::pin(pool.load(&1, (1, None), None, move |_permit| async move {
             receive.await.map_err(|_e| Failure::Cancelled)
         }));
+        assert!(matches!(futures_util::poll!(&mut old), Poll::Pending));
+        send.send(vec![1]).map_err(|_e| Failure::Cancelled)?;
+        for flight in [(1, None), (2, None)] {
+            let current = pool
+                .load(&1, flight, None, |_| async { Ok(vec![2]) })
+                .await?;
+            assert_eq!(&*current.sample.bytes, &[2]);
+            assert!(matches!(
+                pool.load(&1, flight, None, |_| async { Err(Failure::File) })
+                    .await,
+                Err(Failure::File)
+            ));
+        }
+        assert_eq!(&*old.await?.sample.bytes, &[1]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eviction_cannot_resurrect_a_delayed_check() -> Result<(), Failure> {
+        for (entries, capacity) in [(1, 20), (20, 1)] {
+            let pool = Pool::default();
+            let interval = Some(Duration::from_secs(10));
+            let flight = (1, None);
+            let old = pool
+                .load(&1, flight, interval, |_| async { Ok(vec![1]) })
+                .await?;
+            let new = pool
+                .load(&1, flight, interval, |_| async { Ok(vec![2]) })
+                .await?;
+            pool.insert(&1, &new.sample, entries, capacity);
+            let other = pool
+                .load(&2, flight, interval, |_| async { Ok(vec![3]) })
+                .await?;
+            pool.insert(&2, &other.sample, entries, capacity);
+            pool.remember(&1, &old.sample);
+            assert!(matches!(
+                pool.load(&1, flight, interval, |_| async { Err(Failure::Offline) })
+                    .await,
+                Err(Failure::Offline)
+            ));
+            let refreshed = pool
+                .load(&1, flight, interval, |_| async { Ok(vec![4]) })
+                .await?;
+            pool.remember(&1, &refreshed.sample);
+            let hit = pool
+                .load(&1, flight, interval, |_| async { Err(Failure::Offline) })
+                .await?;
+            assert_eq!(&*hit.sample.bytes, &[4]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_waiter_can_leave_and_last_waiter_cancels() -> Result<(), Failure> {
+        let pool = Pool::default();
+        let interval = Some(Duration::from_secs(10));
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let mut first = Box::pin(
+            pool.load(&1, (1, None), interval, move |_permit| async move {
+                receive.await.map_err(|_e| Failure::Cancelled)
+            }),
+        );
         assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));
-        let mut second = Box::pin(pool.load(&1, (1, None), None, |_permit| async {
+        let mut second = Box::pin(pool.load(&1, (1, None), interval, |_permit| async {
             Err(Failure::Invalid)
         }));
         assert!(matches!(futures_util::poll!(&mut second), Poll::Pending));
         let newer = pool
-            .load(&1, (2, None), None, |_permit| async { Ok(vec![9]) })
+            .load(&1, (2, None), interval, |_permit| async { Ok(vec![9]) })
             .await?;
         assert_eq!(&*newer.sample.bytes, &[9]);
         drop(first);
         send.send(vec![7]).map_err(|_e| Failure::Cancelled)?;
         assert_eq!(&*second.await?.sample.bytes, &[7]);
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let mut last = Box::pin(pool.load(&2, (1, None), None, move |_permit| async move {
-            receiver.await.map_err(|_e| Failure::Cancelled)
-        }));
+        let mut last = Box::pin(
+            pool.load(&2, (1, None), interval, move |_permit| async move {
+                receiver.await.map_err(|_e| Failure::Cancelled)
+            }),
+        );
         assert!(matches!(futures_util::poll!(&mut last), Poll::Pending));
         drop(last);
         assert!(sender.is_closed());

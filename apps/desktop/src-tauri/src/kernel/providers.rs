@@ -754,7 +754,7 @@ mod tests {
         let key = Key::Rule(rule.clone());
         let replacement = store
             .pool
-            .load(&key, policy.flight(), None, |_| async {
+            .load(&key, policy.flight(), Some(Duration::ZERO), |_| async {
                 Ok(body.replace("remote.invalid", "new.invalid").into_bytes())
             })
             .await
