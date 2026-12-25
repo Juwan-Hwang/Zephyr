@@ -604,6 +604,7 @@ let _providerCache = null;
 /** @type {any} */
 let _providerInFlight = null;
 let _providerGen = 0; // Incremented on core restart to invalidate in-flight requests
+let _providerSnapshot = 0; // Bumped when provider records are known stale (a retest), within one generation.
 let _selectionGen = 0; // Config replacements may invalidate accepted selections independently of diagnostic caches.
 const _PROVIDER_CACHE_TTL = 5000;
 const _PROVIDER_CACHE_PARTIAL_TTL = 1500; // Aligned with poller interval (1.5s)
@@ -634,6 +635,17 @@ export function clearProviderCache({ selectionsPreserved = false } = {}) {
   _providerInFlight = null;
   _providerGen++;
   if (!selectionsPreserved) _selectionGen++;
+}
+
+/**
+ * Drop the provider nodes read so far (a single-node retest just updated one
+ * node's history): the next merged read fetches them again. Unlike
+ * clearProviderCache, the configuration generation and tests are untouched.
+ */
+export function expireProviderSnapshot() {
+  _providerCache = null;
+  _providerInFlight = null;
+  _providerSnapshot++;
 }
 
 /** Current controller configuration/cache generation for asynchronous UI reads. */
@@ -691,24 +703,97 @@ function tryProviderCache(missingNames, mergedProxies, now, data) {
   const cached = _providerCache.proxies;
   // Merge cached provider nodes into mergedProxies (shared by both paths below)
   const mergeCached = () => {
+    const fromCache = new Set();
     for (const name of missingNames) {
-      if (cached[name]) mergedProxies[name] = cached[name];
+      if (cached[name]) {
+        mergedProxies[name] = cached[name];
+        fromCache.add(name);
+      }
     }
+    const merged = { ...data, proxies: mergedProxies };
+    if (fromCache.size) _cachedProviderNames.set(merged, fromCache);
+    return merged;
   };
   // If previous fetch failed, skip retry within full TTL but still merge
   // last-known-good nodes so UI doesn't lose provider data on transient errors.
-  if (_providerCache.failed && age < _PROVIDER_CACHE_TTL) {
-    mergeCached();
-    return { ...data, proxies: mergedProxies };
-  }
+  if (_providerCache.failed && age < _PROVIDER_CACHE_TTL) return mergeCached();
   if (age >= _PROVIDER_CACHE_TTL) return null;
   // Merge whatever cached nodes we have (even partial coverage).
   const hasAnyMissing = missingNames.some(n => !cached[n]);
   // If cache doesn't cover all missing names, only use it for a shorter TTL
   // so provider downloads converge faster.
   if (hasAnyMissing && age >= _PROVIDER_CACHE_PARTIAL_TTL) return null;
-  mergeCached();
-  return { ...data, proxies: mergedProxies };
+  return mergeCached();
+}
+
+/**
+ * Names a merged read took from the provider cache rather than a request,
+ * keyed by the object getProxiesMerged returned.
+ * @type {WeakMap<object, Set<string>>}
+ */
+const _cachedProviderNames = new WeakMap();
+
+/**
+ * The records of a getProxiesMerged result that this read itself fetched:
+ * provider nodes served from the cache (kept after a failed request, or up to
+ * five seconds old) are left out, since they may name an adapter the
+ * provider has since replaced, and are no evidence that a result taken on
+ * the replacement is stale.
+ * @param {any} data
+ * @returns {Record<string, any>}
+ */
+export function freshProxyRecords(data) {
+  const proxies = data?.proxies || {};
+  const fromCache = data && typeof data === 'object' ? _cachedProviderNames.get(data) : undefined;
+  if (!fromCache) return proxies;
+  const fresh = Object.create(null);
+  for (const [name, record] of Object.entries(proxies)) {
+    if (!fromCache.has(name)) fresh[name] = record;
+  }
+  return fresh;
+}
+
+/**
+ * The /providers/proxies request for this generation and snapshot, shared by
+ * concurrent callers (dedup).
+ * @param {number} gen
+ * @returns {{ gen: number, snapshot: number, promise: Promise<any> }}
+ */
+function providerFlight(gen) {
+  if (_providerInFlight?.gen !== gen || _providerInFlight.snapshot !== _providerSnapshot) {
+    const snapshot = _providerSnapshot;
+    // A request begun before the snapshot expired may carry the history it
+    // replaced: it neither fills the cache nor clears a newer request.
+    const current = () => gen === _providerGen && snapshot === _providerSnapshot;
+    _providerInFlight = {
+      gen,
+      snapshot,
+      promise: getProxyProviders().then(providersResp => {
+        const providerProxies = extractProviderNodes(providersResp);
+        // Only write cache if generation hasn't changed (no restart)
+        if (current()) {
+          _providerCache = { proxies: providerProxies, ts: performance.now() };
+          _providerInFlight = null;
+        }
+        return providerProxies;
+      }).catch(err => {
+        if (current()) {
+          // Preserve previous cache if it had valid data; only set failed flag
+          // so we don't wipe good nodes on a transient failure.
+          if (_providerCache && !_providerCache.failed) {
+            _providerCache.failed = true;
+            _providerCache.ts = performance.now();
+          } else {
+            _providerCache = { proxies: Object.create(null), ts: performance.now(), failed: true };
+          }
+          _providerInFlight = null;
+        }
+        apiLogger.warn('[getProxiesMerged] /providers/proxies fetch failed, using raw /proxies data', err);
+        return null;
+      }),
+    };
+  }
+  return _providerInFlight;
 }
 
 /**
@@ -744,38 +829,18 @@ export async function getProxiesMerged(existingData) {
   const cached = tryProviderCache(missingNames, mergedProxies, now, data);
   if (cached) return cached;
 
-  // Dedup concurrent requests — reuse in-flight promise if same generation
   const gen = _providerGen;
-  if (_providerInFlight?.gen !== gen) {
-    _providerInFlight = {
-      gen,
-      promise: getProxyProviders().then(providersResp => {
-        const providerProxies = extractProviderNodes(providersResp);
-        // Only write cache if generation hasn't changed (no restart)
-        if (gen === _providerGen) {
-          _providerCache = { proxies: providerProxies, ts: performance.now() };
-          _providerInFlight = null;
-        }
-        return providerProxies;
-      }).catch(err => {
-        if (gen === _providerGen) {
-          // Preserve previous cache if it had valid data; only set failed flag
-          // so we don't wipe good nodes on a transient failure.
-          if (_providerCache && !_providerCache.failed) {
-            _providerCache.failed = true;
-            _providerCache.ts = performance.now();
-          } else {
-            _providerCache = { proxies: Object.create(null), ts: performance.now(), failed: true };
-          }
-          _providerInFlight = null;
-        }
-        apiLogger.warn('[getProxiesMerged] /providers/proxies fetch failed, using raw /proxies data', err);
-        return null;
-      }),
-    };
+  let providerProxies = null;
+  // A snapshot expired while this caller waited (a retest finished) carries
+  // the history it replaced: read again rather than merge it.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const flight = providerFlight(gen);
+    providerProxies = await flight.promise;
+    if (gen !== _providerGen || flight.snapshot === _providerSnapshot) break;
+    providerProxies = null;
+    const fresher = tryProviderCache(missingNames, mergedProxies, performance.now(), data);
+    if (fresher) return fresher;
   }
-
-  const providerProxies = await _providerInFlight.promise;
   // Ignore results from a previous generation (pre-restart)
   if (providerProxies && gen === _providerGen) {
     for (const name of missingNames) {
