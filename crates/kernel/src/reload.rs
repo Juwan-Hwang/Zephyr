@@ -1,4 +1,5 @@
 //! How a running kernel picks up a changed config.
+pub mod idle;
 
 use std::path::Path;
 
