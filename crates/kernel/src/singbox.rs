@@ -45,7 +45,7 @@ pub(crate) mod selection;
 mod slots;
 #[cfg(feature = "singbox")]
 pub mod speed;
-pub use native::{NativeConfig, NativeEffects, NativeIssue};
+pub use native::{NativeConfig, NativeEffects, NativeIssue, NativeTransport};
 pub use outbound::{NativeOutbound, NativeTrust, OutboundIssue};
 pub use slots::translate_with_native;
 

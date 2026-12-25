@@ -37,6 +37,7 @@ pub struct NativeConfig<'a> {
     effects: NativeEffects,
     dependencies: BTreeSet<String>,
     probes: Vec<ProxyEndpoint>,
+    bindings: BTreeSet<(SocketAddr, NativeTransport)>,
 }
 
 impl<'a> NativeConfig<'a> {
@@ -57,7 +58,7 @@ impl<'a> NativeConfig<'a> {
         let mut probes = Vec::new();
         if let Some(controller) = inspect_controller(&view)? {
             effects.private_controller = true;
-            bindings.insert((controller, Transport::Tcp));
+            bindings.insert((controller, NativeTransport::Tcp));
         }
         if let Some(inbounds) = view.get("inbounds") {
             for (index, inbound) in inbounds
@@ -110,6 +111,7 @@ impl<'a> NativeConfig<'a> {
             effects,
             dependencies,
             probes,
+            bindings,
         })
     }
 
@@ -124,6 +126,13 @@ impl<'a> NativeConfig<'a> {
     #[must_use]
     pub const fn dependencies(&self) -> &BTreeSet<String> {
         &self.dependencies
+    }
+
+    /// All startup binds, including the private controller. Admission only:
+    /// never expose this set via IPC or use it to send traffic or credentials.
+    #[must_use]
+    pub const fn bindings(&self) -> &BTreeSet<(SocketAddr, NativeTransport)> {
+        &self.bindings
     }
 
     /// Only for process-bound, destination-free handshakes. These endpoints
@@ -160,20 +169,20 @@ fn inspect_controller(view: &Value) -> Result<Option<SocketAddr>, NativeIssue> {
     Ok(None)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Transport {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NativeTransport {
     Tcp,
     Udp,
 }
 
-fn transports(value: &Value) -> Option<&'static [Transport]> {
+fn transports(value: &Value) -> Option<&'static [NativeTransport]> {
     // SOCKS UDP associations allocate a separate socket on demand. Only
     // direct binds a UDP socket at the configured port on startup.
     if value.get("type")?.as_str()? != "direct" {
-        return Some(&[Transport::Tcp]);
+        return Some(&[NativeTransport::Tcp]);
     }
     let Some(network) = value.get("network") else {
-        return Some(&[Transport::Tcp, Transport::Udp]);
+        return Some(&[NativeTransport::Tcp, NativeTransport::Udp]);
     };
     let items = network
         .as_array()
@@ -188,9 +197,9 @@ fn transports(value: &Value) -> Option<&'static [Transport]> {
         }
     }
     match (tcp, udp) {
-        (true, false) => Some(&[Transport::Tcp]),
-        (false, true) => Some(&[Transport::Udp]),
-        _ => Some(&[Transport::Tcp, Transport::Udp]),
+        (true, false) => Some(&[NativeTransport::Tcp]),
+        (false, true) => Some(&[NativeTransport::Udp]),
+        _ => Some(&[NativeTransport::Tcp, NativeTransport::Udp]),
     }
 }
 
@@ -440,7 +449,8 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_inbound_index_is_reported_without_exposing_controller() {
+    fn conflicting_inbound_index_is_reported_without_exposing_controller() -> Result<(), NativeIssue>
+    {
         let http = r#"{"type":"http","listen":"127.0.0.1","listen_port":8080}"#;
         let socks = r#"{"type":"socks","listen":"127.0.0.1","listen_port":8080}"#;
         let udp = r#"{"type":"direct","listen":"127.0.0.1","listen_port":8080,"network":"udp"}"#;
@@ -463,8 +473,17 @@ mod tests {
             format!(r#"{{{controller},"inbounds":[{udp}]}}"#),
             format!(r#"{{"inbounds":[{http},{udp}]}}"#),
         ] {
-            assert!(NativeConfig::inspect(doc.as_bytes()).is_ok());
+            let inspected = NativeConfig::inspect(doc.as_bytes())?;
+            let address = SocketAddr::from(([127, 0, 0, 1], 8080));
+            assert_eq!(
+                inspected.bindings(),
+                &BTreeSet::from([
+                    (address, NativeTransport::Tcp),
+                    (address, NativeTransport::Udp)
+                ])
+            );
         }
+        Ok(())
     }
 
     #[test]

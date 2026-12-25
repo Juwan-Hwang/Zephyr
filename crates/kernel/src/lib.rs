@@ -54,5 +54,5 @@ pub use platform::Platform;
 pub use probe::{BuildFeatures, Feature, ProbeSpec};
 pub use reload::{ReloadCause, ReloadOutcome, ReloadPlan, ReloadSource, ReloadUrgency};
 pub use render::{Canonical, Impact, ImpactCode, RenderInput, RenderReport, Rendered, SourceRef};
-pub use singbox::{NativeConfig, NativeEffects, NativeIssue};
+pub use singbox::{NativeConfig, NativeEffects, NativeIssue, NativeTransport};
 pub use version::KernelVersion;
