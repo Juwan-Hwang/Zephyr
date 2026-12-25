@@ -51,6 +51,22 @@ impl Store {
         }
     }
 
+    /// Called once before the desktop starts accepting new operations. An
+    /// interrupted reservation has no effects to undo. Discard only that
+    /// reservation, preserving the previous observation and any stop intent.
+    /// Return the writer with its record so reconciliation cannot race removal.
+    pub fn startup(home: &Path) -> io::Result<Option<(Self, Journal)>> {
+        let Some(mut store) = Self::existing(home)? else {
+            return Ok(None);
+        };
+        let mut journal = store.read()?;
+        if let zephyr_kernel::recovery::Resume::Discard(change) = journal.resume() {
+            journal = store.update(&journal, |j| j.cancel(change))?;
+        }
+        store.collect_snapshots()?;
+        Ok(Some((store, journal)))
+    }
+
     pub fn acquire(home: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         let root = crate::private::private_directory(home, DIRECTORY)?;
@@ -233,6 +249,55 @@ mod tests {
 
     fn material() -> io::Result<SealedSnapshot> {
         SealedSnapshot::seal(&[8; 32], TARGET.target.id, vec![1])
+    }
+
+    #[test]
+    fn startup_discards_only_unapplied_work_and_respects_stop() -> io::Result<()> {
+        for stopped in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let home = dir.path();
+            assert!(Store::startup(home)?.is_none());
+            assert_eq!(fs::read_dir(home)?.count(), 0);
+            let mut store = Store::acquire(home)?;
+            let reserved = store.reserve(&store.read()?, TARGET, None, &[material()?])?;
+            let applying = store.update(&reserved, |j| j.apply(TARGET, None))?;
+            let observing = store.update(&applying, |j| j.verified(TARGET))?;
+            let later = Change {
+                operation: 13,
+                target: Snapshot {
+                    id: [5; 16],
+                    run: Run {
+                        instance: 12,
+                        ..TARGET.target.run
+                    },
+                },
+            };
+            let next = SealedSnapshot::seal(&[8; 32], later.target.id, vec![2])?;
+            let ready = store.reserve(&observing, later, Some(TARGET.target), &[next])?;
+            if stopped {
+                store.update(&ready, Journal::stop)?;
+            }
+            drop(store);
+            let (lease, resumed) = Store::startup(home)?.ok_or_else(invalid)?;
+            assert_eq!(resumed.active(), observing.active());
+            assert_eq!(
+                resumed.resume(),
+                if stopped {
+                    Resume::Stopped
+                } else {
+                    Resume::VerifyTarget
+                }
+            );
+            assert_eq!(lease.read_snapshot(&[8; 32], TARGET.target.id)?, [1]);
+            assert_eq!(
+                lease.read_snapshot(&[8; 32], later.target.id).is_ok(),
+                stopped
+            );
+            assert!(Store::startup(home).is_err());
+            drop(lease);
+            assert_eq!(Store::startup(home)?.ok_or_else(invalid)?.1, resumed);
+        }
+        Ok(())
     }
 
     #[test]
