@@ -499,6 +499,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn slot_prefix_and_complete_source_identifiers_are_preserved() -> Result<(), TranslationIssue> {
+        let name = "zephyr-native-slot-0.invalid";
+        let source = format!("proxies: [{{name: {name}, type: x-native, kernel: sing-box, outbound: {{type: http, server: a.invalid, server_port: 8080, username: zephyr-native-slot-fixture, headers: {{X-Notes: 'literal zephyr-native-slot-1.invalid'}}}}}}]\nrules: ['MATCH,{name}']");
+        let result = translate(
+            &source,
+            &build("1.14.10")?,
+            Providers::default(),
+            NativeTrust::ApprovedSnapshot,
+        )?;
+        assert_eq!(result.output.pointer("/route/final"), Some(&json!(name)));
+        assert_eq!(
+            result.output.pointer("/outbounds/0"),
+            Some(
+                &json!({"tag":name,"type":"http","server":"a.invalid","server_port":8080,"username":"zephyr-native-slot-fixture","headers":{"X-Notes":"literal zephyr-native-slot-1.invalid"}})
+            )
+        );
+        assert!(!result
+            .output
+            .to_string()
+            .contains("zephyr-native-slot-2.invalid"));
+        Ok(())
+    }
+
+    #[test]
     fn quic_evidence_covers_transports_and_resolvers() -> Result<(), TranslationIssue> {
         let tcp = build("1.14.10")?;
         let mut quic = tcp.clone();

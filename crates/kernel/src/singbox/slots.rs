@@ -16,8 +16,12 @@ pub fn translate_with_native<E: From<OutboundIssue>>(
     convert: impl FnOnce(&Yaml) -> Result<Json, E>,
 ) -> Result<Json, E> {
     let mut slots = BTreeMap::new();
+    let mut reserved = BTreeSet::new();
+    reserve_identifiers(&working, &mut reserved);
+    let mut available = (0..usize::MAX).filter(|i| !reserved.contains(i));
+    let mut allocated = BTreeSet::new();
     if let Some(nodes) = working.get_mut("proxies").and_then(Yaml::as_sequence_mut) {
-        for (index, node) in nodes.iter_mut().enumerate() {
+        for node in nodes {
             if !node
                 .get("type")
                 .and_then(Yaml::as_str)
@@ -30,6 +34,8 @@ pub fn translate_with_native<E: From<OutboundIssue>>(
                 .get("name")
                 .and_then(Yaml::as_str)
                 .ok_or(OutboundIssue::InvalidShape)?;
+            let index = available.next().ok_or(OutboundIssue::Reference)?;
+            allocated.insert(index);
             let server = format!("{MARKER}{index}.invalid");
             let stub =
                 json!({"name":name, "type":"socks5", "server":server, "port":65534, "udp":true});
@@ -56,7 +62,7 @@ pub fn translate_with_native<E: From<OutboundIssue>>(
                 *outbound = native.into_body();
             }
         }
-        if !slots.is_empty() || contains_marker(&output) {
+        if !slots.is_empty() || contains_marker(&output, &allocated) {
             return Err(OutboundIssue::Reference.into());
         }
     }
@@ -132,13 +138,46 @@ fn tag_of(node: &Json) -> Result<&str, OutboundIssue> {
         .ok_or(OutboundIssue::Reference)
 }
 
-fn contains_marker(value: &Json) -> bool {
+// Scan once, including keys and embedded strings. Reserving every matching
+// source ID avoids both false positives and repeated full-document searches.
+fn identifiers(text: &str) -> impl Iterator<Item = usize> + '_ {
+    text.match_indices(MARKER).filter_map(|(start, _)| {
+        let rest = text.get(start + MARKER.len()..)?;
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if !rest.get(digits..)?.starts_with(".invalid") || (digits > 1 && rest.starts_with('0')) {
+            return None;
+        }
+        rest.get(..digits)?.parse().ok()
+    })
+}
+
+fn reserve_identifiers(value: &Yaml, reserved: &mut BTreeSet<usize>) {
+    match value {
+        Yaml::Mapping(fields) => {
+            for (key, item) in fields {
+                reserve_identifiers(key, reserved);
+                reserve_identifiers(item, reserved);
+            }
+        }
+        Yaml::Sequence(items) => {
+            for item in items {
+                reserve_identifiers(item, reserved);
+            }
+        }
+        Yaml::Tagged(tagged) => reserve_identifiers(&tagged.value, reserved),
+        Yaml::String(s) => reserved.extend(identifiers(s)),
+        Yaml::Null | Yaml::Number(_) | Yaml::Bool(_) => {}
+    }
+}
+
+fn contains_marker(value: &Json, allocated: &BTreeSet<usize>) -> bool {
+    let leaked = |text: &str| identifiers(text).any(|id| allocated.contains(&id));
     match value {
         Json::Object(map) => map
             .iter()
-            .any(|(key, item)| key.contains(MARKER) || contains_marker(item)),
-        Json::Array(items) => items.iter().any(contains_marker),
-        Json::String(s) => s.contains(MARKER),
+            .any(|(key, item)| leaked(key) || contains_marker(item, allocated)),
+        Json::Array(items) => items.iter().any(|item| contains_marker(item, allocated)),
+        Json::String(s) => leaked(s),
         Json::Null | Json::Number(_) | Json::Bool(_) => false,
     }
 }
@@ -218,6 +257,8 @@ mod tests {
             json!({"outbounds":[group, exit]}),
             json!({"outbounds":[stub, stub, group, exit]}),
             json!({"outbounds":[stub, group, exit], "endpoints":[{"tag":"X"}]}),
+            json!({"outbounds":[stub, group, exit], "url":"http://zephyr-native-slot-0.invalid/"}),
+            json!({"outbounds":[stub, group, exit], "nested":[{"zephyr-native-slot-0.invalid":true}]}),
             json!({"outbounds":[stub, group, exit], "extra":stub}),
             json!({"outbounds":[stub, {"tag":"G", "outbounds":["X"]}]}),
             json!({"outbounds":[{"tag":"X", "type":"direct"}, group, exit]}),
