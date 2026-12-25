@@ -217,7 +217,7 @@ pub(super) fn expand(
         .map(|(i, v)| name(v).map(|tag| (tag.to_owned(), i)))
         .collect::<Result<Vec<_>, _>>()?;
     sorted.sort_unstable();
-    let (local, mut automatic): (Vec<_>, Vec<_>) = sorted.into_iter().unzip();
+    let (local_tags, mut automatic): (Vec<_>, Vec<_>) = sorted.into_iter().unzip();
     for (provider, (key, definition)) in definitions_map.iter().enumerate() {
         let id = key.as_str().filter(|v| !v.is_empty()).ok_or(INVALID)?;
         if ["override", "filter", "exclude-filter", "exclude-type"]
@@ -270,7 +270,7 @@ pub(super) fn expand(
     if !proxies.is_empty() {
         root.insert(Value::from("proxies"), Value::Sequence(proxies));
     }
-    let local = Names::new(local)?;
+    let local = Names::new(local_tags)?;
     let mut budget = Budget {
         edges: MAX_EDGES,
         bytes: MAX_BYTES,
