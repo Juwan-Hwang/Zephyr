@@ -161,6 +161,8 @@ impl NativePlan {
         self,
         app: &AppHandle,
         store: &mut Store,
+        root: &std::path::Path,
+        key: &[u8; 32],
     ) -> Result<(Lifecycle, NativeApplying), managed::Error> {
         let Self {
             ticket,
@@ -179,6 +181,9 @@ impl NativePlan {
         let mut pending = Some(
             candidate
                 .reserve(store, &journal, previous, None)
+                .and_then(|pending| {
+                    pending.preflight(store, key, root, |binding| authorize(app, binding))
+                })
                 .map_err(|_error| Issue::Recovery)?,
         );
         let result = (|| {
@@ -225,7 +230,7 @@ impl NativePlan {
         let mut host = NativeOwner::capture(&state.0, base.instance, &stopping, &allowed)
             .map_err(|_error| Failure::Stale)?;
         let (_lifecycle, applying) = self
-            .enter(app, &mut store)
+            .enter(app, &mut store, &home, &key)
             .map_err(HandoffError::Admission)?;
         startup::handoff(app);
         let change = applying.change();

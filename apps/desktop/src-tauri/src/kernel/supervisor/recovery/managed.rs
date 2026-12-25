@@ -57,6 +57,38 @@ impl ManagedCandidate {
 }
 
 impl super::Reservation<Binding, providers::Candidate> {
+    pub fn preflight(
+        self,
+        store: &mut Store,
+        key: &[u8; 32],
+        accepted_stale: bool,
+        authorize: impl FnOnce(&Binding) -> io::Result<()>,
+        resolve: impl FnOnce(&Binding) -> io::Result<VerifiedBuild>,
+    ) -> io::Result<super::Ready<Binding, providers::Candidate>> {
+        self.preflight_with(
+            store,
+            key,
+            |candidate| {
+                candidate
+                    .checked(accepted_stale)
+                    .map_err(|_stale| io::ErrorKind::InvalidData.into())
+            },
+            |writer, old| {
+                let saved = Saved::open(writer, key, old.id)?;
+                let binding = saved.binding().clone();
+                authorize(&binding)?;
+                let build = resolve(&binding)?;
+                let files = build.hold_files()?;
+                saved.replay(build, &binding, &|| {
+                    matches!(writer.stop_requested(), Ok(false))
+                })?;
+                Ok(files)
+            },
+        )
+    }
+}
+
+impl super::Ready<Binding, providers::Candidate> {
     /// Only a verified handle for the process being replaced may excuse
     /// an occupied endpoint. Check again after the process has retired.
     pub fn begin(
@@ -66,11 +98,12 @@ impl super::Reservation<Binding, providers::Candidate> {
         accepted_stale: bool,
     ) -> io::Result<ManagedApplying> {
         let ready = self
+            .pending
             .checked
             .checked(accepted_stale)
             .map_err(|_stale| io::Error::from(io::ErrorKind::InvalidData))
             .and_then(zephyr_kernel_install::CheckedConfig::verify_cache_policy)
-            .and_then(|_| local(self.checked.audited(), retiring));
+            .and_then(|_| local(self.pending.checked.audited(), retiring));
         if let Err(issue) = ready {
             self.cancel(store)?;
             return Err(issue);

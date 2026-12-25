@@ -519,6 +519,65 @@ async fn check_idle(refresh: &super::idle::RefreshHandle, mixed: u16) -> TestRes
     Ok(())
 }
 
+async fn reject_damaged_handoffs(
+    root: &Path,
+    store: &mut zephyr_kernel_install::recovery::Store,
+    key: &[u8; 32],
+    first: &ManagedChild,
+    source: &zephyr_kernel_install::NativeAttachment,
+    binding: &super::recovery::NativeBinding,
+) -> TestResult {
+    use super::recovery::NativeCandidate;
+    use zephyr_kernel::recovery::Resume;
+    use zephyr_kernel_install::VerifiedBuild;
+    let old = root
+        .join(".recovery")
+        .join(format!("snapshot.v1-{}", "01".repeat(16)));
+    let hidden = root.join("removed");
+    for (damage, missing) in [(true, false), (false, true), (true, true)] {
+        let stable = store.read()?;
+        let base = stable.active().unwrap().current();
+        let build = VerifiedBuild::open(root, KernelKind::SingBox)?;
+        let checked = source
+            .check(build, &|| true)
+            .map_err(|_issue| "failed check")?;
+        let config = checked.path();
+        let candidate = NativeCandidate::prepare(
+            source,
+            checked,
+            key,
+            ProcessOwner::primary(3),
+            binding.clone(),
+        )?;
+        let reserved = candidate.reserve(store, &stable, base, None)?;
+        if missing {
+            fs::rename(&old, &hidden)?;
+        }
+        if damage && missing {
+            fs::remove_file(&config)?;
+        }
+        let verified = reserved.preflight(store, key, root, |_| Ok(()));
+        if missing {
+            assert!(verified.is_err());
+            fs::rename(&hidden, &old)?;
+        } else {
+            // Edit after the expensive pass, during the lifecycle lock wait.
+            let ready = verified?;
+            fs::write(&config, b"[]")?;
+            assert!(ready.begin(store).is_err());
+        }
+        assert_eq!(store.read()?.resume(), Resume::Normal);
+        assert_eq!(store.read()?.active(), stable.active());
+        assert_eq!(
+            first
+                .confirm_native(ProcessOwner::primary(1), deadline())
+                .await,
+            Some(super::native::NativeObservation::LocalHandshakes(1))
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
 async fn official_native_recovery() -> TestResult {
@@ -579,8 +638,9 @@ async fn official_native_recovery() -> TestResult {
         source_revision: other.native_revision().ok_or("revision")?,
         intent_revision: 2,
     };
-    let candidate = super::recovery::NativeCandidate::prepare(&second, other, &key, next, binding)?;
-    drop((old, second, listener));
+    let candidate =
+        super::recovery::NativeCandidate::prepare(&second, other, &key, next, binding.clone())?;
+    drop((old, listener));
     let first = supervisor.start_checked(checked, owner)?;
     assert!(store.require_retired().is_err());
     assert!(!first.primary_peer(owner.run).current());
@@ -614,13 +674,31 @@ async fn official_native_recovery() -> TestResult {
     });
     holder.await?;
     assert_eq!(observed, Some(evidence));
-    let reservation =
-        candidate.reserve(&mut store, &Journal::default(), Some(a), Some(previous))?;
+    let initial = zephyr_kernel::recovery::Change {
+        operation: owner.operation,
+        target: a,
+    };
+    let pending = store.reserve(&Journal::default(), initial, None, &[previous])?;
+    let starting = store.update(&pending, |j| j.apply(initial, None))?;
+    let watching = store.update(&starting, |j| j.verified(initial))?;
+    let since = std::time::Instant::now();
+    let mut samples = zephyr_kernel::recovery::Observation::new(initial, since);
+    samples.sample(initial, since + Duration::from_secs(10), true)?;
+    store.update(&watching, |j| j.promote(&samples))?;
+    reject_damaged_handoffs(root.path(), &mut store, &key, &first, &second, &binding).await?;
+    drop(second);
+    let stable = store.read()?;
+    let reservation = candidate.reserve(&mut store, &stable, Some(a), None)?;
     assert_eq!(
         first.confirm_native(owner, deadline()).await,
         Some(evidence)
     );
-    let delivery = reservation.begin(&mut store)?;
+    let delivery = reservation
+        .preflight(&mut store, &key, root.path(), |older| {
+            assert!(older == &prior);
+            Ok(())
+        })?
+        .begin(&mut store)?;
     let change = delivery.change();
     assert_eq!(store.read()?.resume(), Resume::RollBack);
     let slot = std::sync::Mutex::new(crate::core_manager::CoreData::new());
@@ -1203,6 +1281,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let mut store = Store::acquire(root.path())?;
         let applying = old
             .reserve(&mut store, &Journal::default(), None, None)?
+            .preflight(&mut store, &key, false, allowed, |_| panic!("no fallback"))?
             .begin(&mut store, None, false)?;
         let live = applying.launch(&mut store, &supervisor, &mut host)?;
         let mut window = super::observe::StabilityWindow::managed(&live).unwrap();
@@ -1229,6 +1308,9 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         drop(child);
         let applying_next = next
             .reserve(&mut store, &stable, Some(base), None)?
+            .preflight(&mut store, &key, false, allowed, |_| {
+                VerifiedBuild::open(root.path(), kind)
+            })?
             .begin(&mut store, pid, false)?;
         let operation = applying_next.change().operation;
         let failed = applying_next.launch(&mut store, &supervisor, &mut host);

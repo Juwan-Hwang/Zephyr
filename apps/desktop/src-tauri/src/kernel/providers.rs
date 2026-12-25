@@ -1012,10 +1012,15 @@ mod tests {
         let delivery = read()?.replay(build()?, &binding, &|| true)?;
         assert!(delivery.effective == first.effective());
         assert!(delivery.audited.bytes() != first.audited().bytes());
-        assert_ne!(
-            delivery.audited.host().ok_or("host")?.secret,
-            first.audited().host().ok_or("host")?.secret
-        );
+        let current = delivery
+            .audited
+            .host()
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        let previous = first
+            .audited()
+            .host()
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        assert!(current.secret != previous.secret);
         assert!(delivery.checked.checked_managed(&delivery.audited));
         delivery.checked.verify()
     }

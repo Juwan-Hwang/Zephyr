@@ -14,7 +14,7 @@ use zephyr_kernel::{
 };
 use zephyr_kernel_install::{
     recovery::{SealedSnapshot, Store},
-    CheckedConfig, NativeAttachment, NativeImage, VerifiedBuild,
+    AdmissionFiles, CheckedConfig, NativeAttachment, NativeImage, VerifiedBuild,
 };
 
 /// Private, authenticated metadata. The profile ID is never used as a path.
@@ -181,21 +181,110 @@ impl<B, D> Reservation<B, D> {
         Ok(())
     }
 
-    /// Call under the short admission guard after revalidating the source,
-    /// intent, stop epoch, endpoint ownership and current process generation.
+    /// Determine the actual stable fallback using exactly the same transition
+    /// that admission will commit. In A → B → C the displaced B may still be
+    /// unproven. Never substitute its image for the stable A.
+    fn preflight_with(
+        self,
+        store: &mut Store,
+        key: &[u8; 32],
+        checked: impl FnOnce(&D) -> io::Result<&CheckedConfig>,
+        fallback: impl FnOnce(&Store, Snapshot) -> io::Result<AdmissionFiles>,
+    ) -> io::Result<Ready<B, D>> {
+        let verify = || -> io::Result<Vec<AdmissionFiles>> {
+            if store.stop_requested()? || store.read()? != self.expected {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let next = self
+                .expected
+                .apply(self.change, self.base)
+                .map_err(io::Error::other)?;
+            let transition = next.active().ok_or(io::ErrorKind::InvalidData)?;
+            let mut files = Vec::from(checked(&self.checked)?.verify_for_admission()?);
+            let target = self.change.target.id;
+            files.push(store.hold_snapshot(target)?);
+            drop(store.read_snapshot(key, target)?);
+            if let Some(old) = transition.fallback {
+                files.push(store.hold_snapshot(old.id)?);
+                files.push(fallback(store, old)?);
+            }
+            Ok(files)
+        };
+        match verify() {
+            Ok(files) => Ok(Ready {
+                pending: self,
+                files,
+            }),
+            Err(error) => {
+                self.cancel(store)?;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Only this state can cross into Applying. All hashing and offline checks
+/// have finished, but replacement while waiting for admission is still fatal.
+pub struct Ready<B, D> {
+    pending: Reservation<B, D>,
+    files: Vec<AdmissionFiles>,
+}
+
+impl<B, D> Ready<B, D> {
+    pub fn cancel(self, store: &mut Store) -> io::Result<()> {
+        self.pending.cancel(store)
+    }
+
     fn apply(self, store: &mut Store) -> io::Result<Applying<B, D>> {
+        if let Err(error) = self.files.iter().try_for_each(AdmissionFiles::confirm) {
+            self.cancel(store)?;
+            return Err(error);
+        }
         if store.stop_requested()? {
+            self.cancel(store)?;
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let expected = store.update(&self.expected, |j| j.apply(self.change, self.base))?;
+        let candidate = self.pending;
+        let expected = store.update(&candidate.expected, |j| {
+            j.apply(candidate.change, candidate.base)
+        })?;
         Ok(Applying {
             expected,
-            candidate: self,
+            candidate,
         })
     }
 }
 
 impl Reservation<NativeBinding, CheckedConfig> {
+    pub fn preflight(
+        self,
+        store: &mut Store,
+        key: &[u8; 32],
+        root: &Path,
+        authorize: impl FnOnce(&NativeBinding) -> io::Result<()>,
+    ) -> io::Result<Ready<NativeBinding, CheckedConfig>> {
+        self.preflight_with(
+            store,
+            key,
+            |receipt| Ok(receipt),
+            |writer, old| {
+                let image = NativeImage::open(writer, key, old.id)?;
+                let binding: NativeBinding = serde_json::from_slice(image.context())?;
+                authorize(&binding)?;
+                let build = VerifiedBuild::open(root, KernelKind::SingBox)?;
+                let files = build.hold_files()?;
+                let (_, checked) =
+                    image.recheck(build, &|| matches!(writer.stop_requested(), Ok(false)))?;
+                if checked.native_revision() != Some(binding.source_revision) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(files)
+            },
+        )
+    }
+}
+
+impl Ready<NativeBinding, CheckedConfig> {
     pub fn begin(self, store: &mut Store) -> io::Result<NativeApplying> {
         self.apply(store)
     }

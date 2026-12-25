@@ -24,6 +24,12 @@ use tauri::Manager as _;
 use zephyr_kernel::recovery::{Journal, Resume, Snapshot};
 use zephyr_kernel_install::{plans::AdmissionTicket, recovery::Store, VerifiedBuild};
 
+struct Authority<'a> {
+    key: &'a [u8; 32],
+    resolve: &'a dyn Fn(&Binding) -> io::Result<VerifiedBuild>,
+    authorize: &'a dyn Fn(&Binding) -> io::Result<()>,
+}
+
 pub struct ManagedPlan {
     ticket: AdmissionTicket<PreparedChange, NativeDraft>,
     base: Base,
@@ -90,9 +96,14 @@ impl ManagedPlan {
         app: &AppHandle,
         store: &mut Store,
         previous: Option<Snapshot>,
-        authorize: &dyn Fn(&Binding) -> io::Result<()>,
+        authority: Authority<'_>,
         read: impl FnOnce() -> Result<Arc<Request>, Issue>,
     ) -> Result<(Lifecycle, ManagedApplying), Error> {
+        let Authority {
+            key,
+            resolve,
+            authorize,
+        } = authority;
         let Self {
             ticket,
             base,
@@ -113,6 +124,9 @@ impl ManagedPlan {
         let mut reserved = Some(
             candidate
                 .reserve(store, &journal, previous, None)
+                .and_then(|pending| {
+                    pending.preflight(store, key, accepted_stale, authorize, resolve)
+                })
                 .map_err(|_disk| Issue::Recovery)?,
         );
         let result = (|| {
@@ -187,7 +201,17 @@ impl ManagedPlan {
             SessionOwner::<ManagedRun>::capture(&state.0, base.instance, &stopping, &allowed)
                 .map_err(|_owner| Failure::Stale)?;
         let (lifecycle, applying) = self
-            .enter(app, &mut store, host.snapshot(), &allowed, read)
+            .enter(
+                app,
+                &mut store,
+                host.snapshot(),
+                Authority {
+                    key: &key,
+                    resolve: &resolve,
+                    authorize: &allowed,
+                },
+                read,
+            )
             .map_err(HandoffError::Admission)?;
         startup::handoff(app);
         let change = applying.change();
