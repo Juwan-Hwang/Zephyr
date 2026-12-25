@@ -1,5 +1,5 @@
-//! Bind preparation traffic to a confirmed generation. Only the ordinary
-//! authenticated controller can supply a proxy endpoint for a retry.
+//! Bind preparation traffic to a confirmed generation. Native sessions
+//! cannot authorize network access. Managed sessions require peer verification.
 use super::{fetch_dependency, DependencyError, DependencyRoute, Failure, FakeIpRanges, Policy};
 use crate::{
     core_manager::{
@@ -22,7 +22,7 @@ pub(super) struct Runtime {
 
 impl Runtime {
     pub(super) const fn running(&self) -> bool {
-        matches!(self.route.source, Source::Ordinary)
+        !matches!(self.route.source, Source::Native)
             && self.route.run.is_some()
             && self.route.endpoint.is_some()
     }
@@ -46,6 +46,26 @@ impl Runtime {
         max_bytes: u64,
     ) -> Result<Result<Vec<u8>, DependencyError>, Failure> {
         with_normal_download(global_mode_restore_path(&self.app), async {
+            if !self.running() {
+                return Err(Failure::StaleRun);
+            }
+            #[cfg(target_os = "linux")]
+            if matches!(self.route.source, Source::Managed(_)) {
+                let proxy = self
+                    .inspect(super::ManagedProxy::capture)?
+                    .ok_or(Failure::StaleRun)?;
+                let result = crate::core_manager::core::fetch_util::managed::download(
+                    url,
+                    ranges,
+                    deadline,
+                    max_bytes,
+                    || proxy.connect(deadline),
+                    || self.inspect(|_| ()).is_ok(),
+                )
+                .await;
+                self.inspect(|_| ())?;
+                return Ok(result);
+            }
             let (observed_port, secret) =
                 self.inspect(|core| (core.last_port(), core.last_secret().to_owned()))?;
             let port = observed_port

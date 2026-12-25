@@ -16,6 +16,9 @@
  */
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod managed;
+
 use super::{ProxyEndpoint, MAX_RESPONSE_SIZE};
 pub use zephyr_core::config::fetch_util::{
     check_redirect_target, LOCAL_DNS_SSRF_MARKER, SSRF_BLOCK_MARKER,
@@ -1264,6 +1267,14 @@ async fn fetch_body(
         break resp;
     };
 
+    read_response(response, body_deadline, purpose).await
+}
+
+async fn read_response(
+    response: reqwest::Response,
+    body_deadline: tokio::time::Instant,
+    purpose: Purpose,
+) -> Result<Vec<u8>, DownloadError> {
     if !response.status().is_success() {
         let status = response.status();
         // Keep the `HTTP ` token: classify_sub_error recognizes HTTP failures
