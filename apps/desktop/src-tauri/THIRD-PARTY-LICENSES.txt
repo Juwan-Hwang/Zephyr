@@ -8691,6 +8691,33 @@ MIT License (SPDX: MIT)
 
 MIT License
 
+Copyright (c) 2026 Juwan Hwang
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+----------------------------------------------------------------------
+MIT License (SPDX: MIT)
+----------------------------------------------------------------------
+
+MIT License
+
 Copyright (c) Mads Marquart and the objc2 contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -9939,6 +9966,33 @@ MIT License (SPDX: MIT)
 
 The MIT License (MIT)
 
+Copyright (c) 2015 Chen Yuheng
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+----------------------------------------------------------------------
+MIT License (SPDX: MIT)
+----------------------------------------------------------------------
+
+The MIT License (MIT)
+
 Copyright (c) 2015 Danny Guo
 Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com>
 Copyright (c) 2018 Akash Kurdekar
@@ -10325,6 +10379,33 @@ MIT License (SPDX: MIT)
 
 The MIT License (MIT)
 
+Copyright (c) 2018 Andy Lok <andylokandy@hotmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+----------------------------------------------------------------------
+MIT License (SPDX: MIT)
+----------------------------------------------------------------------
+
+The MIT License (MIT)
+
 Copyright (c) 2018 the rustasync developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -10493,6 +10574,33 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+
+----------------------------------------------------------------------
+MIT License (SPDX: MIT)
+----------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2023 Ethiraric
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 
 ----------------------------------------------------------------------
@@ -12529,7 +12637,6 @@ MIT License (SPDX: MIT):
 
 MIT License (SPDX: MIT):
   * tempfile 3.27.0 — https://github.com/Stebalien/tempfile
-  * xattr 1.7.0 — https://github.com/Stebalien/xattr
 
 MIT License (SPDX: MIT):
   * heck 0.5.0 — https://github.com/withoutboats/heck
@@ -13118,6 +13225,9 @@ MIT License (SPDX: MIT):
   * smappservice-rs 0.1.3 — https://github.com/gethopp/smappservice-rs
 
 MIT License (SPDX: MIT):
+  * submorph 0.1.2 — https://github.com/Juwan-Hwang/submorph
+
+MIT License (SPDX: MIT):
   * block2 0.6.2 — https://github.com/madsmtm/objc2
   * dispatch2 0.3.1 — https://github.com/madsmtm/objc2
   * objc2-app-kit 0.3.2 — https://github.com/madsmtm/objc2
@@ -13353,6 +13463,9 @@ MIT License (SPDX: MIT):
   * nix 0.31.4 — https://github.com/nix-rust/nix
 
 MIT License (SPDX: MIT):
+  * saphyr-parser 0.4.1 — https://github.com/saphyr-rs/saphyr
+
+MIT License (SPDX: MIT):
   * strsim 0.11.1 — https://github.com/rapidfuzz/strsim-rs
 
 MIT License (SPDX: MIT):
@@ -13400,6 +13513,9 @@ MIT License (SPDX: MIT):
   * embed-resource 3.0.12 — https://github.com/nabijaczleweli/rust-embed-resource
 
 MIT License (SPDX: MIT):
+  * arraydeque 0.5.1 — https://github.com/andylokandy/arraydeque
+
+MIT License (SPDX: MIT):
   * async-compression 0.4.54 — https://github.com/Nullus157/async-compression
   * compression-codecs 0.4.49 — https://github.com/Nullus157/async-compression
   * compression-core 0.4.34 — https://github.com/Nullus157/async-compression
@@ -13421,6 +13537,9 @@ MIT License (SPDX: MIT):
 
 MIT License (SPDX: MIT):
   * tauri-winres 0.3.7 — https://github.com/tauri-apps/winres
+
+MIT License (SPDX: MIT):
+  * saphyr-parser 0.4.1 — https://github.com/saphyr-rs/saphyr
 
 MIT License (SPDX: MIT):
   * base64 0.23.1 — https://github.com/marshallpierce/rust-base64
