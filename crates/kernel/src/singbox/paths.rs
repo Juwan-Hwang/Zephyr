@@ -1369,7 +1369,8 @@ mod tests {
     }
 
     #[test]
-    fn dns_ipv6_is_opt_in_independent_of_top_level_and_listener_family() -> Result<(), PathIssue> {
+    fn incoming_aaaa_requires_both_dns_and_global_ipv6_on_either_listener_family(
+    ) -> Result<(), PathIssue> {
         for address in ["127.0.0.1:1053", "[::1]:1053"] {
             for top in ["", "ipv6: true\n", "ipv6: false\n"] {
                 for flag in ["", "ipv6: false, ", "ipv6: true, "] {
@@ -1413,7 +1414,7 @@ mod tests {
                         .get_mut("dns")
                         .and_then(Json::as_object_mut)
                         .ok_or(PathIssue::Graph)?;
-                    if flag == "ipv6: true, " {
+                    if !v4 && flag == "ipv6: true, " {
                         assert!(!dns.contains_key("rules"));
                         dns.insert("strategy".to_owned(), json!("ipv4_only"));
                     } else {

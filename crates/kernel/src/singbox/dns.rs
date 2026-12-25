@@ -465,9 +465,10 @@ fn resolver_tag(node: &Json) -> Option<&str> {
 // Incoming DNS questions and internal hostname lookups have independent
 // defaults in Mihomo. A global dns.strategy would also alter the other path.
 fn inbound_guards(source: &Yaml, dns: &Yaml) -> Result<Vec<Json>, ImpactCode> {
-    if dns
-        .get("ipv6")
-        .map_or(Ok(false), |v| v.as_bool().ok_or(LOST))?
+    if !v4_only(source)
+        && dns
+            .get("ipv6")
+            .map_or(Ok(false), |v| v.as_bool().ok_or(LOST))?
     {
         return Ok(Vec::new());
     }
