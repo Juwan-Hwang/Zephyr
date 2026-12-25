@@ -34,13 +34,15 @@ impl From<OutboundIssue> for TranslationIssue {
 
 /// Opaque intermediate. Contains secrets, no Debug, serialization or byte access.
 pub struct Translation {
+    pub(super) source: Yaml,
+    pub(super) identity: crate::BuildIdentity,
     pub(super) output: Json,
     pub(super) report: RenderReport,
 }
 
 impl Translation {
     #[must_use]
-    pub fn report(&self) -> &RenderReport {
+    pub const fn report(&self) -> &RenderReport {
         &self.report
     }
 
@@ -112,21 +114,41 @@ pub fn translate(
     }
     check_names(&source)?;
     let mut report = RenderReport::default();
-    let output =
-        translate_with_native(source, trust, |working| -> Result<Json, TranslationIssue> {
-            let yaml =
-                serde_yaml::to_string(working).map_err(|_error| TranslationIssue::InvalidSource)?;
-            let (mut config, mut findings) = submorph::parse_bytes(yaml.as_bytes(), &opts.parse)
-                .map_err(|_error| TranslationIssue::InvalidSource)?;
-            submorph::apply_provider_contents(&mut config, &opts, &mut findings);
-            let target = submorph::target_by_id(KernelKind::SingBox.id())
-                .ok_or(TranslationIssue::UnsupportedBuild)?;
-            let result = submorph::convert_config(&config, findings, target.as_ref(), &opts);
-            report.diagnostics = result.diagnostics.items.iter().map(diagnostic).collect();
-            serde_json::from_str(&result.output).map_err(|_error| TranslationIssue::InvalidOutput)
-        })?;
+    let convert = |working: &Yaml| -> Result<Json, TranslationIssue> {
+        let yaml =
+            serde_yaml::to_string(working).map_err(|_error| TranslationIssue::InvalidSource)?;
+        let (mut config, mut findings) = submorph::parse_bytes(yaml.as_bytes(), &opts.parse)
+            .map_err(|_error| TranslationIssue::InvalidSource)?;
+        submorph::apply_provider_contents(&mut config, &opts, &mut findings);
+        let target = submorph::target_by_id(KernelKind::SingBox.id())
+            .ok_or(TranslationIssue::UnsupportedBuild)?;
+        let result = submorph::convert_config(&config, findings, target.as_ref(), &opts);
+        report.diagnostics = result.diagnostics.items.iter().map(diagnostic).collect();
+        serde_json::from_str(&result.output).map_err(|_error| TranslationIssue::InvalidOutput)
+    };
+    // Avoid copying an entire subscription for the ordinary managed case.
+    let output = if source
+        .get("proxies")
+        .and_then(Yaml::as_sequence)
+        .is_some_and(|nodes| {
+            nodes.iter().any(|node| {
+                node.get("type")
+                    .and_then(Yaml::as_str)
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case(crate::canonical::NATIVE_TYPE))
+            })
+        }) {
+        translate_with_native(source.clone(), trust, convert)?
+    } else {
+        let mut convert = convert;
+        convert(&source)?
+    };
     check_features(&output, build)?;
-    Ok(Translation { output, report })
+    Ok(Translation {
+        source,
+        identity: build.identity.clone(),
+        output,
+        report,
+    })
 }
 
 fn check_features(output: &Json, build: &BuildFeatures) -> Result<(), TranslationIssue> {
@@ -166,18 +188,35 @@ fn check_features(output: &Json, build: &BuildFeatures) -> Result<(), Translatio
 // The upstream location can embed entire rules, node credentials and URLs.
 // Project only stable categories. No diagnostic text crosses this boundary.
 fn diagnostic(item: &submorph::Diagnostic) -> KernelDiagnostic {
-    let severity = match item.severity {
+    let mut severity = match item.severity {
         submorph::Severity::Info => Severity::Info,
         submorph::Severity::Warning => Severity::Warning,
         submorph::Severity::Error => Severity::Error,
     };
+    if item.location == "general"
+        && item.kind == submorph::Kind::FieldDropped
+        && severity == Severity::Warning
+        && matches!(
+            item.field.as_deref(),
+            Some(
+                "unified-delay"
+                    | "tcp-concurrent"
+                    | "keep-alive-interval"
+                    | "keep-alive-idle"
+                    | "find-process-mode"
+            )
+        )
+    {
+        severity = Severity::Info;
+    }
     let kind = match item.kind {
         submorph::Kind::Repaired => DiagKind::Repaired,
         submorph::Kind::Invalid => DiagKind::Invalid,
         submorph::Kind::Approximated => DiagKind::Approximated,
         submorph::Kind::FieldDropped => DiagKind::FieldDropped,
         submorph::Kind::Renamed => DiagKind::Renamed,
-        _ => DiagKind::Unsupported,
+        submorph::Kind::Unsupported => DiagKind::Unsupported,
+        _ => DiagKind::Unknown,
     };
     let location = item
         .location
@@ -207,12 +246,12 @@ fn diagnostic(item: &submorph::Diagnostic) -> KernelDiagnostic {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{BuildIdentity, KernelVersion, Platform};
     use serde_json::json;
 
-    fn build(version: &str) -> Result<BuildFeatures, TranslationIssue> {
+    pub(in crate::singbox) fn build(version: &str) -> Result<BuildFeatures, TranslationIssue> {
         Ok(BuildFeatures {
             identity: BuildIdentity::new(
                 KernelKind::SingBox,

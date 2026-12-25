@@ -117,6 +117,7 @@ pub enum Severity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum DiagKind {
+    Unknown,
     Repaired,
     Invalid,
     Approximated,

@@ -1,0 +1,238 @@
+//! Host policy for a managed translation. Q7 never passes this boundary.
+use super::render::Translation;
+use crate::{
+    render::{DiagKind, KernelDiagnostic, Severity},
+    BuildIdentity, Platform, RenderReport,
+};
+use serde_json::{json, Value as Json};
+use serde_yaml::Value as Yaml;
+
+/// Values injected by the desktop for this snapshot. No Debug or IPC.
+pub struct Host<'a> {
+    pub profile_id: &'a str,
+    pub controller_port: u16,
+    pub secret: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostIssue {
+    Controller,
+    Mode,
+    Cache,
+    Logging,
+    Process,
+    InvalidOutput,
+}
+
+/// Still needs dependency binding and a comparison against the original policy.
+pub struct Managed(pub(super) Translation);
+
+impl Managed {
+    #[must_use]
+    pub const fn identity(&self) -> &BuildIdentity {
+        &self.0.identity
+    }
+
+    #[must_use]
+    pub const fn report(&self) -> &RenderReport {
+        self.0.report()
+    }
+}
+
+impl Translation {
+    pub fn apply_host(mut self, host: &Host<'_>) -> Result<Managed, HostIssue> {
+        verify_controller(&mut self, host)?;
+        let log = match setting(&self.source, "log-level", "info").ok_or(HostIssue::Logging)? {
+            "silent" => json!({"disabled":true}),
+            "warning" | "warn" => json!({"timestamp":true,"level":"warn"}),
+            level @ ("error" | "info" | "debug") => json!({"timestamp":true,"level":level}),
+            _ => return Err(HostIssue::Logging),
+        };
+        *self.output.get_mut("log").ok_or(HostIssue::Logging)? = log;
+        if let Some(value) = self.output.pointer_mut("/experimental/cache_file") {
+            if host.profile_id.trim().is_empty()
+                || host.profile_id.len() > 256
+                || host.profile_id.chars().any(char::is_control)
+            {
+                return Err(HostIssue::Cache);
+            }
+            let cache = value.as_object_mut().ok_or(HostIssue::Cache)?;
+            // Relative to the kernel's isolated -D directory. A preview must
+            // never open the live database even if the checker creates files.
+            cache.insert("path".to_owned(), json!("cache.db"));
+            cache.insert("cache_id".to_owned(), json!(host.profile_id));
+        }
+        let route = self
+            .output
+            .get_mut("route")
+            .and_then(Json::as_object_mut)
+            .ok_or(HostIssue::InvalidOutput)?;
+        route.remove("find_process");
+        match setting(&self.source, "find-process-mode", "off") {
+            Some("always") => {
+                route.insert("find_process".to_owned(), json!(true));
+            }
+            Some("off") => {}
+            Some("strict") => self.report.diagnostics.push(KernelDiagnostic {
+                severity: Severity::Info,
+                kind: DiagKind::Approximated,
+                location: "find-process-mode".to_owned(),
+                message: "adapter.process_on_demand".to_owned(),
+            }),
+            _ => return Err(HostIssue::Process),
+        }
+        Ok(Managed(self))
+    }
+}
+
+fn setting<'a>(source: &'a Yaml, key: &str, default: &'a str) -> Option<&'a str> {
+    source.get(key).map_or(Some(default), Yaml::as_str)
+}
+
+fn verify_controller(translation: &mut Translation, host: &Host<'_>) -> Result<(), HostIssue> {
+    let api = translation
+        .output
+        .pointer_mut("/experimental/clash_api")
+        .and_then(Json::as_object_mut)
+        .ok_or(HostIssue::Controller)?;
+    let endpoint = format!("127.0.0.1:{}", host.controller_port);
+    if host.controller_port == 0
+        || host.secret.len() != 32
+        || !host.secret.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        || translation
+            .source
+            .get("external-controller")
+            .and_then(Yaml::as_str)
+            != Some(endpoint.as_str())
+        || translation.source.get("secret").and_then(Yaml::as_str) != Some(host.secret)
+        || api.get("external_controller").and_then(Json::as_str) != Some(endpoint.as_str())
+        || api.get("secret").and_then(Json::as_str) != Some(host.secret)
+        || api.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "external_controller" | "secret" | "default_mode"
+            )
+        })
+    {
+        return Err(HostIssue::Controller);
+    }
+    let mode = setting(&translation.source, "mode", "rule")
+        .ok_or(HostIssue::Mode)?
+        .to_ascii_lowercase();
+    if !matches!(mode.as_str(), "rule" | "global" | "direct")
+        || api.get("default_mode").and_then(Json::as_str) != Some(mode.as_str())
+    {
+        return Err(HostIssue::Mode);
+    }
+    let origin = match translation.identity.platform {
+        Platform::Windows => "http://tauri.localhost",
+        Platform::MacOs | Platform::Linux => "tauri://localhost",
+    };
+    api.insert("access_control_allow_origin".to_owned(), json!([origin]));
+    api.insert(
+        "access_control_allow_private_network".to_owned(),
+        json!(true),
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::singbox::{
+        render::{tests::build, translate, Providers},
+        NativeTrust,
+    };
+    const HOST: Host<'static> = Host {
+        profile_id: "profile-a",
+        controller_port: 19090,
+        secret: "abcdefghijklmnopqrstuvwxyz012345",
+    };
+    const CONFIG: &str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nmode: rule\nlog-level: warning\nunified-delay: true\nproxies: []\nproxy-groups: [{type: select, name: GLOBAL, proxies: [DIRECT]}]\nrules: ['MATCH,DIRECT']\n";
+
+    fn translated(source: &str, platform: Platform) -> Result<Translation, HostIssue> {
+        let mut features = build("1.14.10").map_err(|_error| HostIssue::InvalidOutput)?;
+        features.identity.platform = platform;
+        translate(
+            source,
+            &features,
+            Providers::default(),
+            NativeTrust::Unconfirmed,
+        )
+        .map_err(|_error| HostIssue::InvalidOutput)
+    }
+
+    #[test]
+    fn controls_logging_cache_origin_and_process_lookup() -> Result<(), HostIssue> {
+        for (platform, origin) in [
+            (Platform::Windows, "http://tauri.localhost"),
+            (Platform::Linux, "tauri://localhost"),
+            (Platform::MacOs, "tauri://localhost"),
+        ] {
+            let t = translated(&format!("{CONFIG}find-process-mode: always\n"), platform)?
+                .apply_host(&HOST)?;
+            let output = &t.0.output;
+            assert_eq!(
+                output.pointer("/experimental/clash_api/access_control_allow_origin"),
+                Some(&json!([origin]))
+            );
+            assert_eq!(
+                output.pointer("/experimental/cache_file/path"),
+                Some(&json!("cache.db"))
+            );
+            assert_eq!(
+                output.pointer("/experimental/cache_file/cache_id"),
+                Some(&json!("profile-a"))
+            );
+            assert_eq!(output.pointer("/route/find_process"), Some(&json!(true)));
+            assert_eq!(
+                output.get("log"),
+                Some(&json!({"timestamp":true,"level":"warn"}))
+            );
+            assert!(t
+                .report()
+                .diagnostics
+                .iter()
+                .all(|d| d.severity == Severity::Info));
+        }
+        for mode in ["off", "strict"] {
+            let t = translated(
+                &format!("{CONFIG}find-process-mode: {mode}\n"),
+                Platform::Linux,
+            )?
+            .apply_host(&HOST)?;
+            assert!(t.0.output.pointer("/route/find_process").is_none());
+            assert_eq!(
+                t.report()
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message == "adapter.process_on_demand"),
+                mode == "strict"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_unowned_controller_or_dashboard_and_lost_secrets() -> Result<(), HostIssue> {
+        for source in [
+            CONFIG.replace("127.0.0.1", "0.0.0.0"),
+            CONFIG.replace("19090", "19091"),
+            CONFIG.replace(HOST.secret, "other"),
+            format!("{CONFIG}external-ui: dashboard\n"),
+        ] {
+            assert_eq!(
+                translated(&source, Platform::Linux)?
+                    .apply_host(&HOST)
+                    .err(),
+                Some(HostIssue::Controller)
+            );
+        }
+        let mut t = translated(CONFIG, Platform::Linux)?;
+        *t.output
+            .pointer_mut("/experimental/clash_api/secret")
+            .ok_or(HostIssue::InvalidOutput)? = Json::Null;
+        assert_eq!(t.apply_host(&HOST).err(), Some(HostIssue::Controller));
+        Ok(())
+    }
+}

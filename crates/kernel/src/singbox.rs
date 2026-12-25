@@ -5,6 +5,8 @@ mod document;
 mod native;
 mod outbound;
 #[cfg(feature = "singbox")]
+pub mod post;
+#[cfg(feature = "singbox")]
 pub mod render;
 mod slots;
 pub use native::{NativeConfig, NativeEffects, NativeIssue};
