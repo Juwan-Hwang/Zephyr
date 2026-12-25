@@ -388,9 +388,9 @@ impl CheckedConfig {
                 .path()
                 .parent()
                 .ok_or_else(invalid)?;
-            let (binding, lock) = cache::Binding::attach(root, self.working_directory(), name)?;
+            let (binding, lease) = cache::Binding::attach(root, self.working_directory(), name)?;
             self.binding = Some(binding);
-            RuntimeLease(Some(lock))
+            lease
         } else {
             RuntimeLease(None)
         };

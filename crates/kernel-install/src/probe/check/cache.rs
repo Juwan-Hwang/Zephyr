@@ -3,6 +3,7 @@
 //! disposable candidate and the removable version directory.
 #[cfg(any(windows, test))]
 mod hardlink;
+use super::RuntimeLease;
 use crate::invalid;
 #[cfg(windows)]
 pub(super) use hardlink::probe;
@@ -100,7 +101,7 @@ pub(super) struct Binding {
 }
 
 impl Binding {
-    pub(super) fn attach(home: &Path, work: &Path, name: &str) -> io::Result<(Self, File)> {
+    pub(super) fn attach(home: &Path, work: &Path, name: &str) -> io::Result<(Self, RuntimeLease)> {
         let (hash, range) = Pool::parse(name)?;
         #[cfg(unix)]
         let dir = private_directory(home, ".fake-ip")?;
@@ -110,6 +111,9 @@ impl Binding {
         let dir = protected.path();
         let lock = create_or_open(&dir.join(format!("{hash}.lock")))?;
         lock.try_lock()?;
+        // A concurrent fork can retain a copy of this file description
+        // until exec. Unlock explicitly even on a rejected pool or mount.
+        let lease = RuntimeLease(Some(lock));
         range.check(&dir, hash)?;
         let path = dir.join(name);
         let link = work.join(name);
@@ -131,7 +135,7 @@ impl Binding {
             link,
         };
         binding.verify()?;
-        Ok((binding, lock))
+        Ok((binding, lease))
     }
 
     pub(super) fn verify(&self) -> io::Result<()> {
@@ -177,13 +181,21 @@ mod tests {
         }
         compatible(home, &original)?;
         compatible(home, &name("c613000110"))?;
-        lease.unlock()?;
+        // Model a concurrent fork retaining this descriptor through the
+        // next admission, without introducing a timing-dependent subprocess.
+        let inherited = lease.0.as_ref().ok_or_else(invalid)?.try_clone()?;
         drop(lease);
         for pool in blocked {
-            assert!(Binding::attach(home, next.path(), &name(pool)).is_err());
+            assert_eq!(
+                Binding::attach(home, next.path(), &name(pool))
+                    .err()
+                    .map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidData)
+            );
             assert!(!next.path().join(name(pool)).exists());
         }
         let (restored, _lock) = Binding::attach(home, next.path(), &original)?;
+        drop(inherited);
         assert_eq!(std::fs::read(restored.link)?, b"previous");
         Ok(())
     }
@@ -212,7 +224,6 @@ mod tests {
         let other = format!("fakeip-{}-c612000110.db", "b".repeat(64));
         let (unrelated, _lock) = Binding::attach(home, next.path(), &other)?;
         assert_eq!(unrelated.database.metadata()?.len(), 0);
-        lease.unlock()?;
         drop(lease);
         let (reopened, _lease) = attach(next.path())?;
         assert_eq!(fs::read(&reopened.link)?, b"first");
