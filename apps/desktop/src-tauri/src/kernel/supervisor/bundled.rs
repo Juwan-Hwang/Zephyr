@@ -1,6 +1,10 @@
 //! Leave an ordinary primary running throughout preparation. Only the host
 //! holding its exact accepted generation may seal it as the stable fallback.
-use super::{linux, PrimaryPeer};
+use super::{
+    linux, network,
+    recovery::{Failure, Rollback, SessionHost},
+    ManagedChild, PrimaryPeer, ProcessOwner, Supervisor,
+};
 use crate::{
     core_manager::CoreData,
     kernel::{
@@ -8,6 +12,7 @@ use crate::{
         state::{AcceptedText, ProfileSource},
     },
 };
+use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeMap, io, path::Path, sync::Arc};
 use tokio::time::{timeout_at, Instant};
 use zephyr_kernel::{
@@ -17,7 +22,10 @@ use zephyr_kernel::{
     ClashDialect, ClashRequest, Kernel,
 };
 use zephyr_kernel_install::{
-    recovery::{BundledCheck, BundledImage, BundledLaunch, BundledSource, SealedSnapshot, Store},
+    recovery::{
+        BundledCheck, BundledDelivery, BundledImage, BundledLaunch, BundledSource, SealedSnapshot,
+        Store,
+    },
     AdmissionFiles,
 };
 
@@ -36,6 +44,7 @@ pub struct Capture {
     port: u16,
     secret: String,
     proxy: ProxyEndpoint,
+    overlay: bool,
 }
 
 impl Capture {
@@ -60,6 +69,7 @@ impl Capture {
             text: Arc::clone(&applied.text),
             profile: Arc::clone(profile),
             args: core.last_custom_args()?.to_vec(),
+            overlay: core.dns_overlay_applied(),
             port: core.last_port().filter(|p| *p != 0)?,
             secret: core.last_secret().to_owned(),
             proxy: core.last_proxy_endpoint().filter(|p| p.port != 0)?,
@@ -145,6 +155,12 @@ impl Verified {
     /// This path is restricted to ordinary non-TUN launches. The host must
     /// recheck the observations, intent and ownership at admission.
     pub async fn observe(&self, mode: Mode, deadline: Instant) -> Option<Observation<'_>> {
+        self.sample(deadline)
+            .await
+            .filter(|sample| sample.facts.mode == Fact::Kernel(mode))
+    }
+
+    async fn sample(&self, deadline: Instant) -> Option<Observation<'_>> {
         let capture = &self.capture;
         let peer = &capture.peer;
         if capture.network != super::network::revision() {
@@ -165,7 +181,7 @@ impl Verified {
             ready::reject_challenge(peer, capture.port, deadline).await?;
             let configs = serde_json::from_slice(&settings).ok()?;
             let mut facts = RuntimeFacts::UNKNOWN.read_configs(ClashDialect::Mihomo, &configs);
-            if facts.mode != Fact::Kernel(mode)
+            if !matches!(facts.mode, Fact::Kernel(_))
                 || facts.tun_enabled != Fact::Kernel(false)
                 || facts.endpoint != Fact::Kernel(Some(capture.proxy))
             {
@@ -218,6 +234,7 @@ impl Verified {
                 .process()
                 .is_some_and(|p| saved.peer.process.ptr_eq(&Arc::downgrade(&p.0)))
             && core.last_port() == Some(saved.port)
+            && core.dns_overlay_applied() == saved.overlay
             && core.last_secret() == saved.secret
             && core.last_config_path() == Some(saved.profile.name.as_str())
             && core.last_proxy_endpoint() == Some(saved.proxy)
@@ -265,15 +282,22 @@ impl Observation<'_> {
             id,
             run: saved.peer.run.durable().map_err(|_id| stale())?,
         };
-        let bound = serde_json::to_vec(&(
-            "zephyr/bundled-host/v1",
+        let Fact::Kernel(mode) = self.facts.mode else {
+            return Err(stale());
+        };
+        let binding = Binding {
             snapshot,
             host,
-            dependencies,
-            self.facts,
-            &self.choices,
-        ))
-        .map_err(|_error| stale())?;
+            dependencies: dependencies.clone(),
+            mode,
+            port: saved.port,
+            secret: saved.secret.clone(),
+            proxy: saved.proxy,
+            overlay: saved.overlay,
+            topology: topology(&self.choices)?,
+            selections: self.choices.selections(),
+        };
+        let bound = binding.encode()?;
         let source = BundledSource {
             profile: &saved.profile.name,
             context: &bound,
@@ -289,37 +313,67 @@ impl Observation<'_> {
         }
         Ok((
             Fallback {
-                snapshot,
+                binding,
                 check,
-                bound,
-                profile: Arc::clone(&saved.profile),
+                text: Arc::clone(&saved.text),
+                network: saved.network,
             },
             sealed,
         ))
     }
 }
 
+fn topology(choices: &Choices) -> io::Result<[u8; 32]> {
+    let bytes = serde_json::to_vec(&choices.topology()).map_err(|_json| stale())?;
+    Ok(Sha256::digest(bytes).into())
+}
+
+/// Private intent from the sealed image. Never expose this object to the
+/// webview or treat archived settings as fresh runtime observations.
+#[derive(serde::Serialize)]
+pub struct Binding {
+    pub snapshot: Snapshot,
+    pub host: [u8; 32],
+    dependencies: BTreeMap<String, [u8; 32]>,
+    port: u16,
+    secret: String,
+    proxy: ProxyEndpoint,
+    mode: Mode,
+    overlay: bool,
+    topology: [u8; 32],
+    selections: BTreeMap<String, String>,
+}
+
+impl Binding {
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        serde_json::to_vec(&("zephyr/bundled-host/v2", self)).map_err(|_json| stale())
+    }
+}
+
 /// The receipt is separate from the ciphertext consumed by reservation.
 pub struct Fallback {
-    snapshot: Snapshot,
+    binding: Binding,
     check: BundledCheck,
-    bound: Vec<u8>,
-    profile: Arc<ProfileSource>,
+    text: Arc<AcceptedText>,
+    network: u64,
 }
 
 impl Fallback {
     #[must_use]
     pub const fn snapshot(&self) -> Snapshot {
-        self.snapshot
+        self.binding.snapshot
     }
 
     /// Before stopping the old process, prove that the reserved image
     /// actually contains the delivery checked outside lifecycle locks.
-    pub fn verify_reserved(&self, store: &Store, key: &[u8; 32]) -> io::Result<AdmissionFiles> {
-        let files = store.hold_snapshot(self.snapshot.id)?;
-        let image = BundledImage::open(store, key, self.snapshot.id)?;
-        let source = image.replay(self.check.launch(), &self.profile.name, &self.bound)?;
-        if source.original != self.profile.original.as_bytes()
+    fn verify_reserved(&self, store: &Store, key: &[u8; 32]) -> io::Result<AdmissionFiles> {
+        let profile = self.text.profile.as_ref().ok_or_else(stale)?;
+        let files = store.hold_snapshot(self.snapshot().id)?;
+        let image = BundledImage::open(store, key, self.snapshot().id)?;
+        let source = image.replay(self.check.launch(), &profile.name, &self.binding.encode()?)?;
+        if source.original != profile.original.as_bytes()
+            || source.base != self.text.base()
+            || source.effective != self.text.effective()
             || source.delivered != self.check.delivered()
         {
             return Err(stale());
@@ -328,14 +382,241 @@ impl Fallback {
         files.confirm()?;
         Ok(files)
     }
+
+    pub fn bind(
+        self,
+        store: &Store,
+        key: &[u8; 32],
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Standby> {
+        let files = self.verify_reserved(store, key)?;
+        let standby = Standby {
+            delivery: self.check.bind(active)?,
+            files,
+            text: self.text,
+            binding: self.binding,
+            network: self.network,
+        };
+        standby.confirm()?;
+        Ok(standby)
+    }
+}
+
+pub struct Standby {
+    delivery: BundledDelivery,
+    files: AdmissionFiles,
+    text: Arc<AcceptedText>,
+    binding: Binding,
+    network: u64,
+}
+
+pub struct Restored {
+    pub child: ManagedChild,
+    pub owner: ProcessOwner,
+    pub started_at: std::time::Instant,
+    pub snapshot: Snapshot,
+    pub binding: Binding,
+    pub text: Arc<AcceptedText>,
+    pub facts: RuntimeFacts,
+}
+
+impl Standby {
+    pub fn confirm(&self) -> io::Result<()> {
+        if self.network != network::revision() {
+            return Err(stale());
+        }
+        self.files.confirm()?;
+        self.delivery.confirm()
+    }
+
+    /// Only a new process held exclusively by this rollback can receive
+    /// writes. A 204 response may still leave an unhealthy pin unchanged.
+    async fn replay(
+        &self,
+        verified: &Verified,
+        active: &(dyn Fn() -> bool + Sync),
+        deadline: Instant,
+    ) -> io::Result<RuntimeFacts> {
+        let capture = &verified.capture;
+        let current = || active() && network::revision() == self.network;
+        let sample = loop {
+            if !current() || !capture.peer.current() || Instant::now() >= deadline {
+                return Err(stale());
+            }
+            if let Some(sample) = verified.sample(deadline).await {
+                break sample;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        };
+        let expected = &self.binding;
+        if topology(&sample.choices)? != expected.topology
+            || (sample.facts.mode == Fact::Kernel(Mode::Direct) && expected.mode != Mode::Direct)
+        {
+            return Err(stale());
+        }
+        let mut writes = sample
+            .choices
+            .restore(&expected.selections)
+            .ok_or_else(stale)?;
+        if sample.facts.mode != Fact::Kernel(expected.mode) {
+            writes.push(ClashRequest::patch_mode(expected.mode.as_str()));
+        }
+        for request in writes {
+            if !current() {
+                return Err(stale());
+            }
+            ready::write_primary(
+                &capture.peer,
+                capture.port,
+                &capture.secret,
+                &request,
+                deadline,
+                current,
+            )
+            .await
+            .ok_or_else(stale)?;
+        }
+        let confirmed = verified
+            .observe(expected.mode, deadline)
+            .await
+            .ok_or_else(stale)?;
+        if !current()
+            || topology(&confirmed.choices)? != expected.topology
+            || confirmed.choices.selections() != expected.selections
+        {
+            return Err(stale());
+        }
+        Ok(confirmed.facts)
+    }
+
+    fn launch(
+        mut self,
+        supervisor: &Supervisor,
+        owner: ProcessOwner,
+        snapshot: Snapshot,
+        store: &Store,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Restored> {
+        use std::process::Stdio;
+        self.confirm()?;
+        let lease = store.bundled_input()?;
+        self.delivery.install(active)?;
+        let launch = self.delivery.installed()?;
+        if linux::occupied(&launch.paths().exe, &launch.paths().home, None)? {
+            return Err(stale());
+        }
+        let mut command = crate::kernel::launch::command(launch.run());
+        command
+            .stdin(lease)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if !active() || self.network != network::revision() {
+            return Err(stale());
+        }
+        let child = Supervisor::launch(command, None)?;
+        let started_at = std::time::Instant::now();
+        supervisor.track(&child);
+        supervisor.register(&child, owner, Kernel::default(), None);
+        let runtime = tokio::runtime::Handle::current();
+        let capture = Capture {
+            peer: child.primary_peer(owner.run),
+            network: self.network,
+            text: Arc::clone(&self.text),
+            profile: self.text.profile.clone().ok_or_else(stale)?,
+            args: Vec::new(),
+            port: self.binding.port,
+            secret: self.binding.secret.clone(),
+            proxy: self.binding.proxy,
+            overlay: self.binding.overlay,
+        };
+        if !capture.matches(launch) {
+            return Err(stale());
+        }
+        let verified = Verified {
+            capture,
+            launch: Arc::clone(launch),
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let permitted = || matches!(store.stop_requested(), Ok(false));
+        let facts = runtime.block_on(self.replay(&verified, &permitted, deadline))?;
+        self.confirm()?;
+        if !verified.capture.matches(launch) || !active() {
+            return Err(stale());
+        }
+        runtime.spawn(super::monitor(Arc::downgrade(&child.0)));
+        Ok(Restored {
+            child,
+            owner,
+            started_at,
+            snapshot,
+            binding: self.binding,
+            text: self.text,
+            facts,
+        })
+    }
+}
+
+impl Rollback<'_, '_> {
+    pub fn bundled(
+        self,
+        standby: Standby,
+        host: &mut impl SessionHost<Binding, Restored>,
+        crash_loop: bool,
+    ) -> Result<Restored, Failure> {
+        if self.expected.active().and_then(|t| t.fallback) != Some(standby.binding.snapshot) {
+            return Err(Failure::Stale);
+        }
+        standby.confirm().map_err(|_stale| Failure::Stale)?;
+        host.authorize(&standby.binding)
+            .map_err(|_denied| Failure::Stale)?;
+        self.claim(host, crash_loop)?.execute_with(
+            host,
+            |store, supervisor, owner, snapshot, lifecycle| {
+                lifecycle.authorize(&standby.binding)?;
+                let live = standby.launch(supervisor, owner, snapshot, store, &|| {
+                    !lifecycle.stopping() && matches!(store.stop_requested(), Ok(false))
+                })?;
+                lifecycle.authorize(&live.binding)?;
+                lifecycle.commit(&live)?;
+                if live.child.try_wait()?.is_some() {
+                    return Err(stale());
+                }
+                Ok((live.snapshot, live))
+            },
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::supervisor::{ProcessOwner, Supervisor};
     use std::{fs, net::TcpListener, path::PathBuf, process::Stdio, time::Duration};
     use zephyr_kernel::Platform;
+
+    #[derive(Default)]
+    struct Host {
+        retired: bool,
+        committed: bool,
+    }
+
+    impl SessionHost<Binding, Restored> for Host {
+        fn stopping(&self) -> bool {
+            false
+        }
+        fn retire(&mut self, _: &zephyr_kernel::recovery::Transition) -> io::Result<()> {
+            self.retired = true;
+            Ok(())
+        }
+        fn authorize(&self, binding: &Binding) -> io::Result<()> {
+            (binding.host == [1; 32]).then_some(()).ok_or_else(stale)
+        }
+        fn commit(&mut self, live: &Restored) -> io::Result<()> {
+            assert!(self.retired);
+            assert_eq!(live.facts.mode, Fact::Kernel(Mode::Global));
+            self.committed = true;
+            Ok(())
+        }
+    }
 
     async fn select(verified: &Verified, member: &str, until: Instant) -> io::Result<()> {
         let capture = &verified.capture;
@@ -366,8 +647,12 @@ mod tests {
         let mixed = TcpListener::bind("127.0.0.1:0")?;
         let port = api.local_addr()?.port();
         let proxy = ProxyEndpoint::http(mixed.local_addr()?.port());
+        let rules = b"payload: ['+.invalid']\n";
+        let local = home.join("local.yaml");
+        fs::write(&local, rules)?;
+        let pins = BTreeMap::from([("local.yaml".to_owned(), Sha256::digest(rules).into())]);
         let config = format!(
-            "external-controller: 127.0.0.1:{port}\nsecret: fixture\nmixed-port: {}\nallow-lan: false\nmode: rule\nproxy-providers: {{P: {{type: inline, payload: [{{name: Local, type: http, server: 127.0.0.1, port: 1}}]}}}}\nproxy-groups: [{{name: Route, type: select, use: [P], proxies: [REJECT]}}]\nrules: ['MATCH,Route']\n",
+            "external-controller: 127.0.0.1:{port}\nsecret: fixture\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nproxy-providers: {{P: {{type: inline, payload: [{{name: Local, type: http, server: 127.0.0.1, port: 1}}]}}}}\nproxy-groups: [{{name: Route, type: select, use: [P], proxies: [REJECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','MATCH,Route']\n",
             proxy.port
         );
         fs::write(&launch.paths().rendered, &config)?;
@@ -413,7 +698,7 @@ mod tests {
             .ok_or_else(stale)?
             .verify(home, &exe, &|| true)?;
         assert!(verified.current(&core));
-        let until = Instant::now() + Duration::from_secs(15);
+        let until = Instant::now() + Duration::from_secs(45);
         let observation = loop {
             if let Some(sample) = verified.observe(Mode::Rule, until).await {
                 break sample;
@@ -436,18 +721,27 @@ mod tests {
         select(&verified, "REJECT", until).await?;
         assert!(observation.reconfirm(until).await);
         assert!(verified.observe(Mode::Direct, until).await.is_none());
+        select(&verified, "Local", until).await?;
+        let capture = &verified.capture;
+        ready::write_primary(
+            &capture.peer,
+            port,
+            &capture.secret,
+            &ClashRequest::patch_mode("global"),
+            until,
+            || true,
+        )
+        .await
+        .ok_or_else(stale)?;
+        let observation = verified
+            .observe(Mode::Global, until)
+            .await
+            .ok_or_else(stale)?;
+        assert_eq!(observation.choices.selected("Route"), Some("Local"));
         fs::write(&launch.paths().rendered, "mode: direct")?;
         let staging = tempfile::tempdir()?;
-        let seal = || {
-            observation.prepare(
-                staging.path(),
-                [1; 32],
-                &BTreeMap::new(),
-                &[2; 32],
-                [3; 16],
-                &|| true,
-            )
-        };
+        let seal =
+            || observation.prepare(staging.path(), [1; 32], &pins, &[2; 32], [3; 16], &|| true);
         let (fallback, sealed) = seal()?;
         let mut store = Store::acquire(staging.path())?;
         let target = Snapshot {
@@ -475,6 +769,24 @@ mod tests {
             fs::read_to_string(&launch.paths().rendered)?,
             "mode: direct"
         );
+        fs::remove_file(&launch.paths().rendered)?;
+        let mut standby = fallback.bind(&store, &[2; 32], &|| true)?;
+        for change in 0..3 {
+            match change {
+                0 => fs::write(&local, b"payload: []")?,
+                1 => {
+                    fs::rename(&local, home.join("retired.yaml"))?;
+                    fs::write(&local, rules)?;
+                }
+                _ => fs::remove_file(&local)?,
+            }
+            assert!(standby.confirm().is_err());
+            assert!(verified.current(&core));
+            fs::write(&local, rules)?;
+            let (fresh, _) = seal()?;
+            standby = fresh.bind(&store, &[2; 32], &|| true)?;
+        }
+        assert!(observation.reconfirm(until).await);
         core.set_last_custom_args(Some(vec!["-m".to_owned()]));
         assert!(!verified.current(&core));
         core.set_last_custom_args(Some(Vec::new()));
@@ -483,6 +795,40 @@ mod tests {
         assert!(seal().is_err());
         assert!(select(&verified, "Local", until).await.is_err());
         assert!(verified.observe(Mode::Rule, until).await.is_none());
-        core.take_process().ok_or_else(stale)?.terminate()
+        core.take_process().ok_or_else(stale)?.terminate()?;
+        let applied = store.update(&store.read()?, |j| {
+            j.apply(change, Some(standby.binding.snapshot))
+        })?;
+        let restored = tokio::task::spawn_blocking(move || {
+            let owner = ProcessOwner {
+                operation: change.operation,
+                ..ProcessOwner::primary(target.run.instance + 1)
+            };
+            let rollback = Rollback {
+                store: &mut store,
+                expected: &applied,
+                owner,
+                supervisor: &supervisor,
+            };
+            let mut host = Host::default();
+            let live = rollback
+                .bundled(standby, &mut host, false)
+                .map_err(|_failure| stale())?;
+            assert!(host.retired && host.committed);
+            assert!(store.require_retired().is_err());
+            assert_eq!(
+                store
+                    .read()?
+                    .active()
+                    .and_then(zephyr_kernel::recovery::Transition::current),
+                Some(live.snapshot)
+            );
+            Ok::<_, io::Error>(live)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        assert_eq!(restored.facts.mode, Fact::Kernel(Mode::Global));
+        assert_eq!(fs::read_to_string(&launch.paths().rendered)?, config);
+        restored.child.terminate()
     }
 }

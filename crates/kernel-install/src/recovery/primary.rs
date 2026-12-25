@@ -68,6 +68,14 @@ fn exclusive(path: &Path) -> io::Result<File> {
 }
 
 impl Store {
+    /// Reserve the same primary slot for a restored bundled process as for
+    /// extensions. Pass directly to stdin, never keep a parent-side copy.
+    #[cfg(target_os = "linux")]
+    pub fn bundled_input(&self) -> io::Result<std::process::Stdio> {
+        self.verify()?;
+        Ok(exclusive(&self.root.join(PRIMARY))?.into())
+    }
+
     /// Only while holding the journal writer. Check again at admission and
     /// obtain the actual lease in the launched process before execution.
     pub fn require_retired(&self) -> io::Result<()> {
