@@ -1,6 +1,8 @@
 //! Facts advertised by a particular sing-box binary. These are build features,
 //! not observations of a running controller or validation of a user's profile.
 
+#[cfg(feature = "singbox")]
+mod dns;
 mod document;
 #[cfg(feature = "singbox")]
 mod fallback;

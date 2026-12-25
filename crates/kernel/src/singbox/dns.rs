@@ -1,0 +1,301 @@
+//! Compare resolver endpoints, bootstrap, DNS policy order and fake-IP
+//! selection independently of the converter's diagnostics.
+use super::rules::BoundRules;
+use crate::ImpactCode;
+use serde_json::{json, Value as Json};
+use serde_yaml::Value as Yaml;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+};
+
+const LOST: ImpactCode = ImpactCode::ProtectionLost;
+
+fn strings(input: Option<&Yaml>) -> Result<Vec<&str>, ImpactCode> {
+    match input {
+        None => Ok(Vec::new()),
+        Some(Yaml::String(s)) => Ok(vec![s]),
+        Some(list) => list
+            .as_sequence()
+            .ok_or(LOST)?
+            .iter()
+            .map(|v| v.as_str().ok_or(LOST))
+            .collect(),
+    }
+}
+
+struct Servers<'a> {
+    tags: BTreeMap<&'a str, String>,
+    targets: BTreeSet<&'a str>,
+    expected: Vec<Json>,
+    bootstrap: Option<String>,
+}
+
+impl<'a> Servers<'a> {
+    fn server(&mut self, raw: &'a str) -> Result<String, ImpactCode> {
+        if let Some(tag) = self.tags.get(raw) {
+            return Ok(tag.clone());
+        }
+        let tag = format!("dns-{}", self.tags.len());
+        let (address, proxy) = raw
+            .split_once('#')
+            .map_or((raw, None), |(url, target)| (url, Some(target)));
+        let (scheme, rest) = address.split_once("://").unwrap_or(("udp", address));
+        let mut expected = match scheme {
+            "system" | "local" if rest.is_empty() => json!({"type":"local","tag":tag}),
+            "udp" | "tcp" | "tls" | "quic" | "https" | "h3" => {
+                let default = match scheme {
+                    "tls" | "quic" => 853,
+                    "h3" | "https" => 443,
+                    _ => 53,
+                };
+                let (authority, path) = rest
+                    .split_once('/')
+                    .map_or((rest, None), |(hp, p)| (hp, Some(p)));
+                let (host, port) = host_port(authority, default)?;
+                let mut item = json!({"tag":tag,"type":scheme,"server":host});
+                let fields = item.as_object_mut().ok_or(LOST)?;
+                if port != default {
+                    fields.insert("server_port".to_owned(), json!(port));
+                }
+                match (scheme, path) {
+                    (_, None) | ("https" | "h3", Some("dns-query")) => {}
+                    ("https" | "h3", Some(value)) => {
+                        fields.insert("path".to_owned(), json!(format!("/{value}")));
+                    }
+                    (_, Some("")) => {}
+                    _ => return Err(LOST),
+                }
+                if host.parse::<IpAddr>().is_err() {
+                    fields.insert(
+                        "domain_resolver".to_owned(),
+                        json!(self.bootstrap.as_ref().ok_or(LOST)?),
+                    );
+                }
+                item
+            }
+            _ => return Err(LOST),
+        };
+        if let Some(target) = proxy.filter(|s| *s != "DIRECT") {
+            if !self.targets.contains(target) || target.contains(['&', '=']) {
+                return Err(LOST);
+            }
+            expected
+                .as_object_mut()
+                .ok_or(LOST)?
+                .insert("detour".to_owned(), json!(target));
+        }
+        self.tags.insert(raw, tag.clone());
+        self.expected.push(expected);
+        Ok(tag)
+    }
+}
+
+fn host_port(authority: &str, default: u16) -> Result<(&str, u16), ImpactCode> {
+    let parse = |s: &str| s.parse::<u16>().ok().filter(|p| *p != 0).ok_or(LOST);
+    if let Some(v) = authority.strip_prefix('[') {
+        let (addr, suffix) = v.split_once(']').ok_or(LOST)?;
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(LOST);
+        }
+        return Ok((
+            addr,
+            if suffix.is_empty() {
+                default
+            } else {
+                parse(suffix.strip_prefix(':').ok_or(LOST)?)?
+            },
+        ));
+    }
+    if authority.parse::<IpAddr>().is_ok() {
+        return Ok((authority, default));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((addr, p)) => (addr, parse(p)?),
+        None => (authority, default),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
+    {
+        return Err(LOST);
+    }
+    Ok((host, port))
+}
+
+fn matchers(patterns: &[&str], target: &str) -> Result<Json, ImpactCode> {
+    let mut fields = BTreeMap::<&str, Vec<String>>::new();
+    for &pattern in patterns {
+        let (key, value) = if let Some(category) = pattern.strip_prefix("geosite:") {
+            (
+                "rule_set",
+                format!("geosite-{}", category.to_ascii_lowercase()),
+            )
+        } else if let Some(tag) = pattern.strip_prefix("rule-set:") {
+            ("rule_set", tag.to_owned())
+        } else if let Some(domain) = pattern.strip_prefix("+.") {
+            ("domain_suffix", domain.to_owned())
+        } else if pattern.starts_with('.') {
+            ("domain_suffix", pattern.to_owned())
+        } else if pattern.contains('*') {
+            let mut parts = Vec::new();
+            for label in pattern.split('.') {
+                if label == "*" {
+                    parts.push("[^.]+");
+                } else if label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+                {
+                    parts.push(label);
+                } else {
+                    return Err(LOST);
+                }
+            }
+            ("domain_regex", format!("^{}$", parts.join(r"\.")))
+        } else {
+            ("domain", pattern.to_owned())
+        };
+        if value.is_empty() {
+            return Err(LOST);
+        }
+        fields.entry(key).or_default().push(value);
+    }
+    let mut rule = json!(fields);
+    rule.as_object_mut()
+        .ok_or(LOST)?
+        .insert("server".to_owned(), json!(target));
+    Ok(rule)
+}
+
+fn policies<'a>(
+    servers: &mut Servers<'a>,
+    dns: &'a Yaml,
+    main: &str,
+) -> Result<Vec<Json>, ImpactCode> {
+    let mut rules = Vec::new();
+    if let Some(items) = dns.get("nameserver-policy") {
+        for (pattern, values) in items.as_mapping().ok_or(LOST)? {
+            let urls = strings(Some(values))?;
+            let target = servers.server(urls.first().ok_or(LOST)?)?;
+            for item in pattern.as_str().ok_or(LOST)?.split(',') {
+                rules.push(matchers(&[item.trim()], &target)?);
+            }
+        }
+    }
+    if servers.bootstrap.is_none() {
+        servers
+            .expected
+            .push(json!({"type":"local","tag":"dns-local"}));
+    }
+    if dns.get("enhanced-mode").and_then(Yaml::as_str) == Some("fake-ip") {
+        let only = match dns.get("fake-ip-filter-mode").and_then(Yaml::as_str) {
+            Some("whitelist") => true,
+            Some("blacklist") | None => false,
+            _ => return Err(LOST),
+        };
+        let filters = strings(dns.get("fake-ip-filter"))?;
+        if !filters.is_empty() {
+            let mut rule = matchers(&filters, if only { "dns-fakeip" } else { main })?;
+            if only {
+                rule.as_object_mut()
+                    .ok_or(LOST)?
+                    .insert("query_type".to_owned(), json!(["A", "AAAA"]));
+            }
+            rules.push(rule);
+        }
+        if !only {
+            rules.push(json!({"query_type":["A","AAAA"],"server":"dns-fakeip"}));
+        }
+        let range = dns
+            .get("fake-ip-range")
+            .map_or(Ok("198.18.0.1/16"), |v| v.as_str().ok_or(LOST))?;
+        let mut fake = json!({"type":"fakeip","tag":"dns-fakeip","inet4_range":range});
+        if let Some(v6) = dns.get("fake-ip-range6") {
+            fake.as_object_mut()
+                .ok_or(LOST)?
+                .insert("inet6_range".to_owned(), json!(v6.as_str().ok_or(LOST)?));
+        }
+        servers.expected.push(fake);
+    }
+    Ok(rules)
+}
+
+impl BoundRules {
+    pub fn audit_dns(&self) -> Result<(), ImpactCode> {
+        let source = &self.managed.0.source;
+        let output = &self.managed.0.output;
+        let actual = output.get("dns").ok_or(LOST)?;
+        let resolver = output
+            .pointer("/route/default_domain_resolver")
+            .and_then(Json::as_str)
+            .ok_or(LOST)?;
+        let Some(dns) = source
+            .get("dns")
+            .filter(|node| node.get("enable").and_then(Yaml::as_bool) != Some(false))
+        else {
+            if resolver != "dns-local"
+                || actual
+                    != &json!({"servers":[{"type":"local","tag":"dns-local"}],"final":"dns-local"})
+            {
+                return Err(LOST);
+            }
+            return Ok(());
+        };
+        // Never accept ignored fallback or policy instructions on the basis
+        // of a syntactically valid resolver alone.
+        if dns.get("enable").and_then(Yaml::as_bool) != Some(true)
+            || dns
+                .get("respect-rules")
+                .is_some_and(|v| v.as_bool() != Some(false))
+            || !strings(dns.get("fallback"))?.is_empty()
+            || !strings(dns.get("direct-nameserver"))?.is_empty()
+            || dns.get("proxy-server-nameserver-policy").is_some()
+            || dns.get("listen").is_some()
+            || source.get("hosts").is_some()
+        {
+            return Err(LOST);
+        }
+        let targets = ["outbounds", "endpoints"]
+            .into_iter()
+            .filter_map(|key| output.get(key)?.as_array())
+            .flatten()
+            .filter_map(|v| v.get("tag")?.as_str())
+            .collect();
+        let mut servers = Servers {
+            tags: BTreeMap::new(),
+            targets,
+            expected: Vec::new(),
+            bootstrap: None,
+        };
+        if let Some(url) = strings(dns.get("default-nameserver"))?.first() {
+            servers.bootstrap = Some(servers.server(url)?);
+        }
+        let primary = strings(dns.get("nameserver"))?;
+        let (first, remaining) = primary.split_first().ok_or(LOST)?;
+        let main = servers.server(first)?;
+        for url in remaining {
+            servers.server(url)?;
+        }
+        let proxy = match strings(dns.get("proxy-server-nameserver"))?.first() {
+            Some(url) => servers.server(url)?,
+            None => servers
+                .bootstrap
+                .clone()
+                .unwrap_or_else(|| "dns-local".to_owned()),
+        };
+        let rules = policies(&mut servers, dns, &main)?;
+        let mut expected = json!({"servers":servers.expected,"final":main});
+        let fields = expected.as_object_mut().ok_or(LOST)?;
+        if !rules.is_empty() {
+            fields.insert("rules".to_owned(), json!(rules));
+        }
+        if dns.get("ipv6").and_then(Yaml::as_bool) == Some(false) {
+            fields.insert("strategy".to_owned(), json!("ipv4_only"));
+        }
+        if actual != &expected || resolver != proxy {
+            return Err(LOST);
+        }
+        Ok(())
+    }
+}
