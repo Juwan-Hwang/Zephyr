@@ -95,6 +95,79 @@ fn check_names(source: &Yaml) -> Result<(), TranslationIssue> {
     Ok(())
 }
 
+// The subscription parser requires a node, group or provider. A local
+// configuration can instead explicitly route or reject every connection.
+// Use the same Clash decoder only for this shape, before attempting the
+// normal parser. Never turn a parser failure into a direct connection.
+fn parse_source(
+    source: &Yaml,
+    text: &str,
+    opts: &submorph::ParseOptions,
+) -> Result<(submorph::Config, submorph::Diagnostics), TranslationIssue> {
+    use submorph::model::{Matcher, SourceFormat};
+    let invalid = TranslationIssue::InvalidSource;
+    let empty = ["proxies", "proxy-groups"].iter().all(|key| {
+        source
+            .get(*key)
+            .is_none_or(|v| v.as_sequence().is_some_and(Vec::is_empty))
+    }) && source
+        .get("proxy-providers")
+        .is_none_or(|v| v.as_mapping().is_some_and(serde_yaml::Mapping::is_empty));
+    if !empty {
+        return submorph::parse_bytes(text.as_bytes(), opts).map_err(|_error| invalid);
+    }
+    let rules = source
+        .get("rules")
+        .and_then(Yaml::as_sequence)
+        .ok_or(invalid)?;
+    if text.len() > opts.max_bytes || rules.is_empty() || source.get("sub-rules").is_some() {
+        return Err(invalid);
+    }
+    let (document, warnings) =
+        submorph::yaml::parse(text, opts.yaml_limits).map_err(|_error| invalid)?;
+    let mut diagnostics = submorph::Diagnostics::default();
+    let config =
+        submorph::input::clash::from_value(document, SourceFormat::ClashYaml, &mut diagnostics);
+    if !warnings.is_empty()
+        || !config.proxies.is_empty()
+        || !config.groups.is_empty()
+        || !config.proxy_providers.is_empty()
+        || config.rules.len() != rules.len()
+        || !config
+            .rules
+            .last()
+            .is_some_and(|rule| matches!(rule.matcher, Matcher::Match))
+    {
+        return Err(invalid);
+    }
+    let providers: BTreeSet<_> = config
+        .rule_providers
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    for (index, rule) in config.rules.iter().enumerate() {
+        if !matches!(rule.target.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP")
+            || (matches!(rule.matcher, Matcher::Match)
+                && (index + 1 != rules.len() || rule.raw.matches(',').count() != 1))
+        {
+            return Err(invalid);
+        }
+        let mut pending = vec![&rule.matcher];
+        while let Some(condition) = pending.pop() {
+            if let Matcher::And(items) | Matcher::Or(items) = condition {
+                pending.extend(items);
+            } else if let Matcher::Not(inner) = condition {
+                pending.push(inner);
+            } else if matches!(condition, Matcher::Other(..) | Matcher::SubRule(..))
+                || matches!(condition, Matcher::RuleSet(name) if !providers.contains(name.as_str()))
+            {
+                return Err(invalid);
+            }
+        }
+    }
+    Ok((config, diagnostics))
+}
+
 /// Caller supplies the observed features of the leased build. All parsing and
 /// conversion happens on a disposable copy, without fetching any resources.
 pub fn translate(
@@ -117,8 +190,7 @@ pub fn translate(
     let convert = |working: &Yaml| -> Result<Json, TranslationIssue> {
         let yaml =
             serde_yaml::to_string(working).map_err(|_error| TranslationIssue::InvalidSource)?;
-        let (mut config, mut findings) = submorph::parse_bytes(yaml.as_bytes(), &opts.parse)
-            .map_err(|_error| TranslationIssue::InvalidSource)?;
+        let (mut config, mut findings) = parse_source(working, &yaml, &opts.parse)?;
         submorph::apply_provider_contents(&mut config, &opts, &mut findings);
         let target = submorph::target_by_id(KernelKind::SingBox.id())
             .ok_or(TranslationIssue::UnsupportedBuild)?;
@@ -342,6 +414,74 @@ pub(super) mod tests {
             ),
             Some(TranslationIssue::MissingFeature(Feature::ClashApi))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_node_free_policy_preserves_listeners_dns_and_rejections(
+    ) -> Result<(), TranslationIssue> {
+        let features = build("1.14.10")?;
+        let run = |source: &str| {
+            translate(
+                source,
+                &features,
+                Providers::default(),
+                NativeTrust::Unconfirmed,
+            )
+        };
+        let simple = run("rules: ['MATCH,DIRECT']")?;
+        assert_eq!(
+            simple.output.pointer("/route/final"),
+            Some(&json!("DIRECT"))
+        );
+        assert!(simple.source.get("proxy-groups").is_none());
+        let source = "mixed-port: 17890\nmode: rule\nproxies: []\nproxy-groups: []\ndns: {enable: true, nameserver: ['https://127.0.0.1/dns-query']}\nrules: ['DOMAIN,block.invalid,REJECT', 'MATCH,DIRECT']";
+        let result = run(source)?;
+        assert_eq!(
+            result.output.pointer("/inbounds/0/listen_port"),
+            Some(&json!(17890))
+        );
+        assert_eq!(
+            result.output.pointer("/route/final"),
+            Some(&json!("DIRECT"))
+        );
+        assert!(result
+            .output
+            .pointer("/dns/servers")
+            .and_then(Json::as_array)
+            .is_some_and(|servers| servers
+                .iter()
+                .any(|v| v.get("type") == Some(&json!("https")))));
+        assert_eq!(
+            result
+                .output
+                .pointer("/route/rules")
+                .and_then(Json::as_array)
+                .and_then(|r| r.last()),
+            Some(&json!({"domain":["block.invalid"],"action":"reject"}))
+        );
+        let rejected = run("rules: ['MATCH,REJECT']")?;
+        assert!(rejected.output.pointer("/route/final").is_none());
+        assert_eq!(
+            rejected
+                .output
+                .pointer("/route/rules")
+                .and_then(Json::as_array)
+                .and_then(|r| r.last()),
+            Some(&json!({"action":"reject"}))
+        );
+        for bad in [
+            "rules: ['MATCH,missing']",
+            "rules: ['DOMAIN,private.invalid,unknown','MATCH,DIRECT']",
+            "rules: ['RULE-SET,absent,REJECT', 'MATCH,DIRECT']",
+            "rules: ['AND,((RULE-SET,missing),(NETWORK,UDP)),REJECT','MATCH,DIRECT']",
+            "rules: ['DOMAIN,x,REJECT']",
+            "rules: ['MATCH,DIRECT,unexpected']",
+            "rules: []",
+            "proxies: [{name: broken}]\nrules: ['MATCH,DIRECT']",
+        ] {
+            assert_eq!(run(bad).err(), Some(TranslationIssue::InvalidSource));
+        }
         Ok(())
     }
 
