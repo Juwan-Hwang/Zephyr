@@ -25,6 +25,7 @@ pub enum TranslationIssue {
     MissingFeature(Feature),
     InvalidSource,
     Provider,
+    ProviderSizeLimit,
     AmbiguousName,
     Native(OutboundIssue),
     InvalidOutput,

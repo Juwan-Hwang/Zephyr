@@ -50,13 +50,23 @@ pub struct ProviderPlan {
     source: Value,
     revision: [u8; 32],
     requests: BTreeMap<ProviderKey, Duration>,
-    names: Vec<(String, ProviderKey)>,
+    names: Vec<(String, ProviderKey, u64)>,
 }
 
 pub(in crate::singbox) struct Snapshot {
     pub source: Value,
     pub revision: [u8; 32],
     pub manifest: ProviderManifest,
+}
+
+/// Zero and absence mean no additional per-source limit. Never truncate
+/// input to fit, as that could split a rule or silently drop a rejection.
+pub(in crate::singbox) fn size_limit(node: &Value) -> Result<u64, TranslationIssue> {
+    match node.get("size-limit").map_or(Some(0), Value::as_u64) {
+        Some(0) => Ok(u64::MAX),
+        Some(limit) if i64::try_from(limit).is_ok() => Ok(limit),
+        _ => Err(TranslationIssue::ProviderSizeLimit),
+    }
 }
 
 fn file_path(raw: &str) -> Result<String, TranslationIssue> {
@@ -215,7 +225,7 @@ impl ProviderPlan {
                     .entry(request.clone())
                     .and_modify(|prior| *prior = (*prior).min(interval))
                     .or_insert(interval);
-                names.push((tag.to_owned(), request));
+                names.push((tag.to_owned(), request, size_limit(node)?));
             }
         }
         Ok(Self {
@@ -241,11 +251,14 @@ impl ProviderPlan {
         let mut manifest = ProviderManifest::new();
         let mut remaining = MAX_BYTES;
         let mut providers = Providers::default();
-        for (name, key) in self.names {
+        for (name, key, limit) in self.names {
             let bytes = contents
                 .get(&key)
                 .filter(|v| !v.is_empty())
                 .ok_or(INVALID)?;
+            if bytes.len() as u64 > limit {
+                return Err(TranslationIssue::ProviderSizeLimit);
+            }
             // Count expanded aliases against the budget before allocating.
             remaining = remaining.checked_sub(bytes.len()).ok_or(INVALID)?;
             let interval = *self.requests.get(&key).ok_or(INVALID)?;
@@ -292,6 +305,35 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn check_every_alias_before_expansion_even_for_shared_or_cached_bytes(
+    ) -> Result<(), TranslationIssue> {
+        for (field, bytes) in [
+            ("interval: 60", RULES),
+            ("interval: 30", RULES),
+            ("type: file", NODES),
+        ] {
+            for (limit, allowed) in [(0, true), (bytes.len(), true), (bytes.len() - 1, false)] {
+                let text = SOURCE.replace(field, &format!("{field}, size-limit: {limit}"));
+                let plan = ProviderPlan::collect(&text, "p", [1; 32])?;
+                assert_eq!(plan.requests().len(), 2);
+                let data = bodies(&plan);
+                assert_eq!(
+                    plan.bind(data).err(),
+                    (!allowed).then_some(TranslationIssue::ProviderSizeLimit)
+                );
+            }
+        }
+        for value in ["-1", "null", "false", "1.5", "'10'"] {
+            let text = SOURCE.replace("interval: 30", &format!("size-limit: {value}"));
+            assert_eq!(
+                ProviderPlan::collect(&text, "p", [1; 32]).err(),
+                Some(TranslationIssue::ProviderSizeLimit)
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -69,6 +69,7 @@ impl RuleKey {
 pub struct PendingRules {
     managed: Managed,
     targets: BTreeMap<String, RuleKey>,
+    limits: BTreeMap<RuleKey, u64>,
     inline_ip: BTreeMap<String, bool>,
     requests: BTreeMap<RuleKey, Duration>,
 }
@@ -211,6 +212,7 @@ impl Managed {
         }
         let mut requests = BTreeMap::<RuleKey, Duration>::new();
         let mut targets = BTreeMap::new();
+        let mut limits = BTreeMap::<RuleKey, u64>::new();
         let mut inline_ip = BTreeMap::new();
         let mut kept = Vec::new();
         let mut seen = BTreeSet::new();
@@ -245,6 +247,21 @@ impl Managed {
                         {
                             return Err(RuleIssue::InvalidDefinition);
                         }
+                        if let Origin::Provider(node) = origin {
+                            let limit = super::providers::plan::size_limit(node)
+                                .map_err(|_e| RuleIssue::Limit)?;
+                            // A transformed upstream format has different byte boundaries.
+                            if limit != u64::MAX
+                                && node.get("url").and_then(serde_yaml::Value::as_str)
+                                    != Some(key.url.as_str())
+                            {
+                                return Err(RuleIssue::Limit);
+                            }
+                            limits
+                                .entry(key.clone())
+                                .and_modify(|prior| *prior = (*prior).min(limit))
+                                .or_insert(limit);
+                        }
                         targets.insert(tag.to_owned(), key.clone());
                         requests
                             .entry(key)
@@ -265,6 +282,7 @@ impl Managed {
         Ok(PendingRules {
             managed: self,
             targets,
+            limits,
             inline_ip,
             requests,
         })
@@ -315,6 +333,13 @@ impl PendingRules {
         let mut destination_ip = self.inline_ip;
         let mut remaining = MAX_BYTES;
         for (key, bytes) in contents {
+            if self
+                .limits
+                .get(&key)
+                .is_some_and(|limit| bytes.len() as u64 > *limit)
+            {
+                return Err(RuleIssue::Limit);
+            }
             remaining = remaining.checked_sub(bytes.len()).ok_or(RuleIssue::Limit)?;
             let mut ip = None;
             let valid = match key.format {
@@ -419,6 +444,18 @@ mod tests {
             .next()
             .cloned()
             .ok_or(RuleIssue::Missing)
+    }
+
+    #[test]
+    fn remote_rule_bytes_also_obey_declared_limits() -> Result<(), RuleIssue> {
+        for (limit, allowed) in [(0, true), (JSON.len(), true), (JSON.len() - 1, false)] {
+            let text = SOURCE.replace("type: http", &format!("type: http, size-limit: {limit}"));
+            let pending = managed_source(&text)?.collect_rules([1; 32])?;
+            let source = key(&pending)?;
+            let result = pending.bind(BTreeMap::from([(source, Arc::from(JSON))]));
+            assert_eq!(result.err(), (!allowed).then_some(RuleIssue::Limit));
+        }
+        Ok(())
     }
 
     #[test]
