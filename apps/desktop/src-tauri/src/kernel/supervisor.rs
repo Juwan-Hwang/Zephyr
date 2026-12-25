@@ -18,6 +18,8 @@ pub(crate) mod linux;
 pub mod macos_root;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod receipt;
+#[cfg(target_os = "linux")]
+pub mod signal;
 #[cfg(unix)]
 mod unix;
 #[cfg(target_os = "windows")]
@@ -40,7 +42,7 @@ pub enum ProcessRole {
     Helper,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct ProcessOwner {
     pub run: RunRef,
     pub operation: u64,
@@ -89,6 +91,8 @@ struct Process {
     // Keep the directory and full build pinned until the child has stopped,
     // even if start was cancelled while the monitor held the process lock.
     checked: Option<Arc<CheckedConfig>>,
+    #[cfg(target_os = "linux")]
+    delivery: signal::Delivery,
     requested: bool,
 }
 
@@ -172,6 +176,8 @@ impl From<Child> for ManagedChild {
             identity,
             registration: None,
             checked: None,
+            #[cfg(target_os = "linux")]
+            delivery: signal::Delivery::default(),
             requested: false,
         })))
     }
@@ -234,7 +240,12 @@ impl ManagedChild {
         lock(&self.0).identity
     }
     pub(crate) fn update_run(&self, run: RunRef) {
-        if let Some(reg) = &mut lock(&self.0).registration {
+        let mut process = lock(&self.0);
+        // Checked extensions advance only with a proof of the new generation.
+        if process.checked.is_some() {
+            return;
+        }
+        if let Some(reg) = &mut process.registration {
             let current = reg.owner.run;
             if current.session == run.session
                 && current.instance == run.instance
