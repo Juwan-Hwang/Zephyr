@@ -200,14 +200,17 @@ impl NativeApplying {
         let transition = self.expected.active().ok_or(io::ErrorKind::InvalidData)?;
         let launch = || -> io::Result<NativeRun> {
             host.authorize(&binding)?;
-            if host.stopping() {
+            if host.stopping() || store.stop_requested()? {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             host.retire(transition)?;
+            if store.stop_requested()? {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             supervisor.start_native(checked, binding, owner, change.target, host)
         };
         let result = launch();
-        if host.stopping() {
+        if host.stopping() || store.stop_requested()? {
             store.update(&self.expected, Journal::stop)?;
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -332,13 +335,16 @@ impl ClaimedRollback<'_> {
             });
         };
         let snapshot = Snapshot { run, ..previous };
-        let result = if retired && !host.stopping() {
+        let result = if retired
+            && !host.stopping()
+            && !store.stop_requested().map_err(|_io| Failure::Frozen)?
+        {
             NativeImage::open(store, key, snapshot.id)
                 .and_then(|image| supervisor.restore_native(image, root, owner, snapshot, host))
         } else {
             Err(io::ErrorKind::Interrupted.into())
         };
-        if host.stopping() {
+        if host.stopping() || store.stop_requested().map_err(|_io| Failure::Frozen)? {
             store
                 .update(&claimed, Journal::stop)
                 .map_err(|_io| Failure::Frozen)?;

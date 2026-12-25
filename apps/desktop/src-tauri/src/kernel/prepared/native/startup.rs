@@ -124,7 +124,7 @@ fn reconcile(
         Resume::Normal if journal.active().is_none() => return Ok(Status::Ordinary),
         Resume::Stopped => return Ok(Status::Stopped),
         Resume::Repair | Resume::Discard(_) => return Err(Failure::Frozen),
-        _ => {}
+        Resume::Normal | Resume::RollBack | Resume::VerifyTarget | Resume::VerifyRestore(_) => {}
     }
     if !settings_authoritative {
         return Err(Failure::Frozen);
@@ -200,6 +200,10 @@ fn reconcile(
         return Err(Failure::Stopped);
     }
     host.publish(live).map_err(|_evidence| Failure::Frozen)?;
+    // Admission owns the lifecycle through publication, including the
+    // blocking readiness proof. Release the writer before the start guard.
+    drop(writer);
+    drop(lifecycle);
     Ok(Status::Native)
 }
 

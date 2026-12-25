@@ -278,9 +278,12 @@ impl AdmittedRetry<'_> {
             ..previous
         };
         let result = host.retire(transition).and_then(|()| {
+            if store.stop_requested()? {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
             supervisor.start_native(material.checked, material.binding, owner, snapshot, host)
         });
-        if host.stopping() {
+        if host.stopping() || store.stop_requested().map_err(|_io| Failure::Frozen)? {
             store
                 .update(&expected, Journal::stop)
                 .map_err(|_error| Failure::Frozen)?;

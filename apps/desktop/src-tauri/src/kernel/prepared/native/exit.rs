@@ -32,7 +32,9 @@ impl NativeExit {
         if !matches!(child.try_wait(), Ok(Some(status)) if status.code() == self.report.code) {
             return Err(Failure::Stale);
         }
-        Ok(active.snapshot)
+        let snapshot = active.snapshot;
+        drop(state);
+        Ok(snapshot)
     }
 
     async fn recover(self, app: &AppHandle) -> Result<&'static str, Failure> {

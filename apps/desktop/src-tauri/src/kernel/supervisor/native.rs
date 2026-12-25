@@ -206,7 +206,8 @@ impl NativeWindow {
         store: &mut zephyr_kernel_install::recovery::Store,
     ) -> std::io::Result<()> {
         let current = store.read()?;
-        if !self.evidence_current()
+        if store.stop_requested()?
+            || !self.evidence_current()
             || !self
                 .process
                 .upgrade()

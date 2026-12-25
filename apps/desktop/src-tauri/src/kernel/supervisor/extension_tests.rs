@@ -808,3 +808,111 @@ async fn official_native_recovery() -> TestResult {
     assert!(exits.try_recv().is_err());
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
+async fn official_cold_recovery_stop_during_last_authorization() -> TestResult {
+    use super::{recovery::NativeBinding, retry::NativeRetry};
+    use crate::core_manager::{core::native::NativeOwner, CoreData};
+    use std::{cell::Cell, io, sync::Mutex};
+    use zephyr_kernel::recovery::{Change, Journal, Observation, Resume, Snapshot};
+    use zephyr_kernel_install::{recovery::Store, NativeSource};
+
+    let root = tempfile::tempdir()?;
+    let kind = KernelKind::SingBox;
+    let plan = pinned_plan(kind)?;
+    let filename = plan.url.path().rsplit('/').next().ok_or("archive")?;
+    let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+    let archive = fs::read(Path::new(&releases).join(filename))?;
+    let build = StagedBuild::pinned(root.path(), kind, &archive)?.install()?;
+    drop(archive);
+    let original = root.path().join("selected.jsonc");
+    let bytes = b"{ // original native document
+}";
+    fs::write(&original, bytes)?;
+    let (source, _) = NativeSource::select(&original)
+        .and_then(|doc| doc.attach(&[]))
+        .map_err(|_issue| "selection")?;
+    fs::remove_file(&original)?;
+    drop(build);
+    let checked = source
+        .check(
+            zephyr_kernel_install::VerifiedBuild::open(root.path(), kind)?,
+            &|| true,
+        )
+        .map_err(|_issue| "check")?;
+    let key = [55; 32];
+    let mut run = ProcessOwner::primary(91).run.durable()?;
+    run.session[0] ^= 1;
+    let target = Snapshot { id: [9; 16], run };
+    let change = Change {
+        operation: 17,
+        target,
+    };
+    let binding = NativeBinding {
+        profile: uuid::Uuid::new_v4().to_string(),
+        source_revision: checked.native_revision().ok_or("revision")?,
+        intent_revision: change.operation,
+    };
+    let image = binding.seal(&source, &checked, &key, target.id)?;
+    drop((checked, source));
+    let mut writer = Store::acquire(root.path())?;
+    let pending = writer.reserve(&Journal::default(), change, None, &[image])?;
+    let applying = writer.update(&pending, |j| j.apply(change, None))?;
+    let watching = writer.update(&applying, |j| j.verified(change))?;
+    let now = std::time::Instant::now();
+    let mut window = Observation::new(change, now);
+    window.sample(change, now + Duration::from_secs(10), true)?;
+    writer.update(&watching, |j| j.promote(&window))?;
+    drop(writer);
+    let (store, stable) = Store::startup(root.path())?.unwrap();
+    let retry = NativeRetry::startup(&store, stable).unwrap();
+    drop(store);
+    tokio::time::sleep_until(retry.due().unwrap().into()).await;
+    let (supervisor, mut exits) = Supervisor::channel();
+    let home = root.path().to_owned();
+    let owner = tokio::task::spawn_blocking(move || {
+        let prepared = retry
+            .prepare(Store::acquire(&home)?, &home, &key, &|| true)
+            .unwrap();
+        let mut writer = Store::acquire(&home)?;
+        let slot = Mutex::new(CoreData::new());
+        let stopped = Cell::new(false);
+        let armed = Cell::new(false);
+        let stopping = || stopped.get();
+        let authorize = |actual: &NativeBinding| {
+            assert!(actual == &binding);
+            if armed.get() {
+                Store::request_stop(&home)?;
+                stopped.set(true);
+            }
+            Ok(())
+        };
+        let mut host = NativeOwner::capture(&slot, 0, &stopping, &authorize)?;
+        let admitted = prepared.admit(&mut writer, &supervisor, &mut host).unwrap();
+        let live = admitted.launch(&home, &key, &mut host).unwrap();
+        let owner = live.owner;
+        assert_eq!(owner.run.instance, 1);
+        assert_ne!(live.snapshot.run.session, target.run.session);
+        assert_eq!(live.snapshot.id, target.id);
+        let file = super::lock(&live.child.0).checked.as_ref().unwrap().path();
+        assert!(fs::read(file)? == bytes);
+        assert!(writer.require_retired().is_err());
+        armed.set(true);
+        assert!(host.publish(live).is_err());
+        assert!(stopped.get());
+        assert!(slot.lock().unwrap().process().is_none());
+        Ok::<_, io::Error>(owner)
+    })
+    .await??;
+    let exit = timeout(Duration::from_secs(5), exits.recv())
+        .await?
+        .unwrap()
+        .report;
+    assert!(exit.requested);
+    assert_eq!(exit.owner, owner);
+    let (lease, record) = Store::startup(root.path())?.unwrap();
+    assert_eq!(record.resume(), Resume::Stopped);
+    assert!(NativeRetry::startup(&lease, record).is_err());
+    Ok(())
+}

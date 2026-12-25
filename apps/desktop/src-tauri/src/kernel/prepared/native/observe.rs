@@ -99,6 +99,9 @@ fn finish(
         Err(_) => return Err(Failure::Frozen),
     };
     let journal = store.read().map_err(|_read| Failure::Frozen)?;
+    if store.stop_requested().map_err(|_io| Failure::Frozen)? {
+        return Err(Failure::Stopped);
+    }
     if journal.resume() != Resume::VerifyTarget
         || journal.active().is_none_or(|t| t.change != change)
     {

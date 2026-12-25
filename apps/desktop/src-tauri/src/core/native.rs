@@ -144,6 +144,8 @@ pub struct NativeOwner<'a> {
 }
 
 impl<'a> NativeOwner<'a> {
+    /// The stop callback only samples the atomic stop epoch. It must be safe
+    /// to call under the foreground slot lock and cannot perform file I/O.
     pub fn capture(
         slot: &'a std::sync::Mutex<CoreData>,
         revision: u64,
@@ -193,6 +195,12 @@ impl<'a> NativeOwner<'a> {
         }
         (self.allowed)(&live.binding)?;
         let mut state = self.slot.lock().map_err(|_poison| changed())?;
+        // A stop can finish while authorization is reading system state. If
+        // it starts after this sample, its slot lookup will see the new run.
+        if (self.stopping)() {
+            drop(state);
+            return Err(changed());
+        }
         let published = state.publish_native(self.revision, live);
         drop(state);
         published.map_err(|_retire| changed())?;
