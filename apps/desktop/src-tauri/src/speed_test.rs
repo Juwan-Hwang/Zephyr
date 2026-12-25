@@ -2316,10 +2316,7 @@ mod tests {
             )
             .unwrap();
             let bound = pending.bind(std::collections::BTreeMap::new()).unwrap();
-            bound.audit_paths(&[]).unwrap();
-            bound.audit_listeners().unwrap();
-            bound.audit_dns().unwrap();
-            bound.audit_routes().unwrap();
+            bound.finish(&[]).unwrap();
         }
         let mut foreign =
             yaml("proxy-groups: [{name: ZEPHYR-SPEED-TEST, type: select, proxies: [DIRECT]}]");

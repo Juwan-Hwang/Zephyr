@@ -1,6 +1,9 @@
 //! An authenticated speed-test listener is a host capability. Neither a tag
 //! nor a marker supplied by a subscription establishes ownership.
-use super::post::{HostIssue, Managed};
+use super::{
+    post::{HostIssue, Managed},
+    render::Translation,
+};
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 use std::collections::BTreeMap;
@@ -65,7 +68,9 @@ fn owned(source: &Yaml, proof: &SpeedTest<'_>) -> Result<usize, HostIssue> {
 
 // Recompute from the immutable profile and final target types on every
 // preparation. Do not carry a previous member list across provider refresh.
-pub(super) fn selector(source: &Yaml, output: &Value) -> Result<Value, HostIssue> {
+pub(super) fn selector(translation: &Translation) -> Result<Value, HostIssue> {
+    let source = &translation.source;
+    let output = &translation.output;
     if source
         .get("proxy-providers")
         .is_some_and(|v| !v.as_mapping().is_some_and(serde_yaml::Mapping::is_empty))
@@ -79,12 +84,12 @@ pub(super) fn selector(source: &Yaml, output: &Value) -> Result<Value, HostIssue
         .filter_map(|v| Some((v.get("tag")?.as_str()?, v.get("type")?.as_str()?)))
         .collect();
     let mut members = vec!["REJECT"];
-    for node in source
+    let nodes = source
         .get("proxies")
         .and_then(Yaml::as_sequence)
-        .into_iter()
-        .flatten()
-    {
+        .map_or(&[][..], Vec::as_slice);
+    for &index in &translation.expansion.automatic {
+        let node = nodes.get(index).ok_or(INVALID)?;
         let name = node.get("name").and_then(Yaml::as_str).ok_or(INVALID)?;
         let kind = node.get("type").and_then(Yaml::as_str).ok_or(INVALID)?;
         if matches!(
@@ -104,7 +109,7 @@ pub(super) fn selector(source: &Yaml, output: &Value) -> Result<Value, HostIssue
 impl Managed {
     pub fn with_speed_test(mut self, proof: &SpeedTest<'_>) -> Result<Self, HostIssue> {
         let index = owned(&self.0.source, proof)?;
-        let expected = selector(&self.0.source, &self.0.output)?;
+        let expected = selector(&self.0)?;
         let outbounds = self
             .0
             .output
@@ -157,6 +162,56 @@ mod tests {
             controller_port: 19090,
             secret: "abcdefghijklmnopqrstuvwxyz012345",
         })
+    }
+
+    #[test]
+    fn provider_refresh_uses_automatic_order_and_rechecks_the_host() -> Result<(), &'static str> {
+        let features = build("1.14.10").map_err(|_issue| "build")?;
+        let host = Host {
+            profile_id: "local",
+            controller_port: 19090,
+            secret: "abcdefghijklmnopqrstuvwxyz012345",
+        };
+        let source = CONFIG.replace("proxies: [{name: E,", "proxies: [{name: Z, type: http, server: 127.0.0.1, port: 11081}, {name: E,")
+            + "proxy-providers:\n  z: {type: inline, payload: [{name: A, type: http, server: 127.0.0.1, port: 11082}]}\n  a: {type: http, url: 'https://list.invalid/'}\n";
+        let run = |text: &str, body: &str, proof: Option<&SpeedTest<'_>>| {
+            let providers = Providers {
+                proxies: vec![("a".to_owned(), body.as_bytes().to_owned())],
+                ..Providers::default()
+            };
+            crate::managed::prepare(
+                text,
+                &features,
+                providers,
+                NativeTrust::Unconfirmed,
+                &host,
+                proof,
+                [0; 32],
+            )
+            .map_err(|_issue| "prepare")?
+            .bind(BTreeMap::new())
+            .map_err(|_issue| "bind")?
+            .finish(&[])
+            .map_err(|_issue| "audit")
+        };
+        let first = "proxies: [{name: S, type: http, server: 127.0.0.1, port: 11083}, {name: B, type: http, server: 127.0.0.1, port: 11084}]";
+        for (body, expected) in [
+            (first, json!(["REJECT", "E", "Z", "S", "B", "A"])),
+            ("proxies: [{name: C, type: http, server: 127.0.0.1, port: 11085}, {name: S, type: direct}]", json!(["REJECT", "E", "Z", "C", "A"])),
+        ] {
+            let result = run(&source, body, Some(&PROOF))?;
+            let output: Value = serde_json::from_slice(result.bytes()).map_err(|_error| "json")?;
+            assert_eq!(output.pointer("/outbounds/0/outbounds"), Some(&expected));
+            assert_eq!(output.pointer("/outbounds/0/default"), Some(&json!("REJECT")));
+        }
+        assert!(run(&source, first, None).is_err());
+        assert!(run(
+            &source.replace("password: private", "password: forged"),
+            first,
+            Some(&PROOF)
+        )
+        .is_err());
+        Ok(())
     }
 
     #[test]

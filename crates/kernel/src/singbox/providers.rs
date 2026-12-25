@@ -17,6 +17,7 @@ pub struct ProviderNode {
 
 pub(super) struct Expansion {
     pub own: usize,
+    pub automatic: Vec<usize>,
     pub origins: BTreeMap<usize, ProviderNode>,
 }
 
@@ -162,6 +163,7 @@ pub(super) fn expand(
         .filter(|v| v.len() <= 256)
         .ok_or(INVALID)?;
     let mut expanded = BTreeMap::new();
+    let mut batches = BTreeMap::new();
     let mut origins = BTreeMap::new();
     let mut proxies = match root.remove("proxies") {
         Some(Value::Sequence(items)) => items,
@@ -172,11 +174,13 @@ pub(super) fn expand(
     if own > MAX_NODES {
         return Err(INVALID);
     }
-    let mut local = proxies
+    let mut sorted = proxies
         .iter()
-        .map(|v| name(v).map(str::to_owned))
+        .enumerate()
+        .map(|(i, v)| name(v).map(|tag| (tag.to_owned(), i)))
         .collect::<Result<Vec<_>, _>>()?;
-    local.sort_unstable();
+    sorted.sort_unstable();
+    let (local, mut automatic): (Vec<_>, Vec<_>) = sorted.into_iter().unzip();
     for (provider, (key, definition)) in definitions_map.iter().enumerate() {
         let id = key.as_str().filter(|v| !v.is_empty()).ok_or(INVALID)?;
         if ["override", "filter", "exclude-filter", "exclude-type"]
@@ -197,6 +201,7 @@ pub(super) fn expand(
         if batch.is_empty() || batch.len() > MAX_NODES.saturating_sub(proxies.len()) {
             return Err(INVALID);
         }
+        batches.insert(id, proxies.len()..proxies.len() + batch.len());
         let mut names = Vec::with_capacity(batch.len());
         for (member, node) in batch.into_iter().enumerate() {
             if node
@@ -230,7 +235,12 @@ pub(super) fn expand(
             expand_group(group, &local, &expanded, &declared, &mut budget)?;
         }
     }
-    Ok(Expansion { own, origins })
+    automatic.extend(batches.into_values().flatten());
+    Ok(Expansion {
+        own,
+        origins,
+        automatic,
+    })
 }
 
 #[cfg(test)]

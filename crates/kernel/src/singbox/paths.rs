@@ -516,10 +516,7 @@ impl BoundRules {
                     .ok_or(PathIssue::Graph)?;
                 let &(location, actual) = targets.get(tag).ok_or(PathIssue::Graph)?;
                 let issue = PathIssue::Group(i, ImpactCode::ProtectionLost);
-                if actual
-                    != &super::speed::selector(source, &self.managed.0.output)
-                        .map_err(|_error| issue)?
-                {
+                if actual != &super::speed::selector(&self.managed.0).map_err(|_error| issue)? {
                     return Err(issue);
                 }
                 Ok(location)
