@@ -6,6 +6,9 @@
 //! reading in one place is what lets a second dialect (sing-box's
 //! Clash-compatible API) be added without touching the call sites.
 
+mod facts;
+pub use facts::{Fact, Mode, ProxyEndpoint, ProxyScheme, RuntimeFacts};
+
 use serde_json::Value;
 
 use crate::reload::ReloadSource;
@@ -207,12 +210,7 @@ impl ClashDialect {
     pub fn config_mode(self, configs: &Value) -> Option<&str> {
         match self {
             Self::Mihomo => configs.get("mode")?.as_str(),
-            Self::SingBox => {
-                let reported = configs.get("mode")?.as_str()?;
-                ["rule", "global", "direct"]
-                    .into_iter()
-                    .find(|m| reported.eq_ignore_ascii_case(m))
-            }
+            Self::SingBox => Mode::parse(configs.get("mode")?.as_str()?).map(Mode::as_str),
         }
     }
 
