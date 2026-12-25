@@ -473,12 +473,7 @@ impl BoundRules {
         {
             return Err(LOST);
         }
-        let targets = ["outbounds", "endpoints"]
-            .into_iter()
-            .filter_map(|key| output.get(key)?.as_array())
-            .flatten()
-            .filter_map(|v| v.get("tag")?.as_str())
-            .collect();
+        let targets = self.managed.0.public_tags();
         let mut servers = Servers {
             tags: BTreeMap::new(),
             targets,

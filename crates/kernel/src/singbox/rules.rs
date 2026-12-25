@@ -186,6 +186,7 @@ fn request(
 impl Managed {
     pub fn collect_rules(mut self, scope: [u8; 32]) -> Result<PendingRules, RuleIssue> {
         let mut origins = Origin::collect(&self.0.source)?;
+        let public = self.0.public_tags();
         let mut tags = BTreeSet::new();
         for section in ["/route/rules", "/dns/rules"] {
             if let Some(list) = self.0.output.pointer(section) {
@@ -222,6 +223,13 @@ impl Managed {
                     Some("remote") => {
                         let (mut key, mut interval) = request(set, self.profile_id(), scope)?;
                         origin.verify(&mut key, &mut interval)?;
+                        if key
+                            .detour
+                            .as_deref()
+                            .is_some_and(|name| !public.contains(name))
+                        {
+                            return Err(RuleIssue::InvalidDefinition);
+                        }
                         targets.insert(tag.to_owned(), key.clone());
                         requests
                             .entry(key)

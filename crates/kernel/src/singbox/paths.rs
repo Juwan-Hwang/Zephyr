@@ -479,12 +479,24 @@ impl BoundRules {
         let source = &self.managed.0.source;
         let targets = index(&self.managed.0.output)?;
         let mut transports = BTreeMap::new();
+        let public = self.managed.0.public_tags();
         let proxies = list(source, "proxies")?
             .iter()
             .enumerate()
             .map(|(i, node)| {
                 let form = crate::canonical::target_form(node, crate::KernelKind::SingBox.id())
                     .ok_or(PathIssue::Proxy(i, ImpactCode::PathUnknown))?;
+                if [
+                    form.get("dialer-proxy"),
+                    form.get("outbound").and_then(|out| out.get("detour")),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(Yaml::as_str)
+                .any(|target| !target.is_empty() && !public.contains(target))
+                {
+                    return Err(PathIssue::Proxy(i, ImpactCode::DialerLost));
+                }
                 proxy(source, &form, i, &targets, &mut transports)
             })
             .collect::<Result<_, _>>()?;
@@ -493,6 +505,9 @@ impl BoundRules {
             .enumerate()
             .map(|(i, node)| {
                 if self.managed.2 != Some(i) {
+                    if node.get("x-zephyr-owner").is_some() {
+                        return Err(PathIssue::Group(i, ImpactCode::ProtectionLost));
+                    }
                     return group(source, node, i, &targets);
                 }
                 let tag = node

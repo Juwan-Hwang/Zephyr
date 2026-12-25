@@ -295,12 +295,13 @@ impl BoundRules {
             index: mode_boundary(output).map_err(|code| RouteIssue { source: 0, code })?,
             spans: Vec::new(),
         };
-        let tags: BTreeSet<_> = ["outbounds", "endpoints"]
-            .into_iter()
-            .filter_map(|k| output.get(k)?.as_array())
-            .flatten()
-            .filter_map(|node| node.get("tag")?.as_str())
-            .collect();
+        let tags = self.managed.0.public_tags();
+        if !matches!(last_target, "REJECT" | "REJECT-DROP") && !tags.contains(last_target) {
+            return Err(RouteIssue {
+                source: rules.len(),
+                code: ImpactCode::RuleTargetLost,
+            });
+        }
         let fake_ip = source.get("dns").is_some_and(|dns| {
             dns.get("enable").and_then(Yaml::as_bool) == Some(true)
                 && dns.get("enhanced-mode").and_then(Yaml::as_str) == Some("fake-ip")

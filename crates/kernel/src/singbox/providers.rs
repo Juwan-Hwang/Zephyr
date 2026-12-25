@@ -2,7 +2,7 @@
 //! coordinates of each member so later comparisons never depend on its name.
 use super::render::TranslationIssue;
 use serde_yaml::{Mapping, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const INVALID: TranslationIssue = TranslationIssue::Provider;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -18,6 +18,36 @@ pub struct ProviderNode {
 pub(super) struct Expansion {
     pub own: usize,
     pub origins: BTreeMap<usize, ProviderNode>,
+}
+
+impl super::render::Translation {
+    // Provider members are scoped to their groups. A generated transport or
+    // freshly fetched member cannot repair an unresolved source reference.
+    pub(super) fn public_tags(&self) -> BTreeSet<&str> {
+        let mut tags = BTreeSet::from(["DIRECT", "GLOBAL"]);
+        for (key, count) in [
+            ("proxies", self.expansion.own),
+            ("proxy-groups", usize::MAX),
+        ] {
+            tags.extend(
+                self.source
+                    .get(key)
+                    .and_then(Value::as_sequence)
+                    .into_iter()
+                    .flatten()
+                    .take(count)
+                    .filter_map(|node| node.get("name")?.as_str()),
+            );
+        }
+        let present: BTreeSet<_> = ["outbounds", "endpoints"]
+            .into_iter()
+            .filter_map(|key| self.output.get(key)?.as_array())
+            .flatten()
+            .filter_map(|node| node.get("tag")?.as_str())
+            .collect();
+        tags.retain(|tag| present.contains(tag));
+        tags
+    }
 }
 
 fn name(node: &Value) -> Result<&str, TranslationIssue> {
@@ -49,6 +79,7 @@ fn expand_group(
     group: &mut Value,
     local: &[String],
     providers: &BTreeMap<String, Vec<String>>,
+    declared: &BTreeSet<String>,
     budget: &mut usize,
 ) -> Result<(), TranslationIssue> {
     // Leave the host group intact for its separate owner/credential check.
@@ -56,6 +87,19 @@ fn expand_group(
         return Ok(());
     }
     let fields = group.as_mapping_mut().ok_or(INVALID)?;
+    if let Some(items) = fields.get("proxies") {
+        for item in items.as_sequence().ok_or(INVALID)? {
+            let tag = item.as_str().ok_or(INVALID)?;
+            if !declared.contains(tag)
+                && !matches!(
+                    tag,
+                    "DIRECT" | "GLOBAL" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+                )
+            {
+                return Err(INVALID);
+            }
+        }
+    }
     let all = flag(fields, "include-all")?;
     let own = flag(fields, "include-all-proxies")? || all;
     let every = flag(fields, "include-all-providers")? || all;
@@ -177,8 +221,13 @@ pub(super) fn expand(
     }
     let mut budget = MAX_EDGES;
     if let Some(groups) = root.get_mut("proxy-groups") {
-        for group in groups.as_sequence_mut().ok_or(INVALID)? {
-            expand_group(group, &local, &expanded, &mut budget)?;
+        let list = groups.as_sequence_mut().ok_or(INVALID)?;
+        let mut declared: BTreeSet<_> = local.iter().cloned().collect();
+        for group in list.iter() {
+            declared.insert(name(group)?.to_owned());
+        }
+        for group in list {
+            expand_group(group, &local, &expanded, &declared, &mut budget)?;
         }
     }
     Ok(Expansion { own, origins })
@@ -252,6 +301,22 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn provider_nodes_cannot_supply_unresolved_static_references() {
+        for source in [
+            SOURCE.replace("use: [z,a]", "proxies: [Q]"),
+            SOURCE.replace("MATCH,G", "MATCH,Q"),
+            SOURCE.replace("use: [z,a]", "proxies: [Q], x-zephyr-owner: forged")
+                .replace("name: G,", "name: ZEPHYR-SPEED-TEST,")
+                .replace("MATCH,G", "MATCH,ZEPHYR-SPEED-TEST"),
+            SOURCE.replace("'MATCH,G'", "'DOMAIN,example.invalid,Q','MATCH,G'"),
+            SOURCE.replace("name: E,", "name: E, dialer-proxy: Q,"),
+            format!("{SOURCE}listeners: [{{name: local, type: http, listen: 127.0.0.1, port: 19000, proxy: Q}}]\n"),
+        ] {
+            assert!(candidate(&source, &[("a", BODY)]).is_err());
+        }
     }
 
     #[test]

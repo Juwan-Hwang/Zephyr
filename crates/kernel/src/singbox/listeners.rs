@@ -120,6 +120,7 @@ impl BoundRules {
     /// inbounds, discarded access controls and unclaimed overrides all block.
     pub fn audit_listeners(&self) -> Result<Vec<Listener>, ImpactCode> {
         let source = &self.managed.0.source;
+        let public = self.managed.0.public_tags();
         let output = &self.managed.0.output;
         let end = mode_boundary(output)?
             .checked_sub(3 + usize::from(super::dns::split_policy(source)))
@@ -234,7 +235,13 @@ impl BoundRules {
                 let number = port(item.get("port").ok_or(LOST)?)?;
                 check(kind, tag, host, number, &users(source, item.get("users"))?)?;
                 if let Some(target) = item.get("proxy") {
-                    expected.push(binding(tag, target.as_str().ok_or(LOST)?));
+                    let destination = target.as_str().ok_or(LOST)?;
+                    if !matches!(destination, "REJECT" | "REJECT-DROP")
+                        && !public.contains(destination)
+                    {
+                        return Err(LOST);
+                    }
+                    expected.push(binding(tag, destination));
                 }
             }
         }
