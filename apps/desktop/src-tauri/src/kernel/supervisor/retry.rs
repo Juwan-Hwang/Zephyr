@@ -47,6 +47,44 @@ pub(crate) enum Restart {
 }
 
 impl Restart {
+    /// A large offline self-check can outlive the debit window. A new ticket
+    /// must be for the same retired process and the same undisturbed journal.
+    /// Wait out its own backoff without a writer or lifecycle lock.
+    fn after_check(mut self, root: &Path, active: &dyn Fn() -> bool) -> Result<Self, Failure> {
+        let (request, revision) = match &mut self {
+            Self::Native(plan) => (&mut plan.request, plan.revision),
+            #[cfg(target_os = "linux")]
+            Self::Managed(plan, _) => (&mut plan.request, plan.revision),
+        };
+        if request
+            .due()
+            .is_some_and(|due| due.elapsed() >= std::time::Duration::from_secs(20))
+        {
+            let writer = Store::existing(root)
+                .map_err(|_io| Failure::Frozen)?
+                .ok_or(Failure::Stale)?;
+            if request.require(&writer, active)? != revision {
+                return Err(Failure::Stale);
+            }
+            writer.require_retired().map_err(|_io| Failure::Frozen)?;
+            let permit = writer
+                .retry(
+                    KernelKind::SingBox,
+                    RetryRole::Primary,
+                    request.previous.run,
+                )
+                .map_err(|_io| Failure::Frozen)?
+                .map_err(|_limit| Failure::Stale)?;
+            drop(writer);
+            std::thread::sleep(permit.due().saturating_duration_since(Instant::now()));
+            if !active() || network::revision() != revision {
+                return Err(Failure::Stale);
+            }
+            request.purpose = Purpose::Restart(permit);
+        }
+        Ok(self)
+    }
+
     pub(crate) fn previous(&self) -> Snapshot {
         match self {
             Self::Native(plan) => plan.previous(),
@@ -280,6 +318,7 @@ impl RetryRequest {
                 Ok(Restart::Managed(Box::new(plan), access.clone()))
             }
         }
+        .and_then(|plan| plan.after_check(root, active))
     }
 
     pub fn prepare(
@@ -396,7 +435,7 @@ impl RetryRequest {
                     access,
                 ))
             }
-        }
+        }.and_then(|plan| plan.after_check(root, active))
     }
 
     fn prepare_with<B, D>(
