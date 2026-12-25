@@ -71,6 +71,7 @@ impl Installations {
         {
             state.lookup.remove(&kind);
             state.present.insert(kind, result);
+            drop(state);
         }
         Ok(())
     }
