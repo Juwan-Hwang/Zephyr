@@ -1,6 +1,9 @@
 //! Evidence for a disruptive handoff from an ordinary, unprivileged primary.
 //! Keep the actual file and working directory open across the admission wait.
 //! Ordinary startup and PUT do not construct this object.
+mod image;
+pub use image::{BundledImage, BundledSource};
+
 use super::{
     codec::{put, CONTEXT},
     snapshot::{directory_id, open_root},
@@ -143,7 +146,7 @@ impl BundledLaunch {
 
     /// Comparison data only. Preserve non-UTF8 path bytes and flag boundaries.
     /// The ordinary adapter has no environment overrides.
-    pub fn evidence(&self) -> io::Result<Vec<u8>> {
+    fn evidence(&self) -> io::Result<Vec<u8>> {
         if !self.run.env.is_empty() || self.run.cwd.as_ref() != Some(&self.paths.home) {
             return Err(invalid());
         }

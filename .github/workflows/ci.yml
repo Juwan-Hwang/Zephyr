@@ -52,10 +52,11 @@ jobs:
           cargo test --locked -p zephyr-kernel-install --features zephyr-kernel-install/singbox -j 2 --lib -- \
             --ignored --exact --color never \
             probe::tests::official_native_probe \
+            recovery::bundled::image::tests::official_bundled_replay \
             probe::check::tests::official_native_attachment_keeps_bytes_and_lease \
             probe::check::tests::official_managed_check_binds_build_profile_and_final_dependency \
             | tee "$RUNNER_TEMP/kernel-check.log"
-          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/kernel-check.log"
+          grep -F 'test result: ok. 4 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/kernel-check.log"
           mkdir -m 700 "$ZEPHYR_SINGBOX_DIR"
           tar -xzf "$ZEPHYR_RELEASE_DIR"/sing-box-*-linux-*.tar.gz -C "$ZEPHYR_SINGBOX_DIR" \
             --strip-components=1 --wildcards --no-wildcards-match-slash '*/sing-box' '*/libcronet.so'

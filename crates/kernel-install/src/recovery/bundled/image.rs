@@ -1,0 +1,281 @@
+//! A sealed rollback image is not an executable command. Require a second,
+//! independently verified launch and current host intent before replay.
+use super::BundledLaunch;
+use crate::{
+    invalid,
+    recovery::{
+        codec::{put, take, CONTEXT, DOCUMENT},
+        SealedSnapshot, Store,
+    },
+};
+use std::io;
+use zephyr_kernel::{Canonical, Kernel, Platform, RenderInput, Rendered};
+
+const MAGIC: &[u8] = b"zephyr/bundled/v1";
+
+/// Keep the subscription, accepted base and final input separate. In
+/// particular a DNS overlay may only exist in the final input. The delivered
+/// bytes are what the primary consumed, including any adapter projection.
+/// Context binds the host's settings, selection, protection and intent.
+pub struct BundledSource<'a> {
+    pub profile: &'a str,
+    pub context: &'a [u8],
+    pub original: &'a [u8],
+    pub base: &'a str,
+    pub effective: &'a str,
+    pub delivered: &'a [u8],
+}
+
+impl BundledSource<'_> {
+    fn verify_projection(&self) -> io::Result<()> {
+        let rendered = Kernel::default().render(&RenderInput {
+            canonical: Canonical::Text(self.effective),
+            platform: Platform::current(),
+        });
+        let expected = match &rendered {
+            Rendered::Identity { .. } => self.effective.as_bytes(),
+            Rendered::Derived { bytes, .. } => bytes,
+            Rendered::Blocked { .. } => return Err(invalid()),
+        };
+        if expected != self.delivered {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn encode(&self, command: &[u8]) -> io::Result<Vec<u8>> {
+        let fields = [
+            (command, CONTEXT),
+            (self.profile.as_bytes(), CONTEXT),
+            (self.context, CONTEXT),
+            (self.original, DOCUMENT),
+            (self.base.as_bytes(), DOCUMENT),
+            (self.effective.as_bytes(), DOCUMENT),
+            (self.delivered, DOCUMENT),
+        ];
+        if fields
+            .iter()
+            .any(|(data, max)| data.is_empty() || data.len() > *max)
+        {
+            return Err(invalid());
+        }
+        self.verify_projection()?;
+        let mut bytes = MAGIC.to_vec();
+        for (field, _) in fields {
+            put(&mut bytes, field)?;
+        }
+        Ok(bytes)
+    }
+
+    pub fn seal(
+        &self,
+        launch: &BundledLaunch,
+        key: &[u8; 32],
+        id: [u8; 16],
+    ) -> io::Result<SealedSnapshot> {
+        launch.confirm()?;
+        SealedSnapshot::seal(key, id, self.encode(&launch.evidence()?)?)
+    }
+}
+
+/// Hold the authenticated plaintext without duplicating full YAML documents.
+/// Release the store writer before doing projection or self-check work.
+pub struct BundledImage(Vec<u8>);
+
+fn text(field: &[u8]) -> io::Result<&str> {
+    std::str::from_utf8(field).map_err(|_utf8| invalid())
+}
+
+impl BundledImage {
+    pub fn open(store: &Store, key: &[u8; 32], id: [u8; 16]) -> io::Result<Self> {
+        let bytes = store.read_snapshot(key, id)?;
+        if !bytes.starts_with(MAGIC) {
+            return Err(invalid());
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Return the reproducible delivery for a fresh native self-check. No
+    /// settings, credentials or process registration are published here.
+    pub fn replay(
+        &self,
+        launch: &BundledLaunch,
+        profile: &str,
+        context: &[u8],
+    ) -> io::Result<BundledSource<'_>> {
+        launch.confirm()?;
+        self.decode(&launch.evidence()?, profile, context)
+    }
+
+    fn decode(
+        &self,
+        command: &[u8],
+        profile: &str,
+        context: &[u8],
+    ) -> io::Result<BundledSource<'_>> {
+        let mut input = self.0.strip_prefix(MAGIC).ok_or_else(invalid)?;
+        if take(&mut input, CONTEXT)? != command {
+            return Err(invalid());
+        }
+        let saved = BundledSource {
+            profile: text(take(&mut input, CONTEXT)?)?,
+            context: take(&mut input, CONTEXT)?,
+            original: take(&mut input, DOCUMENT)?,
+            base: text(take(&mut input, DOCUMENT)?)?,
+            effective: text(take(&mut input, DOCUMENT)?)?,
+            delivered: take(&mut input, DOCUMENT)?,
+        };
+        if !input.is_empty() || saved.profile != profile || saved.context != context {
+            return Err(invalid());
+        }
+        saved.verify_projection()?;
+        Ok(saved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> BundledSource<'static> {
+        let effective = "# naive in comment\r\nmode: rule\r\ndns: {enable: true}\r\n";
+        BundledSource {
+            profile: "a.yaml",
+            context: b"selection, protection, owner, revision",
+            original: b"# original\nmode: rule\n",
+            base: "mode: rule\ndns: {enable: false}\n",
+            effective,
+            delivered: effective.as_bytes(),
+        }
+    }
+
+    #[test]
+    fn replay_checks_the_projection_and_all_boundaries() -> io::Result<()> {
+        let mut source = sample();
+        let command = b"test launch";
+        let mut image = BundledImage(source.encode(command)?);
+        let decode = |image: &BundledImage| {
+            image
+                .decode(command, source.profile, source.context)
+                .map(drop)
+        };
+        decode(&image)?;
+        assert!(image
+            .decode(b"other", source.profile, source.context)
+            .is_err());
+        assert!(image.decode(command, "b.yaml", source.context).is_err());
+        assert!(image
+            .decode(command, source.profile, b"new protection")
+            .is_err());
+        image.0.push(0);
+        assert!(decode(&image).is_err());
+        image.0.pop();
+        *image.0.last_mut().ok_or_else(invalid)? = b' ';
+        assert!(decode(&image).is_err());
+        image.0.pop();
+        assert!(decode(&image).is_err());
+        source.delivered = source.base.as_bytes();
+        assert!(source.encode(command).is_err());
+        source.effective = "proxies: [{name: a, type: naive}]\nproxy-groups: [{name: G, type: select, proxies: [a]}]\nrules: ['MATCH,G']";
+        source.delivered = source.effective.as_bytes();
+        assert!(source.encode(command).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn projected_bytes_and_original_input_are_not_interchangeable() -> io::Result<()> {
+        let mut source = sample();
+        source.effective =
+            "proxies: [{name: one, type: ss, server: 127.0.0.1, port: 443, x-origin: custom}]";
+        let Rendered::Derived { bytes, .. } = Kernel::default().render(&RenderInput {
+            canonical: Canonical::Text(source.effective),
+            platform: Platform::current(),
+        }) else {
+            return Err(invalid());
+        };
+        let command = b"test launch";
+        source.delivered = source.effective.as_bytes();
+        assert!(source.encode(command).is_err());
+        source.delivered = &bytes;
+        let image = BundledImage(source.encode(command)?);
+        let replay = image.decode(command, source.profile, source.context)?;
+        assert_eq!(replay.effective, source.effective);
+        assert_eq!(replay.delivered, bytes);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official baseline archive"]
+    fn official_bundled_replay() -> io::Result<()> {
+        use std::{fs, io::Seek as _, os::unix::fs::PermissionsExt as _, path::PathBuf};
+        use zephyr_kernel::{
+            manifest::Manifest,
+            recovery::{Change, Run, Snapshot},
+        };
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let source = sample();
+        let exe = home.join(
+            Kernel::default()
+                .descriptor()
+                .primary_binary_name(Platform::current()),
+        );
+        let entry = Manifest::embedded()
+            .map_err(|_manifest| invalid())?
+            .kernels
+            .get(&Kernel::default().kind())
+            .ok_or_else(invalid)?;
+        let asset = entry
+            .assets
+            .get(&format!("linux-{}", std::env::consts::ARCH))
+            .ok_or_else(invalid)?;
+        let root = PathBuf::from(std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or_else(invalid)?);
+        let mut archive = fs::File::open(root.join(asset.name.replace("{ver}", &entry.version)))?;
+        if Some(archive.metadata()?.len()) != asset.size
+            || super::super::digest(&archive, &|| true)? != asset.sha256.as_str()
+        {
+            return Err(invalid());
+        }
+        archive.rewind()?;
+        let mut output = fs::File::create_new(&exe)?;
+        io::copy(&mut flate2::read::GzDecoder::new(archive), &mut output)?;
+        output.set_permissions(fs::Permissions::from_mode(0o700))?;
+        drop(output);
+        let verify = |args: &[String]| BundledLaunch::verify(home, &exe, args, &|| true);
+        let launch = verify(&[])?;
+        let key = [8; 32];
+        let id = [3; 16];
+        let run = Run {
+            session: [2; 16],
+            instance: 1,
+            apply: 1,
+        };
+        let change = Change {
+            operation: 1,
+            target: Snapshot { id, run },
+        };
+        let sealed = source.seal(&launch, &key, id)?;
+        let mut store = Store::acquire(home)?;
+        store.reserve(&store.read()?, change, None, &[sealed])?;
+        drop(store);
+        let store = Store::acquire(home)?;
+        assert!(BundledImage::open(&store, &[9; 32], id).is_err());
+        let image = BundledImage::open(&store, &key, id)?;
+        drop(store);
+        let replay = image.replay(&verify(&[])?, source.profile, source.context)?;
+        assert_eq!(replay.original, source.original);
+        assert_eq!(replay.base, source.base);
+        assert_eq!(replay.delivered, source.delivered);
+        let other = verify(&["-m".to_owned()])?;
+        assert!(image
+            .replay(&other, source.profile, source.context)
+            .is_err());
+        let previous = home.join("previous");
+        fs::rename(&exe, &previous)?;
+        fs::copy(&previous, &exe)?;
+        assert!(launch.confirm().is_err());
+        assert!(source.seal(&launch, &key, id).is_err());
+        Ok(())
+    }
+}
