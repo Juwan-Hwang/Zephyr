@@ -1,4 +1,7 @@
-//! Pinned on-demand kernel extension installation plans.
+//! Pinned and upstream on-demand kernel extension installation plans.
+mod latest;
+pub use latest::{release_api, LatestPlan, LatestRelease};
+
 use crate::{
     dist::{ArchiveKind, DistError, InstallPlan},
     manifest::Manifest,
