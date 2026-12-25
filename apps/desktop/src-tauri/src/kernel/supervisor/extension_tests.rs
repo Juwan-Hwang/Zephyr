@@ -1091,7 +1091,7 @@ impl
         assert!(matches!(live.facts.endpoint, Fact::Observed(Some(_))));
         self.slot.commit(live)?;
         self.commits.push(live.owner.run.instance);
-        if live.owner.run.instance == 3 {
+        if live.owner.run.instance == 5 {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         Ok(())
@@ -1417,6 +1417,110 @@ fn resume_managed_claim(
     writer.require_retired()
 }
 
+fn managed_restore(
+    state: &std::sync::Mutex<crate::core_manager::CoreData>,
+    id: [u8; 16],
+    instance: u64,
+) -> (RunRef, Arc<managed::AuditedConfig>) {
+    let slot = state.lock().unwrap();
+    let session = slot.extension_session().unwrap();
+    assert_eq!(session.snapshot.id, id);
+    assert_eq!(session.owner.run.instance, instance);
+    let crate::core_manager::core::session::Mode::Managed { audited, .. } = &session.mode else {
+        panic!("expected managed fallback");
+    };
+    let published = (session.owner.run, Arc::clone(audited));
+    drop(slot);
+    published
+}
+
+fn verify_stability(
+    store: &mut zephyr_kernel_install::recovery::Store,
+    window: &mut super::observe::StabilityWindow,
+) -> std::io::Result<()> {
+    use zephyr_kernel::recovery::Health;
+    let runtime = tokio::runtime::Handle::current();
+    assert_eq!(runtime.block_on(window.tick()), Some(Health::Pending));
+    super::network::invalidate();
+    assert!(!window.evidence_current());
+    assert!(window.promote(store).is_err());
+    let since = std::time::Instant::now();
+    assert_eq!(runtime.block_on(window.wait()), Some(Health::Stable));
+    assert!(since.elapsed() >= Duration::from_secs(10));
+    window.promote(store)?;
+    Ok(())
+}
+
+// Use real, distinct sockets for the protected route and the positive
+// control. A failed listener must never count as a successful rejection.
+async fn check_destination(
+    mixed: u16,
+    receiver: &tokio::net::TcpListener,
+    allowed: bool,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let destination = receiver.local_addr()?;
+    let mut client = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, mixed)).await?;
+    let request = format!("GET http://{destination}/verify HTTP/1.1\r\nHost: {destination}\r\nConnection: close\r\n\r\n");
+    client.write_all(request.as_bytes()).await?;
+    let limit = Instant::now() + Duration::from_secs(5);
+    if allowed {
+        let (mut peer, _) = tokio::time::timeout_at(limit, receiver.accept()).await??;
+        let mut head = [0; 12];
+        tokio::time::timeout_at(limit, peer.read_exact(&mut head)).await??;
+        assert_eq!(&head, b"GET /verify ");
+        peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await?;
+    }
+    let mut status = [0; 12];
+    tokio::time::timeout_at(limit, client.read_exact(&mut status)).await??;
+    assert_eq!(
+        &status,
+        if allowed {
+            b"HTTP/1.1 204"
+        } else {
+            b"HTTP/1.1 502"
+        }
+    );
+    assert!(timeout(Duration::from_millis(150), receiver.accept())
+        .await
+        .is_err());
+    Ok(())
+}
+
+fn native_direct(
+    root: &Path,
+    mixed: u16,
+    key: &[u8; 32],
+    owner: ProcessOwner,
+) -> Result<super::recovery::NativeCandidate, Box<dyn std::error::Error>> {
+    use super::recovery::{NativeBinding, NativeCandidate};
+    use zephyr_kernel_install::{NativeSource, VerifiedBuild};
+    let original = root.join("native.jsonc");
+    let text = format!(
+        r#"{{ // preserve this comment
+        "inbounds":[{{"type":"mixed","listen":"127.0.0.1","listen_port":{mixed}}}],
+        "outbounds":[{{"type":"direct","tag":"local"}}],
+    }}"#
+    );
+    fs::write(&original, text)?;
+    let (source, _) = NativeSource::select(&original)
+        .and_then(|doc| doc.attach(&[]))
+        .map_err(|_issue| "native selection")?;
+    fs::remove_file(&original)?;
+    let checked = source
+        .check(VerifiedBuild::open(root, KernelKind::SingBox)?, &|| true)
+        .map_err(|_issue| "native check")?;
+    let binding = NativeBinding {
+        profile: uuid::Uuid::new_v4().to_string(),
+        source_revision: checked.native_revision().ok_or("native revision")?,
+        intent_revision: owner.operation,
+    };
+    Ok(NativeCandidate::prepare(
+        &source, checked, key, owner, binding,
+    )?)
+}
+
 #[tokio::test]
 #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
 async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> TestResult {
@@ -1440,13 +1544,16 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
     let mixed = proxy.local_addr()?.port();
     let resolver = UdpSocket::bind("127.0.0.1:0").await?;
     let dns = resolver.local_addr()?.port();
+    let protected = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let control = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let blocked = protected.local_addr()?.port();
     let file = root.path().join("domains.yaml");
     fs::write(&file, b"payload: [local.invalid]\n")?;
     let policy = Arc::new(providers::Policy::local_fixture(
         root.path().to_owned(),
         "domains.yaml".to_owned(),
     ));
-    let source = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: abcdefghijklmnopqrstuvwxyz012345\nmode: rule\nprofile: {{store-fake-ip: true}}\ndns: {{enable: true, enhanced-mode: fake-ip, listen: 127.0.0.1:{dns}, nameserver: [127.0.0.1:5353]}}\nproxies: []\nrule-providers:\n  local: {{type: file, behavior: domain, path: ./domains.yaml}}\nrules: ['RULE-SET,local,REJECT','MATCH,DIRECT']\n");
+    let source = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: abcdefghijklmnopqrstuvwxyz012345\nmode: rule\nprofile: {{store-fake-ip: true}}\ndns: {{enable: true, enhanced-mode: fake-ip, listen: 127.0.0.1:{dns}, nameserver: [127.0.0.1:5353]}}\nproxies: []\nrule-providers:\n  local: {{type: file, behavior: domain, path: ./domains.yaml}}\nrules: ['RULE-SET,local,REJECT','DST-PORT,{blocked},REJECT','MATCH,DIRECT']\n");
     let input = Arc::new(providers::Input {
         source: source.clone().into(),
         controller_port: port,
@@ -1475,7 +1582,8 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
     };
     let backup = first.seal(source.as_bytes(), &binding, &key, [81; 16])?;
     let old = candidate(ProcessOwner::primary(1), first)?;
-    let next = candidate(ProcessOwner::primary(3), second)?;
+    let middle = native_direct(root.path(), mixed, &key, ProcessOwner::primary(3))?;
+    let next = candidate(ProcessOwner::primary(5), second)?;
     drop((proxy, controller, resolver));
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let (supervisor, mut exits) = Supervisor::channel();
@@ -1506,7 +1614,6 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let live = applying.launch(&mut store, &supervisor, &mut host)?;
         let mut window = super::observe::StabilityWindow::managed(&live).unwrap();
         let base = live.snapshot;
-        let pid = live.child.identity();
         let first_run = live.owner.run;
         let archived = Arc::clone(&live.audited);
         let access = crate::core_manager::core::session::ManagedAccess {
@@ -1518,7 +1625,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         assert!(NativeOwner::capture(&state, first_run.instance, &|| false, &|_| Ok(())).is_err());
         host.slot = ManagedSlot::capture(&state, first_run.instance, &|| false, &allowed)?;
         assert!(host.slot.stable(&store.read()?)?.is_none());
-        let displaced = NativeOwner::capture_for(
+        let mut displaced = NativeOwner::capture_for(
             &state,
             first_run.instance,
             &|| false,
@@ -1536,23 +1643,57 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         )
         .is_err());
         let runtime = tokio::runtime::Handle::current();
-        assert_eq!(runtime.block_on(window.tick()), Some(Health::Pending));
-        super::network::invalidate();
-        assert!(!window.evidence_current());
-        assert!(window.promote(&mut store).is_err());
-        let since = std::time::Instant::now();
-        assert_eq!(runtime.block_on(window.wait()), Some(Health::Stable));
-        assert!(since.elapsed() >= Duration::from_secs(10));
-        window.promote(&mut store)?;
+        verify_stability(&mut store, &mut window)?;
         let stable = store.read()?;
         assert_eq!(displaced.stable(&stable)?.unwrap().snapshot, base);
         assert_eq!(host.slot.stable(&stable)?.unwrap().snapshot, base);
+        runtime.block_on(check_destination(mixed, &control, true))?;
+        runtime.block_on(check_destination(mixed, &protected, false))?;
         let child = ManagedChild(Arc::clone(&state.lock().unwrap().process().unwrap().0));
         runtime.block_on(temporary_direct(&child, &archived))?;
         drop(child);
-        let old_policy = host.slot.stable(&stable)?;
-        let mut applying_next = next
+        // B has a different protocol, no controller and no managed rules.
+        // Its timer remains pending when C supersedes it.
+        let fallback = displaced.stable(&stable)?;
+        let mut applying_middle = middle
             .reserve(&mut store, &stable, Some(base), None)?
+            .preflight(
+                &mut store,
+                &FallbackCheck {
+                    root: root.path(),
+                    key: &key,
+                    source: fallback.as_deref(),
+                    authorize: &|_| panic!("wrong protocol"),
+                },
+            )?
+            .begin(&mut store)?;
+        let middle_standby = applying_middle.take_standby().unwrap();
+        let trial = applying_middle.launch(&mut store, &supervisor, &mut displaced)?;
+        let mut trial_window = super::observe::StabilityWindow::native(&trial).unwrap();
+        let trial_snapshot = trial.snapshot;
+        let pid = trial.child.identity();
+        displaced.publish_replacing(trial, (), fallback)?;
+        let trial_stop = state
+            .lock()
+            .unwrap()
+            .native_session()
+            .unwrap()
+            .stop_request();
+        assert_eq!(runtime.block_on(trial_window.tick()), Some(Health::Pending));
+        runtime.block_on(check_destination(mixed, &protected, true))?;
+        let observing = store.read()?;
+        assert_eq!(observing.resume(), Resume::VerifyTarget);
+        host.slot = ManagedSlot::capture_for(
+            &state,
+            trial_snapshot.run.instance,
+            &|| false,
+            &allowed,
+            Some(trial_snapshot),
+        )?;
+        let old_policy = host.slot.stable(&observing)?;
+        assert_eq!(old_policy.as_ref().unwrap().snapshot, base);
+        let mut applying_next = next
+            .reserve(&mut store, &observing, Some(trial_snapshot), None)?
             .preflight(
                 &mut store,
                 &FallbackCheck {
@@ -1581,40 +1722,29 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
             supervisor: &supervisor,
             owner: ProcessOwner {
                 operation,
-                ..ProcessOwner::primary(4)
+                ..ProcessOwner::primary(6)
             },
         }
         .claim(&mut host, false)
         .map_err(|failure| std::io::Error::other(format!("claim {failure:?}")))?;
-        assert_eq!(host.commits, [1, 3]);
-        // Start with a native slot just as a failed native target would.
-        // The stable receipt alone determines the protocol to publish.
-        let native = host
-            .slot
-            .transfer::<super::recovery::NativeRun>(&|_| panic!("wrong protocol"));
+        assert_eq!(host.commits, [1, 5]);
+        drop(middle_standby);
         super::retry::Standby::restore(
             standby,
             claim,
-            native,
+            host.slot,
             &|_| panic!("wrong protocol"),
             &|| Ok(()),
         )
         .map_err(|failure| std::io::Error::other(format!("restore {failure:?}")))?;
-        let (restored, restored_config) = {
-            let slot = state.lock().unwrap();
-            let session = slot.extension_session().unwrap();
-            assert_eq!(session.snapshot.id, base.id);
-            assert_eq!(session.owner.run.instance, 4);
-            let crate::core_manager::core::session::Mode::Managed { audited, .. } = &session.mode
-            else {
-                panic!("expected managed fallback");
-            };
-            let published = (session.owner.run, Arc::clone(audited));
-            drop(slot);
-            published
-        };
+        let (restored, restored_config) = managed_restore(&state, base.id, 6);
         assert_rotation(&archived, &restored_config);
         assert_eq!(store.read()?.resume(), Resume::Normal);
+        runtime.block_on(check_destination(mixed, &control, true))?;
+        runtime.block_on(check_destination(mixed, &protected, false))?;
+        assert!(trial_stop.execute(&mut store, &state).is_err());
+        assert!(trial_window.promote(&mut store).is_err());
+        assert_eq!(runtime.block_on(trial_window.tick()), None);
         assert!(late_stop.execute(&mut store, &state).is_err());
         assert!(window.promote(&mut store).is_err());
         assert_eq!(runtime.block_on(window.tick()), None);
