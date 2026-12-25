@@ -315,7 +315,7 @@ mod tests {
         NativeTrust,
     };
 
-    const SOURCE: const SOURCE:&str =str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies: []\nproxy-groups: [{type: select, name: GLOBAL, proxies: [DIRECT]}]\nrule-providers:\n  server: {type: http, behavior: domain, format: sing-box-json, url: 'https://lists.invalid/rules?secret=1'}\n  unused: {type: http, behavior: domain, format: sing-box-json, url: 'https://unused.invalid/'}\nrules: ['RULE-SET,server,REJECT', 'MATCH,DIRECT']\n";
+    const SOURCE: &str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies: []\nproxy-groups: [{type: select, name: GLOBAL, proxies: [DIRECT]}]\nrule-providers:\n  server: {type: http, behavior: domain, format: sing-box-json, url: 'https://lists.invalid/rules?secret=1'}\n  unused: {type: http, behavior: domain, format: sing-box-json, url: 'https://unused.invalid/'}\nrules: ['RULE-SET,server,REJECT', 'MATCH,DIRECT']\n";
     const JSON: &[u8] = br#"{"version":3,"rules":[{"domain":["example.invalid"]}]}"#;
 
     fn managed() -> Result<Managed, RuleIssue> {
@@ -392,10 +392,7 @@ mod tests {
         );
         assert_eq!(
             make()?
-                .bind(BTreeMap::from([(
-                    source,
-                    Arc::from(b"{}".as_slice())
-                )]))
+                .bind(BTreeMap::from([(source, Arc::from(b"{}".as_slice()))]))
                 .err(),
             Some(RuleIssue::InvalidContent)
         );
