@@ -18,6 +18,7 @@ pub mod idle;
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos_root;
+pub mod native;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod receipt;
 #[cfg(target_os = "linux")]
@@ -211,6 +212,9 @@ impl PrimaryPeer {
             handle.try_lock().is_ok_and(|mut process| {
                 !process.requested
                     && !process.delivery.frozen()
+                    // A native document can declare its own private controller.
+                    // It never participates in the managed control plane.
+                    && process.checked.as_ref().is_none_or(|c| c.native_probes().is_none())
                     && process.registration.as_ref().is_some_and(|r| {
                         r.owner.role == ProcessRole::Primary && r.owner.run == self.run
                     })

@@ -180,6 +180,7 @@ impl Candidate {
 pub struct CheckedConfig {
     probed: ProbedBuild,
     policy: CheckPolicy,
+    native_probes: Vec<zephyr_kernel::control::ProxyEndpoint>,
     #[cfg(feature = "singbox")]
     database: Option<String>,
     #[cfg(feature = "singbox")]
@@ -232,6 +233,13 @@ impl CheckedConfig {
     #[must_use]
     pub fn cache_unavailable(error: &io::Error) -> bool {
         matches!(error.get_ref(), Some(cause) if cause.is::<CacheUnavailable>())
+    }
+
+    /// Some(empty) is a native run without a safe local protocol probe.
+    /// A managed run must instead use authenticated generation evidence.
+    #[must_use]
+    pub fn native_probes(&self) -> Option<&[zephyr_kernel::control::ProxyEndpoint]> {
+        matches!(self.policy, CheckPolicy::Native).then_some(self.native_probes.as_slice())
     }
 
     pub(crate) fn checked_native(
@@ -413,9 +421,11 @@ impl ProbedBuild {
         if config.kind() != self.build.identity().kind {
             return Err(invalid());
         }
-        self.check_candidate(CheckPolicy::Native, active, |root| {
+        let mut checked = self.check_candidate(CheckPolicy::Native, active, |root| {
             Candidate::native(root, config, approved)
-        })
+        })?;
+        checked.native_probes = config.local_probes().to_vec();
+        Ok(checked)
     }
 
     /// Only accept final output from the policy audit and the same probed
@@ -482,6 +492,7 @@ impl ProbedBuild {
             probed: self,
             candidate,
             policy,
+            native_probes: Vec::new(),
             #[cfg(feature = "singbox")]
             database: None,
             #[cfg(feature = "singbox")]

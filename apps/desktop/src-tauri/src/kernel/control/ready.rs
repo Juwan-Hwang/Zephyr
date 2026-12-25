@@ -109,7 +109,7 @@ pub(crate) async fn read_primary(
 
 // Neither exchange supplies a destination. Only accept the pinned build's
 // local protocol response after verifying the serving process.
-async fn handshake(mut stream: TcpStream, scheme: ProxyScheme) -> Option<()> {
+pub(crate) async fn handshake(mut stream: TcpStream, scheme: ProxyScheme) -> Option<()> {
     let (request, expected): (&[u8], &[u8]) = match scheme {
         ProxyScheme::Socks5h => (b"\x05\x01\x00", b"\x05\x00"),
         ProxyScheme::Http => (

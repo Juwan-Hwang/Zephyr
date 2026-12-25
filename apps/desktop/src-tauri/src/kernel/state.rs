@@ -14,6 +14,16 @@ pub struct RunRef {
 }
 
 impl RunRef {
+    /// Persist the same session identity without borrowing or interning any
+    /// strings from a previous application process.
+    pub fn durable(self) -> Result<zephyr_kernel::recovery::Run, uuid::Error> {
+        Ok(zephyr_kernel::recovery::Run {
+            session: uuid::Uuid::parse_str(self.session)?.into_bytes(),
+            instance: self.instance,
+            apply: self.apply,
+        })
+    }
+
     pub(crate) fn new(instance: u64, apply: u64) -> Self {
         Self {
             session: SESSION.as_str(),

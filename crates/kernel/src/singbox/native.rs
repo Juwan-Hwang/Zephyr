@@ -1,6 +1,7 @@
 //! Local-only sing-box attachments. Inspect an independent view and retain
 //! the exact input, including comments, line endings and key order.
 use super::document;
+use crate::control::ProxyEndpoint;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -35,6 +36,7 @@ pub struct NativeConfig<'a> {
     bytes: &'a [u8],
     effects: NativeEffects,
     dependencies: BTreeSet<String>,
+    probes: Vec<ProxyEndpoint>,
 }
 
 impl<'a> NativeConfig<'a> {
@@ -52,6 +54,7 @@ impl<'a> NativeConfig<'a> {
             ..NativeEffects::default()
         };
         let mut bindings = BTreeSet::new();
+        let mut probes = Vec::new();
         if let Some(controller) = inspect_controller(&view)? {
             effects.private_controller = true;
             bindings.insert((controller, Transport::Tcp));
@@ -69,6 +72,9 @@ impl<'a> NativeConfig<'a> {
                     if !bindings.insert((address, *network)) {
                         return Err(NativeIssue::Listener(index));
                     }
+                }
+                if let Some(probe) = local_probe(inbound, address) {
+                    probes.push(probe);
                 }
                 effects.listeners.push(address);
             }
@@ -103,6 +109,7 @@ impl<'a> NativeConfig<'a> {
             bytes,
             effects,
             dependencies,
+            probes,
         })
     }
 
@@ -117,6 +124,13 @@ impl<'a> NativeConfig<'a> {
     #[must_use]
     pub const fn dependencies(&self) -> &BTreeSet<String> {
         &self.dependencies
+    }
+
+    /// Only for process-bound, destination-free handshakes. These endpoints
+    /// confer no authority to change system proxy settings or use a controller.
+    #[must_use]
+    pub fn local_probes(&self) -> &[ProxyEndpoint] {
+        &self.probes
     }
 
     /// Separate the public preview from private resource names without
@@ -202,6 +216,24 @@ fn remove_inert_options(view: &mut Value) {
         {
             experimental.remove("cache_file");
         }
+    }
+}
+
+fn local_probe(inbound: &Value, address: SocketAddr) -> Option<ProxyEndpoint> {
+    // The current peer ownership check covers precisely 127.0.0.1. Do not
+    // connect to a direct inbound: accepting a socket can dial its target.
+    if address.ip() != std::net::Ipv4Addr::LOCALHOST
+        || inbound.get("tls").is_some()
+        || inbound
+            .get("users")
+            .is_some_and(|users| !users.as_array().is_some_and(Vec::is_empty))
+    {
+        return None;
+    }
+    match inbound.get("type")?.as_str()? {
+        "mixed" | "socks" => Some(ProxyEndpoint::socks5h(address.port())),
+        "http" => Some(ProxyEndpoint::http(address.port())),
+        _ => None,
     }
 }
 
@@ -356,6 +388,31 @@ fn inspect_list(items: &Value, section: Section) -> Result<(), NativeIssue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proves_only_plain_local_proxy_listeners_without_secrets() -> Result<(), NativeIssue> {
+        let bytes = br#"{"inbounds":[
+            {"type":"mixed","listen":"127.0.0.1","listen_port":1001},
+            {"type":"socks","users":[],"listen":"127.0.0.1","listen_port":1002},
+            {"type":"http","listen":"127.0.0.1","listen_port":1003},
+            {"type":"direct","listen":"127.0.0.1","listen_port":1004},
+            {"type":"socks","users":[{"username":"a"}],"listen":"127.0.0.1","listen_port":1005},
+            {"type":"http","tls":{"enabled":true},"listen":"127.0.0.1","listen_port":1006},
+            {"type":"mixed","listen":"::1","listen_port":1007},
+            {"type":"mixed","listen":"127.0.0.2","listen_port":1008}
+        ]}"#;
+        let view = NativeConfig::inspect(bytes)?;
+        assert_eq!(view.effects().listeners.len(), 8);
+        assert_eq!(
+            view.local_probes(),
+            &[
+                ProxyEndpoint::socks5h(1001),
+                ProxyEndpoint::socks5h(1002),
+                ProxyEndpoint::http(1003)
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn preserves_bytes_and_exposes_only_effects() -> Result<(), &'static str> {

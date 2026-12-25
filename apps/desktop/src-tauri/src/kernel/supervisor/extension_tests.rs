@@ -493,3 +493,105 @@ async fn check_idle(refresh: &super::idle::RefreshHandle, mixed: u16) -> TestRes
     assert!(refresh.tick().await.is_none());
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
+async fn official_native_recovery() -> TestResult {
+    use super::native::NativeObservation;
+    use zephyr_kernel::recovery::{Change, Resume, Snapshot};
+    use zephyr_kernel_install::{recovery::Store, NativeImage, NativeSource, VerifiedBuild};
+    let root = tempfile::tempdir()?;
+    let kind = KernelKind::SingBox;
+    let plan = pinned_plan(kind)?;
+    let filename = plan.url.path().rsplit('/').next().ok_or("archive")?;
+    let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+    let archive = fs::read(Path::new(&releases).join(filename))?;
+    drop(StagedBuild::pinned(root.path(), kind, &archive)?.install()?);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let bytes = format!("{{ // keep comment\r\n\"inbounds\":[{{\"type\":\"mixed\",\"listen\":\"127.0.0.1\",\"listen_port\":{port}}}],\r\n}}");
+    let original = root.path().join("selected.jsonc");
+    let prepare = |text: &str| -> Result<_, Box<dyn std::error::Error>> {
+        fs::write(&original, text)?;
+        let (source, _) = NativeSource::select(&original)
+            .and_then(|doc| doc.attach(&[]))
+            .map_err(|_issue| "selection")?;
+        fs::remove_file(&original)?;
+        let checked = source
+            .check(VerifiedBuild::open(root.path(), kind)?, &|| true)
+            .map_err(|_issue| "check")?;
+        Ok((source, checked))
+    };
+    let (old, checked) = prepare(&bytes)?;
+    let (second, other) = prepare("{}")?;
+    let (supervisor, mut exits) = Supervisor::channel();
+    let mut store = Store::acquire(root.path())?;
+    let key = [8; 32];
+    let owner = ProcessOwner::primary(1);
+    let next = ProcessOwner::primary(2);
+    let restored = ProcessOwner {
+        operation: next.operation,
+        ..ProcessOwner::primary(3)
+    };
+    let run = restored.run.durable()?;
+    let a = Snapshot {
+        id: [1; 16],
+        run: owner.run.durable()?,
+    };
+    let b = Snapshot {
+        id: [2; 16],
+        run: next.run.durable()?,
+    };
+    let change = Change {
+        operation: 2,
+        target: b,
+    };
+    assert!(old.seal_native(&other, &key, a.id, b"a").is_err());
+    let fresh = [
+        old.seal_native(&checked, &key, a.id, b"a")?,
+        second.seal_native(&other, &key, b.id, b"b")?,
+    ];
+    drop((old, second, listener));
+    let first = supervisor.start_checked(checked, owner)?;
+    assert!(!first.primary_peer(owner.run).current());
+    assert!(first
+        .confirm_native(ProcessOwner::primary(2), deadline())
+        .await
+        .is_none());
+    let evidence = Some(NativeObservation::LocalHandshakes(1));
+    assert_eq!(first.confirm_native(owner, deadline()).await, evidence);
+    let reservation = store.reserve(&store.read()?, change, Some(a), &fresh)?;
+    assert_eq!(first.confirm_native(owner, deadline()).await, evidence);
+    store.update(&reservation, |j| j.apply(change, Some(a)))?;
+    first.terminate()?;
+    let second_child = supervisor.start_checked(other, next)?;
+    assert_eq!(
+        second_child.confirm_native(next, deadline()).await,
+        Some(NativeObservation::ProcessOnly)
+    );
+    second_child.terminate()?;
+    drop(store);
+    let mut reopened = Store::acquire(root.path())?;
+    let applying = reopened.read()?;
+    assert_eq!(applying.resume(), Resume::RollBack);
+    let restoring = reopened.update(&applying, |j| j.restore(change, run, false))?;
+    let image = NativeImage::open(&reopened, &key, a.id)?;
+    let (_, receipt) = image.recheck(VerifiedBuild::open(root.path(), kind)?, &|| true)?;
+    assert!(fs::read(receipt.path())? == bytes.as_bytes());
+    let child = supervisor.start_checked(receipt, restored)?;
+    assert_eq!(child.confirm_native(restored, deadline()).await, evidence);
+    let verified = Snapshot { run, ..a };
+    let done = reopened.update(&restoring, |j| {
+        j.finish_restore(change, run, Some(verified))
+    })?;
+    assert_eq!(done.resume(), Resume::Normal);
+    reopened.update(&done, zephyr_kernel::recovery::Journal::stop)?;
+    child.terminate()?;
+    for expected in [owner, next, restored] {
+        let exit = exits.try_recv()?.report;
+        assert!(exit.requested);
+        assert_eq!(exit.owner, expected);
+    }
+    assert!(exits.try_recv().is_err());
+    Ok(())
+}
