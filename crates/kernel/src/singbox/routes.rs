@@ -12,7 +12,7 @@ pub struct RouteSpan {
     pub target: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteIssue {
     pub source: usize,
     pub code: ImpactCode,
@@ -20,7 +20,7 @@ pub struct RouteIssue {
 
 struct Condition<'a> {
     field: &'static str,
-    operand: String,
+    operand: Value,
     target: &'a str,
     resolve: bool,
 }
@@ -28,6 +28,9 @@ struct Condition<'a> {
 // Parse from the source independently. An unrecognised condition must never
 // disappear into an apparently valid terminal DIRECT rule.
 fn condition(source: &str) -> Option<Condition<'_>> {
+    if source.trim_start().starts_with("AND,") {
+        return stun_condition(source.trim());
+    }
     let mut parts = source.split(',').map(str::trim);
     let kind = parts.next()?.to_ascii_uppercase();
     let raw = parts.next().filter(|v| !v.is_empty())?;
@@ -44,6 +47,11 @@ fn condition(source: &str) -> Option<Condition<'_>> {
         "DOMAIN-REGEX" => "domain_regex",
         "IP-CIDR" | "IP-CIDR6" | "IP6-CIDR" => "ip_cidr",
         "SRC-IP-CIDR" | "SOURCE-IP-CIDR" => "source_ip_cidr",
+        "DST-PORT" | "DEST-PORT" => "port",
+        "SRC-PORT" => "source_port",
+        "GEOIP" if raw.eq_ignore_ascii_case("lan") || raw.eq_ignore_ascii_case("private") => {
+            "ip_is_private"
+        }
         "NETWORK" if matches!(raw.to_ascii_lowercase().as_str(), "tcp" | "udp") => "network",
         "PROCESS-NAME" => "process_name",
         "PROCESS-PATH" => "process_path",
@@ -53,16 +61,43 @@ fn condition(source: &str) -> Option<Condition<'_>> {
         "RULE-SET" | "GEOIP" | "GEOSITE" => "rule_set",
         _ => return None,
     };
-    let operand = match kind.as_str() {
-        "NETWORK" => raw.to_ascii_lowercase(),
-        "GEOIP" | "GEOSITE" => format!("{kind}-{raw}").to_ascii_lowercase(),
-        _ => raw.to_owned(),
+    let operand = match field {
+        "network" => Value::String(raw.to_ascii_lowercase()),
+        "port" | "source_port" => json!(raw.parse::<u16>().ok()?),
+        "ip_is_private" => Value::Bool(true),
+        "rule_set" if kind != "RULE-SET" => {
+            Value::String(format!("{kind}-{raw}").to_ascii_lowercase())
+        }
+        _ => Value::String(raw.to_owned()),
     };
     Some(Condition {
         field,
         operand,
         target,
         resolve: !no_resolve && (field == "ip_cidr" || kind == "GEOIP"),
+    })
+}
+
+// The desktop injects these exact logical rules for WebRTC protection. Both
+// orders are possible when the subscription already has a matching rule.
+fn stun_condition(source: &str) -> Option<Condition<'_>> {
+    let (body, target) = source.strip_prefix("AND,((")?.split_once(")),")?;
+    if target.is_empty() || target.contains(',') {
+        return None;
+    }
+    let (left, right) = body.split_once("),(")?;
+    let udp = json!({"network":["udp"]});
+    let port = |s: &str| s.strip_prefix("DST-PORT,")?.parse::<u16>().ok();
+    let rules = match (left, right) {
+        ("NETWORK,UDP", other) => json!([udp,{"port":[port(other)?]}]),
+        (other, "NETWORK,UDP") => json!([{"port":[port(other)?]},udp]),
+        _ => return None,
+    };
+    Some(Condition {
+        field: "rules",
+        operand: rules,
+        target,
+        resolve: false,
     })
 }
 
@@ -98,24 +133,30 @@ impl<'a> Batch<'a> {
     }
 
     fn accepts(&self, next: &Condition<'_>) -> bool {
-        self.target == next.target
+        !matches!(self.field, "rules" | "ip_is_private")
+            && self.target == next.target
             && (self.field == next.field || (alternative(self.field) && alternative(next.field)))
     }
 
     fn push(&mut self, next: Condition<'_>) -> Result<(), RouteIssue> {
-        if self.seen.insert((next.field, next.operand.clone())) {
-            self.expected
-                .as_object_mut()
-                .and_then(|obj| {
-                    obj.entry(next.field)
-                        .or_insert_with(|| json!([]))
-                        .as_array_mut()
-                })
-                .ok_or(RouteIssue {
-                    source: self.start,
-                    code: ImpactCode::PathUnknown,
-                })?
-                .push(Value::String(next.operand));
+        let invalid = RouteIssue {
+            source: self.start,
+            code: ImpactCode::PathUnknown,
+        };
+        let fields = self.expected.as_object_mut().ok_or(invalid)?;
+        if matches!(next.field, "rules" | "ip_is_private") {
+            if next.field == "rules" {
+                fields.insert("type".to_owned(), json!("logical"));
+                fields.insert("mode".to_owned(), json!("and"));
+            }
+            fields.insert(next.field.to_owned(), next.operand);
+        } else if self.seen.insert((next.field, next.operand.to_string())) {
+            fields
+                .entry(next.field)
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or(invalid)?
+                .push(next.operand);
         }
         Ok(())
     }

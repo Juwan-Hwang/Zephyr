@@ -437,6 +437,27 @@ mod tests {
     }
 
     #[test]
+    fn protection_requires_both_udp_filters_and_exact_port_order() -> Result<(), PathIssue> {
+        let source = SOURCE.replace("'MATCH,G'", "'AND,((NETWORK,UDP),(DST-PORT,3478)),G','AND,((DST-PORT,19302),(NETWORK,UDP)),G','DST-PORT,53,REJECT','DST-PORT,853,REJECT','GEOIP,LAN,DIRECT,no-resolve','MATCH,G'");
+        let mut candidate = bound(&source)?;
+        let spans = candidate
+            .audit_routes()
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert_eq!(spans.len(), 4);
+        *candidate
+            .managed
+            .0
+            .output
+            .pointer_mut("/route/rules/5/rules/0/port/0")
+            .ok_or(PathIssue::Graph)? = json!(80);
+        assert_eq!(
+            candidate.audit_routes().err().map(|issue| issue.source),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn terminal_route_must_preserve_explicit_direct_and_reject_actions() -> Result<(), PathIssue> {
         for target in ["DIRECT", "G", "REJECT", "REJECT-DROP"] {
             let mut rules = bound(&SOURCE.replace("MATCH,G", &format!("MATCH,{target}")))?;
