@@ -21,6 +21,7 @@ pub enum TranslationIssue {
     UnsupportedBuild,
     MissingFeature(Feature),
     InvalidSource,
+    Provider,
     AmbiguousName,
     Native(OutboundIssue),
     InvalidOutput,
@@ -39,6 +40,7 @@ pub struct Translation {
     pub(super) output: Json,
     pub(super) report: RenderReport,
     pub(super) unsupported: BTreeSet<usize>,
+    pub(super) expansion: super::providers::Expansion,
 }
 
 impl Translation {
@@ -58,7 +60,7 @@ impl Translation {
 
 fn options(
     build: &BuildFeatures,
-    providers: Providers,
+    rules: Vec<(String, String)>,
 ) -> Result<ConvertOptions, TranslationIssue> {
     if build.identity.kind != KernelKind::SingBox || build.advertised.is_none() {
         return Err(TranslationIssue::UnsupportedBuild);
@@ -71,8 +73,7 @@ fn options(
         (1, 14) => SingBoxVersion::V1_14,
         _ => return Err(TranslationIssue::UnsupportedBuild),
     };
-    opts.provider_contents = providers.rules;
-    opts.proxy_provider_contents = providers.proxies;
+    opts.provider_contents = rules;
     Ok(opts)
 }
 
@@ -177,7 +178,7 @@ pub fn translate(
     providers: Providers,
     trust: NativeTrust,
 ) -> Result<Translation, TranslationIssue> {
-    let opts = options(build, providers)?;
+    let opts = options(build, providers.rules)?;
     let mut source: Yaml =
         serde_yaml::from_str(text).map_err(|_error| TranslationIssue::InvalidSource)?;
     source
@@ -186,6 +187,7 @@ pub fn translate(
     if !source.is_mapping() {
         return Err(TranslationIssue::InvalidSource);
     }
+    let expansion = super::providers::expand(&mut source, providers.proxies)?;
     check_names(&source)?;
     let mut report = RenderReport::default();
     let mut unsupported = BTreeSet::new();
@@ -276,6 +278,7 @@ pub fn translate(
         output,
         report,
         unsupported,
+        expansion,
     })
 }
 

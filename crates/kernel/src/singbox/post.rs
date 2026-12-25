@@ -199,7 +199,10 @@ fn apply_implicit_global(translation: &mut Translation) -> Result<(), HostIssue>
     if available.contains("REJECT") {
         return Err(invalid);
     }
-    for entry in entries("proxies").chain(entries("proxy-groups")) {
+    for entry in entries("proxies")
+        .take(translation.expansion.own)
+        .chain(entries("proxy-groups"))
+    {
         let name = entry.get("name").and_then(Yaml::as_str).ok_or(invalid)?;
         if available.contains(name) {
             members.push(name);

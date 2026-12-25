@@ -21,6 +21,10 @@ pub mod paths;
 #[cfg(feature = "singbox")]
 pub mod post;
 #[cfg(feature = "singbox")]
+mod providers;
+#[cfg(feature = "singbox")]
+pub use providers::ProviderNode;
+#[cfg(feature = "singbox")]
 pub mod render;
 #[cfg(feature = "singbox")]
 pub mod routes;

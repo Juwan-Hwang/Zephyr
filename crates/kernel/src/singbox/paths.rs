@@ -53,6 +53,7 @@ pub struct Paths {
     /// Private transport outbounds by original proxy index. These are never
     /// independent destinations or selectable group members.
     pub transports: BTreeMap<usize, Location>,
+    pub providers: BTreeMap<usize, super::ProviderNode>,
     pub groups: Vec<Location>,
     /// Indices into the supplied selections. Read back these exact choices
     /// before accepting the new run. Automatic observations are never writes.
@@ -399,15 +400,21 @@ fn global(
     targets: &Index<'_>,
     speed: bool,
     transports: usize,
+    own: usize,
 ) -> Result<(), PathIssue> {
     let mut names = vec!["DIRECT", "REJECT"];
-    for entry in list(source, "proxies")? {
+    let mut provided = 0;
+    for (index, entry) in list(source, "proxies")?.iter().enumerate() {
         let tag = entry
             .get("name")
             .and_then(Yaml::as_str)
             .ok_or(PathIssue::Graph)?;
         if targets.contains_key(tag) {
-            names.push(tag);
+            if index < own {
+                names.push(tag);
+            } else {
+                provided += 1;
+            }
         }
     }
     let mut explicit = false;
@@ -426,7 +433,7 @@ fn global(
     } else {
         names.len() + 1
     };
-    if expected + transports != targets.len() {
+    if expected + transports + provided != targets.len() {
         return Err(PathIssue::Graph);
     }
     let (_, node) = targets
@@ -503,7 +510,13 @@ impl BoundRules {
                 Ok(location)
             })
             .collect::<Result<_, _>>()?;
-        global(source, &targets, self.managed.2.is_some(), transports.len())?;
+        global(
+            source,
+            &targets,
+            self.managed.2.is_some(),
+            transports.len(),
+            self.managed.0.expansion.own,
+        )?;
         check_automatic_groups(source, &targets)?;
         let mut restore = Vec::new();
         let mut pending = BTreeSet::new();
@@ -531,6 +544,7 @@ impl BoundRules {
         Ok(Paths {
             proxies,
             transports,
+            providers: self.managed.0.expansion.origins.clone(),
             groups,
             restore,
         })
