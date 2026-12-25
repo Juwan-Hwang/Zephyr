@@ -1136,6 +1136,27 @@ async fn fetch_core_binary(
     Ok(temp_exe_path)
 }
 
+/// A concurrent update may have won the lock during the transfer. The
+/// candidate can reach the stop path only after a fresh bounded version probe.
+async fn admit_core_update<'a>(
+    lock: &'a tokio::sync::Mutex<()>,
+    candidate: &std::path::Path,
+    recheck: impl std::future::Future<Output = Result<(), String>> + Send,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, String> {
+    let guard = lock.lock().await;
+    // Also bound time waiting for a blocking worker or storage, separately
+    // from the child deadline. Late probes cannot authorize a replacement.
+    let result = tokio::time::timeout(Duration::from_secs(5), recheck)
+        .await
+        .unwrap_or_else(|_elapsed| Err("KERNEL_VERSION_PROBE_TIMEOUT".to_owned()));
+    if let Err(error) = result {
+        drop(guard);
+        let _ = tokio::fs::remove_file(candidate).await;
+        return Err(error);
+    }
+    Ok(guard)
+}
+
 async fn update_core_inner(
     window: Window,
     state: State<'_, CoreState>,
@@ -1191,20 +1212,12 @@ async fn update_core_inner(
     // core stopped.
     // Every way out before the stop removes the extracted binary, as a
     // failed stop does below.
-    let Some(start_guard) = core_manager::core::wait_for_start_lock(
+    let start_guard = admit_core_update(
         &core_manager::core::CORE_START_LOCK,
-        core_manager::core::StartLockWait::UntilFree,
+        &temp_exe_path,
+        require_upgrade(app, &target_version),
     )
-    .await
-    else {
-        let _ = tokio::fs::remove_file(&temp_exe_path).await;
-        return Err(core_manager::CORE_ALREADY_STARTING.to_owned());
-    };
-    // A concurrent update may have won the start lock during the transfer.
-    if let Err(error) = require_upgrade(app, &target_version).await {
-        let _ = tokio::fs::remove_file(&temp_exe_path).await;
-        return Err(error);
-    }
+    .await?;
     // A stop of the user's still running is tearing the core down: the
     // update's own stop and restart wait for it, as a start does.
     if !core_manager::core::core_process::wait_for_running_stops().await {
@@ -2321,6 +2334,37 @@ async fn update_client_inner(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_second_version_check_discards_candidate_before_stop() {
+        use std::process::Command;
+        let lock = tokio::sync::Mutex::new(());
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join("candidate");
+        let first =
+            zephyr_kernel_install::version_output(Command::new("/bin/echo").arg("v1.0.0")).unwrap();
+        assert!(version_is_newer(
+            "v2.0.0",
+            String::from_utf8_lossy(&first.stdout).trim()
+        ));
+        std::fs::write(&candidate, b"new").unwrap();
+        let admitted = admit_core_update(&lock, &candidate, async {
+            assert!(lock.try_lock().is_err());
+            tokio::task::spawn_blocking(|| {
+                zephyr_kernel_install::version_output(Command::new("/bin/sleep").arg("30"))
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+        // The stop path requires this guard and cannot run on failure.
+        assert!(admitted.is_err());
+        assert!(!candidate.exists());
+        assert!(lock.try_lock().is_ok());
+    }
 
     fn geo_backups(dir: &std::path::Path) -> Vec<String> {
         std::fs::read_dir(dir)

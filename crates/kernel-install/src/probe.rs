@@ -1,10 +1,11 @@
 //! Run only verified, locally pinned programs, with a private working directory.
 use crate::{invalid, StagedBuild, VerifiedBuild};
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, Read as _},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Output, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -92,32 +93,16 @@ fn probe(
     check_active(active)?;
     let absolute = executable.canonicalize()?;
     let work = crate::private_workspace(home, ".probe-")?;
-    let output = work.path().join("version.txt");
-    let stdout = File::options().write(true).create_new(true).open(&output)?;
-    run(
-        &absolute,
-        work.path(),
-        &["version"],
-        stdout.into(),
-        PROBE_TIMEOUT,
-        active,
-    )?;
+    let output = run(&absolute, work.path(), &["version"], PROBE_TIMEOUT, active)?;
     check_active(active)?;
-    let mut version = String::new();
-    File::open(output)?
-        .take(MAX_OUTPUT + 1)
-        .read_to_string(&mut version)?;
-    if version.len() as u64 > MAX_OUTPUT {
-        return Err(invalid());
-    }
+    let version = std::str::from_utf8(&output.stdout).map_err(|_encoding| invalid())?;
     let features =
-        BuildFeatures::parse(&version, identity, std::env::consts::ARCH).ok_or_else(invalid)?;
+        BuildFeatures::parse(version, identity, std::env::consts::ARCH).ok_or_else(invalid)?;
     fs::write(work.path().join("minimal.json"), b"{}")?;
     run(
         &absolute,
         work.path(),
         &["check", "-c", "minimal.json"],
-        Stdio::null(),
         PROBE_TIMEOUT,
         active,
     )?;
@@ -129,18 +114,11 @@ fn run(
     executable: &Path,
     cwd: &Path,
     args: &[&str],
-    stdout: Stdio,
     timeout: Duration,
     active: &dyn Fn() -> bool,
-) -> io::Result<()> {
+) -> io::Result<Output> {
     let mut command = Command::new(executable);
-    command
-        .current_dir(cwd)
-        .args(args)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(Stdio::null());
+    command.current_dir(cwd).args(args).env_clear();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
@@ -149,24 +127,72 @@ fn run(
             command.env("SystemRoot", system);
         }
     }
+    let output = bounded_output(&mut command, timeout, active)?;
+    if !output.status.success() {
+        return Err(invalid());
+    }
+    Ok(output)
+}
+
+/// Read only bounded stdout. Ignore stderr, which can include secrets. The
+/// deadline covers both a child waiting silently and one flooding its pipe.
+pub fn version_output(command: &mut Command) -> io::Result<Output> {
+    bounded_output(command, Duration::from_secs(3), &|| true)
+}
+
+fn bounded_output(
+    command: &mut Command,
+    timeout: Duration,
+    active: &dyn Fn() -> bool,
+) -> io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     check_active(active)?;
     let mut child = command.spawn()?;
+    let result = collect(&mut child, timeout, active);
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn collect(child: &mut Child, timeout: Duration, active: &dyn Fn() -> bool) -> io::Result<Output> {
     let started = Instant::now();
-    let result = loop {
-        if let Err(cancelled) = check_active(active) {
-            break cancelled;
+    let pipe = child.stdout.take().ok_or_else(invalid)?;
+    let (sender, reader) = mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        let read = pipe.take(MAX_OUTPUT + 1).read_to_end(&mut bytes);
+        let _ = sender.send(read.map(|_| bytes));
+    })?;
+    let mut stdout = None;
+    loop {
+        check_active(active)?;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(_)) => return Err(invalid()),
-            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(10)),
-            Ok(None) => break io::Error::new(io::ErrorKind::TimedOut, "kernel probe timed out"),
-            Err(error) => break error,
+        let step = remaining.min(Duration::from_millis(10));
+        if stdout.is_none() {
+            match reader.recv_timeout(step) {
+                Ok(Ok(bytes)) if bytes.len() as u64 <= MAX_OUTPUT => stdout = Some(bytes),
+                Ok(Err(error)) => return Err(error),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Err(invalid()),
+            }
         }
-    };
-    let _ = child.kill();
-    let _ = child.wait();
-    Err(result)
+        if let Some(status) = child.try_wait()? {
+            return Ok(Output {
+                status,
+                stdout: stdout.ok_or_else(invalid)?,
+                stderr: Vec::new(),
+            });
+        }
+        thread::sleep(step);
+    }
 }
 
 #[cfg(test)]
@@ -225,7 +251,6 @@ mod tests {
                 Path::new("/bin/sleep"),
                 work.path(),
                 &["10"],
-                Stdio::null(),
                 PROBE_TIMEOUT,
                 &|| {
                     if !first.replace(false) {
@@ -245,13 +270,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn version_output_is_bounded_and_never_returns_stderr() -> Result<(), Box<dyn Error>> {
+        let success =
+            version_output(Command::new("/bin/sh").args(["-c", "echo version; echo secret >&2"]))?;
+        assert_eq!(success.stdout, b"version\n");
+        assert!(success.stderr.is_empty());
+        let flood = version_output(&mut Command::new("/usr/bin/yes"));
+        assert_eq!(
+            flood.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        let stalled = bounded_output(
+            Command::new("/bin/sh").args(["-c", "exec >&-; exec /bin/sleep 10"]),
+            Duration::from_millis(60),
+            &|| true,
+        );
+        assert_eq!(
+            stalled.err().map(|e| e.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn reaps_stalled_probe_and_rejects_unsuccessful_exit() -> Result<(), Box<dyn Error>> {
         let work = tempfile::tempdir()?;
         let stalled = run(
             Path::new("/bin/sleep"),
             work.path(),
             &["10"],
-            Stdio::null(),
             Duration::from_millis(50),
             &|| true,
         );
@@ -263,7 +311,6 @@ mod tests {
             Path::new("/bin/false"),
             work.path(),
             &[],
-            Stdio::null(),
             PROBE_TIMEOUT,
             &|| true,
         )

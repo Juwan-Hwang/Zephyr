@@ -373,8 +373,8 @@ impl ProcessIo for RealProcessIo {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         cmd.arg(args);
-        cmd.output()
-            .map_err(|e| format!("Failed to run command: {e}"))
+        zephyr_kernel_install::version_output(&mut cmd)
+            .map_err(|_error| "KERNEL_VERSION_PROBE_FAILED".to_owned())
     }
 }
 
