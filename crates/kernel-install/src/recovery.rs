@@ -27,12 +27,14 @@ use std::{
     io::{self, Read as _},
     path::{Path, PathBuf},
 };
-use zephyr_kernel::recovery::{Error, Journal};
+use zephyr_kernel::recovery::{Change, Error, Journal, Snapshot};
 
 const DIRECTORY: &str = ".recovery";
 const LOCK: &str = "owner";
 const RECORD: &str = "transition.v1";
 const STOP: &str = "stop.v1";
+const PENDING: &str = "pending";
+const RECONCILE: &str = "reconcile";
 const LIMIT: u64 = 16 * 1024;
 
 // The protected archive references are part of the same atomic rename as
@@ -225,13 +227,79 @@ impl Store {
         expected: &Journal,
         advance: impl FnOnce(&Journal) -> Result<Journal, Error>,
     ) -> io::Result<Journal> {
-        self.commit(expected, &[], advance)
+        self.commit(expected, &[], PENDING, advance)
+    }
+
+    /// Consume exactly one reservation while the old process still owns the
+    /// listeners. An admission error must not abandon the old observation.
+    pub fn apply_reserved(
+        &mut self,
+        expected: &Journal,
+        change: Change,
+        base: Option<Snapshot>,
+    ) -> io::Result<Journal> {
+        if self.uncertain {
+            return Err(invalid());
+        }
+        let applying = expected.apply(change, base).map_err(io::Error::other)?;
+        let result = self.stop_requested().and_then(|stopping| {
+            if stopping {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.update(expected, |_| Ok(applying.clone()))
+        });
+        match result {
+            Ok(journal) => Ok(journal),
+            Err(error) => self.resolve_admission(expected, change, applying, error),
+        }
+    }
+
+    fn resolve_admission(
+        &mut self,
+        expected: &Journal,
+        change: Change,
+        applying: Journal,
+        error: io::Error,
+    ) -> io::Result<Journal> {
+        // Keep the exclusive lease. Reopen and verify the writer identity
+        // and the protected record. Never guess the outcome of a rename.
+        let (current, references) = self.record()?;
+        if current == *expected {
+            self.uncertain = false;
+            // An unusable pending slot must not prevent cancellation.
+            self.cancel_reserved(expected, change)?;
+            return Err(error);
+        }
+        if !self.uncertain || current != applying {
+            return Err(io::Error::other(Error::Stale));
+        }
+        // The rename won but durability was not confirmed. Republish the
+        // same revision with a fresh sync before returning launch authority.
+        let data = serde_json::to_vec(&(&applying, references)).map_err(|_encoding| invalid())?;
+        self.uncertain = false;
+        if let Err(issue) = self.replace_at(RECORD, &data, RECONCILE) {
+            self.uncertain = true;
+            return Err(issue);
+        }
+        self.retired.extend(
+            expected
+                .snapshot_ids()
+                .difference(&applying.snapshot_ids())
+                .copied(),
+        );
+        Ok(applying)
+    }
+
+    pub fn cancel_reserved(&mut self, expected: &Journal, change: Change) -> io::Result<()> {
+        self.commit(expected, &[], RECONCILE, |j| j.cancel(change))?;
+        Ok(())
     }
 
     fn commit(
         &mut self,
         expected: &Journal,
         fresh: &[SealedSnapshot],
+        temporary: &str,
         advance: impl FnOnce(&Journal) -> Result<Journal, Error>,
     ) -> io::Result<Journal> {
         let (current, mut references) = self.record()?;
@@ -253,7 +321,7 @@ impl Store {
             self.require_capacity(fresh)?;
         }
         self.publish_snapshots(expected, &next, fresh)?;
-        self.replace(RECORD, &data)?;
+        self.replace_at(RECORD, &data, temporary)?;
         self.retired
             .extend(current.snapshot_ids().difference(&keep).copied());
         Ok(next)
@@ -279,11 +347,15 @@ impl Store {
     }
 
     fn replace(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
+        self.replace_at(name, data, PENDING)
+    }
+
+    fn replace_at(&mut self, name: &str, data: &[u8], temporary: &str) -> io::Result<()> {
         if self.uncertain || data.len() as u64 > LIMIT - 32 {
             return Err(invalid());
         }
         self.verify()?;
-        let temp = self.root.join("pending");
+        let temp = self.root.join(temporary);
         // A crash before rename can leave only this uncommitted file. Never
         // promote it, even if its bytes happen to form a valid next record.
         match open_private(&temp) {
@@ -324,7 +396,7 @@ fn checksum(name: &str, data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zephyr_kernel::recovery::{Change, Resume, Run, Snapshot};
+    use zephyr_kernel::recovery::{Observation, Resume, Run};
 
     const TARGET: Change = Change {
         operation: 12,
@@ -340,6 +412,86 @@ mod tests {
 
     fn material() -> io::Result<SealedSnapshot> {
         SealedSnapshot::seal(&[8; 32], TARGET.target.id, vec![1])
+    }
+
+    #[test]
+    fn failed_admission_keeps_observation_and_allows_another_reservation() -> io::Result<()> {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::acquire(dir.path())?;
+        let reserved = store.reserve(&store.read()?, TARGET, None, &[material()?])?;
+        let applying = store.apply_reserved(&reserved, TARGET, None)?;
+        let observing = store.update(&applying, |j| j.verified(TARGET))?;
+        let next = Change {
+            operation: 13,
+            target: Snapshot {
+                id: [5; 16],
+                run: Run {
+                    instance: 12,
+                    ..TARGET.target.run
+                },
+            },
+        };
+        let image = SealedSnapshot::seal(&[8; 32], next.target.id, vec![2])?;
+        for slot in [PENDING, STOP] {
+            let prepared = store.reserve(
+                &store.read()?,
+                next,
+                Some(TARGET.target),
+                std::slice::from_ref(&image),
+            )?;
+            let obstruction = store.root.join(slot);
+            fs::create_dir(&obstruction)?;
+            assert!(store
+                .apply_reserved(&prepared, next, Some(TARGET.target))
+                .is_err());
+            fs::remove_dir(obstruction)?;
+            let current = store.read()?;
+            assert_eq!(current.active(), observing.active());
+            assert_eq!(current.resume(), Resume::VerifyTarget);
+            assert_eq!(store.read_snapshot(&[8; 32], TARGET.target.id)?, [1]);
+            assert!(store.read_snapshot(&[8; 32], next.target.id).is_err());
+        }
+        let now = Instant::now();
+        let mut window = Observation::new(TARGET, now);
+        window
+            .sample(TARGET, now + Duration::from_secs(10), true)
+            .map_err(io::Error::other)?;
+        let stable = store.update(&store.read()?, |j| j.promote(&window))?;
+        let prepared = store.reserve(&stable, next, Some(TARGET.target), &[image])?;
+        let applied = store.apply_reserved(&prepared, next, Some(TARGET.target))?;
+        assert_eq!(
+            applied.active().and_then(|t| t.fallback),
+            Some(TARGET.target)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_rename_reopens_only_the_exact_prepared_or_applied_record() -> io::Result<()> {
+        for renamed in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut store = Store::acquire(dir.path())?;
+            let reserved = store.reserve(&store.read()?, TARGET, None, &[material()?])?;
+            let applying = reserved.apply(TARGET, None).map_err(io::Error::other)?;
+            if renamed {
+                store.update(&reserved, |_| Ok(applying.clone()))?;
+            }
+            // Inject the two outcomes at the rename / directory-sync boundary.
+            store.uncertain = true;
+            let result = store.resolve_admission(&reserved, TARGET, applying.clone(), invalid());
+            if renamed {
+                assert_eq!(result?, applying);
+                assert_eq!(store.read()?, applying);
+                assert!(store.apply_reserved(&reserved, TARGET, None).is_err());
+                store.update(&applying, |j| j.verified(TARGET))?;
+            } else {
+                assert!(result.is_err());
+                assert_eq!(store.read()?.resume(), Resume::Normal);
+                store.reserve(&store.read()?, TARGET, None, &[material()?])?;
+            }
+        }
+        Ok(())
     }
 
     #[test]

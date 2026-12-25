@@ -179,8 +179,7 @@ pub struct Reservation<B, D> {
 
 impl<B, D> Reservation<B, D> {
     pub fn cancel(self, store: &mut Store) -> io::Result<()> {
-        store.update(&self.expected, |j| j.cancel(self.change))?;
-        Ok(())
+        store.cancel_reserved(&self.expected, self.change)
     }
 
     /// Determine the actual stable fallback using exactly the same transition
@@ -262,13 +261,11 @@ impl<B, D> Ready<B, D> {
             self.cancel(store)?;
             return Err(error);
         }
-        if store.stop_requested()? {
-            self.cancel(store)?;
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let expected = store.update(&self.pending.expected, |j| {
-            j.apply(self.pending.change, self.pending.base)
-        })?;
+        let expected = store.apply_reserved(
+            &self.pending.expected,
+            self.pending.change,
+            self.pending.base,
+        )?;
         Ok(Applying {
             standby: self.standby,
             expected,

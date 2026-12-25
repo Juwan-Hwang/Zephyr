@@ -181,7 +181,7 @@ impl Store {
         base: Option<Snapshot>,
         fresh: &[SealedSnapshot],
     ) -> io::Result<Journal> {
-        self.commit(expected, fresh, |j| j.prepare(change, base))
+        self.commit(expected, fresh, super::PENDING, |j| j.prepare(change, base))
     }
 
     /// Only for an explicitly requested new start after verifying retirement.
@@ -191,7 +191,7 @@ impl Store {
         change: Change,
         fresh: &SealedSnapshot,
     ) -> io::Result<Journal> {
-        self.commit(expected, std::slice::from_ref(fresh), |j| {
+        self.commit(expected, std::slice::from_ref(fresh), super::PENDING, |j| {
             j.prepare_after_stop(change)
         })
     }
