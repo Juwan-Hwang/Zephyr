@@ -8,14 +8,18 @@ use crate::{
         state::{AcceptedText, ProfileSource},
     },
 };
-use std::{io, path::Path, sync::Arc};
+use std::{collections::BTreeMap, io, path::Path, sync::Arc};
 use tokio::time::{timeout_at, Instant};
 use zephyr_kernel::{
     control::{Fact, Mode, ProxyEndpoint, ProxyScheme, RuntimeFacts},
     mihomo::Choices,
+    recovery::Snapshot,
     ClashDialect, ClashRequest, Kernel,
 };
-use zephyr_kernel_install::recovery::{BundledLaunch, BundledSource, SealedSnapshot};
+use zephyr_kernel_install::{
+    recovery::{BundledCheck, BundledImage, BundledLaunch, BundledSource, SealedSnapshot, Store},
+    AdmissionFiles,
+};
 
 fn stale() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -243,23 +247,86 @@ impl Observation<'_> {
 
     /// Only the profile that produced the accepted generation can be sealed.
     /// Independently compare it with the current disk source before handoff.
-    pub fn seal(&self, context: &[u8], key: &[u8; 32], id: [u8; 16]) -> io::Result<SealedSnapshot> {
+    pub fn prepare(
+        &self,
+        root: &Path,
+        host: [u8; 32],
+        dependencies: &BTreeMap<String, [u8; 32]>,
+        key: &[u8; 32],
+        id: [u8; 16],
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<(Fallback, SealedSnapshot)> {
         let launch = &self.verified.launch;
         let saved = &self.verified.capture;
-        if context.is_empty() || !saved.matches(launch) {
+        if !active() || !saved.matches(launch) {
             return Err(stale());
         }
-        let bound =
-            serde_json::to_vec(&(context, self.facts, &self.choices)).map_err(|_error| stale())?;
-        BundledSource {
+        let snapshot = Snapshot {
+            id,
+            run: saved.peer.run.durable().map_err(|_id| stale())?,
+        };
+        let bound = serde_json::to_vec(&(
+            "zephyr/bundled-host/v1",
+            snapshot,
+            host,
+            dependencies,
+            self.facts,
+            &self.choices,
+        ))
+        .map_err(|_error| stale())?;
+        let source = BundledSource {
             profile: &saved.profile.name,
             context: &bound,
             original: saved.profile.original.as_bytes(),
             base: saved.text.base(),
             effective: saved.text.effective(),
             delivered: saved.text.delivered().as_bytes(),
+        };
+        let check = BundledCheck::prepare(root, Arc::clone(launch), &source, dependencies, active)?;
+        let sealed = source.seal(launch, key, id)?;
+        if !active() || !saved.matches(launch) {
+            return Err(stale());
         }
-        .seal(launch, key, id)
+        Ok((
+            Fallback {
+                snapshot,
+                check,
+                bound,
+                profile: Arc::clone(&saved.profile),
+            },
+            sealed,
+        ))
+    }
+}
+
+/// The receipt is separate from the ciphertext consumed by reservation.
+pub struct Fallback {
+    snapshot: Snapshot,
+    check: BundledCheck,
+    bound: Vec<u8>,
+    profile: Arc<ProfileSource>,
+}
+
+impl Fallback {
+    #[must_use]
+    pub const fn snapshot(&self) -> Snapshot {
+        self.snapshot
+    }
+
+    /// Before stopping the old process, prove that the reserved image
+    /// actually contains the delivery checked outside lifecycle locks.
+    pub fn verify_reserved(&self, store: &Store, key: &[u8; 32]) -> io::Result<AdmissionFiles> {
+        let files = store.hold_snapshot(self.snapshot.id)?;
+        let image = BundledImage::open(store, key, self.snapshot.id)?;
+        let source = image.replay(self.check.launch(), &self.profile.name, &self.bound)?;
+        if source.original != self.profile.original.as_bytes()
+            || source.delivered != self.check.delivered()
+        {
+            return Err(stale());
+        }
+        self.check.confirm()?;
+        files.confirm()?;
+        Ok(files)
     }
 }
 
@@ -378,8 +445,44 @@ mod tests {
         assert!(observation.reconfirm(until).await);
         assert!(verified.observe(Mode::Direct, until).await.is_none());
         fs::write(&launch.paths().rendered, "mode: direct")?;
-        let seal = || observation.seal(b"intent", &[2; 32], [3; 16]);
-        let _sealed = seal()?;
+        let staging = tempfile::tempdir()?;
+        let seal = || {
+            observation.prepare(
+                staging.path(),
+                [1; 32],
+                &BTreeMap::new(),
+                &[2; 32],
+                [3; 16],
+                &|| true,
+            )
+        };
+        let (fallback, sealed) = seal()?;
+        let mut store = Store::acquire(staging.path())?;
+        let target = Snapshot {
+            id: [4; 16],
+            run: zephyr_kernel::recovery::Run {
+                instance: fallback.snapshot().run.instance + 2,
+                ..fallback.snapshot().run
+            },
+        };
+        let change = zephyr_kernel::recovery::Change {
+            operation: 1,
+            target,
+        };
+        let next = SealedSnapshot::seal(&[2; 32], target.id, vec![1])?;
+        store.reserve(
+            &store.read()?,
+            change,
+            Some(fallback.snapshot()),
+            &[sealed, next],
+        )?;
+        assert!(fallback.verify_reserved(&store, &[1; 32]).is_err());
+        let files = fallback.verify_reserved(&store, &[2; 32])?;
+        files.confirm()?;
+        assert_eq!(
+            fs::read_to_string(&launch.paths().rendered)?,
+            "mode: direct"
+        );
         core.set_last_custom_args(Some(vec!["-m".to_owned()]));
         assert!(!verified.current(&core));
         core.set_last_custom_args(Some(Vec::new()));
