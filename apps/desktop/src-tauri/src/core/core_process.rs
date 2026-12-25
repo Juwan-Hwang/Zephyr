@@ -4587,8 +4587,8 @@ pub async fn get_core_uptime(app: AppHandle) -> Result<Option<u64>, String> {
 }
 
 #[tauri::command]
-pub async fn get_core_version(app: AppHandle) -> Result<String, String> {
-    read_core_version(app, true).await
+pub async fn get_core_version(app: AppHandle, fresh: Option<bool>) -> Result<String, String> {
+    read_core_version(app, !fresh.unwrap_or(false)).await
 }
 
 /// Update decisions must query the executable even if a display label exists.

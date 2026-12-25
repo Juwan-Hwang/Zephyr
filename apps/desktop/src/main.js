@@ -479,14 +479,8 @@ async function startCoreAndConfigure() {
 /** Check if a core update is available. @returns {Promise<boolean>} */
 async function hasCoreUpdate() {
   try {
-    const [latest, currentVersion] = await Promise.all([
-      invoke(COMMANDS.GET_LATEST_VERSION),
-      invoke(COMMANDS.GET_CORE_VERSION),
-    ]);
-    const remoteVer = normalizeVersion(latest.version);
-    const localVer = normalizeVersion(currentVersion);
-    if (!remoteVer || !localVer) return false;
-    return isRemoteNewer(remoteVer, localVer);
+    const latest = await invoke(COMMANDS.GET_LATEST_VERSION);
+    return latest.update_available === true;
   } catch (e) {
     apiLogger.warn('Auto core update check failed', e);
     return false;

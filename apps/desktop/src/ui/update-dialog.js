@@ -187,11 +187,10 @@ async function runCheck() {
     // invoke() throws synchronously without IPC: an async wrapper turns that
     // into a failed lookup instead of leaving "checking" up.
     const call = async (/** @type {string} */ cmd) => invoke(cmd);
-    const [coreRes, clientRes, appRes, localCoreRes, portableRes, flatpakRes] = await Promise.allSettled([
+    const [coreRes, clientRes, appRes, portableRes, flatpakRes] = await Promise.allSettled([
         call(COMMANDS.GET_LATEST_VERSION),
         call(COMMANDS.GET_LATEST_CLIENT_VERSION),
         call(COMMANDS.GET_APP_VERSION),
-        call(COMMANDS.GET_CORE_VERSION),
         call(COMMANDS.GET_PORTABLE_MODE),
         call(COMMANDS.GET_FLATPAK_MODE),
     ]);
@@ -205,12 +204,12 @@ async function runCheck() {
     /** @type {any} */
     const client = flatpak ? null : settledValue(clientRes);
     state.app = String(settledValue(appRes) || '');
-    state.core = String(settledValue(localCoreRes) || '');
+    state.core = String(core?.current_version || '');
     // Unknown portable mode is treated as portable: the releases page always
     // works, while the installer path fails on a portable build.
     state.portable = portableRes.status === 'rejected' || !!settledValue(portableRes);
 
-    if (isCoreTag(String(core?.version ?? '')) && isNewer(core.version, state.core)) {
+    if (isCoreTag(String(core?.version ?? '')) && isVersion(state.core) && core.update_available === true) {
         state.coreLatest = { version: String(core.version), url: String(core.download_url || '') };
     }
     if (isNewer(client?.version, state.app)) {
@@ -219,7 +218,7 @@ async function runCheck() {
     // A source that could not be read is not "up to date". With an update
     // found the problem is still shown, so the other row isn't taken as current.
     // Portable mode only matters for installing an app update.
-    const lookups = flatpak ? [coreRes, appRes, localCoreRes] : [coreRes, clientRes, appRes, localCoreRes];
+    const lookups = flatpak ? [coreRes, appRes] : [coreRes, clientRes, appRes];
     if (state.clientLatest) lookups.push(portableRes);
     state.error = checkProblem(lookups, core, client);
     state.checkError = state.error;
@@ -260,7 +259,7 @@ async function installCore() {
             : t('updRefreshWarn', 'The core is updated, but the app couldn’t refresh its state. Restart Zephyr if something looks off.');
     }
     try {
-        state.core = String(await invoke(COMMANDS.GET_CORE_VERSION) || state.coreLatest?.version || '');
+        state.core = String(await invoke(COMMANDS.GET_CORE_VERSION, { fresh: true }) || state.coreLatest?.version || '');
     } catch {
         state.core = state.coreLatest?.version || state.core;
     }

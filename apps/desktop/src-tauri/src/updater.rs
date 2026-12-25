@@ -28,6 +28,8 @@ fn strip_version_prefix(tag: &str) -> &str {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct UpdateInfo {
+    pub current_version: String,
+    pub update_available: bool,
     pub version: String,
     pub download_url: String,
 }
@@ -1004,7 +1006,10 @@ pub async fn get_latest_version(app: tauri::AppHandle) -> Result<UpdateInfo, Str
     let asset = release_asset(&release).map_err(|e| e.to_string())?;
     let version = release.tag_name.clone();
 
+    let (current_version, update_available) = compare_installed_core(&app, &version).await?;
     Ok(UpdateInfo {
+        current_version,
+        update_available,
         download_url: build_asset_download_url(&version, &asset.name),
         version,
     })
@@ -1149,6 +1154,8 @@ async fn update_core_inner(
     );
 
     let plan = resolve_install(app, &url).await?;
+    let target_version = plan.version.raw.clone();
+    require_upgrade(app, &target_version).await?;
     let paths = core_manager::ensure_app_storage(app)?;
     let temp_exe_path = fetch_core_binary(&window, plan, &paths.core_dir).await?;
 
@@ -1193,6 +1200,11 @@ async fn update_core_inner(
         let _ = tokio::fs::remove_file(&temp_exe_path).await;
         return Err(core_manager::CORE_ALREADY_STARTING.to_owned());
     };
+    // A concurrent update may have won the start lock during the transfer.
+    if let Err(error) = require_upgrade(app, &target_version).await {
+        let _ = tokio::fs::remove_file(&temp_exe_path).await;
+        return Err(error);
+    }
     // A stop of the user's still running is tearing the core down: the
     // update's own stop and restart wait for it, as a start does.
     if !core_manager::core::core_process::wait_for_running_stops().await {
@@ -2014,15 +2026,37 @@ fn version_is_newer(remote: &str, local: &str) -> bool {
     }
 }
 
+async fn compare_installed_core(
+    app: &tauri::AppHandle,
+    target: &str,
+) -> Result<(String, bool), String> {
+    let current =
+        crate::core_manager::core::core_process::read_core_version(app.clone(), false).await?;
+    if KernelVersion::parse_token(&current).is_err() || KernelVersion::parse_token(target).is_err()
+    {
+        return Err("KERNEL_VERSION_UNKNOWN".to_owned());
+    }
+    let newer = version_is_newer(target, &current);
+    Ok((current, newer))
+}
+
+async fn require_upgrade(app: &tauri::AppHandle, target: &str) -> Result<(), String> {
+    if compare_installed_core(app, target).await?.1 {
+        Ok(())
+    } else {
+        Err("KERNEL_UPDATE_NOT_NEWER".to_owned())
+    }
+}
+
 /// Whether a newer core release exists than the core installed here.
 /// `None` when that cannot be determined: no core installed, its version
 /// unreadable, or the release lookup failed.
 async fn core_update_available(app: &tauri::AppHandle) -> Option<bool> {
     let latest = fetch_latest_release(Some(app)).await.ok()?;
-    let current = crate::core_manager::core::core_process::read_core_version(app.clone(), false)
+    compare_installed_core(app, &latest.tag_name)
         .await
-        .ok()?;
-    Some(version_is_newer(&latest.tag_name, &current))
+        .ok()
+        .map(|(_, newer)| newer)
 }
 
 /// Which installer variant a client update downloads when the caller did

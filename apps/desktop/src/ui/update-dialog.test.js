@@ -8,7 +8,11 @@ let progressHandler = null;
 const invoke = vi.fn(async (/** @type {string} */ cmd) => {
     const r = responses[cmd];
     if (r instanceof Error) throw r;
-    return typeof r === 'function' ? r() : r;
+    const value = typeof r === 'function' ? await r() : r;
+    if (cmd !== 'get_latest_version') return value;
+    const current = responses.get_core_version;
+    if (current instanceof Error) throw current;
+    return { current_version: current, update_available: value.version !== current, ...value };
 });
 vi.mock('../api.js', () => ({
     invoke: (/** @type {string} */ cmd, /** @type {any} */ args) => invoke(cmd, args),
@@ -55,6 +59,19 @@ beforeEach(() => {
 });
 
 describe('update dialog', () => {
+    it.each([
+        ['v1.19.36', 'v1.19.34', true, 'available'],
+        ['v1.19.34', 'v1.19.36', false, 'latest'],
+    ])('ignores the cached display label %s during an update check', async (cached, actual, newer, expected) => {
+        responses.get_core_version = cached;
+        responses.get_latest_version = { version: 'v1.19.35', current_version: actual, update_available: newer };
+        openUpdateDialog();
+        await flush();
+        expect(phase()).toBe(expected);
+        expect(calls('get_core_version')).toBe(0);
+        expect(calls('update_core')).toBe(0);
+    });
+
     it('checks only the core in a Flatpak build', async () => {
         responses.get_flatpak_mode = true;
         // Even if a client release existed, Flatpak mode ignores client updates.
