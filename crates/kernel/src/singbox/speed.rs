@@ -12,6 +12,42 @@ const GROUP: &str = "ZEPHYR-SPEED-TEST";
 const LISTENER: &str = "zephyr-speed-test";
 const INVALID: HostIssue = HostIssue::Protection;
 
+// Capture only member losses and the empty-group approximation before
+// redacting upstream locations. A matching name alone never clears them.
+pub(super) struct MemberWarnings {
+    source_index: usize,
+    positions: Vec<usize>,
+}
+
+impl MemberWarnings {
+    pub(super) fn capture(source: &Yaml, diagnostics: &[submorph::Diagnostic]) -> Option<Self> {
+        let source_index = source
+            .get("proxy-groups")?
+            .as_sequence()?
+            .iter()
+            .position(|group| group.get("name").and_then(Yaml::as_str) == Some(GROUP))?;
+        let location = submorph::diag::group_loc(GROUP);
+        let positions = diagnostics
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                (item.location == location
+                    && item.severity == submorph::Severity::Warning
+                    && matches!(
+                        (item.kind, item.field.as_deref()),
+                        (submorph::Kind::FieldDropped, Some("proxies"))
+                            | (submorph::Kind::Approximated, None)
+                    ))
+                .then_some(i)
+            })
+            .collect();
+        Some(Self {
+            source_index,
+            positions,
+        })
+    }
+}
+
 pub struct SpeedTest<'a> {
     pub owner: &'a str,
     pub username: &'a str,
@@ -127,6 +163,20 @@ impl Managed {
         {
             outbounds.push(json!({"tag":"REJECT","type":"block"}));
         }
+        if let Some(warnings) = self.0.speed_warnings.take() {
+            if warnings.source_index != index {
+                return Err(INVALID);
+            }
+            // The host pass may append diagnostics. The original positions
+            // remain valid until this single, ordered removal.
+            let mut positions = warnings.positions.into_iter().peekable();
+            let mut next = 0;
+            self.0.report.diagnostics.retain(|_| {
+                let keep = positions.next_if_eq(&next).is_none();
+                next += 1;
+                keep
+            });
+        }
         self.2 = Some(index);
         Ok(self)
     }
@@ -162,6 +212,51 @@ mod tests {
             controller_port: 19090,
             secret: "abcdefghijklmnopqrstuvwxyz012345",
         })
+    }
+
+    #[test]
+    fn only_owned_rebuilt_members_lose_their_warnings() -> Result<(), HostIssue> {
+        let groups = |value: &Managed| {
+            value
+                .0
+                .report
+                .diagnostics
+                .iter()
+                .filter(|d| d.location == "group")
+                .map(|d| d.kind)
+                .collect::<Vec<_>>()
+        };
+        let empty = CONFIG.replace("{name: E, type: http, server: 127.0.0.1, port: 11080}", "");
+        for source in [CONFIG, &empty] {
+            let initial = managed(source)?;
+            assert!(groups(&initial).contains(&crate::render::DiagKind::FieldDropped));
+            assert!(groups(&initial.with_speed_test(&PROOF)?).is_empty());
+            let denied = SpeedTest {
+                owner: "unrelated",
+                ..PROOF
+            };
+            assert_eq!(
+                managed(source)?.with_speed_test(&denied).err(),
+                Some(INVALID)
+            );
+        }
+        for member in ["E", "DIRECT"] {
+            let other = format!("{{name: normal, type: fallback, proxies: [{member}]}}");
+            for source in [
+                CONFIG.replace("proxy-groups: [", &format!("proxy-groups: [{other}, ")),
+                CONFIG.replace("owned}]", &format!("owned}}, {other}]")),
+            ] {
+                let value = managed(&source)?.with_speed_test(&PROOF)?;
+                assert_eq!(groups(&value), vec![crate::render::DiagKind::Approximated]);
+                assert!(value
+                    .collect_rules([0; 32])
+                    .and_then(|p| p.bind(BTreeMap::new()))
+                    .map_err(|_e| INVALID)?
+                    .finish(&[])
+                    .is_ok());
+            }
+        }
+        Ok(())
     }
 
     #[test]

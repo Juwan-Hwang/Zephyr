@@ -39,6 +39,7 @@ pub struct Translation {
     pub(super) build: BuildFeatures,
     pub(super) output: Json,
     pub(super) report: RenderReport,
+    pub(super) speed_warnings: Option<super::speed::MemberWarnings>,
     pub(super) unsupported: BTreeSet<usize>,
     pub(super) expansion: super::providers::Expansion,
 }
@@ -190,6 +191,7 @@ pub fn translate(
     let expansion = super::providers::expand(&mut source, providers.proxies)?;
     check_names(&source)?;
     let mut report = RenderReport::default();
+    let mut speed_warnings = None;
     let mut unsupported = BTreeSet::new();
     let convert = |working: &Yaml| -> Result<Json, TranslationIssue> {
         let yaml =
@@ -244,6 +246,7 @@ pub fn translate(
                 }
             }
         }
+        speed_warnings = super::speed::MemberWarnings::capture(working, &result.diagnostics.items);
         report.diagnostics = result.diagnostics.items.iter().map(diagnostic).collect();
         let mut output: Json = serde_json::from_str(&result.output)
             .map_err(|_error| TranslationIssue::InvalidOutput)?;
@@ -284,6 +287,7 @@ pub fn translate(
         build: build.clone(),
         output,
         report,
+        speed_warnings,
         unsupported,
         expansion,
     })
