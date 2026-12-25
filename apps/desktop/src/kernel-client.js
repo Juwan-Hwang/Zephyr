@@ -50,6 +50,21 @@ export function cancelKernelInstall(kind, ticket) {
     return invoke(COMMANDS.CANCEL_KERNEL_INSTALL, { kind, ticket });
 }
 
+/** Opens the host's file picker and consent dialog. */
+export function previewNativeKernel() {
+    return invoke(COMMANDS.PREVIEW_NATIVE_KERNEL);
+}
+
+/** @param {string} operationId */
+export function preflightNativeKernel(operationId) {
+    return invoke(COMMANDS.PREFLIGHT_NATIVE_KERNEL, { operationId });
+}
+
+/** @param {string} id The pending operation ID or its completed plan ID. */
+export function cancelNativePreflight(id) {
+    return invoke(COMMANDS.CANCEL_NATIVE_PREFLIGHT, { id });
+}
+
 export {
     getConfig, patchConfig, reloadConfig, getProxies, getProxiesMerged,
     getProxyProviders, getProxyRecord, switchProxy, switchProxyResult,

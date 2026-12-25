@@ -72,6 +72,23 @@ describe('direct Clash controller', () => {
         ]);
     });
 
+    it('opens the native picker without a path and checks only on explicit request', async () => {
+        const invoke = vi.fn().mockResolvedValueOnce({ operationId: 'op' })
+            .mockResolvedValueOnce({ planId: 'plan' }).mockResolvedValueOnce(true);
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const bridge = await import('../kernel-client.js');
+        const { operationId } = await bridge.previewNativeKernel({ path: 'private.json' });
+        expect(invoke.mock.calls).toEqual([['preview_native_kernel', undefined]]);
+        const { planId } = await bridge.preflightNativeKernel(operationId);
+        expect(await bridge.cancelNativePreflight(planId)).toBe(true);
+        expect(invoke.mock.calls).toEqual([
+            ['preview_native_kernel', undefined],
+            ['preflight_native_kernel', { operationId: 'op' }],
+            ['cancel_native_preflight', { id: 'plan' }],
+        ]);
+    });
+
     it('keeps both streams unwrapped and touches no frame fields', () => {
         expect(client.getConnections).toBe(api.getConnections);
         expect(client.connectTraffic).toBe(traffic.connectTraffic);
