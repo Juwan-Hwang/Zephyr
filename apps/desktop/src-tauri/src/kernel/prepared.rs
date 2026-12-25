@@ -67,7 +67,7 @@ struct Base {
 }
 
 impl Base {
-    fn capture(core: &CoreData) -> Result<Self, Issue> {
+    const fn capture(core: &CoreData) -> Result<Self, Issue> {
         if core.runtime_reload_unconfirmed()
             || core.started_at().is_some() != core.run_ref().is_some()
         {
