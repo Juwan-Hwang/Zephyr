@@ -1,10 +1,10 @@
 //! Shared pipeline for executing scripts with config write-back and hot-reload.
 
-use crate::kernel::reload::RuntimeFacts;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
+use zephyr_kernel::control::RuntimeFacts;
 
 use clash_prism_script::{ScriptContext, ScriptRuntime};
 use serde_json::json;
@@ -422,6 +422,7 @@ fn confirmed_core_configs(port: u16, secret: &str) -> Option<serde_json::Value> 
 
 fn core_configs_client(timeout: Duration) -> Option<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .no_proxy()
         .build()
@@ -477,13 +478,11 @@ fn record_reported_endpoint(
 ) {
     let reported = core_configs_client(Duration::from_secs(2))
         .and_then(|client| ask_core_configs(&client, port, secret));
-    if let Some(answer) = reported {
-        crate::config_manager::record_reloaded_endpoint(
-            app,
-            core_instance,
-            revision,
-            RuntimeFacts::reported(crate::config_manager::endpoint_from_core_configs(&answer)),
-        );
+    if let Some(facts) = reported
+        .as_ref()
+        .and_then(crate::config_manager::reported_facts)
+    {
+        crate::config_manager::record_reloaded_endpoint(app, core_instance, revision, facts);
     }
 }
 
@@ -496,9 +495,7 @@ fn reloaded_endpoint(
     run_config_path: &str,
 ) -> Option<RuntimeFacts> {
     if let Some(answer) = confirmed {
-        return Some(RuntimeFacts::reported(
-            crate::config_manager::endpoint_from_core_configs(answer),
-        ));
+        return crate::config_manager::reported_facts(answer);
     }
     let text = std::fs::read_to_string(run_config_path).ok()?;
     let yaml = serde_yaml::from_str::<serde_yaml::Value>(&text).ok()?;
@@ -1458,9 +1455,12 @@ mod tests {
         let answer = json!({ "mixed-port": 7892 });
         assert_eq!(
             reloaded_endpoint(Some(&answer), &path_text),
-            Some(RuntimeFacts::reported(Some(
-                crate::core_manager::core::ProxyEndpoint::http(7892)
-            )))
+            Some(RuntimeFacts {
+                endpoint: zephyr_kernel::control::Fact::Kernel(Some(
+                    crate::core_manager::core::ProxyEndpoint::http(7892)
+                )),
+                ..RuntimeFacts::UNKNOWN
+            })
         );
         assert_eq!(
             reloaded_endpoint(None, &path_text),
@@ -1470,7 +1470,10 @@ mod tests {
         );
         assert_eq!(
             reloaded_endpoint(Some(&json!({"mixed-port": 0})), &path_text),
-            Some(RuntimeFacts::reported(None))
+            Some(RuntimeFacts {
+                endpoint: zephyr_kernel::control::Fact::Kernel(None),
+                ..RuntimeFacts::UNKNOWN
+            })
         );
         let missing = directory.path().join("missing.yaml");
         assert_eq!(reloaded_endpoint(None, &missing.to_string_lossy()), None);

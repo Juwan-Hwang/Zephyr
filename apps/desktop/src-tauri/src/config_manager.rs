@@ -7,7 +7,6 @@ use crate::core_manager::ensure_app_storage;
 use crate::core_manager::CoreState;
 #[allow(unused_imports)]
 use crate::emit_warn;
-use crate::kernel::reload::RuntimeFacts;
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
 use std::fs;
@@ -15,6 +14,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, State};
 use zephyr_core::config::sanitizer::remove_dangerous_keys_internal_pub as remove_dangerous_keys;
+use zephyr_kernel::control::{ClashDialect, RuntimeFacts};
 
 // Re-export pure functions from core crate
 use zephyr_core::config::merge::{
@@ -709,14 +709,11 @@ pub(crate) fn lock_run_config_within(
     }
 }
 
-/// The proxy listener a core reports in its `GET /configs` answer (the
-/// first of mixed, HTTP and SOCKS port set, as a run config is read).
-#[must_use]
-pub fn endpoint_from_core_configs(
-    configs: &JsonValue,
-) -> Option<crate::core_manager::core::ProxyEndpoint> {
-    let yaml = serde_yaml::to_value(configs).ok()?;
-    crate::core_manager::core::core_process::extract_configured_proxy_endpoint_from_yaml(&yaml)
+/// Read a single controller sample for the bundled kernel. A malformed
+/// port cannot authorize a retry through the managed proxy.
+pub(crate) fn reported_facts(configs: &JsonValue) -> Option<RuntimeFacts> {
+    let facts = RuntimeFacts::UNKNOWN.read_configs(ClashDialect::Mihomo, configs);
+    facts.endpoint.confirmed().map(|_reported| facts)
 }
 
 /// The proxy listener the core on `port` runs now, asked within 3 s:
@@ -726,6 +723,13 @@ pub(crate) async fn core_reported_endpoint(
     port: u16,
     secret: &str,
 ) -> Option<Option<crate::core_manager::core::ProxyEndpoint>> {
+    core_reported_facts(port, secret)
+        .await?
+        .endpoint
+        .confirmed()
+}
+
+async fn core_reported_facts(port: u16, secret: &str) -> Option<RuntimeFacts> {
     let client = reload_client(std::time::Duration::from_secs(3)).ok()?;
     let res = crate::kernel::control::ClashApi::new(port, secret)
         .request(&client, &zephyr_kernel::ClashRequest::get_configs())
@@ -735,21 +739,15 @@ pub(crate) async fn core_reported_endpoint(
     if !res.status().is_success() {
         return None;
     }
-    Some(endpoint_from_core_configs(
-        &res.json::<JsonValue>().await.ok()?,
-    ))
+    reported_facts(&res.json::<JsonValue>().await.ok()?)
 }
 
-/// [`core_reported_endpoint`], asked again a few times while the core does
-/// not answer (busy right after a reload).
-async fn core_reported_endpoint_retrying(
-    port: u16,
-    secret: &str,
-) -> Option<Option<crate::core_manager::core::ProxyEndpoint>> {
+/// Retry briefly while the controller is busy after a reload.
+async fn core_reported_facts_retrying(port: u16, secret: &str) -> Option<RuntimeFacts> {
     const ATTEMPTS: u32 = 3;
     for attempt in 1..=ATTEMPTS {
-        if let Some(endpoint) = core_reported_endpoint(port, secret).await {
-            return Some(endpoint);
+        if let Some(facts) = core_reported_facts(port, secret).await {
+            return Some(facts);
         }
         if attempt < ATTEMPTS {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -785,7 +783,8 @@ pub(crate) fn record_reloaded_endpoint(
 ) {
     let state = tauri::Manager::state::<CoreState>(app);
     let mut guard = crate::backend_event::lock_best_effort(&state.0);
-    if same_core_instance(core_instance, guard.started_at())
+    if guard.kernel() == zephyr_kernel::KernelKind::Mihomo
+        && same_core_instance(core_instance, guard.started_at())
         && ENDPOINT_REVISION.load(Ordering::SeqCst) <= revision
     {
         ENDPOINT_REVISION.store(revision, Ordering::SeqCst);
@@ -1148,16 +1147,12 @@ pub async fn update_config(
                 // only its answer says what it loaded. When it never answers,
                 // this update's candidate is the fallback, since a later
                 // save-only Prism write may already have changed the disk.
-                let endpoint = if let Some(endpoint) =
-                    core_reported_endpoint_retrying(actual_port, &secret).await
-                {
-                    RuntimeFacts::reported(endpoint)
-                } else {
+                let facts = core_reported_facts_retrying(actual_port, &secret).await.unwrap_or_else(|| {
                     RuntimeFacts::expected(crate::core_manager::core::core_process::extract_configured_proxy_endpoint_from_yaml(
                         &current_yaml,
                     ))
-                };
-                record_endpoint(endpoint);
+                });
+                record_endpoint(facts);
             } else {
                 emit_warn!(
                     Core,
@@ -1181,8 +1176,8 @@ pub async fn update_config(
             let may_still_land = reload_may_still_land(&e);
             reload_unconfirmed = may_still_land;
             if may_still_land {
-                if let Some(endpoint) = core_reported_endpoint(actual_port, &secret).await {
-                    record_endpoint(RuntimeFacts::reported(endpoint));
+                if let Some(facts) = core_reported_facts(actual_port, &secret).await {
+                    record_endpoint(facts);
                 }
             }
             reload_error_message(may_still_land).clone_into(&mut hot_reload_message);
@@ -1844,7 +1839,10 @@ mod tests {
 
     #[test]
     fn core_configs_answer_gives_the_proxy_listener() {
-        let port = |json: serde_json::Value| endpoint_from_core_configs(&json).map(|e| e.port);
+        let port =
+            |json: serde_json::Value| reported_facts(&json)?.endpoint.confirmed()?.map(|e| e.port);
+        assert_eq!(reported_facts(&serde_json::json!({"mode":"rule"})), None);
+        assert_eq!(reported_facts(&serde_json::json!({"port":-1})), None);
         assert_eq!(
             port(serde_json::json!({ "port": 0, "socks-port": 7891, "mixed-port": 0 })),
             Some(7891)

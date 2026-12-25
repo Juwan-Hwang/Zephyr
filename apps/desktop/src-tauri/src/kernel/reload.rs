@@ -1,36 +1,7 @@
 //! One adapter-driven reload path. The caller keeps its locks, timeouts,
 //! listener confirmation and rollback policy across the transport operation.
 use super::{control::ClashApi, preflight::CheckedConfig};
-use crate::core_manager::core::ProxyEndpoint;
 use zephyr_kernel::{ClashRequest, Kernel, Platform, ReloadCause, ReloadPlan};
-
-/// A readable controller response with no listeners differs from no response.
-/// An expected endpoint is a fallback for existing Mihomo callers only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fact<T> {
-    Kernel(T),
-    Expected(T),
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RuntimeFacts {
-    pub endpoint: Fact<Option<ProxyEndpoint>>,
-}
-
-impl RuntimeFacts {
-    pub(crate) const fn reported(endpoint: Option<ProxyEndpoint>) -> Self {
-        Self {
-            endpoint: Fact::Kernel(endpoint),
-        }
-    }
-
-    pub(crate) const fn expected(endpoint: Option<ProxyEndpoint>) -> Self {
-        Self {
-            endpoint: Fact::Expected(endpoint),
-        }
-    }
-}
 
 /// Prepare before dispatch. A failure here means nothing has been sent.
 /// Once dispatched, callers need the original transport error to distinguish

@@ -1,10 +1,10 @@
-use crate::kernel::reload::{Fact, RuntimeFacts};
 use crate::kernel::state::{AppliedConfig, RunRef};
 use crate::kernel::supervisor::ManagedChild;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::Mutex;
+use zephyr_kernel::control::{Fact, RuntimeFacts};
 use zephyr_kernel::{KernelKind, RenderReport};
 
 // Global TUN mode flag
@@ -95,86 +95,7 @@ pub struct ConfigInfo {
     pub allow_private_network: bool,
 }
 
-/// The protocol a managed proxy listener speaks.
-///
-/// An enum rather than a string so the HTTP-only decisions (the system proxy
-/// action) cannot be broken by a typo or a drifting literal: a `!= "http"`
-/// comparison against a misspelled value would silently accept SOCKS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyScheme {
-    /// `mixed-port` / `port`: an HTTP (or mixed) listener.
-    Http,
-    /// `socks-port`: a SOCKS listener, which cannot serve HTTP proxy requests.
-    Socks5h,
-}
-
-impl ProxyScheme {
-    /// URL scheme for this protocol, as it appears in proxy URLs.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Http => "http",
-            Self::Socks5h => "socks5h",
-        }
-    }
-
-    /// Whether this protocol can serve HTTP proxy requests, which is what the
-    /// system proxy settings require.
-    #[must_use]
-    pub const fn serves_http(self) -> bool {
-        matches!(self, Self::Http)
-    }
-}
-
-/// The managed proxy endpoint: the port the core listens on plus the scheme that
-/// listener actually speaks.
-///
-/// The scheme is not cosmetic. `mixed-port`/`port` speak HTTP, but a
-/// configuration that exposes only `socks-port` speaks SOCKS, and advertising
-/// such an endpoint as `http://` produces a proxy setting that cannot connect —
-/// the copy-env variables and the system proxy would both point HTTP traffic at
-/// a SOCKS listener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProxyEndpoint {
-    /// The configured listener port.
-    pub port: u16,
-    /// The protocol the matched listener speaks.
-    pub scheme: ProxyScheme,
-}
-
-impl ProxyEndpoint {
-    /// A `mixed-port` / `port` listener, which speaks HTTP.
-    #[must_use]
-    pub const fn http(port: u16) -> Self {
-        Self {
-            port,
-            scheme: ProxyScheme::Http,
-        }
-    }
-
-    /// A `socks-port` listener.
-    #[must_use]
-    pub const fn socks5h(port: u16) -> Self {
-        Self {
-            port,
-            scheme: ProxyScheme::Socks5h,
-        }
-    }
-
-    /// The endpoint as `host:port`, the form system proxy settings take.
-    #[must_use]
-    pub fn host_port(self) -> String {
-        format!("127.0.0.1:{}", self.port)
-    }
-
-    /// The endpoint as a proxy URL (`http://127.0.0.1:7890`,
-    /// `socks5h://127.0.0.1:7891`), the form HTTP clients and proxy environment
-    /// variables take.
-    #[must_use]
-    pub fn proxy_url(self) -> String {
-        format!("{}://{}", self.scheme.as_str(), self.host_port())
-    }
-}
+pub use zephyr_kernel::control::{ProxyEndpoint, ProxyScheme};
 
 pub struct CoreData {
     process: Option<ManagedChild>,
@@ -209,9 +130,7 @@ impl CoreData {
             last_config_path: None,
             last_custom_args: None,
             last_port: None,
-            runtime_facts: RuntimeFacts {
-                endpoint: Fact::Unknown,
-            },
+            runtime_facts: RuntimeFacts::UNKNOWN,
             speed_test_listener: None,
             speed_test_group_owned: None,
             kernel: KernelKind::Mihomo,
@@ -253,8 +172,10 @@ impl CoreData {
     #[must_use]
     pub const fn last_proxy_endpoint(&self) -> Option<ProxyEndpoint> {
         match self.runtime_facts.endpoint {
-            Fact::Kernel(value) | Fact::Expected(value) => value,
-            Fact::Unknown => None,
+            Fact::Kernel(value) | Fact::Observed(value) => value,
+            // Preserve the existing fallback only for the bundled kernel.
+            Fact::Expected(value) if matches!(self.kernel, KernelKind::Mihomo) => value,
+            Fact::Expected(_) | Fact::Unknown => None,
         }
     }
     #[must_use]
@@ -497,3 +418,25 @@ pub use tun_manager::{
     last_root_core_exe, record_root_core_exe, record_tun_enabled, release_tun_toggle,
     restart_core_as_root_cmd, set_tun_enabled, set_tun_mode, try_acquire_tun_toggle,
 };
+
+#[cfg(test)]
+mod runtime_fact_tests {
+    use super::*;
+
+    #[test]
+    fn extension_endpoints_require_confirmation_before_system_proxy_use() {
+        let mut core = CoreData::new();
+        let endpoint = Some(ProxyEndpoint::socks5h(1080));
+        core.set_last_proxy_endpoint(endpoint);
+        assert_eq!(core.last_proxy_endpoint(), endpoint);
+        core.kernel = KernelKind::SingBox;
+        assert_eq!(core.last_proxy_endpoint(), None);
+        core.set_runtime_facts(RuntimeFacts {
+            endpoint: Fact::Observed(endpoint),
+            ..RuntimeFacts::UNKNOWN
+        });
+        assert_eq!(core.last_proxy_endpoint(), endpoint);
+        core.set_last_proxy_endpoint(Some(ProxyEndpoint::http(1080)));
+        assert_eq!(core.last_proxy_endpoint(), None);
+    }
+}
