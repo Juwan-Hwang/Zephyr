@@ -1180,6 +1180,36 @@ mod tests {
     }
 
     #[test]
+    fn regex_operands_keep_internal_commas_and_target_boundaries() -> Result<(), PathIssue> {
+        use crate::singbox::routes::RouteSpan;
+        for kind in ["DOMAIN-REGEX", "PROCESS-PATH-REGEX"] {
+            for pattern in ["^ab{1,2}.test$", "^[ab,cd]+$", "^simple$"] {
+                for suffix in ["", ",no-resolve"] {
+                    let text = SOURCE.replace(
+                        "'MATCH,G'",
+                        &format!("'{kind},{pattern},REJECT{suffix}','MATCH,DIRECT'"),
+                    );
+                    assert_eq!(
+                        bound(&text)?.audit_routes(),
+                        Ok(vec![RouteSpan {
+                            source: 0..1,
+                            target: 4
+                        }])
+                    );
+                }
+            }
+            for suffix in ["unknown-flag", "DIRECT", "no-resolve,no-resolve"] {
+                let text = SOURCE.replace(
+                    "'MATCH,G'",
+                    &format!("'{kind},^ab{{1,2}}$,REJECT,{suffix}','MATCH,DIRECT'"),
+                );
+                assert!(bound(&text)?.audit_routes().is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ordered_routes_retain_source_ranges_and_fail_closed_on_policy_changes(
     ) -> Result<(), PathIssue> {
         use crate::singbox::routes::{RouteIssue, RouteSpan};

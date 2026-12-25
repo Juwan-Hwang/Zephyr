@@ -28,19 +28,36 @@ struct Condition<'a> {
 
 // Parse from the source independently. An unrecognised condition must never
 // disappear into an apparently valid terminal DIRECT rule.
-fn condition(source: &str) -> Option<Condition<'_>> {
+fn condition<'a>(source: &'a str, tags: &BTreeSet<&str>) -> Option<Condition<'a>> {
     if source.trim_start().starts_with("AND,") {
         return stun_condition(source.trim());
     }
-    let mut parts = source.split(',').map(str::trim);
-    let kind = parts.next()?.to_ascii_uppercase();
-    let raw = parts.next().filter(|v| !v.is_empty())?;
-    let target = parts.next().filter(|v| !v.is_empty())?;
-    let no_resolve = match parts.next() {
-        None => false,
-        Some("no-resolve") if parts.next().is_none() => true,
-        _ => return None,
+    let (head, body) = source.split_once(',')?;
+    let kind = head.trim().to_ascii_uppercase();
+    // Commas in quantifiers and character classes belong to the expression.
+    // Locate the target from the right, removing only a recognized flag.
+    let (prefix, tail) = body.rsplit_once(',')?;
+    let no_resolve = tail.trim().eq_ignore_ascii_case("no-resolve");
+    let (payload, destination) = if no_resolve {
+        prefix.rsplit_once(',')?
+    } else {
+        (prefix, tail)
     };
+    let raw = payload.trim();
+    let target = destination.trim();
+    if raw.is_empty() || target.is_empty() || target.eq_ignore_ascii_case("no-resolve") {
+        return None;
+    }
+    if let Some((_, part)) = raw.rsplit_once(',') {
+        // A second apparent target is ambiguous, e.g. REJECT followed by
+        // an unknown flag that happens to be the name of an outbound.
+        if !matches!(kind.as_str(), "DOMAIN-REGEX" | "PROCESS-PATH-REGEX")
+            || tags.contains(part.trim())
+            || matches!(part.trim(), "REJECT" | "REJECT-DROP")
+        {
+            return None;
+        }
+    }
     let field = match kind.as_str() {
         "DOMAIN" => "domain",
         "DOMAIN-SUFFIX" => "domain_suffix",
@@ -293,7 +310,7 @@ impl BoundRules {
         for (index, rule) in rules.iter().enumerate() {
             let item = rule
                 .as_str()
-                .and_then(condition)
+                .and_then(|line| condition(line, &tags))
                 .ok_or_else(|| unknown(index))?;
             if !matches!(item.target, "REJECT" | "REJECT-DROP") && !tags.contains(item.target) {
                 return Err(RouteIssue {
