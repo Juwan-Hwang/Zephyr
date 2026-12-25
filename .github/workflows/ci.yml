@@ -39,15 +39,26 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Test manifest tooling
         run: python3 -m unittest discover -s scripts -p test_kernel_manifest.py
-      - name: Test local traffic receivers and bypass detection
-        run: python3 -B -m unittest discover -s bench/kernel
-      - name: Verify archive, installed files, executable identity and minimal config
+      - name: Verify archive, installed files, executable identity and final configs
         env:
           ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
+          ZEPHYR_SINGBOX_DIR: ${{ runner.temp }}/singbox-fixture
+        shell: bash
         run: |
           python3 scripts/kernel_manifest.py fetch-host-extension "$ZEPHYR_RELEASE_DIR"
-          cargo test --locked -p zephyr-kernel-install -j 2 --lib -- --ignored --exact probe::tests::official_native_probe
-          cargo test --locked -p zephyr-kernel-install -j 2 --lib -- --ignored --exact probe::check::tests::official_native_attachment_keeps_bytes_and_lease
+          cargo test --locked -p zephyr-kernel-install --features zephyr-kernel-install/singbox -j 2 --lib -- \
+            --ignored --exact --color never \
+            probe::tests::official_native_probe \
+            probe::check::tests::official_native_attachment_keeps_bytes_and_lease \
+            probe::check::tests::official_managed_check_binds_build_profile_and_final_dependency \
+            | tee "$RUNNER_TEMP/kernel-check.log"
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/kernel-check.log"
+          mkdir -m 700 "$ZEPHYR_SINGBOX_DIR"
+          tar -xzf "$ZEPHYR_RELEASE_DIR"/sing-box-*-linux-*.tar.gz -C "$ZEPHYR_SINGBOX_DIR" \
+            --strip-components=1 --wildcards --no-wildcards-match-slash '*/sing-box' '*/libcronet.so'
+          # The DNS fixture verifies both extracted file digests before execution.
+          python3 -B -m unittest discover -v -s bench/kernel 2>&1 | tee "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_dns_inbound .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
 
   # ============================================================
   # 前端：i18n 检查 + ESLint + typecheck + vitest
