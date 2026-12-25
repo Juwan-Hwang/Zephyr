@@ -617,11 +617,74 @@ mod tests {
     }
 
     #[test]
+    fn only_proxy_hostnames_use_the_private_node_resolver() -> Result<(), PathIssue> {
+        let config = SOURCE.replace("MATCH,G", "MATCH,DIRECT") + "dns:\n  enable: true\n  nameserver: ['127.0.0.1:1153']\n  proxy-server-nameserver: ['127.0.0.1:1253']\n  nameserver-policy: {'foo.invalid': '127.0.0.1:1353'}\n";
+        for prior in [false, true] {
+            for server in ["b.invalid", "127.0.0.1"] {
+                let mut text = config.replace("b.invalid", server);
+                if prior {
+                    text = text.replace(
+                        "'MATCH,DIRECT'",
+                        "'IP-CIDR,192.0.2.0/24,REJECT','MATCH,DIRECT'",
+                    );
+                }
+                let mut candidate = bound(&text)?;
+                assert_eq!(candidate.audit_dns(), Ok(()));
+                assert!(candidate.audit_routes().is_ok());
+                assert!(candidate.audit_listeners().is_ok());
+                let output = &mut candidate.managed.0.output;
+                assert_eq!(
+                    output.pointer("/route/default_domain_resolver"),
+                    Some(&json!("dns-0"))
+                );
+                assert_eq!(
+                    output
+                        .pointer("/outbounds/3/domain_resolver")
+                        .and_then(Json::as_str),
+                    (server == "b.invalid").then_some("dns-1")
+                );
+                assert_eq!(
+                    output.pointer("/route/rules/5"),
+                    Some(&json!({"action":"resolve"}))
+                );
+                *output
+                    .pointer_mut("/route/rules/5")
+                    .ok_or(PathIssue::Graph)? = json!({"action":"sniff"});
+                assert_eq!(candidate.audit_dns(), Err(ImpactCode::ProtectionLost));
+            }
+        }
+        for path in [
+            "/route/default_domain_resolver",
+            "/outbounds/3/domain_resolver",
+        ] {
+            let mut candidate = bound(&config)?;
+            *candidate
+                .managed
+                .0
+                .output
+                .pointer_mut(path)
+                .ok_or(PathIssue::Graph)? = json!("dns-2");
+            assert_eq!(candidate.audit_dns(), Err(ImpactCode::ProtectionLost));
+        }
+        assert_eq!(
+            bound(&config.replace("MATCH,DIRECT", "MATCH,G"))?.audit_dns(),
+            Err(ImpactCode::ProtectionLost)
+        );
+        assert_eq!(
+            bound(&(config + "mode: global\n"))?.audit_dns(),
+            Err(ImpactCode::ProtectionLost)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn dns_server_detour_bootstrap_policy_and_fake_ip_are_not_interchangeable(
     ) -> Result<(), PathIssue> {
         let source = format!("{SOURCE}dns:\n  enable: true\n  ipv6: false\n  default-nameserver: ['[::1]:1053']\n  nameserver: ['https://resolver.test:8443/q#G']\n  proxy-server-nameserver: ['tcp://127.0.0.1:15353']\n  nameserver-policy: {{'+.local': 'tcp://127.0.0.1:15353'}}\n  enhanced-mode: fake-ip\n  fake-ip-filter: ['*.lan', '+.internal']\n");
+        assert_eq!(bound(&source)?.audit_dns(), Err(ImpactCode::ProtectionLost));
+        let proxy_only = source.replace("MATCH,G", "MATCH,B");
         assert_eq!(bound(SOURCE)?.audit_dns(), Ok(()));
-        assert_eq!(bound(&source)?.audit_dns(), Ok(()));
+        assert_eq!(bound(&proxy_only)?.audit_dns(), Ok(()));
         for (path, value) in [
             ("/dns/servers/0/server_port", json!(53)),
             ("/dns/servers/1/detour", json!("DIRECT")),
@@ -631,9 +694,9 @@ mod tests {
             ("/dns/rules/0/server", json!("dns-1")),
             ("/dns/strategy", json!("prefer_ipv6")),
             ("/dns/rules/1/domain_regex", json!([".*"])),
-            ("/route/default_domain_resolver", json!("dns-1")),
+            ("/route/default_domain_resolver", json!("dns-2")),
         ] {
-            let mut candidate = bound(&source)?;
+            let mut candidate = bound(&proxy_only)?;
             *candidate
                 .managed
                 .0
@@ -643,7 +706,7 @@ mod tests {
             assert_eq!(candidate.audit_dns(), Err(ImpactCode::ProtectionLost));
         }
         assert_eq!(
-            bound(&source.replace("#G", "#missing"))?.audit_dns(),
+            bound(&proxy_only.replace("#G", "#missing"))?.audit_dns(),
             Err(ImpactCode::ProtectionLost)
         );
         Ok(())

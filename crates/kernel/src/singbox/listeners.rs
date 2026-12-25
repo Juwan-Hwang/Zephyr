@@ -107,7 +107,9 @@ impl BoundRules {
     pub fn audit_listeners(&self) -> Result<Vec<Listener>, ImpactCode> {
         let source = &self.managed.0.source;
         let output = &self.managed.0.output;
-        let end = mode_boundary(output)?.checked_sub(3).ok_or(LOST)?;
+        let end = mode_boundary(output)?
+            .checked_sub(3 + usize::from(super::dns::split_policy(source)))
+            .ok_or(LOST)?;
         let prefix = output
             .pointer("/route/rules")
             .and_then(Json::as_array)

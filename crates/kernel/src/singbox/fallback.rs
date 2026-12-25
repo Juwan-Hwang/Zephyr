@@ -84,9 +84,14 @@ pub(super) fn mode_boundary(output: &Value) -> Result<usize, ImpactCode> {
         .iter()
         .enumerate()
         .filter(|(_, item)| item.get("clash_mode").is_some());
-    let (start, direct) = modes.next().ok_or(lost)?;
+    let (start, first) = modes.next().ok_or(lost)?;
+    let (at, direct) = if first == &json!({"clash_mode":"direct","action":"resolve"}) {
+        modes.next().filter(|(i, _)| *i == start + 1).ok_or(lost)?
+    } else {
+        (start, first)
+    };
     let (end, global) = modes.next().ok_or(lost)?;
-    if start + 1 != end
+    if at + 1 != end
         || modes.next().is_some()
         || start.checked_sub(1).and_then(|i| rules.get(i))
             != Some(&json!({"protocol":"dns", "action":"hijack-dns"}))

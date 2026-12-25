@@ -345,6 +345,15 @@ impl BoundRules {
                 .push(item)?;
         }
         cursor.finish(batch, rules.len())?;
+        if super::dns::split_policy(source) && last_target == "DIRECT" && !resolved {
+            if cursor.rules.get(cursor.index) != Some(&json!({"action":"resolve"})) {
+                return Err(RouteIssue {
+                    source: rules.len(),
+                    code: ImpactCode::ProtectionLost,
+                });
+            }
+            cursor.index += 1;
+        }
         let rejected = matches!(last_target, "REJECT" | "REJECT-DROP");
         if cursor.index + usize::from(rejected) != cursor.rules.len() {
             return Err(unknown(rules.len()));
