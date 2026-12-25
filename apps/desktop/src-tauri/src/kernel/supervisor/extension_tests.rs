@@ -688,7 +688,7 @@ async fn official_native_recovery() -> TestResult {
         }
     }
     let home = root.path().to_owned();
-    let live = tokio::task::spawn_blocking(move || {
+    let (live, supervisor) = tokio::task::spawn_blocking(move || {
         let mut host = Host {
             retired,
             prior,
@@ -711,7 +711,7 @@ async fn official_native_recovery() -> TestResult {
             zephyr_kernel::recovery::Stage::Restored(run)
         );
 
-        Ok::<_, io::Error>(live)
+        Ok::<_, io::Error>((live, monitor))
     })
     .await??;
     assert_eq!(live.owner, restored);
@@ -740,25 +740,68 @@ async fn official_native_recovery() -> TestResult {
     assert!(state.confirmed_runtime_config().is_none());
     assert!(!state.accepts_revision(Some(999)));
     assert!(state.retire_native(next).is_none());
-    let stop = state.native_session().unwrap().stop_request();
-    let late = state.native_session().unwrap().stop_request();
-    let state_lock = std::sync::Mutex::new(state);
-    let mut stopping = Store::acquire(root.path())?;
-    assert_eq!(stopping.read()?.resume(), Resume::Normal);
-    stop.execute(&mut stopping, &state_lock)?;
-    let stopped = stopping.read()?;
-    assert_eq!(stopped.resume(), Resume::Stopped);
-    assert!(late.execute(&mut stopping, &state_lock).is_err());
-    assert_eq!(stopping.read()?, stopped);
-    let idle = state_lock.into_inner().unwrap();
-    assert!(idle.run_ref().is_none());
-    assert!(idle.native_session().is_none());
-    assert!(idle.instance_revision() > restored.run.instance);
-    for expected in [owner, next, restored] {
+    for expected in [owner, next] {
         let exit = exits.try_recv()?.report;
         assert!(exit.requested);
         assert_eq!(exit.owner, expected);
     }
+    // Simulate an unexpected OS termination after rollback. A delayed stop
+    // from this generation must not be able to retire its replacement.
+    let late = state.native_session().unwrap().stop_request();
+    let process = state.process().unwrap();
+    super::lock(&process.0).child.kill()?;
+    let exit = timeout(Duration::from_secs(5), exits.recv())
+        .await?
+        .unwrap()
+        .report;
+    assert_eq!(exit.owner, restored);
+    assert!(exit.abrupt_primary());
+    let writer = Store::acquire(root.path())?;
+    let retry = super::retry::NativeRetry::schedule(&writer, &exit).unwrap();
+    drop(writer);
+    let due = retry.due().unwrap();
+    tokio::time::sleep_until(due.into()).await;
+    let state_lock = std::sync::Mutex::new(state);
+    let path = root.path().to_owned();
+    let (restarted_slot, replacement) = tokio::task::spawn_blocking(move || {
+        let plan = retry
+            .prepare(Store::acquire(&path)?, &path, &key, &|| true)
+            .unwrap();
+        let mut store = Store::acquire(&path)?;
+        let mut host =
+            NativeOwner::capture(&state_lock, restored.run.instance, &|| false, &|_| Ok(()))?;
+        assert_eq!(Some(plan.previous()), host.snapshot());
+        let admission = plan.admit(&mut store, &supervisor, &mut host).unwrap();
+        let current = admission.launch(&path, &key, &mut host).unwrap();
+        let replacement = current.owner;
+        assert_eq!(current.snapshot.id, a.id);
+        assert_eq!(current.evidence, evidence);
+        assert!(replacement.run.instance > restored.run.instance);
+        host.publish(current)?;
+        assert!(super::retry::NativeRetry::schedule(&store, &exit).is_err());
+        Ok::<_, io::Error>((state_lock, replacement))
+    })
+    .await??;
+    let stop = restarted_slot
+        .lock()
+        .unwrap()
+        .native_session()
+        .unwrap()
+        .stop_request();
+    let mut stopping = Store::acquire(root.path())?;
+    assert_eq!(stopping.read()?.resume(), Resume::Normal);
+    assert!(late.execute(&mut stopping, &restarted_slot).is_err());
+    stop.execute(&mut stopping, &restarted_slot)?;
+    let stopped = stopping.read()?;
+    assert_eq!(stopped.resume(), Resume::Stopped);
+    assert_eq!(stopping.read()?, stopped);
+    let idle = restarted_slot.into_inner().unwrap();
+    assert!(idle.run_ref().is_none());
+    assert!(idle.native_session().is_none());
+    assert!(idle.instance_revision() > restored.run.instance);
+    let final_exit = exits.try_recv()?.report;
+    assert!(final_exit.requested);
+    assert_eq!(final_exit.owner, replacement);
     assert!(exits.try_recv().is_err());
     Ok(())
 }

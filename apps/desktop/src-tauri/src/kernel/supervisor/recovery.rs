@@ -214,9 +214,9 @@ impl NativeApplying {
     }
 }
 
-pub struct Rollback<'a> {
+pub struct Rollback<'a, 'j> {
     pub store: &'a mut Store,
-    pub expected: &'a Journal,
+    pub expected: &'j Journal,
     pub owner: ProcessOwner,
     pub supervisor: &'a Supervisor,
 }
@@ -225,12 +225,15 @@ pub struct Rollback<'a> {
 /// completion. No synchronous configuration lock is needed for the launch.
 #[must_use]
 pub(crate) struct ClaimedRollback<'a> {
-    rollback: Rollback<'a>,
+    store: &'a mut Store,
+    supervisor: &'a Supervisor,
+    owner: ProcessOwner,
+    transition: Transition,
     claimed: Journal,
     crash_loop: bool,
 }
 
-impl<'a> Rollback<'a> {
+impl<'a> Rollback<'a, '_> {
     /// Call from the blocking pool under outer lifecycle ownership. The host
     /// must revalidate intent and protection before requesting crash recovery.
     pub fn native(
@@ -289,7 +292,10 @@ impl<'a> Rollback<'a> {
             .update(expected, |_| Ok(next))
             .map_err(|_io| Failure::Frozen)?;
         Ok(ClaimedRollback {
-            rollback: self,
+            store: self.store,
+            supervisor: self.supervisor,
+            owner,
+            transition: *transition,
             claimed,
             crash_loop,
         })
@@ -304,21 +310,17 @@ impl ClaimedRollback<'_> {
         host: &mut impl NativeHost,
     ) -> Result<NativeRun, Failure> {
         let Self {
-            rollback,
+            store,
+            supervisor,
+            owner,
+            transition,
             claimed,
             crash_loop,
         } = self;
-        let Rollback {
-            store,
-            expected,
-            owner,
-            supervisor,
-        } = rollback;
-        let transition = expected.active().ok_or(Failure::Frozen)?;
         let change = transition.change;
         let run = owner.run.durable().map_err(|_session| Failure::Frozen)?;
         let retired =
-            matches!(transition.stage, Stage::Restoring(_)) || host.retire(transition).is_ok();
+            matches!(transition.stage, Stage::Restoring(_)) || host.retire(&transition).is_ok();
         let Some(previous) = transition.fallback else {
             return Err(if !retired || crash_loop {
                 Failure::RecoveryFailed
@@ -363,7 +365,7 @@ impl Supervisor {
         self.start_native(checked, binding, owner, snapshot, host)
     }
 
-    fn start_native(
+    pub(super) fn start_native(
         &self,
         checked: CheckedConfig,
         binding: NativeBinding,

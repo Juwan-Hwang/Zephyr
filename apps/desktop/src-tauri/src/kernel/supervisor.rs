@@ -23,6 +23,7 @@ pub(crate) mod network;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod receipt;
 pub mod recovery;
+pub mod retry;
 #[cfg(target_os = "linux")]
 pub mod signal;
 #[cfg(unix)]
