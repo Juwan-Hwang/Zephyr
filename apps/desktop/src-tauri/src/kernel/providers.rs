@@ -298,6 +298,7 @@ pub enum Issue {
     Prepare(managed::PrepareIssue),
     Rule(managed::RuleIssue),
     Audit(managed::AuditIssue),
+    CacheUnavailable,
     Check,
     Worker,
 }
@@ -487,9 +488,13 @@ impl Store {
                 .template
                 .rotate_controller(&secret)
                 .map_err(Issue::Audit)?;
-            let checked = build
-                .check_managed(&audited, &*live)
-                .map_err(|_e| Issue::Check)?;
+            let checked = build.check_managed(&audited, &*live).map_err(|error| {
+                if CheckedConfig::cache_unavailable(&error) {
+                    Issue::CacheUnavailable
+                } else {
+                    Issue::Check
+                }
+            })?;
             Ok((audited, checked, secret))
         })
         .await?;

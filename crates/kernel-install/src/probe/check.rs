@@ -179,12 +179,13 @@ impl Candidate {
 /// Not serializable or clonable. A signal-only plan cannot create this value.
 pub struct CheckedConfig {
     probed: ProbedBuild,
-    candidate: Candidate,
     policy: CheckPolicy,
     #[cfg(feature = "singbox")]
     database: Option<String>,
     #[cfg(feature = "singbox")]
     binding: Option<cache::Binding>,
+    // Release any deny-delete database handle before TempDir cleanup.
+    candidate: Candidate,
 }
 
 /// Keep exclusive write authority with the supervised process. A pending
@@ -207,7 +208,32 @@ enum CheckPolicy {
     Managed,
 }
 
+#[cfg(feature = "singbox")]
+#[derive(Debug)]
+struct CacheUnavailable;
+
+#[cfg(feature = "singbox")]
+impl std::fmt::Display for CacheUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("private address cache unavailable")
+    }
+}
+
+#[cfg(feature = "singbox")]
+impl std::error::Error for CacheUnavailable {}
+
+#[cfg(all(feature = "singbox", any(windows, test)))]
+fn require_cache(result: io::Result<()>) -> io::Result<()> {
+    result.map_err(|_error| io::Error::other(CacheUnavailable))
+}
+
 impl CheckedConfig {
+    #[cfg(feature = "singbox")]
+    #[must_use]
+    pub fn cache_unavailable(error: &io::Error) -> bool {
+        matches!(error.get_ref(), Some(cause) if cause.is::<CacheUnavailable>())
+    }
+
     /// Match the original external self-check, including the control secret
     /// and every attachment. Only valid for initial launch, never after HUP.
     #[cfg(feature = "singbox")]
@@ -310,7 +336,13 @@ impl CheckedConfig {
     /// permits changed files, a changed build or a new Linux grant.
     pub fn verify(&self) -> io::Result<()> {
         self.probed.verify_check_build(self.policy)?;
-        self.candidate.verify()
+        self.candidate.verify()?;
+        #[cfg(all(windows, feature = "singbox"))]
+        if let Some(name) = self.database.as_deref() {
+            require_cache(cache::probe(self.working_directory(), name))?;
+            self.candidate.verify()?;
+        }
+        Ok(())
     }
 }
 
@@ -388,6 +420,11 @@ impl ProbedBuild {
             Candidate::write(root, config.build().identity.kind, config.bytes(), &files)
         })?;
         checked.database = config.fake_ip_database().map(str::to_owned);
+        #[cfg(windows)]
+        if checked.database.is_some() {
+            checked.verify()?;
+            check_active(active)?;
+        }
         Ok(checked)
     }
 
@@ -442,6 +479,17 @@ mod tests {
     use super::*;
     use std::error::Error;
     use zephyr_kernel::extension::pinned_plan;
+
+    #[cfg(feature = "singbox")]
+    #[test]
+    fn cache_denial_blocks_preflight_without_exposing_the_filesystem_error() -> io::Result<()> {
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "private profile name");
+        assert!(!CheckedConfig::cache_unavailable(&denied));
+        let failure = require_cache(Err(denied)).err().ok_or_else(invalid)?;
+        assert!(CheckedConfig::cache_unavailable(&failure));
+        assert!(!failure.to_string().contains("private profile name"));
+        Ok(())
+    }
 
     #[test]
     fn native_work_requires_positive_evidence_of_ordinary_privilege() {

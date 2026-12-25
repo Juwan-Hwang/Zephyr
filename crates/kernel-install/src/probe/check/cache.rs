@@ -1,16 +1,22 @@
 //! Only an admitted launch may expose persistent fake addresses. The active
 //! database never participates in self-check and lives outside both the
 //! disposable candidate and the removable version directory.
+#[cfg(any(windows, test))]
+mod hardlink;
 use crate::invalid;
+#[cfg(windows)]
+pub(super) use hardlink::probe;
 use std::{
-    fs::{self, File},
+    fs::File,
     io,
     path::{Path, PathBuf},
 };
 
+use crate::private::create_or_open;
 #[cfg(unix)]
-use crate::private::private_directory;
-use crate::private::{create_or_open, identity, open_private};
+use crate::private::{identity, open_private, private_directory};
+#[cfg(unix)]
+use std::fs;
 
 // Hold the inode across readiness and HUP. The exclusive writer lease is
 // separate so a stale signal plan cannot retain it after the process exits.
@@ -48,15 +54,17 @@ impl Binding {
         let lock = create_or_open(&dir.join(format!("{hash}.lock")))?;
         lock.try_lock()?;
         let path = dir.join(name);
-        let database = create_or_open(&path)?;
-        // Also detect an orphaned kernel still holding the database itself.
-        database.try_lock()?;
-        database.unlock()?;
         let link = work.join(name);
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&path, &link)?;
+        let database = {
+            let file = create_or_open(&path)?;
+            file.try_lock()?;
+            file.unlock()?;
+            std::os::unix::fs::symlink(&path, &link)?;
+            file
+        };
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&path, &link)?;
+        let database = hardlink::attach(&path, &link)?;
         let binding = Self {
             #[cfg(windows)]
             _directory: protected,
@@ -69,6 +77,9 @@ impl Binding {
     }
 
     pub(super) fn verify(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        hardlink::verify(&self.database, &self.path, &self.link)?;
+        #[cfg(unix)]
         if fs::read_link(&self.link)? != self.path
             || identity(&self.database)? != identity(&open_private(&self.path)?)?
         {

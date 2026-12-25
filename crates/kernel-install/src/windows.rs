@@ -237,12 +237,16 @@ impl Descriptor {
     }
 
     fn verify(&self, file: &File, directory: bool) -> io::Result<()> {
+        self.verify_links(file, directory, 1)
+    }
+
+    fn verify_links(&self, file: &File, directory: bool, links: u32) -> io::Result<()> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: file is open for attribute reads and info is a typed output.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
             || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
             || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
-            || (!directory && info.nNumberOfLinks != 1)
+            || (!directory && info.nNumberOfLinks != links)
             || Self::read(file)?.dacl()? != self.dacl()?
         {
             return Err(denied());
@@ -258,11 +262,15 @@ pub(super) fn protect(file: &File) -> io::Result<()> {
 }
 
 pub(super) fn verify_provider(file: &File) -> io::Result<(u64, u64)> {
+    file_identity(file, 1)
+}
+
+fn file_identity(file: &File, links: u32) -> io::Result<(u64, u64)> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: The opened file remains live and the typed output is writable.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
         || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
-        || info.nNumberOfLinks != 1
+        || info.nNumberOfLinks != links
     {
         return Err(denied());
     }
@@ -271,6 +279,45 @@ pub(super) fn verify_provider(file: &File) -> io::Result<(u64, u64)> {
         return Err(denied());
     }
     Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+// Only the fake-address database may have a second name. Both names must
+// resolve to this same protected identity before the child can use it.
+#[cfg(feature = "singbox")]
+pub(super) fn cache_identity(file: &File) -> io::Result<(u64, u64)> {
+    Descriptor::private(false)?.verify_links(file, false, 2)?;
+    file_identity(file, 2)
+}
+
+#[cfg(feature = "singbox")]
+pub(super) fn remove_cache_link(path: &Path, expected: (u64, u64)) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+    };
+    let link = File::options()
+        .access_mode(DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)?;
+    if cache_identity(&link)? != expected {
+        return Err(denied());
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = u32::try_from(std::mem::size_of_val(&disposition)).map_err(io::Error::other)?;
+    // SAFETY: the handle has DELETE and refers to the checked candidate name.
+    // The typed, initialized disposition remains live for the whole call.
+    if unsafe {
+        SetFileInformationByHandle(
+            link.as_raw_handle(),
+            FileDispositionInfo,
+            ptr::from_ref(&disposition).cast(),
+            size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(super) fn verify_file(file: &File) -> io::Result<()> {

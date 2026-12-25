@@ -32,6 +32,7 @@ pub(crate) enum Blocked {
     AmbiguousMember(usize),
     ProviderSizeLimit(ProviderRef),
     HostSizeLimit,
+    CacheUnavailable,
     Protection,
     Audit(AuditLocation),
     RuleSet,
@@ -119,6 +120,7 @@ impl From<managed::Error> for Blocked {
                 | Problem::Prepare(PrepareIssue::Rules(RuleIssue::ProviderSizeLimit(at))) => {
                     Self::ProviderSizeLimit(at)
                 }
+                Problem::CacheUnavailable => Self::CacheUnavailable,
                 Problem::Check => Self::State(Issue::Check),
                 Problem::Worker => Self::State(Issue::Unavailable),
                 Problem::Fetch(failure) => match failure {

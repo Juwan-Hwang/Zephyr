@@ -103,6 +103,12 @@ impl Process {
     fn publish(&mut self, status: ExitStatus) {
         // Taking the registration gives the monitor, liveness queries and
         // synchronous stop one shared delivery point, whichever reaps first.
+        // Release the Windows deny-delete handle and its candidate link
+        // before the profile writer is available to a replacement process.
+        #[cfg(windows)]
+        {
+            self.checked = None;
+        }
         self.writer = None;
         if let Some(reg) = self.registration.take() {
             let _ = reg.exits.send(PendingExit {
