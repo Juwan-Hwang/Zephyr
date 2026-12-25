@@ -19,10 +19,10 @@
  */
 
 import {
-    testProxy, getProxyRecord, getLatencyTestUrl, abortLatencyTests, speedTestPort, speedTestGeneration, speedTestReadyGeneration, selectSpeedTestNode, speedTestDownload, speedTestCancel, listen,
+    testProxy, getProxyRecord, getLatencyTestUrl, abortLatencyTests, speedTestPort, speedTestGeneration, speedTestReadyGeneration, selectSpeedTestNode, speedTestDownload, speedTestCancel, listen, expireProviderSnapshot,
 } from '../api.js';
 import { isRealOutboundNode } from './proxy-groups.js';
-import { getSettingsCached } from './cache.js';
+import { getSettingsCached, invalidateProxiesCache } from './cache.js';
 import { saveSettingsChecked } from './settings-helpers.js';
 import { proxyLogger } from '../utils/logger.js';
 import { Bus, Events } from './events.js';
@@ -53,7 +53,9 @@ const PRECHECK_CONCURRENCY = 6;
 
 /**
  * @typedef {'waiting' | 'testing' | 'done' | 'skipped' | 'failed'} SpeedState
- * @typedef {{ state: SpeedState, mbps?: number, bps?: number, startedAt?: number, nodeId?: string }} SpeedEntry
+ * @typedef {{ state: SpeedState, mbps?: number, bps?: number, startedAt?: number, nodeId?: string, at?: number }} SpeedEntry
+ * at: when a finished result was published, or when a download under way
+ *   read the adapter it tests (performance.now()).
  */
 
 /** @type {Map<string, SpeedEntry>} Results of this session, by node name. */
@@ -116,22 +118,49 @@ function speedNodeId(node) {
 }
 
 /** Retire measurements when an existing provider snapshot reveals a replacement.
- * @param {Record<string, any>} proxies
+ * @param {Record<string, any>} proxies records the read itself fetched (freshProxyRecords)
+ * @param {{ records: Record<string, any>, fetchedAt: number } | null} [cached]
+ *   provider records the read took from the cache (cachedProxyRecords): they
+ *   count only for a result published before the cache fetched them, since
+ *   an older record may name the adapter a later result was measured after.
+ * @param {number} [readAt] when the read began (performance.now()): its own
+ *   records count only for a result identified before then, since a result
+ *   published while the caller awaited may be on an adapter they predate.
  */
-export function reconcileSpeedResults(proxies) {
+export function reconcileSpeedResults(proxies, cached = null, readAt = undefined) {
+    const has = (/** @type {object} */ map, /** @type {string} */ name) => Object.prototype.hasOwnProperty.call(map, name);
+    /** @param {string} name @param {SpeedEntry} entry @returns {{ record: any } | null} */
+    const evidence = (name, entry) => {
+        if (has(proxies, name) && (readAt === undefined || (typeof entry.at === 'number' && entry.at < readAt))) {
+            return { record: proxies[name] };
+        }
+        if (cached && has(cached.records, name) && entry.state !== 'testing'
+            && typeof entry.at === 'number' && entry.at < cached.fetchedAt) return { record: cached.records[name] };
+        return null;
+    };
     let changed = false;
     for (const [name, entry] of results) {
-        if (!Object.prototype.hasOwnProperty.call(proxies, name)) continue;
-        if (entry.state !== 'done' && !(entry.state === 'testing' && entry.nodeId)) continue;
-        if (entry.nodeId && entry.nodeId === speedNodeId(proxies[name])) continue;
+        // A failed download names the server it failed on when it got that far.
+        if (entry.state !== 'done' && !((entry.state === 'testing' || entry.state === 'failed') && entry.nodeId)) continue;
+        const seen = evidence(name, entry);
+        if (!seen) continue;
+        const seenId = speedNodeId(seen.record);
+        if (entry.nodeId && entry.nodeId === seenId) continue;
+        // A record without an identity does not show a failure's server was
+        // replaced (the download keeps a failure on such a read, too).
+        if (entry.state === 'failed' && !seenId) continue;
         results.delete(name);
         run?.prev.delete(name);
         changed = true;
         if (entry.state === 'testing') void stopSpeedTest();
     }
     for (const [name, entry] of run?.prev ?? []) {
-        if (entry.state === 'done' && Object.prototype.hasOwnProperty.call(proxies, name)
-            && (!entry.nodeId || entry.nodeId !== speedNodeId(proxies[name]))) run?.prev.delete(name);
+        if (!(entry.state === 'done' || (entry.state === 'failed' && entry.nodeId))) continue;
+        const seen = evidence(name, entry);
+        if (!seen) continue;
+        const seenId = speedNodeId(seen.record);
+        if (entry.state === 'failed' && !seenId) continue;
+        if (!entry.nodeId || entry.nodeId !== seenId) run?.prev.delete(name);
     }
     if (changed) emit();
 }
@@ -514,6 +543,7 @@ async function downloadEach(me, nodes, url, maxSecs, maxBytes, generation) {
                 if (me.cancelled) return null;
                 if (!node?.type || !isRealOutboundNode(n, node)) return { state: 'skipped' };
                 entry.nodeId = speedNodeId(node);
+                entry.at = performance.now();
                 if (entry.nodeId && me.prev.get(n)?.nodeId !== entry.nodeId) me.prev.delete(n);
                 await selectSpeedTestNode(n, generation, me.id);
                 // Stop pressed while the node was being selected: no new download.
@@ -540,7 +570,7 @@ async function downloadEach(me, nodes, url, maxSecs, maxBytes, generation) {
                     me.wake();
                     return null;
                 }
-                return r.bytes > 0 ? { state: 'done', mbps: toMbps(r.peakBps), bps: r.peakBps, nodeId: entry.nodeId } : { state: 'failed' };
+                return r.bytes > 0 ? { state: 'done', mbps: toMbps(r.peakBps), bps: r.peakBps, nodeId: entry.nodeId } : { state: 'failed', nodeId: entry.nodeId };
             });
         } catch (err) {
             if (run !== me || me.cancelled) return;
@@ -551,7 +581,7 @@ async function downloadEach(me, nodes, url, maxSecs, maxBytes, generation) {
                 return;
             }
             proxyLogger.warn(`[speed-test] ${n} failed`, err);
-            out = { state: 'failed' };
+            out = { state: 'failed', nodeId: entry.nodeId };
         }
         // The run already ended (Stop did not wait for this step): it tidied up.
         if (run !== me || me.cancelled) return;
@@ -562,12 +592,15 @@ async function downloadEach(me, nodes, url, maxSecs, maxBytes, generation) {
         }
         // Verify after the final generation await, with the shared route already
         // released. No further await separates this identity check from publication.
-        if (out?.state === 'done' && out.nodeId) {
+        // A failed result names its server too: it is checked the same way.
+        if ((out?.state === 'done' || out?.state === 'failed') && out.nodeId) {
             const after = await getProxyRecord(n, me.abort.signal).catch(() => null);
             if (run !== me || me.cancelled) return;
             const currentId = speedNodeId(after);
             if (currentId && me.prev.get(n)?.nodeId !== currentId) me.prev.delete(n);
-            if (out.nodeId !== currentId) {
+            // A failure is kept when the identity cannot be read (the core
+            // may be what failed): only another adapter retires it.
+            if (out.nodeId !== currentId && (out.state === 'done' || currentId)) {
                 // An unreadable identity cannot verify this measurement, but
                 // it also does not prove the saved adapter was replaced.
                 results.delete(n);
@@ -583,7 +616,13 @@ async function downloadEach(me, nodes, url, maxSecs, maxBytes, generation) {
             else results.delete(n);
             return;
         }
+        out.at = performance.now();
         results.set(n, out);
+        // A read cached before this result may still name the adapter it
+        // replaced: the next read is fresh, so it does not drop the result.
+        // A provider request begun before it is not joined either.
+        invalidateProxiesCache();
+        expireProviderSnapshot();
         me.activeNode = null;
         me.done++;
         emit(n);

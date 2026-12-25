@@ -9,6 +9,10 @@ import {
     setCoreReachable,
     getProxies,
     getProxiesMerged,
+    freshProxyRecords,
+    cachedProxyRecords,
+    expireProviderSnapshot,
+    providerSnapshot,
     clearProviderCache,
     SPECIAL_PROXY_NAMES,
     switchProxy,
@@ -2019,6 +2023,164 @@ describe('getProxiesMerged', () => {
         // Should return data with the original proxies (no crash).
         expect(result.proxies['GLOBAL']).toBeDefined();
         expect(result.proxies['missing-node']).toBeUndefined();
+    });
+});
+
+describe('freshProxyRecords', () => {
+    beforeEach(() => clearProviderCache());
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('leaves out provider nodes a merge served from the cache', async () => {
+        const raw = () => ({ proxies: { GLOBAL: { name: 'GLOBAL', all: ['p'] } } });
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+            ok: true, json: async () => ({ providers: { p1: { proxies: [{ name: 'p', id: 'A' }] } } }),
+        }));
+        const fetched = await getProxiesMerged(raw());
+        expect(freshProxyRecords(fetched).p).toEqual({ name: 'p', id: 'A' });
+        const cached = await getProxiesMerged(raw());
+        expect(cached.proxies.p).toEqual({ name: 'p', id: 'A' });
+        expect(freshProxyRecords(cached)).not.toHaveProperty('p');
+        expect(freshProxyRecords(cached).GLOBAL).toBeDefined();
+    });
+
+    it('tells when and under which snapshot the cache fetched the provider nodes it served, also after a failed read', async () => {
+        let now = 1000;
+        const time = vi.spyOn(performance, 'now').mockImplementation(() => now);
+        try {
+            const raw = () => ({ proxies: { GLOBAL: { name: 'GLOBAL', all: ['p'] } } });
+            vi.stubGlobal('fetch', vi.fn()
+                .mockResolvedValueOnce({ ok: true, json: async () => ({ providers: { p1: { proxies: [{ name: 'p', id: 'A' }] } } }) })
+                .mockRejectedValue(new Error('down')));
+            const fetchedUnder = providerSnapshot();
+            const fetched = await getProxiesMerged(raw());
+            expect(cachedProxyRecords(fetched)).toBeNull();
+            now = 2000;
+            const cached = await getProxiesMerged(raw());
+            expect(cachedProxyRecords(cached)).toEqual({ records: { p: { name: 'p', id: 'A' } }, fetchedAt: 1000, snapshot: fetchedUnder });
+            // A failed read hands over the same nodes: still the time and snapshot they were read under.
+            expireProviderSnapshot();
+            expect(providerSnapshot()).toBe(fetchedUnder + 1);
+            now = 9000;
+            const fallback = await getProxiesMerged(raw());
+            expect(cachedProxyRecords(fallback)?.fetchedAt).toBe(1000);
+            expect(cachedProxyRecords(fallback)?.snapshot).toBe(fetchedUnder);
+        } finally {
+            time.mockRestore();
+        }
+    });
+});
+
+describe('expireProviderSnapshot', () => {
+    beforeEach(() => clearProviderCache());
+    afterEach(() => vi.unstubAllGlobals());
+    const raw = () => ({ proxies: { GLOBAL: { name: 'GLOBAL', all: ['p'] } } });
+    const reply = (/** @type {number} */ delay) => ({
+        ok: true, json: async () => ({ providers: { p1: { proxies: [{ name: 'p', history: [{ delay }] }] } } }),
+    });
+
+    it('reads provider nodes again instead of serving the history a retest replaced', async () => {
+        const fetchMock = vi.fn().mockResolvedValueOnce(reply(300)).mockResolvedValueOnce(reply(80));
+        vi.stubGlobal('fetch', fetchMock);
+        expect((await getProxiesMerged(raw())).proxies.p.history[0].delay).toBe(300);
+        expireProviderSnapshot();
+        const after = await getProxiesMerged(raw());
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(after.proxies.p.history[0].delay).toBe(80);
+        expect(freshProxyRecords(after)).toHaveProperty('p');
+    });
+
+    it('keeps a request begun before the retest out of the cache', async () => {
+        /** @type {(value: any) => void} */
+        let finishOld = () => {};
+        const fetchMock = vi.fn()
+            .mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }))
+            .mockResolvedValueOnce(reply(80))
+            .mockResolvedValueOnce(reply(90));
+        vi.stubGlobal('fetch', fetchMock);
+        const old = getProxiesMerged(raw());
+        await Promise.resolve();
+        expireProviderSnapshot();
+        const fresh = await getProxiesMerged(raw());
+        finishOld(reply(300));
+        // The caller already waiting gets the newer answer, not the history the retest replaced.
+        expect((await old).proxies.p.history[0].delay).toBe(80);
+        expect(fresh.proxies.p.history[0].delay).toBe(80);
+        // The fresh answer is the cached one: the late old answer did not replace it.
+        const cached = await getProxiesMerged(raw());
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(cached.proxies.p.history[0].delay).toBe(80);
+    });
+
+    it('keeps the last-known-good provider nodes when the read after it fails', async () => {
+        const fetchMock = vi.fn().mockResolvedValueOnce(reply(300)).mockRejectedValueOnce(new Error('down'));
+        vi.stubGlobal('fetch', fetchMock);
+        await getProxiesMerged(raw());
+        expireProviderSnapshot();
+        const first = await getProxiesMerged(raw());
+        // The read whose request failed already gets the cached nodes, marked as cached.
+        expect(first.proxies.p.history[0].delay).toBe(300);
+        expect(freshProxyRecords(first)).not.toHaveProperty('p');
+        // A read in between that needs no provider node does not throw them away.
+        await getProxiesMerged({ proxies: { GLOBAL: { name: 'GLOBAL', all: [] } } });
+        const after = await getProxiesMerged(raw());
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(after.proxies.p.history[0].delay).toBe(300);
+        expect(freshProxyRecords(after)).not.toHaveProperty('p');
+    });
+
+    it('keeps the last-known-good provider nodes across a second failure after the backoff', async () => {
+        let now = 1000;
+        const time = vi.spyOn(performance, 'now').mockImplementation(() => now);
+        try {
+            const fetchMock = vi.fn().mockResolvedValueOnce(reply(300)).mockRejectedValue(new Error('down'));
+            vi.stubGlobal('fetch', fetchMock);
+            await getProxiesMerged(raw());
+            expireProviderSnapshot();
+            expect((await getProxiesMerged(raw())).proxies.p.history[0].delay).toBe(300);
+            // The failure backoff runs out and the provider read fails again.
+            now += 6000;
+            const again = await getProxiesMerged(raw());
+            expect(fetchMock).toHaveBeenCalledTimes(3);
+            expect(again.proxies.p.history[0].delay).toBe(300);
+            expect(freshProxyRecords(again)).not.toHaveProperty('p');
+        } finally {
+            time.mockRestore();
+        }
+    });
+
+    it('still hands over the last-known-good nodes when retests keep outdating the read', async () => {
+        /** @type {Array<(value: any) => void>} */
+        const finish = [];
+        const fetchMock = vi.fn().mockResolvedValueOnce(reply(300))
+            .mockImplementation(() => new Promise((resolve) => { finish.push(resolve); }));
+        vi.stubGlobal('fetch', fetchMock);
+        await getProxiesMerged(raw());
+        expireProviderSnapshot();
+        const read = getProxiesMerged(raw());
+        // Every request it makes is outdated by another retest before it lands.
+        for (let i = 0; i < 3; i++) {
+            await vi.waitFor(() => expect(finish.length).toBe(i + 1));
+            expireProviderSnapshot();
+            finish[i](reply(90));
+        }
+        const merged = await read;
+        expect(merged.proxies.p.history[0].delay).toBe(300);
+        expect(freshProxyRecords(merged)).not.toHaveProperty('p');
+    });
+
+    it('reads again for a waiting caller when nothing newer is cached', async () => {
+        /** @type {(value: any) => void} */
+        let finishOld = () => {};
+        const fetchMock = vi.fn()
+            .mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }))
+            .mockResolvedValueOnce(reply(80));
+        vi.stubGlobal('fetch', fetchMock);
+        const old = getProxiesMerged(raw());
+        await Promise.resolve();
+        expireProviderSnapshot();
+        finishOld(reply(300));
+        expect((await old).proxies.p.history[0].delay).toBe(80);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
     });
 });
 
