@@ -1,5 +1,6 @@
 //! Backend-owned preflight. Neither a selected file nor a successful check
 //! commits an intent, writes a profile or changes a running session.
+pub mod admission;
 pub(crate) mod check;
 pub mod managed;
 use super::{install, providers, state::RunRef};
@@ -236,7 +237,7 @@ impl PreparedChange {
 impl Admission {
     /// Call under lifecycle ownership with a fresh snapshot and observation.
     /// Neither the verification worker nor a stale preview can publish a run.
-    pub fn admit(
+    fn admit_locked(
         self,
         app: &AppHandle,
         current: Option<&managed::Request>,
