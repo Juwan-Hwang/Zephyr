@@ -1,6 +1,8 @@
 //! One writer per installation. Only bounded, typed metadata goes into the
 //! journal. Hold this lease through reconciliation, never while preparing a
 //! candidate. All methods are blocking and belong on the blocking pool.
+mod primary;
+pub(crate) use primary::primary_input;
 mod retry;
 mod snapshot;
 use crate::{
@@ -60,6 +62,7 @@ impl Store {
         let Some(mut store) = Self::existing(home)? else {
             return Ok(None);
         };
+        store.require_retired()?;
         let mut journal = store.reconcile_stop()?;
         let pending = if let zephyr_kernel::recovery::Resume::Discard(change) = journal.resume() {
             Some(change)
@@ -139,6 +142,7 @@ impl Store {
             _directory: directory,
         };
         store.verify()?;
+        primary::initialize(&store.root)?;
         Ok(store)
     }
 

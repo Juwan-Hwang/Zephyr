@@ -328,6 +328,22 @@ impl CheckedConfig {
         )
     }
 
+    /// Bind one primary process to the installation, across all versions.
+    /// Helpers and probes must not occupy this slot.
+    pub fn primary_command(&mut self) -> io::Result<(std::process::Command, RuntimeLease)> {
+        let home = self
+            .probed
+            .build
+            .dir
+            .ancestors()
+            .nth(3)
+            .ok_or_else(invalid)?;
+        let input = crate::recovery::primary_input(home)?;
+        let (mut command, writer) = self.run_command()?;
+        command.stdin(input);
+        Ok((command, writer))
+    }
+
     /// Construct only the adapter's exact invocation. The supervisor must
     /// keep this receipt alive for the child lifetime, including readiness
     /// and shutdown. A pending signal has no launch authority.

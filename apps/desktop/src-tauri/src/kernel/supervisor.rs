@@ -444,7 +444,11 @@ impl Supervisor {
         mut checked: CheckedConfig,
         owner: ProcessOwner,
     ) -> std::io::Result<ManagedChild> {
-        let (command, writer) = checked.run_command()?;
+        let (command, writer) = if owner.role == ProcessRole::Primary {
+            checked.primary_command()?
+        } else {
+            checked.run_command()?
+        };
         let registration = Registration {
             owner,
             kind: checked.identity().kind,

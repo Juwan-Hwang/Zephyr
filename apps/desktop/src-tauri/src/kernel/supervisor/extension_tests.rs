@@ -557,6 +557,7 @@ async fn official_native_recovery() -> TestResult {
     let candidate = super::recovery::NativeCandidate::prepare(&second, other, &key, next, binding)?;
     drop((old, second, listener));
     let first = supervisor.start_checked(checked, owner)?;
+    assert!(store.require_retired().is_err());
     assert!(!first.primary_peer(owner.run).current());
     assert!(first
         .confirm_native(ProcessOwner::primary(2), deadline())
@@ -791,7 +792,9 @@ async fn official_native_recovery() -> TestResult {
     let mut stopping = Store::acquire(root.path())?;
     assert_eq!(stopping.read()?.resume(), Resume::Normal);
     assert!(late.execute(&mut stopping, &restarted_slot).is_err());
+    assert!(stopping.require_retired().is_err());
     stop.execute(&mut stopping, &restarted_slot)?;
+    stopping.require_retired()?;
     let stopped = stopping.read()?;
     assert_eq!(stopped.resume(), Resume::Stopped);
     assert_eq!(stopping.read()?, stopped);
