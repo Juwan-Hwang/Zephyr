@@ -3,7 +3,11 @@
 use super::{install, state::RunRef};
 use crate::core_manager::{CoreData, CoreState};
 use serde::Serialize;
-use std::{path::PathBuf, sync::Mutex, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use tauri::{AppHandle, Manager as _};
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
 use uuid::Uuid;
@@ -111,7 +115,7 @@ struct PreparedChange {
 
 #[derive(Default)]
 pub(crate) struct Previews {
-    plans: Plans<PreparedChange, NativeDraft>,
+    plans: Arc<Plans<PreparedChange, NativeDraft>>,
     picker: Mutex<()>,
 }
 
@@ -145,19 +149,20 @@ impl PreparedChange {
     }
 }
 
-fn expire(app: &AppHandle, id: u128, deadline: Instant) {
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep_until(deadline.into()).await;
-        // Dropping a candidate deletes private files and releases its lease.
-        let _result = tokio::task::spawn_blocking(move || {
-            handle
-                .state::<Previews>()
-                .plans
-                .expire(NATIVE, id, Instant::now())
-        })
-        .await;
-    });
+impl Previews {
+    fn expire(&self, target: KernelKind, id: u128, deadline: Instant) {
+        let weak = Arc::downgrade(&self.plans);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep_until(deadline.into()).await;
+            // Expiry may delete files. A sleeping timer must not keep the
+            // entire app, an installation lease or the candidate table alive.
+            let _result = tokio::task::spawn_blocking(move || {
+                weak.upgrade()
+                    .map(|plans| plans.expire(target, id, Instant::now()))
+            })
+            .await;
+        });
+    }
 }
 
 fn pick(app: &AppHandle) -> Result<(NativeAttachment, NativeEffects), Issue> {
@@ -208,11 +213,14 @@ Local rule sets {}
 The original configuration can access the network. No elevation, managed TUN or automatic system proxy changes. Checking does not activate it.", NATIVE.id(), effects.listeners.len(), effects.local_rule_sets)
 }
 
-fn preview(app: &AppHandle) -> Result<Preview, Issue> {
-    let store = app.state::<Previews>();
-    let picker = store.picker.try_lock().map_err(|_error| Issue::Busy)?;
-    let base = Base::read(app)?;
+fn choose(
+    app: &AppHandle,
+    active: &dyn Fn() -> bool,
+) -> Result<(NativeAttachment, NativeEffects), Issue> {
     let (source, effects) = pick(app)?;
+    if !active() {
+        return Err(Issue::Cancelled);
+    }
     // A WebView command alone cannot authorize checking an arbitrary file.
     let consent = app
         .dialog()
@@ -223,14 +231,29 @@ fn preview(app: &AppHandle) -> Result<Preview, Issue> {
     if !consent {
         return Err(Issue::Cancelled);
     }
-    base.require(Base::read(app)?)?;
+    Ok((source, effects))
+}
+
+fn preview(app: &AppHandle) -> Result<Preview, Issue> {
+    let store = app.state::<Previews>();
+    let picker = store.picker.try_lock().map_err(|_error| Issue::Busy)?;
+    let base = Base::read(app)?;
+    // Reserve before either blocking dialog. A late answer must not replace
+    // an operation that started while the picker or consent prompt was open.
     let id = Uuid::new_v4();
     let operation = store.plans.begin(NATIVE, id.as_u128())?;
+    let selected = choose(app, &|| store.plans.active(&operation)).and_then(|(source, effects)| {
+        base.require(Base::read(app)?)?;
+        let deadline = store
+            .plans
+            .preview(operation, NativeDraft { source, base })?;
+        Ok((effects, deadline))
+    });
     drop(picker);
-    let deadline = store
-        .plans
-        .preview(operation, NativeDraft { source, base })?;
-    expire(app, id.as_u128(), deadline);
+    let (effects, deadline) = selected.inspect_err(|_error| {
+        let _removed = store.plans.cancel(NATIVE, id.as_u128());
+    })?;
+    store.expire(NATIVE, id.as_u128(), deadline);
     Ok(Preview {
         operation_id: id.to_string(),
         effects,
@@ -259,7 +282,7 @@ fn check(app: &AppHandle, id: u128) -> Result<Ready, Issue> {
         let change = PreparedChange { draft, checked };
         let summary = change.summary(plan_id, Base::read(app)?)?;
         let deadline = store.plans.publish(operation, change)?;
-        expire(app, plan_id.as_u128(), deadline);
+        store.expire(NATIVE, plan_id.as_u128(), deadline);
         Ok(summary)
     };
     let result = prepare();
