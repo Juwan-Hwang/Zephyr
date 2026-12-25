@@ -72,7 +72,7 @@ use windows_sys::Win32::{
     },
 };
 
-/// Each successful conversion or GetSecurityInfo returns a LocalFree allocation.
+/// Each successful conversion or `GetSecurityInfo` returns a `LocalFree` allocation.
 struct Local(*mut c_void);
 
 impl Drop for Local {
@@ -175,7 +175,7 @@ impl Descriptor {
         Ok(Self(Local(out)))
     }
 
-    fn raw(&self) -> *mut c_void {
+    const fn raw(&self) -> *mut c_void {
         (self.0).0
     }
 
@@ -261,7 +261,7 @@ pub(super) fn verify_file(file: &File) -> io::Result<()> {
     Descriptor::private(false)?.verify(file, false)
 }
 
-/// The outer TempDir supplies uniqueness and cleanup only. Create the actual
+/// The outer `TempDir` supplies uniqueness and cleanup only. Create the actual
 /// working directory with its private descriptor already installed. Retain a
 /// handle without delete sharing until the entire candidate is released.
 pub(super) struct PrivateDirectory {

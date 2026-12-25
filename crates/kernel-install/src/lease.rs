@@ -80,7 +80,9 @@ pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     #[cfg(not(unix))]
-    let _ = path;
+    if !is_directory(path)? {
+        return Err(invalid());
+    }
     Ok(())
 }
 
