@@ -209,6 +209,15 @@ export function closeNodeDetails(refocus = false, owner = undefined) {
 }
 
 /**
+ * Whether the card is open for an IP line inside `owner` (the user is
+ * reading or using it, so what it belongs to should not be redrawn).
+ * @param {Element | null | undefined} owner
+ */
+export function nodeDetailsOpenIn(owner) {
+    return !!open && !!owner && (owner.contains(open.anchor) || (!!open.home && owner.contains(open.home)));
+}
+
+/**
  * Fill the card's body for `info` (null: nothing to show right now).
  * @param {HTMLElement} body
  * @param {HTMLElement} foot
@@ -416,12 +425,20 @@ export async function openNodeDetails(anchor, leaf, knownInfo = null) {
         if (open?.el !== el || !(event.target instanceof Node) || el.contains(event.target)) return;
         if (event.target.contains(open.anchor)) closeNodeDetails(el.contains(document.activeElement));
     };
+    // The exit's local time ticks on while the card stays open.
+    const clockTimer = setInterval(() => {
+        const v = body.querySelector('[data-row="timezone"] .nd-value');
+        if (!v || !shownInfo?.timezone) return;
+        const text = detailTimezone(shownInfo.timezone, currentLang, Date.now());
+        if (v.textContent !== text) v.textContent = text;
+    }, 15_000);
     const page = anchor.closest('[data-page]');
     const pageObserver = page ? new MutationObserver(() => {
         if (page.classList.contains('hidden') && open?.el === el) closeNodeDetails();
     }) : null;
     if (page && pageObserver) pageObserver.observe(page, { attributes: true, attributeFilter: ['class'] });
     const teardown = () => {
+        clearInterval(clockTimer);
         pageObserver?.disconnect();
         document.removeEventListener('click', onDoc, true);
         document.removeEventListener('keydown', onKey, true);
