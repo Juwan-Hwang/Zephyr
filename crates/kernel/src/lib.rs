@@ -14,6 +14,7 @@
 pub mod adapter;
 pub mod canonical;
 pub mod caps;
+pub mod compat;
 pub mod control;
 pub mod descriptor;
 pub mod dist;

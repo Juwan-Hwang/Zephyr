@@ -114,6 +114,14 @@ impl UpdateClients {
     /// The direct response is returned untouched when there is no managed-core
     /// client, so callers still see the real status and can report it.
     async fn get(&self, url: &str) -> Result<reqwest::Response, String> {
+        self.get_response(url, false).await
+    }
+
+    async fn get_response(
+        &self,
+        url: &str,
+        accept_redirect: bool,
+    ) -> Result<reqwest::Response, String> {
         let direct = self.direct.get(url).send().await;
         let Some(core_client) = &self.via_core else {
             return direct.map_err(|e| error_chain(&e));
@@ -137,7 +145,7 @@ impl UpdateClients {
             )
         })?;
         let status = response.status();
-        if status.is_success() {
+        if status.is_success() || (accept_redirect && status.is_redirection()) {
             return Ok(response);
         }
         // Both routes failed: keep the direct route's cause next to the core's
@@ -455,6 +463,36 @@ async fn managed_proxy_endpoint(app: &tauri::AppHandle) -> Option<ProxyEndpoint>
     core_manager::core::fetch_util::read_active_runtime_config(Some(app), deadline)
         .await
         .and_then(|(endpoint, _ranges)| endpoint)
+}
+
+/// Inspect only the first Location header. No asset, API quota, HTML page,
+/// mirror or redirect target is needed just to show the latest stable tag.
+pub(crate) async fn discover_kernel_release(
+    app: &tauri::AppHandle,
+    kind: zephyr_kernel::KernelKind,
+) -> Option<zephyr_kernel::compat::ReleaseHint> {
+    let url = zephyr_kernel::compat::discovery_url(kind).ok()?;
+    let clients = build_update_clients(Some(app), || {
+        reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(format!("Zephyr/{}", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .no_proxy()
+    })
+    .await
+    .ok()?;
+    let response = clients.get_response(&url, true).await.ok()?;
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let mut locations = response.headers().get_all(reqwest::header::LOCATION).iter();
+    let location = locations.next()?.to_str().ok()?;
+    if locations.next().is_some() {
+        return None;
+    }
+    zephyr_kernel::compat::discover(kind, location).ok()
 }
 
 /// Stream into the installer's private workspace. Transport details never

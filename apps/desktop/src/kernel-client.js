@@ -18,6 +18,11 @@ export function listKernels() {
 }
 
 /** @param {string} kind */
+export function checkKernelUpdate(kind) {
+    return invoke(COMMANDS.CHECK_KERNEL_UPDATE, { kind });
+}
+
+/** @param {string} kind */
 export function installKernel(kind) {
     return invoke(COMMANDS.INSTALL_KERNEL, { kind });
 }

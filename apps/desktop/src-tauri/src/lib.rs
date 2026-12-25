@@ -3583,6 +3583,7 @@ pub fn run() {
             set_ui_scale,
             kernel::commands::get_kernel_info,
             kernel::install::list_kernels,
+            kernel::install::check_kernel_update,
             kernel::install::install_kernel,
             kernel::install::cancel_kernel_install,
             kernel::install::uninstall_kernel,

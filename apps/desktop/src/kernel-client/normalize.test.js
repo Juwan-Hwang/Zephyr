@@ -26,6 +26,17 @@ describe('direct Clash controller', () => {
         expect(() => normalize({}, 'unknown')).toThrow();
     });
 
+    it('only requests discovery explicitly and cannot supply a release URL', async () => {
+        const invoke = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce({ tag: 'v1.15.0' });
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const bridge = await import('../kernel-client.js');
+        await bridge.listKernels();
+        expect(invoke).toHaveBeenCalledTimes(1);
+        expect(await bridge.checkKernelUpdate('sing-box')).toEqual({ tag: 'v1.15.0' });
+        expect(invoke).toHaveBeenLastCalledWith('check_kernel_update', { kind: 'sing-box' });
+    });
+
     it('identifies installations by family and cancels only the issued ticket', async () => {
         const invoke = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce('ticket').mockResolvedValueOnce(true);
         vi.stubGlobal('__TAURI_INTERNALS__', { invoke });

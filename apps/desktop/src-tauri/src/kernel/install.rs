@@ -10,8 +10,12 @@ use std::{
 use tauri::{AppHandle, Manager as _};
 use tokio::sync::Notify;
 use zephyr_kernel::{
-    dist::InstallPlan, extension::pinned_plan, manifest::Manifest, singbox::BuildFeatures,
-    KernelKind,
+    compat::{renderer_supports, Compatibility, ReleaseHint},
+    dist::InstallPlan,
+    extension::pinned_plan,
+    manifest::Manifest,
+    singbox::BuildFeatures,
+    KernelKind, KernelVersion,
 };
 use zephyr_kernel_install::{
     transfer::{Progress, Transfers, Worker},
@@ -24,6 +28,8 @@ struct State {
     removing: BTreeSet<KernelKind>,
     interrupt: BTreeMap<KernelKind, Arc<Notify>>,
     present: BTreeMap<KernelKind, bool>,
+    latest: BTreeMap<KernelKind, ReleaseHint>,
+    discovery: BTreeMap<KernelKind, uuid::Uuid>,
 }
 
 #[derive(Clone, Default)]
@@ -78,6 +84,8 @@ pub(crate) struct Listing {
     kind: KernelKind,
     bundled: bool,
     pinned_version: String,
+    compatibility: Compatibility,
+    latest: Option<ReleaseHint>,
     download_bytes: Option<u64>,
     installed: Option<bool>,
     progress: &'static str,
@@ -93,6 +101,8 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
     let mut result = Vec::new();
     for (&kind, entry) in &manifest.kernels {
         let plan = pinned_plan(kind).ok();
+        let version = KernelVersion::parse_token(&entry.version)
+            .map_err(|_error| "KERNEL_INVALID_MANIFEST")?;
         // First access after restart rechecks the files off the UI thread.
         // Never spawn, download or examine any profile just to populate a list.
         let needs_lookup = plan.is_some()
@@ -129,11 +139,14 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             Some(Progress::Cancelled) => ("cancelled", None, None),
         };
         let installed = state.present.get(&kind).copied();
+        let latest = state.latest.get(&kind).cloned();
         drop(state);
         result.push(Listing {
             kind,
             bundled: entry.bundled,
             pinned_version: entry.version.clone(),
+            compatibility: renderer_supports(kind, &version),
+            latest,
             download_bytes: plan.map(|asset| asset.size),
             installed,
             progress,
@@ -144,10 +157,40 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
     Ok(result)
 }
 
+/// Listing is local. Only this explicit operation queries release metadata.
+#[tauri::command]
+pub(crate) async fn check_kernel_update(
+    app: AppHandle,
+    kind: KernelKind,
+) -> Result<ReleaseHint, &'static str> {
+    developer_access()?;
+    let store = app.state::<Installations>();
+    let request = uuid::Uuid::new_v4();
+    store
+        .0
+        .lock()
+        .map_err(|_poison| "KERNEL_STORE_BUSY")?
+        .discovery
+        .insert(kind, request);
+    let hint = updater::discover_kernel_release(&app, kind).await;
+    let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+    if state.discovery.get(&kind) != Some(&request) {
+        return Err("KERNEL_CHECK_SUPERSEDED");
+    }
+    state.discovery.remove(&kind);
+    let latest = hint.ok_or("KERNEL_RELEASE_UNAVAILABLE")?;
+    state.latest.insert(kind, latest.clone());
+drop(state);
+    Ok(latest)
+}
+
 #[tauri::command]
 pub(crate) fn install_kernel(app: AppHandle, kind: KernelKind) -> Result<String, &'static str> {
     developer_access()?;
     let plan = pinned_plan(kind).map_err(|_error| "KERNEL_NO_EXTENSION")?;
+    if renderer_supports(kind, &plan.version) != Compatibility::Supported {
+        return Err("KERNEL_RENDERER_UNSUPPORTED");
+    }
     let directory = root(&app)?;
     let ticket = uuid::Uuid::new_v4();
     let store = app.state::<Installations>().inner().clone();
