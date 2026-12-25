@@ -37,6 +37,11 @@ pub struct NativeConfig<'a> {
 }
 
 impl<'a> NativeConfig<'a> {
+    #[must_use]
+    pub const fn kind(&self) -> crate::KernelKind {
+        crate::KernelKind::SingBox
+    }
+
     /// This operation does not open a file, contact a host or spawn a process.
     pub fn inspect(bytes: &'a [u8]) -> Result<Self, NativeIssue> {
         let mut view = document::parse(bytes).ok_or(NativeIssue::InvalidDocument)?;
@@ -205,19 +210,19 @@ mod tests {
             "experimental":{"clash_api":{"external_controller":"127.0.0.1:9999","secret":"sensitive"}},
             "route":{"rule_set":[{"type":"local","path":"private.srs","tag":"secret-tag"}]},
         }"#;
-        let inspected = NativeConfig::inspect(original).map_err(|_| "inspection")?;
+        let inspected = NativeConfig::inspect(original).map_err(|_error| "inspection")?;
         assert!(std::ptr::eq(inspected.bytes(), original.as_slice()));
         let effects = inspected.effects();
         assert_eq!(effects.listeners.len(), 1);
         assert!(effects.private_controller && effects.network_access);
         assert!(inspected.dependencies().contains("private.srs"));
-        let summary = serde_json::to_string(effects).map_err(|_| "summary")?;
+        let summary = serde_json::to_string(effects).map_err(|_error| "summary")?;
         for hidden in ["9999", "sensitive", "private.srs", "secret-tag"] {
             assert!(!summary.contains(hidden));
         }
         let ws = br#"{"outbounds":[{"transport":{"type":"ws","path":"/channel","headers":{"Host":"test.invalid"}}}]}"#;
         assert!(NativeConfig::inspect(ws).is_ok());
-        let empty = NativeConfig::inspect(b"{}").map_err(|_| "no controller")?;
+        let empty = NativeConfig::inspect(b"{}").map_err(|_error| "no controller")?;
         assert!(!empty.effects().private_controller);
         assert!(empty.effects().listeners.is_empty());
         Ok(())

@@ -1,0 +1,319 @@
+//! One isolated, byte-bound self-check. Keep the checked directory and build
+//! lease alive together so launch can use the same working directory.
+use super::{check_active, permissions, run, ProbedBuild, PROBE_TIMEOUT};
+use crate::{invalid, private_workspace};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, Read as _, Write as _},
+    path::{Path, PathBuf},
+};
+use tempfile::TempDir;
+use zephyr_kernel::{BuildIdentity, NativeConfig};
+
+const MAX_DEPENDENCIES: usize = 256;
+const MAX_TOTAL: u64 = 128 * 1024 * 1024;
+
+struct BoundFile {
+    len: u64,
+    digest: [u8; 32],
+}
+
+impl BoundFile {
+    fn create(path: &Path, bytes: &[u8]) -> io::Result<Self> {
+        let mut options = File::options();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(Self {
+            len: bytes.len() as u64,
+            digest: Sha256::digest(bytes).into(),
+        })
+    }
+
+    fn verify(&self, path: &Path) -> io::Result<()> {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || meta.len() != self.len {
+            return Err(invalid());
+        }
+        let file = File::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let actual = file.metadata()?;
+            if actual.ino() != meta.ino()
+                || actual.dev() != meta.dev()
+                || actual.nlink() != 1
+                || actual.mode() & 0o7777 != 0o600
+            {
+                return Err(invalid());
+            }
+        }
+        let mut hash = Sha256::new();
+        let mut reader = file.take(self.len + 1);
+        let mut buffer = [0; 8192];
+        loop {
+            let n = reader.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(buffer.get(..n).ok_or_else(invalid)?);
+        }
+        if reader.limit() != 1 || <[u8; 32]>::from(hash.finalize()) != self.digest {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+struct Candidate {
+    directory: TempDir,
+    config: BoundFile,
+    filename: &'static str,
+    dependencies: BTreeMap<String, BoundFile>,
+}
+
+impl Candidate {
+    fn native(
+        parent: &Path,
+        config: &NativeConfig<'_>,
+        approved: &BTreeMap<String, &[u8]>,
+    ) -> io::Result<Self> {
+        if approved.len() > MAX_DEPENDENCIES || !config.dependencies().iter().eq(approved.keys()) {
+            return Err(invalid());
+        }
+        let spec = config.kind().extension_probe().ok_or_else(invalid)?;
+        let directory = private_workspace(parent, ".candidate-")?;
+        let mut remaining = MAX_TOTAL;
+        let mut dependencies = BTreeMap::new();
+        for (name, bytes) in approved {
+            if bytes.is_empty() {
+                return Err(invalid());
+            }
+            remaining = remaining
+                .checked_sub(bytes.len() as u64)
+                .ok_or_else(invalid)?;
+            dependencies.insert(
+                name.clone(),
+                BoundFile::create(&directory.path().join(name), bytes)?,
+            );
+        }
+        let file = BoundFile::create(&directory.path().join(spec.filename), config.bytes())?;
+        Ok(Self {
+            directory,
+            config: file,
+            filename: spec.filename,
+            dependencies,
+        })
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        let dir = self.directory.path();
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() || fs::read_dir(dir)?.count() != self.dependencies.len() + 1 {
+            return Err(invalid());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if meta.mode() & 0o7777 != 0o700 {
+                return Err(invalid());
+            }
+        }
+        self.config.verify(&dir.join(self.filename))?;
+        for (name, file) in &self.dependencies {
+            file.verify(&dir.join(name))?;
+        }
+        Ok(())
+    }
+}
+
+/// Not serializable or clonable. A signal-only plan cannot create this value.
+pub struct CheckedConfig {
+    probed: ProbedBuild,
+    candidate: Candidate,
+}
+
+impl CheckedConfig {
+    #[must_use]
+    pub const fn identity(&self) -> &BuildIdentity {
+        self.probed.build.identity()
+    }
+
+    #[must_use]
+    pub fn working_directory(&self) -> &Path {
+        self.candidate.directory.path()
+    }
+
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        self.working_directory().join(self.candidate.filename)
+    }
+
+    #[must_use]
+    pub fn rendered_sha256(&self) -> String {
+        hex::encode(self.candidate.config.digest)
+    }
+
+    /// Bind ordered relative filenames and contents with explicit boundaries.
+    #[must_use]
+    pub fn dependencies_sha256(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(b"zephyr/native/dependencies/v1");
+        for (name, file) in &self.candidate.dependencies {
+            hash.update((name.len() as u64).to_be_bytes());
+            hash.update(name.as_bytes());
+            hash.update(file.digest);
+        }
+        hex::encode(hash.finalize())
+    }
+
+    /// Recheck before admission. Neither prior self-check nor a display label
+    /// permits changed files, a changed build or a new Linux grant.
+    pub fn verify(&self) -> io::Result<()> {
+        self.probed.verify_native_build()?;
+        self.candidate.verify()
+    }
+}
+
+impl ProbedBuild {
+    fn verify_native_build(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if rustix::process::geteuid().is_root() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let current = permissions(&self.build.dir, &self.build.plan)?;
+        if self.build.identity() != &self.evidence.features.identity
+            || current != self.evidence.permissions
+        {
+            return Err(invalid());
+        }
+        #[cfg(target_os = "linux")]
+        if current.capabilities == crate::linux::FileCapabilities::Tun {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    /// The caller must obtain explicit local approval for the inspected bytes
+    /// and for each attachment. No path lookup outside the candidate directory.
+    pub fn check_native(
+        self,
+        config: &NativeConfig<'_>,
+        approved: &BTreeMap<String, &[u8]>,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<CheckedConfig> {
+        check_active(active)?;
+        if config.kind() != self.build.identity().kind {
+            return Err(invalid());
+        }
+        let spec = config.kind().extension_probe().ok_or_else(invalid)?;
+        let root = self
+            .build
+            .dir
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(invalid)?;
+        let candidate = Candidate::native(root, config, approved)?;
+        check_active(active)?;
+        self.verify_native_build()?;
+        candidate.verify()?;
+        run(
+            &self.build.executable().canonicalize()?,
+            candidate.directory.path(),
+            spec.check_args,
+            PROBE_TIMEOUT,
+            active,
+        )?;
+        check_active(active)?;
+        let checked = CheckedConfig {
+            probed: self,
+            candidate,
+        };
+        checked.verify()?;
+        check_active(active)?;
+        Ok(checked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+    use zephyr_kernel::{extension::pinned_plan, KernelKind};
+
+    #[test]
+    fn candidate_binds_the_exact_dependency_set_and_cleans_up() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let original = br#"{ // preserve this
+            "route":{"rule_set":[{"type":"local","tag":"a","path":"local.srs"}]},
+        }"#;
+        let config = NativeConfig::inspect(original).map_err(|_error| "valid input")?;
+        let mut approved = BTreeMap::new();
+        assert!(Candidate::native(root.path(), &config, &approved).is_err());
+        approved.insert("local.srs".to_owned(), b"fixture".as_slice());
+        let candidate = Candidate::native(root.path(), &config, &approved)?;
+        let dir = candidate.directory.path().to_owned();
+        candidate.verify()?;
+        assert_eq!(fs::read(dir.join(candidate.filename))?, original);
+        fs::write(dir.join("local.srs"), b"changed")?;
+        assert!(candidate.verify().is_err());
+        fs::write(dir.join("local.srs"), b"fixture")?;
+        candidate.verify()?;
+        fs::write(dir.join("unexpected"), b"extra")?;
+        assert!(candidate.verify().is_err());
+        drop(candidate);
+        assert!(!dir.exists());
+        approved.insert("../other.srs".to_owned(), b"unexpected");
+        assert!(Candidate::native(root.path(), &config, &approved).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official host archive"]
+    fn official_native_attachment_keeps_bytes_and_lease() -> Result<(), Box<dyn Error>> {
+        let home = tempfile::tempdir()?;
+        let kind = KernelKind::SingBox;
+        let plan = pinned_plan(kind)?;
+        let name = plan
+            .url
+            .path()
+            .rsplit('/')
+            .next()
+            .ok_or("missing filename")?;
+        let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+        let archive = fs::read(Path::new(&releases).join(name))?;
+        let probed = crate::StagedBuild::pinned(home.path(), kind, &archive)?.install()?;
+        let original = br#"{ // keep this local attachment intact
+            "inbounds": [{"type":"mixed", "listen":"127.0.0.1", "listen_port":22201}],
+            "outbounds": [{"type":"direct"}],
+        }"#;
+        let config = NativeConfig::inspect(original).map_err(|_error| "valid input")?;
+        let checked = probed.check_native(&config, &BTreeMap::new(), &|| true)?;
+        let path = checked.path();
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(
+            checked.rendered_sha256(),
+            hex::encode(Sha256::digest(original))
+        );
+        assert_eq!(
+            crate::uninstall(home.path(), kind)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        fs::write(&path, b"{}")?;
+        assert!(checked.verify().is_err());
+        drop(checked);
+        assert!(!path.exists());
+        crate::uninstall(home.path(), kind)?.cleanup()?;
+        Ok(())
+    }
+}

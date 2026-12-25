@@ -8,7 +8,7 @@ pub use lease::{uninstall, RetiredBuild};
 mod linux;
 mod probe;
 pub mod transfer;
-pub use probe::{version_output, ProbeEvidence, ProbedBuild};
+pub use probe::{version_output, CheckedConfig, ProbeEvidence, ProbedBuild};
 
 use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};

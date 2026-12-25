@@ -10,8 +10,8 @@ use crate::{BuildIdentity, KernelKind, KernelVersion, Platform};
 
 pub(crate) const PROBE: ProbeSpec = ProbeSpec {
     version_args: &["version"],
-    check_args: &["check", "-c", "minimal.json"],
-    filename: "minimal.json",
+    check_args: &["check", "-c", "config.json"],
+    filename: "config.json",
     minimal: b"{}",
     parse: parse_features,
 };
