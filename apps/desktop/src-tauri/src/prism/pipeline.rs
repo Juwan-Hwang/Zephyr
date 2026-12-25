@@ -769,7 +769,7 @@ pub(super) fn attach_rebuild_source(route: &mut crate::speed_test::DiagnosticRou
     if let Some(text) = &mut route.confirmed_config {
         update_candidate(|candidate| {
             if candidate.content.as_deref() == Some(text.base()) {
-                text.profile = candidate.source.clone();
+                text.profile.clone_from(&candidate.source);
             }
         });
     }
