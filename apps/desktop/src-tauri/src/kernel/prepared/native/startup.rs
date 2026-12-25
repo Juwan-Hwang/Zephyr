@@ -142,18 +142,15 @@ fn reconcile(
         .map_err(|_io| Failure::Frozen)?
         .ok_or(Failure::Stale)?;
     let active = || !stopping();
-    #[cfg(target_os = "linux")]
+    let fallback = request.cold_fallback();
     let plan = request.prepare_cold(
         lease,
         &home,
         &key,
+        #[cfg(target_os = "linux")]
         |binding| super::super::cold::access(app, binding, &active),
         &active,
     )?;
-    #[cfg(not(target_os = "linux"))]
-    let plan = crate::kernel::supervisor::retry::Restart::Native(Box::new(
-        request.prepare(lease, &home, &key, &active)?,
-    ));
     let lifecycle = tokio::runtime::Handle::current()
         .block_on(Lifecycle::acquire(app))
         .map_err(|_lock| Failure::Frozen)?;
@@ -168,7 +165,7 @@ fn reconcile(
         stop_epoch,
         revision: 0,
     }
-    .launch(plan, &mut writer, None, None)?;
+    .launch(plan, &mut writer, None, fallback)?;
     // Admission owns the lifecycle through publication, including the
     // blocking readiness proof. Release the writer before the start guard.
     drop(writer);

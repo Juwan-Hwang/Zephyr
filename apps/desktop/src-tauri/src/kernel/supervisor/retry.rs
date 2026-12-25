@@ -11,7 +11,7 @@ use super::{
 #[cfg(target_os = "linux")]
 use crate::core_manager::core::session::ManagedAccess;
 use crate::core_manager::core::session::{
-    ForegroundRun, RecoveryAccess, RecoverySource, RecoverySources, SessionOwner,
+    ForegroundRun, RecoveryAccess, RecoveryFallback, RecoverySource, RecoverySources, SessionOwner,
 };
 #[cfg(target_os = "linux")]
 use crate::kernel::providers::recovery::{Binding, Delivery, Saved};
@@ -21,7 +21,7 @@ use zephyr_kernel::{
     ExitClass, KernelKind, NativeTransport,
 };
 use zephyr_kernel_install::{
-    recovery::{Retry, RetryRole, Store},
+    recovery::{ExtensionImage, Retry, RetryRole, Store},
     AdmissionFiles, CheckedConfig, NativeImage, VerifiedBuild,
 };
 
@@ -205,20 +205,48 @@ impl RetryRequest {
         }
     }
 
+    /// Preserve a single authenticated lookup opportunity across restarts.
+    /// A restored run is already using its predecessor and cannot re-arm it.
+    pub(crate) fn cold_fallback(&self) -> Option<RecoveryFallback> {
+        let transition = self.expected.active()?;
+        if transition.stage != Stage::Stable || !matches!(self.purpose, Purpose::Restart(_)) {
+            return None;
+        }
+        transition.fallback.map(RecoveryFallback::Archived)
+    }
+
     pub(crate) fn prepare_current(
         self,
         store: Store,
         root: &Path,
         key: &[u8; 32],
         sources: &RecoverySources,
+        #[cfg(target_os = "linux")] authorize: impl FnOnce(&Binding) -> std::io::Result<ManagedAccess>,
         active: &dyn Fn() -> bool,
     ) -> Result<Restart, Failure> {
         if sources.current.snapshot != self.previous {
             return Err(Failure::Stale);
         }
-        let source = sources
-            .get(self.image().unwrap_or(self.previous))
-            .map_err(|_missing| Failure::Frozen)?;
+        let wanted = self.image().unwrap_or(self.previous);
+        if let (Purpose::Restore { crash_loop: true }, Some(RecoveryFallback::Archived(old))) =
+            (&self.purpose, &sources.fallback)
+        {
+            if self.image() != Some(*old) {
+                return Err(Failure::Frozen);
+            }
+            return self.prepare_cold(
+                store,
+                root,
+                key,
+                #[cfg(target_os = "linux")]
+                authorize,
+                active,
+            );
+        }
+        let source = sources.get(wanted).map_err(|_missing| Failure::Frozen)?;
+        if wanted != self.previous && !same_intent(&sources.current.access, &source.access) {
+            return Err(Failure::Frozen);
+        }
         match &source.access {
             RecoveryAccess::Native(expected) => {
                 let plan = self.prepare(store, root, key, active)?;
@@ -299,16 +327,14 @@ impl RetryRequest {
     /// A resumed app has neither the previous foreground slot nor a trusted
     /// installation receipt. Decode the authenticated image once, then let
     /// the host establish fresh authority before any managed probe runs.
-    #[cfg(target_os = "linux")]
     pub(crate) fn prepare_cold(
         self,
         store: Store,
         root: &Path,
         key: &[u8; 32],
-        authorize: impl FnOnce(&Binding) -> std::io::Result<ManagedAccess>,
+        #[cfg(target_os = "linux")] authorize: impl FnOnce(&Binding) -> std::io::Result<ManagedAccess>,
         active: &dyn Fn() -> bool,
     ) -> Result<Restart, Failure> {
-        use zephyr_kernel_install::recovery::ExtensionImage;
         let revision = self.require(&store, active)?;
         let Some(source) = self.image() else {
             return Ok(Restart::Native(Box::new(PreparedRetry {
@@ -320,11 +346,27 @@ impl RetryRequest {
         let snapshot = store
             .hold_snapshot(source.id)
             .map_err(|_io| Failure::Frozen)?;
+        // When the previous build already passed observation, its old
+        // fallback must still serve the same profile, source and protection
+        // choices. Interrupted handoffs deliberately restore a different intent.
+        let previous = if matches!(self.purpose, Purpose::Restore { crash_loop: true }) {
+            Some(ArchivedIntent::read(&store, key, self.previous)?)
+        } else {
+            None
+        };
         let image =
             ExtensionImage::open(&store, key, source.id).map_err(|_image| Failure::Frozen)?;
         drop(store);
         match image {
             ExtensionImage::Native(native) => {
+                if let Some(intent) = previous {
+                    let binding: NativeBinding = serde_json::from_slice(native.context())
+                        .map_err(|_json| Failure::Frozen)?;
+                    if !matches!(&intent, ArchivedIntent::Native(prior) if native_matches(prior, &binding))
+                    {
+                        return Err(Failure::Frozen);
+                    }
+                }
                 let material = native_material(native, root, snapshot, active)?;
                 Ok(Restart::Native(Box::new(PreparedRetry {
                     request: self,
@@ -332,8 +374,17 @@ impl RetryRequest {
                     material: Some(Box::new(material)),
                 })))
             }
+            #[cfg(not(target_os = "linux"))]
+            ExtensionImage::Managed(_) => Err(Failure::Frozen),
+            #[cfg(target_os = "linux")]
             ExtensionImage::Managed(managed) => {
                 let saved = Saved::from_image(managed).map_err(|_image| Failure::Frozen)?;
+                if let Some(intent) = previous {
+                    if !matches!(&intent, ArchivedIntent::Managed(prior) if managed_matches(prior, saved.binding()))
+                    {
+                        return Err(Failure::Frozen);
+                    }
+                }
                 let access = authorize(saved.binding()).map_err(|_permission| Failure::Frozen)?;
                 let material = managed_material(saved, access.resolve.as_ref(), snapshot, active)?;
                 Ok(Restart::Managed(
@@ -368,6 +419,54 @@ impl RetryRequest {
             revision,
             material,
         })
+    }
+}
+
+fn native_matches(current: &NativeBinding, old: &NativeBinding) -> bool {
+    current.profile == old.profile && current.source_revision == old.source_revision
+}
+
+#[cfg(target_os = "linux")]
+fn managed_matches(current: &Binding, old: &Binding) -> bool {
+    current.profile == old.profile
+        && current.source_revision == old.source_revision
+        && current.scope == old.scope
+        && current.host_revision == old.host_revision
+        && current.selection_revision == old.selection_revision
+}
+
+fn same_intent(current: &RecoveryAccess, old: &RecoveryAccess) -> bool {
+    match (current, old) {
+        (RecoveryAccess::Native(a), RecoveryAccess::Native(b)) => native_matches(a, b),
+        #[cfg(target_os = "linux")]
+        (
+            RecoveryAccess::Managed { binding: a, .. },
+            RecoveryAccess::Managed { binding: b, .. },
+        ) => managed_matches(a, b),
+        #[cfg(target_os = "linux")]
+        _ => false,
+    }
+}
+
+enum ArchivedIntent {
+    Native(NativeBinding),
+    #[cfg(target_os = "linux")]
+    Managed(Binding),
+}
+
+impl ArchivedIntent {
+    fn read(store: &Store, key: &[u8; 32], source: Snapshot) -> Result<Self, Failure> {
+        match ExtensionImage::open(store, key, source.id).map_err(|_image| Failure::Frozen)? {
+            ExtensionImage::Native(image) => serde_json::from_slice(image.context())
+                .map(Self::Native)
+                .map_err(|_json| Failure::Frozen),
+            #[cfg(target_os = "linux")]
+            ExtensionImage::Managed(image) => Saved::from_image(image)
+                .map(|saved| Self::Managed(saved.binding().clone()))
+                .map_err(|_image| Failure::Frozen),
+            #[cfg(not(target_os = "linux"))]
+            ExtensionImage::Managed(_) => Err(Failure::Frozen),
+        }
     }
 }
 
@@ -842,8 +941,18 @@ mod tests {
             target,
         };
         let image = SealedSnapshot::seal(&[0; 32], target.id, vec![1])?;
-        let pending = store.reserve(&Journal::default(), change, None, &[image])?;
-        let applying = store.update(&pending, |j| j.apply(change, None))?;
+        let old = Snapshot {
+            id: [6; 16],
+            run: zephyr_kernel::recovery::Run {
+                instance: 97,
+                ..run
+            },
+        };
+        // A second grant is not required to prepare the current run.
+        // The deliberately invalid older image must stay unopened.
+        let backup = SealedSnapshot::seal(&[0; 32], old.id, vec![0])?;
+        let pending = store.reserve(&Journal::default(), change, Some(old), &[backup, image])?;
+        let applying = store.update(&pending, |j| j.apply(change, Some(old)))?;
         let watching = store.update(&applying, |j| j.verified(change))?;
         assert!(RetryRequest::startup(&store, watching.clone()).is_err());
         let now = Instant::now();
@@ -851,6 +960,9 @@ mod tests {
         observation.sample(change, now + Duration::from_secs(10), true)?;
         let stable = store.update(&watching, |j| j.promote(&observation))?;
         let retry = RetryRequest::startup(&store, stable.clone()).unwrap();
+        assert!(
+            matches!(retry.cold_fallback(), Some(RecoveryFallback::Archived(archived)) if archived == old)
+        );
         assert!(retry.due().is_some());
         assert_eq!(retry.owner.operation, change.operation);
         assert_eq!(retry.previous, target);
@@ -879,6 +991,39 @@ mod tests {
             Err(Failure::Stale)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn archived_reference_is_not_a_live_grant() {
+        use std::sync::Arc;
+        let current = NativeBinding {
+            profile: "selected".to_owned(),
+            source_revision: [1; 32],
+            intent_revision: 3,
+        };
+        let old = Snapshot {
+            id: [2; 16],
+            run: ProcessOwner::primary(1).run.durable().unwrap(),
+        };
+        let sources = RecoverySources {
+            current: Arc::new(RecoverySource {
+                snapshot: Snapshot {
+                    id: [3; 16],
+                    run: ProcessOwner::primary(3).run.durable().unwrap(),
+                },
+                access: RecoveryAccess::Native(current.clone()),
+            }),
+            fallback: Some(RecoveryFallback::Archived(old)),
+        };
+        assert!(sources.get(old).is_err());
+        let mut previous = current.clone();
+        previous.intent_revision = 1;
+        assert!(native_matches(&current, &previous));
+        previous.profile = "other".to_owned();
+        assert!(!native_matches(&current, &previous));
+        previous.profile.clone_from(&current.profile);
+        previous.source_revision[0] ^= 1;
+        assert!(!native_matches(&current, &previous));
     }
 
     #[tokio::test]

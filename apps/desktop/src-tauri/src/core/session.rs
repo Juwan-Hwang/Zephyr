@@ -36,7 +36,7 @@ pub struct ExtensionSession {
     pub owner: ProcessOwner,
     pub snapshot: Snapshot,
     pub mode: Mode,
-    fallback: Option<Arc<RecoverySource>>,
+    fallback: Option<RecoveryFallback>,
 }
 
 pub enum Mode {
@@ -74,9 +74,17 @@ pub(crate) struct RecoverySource {
     pub access: RecoveryAccess,
 }
 
+/// A cold restart retains only a reference. The previous application's
+/// grants cannot be reused, and ordinary retries must not probe a second build.
+#[derive(Clone)]
+pub(crate) enum RecoveryFallback {
+    Live(Arc<RecoverySource>),
+    Archived(Snapshot),
+}
+
 pub(crate) struct RecoverySources {
     pub current: Arc<RecoverySource>,
-    pub fallback: Option<Arc<RecoverySource>>,
+    pub fallback: Option<RecoveryFallback>,
 }
 
 impl RecoverySources {
@@ -84,11 +92,10 @@ impl RecoverySources {
         if self.current.snapshot == expected {
             return Ok(Arc::clone(&self.current));
         }
-        self.fallback
-            .as_ref()
-            .filter(|old| old.snapshot == expected)
-            .map(Arc::clone)
-            .ok_or_else(changed)
+        match &self.fallback {
+            Some(RecoveryFallback::Live(old)) if old.snapshot == expected => Ok(Arc::clone(old)),
+            _ => Err(changed()),
+        }
     }
 }
 
@@ -449,6 +456,15 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
         live: R,
         access: R::Access,
         fallback: Option<Arc<RecoverySource>>,
+    ) -> std::io::Result<()> {
+        self.publish_retry(live, access, fallback.map(RecoveryFallback::Live))
+    }
+
+    pub fn publish_retry(
+        &mut self,
+        live: R,
+        access: R::Access,
+        fallback: Option<RecoveryFallback>,
     ) -> std::io::Result<()> {
         let (live_owner, live_snapshot, live_binding) = live.identity();
         if self.uncertain

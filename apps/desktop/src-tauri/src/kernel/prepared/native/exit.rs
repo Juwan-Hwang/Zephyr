@@ -7,14 +7,14 @@ use super::{
 use crate::{
     core_manager::core::{
         core_process::user_stop_count,
-        session::{RecoverySource, RecoverySources},
+        session::{RecoveryFallback, RecoverySources},
     },
     kernel::supervisor::{
         retry::{Restart, RetryRequest},
         ExitReport,
     },
 };
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, time::Duration};
 use tauri::Manager as _;
 use zephyr_kernel::recovery::Snapshot;
 
@@ -73,9 +73,16 @@ impl ExtensionExit {
             let sources = pending.current(&check_app)?;
             eligible(&check_app).map_err(|_permission| Failure::Frozen)?;
             let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
-            let plan = retry.prepare_current(writer(&path)?, &path, &key, &sources, &|| {
-                !user_stopped_since(pending.stop_epoch)
-            })?;
+            let active = || !user_stopped_since(pending.stop_epoch);
+            let plan = retry.prepare_current(
+                writer(&path)?,
+                &path,
+                &key,
+                &sources,
+                #[cfg(target_os = "linux")]
+                |binding| super::super::cold::access(&check_app, binding, &active),
+                &active,
+            )?;
             Ok::<_, Failure>((pending, plan, path))
         })
         .await
@@ -142,7 +149,7 @@ impl Admission<'_> {
         restart: Restart,
         store: &mut Store,
         replacing: Option<Snapshot>,
-        fallback: Option<Arc<RecoverySource>>,
+        fallback: Option<RecoveryFallback>,
     ) -> Result<(), Failure> {
         let slot = self.app.state::<CoreState>();
         let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
@@ -164,7 +171,7 @@ impl Admission<'_> {
                     .map_err(|_busy| Failure::Frozen)??;
                 let live = admission.launch(&mut host)?;
                 self.check_stop(store)?;
-                host.publish_replacing(live, (), fallback)
+                host.publish_retry(live, (), fallback)
                     .map_err(|_evidence| Failure::Frozen)
             }
             #[cfg(target_os = "linux")]
@@ -193,7 +200,7 @@ impl Admission<'_> {
                     .map_err(|_busy| Failure::Frozen)??;
                 let live = admission.launch_managed(&mut host)?;
                 self.check_stop(store)?;
-                host.publish_replacing(live, access.clone(), fallback)
+                host.publish_retry(live, access.clone(), fallback)
                     .map_err(|_evidence| Failure::Frozen)
             }
         }

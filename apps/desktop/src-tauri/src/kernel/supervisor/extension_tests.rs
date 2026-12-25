@@ -1298,7 +1298,14 @@ fn check_managed_restart(
             .saturating_duration_since(std::time::Instant::now()),
     );
     let Restart::Managed(plan, access) = request
-        .prepare_current(Store::acquire(root)?, root, key, &policy, &|| true)
+        .prepare_current(
+            Store::acquire(root)?,
+            root,
+            key,
+            &policy,
+            |_| panic!("live policy lost"),
+            &|| true,
+        )
         .unwrap()
     else {
         panic!("lost managed retry policy");
