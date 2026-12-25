@@ -46,9 +46,18 @@ impl Policy {
         hash.update(b"zephyr/dependency-scope/v1");
         let ranges =
             runtime_config.map_or_else(FakeIpRanges::default, FakeIpRanges::from_config_yaml);
-        hash.update(Sha256::digest(
-            runtime_config.unwrap_or_default().as_bytes(),
-        ));
+        // Only the synthetic ranges affect the fetch policy. Controller
+        // tokens and unrelated source edits rotate independently of content.
+        let config =
+            runtime_config.and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(text).ok());
+        for field in ["fake-ip-range", "fake-ip-range6"] {
+            let value = config
+                .as_ref()
+                .and_then(|v| v.get("dns")?.get(field)?.as_str())
+                .unwrap_or_default();
+            hash.update((value.len() as u64).to_be_bytes());
+            hash.update(value.as_bytes());
+        }
         let path = home.as_os_str().as_encoded_bytes();
         hash.update((path.len() as u64).to_be_bytes());
         hash.update(path);
@@ -213,7 +222,7 @@ impl Store {
                 let source = key.clone();
                 let item = self
                     .0
-                    .load(&key, duration, move |slot| async move {
+                    .load(&key, policy.flight(), duration, move |slot| async move {
                         scope.fetch(&source, slot).await
                     })
                     .await?;
@@ -500,7 +509,15 @@ mod tests {
         let expected = policy(&["ab", "c"], &[], None);
         assert_ne!(expected, policy(&["a", "bc"], &[], None));
         assert_ne!(expected, policy(&["ab"], &["c"], None));
-        assert_ne!(expected, policy(&["ab", "c"], &[], Some("dns: {}")));
+        assert_eq!(expected, policy(&["ab", "c"], &[], Some("secret: rotated")));
+        assert_ne!(
+            expected,
+            policy(
+                &["ab", "c"],
+                &[],
+                Some("dns: {fake-ip-range: 198.18.0.0/16}")
+            )
+        );
     }
 
     #[tokio::test]

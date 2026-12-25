@@ -45,8 +45,9 @@ pub(super) struct Loaded {
 }
 
 type Transfer = BoxFuture<'static, Result<Sample, Failure>>;
+pub(super) type Flight = (u64, Option<u64>);
 struct Index<K> {
-    pending: BTreeMap<K, WeakShared<Transfer>>,
+    pending: BTreeMap<(Flight, K), WeakShared<Transfer>>,
     checked: BTreeMap<K, Sample>,
     sequence: u64,
     size: usize,
@@ -72,13 +73,18 @@ impl<K> Default for Pool<K> {
 }
 
 impl<K: Ord + Clone + Send + Sync> Pool<K> {
-    fn join<F, Fut>(&self, key: &K, fetch: F) -> Result<Shared<Transfer>, Failure>
+    fn join<F, Fut>(&self, key: &K, flight: Flight, fetch: F) -> Result<Shared<Transfer>, Failure>
     where
         F: FnOnce(OwnedSemaphorePermit) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Vec<u8>, Failure>> + Send,
     {
         let mut index = self.index.lock().map_err(|_e| Failure::Busy)?;
-        if let Some(existing) = index.pending.get(key).and_then(WeakShared::upgrade) {
+        let pending_key = (flight, key.clone());
+        if let Some(existing) = index
+            .pending
+            .get(&pending_key)
+            .and_then(WeakShared::upgrade)
+        {
             return Ok(existing);
         }
         if index.pending.len() >= MAX_ENTRIES {
@@ -105,7 +111,7 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
         .shared();
         index
             .pending
-            .insert(key.clone(), future.downgrade().ok_or(Failure::Busy)?);
+            .insert(pending_key, future.downgrade().ok_or(Failure::Busy)?);
         drop(index);
         Ok(future)
     }
@@ -115,6 +121,7 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
     pub async fn load<F, Fut>(
         &self,
         key: &K,
+        flight: Flight,
         interval: Option<Duration>,
         fetch: F,
     ) -> Result<Loaded, Failure>
@@ -137,7 +144,7 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
                 });
             }
         }
-        match self.join(key, fetch)?.await {
+        match self.join(key, flight, fetch)?.await {
             Ok(sample) => Ok(Loaded {
                 sample,
                 stale: false,
@@ -193,17 +200,23 @@ mod tests {
     async fn first_waiter_can_leave_and_last_waiter_cancels() -> Result<(), Failure> {
         let pool = Pool::default();
         let (send, receive) = tokio::sync::oneshot::channel();
-        let mut first = Box::pin(pool.load(&1, None, move |_permit| async move {
+        let mut first = Box::pin(pool.load(&1, (1, None), None, move |_permit| async move {
             receive.await.map_err(|_e| Failure::Cancelled)
         }));
         assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));
-        let mut second = Box::pin(pool.load(&1, None, |_permit| async { Err(Failure::Invalid) }));
+        let mut second = Box::pin(pool.load(&1, (1, None), None, |_permit| async {
+            Err(Failure::Invalid)
+        }));
         assert!(matches!(futures_util::poll!(&mut second), Poll::Pending));
+        let newer = pool
+            .load(&1, (2, None), None, |_permit| async { Ok(vec![9]) })
+            .await?;
+        assert_eq!(&*newer.sample.bytes, &[9]);
         drop(first);
         send.send(vec![7]).map_err(|_e| Failure::Cancelled)?;
         assert_eq!(&*second.await?.sample.bytes, &[7]);
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let mut last = Box::pin(pool.load(&2, None, move |_permit| async move {
+        let mut last = Box::pin(pool.load(&2, (1, None), None, move |_permit| async move {
             receiver.await.map_err(|_e| Failure::Cancelled)
         }));
         assert!(matches!(futures_util::poll!(&mut last), Poll::Pending));
@@ -218,29 +231,29 @@ mod tests {
         let interval = Some(Duration::from_secs(10));
         let offline = |_slot| async { Err(Failure::Offline) };
         let first = pool
-            .load(&1, interval, |_slot| async { Ok(vec![1]) })
+            .load(&1, (1, None), interval, |_slot| async { Ok(vec![1]) })
             .await?;
         assert!(matches!(
-            pool.load(&1, interval, offline).await,
+            pool.load(&1, (1, None), interval, offline).await,
             Err(Failure::Offline)
         ));
         let second = pool
-            .load(&1, interval, |_slot| async { Ok(vec![2]) })
+            .load(&1, (1, None), interval, |_slot| async { Ok(vec![2]) })
             .await?;
         pool.remember(&1, &second.sample);
         pool.remember(&1, &first.sample);
-        let hit = pool.load(&1, interval, offline).await?;
+        let hit = pool.load(&1, (2, None), interval, offline).await?;
         assert!(!hit.stale && Arc::ptr_eq(&hit.sample.bytes, &second.sample.bytes));
         assert!(matches!(
-            pool.load(&2, interval, offline).await,
+            pool.load(&2, (1, None), interval, offline).await,
             Err(Failure::Offline)
         ));
         assert!(matches!(
-            pool.load(&1, None, offline).await,
+            pool.load(&1, (1, None), None, offline).await,
             Err(Failure::Offline)
         ));
         tokio::time::advance(Duration::from_secs(10)).await;
-        let expired = pool.load(&1, interval, offline).await?;
+        let expired = pool.load(&1, (1, None), interval, offline).await?;
         assert!(expired.stale && Arc::ptr_eq(&expired.sample.bytes, &second.sample.bytes));
         for error in [
             Failure::Policy,
@@ -249,7 +262,7 @@ mod tests {
             Failure::StaleRun,
         ] {
             assert!(
-                matches!(pool.load(&1, interval, move |_slot| async move { Err(error) }).await, Err(e) if e == error)
+                matches!(pool.load(&1, (1,None), interval, move |_slot| async move { Err(error) }).await, Err(e) if e == error)
             );
         }
         Ok(())
@@ -260,7 +273,7 @@ mod tests {
         let pool = Pool::default();
         let mut loads = Vec::new();
         for key in 0..=PARALLEL {
-            let mut transfer = pool.join(&key, |slot| async move {
+            let mut transfer = pool.join(&key, (1, None), |slot| async move {
                 std::future::pending::<()>().await;
                 drop(slot);
                 Err(Failure::Cancelled)

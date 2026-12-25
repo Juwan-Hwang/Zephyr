@@ -8,7 +8,7 @@ use crate::{
     },
     kernel::state::RunRef,
 };
-use sha2::{Digest as _, Sha256};
+
 use std::{collections::BTreeSet, path::PathBuf};
 use tauri::{AppHandle, Manager as _};
 use tokio::time::Instant;
@@ -107,19 +107,20 @@ impl Policy {
             serde_yaml::from_str::<serde_yaml::Mapping>(config).map_err(|_e| Failure::StaleRun)?;
         }
         let mut policy = Self::new(profile, home, files, private, text.as_deref());
-        let mut scope = Sha256::new();
-        scope.update(policy.scope);
-        scope.update(route.instance.to_be_bytes());
-        if let Some(run) = route.run {
-            scope.update(run.session.as_bytes());
-            scope.update(run.apply.to_be_bytes());
-        }
-        policy.scope = scope.finalize().into();
         policy.runtime = Some(Runtime {
             app: app.clone(),
             route,
         });
         Ok(policy)
+    }
+
+    pub(super) fn flight(&self) -> super::pool::Flight {
+        self.runtime.as_ref().map_or((0, None), |runtime| {
+            (
+                runtime.route.instance,
+                runtime.route.run.map(|run| run.apply),
+            )
+        })
     }
 
     pub(super) fn current(&self) -> Result<(), Failure> {
