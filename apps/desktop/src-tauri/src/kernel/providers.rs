@@ -11,6 +11,8 @@ pub use effective::{Effective, Launch, Retention, Running};
 use futures_util::{stream, StreamExt as _};
 pub use pool::Failure;
 use pool::{Freshness, Loaded, Pool, PARALLEL};
+#[cfg(target_os = "linux")]
+pub(crate) use session::ManagedProxy;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},

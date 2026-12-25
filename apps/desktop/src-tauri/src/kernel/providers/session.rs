@@ -103,3 +103,77 @@ impl Policy {
         self.local_only
     }
 }
+
+/// A weak reference authorizes only a fresh, process-verified connection.
+/// The caller must use this socket for the transfer, without reconnecting.
+#[cfg(target_os = "linux")]
+pub(crate) struct ManagedProxy {
+    peer: crate::kernel::supervisor::PrimaryPeer,
+    endpoint: ProxyEndpoint,
+    config: std::sync::Arc<zephyr_kernel::managed::AuditedConfig>,
+    binding: super::recovery::Binding,
+    access: crate::core_manager::core::session::ManagedAccess,
+}
+
+#[cfg(target_os = "linux")]
+impl ManagedProxy {
+    pub(crate) fn capture(core: &CoreData) -> Option<Self> {
+        let route = Route::read(core).ok()?;
+        let session = core.extension_session()?;
+        let Mode::Managed {
+            binding,
+            audited,
+            access,
+            ..
+        } = &session.mode
+        else {
+            return None;
+        };
+        Some(Self {
+            peer: core.process()?.primary_peer(session.owner.run),
+            endpoint: route.endpoint?,
+            config: std::sync::Arc::clone(audited),
+            binding: binding.clone(),
+            access: access.clone(),
+        })
+    }
+
+    pub(crate) async fn connect(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Option<(tokio::net::TcpStream, zephyr_kernel::control::ProxyScheme)> {
+        use crate::kernel::control::ready::{read_primary, reject_challenge};
+        use zephyr_kernel::ClashRequest;
+        tokio::time::timeout_at(deadline, async {
+            let host = self.config.host()?;
+            let mode = self.config.modes();
+            let settings = read_primary(
+                &self.peer,
+                host.controller_port,
+                host.secret,
+                &ClashRequest::get_configs(),
+                64 * 1024,
+                deadline,
+                || true,
+            )
+            .await?;
+            if !mode.confirmed(mode.initial(), &serde_json::from_slice(&settings).ok()?) {
+                return None;
+            }
+            reject_challenge(&self.peer, host.controller_port, deadline).await?;
+            let stream = self.peer.connect(self.endpoint.port, deadline).await?;
+            let authorize = std::sync::Arc::clone(&self.access.authorize);
+            let binding = self.binding.clone();
+            tokio::task::spawn_blocking(move || authorize(&binding))
+                .await
+                .ok()?
+                .ok()?;
+            self.peer
+                .current()
+                .then_some((stream, self.endpoint.scheme))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}

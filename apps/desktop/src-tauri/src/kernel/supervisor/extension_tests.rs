@@ -1176,7 +1176,15 @@ fn check_managed_publication(
         panic!("lost managed state")
     };
     let config = Arc::clone(audited);
+    let proxy = crate::kernel::providers::ManagedProxy::capture(&active).unwrap();
     drop(active);
+    tokio::runtime::Handle::current().block_on(async {
+        let (stream, scheme) = proxy.connect(deadline()).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap().port(), mixed);
+        crate::kernel::control::ready::handshake(stream, scheme)
+            .await
+            .unwrap();
+    });
     assert!(config.bytes() == bytes);
     stop
 }
@@ -1594,6 +1602,7 @@ impl ManagedFixture {
         )
         .unwrap();
         assert!(policy.local_only());
+        assert!(crate::kernel::providers::ManagedProxy::capture(&state.lock().unwrap()).is_none());
         let build = zephyr_kernel_install::VerifiedBuild::open(root, KernelKind::SingBox)?
             .probe_reusing(&|| true, Some(self.evidence))?;
         tokio::runtime::Handle::current()
@@ -1814,7 +1823,10 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         runtime.block_on(check_destination(mixed, &control, true))?;
         runtime.block_on(check_destination(mixed, &protected, false))?;
         let child = ManagedChild(Arc::clone(&state.lock().unwrap().process().unwrap().0));
+        let proxy =
+            crate::kernel::providers::ManagedProxy::capture(&state.lock().unwrap()).unwrap();
         runtime.block_on(temporary_direct(&child, &archived))?;
+        assert!(runtime.block_on(proxy.connect(deadline())).is_none());
         let retiring = child.identity();
         drop(child);
         // B has a different protocol, no controller and no managed rules.
