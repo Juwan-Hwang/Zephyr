@@ -2,7 +2,7 @@
 #[cfg(all(target_os = "linux", feature = "singbox"))]
 pub use check::signal::{SignalWrite, StagedSignal};
 mod check;
-pub use check::{check_native_privileges, CheckedConfig};
+pub use check::{check_native_privileges, CheckedConfig, RuntimeLease};
 pub(crate) use check::{MAX_DEPENDENCIES, MAX_TOTAL};
 
 use crate::{invalid, StagedBuild, VerifiedBuild};

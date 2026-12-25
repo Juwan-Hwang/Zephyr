@@ -80,6 +80,7 @@ impl CheckedConfig {
         }
         super::check_active(active)?;
         self.probed.verify_check_build(self.policy)?;
+        self.verify_runtime_cache()?;
         let home = self.working_directory();
         let metadata = home.symlink_metadata()?;
         if !metadata.is_dir() || metadata.mode() & 0o7777 != 0o700 {
@@ -123,6 +124,7 @@ impl StagedSignal {
         }
         let home = owner.working_directory();
         let directory = fs::File::open(home)?;
+        owner.verify_runtime_cache()?;
         ProviderFile::confirm_batch(&self.fence, home)?;
         self.file
             .persist(owner.path())

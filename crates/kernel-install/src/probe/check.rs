@@ -1,5 +1,7 @@
 //! One isolated, byte-bound self-check. Keep the checked directory and build
 //! lease alive together so launch can use the same working directory.
+#[cfg(feature = "singbox")]
+mod cache;
 #[cfg(all(target_os = "linux", feature = "singbox"))]
 pub(super) mod signal;
 use super::{check_active, permissions, run, ProbedBuild, PROBE_TIMEOUT};
@@ -179,6 +181,23 @@ pub struct CheckedConfig {
     probed: ProbedBuild,
     candidate: Candidate,
     policy: CheckPolicy,
+    #[cfg(feature = "singbox")]
+    database: Option<String>,
+    #[cfg(feature = "singbox")]
+    binding: Option<cache::Binding>,
+}
+
+/// Keep exclusive write authority with the supervised process. A pending
+/// signal may pin a receipt beyond process exit, never the writer lock.
+#[must_use]
+pub struct RuntimeLease(Option<File>);
+
+impl Drop for RuntimeLease {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            let _ = file.unlock();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -195,6 +214,7 @@ impl CheckedConfig {
     #[must_use]
     pub fn checked_managed(&self, config: &zephyr_kernel::managed::AuditedConfig) -> bool {
         matches!(self.policy, CheckPolicy::Managed)
+            && self.database.as_deref() == config.fake_ip_database()
             && config.build() == self.probed.evidence.features()
             && self.candidate.config.digest == <[u8; 32]>::from(Sha256::digest(config.bytes()))
             && self.candidate.dependencies.len() == config.files().len()
@@ -242,7 +262,7 @@ impl CheckedConfig {
     /// Construct only the adapter's exact invocation. The supervisor must
     /// keep this receipt alive for the child lifetime, including readiness
     /// and shutdown. A pending signal has no launch authority.
-    pub fn run_command(&self) -> io::Result<std::process::Command> {
+    pub fn run_command(&mut self) -> io::Result<(std::process::Command, RuntimeLease)> {
         use std::process::Stdio;
         self.verify()?;
         let spec = self.identity().kind.extension_probe().ok_or_else(invalid)?;
@@ -256,7 +276,34 @@ impl CheckedConfig {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        Ok(command)
+        #[cfg(feature = "singbox")]
+        let lease = if let Some(name) = self.database.as_deref() {
+            let root = self
+                .candidate
+                .directory
+                .outer
+                .path()
+                .parent()
+                .ok_or_else(invalid)?;
+            let (binding, lock) = cache::Binding::attach(root, self.working_directory(), name)?;
+            self.binding = Some(binding);
+            RuntimeLease(Some(lock))
+        } else {
+            RuntimeLease(None)
+        };
+        #[cfg(not(feature = "singbox"))]
+        let lease = RuntimeLease(None);
+        Ok((command, lease))
+    }
+
+    /// Verify that the process still sees the same private database inode.
+    #[cfg(feature = "singbox")]
+    pub fn verify_runtime_cache(&self) -> io::Result<()> {
+        match (&self.database, &self.binding) {
+            (Some(_), Some(binding)) => binding.verify(),
+            (None, None) => Ok(()),
+            _ => Err(invalid()),
+        }
     }
 
     /// Recheck before admission. Neither prior self-check nor a display label
@@ -332,14 +379,16 @@ impl ProbedBuild {
         if config.build() != self.evidence.features() {
             return Err(invalid());
         }
-        self.check_candidate(CheckPolicy::Managed, active, |root| {
+        let mut checked = self.check_candidate(CheckPolicy::Managed, active, |root| {
             let files = config
                 .files()
                 .iter()
                 .map(|(name, bytes)| (name.clone(), bytes.as_ref()))
                 .collect();
             Candidate::write(root, config.build().identity.kind, config.bytes(), &files)
-        })
+        })?;
+        checked.database = config.fake_ip_database().map(str::to_owned);
+        Ok(checked)
     }
 
     fn check_candidate(
@@ -377,6 +426,10 @@ impl ProbedBuild {
             probed: self,
             candidate,
             policy,
+            #[cfg(feature = "singbox")]
+            database: None,
+            #[cfg(feature = "singbox")]
+            binding: None,
         };
         checked.verify()?;
         check_active(active)?;
@@ -488,14 +541,14 @@ mod tests {
         let verified = crate::VerifiedBuild::open(home.path(), kind)?.probe()?;
         let config = prepare(&features)?;
         let image = verified.build.executable().canonicalize()?;
-        let checked = verified.check_managed(&config, &|| true)?;
+        let mut checked = verified.check_managed(&config, &|| true)?;
         assert!(checked.checked_managed(&config));
         assert!(!checked.checked_managed(&prepare(&other)?));
         let rotated = config
             .rotate_controller("1234567890abcdef1234567890abcdef")
             .map_err(|_issue| "rotate")?;
         assert!(!checked.checked_managed(&rotated));
-        let command = checked.run_command()?;
+        let (command, _lease) = checked.run_command()?;
         assert_eq!(command.get_program(), image);
         assert_eq!(command.get_current_dir(), Some(checked.working_directory()));
         assert!(command.get_args().eq(["run", "-c", "config.json"]));
@@ -556,9 +609,9 @@ mod tests {
             .publish(operation, candidate)
             .map_err(|_error| "publish")?;
         assert!(plans.take(kind, 1).is_err());
-        let checked = plans.take(kind, 2).map_err(|_error| "take")?;
+        let mut checked = plans.take(kind, 2).map_err(|_error| "take")?;
         assert!(plans.take(kind, 2).is_err());
-        let command = checked.run_command()?;
+        let (command, _lease) = checked.run_command()?;
         assert_eq!(command.get_current_dir(), Some(checked.working_directory()));
         assert!(command.get_args().eq(["run", "-c", "config.json"]));
         assert_eq!(

@@ -10,7 +10,7 @@ use std::path::Path;
 // through it. Hashing, permission checks and all waits stay on the caller.
 struct Launch {
     command: std::process::Command,
-    extension: Option<(super::Registration, zephyr_kernel_install::CheckedConfig)>,
+    extension: Option<super::Extension>,
     reply: std::sync::mpsc::SyncSender<std::io::Result<super::ManagedChild>>,
 }
 
@@ -30,7 +30,7 @@ fn creator() -> std::io::Result<std::sync::mpsc::SyncSender<Launch>> {
 
 pub(super) fn launch(
     command: std::process::Command,
-    extension: Option<(super::Registration, zephyr_kernel_install::CheckedConfig)>,
+    extension: Option<super::Extension>,
 ) -> std::io::Result<super::ManagedChild> {
     static CREATOR: std::sync::LazyLock<std::io::Result<std::sync::mpsc::SyncSender<Launch>>> =
         std::sync::LazyLock::new(creator);

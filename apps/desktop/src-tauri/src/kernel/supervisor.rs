@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use zephyr_kernel::{ExitClass, Kernel, KernelKind};
-use zephyr_kernel_install::CheckedConfig;
+use zephyr_kernel_install::{CheckedConfig, RuntimeLease};
 
 #[cfg(all(test, target_os = "linux"))]
 mod extension_tests;
@@ -84,6 +84,8 @@ struct Registration {
     exits: mpsc::UnboundedSender<PendingExit>,
 }
 
+type Extension = (Registration, CheckedConfig, RuntimeLease);
+
 struct Process {
     child: Child,
     identity: Option<OwnedPid>,
@@ -91,6 +93,7 @@ struct Process {
     // Keep the directory and full build pinned until the child has stopped,
     // even if start was cancelled while the monitor held the process lock.
     checked: Option<Arc<CheckedConfig>>,
+    writer: Option<RuntimeLease>,
     #[cfg(target_os = "linux")]
     delivery: signal::Delivery,
     requested: bool,
@@ -100,6 +103,7 @@ impl Process {
     fn publish(&mut self, status: ExitStatus) {
         // Taking the registration gives the monitor, liveness queries and
         // synchronous stop one shared delivery point, whichever reaps first.
+        self.writer = None;
         if let Some(reg) = self.registration.take() {
             let _ = reg.exits.send(PendingExit {
                 report: ExitReport {
@@ -176,6 +180,7 @@ impl From<Child> for ManagedChild {
             identity,
             registration: None,
             checked: None,
+            writer: None,
             #[cfg(target_os = "linux")]
             delivery: signal::Delivery::default(),
             requested: false,
@@ -357,25 +362,23 @@ impl Supervisor {
 
     fn create_child(
         mut command: Command,
-        extension: Option<(Registration, CheckedConfig)>,
+        extension: Option<Extension>,
     ) -> std::io::Result<ManagedChild> {
         Self::configure(&mut command);
         let child = command.spawn()?;
         #[cfg(target_os = "windows")]
         crate::core_manager::core::core_process::assign_core_to_job(&child);
         let managed = ManagedChild::from(child);
-        if let Some((registration, checked)) = extension {
+        if let Some((registration, checked, writer)) = extension {
             let mut process = lock(&managed.0);
             process.registration = Some(registration);
             process.checked = Some(Arc::new(checked));
+            process.writer = Some(writer);
         }
         Ok(managed)
     }
 
-    fn launch(
-        command: Command,
-        extension: Option<(Registration, CheckedConfig)>,
-    ) -> std::io::Result<ManagedChild> {
+    fn launch(command: Command, extension: Option<Extension>) -> std::io::Result<ManagedChild> {
         #[cfg(target_os = "linux")]
         {
             linux::launch(command, extension)
@@ -411,17 +414,17 @@ impl Supervisor {
 
     fn start_checked(
         &self,
-        checked: CheckedConfig,
+        mut checked: CheckedConfig,
         owner: ProcessOwner,
     ) -> std::io::Result<ManagedChild> {
-        let command = checked.run_command()?;
+        let (command, writer) = checked.run_command()?;
         let registration = Registration {
             owner,
             kind: checked.identity().kind,
             log: None,
             exits: self.exits.clone(),
         };
-        let child = Self::launch(command, Some((registration, checked)))?;
+        let child = Self::launch(command, Some((registration, checked, writer)))?;
         self.track(&child);
         Ok(child)
     }

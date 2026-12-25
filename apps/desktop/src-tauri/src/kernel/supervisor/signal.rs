@@ -114,7 +114,10 @@ impl ManagedChild {
         };
         let verified = timeout_at(
             deadline,
-            tokio::task::spawn_blocking(move || receipt.checked_managed(&config).then_some(config)),
+            tokio::task::spawn_blocking(move || {
+                receipt.verify_runtime_cache().ok()?;
+                receipt.checked_managed(&config).then_some(config)
+            }),
         )
         .await
         .ok()?

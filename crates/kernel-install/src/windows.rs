@@ -287,7 +287,16 @@ pub(super) struct PrivateDirectory {
 
 impl PrivateDirectory {
     pub(super) fn create(parent: &Path) -> io::Result<Self> {
-        let path = parent.canonicalize()?.join("private");
+        Self::open(parent, "private", false)
+    }
+
+    #[cfg(feature = "singbox")]
+    pub(super) fn persistent(parent: &Path, name: &str) -> io::Result<Self> {
+        Self::open(parent, name, true)
+    }
+
+    fn open(parent: &Path, leaf: &str, reuse: bool) -> io::Result<Self> {
+        let path = parent.canonicalize()?.join(leaf);
         let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
         let policy = Descriptor::private(true)?;
         let attrs = SECURITY_ATTRIBUTES {
@@ -298,7 +307,10 @@ impl PrivateDirectory {
         };
         // SAFETY: name is terminated and policy owns the descriptor for this call.
         if unsafe { CreateDirectoryW(name.as_ptr(), &raw const attrs) } == 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            if !reuse || error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
         }
         let handle = File::options()
             .read(true)
