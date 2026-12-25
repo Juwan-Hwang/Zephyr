@@ -155,14 +155,7 @@ impl NativePlan {
         } = self;
         ticket.check().map_err(Issue::from)?;
         let previous = Self::current(app, base, &sockets)?;
-        let mut journal = store.read().map_err(|_error| Issue::Recovery)?;
-        if journal.resume() == Resume::Stopped && previous.is_none() {
-            // Only after the explicit run dialog and proof of an empty slot.
-            ticket.check().map_err(Issue::from)?;
-            journal = store
-                .update(&journal, Journal::start_after_stop)
-                .map_err(|_error| Issue::Recovery)?;
-        }
+        let journal = store.read().map_err(|_error| Issue::Recovery)?;
         let mut pending = Some(
             candidate
                 .reserve(store, &journal, previous, None)

@@ -95,6 +95,18 @@ impl Store {
         self.commit(expected, fresh, |j| j.prepare(change, base))
     }
 
+    /// Only for an explicitly requested new start after verifying retirement.
+    pub fn reserve_after_stop(
+        &mut self,
+        expected: &Journal,
+        change: Change,
+        fresh: &SealedSnapshot,
+    ) -> io::Result<Journal> {
+        self.commit(expected, std::slice::from_ref(fresh), |j| {
+            j.prepare_after_stop(change)
+        })
+    }
+
     pub(super) fn publish_snapshots(
         &self,
         before: &Journal,

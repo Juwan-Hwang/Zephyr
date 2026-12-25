@@ -60,7 +60,12 @@ impl Store {
             return Ok(None);
         };
         let mut journal = store.read()?;
-        if let zephyr_kernel::recovery::Resume::Discard(change) = journal.resume() {
+        let pending = if let zephyr_kernel::recovery::Resume::Discard(change) = journal.resume() {
+            Some(change)
+        } else {
+            journal.pending_start()
+        };
+        if let Some(change) = pending {
             journal = store.update(&journal, |j| j.cancel(change))?;
         }
         store.collect_snapshots()?;
@@ -249,6 +254,24 @@ mod tests {
 
     fn material() -> io::Result<SealedSnapshot> {
         SealedSnapshot::seal(&[8; 32], TARGET.target.id, vec![1])
+    }
+
+    #[test]
+    fn cancelled_explicit_restart_does_not_consume_the_stop() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::acquire(root.path())?;
+        let stopped = store.update(&Journal::default(), Journal::stop)?;
+        let pending = store.reserve_after_stop(&stopped, TARGET, &material()?)?;
+        assert_eq!(pending.resume(), Resume::Stopped);
+        drop(store);
+        let (mut reopened, journal) = Store::startup(root.path())?.ok_or_else(invalid)?;
+        assert_eq!(journal.resume(), Resume::Stopped);
+        assert_eq!(journal.pending_start(), None);
+        assert!(journal.snapshot_ids().is_empty());
+        let ready = reopened.reserve_after_stop(&journal, TARGET, &material()?)?;
+        let applying = reopened.update(&ready, |j| j.apply(TARGET, None))?;
+        assert_eq!(applying.resume(), Resume::RollBack);
+        Ok(())
     }
 
     #[test]

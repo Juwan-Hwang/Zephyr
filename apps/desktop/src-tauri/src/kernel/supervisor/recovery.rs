@@ -120,9 +120,14 @@ impl NativeCandidate {
         base: Option<Snapshot>,
         previous: Option<SealedSnapshot>,
     ) -> io::Result<NativeReservation> {
-        let mut fresh = Vec::from_iter(previous);
-        fresh.push(self.material);
-        let expected = store.reserve(current, self.change, base, &fresh)?;
+        let expected =
+            if current.resume() == Resume::Stopped && base.is_none() && previous.is_none() {
+                store.reserve_after_stop(current, self.change, &self.material)?
+            } else {
+                let mut fresh = Vec::from_iter(previous);
+                fresh.push(self.material);
+                store.reserve(current, self.change, base, &fresh)?
+            };
         Ok(NativeReservation {
             expected,
             change: self.change,
