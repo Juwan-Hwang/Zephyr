@@ -24,6 +24,8 @@ pub mod exit;
 pub mod extension;
 pub mod kind;
 pub mod launch;
+#[cfg(feature = "singbox")]
+pub mod managed;
 pub mod manifest;
 pub mod mihomo;
 pub mod platform;

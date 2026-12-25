@@ -720,6 +720,22 @@ pub fn inject_for_runtime(yaml: &mut serde_yaml::Value) {
     }
 }
 
+/// Produce evidence from this process's injection secrets. A colliding
+/// profile name does not grant the adapter permission to rebuild the group.
+#[must_use]
+pub fn managed_speed_test(
+    yaml: &serde_yaml::Value,
+) -> Option<zephyr_kernel::managed::SpeedTest<'static>> {
+    let port = injected_port(yaml)?;
+    let (username, password) = listener_credentials();
+    Some(zephyr_kernel::managed::SpeedTest {
+        owner: owner_token(),
+        username,
+        password,
+        port,
+    })
+}
+
 /// The speed-test listener of a config: its port and the credentials it takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listener {
@@ -2259,6 +2275,56 @@ mod tests {
         inject_for_runtime(&mut config);
         assert!(injected_port(&config).is_some());
         assert_ne!(injected_port(&config), Some(old_port));
+    }
+
+    #[test]
+    fn runtime_injection_survives_managed_preparation() {
+        use zephyr_kernel::{
+            managed, BuildFeatures, BuildIdentity, Feature, KernelKind, KernelVersion, Platform,
+        };
+        let build = BuildFeatures {
+            identity: BuildIdentity::new(
+                KernelKind::SingBox,
+                KernelVersion::parse_token("1.14.10").unwrap(),
+                Platform::Linux,
+                "a".repeat(64),
+                "b".repeat(64),
+            )
+            .unwrap(),
+            advertised: Some(vec![Feature::ClashApi]),
+        };
+        let host = managed::Host {
+            profile_id: "speed",
+            controller_port: 19090,
+            secret: "abcdefghijklmnopqrstuvwxyz012345",
+        };
+        for nodes in [
+            "[]",
+            "[{name: E, type: http, server: 127.0.0.1, port: 11080}]",
+        ] {
+            let mut config = yaml(&format!("mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: {}\nproxies: {nodes}\nrules: ['MATCH,DIRECT']\n",host.secret));
+            with_running_port(Some(4567), || inject_for_runtime(&mut config));
+            let proof = managed_speed_test(&config).unwrap();
+            let pending = managed::prepare(
+                &serde_yaml::to_string(&config).unwrap(),
+                &build,
+                managed::Providers::default(),
+                managed::NativeTrust::Unconfirmed,
+                &host,
+                Some(&proof),
+                [0; 32],
+            )
+            .unwrap();
+            let bound = pending.bind(std::collections::BTreeMap::new()).unwrap();
+            bound.audit_paths(&[]).unwrap();
+            bound.audit_listeners().unwrap();
+            bound.audit_dns().unwrap();
+            bound.audit_routes().unwrap();
+        }
+        let mut foreign =
+            yaml("proxy-groups: [{name: ZEPHYR-SPEED-TEST, type: select, proxies: [DIRECT]}]");
+        inject_for_runtime(&mut foreign);
+        assert!(managed_speed_test(&foreign).is_none());
     }
 
     #[test]

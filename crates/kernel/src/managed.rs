@@ -1,0 +1,41 @@
+//! Desktop entry point for offline preparation. No bytes leave the adapter
+//! until dependencies, policy and the build-specific checks are complete.
+use crate::{singbox::render::translate, BuildFeatures, KernelKind};
+
+pub use crate::singbox::{
+    post::{Host, HostIssue},
+    render::{Providers, TranslationIssue},
+    rules::{PendingRules, RuleIssue},
+    speed::SpeedTest,
+    NativeTrust,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareIssue {
+    Unsupported,
+    Translate(TranslationIssue),
+    Host(HostIssue),
+    Rules(RuleIssue),
+}
+
+pub fn prepare(
+    source: &str,
+    build: &BuildFeatures,
+    providers: Providers,
+    trust: NativeTrust,
+    host: &Host<'_>,
+    speed: Option<&SpeedTest<'_>>,
+    scope: [u8; 32],
+) -> Result<PendingRules, PrepareIssue> {
+    if build.identity.kind != KernelKind::SingBox {
+        return Err(PrepareIssue::Unsupported);
+    }
+    let mut managed = translate(source, build, providers, trust)
+        .map_err(PrepareIssue::Translate)?
+        .apply_host(host)
+        .map_err(PrepareIssue::Host)?;
+    if let Some(proof) = speed {
+        managed = managed.with_speed_test(proof).map_err(PrepareIssue::Host)?;
+    }
+    managed.collect_rules(scope).map_err(PrepareIssue::Rules)
+}
