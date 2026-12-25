@@ -205,6 +205,7 @@ pub(super) fn document(text: &str) -> Result<Yaml, TranslationIssue> {
     if !source.is_mapping() {
         return Err(TranslationIssue::InvalidSource);
     }
+    super::providers::normalize_fields(&mut source)?;
     Ok(source)
 }
 

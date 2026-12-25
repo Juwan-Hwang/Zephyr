@@ -448,8 +448,12 @@ mod tests {
 
     #[test]
     fn remote_rule_bytes_also_obey_declared_limits() -> Result<(), RuleIssue> {
-        for (limit, allowed) in [(0, true), (JSON.len(), true), (JSON.len() - 1, false)] {
-            let text = SOURCE.replace("type: http", &format!("type: http, size-limit: {limit}"));
+        for (field, limit, allowed) in [
+            ("size-limit", 0, true),
+            ("Size-Limit", JSON.len(), true),
+            ("SIZE-LIMIT", JSON.len() - 1, false),
+        ] {
+            let text = SOURCE.replace("type: http", &format!("type: http, {field}: {limit}"));
             let pending = managed_source(&text)?.collect_rules([1; 32])?;
             let source = key(&pending)?;
             let result = pending.bind(BTreeMap::from([(source, Arc::from(JSON))]));

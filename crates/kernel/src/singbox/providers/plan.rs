@@ -402,6 +402,49 @@ mod tests {
     }
 
     #[test]
+    fn decode_fields_before_planning_without_folding_names_or_values(
+    ) -> Result<(), TranslationIssue> {
+        let collect = |text: &str| ProviderPlan::collect(text, "p", [1; 32]);
+        let source = SOURCE
+            .replace("pool", "PoOl")
+            .replace("use:", "Use:")
+            .replace("path:", "Path:");
+        let plan = collect(&source)?;
+        assert_eq!(plan.requests().len(), 2);
+        assert!(collect(&source.replace("[PoOl]", "[pool]")).is_err());
+        for field in [
+            "Filter: '^E$'",
+            "Exclude-Filter: '^Q$'",
+            "EXCLUDE-TYPE: direct",
+            "Override: {}",
+        ] {
+            for anchor in ["type: file", "type: select"] {
+                assert!(collect(&source.replace(anchor, &format!("{anchor}, {field}"))).is_err());
+            }
+        }
+        for (anchor, extra) in [
+            ("type: select", "use: [PoOl]"),
+            ("type: file", "PATH: local/nodes.yaml"),
+            ("interval: 30", "Proxy: missing"),
+            ("interval: 60", "Header: {}"),
+            ("interval: 60", "Size-Limit: 12, size-limit: 0"),
+            ("interval: 30", "<<: {Size-Limit: 12}, SIZE-LIMIT: 0"),
+        ] {
+            assert!(collect(&source.replace(anchor, &format!("{anchor}, {extra}"))).is_err());
+        }
+        for field in ["Size-Limit", "SIZE-LIMIT"] {
+            let text = source.replace("interval: 60", &format!("<<: {{{field}: 12}}"));
+            let pending = collect(&text)?;
+            let data = bodies(&pending);
+            assert_eq!(
+                pending.bind(data).err(),
+                Some(TranslationIssue::ProviderSizeLimit)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn check_every_alias_before_expansion_even_for_shared_or_cached_bytes(
     ) -> Result<(), TranslationIssue> {
         for (field, bytes) in [

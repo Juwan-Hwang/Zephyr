@@ -83,6 +83,51 @@ impl Expansion {
     }
 }
 
+// Mihomo decodes the field names inside these three kinds of maps
+// case-insensitively. Only normalize the working copy, after YAML merges.
+// Never fold provider IDs, member names, payloads, headers or host proofs.
+pub(super) fn normalize_fields(source: &mut Value) -> Result<(), TranslationIssue> {
+    fn normalize(node: &mut Value) -> Result<(), TranslationIssue> {
+        let fields = node.as_mapping_mut().ok_or(INVALID)?;
+        for (mut key, value) in std::mem::take(fields) {
+            if let Value::String(name) = &mut key {
+                if !name.starts_with("x-") && !name.starts_with("X-") {
+                    name.make_ascii_lowercase();
+                }
+            } else {
+                return Err(INVALID);
+            }
+            if fields.insert(key, value).is_some() {
+                return Err(INVALID);
+            }
+        }
+        Ok(())
+    }
+    for section in ["proxy-providers", "rule-providers"] {
+        if let Some(map) = source.get_mut(section) {
+            for node in map.as_mapping_mut().ok_or(INVALID)?.values_mut() {
+                normalize(node)?;
+            }
+        }
+    }
+    if let Some(groups) = source.get_mut("proxy-groups") {
+        for group in groups.as_sequence_mut().ok_or(INVALID)? {
+            normalize(group)?;
+        }
+    }
+    Ok(())
+}
+
+fn supported_members(node: &Value) -> Result<(), TranslationIssue> {
+    if ["override", "filter", "exclude-filter", "exclude-type"]
+        .iter()
+        .any(|key| node.get(*key).is_some())
+    {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
 fn host_group(group: &Value) -> Result<bool, TranslationIssue> {
     Ok(name(group)? == "ZEPHYR-SPEED-TEST" && group.get("x-zephyr-owner").is_some())
 }
@@ -211,12 +256,6 @@ fn expand_group(
     if !own && !every && references.is_none() {
         return Ok(());
     }
-    if ["filter", "exclude-filter", "exclude-type"]
-        .iter()
-        .any(|k| fields.contains_key(*k))
-    {
-        return Err(INVALID);
-    }
     let members = fields
         .entry(Value::from("proxies"))
         .or_insert_with(|| Value::Sequence(Vec::new()))
@@ -260,6 +299,9 @@ fn consumers(source: &Value) -> Result<BTreeSet<usize>, TranslationIssue> {
     let mut used = BTreeSet::new();
     if let Some(groups) = source.get("proxy-groups") {
         for node in groups.as_sequence().ok_or(INVALID)? {
+            if !host_group(node)? {
+                supported_members(node)?;
+            }
             let enabled = |key: &str| {
                 node.get(key)
                     .map_or(Ok(false), |v| v.as_bool().ok_or(INVALID))
@@ -274,6 +316,13 @@ fn consumers(source: &Value) -> Result<BTreeSet<usize>, TranslationIssue> {
                             .ok_or(INVALID)?,
                     );
                 }
+            }
+        }
+    }
+    if let Some(providers) = source.get("proxy-providers") {
+        for (index, provider) in providers.as_mapping().ok_or(INVALID)?.values().enumerate() {
+            if used.contains(&index) {
+                supported_members(provider)?;
             }
         }
     }
@@ -328,12 +377,6 @@ pub(super) fn expand(
             continue;
         }
         let id = key.as_str().filter(|v| !v.is_empty()).ok_or(INVALID)?;
-        if ["override", "filter", "exclude-filter", "exclude-type"]
-            .iter()
-            .any(|k| definition.get(*k).is_some())
-        {
-            return Err(INVALID);
-        }
         let origin = serde_json::to_vec(&(
             id,
             definition.get("type"),
@@ -541,6 +584,8 @@ mod tests {
     {
         for (mode, expected) in [
             ("use: [z,a]", json!(["P", "Q"])),
+            ("Use: [z,a]", json!(["P", "Q"])),
+            ("Include-All: true", json!(["B", "E", "Q", "P"])),
             ("include-all: true", json!(["B", "E", "Q", "P"])),
             ("include-all-providers: true", json!(["Q", "P"])),
             (
