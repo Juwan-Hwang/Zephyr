@@ -1,6 +1,6 @@
 //! Preserve one explicitly trusted native outbound across managed translation.
 //! Never accept a complete native document through this route.
-use super::native::inspect_resources;
+use super::native::{inspect_resources, Section};
 use crate::KernelKind;
 use serde_json::Value as Json;
 use serde_yaml::Value as Yaml;
@@ -57,7 +57,7 @@ impl NativeOutbound {
             .filter(|body| json_compatible(body, 0))
             .ok_or(OutboundIssue::InvalidShape)?;
         let mut body = serde_json::to_value(value).map_err(|_error| OutboundIssue::InvalidShape)?;
-        inspect_resources(&body, None).map_err(|_issue| OutboundIssue::Resource)?;
+        inspect_resources(&body, Section::Outbound).map_err(|_issue| OutboundIssue::Resource)?;
         if forbidden(&body) {
             return Err(OutboundIssue::Resource);
         }
@@ -145,7 +145,7 @@ fn forbidden(value: &Json) -> bool {
                     | "set_system_proxy"
                     | "protect_path"
                     | "network_strategy"
-            ) || forbidden(child)
+            ) || (key != "headers" && forbidden(child))
         }),
         Json::Array(values) => values.iter().any(forbidden),
         Json::String(_) | Json::Bool(_) | Json::Number(_) | Json::Null => false,
@@ -180,6 +180,15 @@ mod tests {
             .insert("tag".to_owned(), json!("A"));
         assert_eq!(outbound.into_body(), body);
         assert_eq!(saved, input);
+        Ok(())
+    }
+
+    #[test]
+    fn http_request_fields_round_trip_without_treating_headers_as_policy(
+    ) -> Result<(), OutboundIssue> {
+        let body = json!({"type":"http", "tag":"A", "server":"127.0.0.1", "server_port":8080, "path":"/x", "headers":{"User-Agent":"sample", "route":["private"]}});
+        let output = NativeOutbound::preserve(&node(body.clone()), NativeTrust::ApprovedSnapshot)?;
+        assert_eq!(output.into_body(), body);
         Ok(())
     }
 

@@ -91,14 +91,14 @@ impl<'a> NativeConfig<'a> {
                         .filter(|name| safe_dependency(name))
                         .ok_or(NativeIssue::Dependency(index))?;
                     dependencies.insert(name.to_owned());
-                } else if rule.get("type").and_then(Value::as_str) != Some("inline") {
+                } else if !is_inline(rule) {
                     return Err(NativeIssue::Dependency(index));
                 }
             }
         }
         effects.local_rule_sets = dependencies.len();
         remove_inert_options(&mut view);
-        inspect_resources(&view, None)?;
+        inspect_resources(&view, Section::Root)?;
         Ok(Self {
             bytes,
             effects,
@@ -231,7 +231,65 @@ fn safe_dependency(name: &str) -> bool {
         && !((stem.starts_with("com") || stem.starts_with("lpt")) && stem.len() == 4)
 }
 
-pub(super) fn inspect_resources(value: &Value, parent: Option<&str>) -> Result<(), NativeIssue> {
+fn is_inline(rule: &Value) -> bool {
+    rule.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "type" | "tag" | "rules"))
+            && fields
+                .get("type")
+                .is_none_or(|kind| kind.as_str() == Some("inline"))
+            && fields
+                .get("tag")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            && fields
+                .get("rules")
+                .and_then(Value::as_array)
+                .is_some_and(|rules| rules.iter().all(Value::is_object))
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Section {
+    Root,
+    Dns,
+    Resolver,
+    Inbound,
+    Outbound,
+    Transport,
+    Other,
+}
+
+impl Section {
+    fn request(self, value: &Value) -> bool {
+        let kind = value.get("type").and_then(Value::as_str);
+        matches!(
+            (self, kind),
+            (Self::Outbound, Some("http"))
+                | (Self::Resolver, Some("https" | "h3"))
+                | (Self::Transport, Some("ws" | "http" | "httpupgrade"))
+        )
+    }
+}
+
+// Keep the original spelling of HTTP header names. Only scalar strings and lists
+// of strings are data here, never nested configuration objects.
+fn headers(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.iter().all(|(name, values)| {
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+                && values
+                    .as_array()
+                    .map_or_else(|| std::slice::from_ref(values), Vec::as_slice)
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !s.contains(['\r', '\n'])))
+        })
+    })
+}
+
+pub(super) fn inspect_resources(value: &Value, section: Section) -> Result<(), NativeIssue> {
     match value {
         Value::Object(obj) => {
             for (key, item) in obj {
@@ -247,8 +305,9 @@ pub(super) fn inspect_resources(value: &Value, parent: Option<&str>) -> Result<(
                     }
                     "set_system_proxy" if item != false => return Err(NativeIssue::SystemChange),
                     // These are HTTP request fields, not filesystem paths.
-                    "path" if parent == Some("transport") && item.is_string() => {}
-                    "headers" if parent == Some("transport") && item.is_object() => {}
+                    "path" if section.request(value) && item.is_string() => {}
+                    "headers" if section.request(value) && headers(item) => {}
+                    "headers" => return Err(NativeIssue::InvalidDocument),
                     "external_ui"
                     | "external_ui_download_url"
                     | "cache_file"
@@ -264,16 +323,32 @@ pub(super) fn inspect_resources(value: &Value, parent: Option<&str>) -> Result<(
                     {
                         return Err(NativeIssue::LocalResource)
                     }
-                    _ => inspect_resources(item, Some(key))?,
+                    _ => match (section, key.as_str()) {
+                        (Section::Root, "dns") => inspect_resources(item, Section::Dns)?,
+                        (Section::Root, "inbounds") => inspect_list(item, Section::Inbound)?,
+                        (Section::Root, "outbounds") => inspect_list(item, Section::Outbound)?,
+                        (Section::Dns, "servers") => inspect_list(item, Section::Resolver)?,
+                        (Section::Outbound | Section::Inbound, "transport") => {
+                            inspect_resources(item, Section::Transport)?;
+                        }
+                        _ => inspect_resources(item, Section::Other)?,
+                    },
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                inspect_resources(item, None)?;
+                inspect_resources(item, Section::Other)?;
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+    Ok(())
+}
+
+fn inspect_list(items: &Value, section: Section) -> Result<(), NativeIssue> {
+    for item in items.as_array().ok_or(NativeIssue::InvalidDocument)? {
+        inspect_resources(item, section)?;
     }
     Ok(())
 }
@@ -359,6 +434,69 @@ mod tests {
             r#"{"experimental":{"cache_file":{"enabled":"false"}}}"#,
         ] {
             assert!(NativeConfig::inspect(doc.as_bytes()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn http_fields_are_data_only_at_their_declared_location() -> Result<(), NativeIssue> {
+        for doc in [
+            r#"{"outbounds":[{"type":"http","server":"127.0.0.1","server_port":8080,"path":"/x"}]}"#,
+            r#"{"outbounds":[{"type":"http","server":"127.0.0.1","server_port":8080,"headers":{"User-Agent":"sample"}}]}"#,
+            r#"{"dns":{"servers":[{"type":"https","server":"127.0.0.1","path":"/dns-query"}]}}"#,
+            r#"{"dns":{"servers":[{"type":"https","server":"127.0.0.1","headers":{"User-Agent":["sample"]}}]}}"#,
+        ] {
+            assert_eq!(
+                NativeConfig::inspect(doc.as_bytes())?.bytes(),
+                doc.as_bytes()
+            );
+        }
+        for doc in [
+            r#"{"log":{"type":"http","path":"/x"}}"#,
+            r#"{"dns":{"servers":[{"type":"udp","path":"/x"}]}}"#,
+            r#"{"outbounds":[{"type":"http","Path":"/x"}]}"#,
+            r#"{"outbounds":[{"type":"http","tls":{"certificate_path":"x"}}]}"#,
+            r#"{"outbounds":[{"type":"http","path":1}]}"#,
+            r#"{"outbounds":[{"type":"http","headers":{"User-Agent":{"file":"x"}}}]}"#,
+            r#"{"route":{"transport":{"type":"ws","path":"/x"}}}"#,
+            r#"{"dns":{"servers":[{"type":"https","headers":{"X-Test":[true]}}]}}"#,
+        ] {
+            assert!(NativeConfig::inspect(doc.as_bytes()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inline_sets_need_no_files_even_without_explicit_type() -> Result<(), NativeIssue> {
+        for kind in ["", r#""type":"inline","#] {
+            let doc = format!(
+                r#"{{"route":{{"rule_set":[{{{kind}"tag":"local","rules":[{{"domain":"example.invalid"}}]}}]}}}}"#
+            );
+            let checked = NativeConfig::inspect(doc.as_bytes())?;
+            assert_eq!(checked.bytes(), doc.as_bytes());
+            assert!(checked.dependencies().is_empty());
+            for extra in [
+                r#""path":"x""#,
+                r#""url":"https://example.invalid""#,
+                r#""download_detour":"proxy""#,
+            ] {
+                let bad = doc.replace("\"tag\"", &format!("{extra},\"tag\""));
+                assert_eq!(
+                    NativeConfig::inspect(bad.as_bytes()).err(),
+                    Some(NativeIssue::Dependency(0))
+                );
+            }
+        }
+        for rule in [
+            r#"{"tag":"x"}"#,
+            r#"{"tag":"x","rules":false}"#,
+            r#"{"tag":"x","type":null,"rules":[]}"#,
+        ] {
+            let doc = format!(r#"{{"route":{{"rule_set":[{rule}]}}}}"#);
+            assert_eq!(
+                NativeConfig::inspect(doc.as_bytes()).err(),
+                Some(NativeIssue::Dependency(0))
+            );
         }
         Ok(())
     }
