@@ -37,6 +37,23 @@ pub fn pinned_plan_for(kind: KernelKind, os: &str, arch: &str) -> Result<Install
         (KernelKind::SingBox, _) => "sing-box",
         _ => return Err(DistError::MissingAsset),
     };
+    let mut names = std::collections::BTreeSet::from([install_name]);
+    for companion in &expanded.extra {
+        let basename = companion
+            .rsplit('/')
+            .next()
+            .ok_or(DistError::InvalidRelease)?;
+        if !names.insert(basename) {
+            return Err(DistError::InvalidRelease);
+        }
+    }
+    if expanded.member.is_none()
+        || !names
+            .into_iter()
+            .eq(expanded.files.keys().map(String::as_str))
+    {
+        return Err(DistError::MissingIntegrity);
+    }
     let version = KernelVersion::parse_token(&entry.version)
         .map_err(|_invalid_version| DistError::InvalidRelease)?;
     let url = Url::parse(&format!(
@@ -54,6 +71,7 @@ pub fn pinned_plan_for(kind: KernelKind, os: &str, arch: &str) -> Result<Install
         member: expanded.member,
         extra: Vec::new(),
         companions: expanded.extra,
+        files: expanded.files,
         install_name,
     })
 }

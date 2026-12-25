@@ -25,6 +25,16 @@ fn fixture(library: &[u8], duplicate: bool) -> TestResult<(InstallPlan, Vec<u8>)
     let mut plan = pinned_plan_for(KernelKind::SingBox, "linux", "aarch64")?;
     plan.member = Some("pkg/core".to_owned());
     plan.companions = vec!["pkg/lib.so".to_owned()];
+    plan.files = BTreeMap::from([
+        (
+            "sing-box".to_owned(),
+            hex::encode(Sha256::digest(b"test kernel")).try_into()?,
+        ),
+        (
+            "lib.so".to_owned(),
+            hex::encode(Sha256::digest(library)).try_into()?,
+        ),
+    ]);
     plan.size = bytes.len() as u64;
     plan.expected_sha256 = hex::encode(Sha256::digest(&bytes)).try_into()?;
     Ok((plan, bytes))
@@ -104,11 +114,40 @@ fn official_archive_staging() -> TestResult {
     let releases = PathBuf::from(std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?);
     let root = tempfile::tempdir()?;
     for os in ["linux", "darwin", "windows"] {
-        let plan = pinned_plan_for(KernelKind::SingBox, os, "aarch64")?;
-        let name = plan.url.path().rsplit('/').next().ok_or("no filename")?;
-        let bytes = fs::read(releases.join(name))?;
-        let candidate = StagedBuild::extract(root.path(), plan, &bytes)?;
-        assert!(candidate.publish()?.is_dir());
+        for arch in ["x86_64", "aarch64"] {
+            let plan = pinned_plan_for(KernelKind::SingBox, os, arch)?;
+            let name = plan.url.path().rsplit('/').next().ok_or("no filename")?;
+            let bytes = fs::read(releases.join(name))?;
+            let candidate = StagedBuild::extract(root.path(), plan, &bytes)?;
+            assert!(candidate.publish()?.is_dir());
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn reopening_trusts_embedded_file_pins_only() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (plan, bytes) = fixture(b"first", false)?;
+    let dir = StagedBuild::extract(root.path(), plan.clone(), &bytes)?.publish()?;
+    let reopen = || VerifiedBuild::open_plan(root.path(), plan.clone());
+    let checked = reopen()?;
+    assert_eq!(checked.executable(), dir.join("sing-box"));
+    fs::write(dir.join("lib.so"), b"other")?;
+    assert!(reopen().is_err());
+    assert!(checked.verify().is_err());
+    fs::write(dir.join("lib.so"), b"first")?;
+    fs::write(checked.executable(), b"fake kernel")?;
+    assert!(reopen().is_err());
+    Ok(())
+}
+
+#[test]
+fn archive_hash_cannot_override_a_conflicting_file_pin() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (mut plan, bytes) = fixture(b"first", false)?;
+    plan.files
+        .insert("lib.so".to_owned(), "0".repeat(64).try_into()?);
+    assert!(StagedBuild::extract(root.path(), plan, &bytes).is_err());
     Ok(())
 }

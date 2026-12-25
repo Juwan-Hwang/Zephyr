@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use zephyr_kernel::{
     dist::{ArchiveKind, InstallPlan},
     extension::pinned_plan,
-    BuildIdentity, CompanionFile, KernelKind, Platform,
+    BuildIdentity, KernelKind, Platform,
 };
 
 const MAX_UNPACKED: u64 = 256 * 1024 * 1024;
@@ -31,7 +31,6 @@ pub struct StagedBuild {
     home: PathBuf,
     plan: InstallPlan,
     identity: BuildIdentity,
-    companions: Vec<CompanionFile>,
 }
 
 impl StagedBuild {
@@ -65,7 +64,7 @@ impl StagedBuild {
                 plan.install_name,
             )]),
             remaining: MAX_UNPACKED,
-            hashes: BTreeMap::new(),
+            written: 0,
         };
         for path in &plan.companions {
             // The manifest validates every component. Libraries must be adjacent
@@ -80,18 +79,10 @@ impl StagedBuild {
             ArchiveKind::Zip => files.zip(bytes)?,
             ArchiveKind::Gz => return Err(invalid()),
         }
-        if files.hashes.len() != files.members.len() {
+        if files.written != files.members.len() {
             return Err(invalid());
         }
-        let sha = files.hashes.remove(plan.install_name).ok_or_else(invalid)?;
-        let companions = files
-            .hashes
-            .into_iter()
-            .map(|(path, sha256)| CompanionFile { path, sha256 })
-            .collect();
-        let identity =
-            BuildIdentity::new(plan.kind, plan.version.clone(), Platform::current(), sha)
-                .ok_or_else(invalid)?;
+        let identity = pinned_identity(&plan)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -105,7 +96,6 @@ impl StagedBuild {
             home,
             plan,
             identity,
-            companions,
         };
         candidate.verify()?;
         Ok(candidate)
@@ -123,12 +113,7 @@ impl StagedBuild {
 
     /// Recheck disk contents immediately before consuming the candidate.
     pub fn verify(&self) -> io::Result<()> {
-        verify_files(
-            self.dir.path(),
-            self.plan.install_name,
-            &self.identity,
-            &self.companions,
-        )
+        verify_files(self.dir.path(), &self.plan)
     }
 
     /// Publish the complete build in an immutable, same-volume directory.
@@ -153,12 +138,7 @@ impl StagedBuild {
                 Err(_) => {}
             }
         }
-        verify_files(
-            &destination,
-            self.plan.install_name,
-            &self.identity,
-            &self.companions,
-        )?;
+        verify_files(&destination, &self.plan)?;
         Ok(destination)
     }
 }
@@ -176,13 +156,65 @@ fn child_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn verify_files(
-    dir: &Path,
-    executable: &str,
-    identity: &BuildIdentity,
-    companions: &[CompanionFile],
-) -> io::Result<()> {
-    if !dir.symlink_metadata()?.is_dir() || fs::read_dir(dir)?.count() != companions.len() + 1 {
+fn pinned_identity(plan: &InstallPlan) -> io::Result<BuildIdentity> {
+    let hash = plan.files.get(plan.install_name).ok_or_else(invalid)?;
+    BuildIdentity::new(
+        plan.kind,
+        plan.version.clone(),
+        Platform::current(),
+        hash.as_str(),
+    )
+    .ok_or_else(invalid)
+}
+
+/// A published extension matched against this application's embedded pins.
+/// No persisted local record or mtime can establish executable integrity.
+pub struct VerifiedBuild {
+    dir: PathBuf,
+    plan: InstallPlan,
+    identity: BuildIdentity,
+}
+
+impl VerifiedBuild {
+    pub fn open(root: &Path, kind: KernelKind) -> io::Result<Self> {
+        let plan = pinned_plan(kind).map_err(io::Error::other)?;
+        Self::open_plan(root, plan)
+    }
+
+    fn open_plan(root: &Path, plan: InstallPlan) -> io::Result<Self> {
+        let mut dir = root.to_owned();
+        for component in [plan.kind.id(), "versions", plan.expected_sha256.as_str()] {
+            dir.push(component);
+            if !dir.symlink_metadata()?.is_dir() {
+                return Err(invalid());
+            }
+        }
+        let identity = pinned_identity(&plan)?;
+        verify_files(&dir, &plan)?;
+        Ok(Self {
+            dir,
+            plan,
+            identity,
+        })
+    }
+
+    #[must_use]
+    pub const fn identity(&self) -> &BuildIdentity {
+        &self.identity
+    }
+
+    #[must_use]
+    pub fn executable(&self) -> PathBuf {
+        self.dir.join(self.plan.install_name)
+    }
+
+    pub fn verify(&self) -> io::Result<()> {
+        verify_files(&self.dir, &self.plan)
+    }
+}
+
+fn verify_files(dir: &Path, plan: &InstallPlan) -> io::Result<()> {
+    if !dir.symlink_metadata()?.is_dir() || fs::read_dir(dir)?.count() != plan.files.len() {
         return Err(invalid());
     }
     #[cfg(unix)]
@@ -192,11 +224,7 @@ fn verify_files(
             return Err(invalid());
         }
     }
-    for (name, expected) in std::iter::once((executable, &identity.executable_sha256)).chain(
-        companions
-            .iter()
-            .map(|item| (item.path.as_str(), &item.sha256)),
-    ) {
+    for (name, expected) in &plan.files {
         let path = dir.join(name);
         let meta = path.symlink_metadata()?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_UNPACKED {
@@ -205,7 +233,11 @@ fn verify_files(
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
-            let mode = if name == executable { 0o700 } else { 0o600 };
+            let mode = if name == plan.install_name {
+                0o700
+            } else {
+                0o600
+            };
             if meta.mode() & 0o7777 != mode || meta.nlink() != 1 {
                 return Err(invalid());
             }
@@ -220,7 +252,7 @@ fn verify_files(
             }
             digest.update(buffer.get(..read).ok_or_else(invalid)?);
         }
-        if hex::encode(digest.finalize()) != *expected {
+        if hex::encode(digest.finalize()) != expected.as_str() {
             return Err(invalid());
         }
     }
@@ -231,7 +263,7 @@ struct Extraction<'a> {
     dir: &'a Path,
     members: BTreeMap<&'a str, &'a str>,
     remaining: u64,
-    hashes: BTreeMap<String, String>,
+    written: usize,
 }
 
 impl Extraction<'_> {
@@ -295,7 +327,6 @@ impl Extraction<'_> {
             .create_new(true)
             .write(true)
             .open(self.dir.join(name))?;
-        let mut digest = Sha256::new();
         let mut buffer = [0; 16384];
         let mut written = 0;
         loop {
@@ -309,14 +340,12 @@ impl Extraction<'_> {
             }
             let chunk = buffer.get(..n).ok_or_else(invalid)?;
             output.write_all(chunk)?;
-            digest.update(chunk);
         }
         if written != size {
             return Err(invalid());
         }
         output.sync_all()?;
-        self.hashes
-            .insert(name.to_owned(), hex::encode(digest.finalize()));
+        self.written += 1;
         Ok(())
     }
 }

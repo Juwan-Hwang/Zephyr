@@ -205,6 +205,7 @@ fn plan(channel: Channel<'_>, os: &str, arch: &str, v3: bool) -> Result<InstallP
         member,
         extra: Vec::new(),
         companions: Vec::new(),
+        files: std::collections::BTreeMap::new(),
         install_name: DESCRIPTOR.primary_binary_name(platform),
     })
 }

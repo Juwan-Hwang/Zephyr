@@ -57,6 +57,9 @@ pub struct AssetSpec {
     pub member: Option<String>,
     #[serde(default)]
     pub extra: Vec<String>,
+    /// Installed basenames mapped to hashes of the uncompressed files.
+    #[serde(default)]
+    pub files: BTreeMap<String, Sha256Hex>,
 }
 
 impl AssetSpec {
@@ -67,6 +70,7 @@ impl AssetSpec {
         let extra: Vec<_> = self.extra.iter().map(|path| expand(path)).collect();
         if !self.name.contains("{ver}")
             || !safe_component(&name)
+            || !self.files.keys().all(|name| safe_component(name))
             || !member
                 .iter()
                 .chain(&extra)
@@ -78,6 +82,7 @@ impl AssetSpec {
             name,
             member,
             extra,
+            files: self.files.clone(),
             sha256: self.sha256.clone(),
             size: self.size,
         })
