@@ -438,3 +438,47 @@ fn unpublished_retries_and_failed_restores_cannot_reuse_their_instance() -> Test
     }
     Ok(())
 }
+
+#[test]
+fn breaker_keeps_the_restored_instance_and_any_later_claim_across_stop() -> Test {
+    let a = change(1).target;
+    let b = change(3);
+    let restored = Snapshot {
+        run: change(4).target.run,
+        ..a
+    };
+    let live = Journal::default()
+        .prepare(b, Some(a))?
+        .apply(b, Some(a))?
+        .restore(b, restored.run, false)?
+        .finish_restore(b, restored.run, Some(restored))?;
+    let retry = live.claim_restart(restored.run, change(5).target.run)?;
+    for (state, minimum) in [(live, 5), (retry, 6)] {
+        let stopped = state.restart_failed(restored)?.stop()?;
+        let decoded: Journal = serde_json::from_slice(&serde_json::to_vec(&stopped)?)?;
+        assert_eq!(
+            decoded
+                .active()
+                .ok_or(Error::Invalid)?
+                .next_launch_instance(restored.run)?,
+            u64::from(minimum)
+        );
+        for instance in 4..minimum {
+            assert_eq!(
+                decoded.prepare_after_stop(change(instance)),
+                Err(Error::Stale)
+            );
+        }
+        let fresh = change(minimum);
+        let published = decoded
+            .prepare_after_stop(fresh)?
+            .apply(fresh, None)?
+            .verified(fresh)?;
+        assert_eq!(
+            published.active().and_then(Transition::current),
+            Some(fresh.target)
+        );
+        assert_eq!(published.restart_failed(restored), Err(Error::Stale));
+    }
+    Ok(())
+}

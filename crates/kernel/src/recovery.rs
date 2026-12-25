@@ -534,7 +534,15 @@ impl Journal {
         {
             return Err(Error::Stale);
         }
-        self.advance(active.change, active.stage, Stage::RecoveryFailed)
+        let mut next = self.advance(active.change, active.stage, Stage::RecoveryFailed)?;
+        // Exhausting the retry budget can bypass claim_restart. Once we
+        // leave Restored the stage no longer carries the published run.
+        // An outstanding claim, when present, already has a higher instance
+        // in this session (or belongs to the new app session).
+        if let Stage::Restored(run) = active.stage {
+            next.active.as_mut().ok_or(Error::Stale)?.attempted = active.attempted.or(Some(run));
+        }
+        Ok(next)
     }
 
     /// A failed start, missing proof or wrong snapshot must never publish a
