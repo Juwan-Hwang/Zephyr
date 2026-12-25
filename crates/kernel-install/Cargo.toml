@@ -15,5 +15,8 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [lints]
 workspace = true

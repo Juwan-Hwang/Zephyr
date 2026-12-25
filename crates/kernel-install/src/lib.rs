@@ -1,6 +1,8 @@
 //! Offline verification and same-volume staging for desktop kernel extensions.
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod linux;
 mod probe;
 pub use probe::ProbedBuild;
 
@@ -250,7 +252,23 @@ fn verify_files(dir: &Path, plan: &InstallPlan) -> io::Result<()> {
             }
         }
         let mut digest = Sha256::new();
-        let mut file = File::open(path)?.take(MAX_UNPACKED + 1);
+        let opened = File::open(path)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let actual = opened.metadata()?;
+            if actual.uid() != rustix::process::geteuid().as_raw()
+                || actual.dev() != meta.dev()
+                || actual.ino() != meta.ino()
+            {
+                return Err(invalid());
+            }
+            if linux::inspect(&opened)? == linux::FileCapabilities::Tun && name != plan.install_name
+            {
+                return Err(invalid());
+            }
+        }
+        let mut file = opened.take(MAX_UNPACKED + 1);
         let mut buffer = [0_u8; 8192];
         loop {
             let read = file.read(&mut buffer)?;
