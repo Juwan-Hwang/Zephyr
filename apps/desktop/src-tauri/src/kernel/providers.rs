@@ -477,4 +477,111 @@ mod tests {
         assert_ne!(expected, policy(&["ab"], &["c"], None));
         assert_ne!(expected, policy(&["ab", "c"], &[], Some("dns: {}")));
     }
+
+    #[tokio::test]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
+    async fn official_managed_dependencies_are_pinned_before_check(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use zephyr_kernel::{extension::pinned_plan, KernelKind};
+        use zephyr_kernel_install::{StagedBuild, VerifiedBuild};
+        let home = tempfile::tempdir()?;
+        let kind = KernelKind::SingBox;
+        let plan = pinned_plan(kind)?;
+        let name = plan
+            .url
+            .path()
+            .rsplit('/')
+            .next()
+            .ok_or("missing filename")?;
+        let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+        let archive = fs::read(PathBuf::from(releases).join(name))?;
+        let build = StagedBuild::pinned(home.path(), kind, &archive)?.install()?;
+        let local = home.path().join("local.yaml");
+        fs::write(&local, b"payload: [local.invalid]\n")?;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = server.local_addr()?;
+        let policy = Arc::new(Policy::new(
+            "test".to_owned(),
+            home.path().to_owned(),
+            BTreeSet::from(["local.yaml".to_owned()]),
+            BTreeSet::from([format!("http://{addr}/list")]),
+            None,
+        ));
+        let text = include_str!("testdata/managed-dependencies.yaml")
+            .replace("PORT", &addr.port().to_string());
+        let input = Arc::new(Input {
+            source: text.into(),
+            controller_port: 19090,
+            secret: "abcdefghijklmnopqrstuvwxyz012345".to_owned(),
+            approved_native_revision: None,
+            speed: None,
+            selections: Vec::new(),
+        });
+        let body = r#"{"version":3,"rules":[{"domain":["remote.invalid"]}]}"#;
+        let receive = async move {
+            let (mut conn, _) = server.accept().await?;
+            let mut request = [0; 2048];
+            let _count = conn.read(&mut request).await?;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            conn.write_all(response.as_bytes()).await
+        };
+        let store = Store::default();
+        let check = Box::pin(store.check(
+            Arc::clone(&policy),
+            Arc::clone(&input),
+            build,
+            Arc::new(|| true),
+        ));
+        let (first, ()) = tokio::time::timeout(Duration::from_secs(45), async {
+            tokio::try_join!(
+                async {
+                    check
+                        .await
+                        .map_err(|e| std::io::Error::other(format!("first check {e:?}")))
+                },
+                receive
+            )
+        })
+        .await??;
+        let checked = first.checked(false).map_err(|_e| "stale")?;
+        checked.verify()?;
+        assert!(fs::read(checked.path())? == first.audited().bytes());
+        assert_eq!(first.provider_count(), 1);
+        assert!(first.stale_ages().is_empty());
+        let (path, bytes) = first
+            .audited()
+            .files()
+            .first_key_value()
+            .ok_or("missing rule")?;
+        assert_eq!(&**bytes, body.as_bytes());
+        assert_eq!(
+            fs::read(checked.working_directory().join(path))?,
+            body.as_bytes()
+        );
+        // Server is gone. This must be a fresh hit, while the file must be reread.
+        let probe = || VerifiedBuild::open(home.path(), kind)?.probe();
+        let second = store
+            .check(
+                Arc::clone(&policy),
+                Arc::clone(&input),
+                probe()?,
+                Arc::new(|| true),
+            )
+            .await
+            .map_err(|e| format!("second check {e:?}"))?;
+        assert!(second.stale_ages().is_empty());
+        fs::remove_file(local)?;
+        assert!(matches!(
+            store
+                .check(policy, input, probe()?, Arc::new(|| true))
+                .await,
+            Err(Issue::Fetch(Failure::File))
+        ));
+        checked.verify()?;
+        Ok(())
+    }
 }

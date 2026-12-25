@@ -1,0 +1,8 @@
+mixed-port: 17890
+external-controller: 127.0.0.1:19090
+secret: abcdefghijklmnopqrstuvwxyz012345
+proxies: []
+rule-providers:
+  local: {type: file, behavior: domain, path: ./local.yaml}
+  remote: {type: http, behavior: domain, format: sing-box-json, url: 'http://127.0.0.1:PORT/list', interval: 3600}
+rules: ['RULE-SET,local,REJECT', 'RULE-SET,remote,REJECT', 'MATCH,DIRECT']

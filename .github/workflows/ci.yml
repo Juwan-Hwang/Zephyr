@@ -208,6 +208,18 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
+      - name: Verify desktop dependency preparation against the pinned build
+        env:
+          ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
+        shell: bash
+        run: |
+          python3 scripts/kernel_manifest.py fetch-host-extension "$ZEPHYR_RELEASE_DIR"
+          cargo llvm-cov --workspace --locked --no-report --lib -j 2 -- \
+            --ignored --exact --color never \
+            kernel::providers::tests::official_managed_dependencies_are_pinned_before_check \
+            | tee "$RUNNER_TEMP/desktop-kernel-check.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/desktop-kernel-check.log"
+
       - name: Run Rust tests (debug, with coverage)
         # cargo-llvm-cov runs the same test suite under coverage
         # instrumentation and writes an lcov report for Codecov.
