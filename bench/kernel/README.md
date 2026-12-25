@@ -23,3 +23,11 @@ python3 -B bench/kernel/baseline.py "$KERNEL_DIR" --rounds 30 > "$LOG_DIR/mihomo
 资源口径为单个裸内核进程的累计 CPU 时间、采样结束时的 PSS 和进程峰值 RSS。分位数取向上取整的秩。该数据只覆盖回环 IPv4 TCP 和规则热重载。桌面端、其他 GUI、TUN、DNS、UDP、IPv6、崩溃恢复、吞吐和空闲开销需单独测量。共享构建机样本只用于调试，不能用于性能放行或竞品排名。
 
 交接截止时间从发出 PUT 算起 2 秒。只接受发出后开始、截止前或恰好截止时完成且返回 B 的请求。超时保留原始采样与长连接状态。汇总中的 all 包含所有可用数值，success 仅含无错误、未超时、无失效请求、无旁路或错误目标且旧连接存活的完整轮次。没有成功轮次时该组分位数为 null。reload_timeouts 统计超时轮次，failures 统计失败请求，两者独立。
+
+## Linux 裸 sing-box 回环 DNS
+
+将 ZEPHYR_SINGBOX_DIR 指向已解出的官方构建目录。测试按 kernels.toml 验证程序和配套库摘要，在隔离目录运行 check 和 run。分别通过 127.0.0.1 和 ::1 向 DNS 入口发 UDP、TCP 查询。独立 UDP 上游只回答两个固定的 .invalid 问题，核对每个请求的去向、应答与次数。此项使用手写最小配置，覆盖监听与劫持语义。桌面翻译和 TUN 实流需另测。
+
+~~~sh
+ZEPHYR_SINGBOX_DIR="$KERNEL_DIR" python3 -B -m unittest discover -s bench/kernel -p test_dns.py
+~~~
