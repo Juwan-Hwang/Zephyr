@@ -319,6 +319,13 @@ mod tests {
             )
         };
         let text = "rule-providers:\n  local: {type: file, behavior: domain, path: rules/local.yaml}\nrules: ['RULE-SET,local,REJECT','MATCH,DIRECT']\n";
+        assert!(prepare(text, &BTreeMap::new()).is_err());
+        assert!(prepare(
+            "proxy-providers: {p: {type: file, path: nodes.yaml}}",
+            &pins
+        )
+        .is_err());
+        assert!(prepare("rule-providers: {r: {type: http, path: local.yaml}}", &pins).is_err());
         let checked = prepare(text, &pins)?;
         assert_eq!(checked.delivered(), text.as_bytes());
         assert!(prepare("rules: ['MATCH,missing']\n", &pins).is_err());

@@ -107,6 +107,11 @@ impl BundledCheck {
             return Err(invalid());
         }
         source.verify_projection()?;
+        let required =
+            zephyr_kernel::mihomo::rollback_files(source.delivered).ok_or_else(invalid)?;
+        if !required.iter().eq(dependencies.keys()) {
+            return Err(invalid());
+        }
         launch.confirm()?;
         let directory = private_workspace(root, ".rollback-")?;
         let work = directory.path();

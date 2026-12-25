@@ -1,7 +1,9 @@
 //! The mihomo adapter.
 
 mod choices;
+mod dependencies;
 pub use choices::Choices;
+pub use dependencies::rollback_files;
 pub mod dist;
 mod launch;
 
