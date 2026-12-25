@@ -360,6 +360,7 @@ impl Supervisor {
                         exit.report.class = kernel.classify_exit(&text);
                     }
                 }
+                crate::kernel::prepared::native::exit::dispatch(&handle, &exit.report);
                 crate::backend_event::emit_to_main(&handle, "kernel-exited", exit.report);
             }
         });

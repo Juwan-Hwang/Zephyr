@@ -1,5 +1,6 @@
 //! Only a locally reviewed plan may enter the native launch path. A picker
 //! approval permits a check, never a launch or a system proxy takeover.
+pub(crate) mod exit;
 mod observe;
 use super::{
     admission::Lifecycle, install, managed, AppHandle, Base, Delivery, Issue, NativeDraft,
