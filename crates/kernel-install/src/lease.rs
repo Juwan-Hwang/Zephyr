@@ -131,6 +131,31 @@ mod tests {
     use std::error::Error;
 
     #[test]
+    fn malformed_store_and_lock_are_never_reinstallable() -> Result<(), Box<dyn Error>> {
+        use crate::transfer::Failure;
+        for component in ["versions", ".leases"] {
+            let root = tempfile::tempdir()?;
+            let (plan, bytes) = crate::tests::fixture(b"first", false)?;
+            let dir = StagedBuild::extract(root.path(), plan.clone(), &bytes)?.publish()?;
+            let path = root.path().join(plan.kind.id()).join(component);
+            if component == "versions" {
+                fs::rename(&path, root.path().join("backup"))?;
+            }
+            fs::write(&path, b"unrelated")?;
+            assert!(matches!(
+                VerifiedBuild::lookup_plan(root.path(), plan.clone()),
+                Err(Failure::Store)
+            ));
+            assert!(remove(root.path(), &plan).is_err());
+            assert_eq!(fs::read(path)?, b"unrelated");
+            if component == ".leases" {
+                assert!(dir.exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_absent_directories_allow_a_new_download() -> Result<(), Box<dyn Error>> {
         use crate::transfer::Failure;
         let root = tempfile::tempdir()?;

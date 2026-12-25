@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, Manager as _};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
 use zephyr_kernel::{
     compat::{renderer_supports, Compatibility, ReleaseHint},
     dist::InstallPlan,
@@ -22,13 +22,15 @@ use zephyr_kernel_install::{
     StagedBuild, VerifiedBuild,
 };
 
+type Presence = Result<bool, Failure>;
+
 #[derive(Default)]
 struct State {
     jobs: Transfers,
     removing: BTreeSet<KernelKind>,
     interrupt: BTreeMap<KernelKind, Arc<Notify>>,
-    present: BTreeMap<KernelKind, Result<bool, Failure>>,
-    lookup: BTreeMap<KernelKind, uuid::Uuid>,
+    present: BTreeMap<KernelKind, Presence>,
+    lookup: BTreeMap<KernelKind, Arc<OnceCell<Presence>>>,
     latest: BTreeMap<KernelKind, ReleaseHint>,
     discovery: BTreeMap<KernelKind, uuid::Uuid>,
 }
@@ -37,6 +39,42 @@ struct State {
 pub(crate) struct Installations(Arc<Mutex<State>>);
 
 impl Installations {
+    /// All readers share a cell until the next installation or retirement.
+    /// Never hold the store mutex over the disk read or while waiting for it.
+    async fn inspect(
+        &self,
+        kind: KernelKind,
+        read: impl FnOnce() -> Presence + Send + 'static,
+    ) -> Result<(), &'static str> {
+        let cell = {
+            let mut state = self.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+            if matches!(
+                state.present.get(&kind),
+                Some(Ok(_) | Err(Failure::Corrupt))
+            ) {
+                return Ok(());
+            }
+            Arc::clone(state.lookup.entry(kind).or_default())
+        };
+        let result = *cell
+            .get_or_init(|| async move {
+                tokio::task::spawn_blocking(read)
+                    .await
+                    .unwrap_or(Err(Failure::Store))
+            })
+            .await;
+        let mut state = self.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+        if state
+            .lookup
+            .get(&kind)
+            .is_some_and(|current| Arc::ptr_eq(current, &cell))
+        {
+            state.lookup.remove(&kind);
+            state.present.insert(kind, result);
+        }
+        Ok(())
+    }
+
     fn active(&self, worker: Worker) -> bool {
         self.0.lock().is_ok_and(|state| state.jobs.active(worker))
     }
@@ -130,31 +168,13 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             .map_err(|_error| "KERNEL_INVALID_MANIFEST")?;
         // First access after restart rechecks the files off the UI thread.
         // Never spawn, download or examine any profile just to populate a list.
-        let request = uuid::Uuid::new_v4();
-        let needs_lookup = {
-            let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
-            let needed = plan.is_some()
-                && !matches!(
-                    state.present.get(&kind),
-                    Some(Ok(_) | Err(Failure::Corrupt))
-                );
-            if needed {
-                state.lookup.insert(kind, request);
-            }
-            needed
-        };
-        if needs_lookup {
+        if plan.is_some() {
             let directory = root(&app)?;
-            let found = tauri::async_runtime::spawn_blocking(move || {
-                VerifiedBuild::lookup(&directory, kind).map(|build| build.is_some())
-            })
-            .await
-            .map_err(|_join| "KERNEL_STORE_UNAVAILABLE")?;
-            let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
-            if state.lookup.get(&kind) == Some(&request) {
-                state.lookup.remove(&kind);
-                state.present.insert(kind, found);
-            }
+            store
+                .inspect(kind, move || {
+                    VerifiedBuild::lookup(&directory, kind).map(|build| build.is_some())
+                })
+                .await?;
         }
         let state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
         let (progress, received_bytes, features) = match state.jobs.progress(kind) {
@@ -440,6 +460,54 @@ fn download_url(plan: &InstallPlan, mirror: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn overlapping_reads_share_work_and_cannot_undo_retirement() -> Result<(), &'static str> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let kind = KernelKind::SingBox;
+        for retire in [false, true] {
+            let store = Installations::default();
+            let count = Arc::new(AtomicUsize::new(0));
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let first_count = Arc::clone(&count);
+            let first = store.inspect(kind, move || {
+                first_count.fetch_add(1, Ordering::Relaxed);
+                let _ = started.send(());
+                wait.recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|_timeout| Failure::Store)?;
+                Ok(true)
+            });
+            let second_count = Arc::clone(&count);
+            let second = async {
+                ready.await.map_err(|_closed| "missing reader")?;
+                let read = store.inspect(kind, move || {
+                    second_count.fetch_add(1, Ordering::Relaxed);
+                    Ok(true)
+                });
+                tokio::pin!(read);
+                tokio::select! {
+                    biased;
+                    result = &mut read => return result,
+                    () = tokio::task::yield_now() => {}
+                }
+                if retire {
+                    let mut state = store.0.lock().map_err(|_poison| "busy")?;
+                    state.lookup.remove(&kind);
+                    state.present.insert(kind, Ok(false));
+                }
+                release.send(()).map_err(|_closed| "reader gone")?;
+                read.await
+            };
+            tokio::try_join!(first, second)?;
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                store.0.lock().map_err(|_poison| "busy")?.present.get(&kind),
+                Some(&Ok(!retire))
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn inspection_errors_never_admit_a_download() -> Result<(), &'static str> {

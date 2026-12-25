@@ -210,40 +210,49 @@ impl VerifiedBuild {
         Self::lookup_plan(root, plan)
     }
 
-    fn lookup_plan(root: &Path, plan: InstallPlan) -> Result<Option<Self>, transfer::Failure> {
-        Self::inspect_plan(root, plan).map_err(|error| {
-            if error.kind() == io::ErrorKind::WouldBlock {
-                transfer::Failure::Busy
-            } else if error.kind() == io::ErrorKind::InvalidData {
-                transfer::Failure::Corrupt
-            } else {
-                transfer::Failure::Store
-            }
-        })
-    }
-
     fn open_plan(root: &Path, plan: InstallPlan) -> io::Result<Self> {
-        Self::inspect_plan(root, plan)?.ok_or_else(|| io::ErrorKind::NotFound.into())
+        Self::lookup_plan(root, plan)
+            .map_err(|failure| {
+                if failure == transfer::Failure::Busy {
+                    io::ErrorKind::WouldBlock.into()
+                } else if failure == transfer::Failure::Corrupt {
+                    invalid()
+                } else {
+                    io::Error::other(failure.code())
+                }
+            })?
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
-    fn inspect_plan(root: &Path, plan: InstallPlan) -> io::Result<Option<Self>> {
+    fn lookup_plan(root: &Path, plan: InstallPlan) -> Result<Option<Self>, transfer::Failure> {
+        use transfer::Failure;
         let mut dir = root.to_owned();
         for component in [plan.kind.id(), "versions", plan.expected_sha256.as_str()] {
             dir.push(component);
             match dir.symlink_metadata() {
                 Ok(meta) if meta.is_dir() => {}
-                Ok(_) => return Err(invalid()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error),
+                Ok(_) | Err(_) => return Err(Failure::Store),
             }
         }
-        let guard = lease::acquire(&root.join(plan.kind.id()), &plan)?;
-        let identity = pinned_identity(&plan)?;
-        verify_files(&dir, &plan).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                invalid()
+        let guard = lease::acquire(&root.join(plan.kind.id()), &plan).map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                Failure::Busy
             } else {
-                error
+                Failure::Store
+            }
+        })?;
+        let identity = pinned_identity(&plan).map_err(|_manifest| Failure::Store)?;
+        // Only the contents of a real build directory can be repaired by
+        // retirement. Never offer to remove a malformed store or lease path.
+        verify_files(&dir, &plan).map_err(|error| {
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+            ) {
+                Failure::Corrupt
+            } else {
+                Failure::Store
             }
         })?;
         Ok(Some(Self {
