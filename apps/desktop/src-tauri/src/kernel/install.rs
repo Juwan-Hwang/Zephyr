@@ -282,22 +282,32 @@ pub(crate) async fn uninstall_kernel(app: AppHandle, kind: KernelKind) -> Result
                 return Err("KERNEL_STORE_BUSY");
             }
         }
-        let result = zephyr_kernel_install::uninstall(&directory, kind);
-        let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
-        state.removing.remove(&kind);
-        if result.is_ok() {
-            state.jobs.forget(kind);
-            state.lookup.remove(&kind);
-            state.present.insert(kind, Ok(false));
-        }
-        drop(state);
-        result.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                "KERNEL_IN_USE"
-            } else {
-                "KERNEL_REMOVE_FAILED"
+        let retired = zephyr_kernel_install::uninstall(&directory, kind);
+        {
+            let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+            if retired.is_ok() {
+                state.jobs.forget(kind);
+                state.lookup.remove(&kind);
+                state.present.insert(kind, Ok(false));
             }
-        })
+        }
+        let result = match retired {
+            Ok(build) => {
+                super::version_cache::forget(&directory, kind);
+                build
+                    .cleanup()
+                    .map_err(|_error| "KERNEL_REMOVED_CLEANUP_PENDING")
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err("KERNEL_IN_USE"),
+            Err(_) => Err("KERNEL_REMOVE_FAILED"),
+        };
+        store
+            .0
+            .lock()
+            .map_err(|_poison| "KERNEL_STORE_BUSY")?
+            .removing
+            .remove(&kind);
+        result
     })
     .await
     .map_err(|_join| "KERNEL_STORE_UNAVAILABLE")?

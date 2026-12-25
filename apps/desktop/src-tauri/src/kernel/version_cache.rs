@@ -85,7 +85,19 @@ fn save(root: &Path, kind: KernelKind, stamp: Stamp, version: &str) {
             version: version.to_owned(),
         },
     );
-    if let Ok(text) = serde_json::to_string(&labels) {
+    write_labels(root, &labels);
+}
+
+pub(super) fn forget(root: &Path, kind: KernelKind) {
+    let Ok(_guard) = WRITER.lock() else { return };
+    let Some(mut labels) = load(root) else { return };
+    if labels.remove(&kind).is_some() {
+        write_labels(root, &labels);
+    }
+}
+
+fn write_labels(root: &Path, labels: &Labels) {
+    if let Ok(text) = serde_json::to_string(labels) {
         if text.len() as u64 <= LIMIT {
             let _ = write_file_secure_atomic(&root.join("installed.json"), &text);
         }

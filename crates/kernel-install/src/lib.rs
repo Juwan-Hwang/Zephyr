@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod lease;
-pub use lease::uninstall;
+pub use lease::{uninstall, RetiredBuild};
 #[cfg(target_os = "linux")]
 mod linux;
 mod probe;
@@ -191,7 +191,7 @@ fn pinned_identity(plan: &InstallPlan) -> io::Result<BuildIdentity> {
 /// A published extension matched against this application's embedded pins.
 /// No persisted local record or mtime can establish executable integrity.
 pub struct VerifiedBuild {
-    _lease: File,
+    _lease: lease::Lease,
     dir: PathBuf,
     plan: InstallPlan,
     identity: BuildIdentity,

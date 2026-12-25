@@ -1,10 +1,10 @@
 //! The lock file has a stable name outside the removable build. Keep the shared
 //! handle alive for as long as any candidate, primary, helper or rollback needs it.
-use crate::{child_dir, invalid, private_workspace};
+use crate::{child_dir, invalid};
 use std::{
     fs::{self, File},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use zephyr_kernel::{dist::InstallPlan, extension::pinned_plan, KernelKind};
 
@@ -30,36 +30,98 @@ fn lock_file(home: &Path, plan: &InstallPlan) -> io::Result<File> {
     }
 }
 
-pub(super) fn acquire(home: &Path, plan: &InstallPlan) -> io::Result<File> {
-    let file = lock_file(home, plan)?;
-    file.try_lock_shared()?;
-    Ok(file)
+/// Release explicitly before close, including on filesystems that defer close.
+pub(super) struct Lease(File);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
-/// Retire exactly the pinned extension. No user path, arbitrary version or
-/// bundled program can be supplied. A busy build remains entirely untouched.
-pub fn uninstall(root: &Path, kind: KernelKind) -> io::Result<()> {
+pub(super) fn acquire(home: &Path, plan: &InstallPlan) -> io::Result<Lease> {
+    let file = lock_file(home, plan)?;
+    file.try_lock_shared()?;
+    Ok(Lease(file))
+}
+
+/// Returning this value is the commit point. At this point the build is
+/// unavailable, even if syncing or reclaiming disk space subsequently fails.
+#[must_use = "invalidate installation evidence before finishing cleanup"]
+pub struct RetiredBuild {
+    _exclusive: Lease,
+    versions: PathBuf,
+    retired: PathBuf,
+}
+
+impl RetiredBuild {
+    pub fn cleanup(self) -> io::Result<()> {
+        self.cleanup_with(sync_dir, |path| fs::remove_dir_all(path))
+    }
+
+    fn cleanup_with(
+        self,
+        sync: impl Fn(&Path) -> io::Result<()>,
+        delete: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let parent = self.retired.parent().ok_or_else(invalid)?;
+        sync(&self.versions)?;
+        sync(parent)?;
+        if is_directory(&self.retired)? {
+            delete(&self.retired)?;
+        }
+        sync(parent)
+    }
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn is_directory(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(invalid()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Retire only a pinned extension. Repeating the operation while the build is
+/// absent reclaims a previous interrupted retirement under the same lease.
+pub fn uninstall(root: &Path, kind: KernelKind) -> io::Result<RetiredBuild> {
     let plan = pinned_plan(kind).map_err(io::Error::other)?;
     remove(root, &plan)
 }
 
-fn remove(root: &Path, plan: &InstallPlan) -> io::Result<()> {
+fn remove(root: &Path, plan: &InstallPlan) -> io::Result<RetiredBuild> {
     let home = root.join(plan.kind.id());
     let versions = home.join("versions");
     let target = versions.join(plan.expected_sha256.as_str());
-    for dir in [&home, &versions, &target] {
+    for dir in [&home, &versions] {
         if !dir.symlink_metadata()?.is_dir() {
             return Err(invalid());
         }
     }
-    let exclusive = lock_file(&home, plan)?;
-    exclusive.try_lock()?;
-    let retired = private_workspace(&home, ".retired-")?;
-    fs::rename(&target, retired.path().join("build"))?;
-    #[cfg(unix)]
-    File::open(&versions)?.sync_all()?;
-    drop(exclusive);
-    retired.close()
+    let file = lock_file(&home, plan)?;
+    file.try_lock()?;
+    let exclusive = Lease(file);
+    let retired = child_dir(&home, ".retired")?.join(plan.expected_sha256.as_str());
+    if is_directory(&target)? {
+        if is_directory(&retired)? {
+            fs::remove_dir_all(&retired)?;
+        }
+        fs::rename(target, &retired)?;
+    }
+    Ok(RetiredBuild {
+        _exclusive: exclusive,
+        versions,
+        retired,
+    })
 }
 
 #[cfg(test)]
@@ -89,6 +151,40 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_failures_leave_a_retryable_retired_build() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let (plan, bytes) = crate::tests::fixture(b"first", false)?;
+        for fail_sync in [true, false] {
+            let dir = StagedBuild::extract(root.path(), plan.clone(), &bytes)?.publish()?;
+            let committed = remove(root.path(), &plan)?;
+            let retired = committed.retired.clone();
+            assert!(!dir.exists());
+            assert!(retired.exists());
+            let result = committed.cleanup_with(
+                |_| {
+                    if fail_sync {
+                        Err(io::Error::other("sync"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| Err(io::Error::other("delete")),
+            );
+            assert_eq!(
+                result.err().map(|e| e.to_string()).as_deref(),
+                Some(if fail_sync { "sync" } else { "delete" })
+            );
+            assert!(matches!(
+                VerifiedBuild::lookup_plan(root.path(), plan.clone()),
+                Ok(None)
+            ));
+            remove(root.path(), &plan)?.cleanup()?;
+            assert!(!retired.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn primary_and_rollback_each_protect_the_whole_build() -> Result<(), Box<dyn Error>> {
         let root = tempfile::tempdir()?;
         let (plan, bytes) = crate::tests::fixture(b"first", false)?;
@@ -100,7 +196,7 @@ mod tests {
         assert!(remove(root.path(), &plan).is_err());
         backup.verify()?;
         drop(backup);
-        remove(root.path(), &plan)?;
+        remove(root.path(), &plan)?.cleanup()?;
         assert!(!dir.exists());
         assert!(uninstall(root.path(), KernelKind::Mihomo).is_err());
         Ok(())
