@@ -49,6 +49,7 @@ impl Managed {
 impl Translation {
     pub fn apply_host(mut self, host: &Host<'_>) -> Result<Managed, HostIssue> {
         verify_controller(&mut self, host)?;
+        apply_implicit_global(&mut self)?;
         apply_selections(&mut self)?;
         let log = match setting(&self.source, "log-level", "info").ok_or(HostIssue::Logging)? {
             "silent" => json!({"disabled":true}),
@@ -120,6 +121,56 @@ impl Translation {
         }
         Ok(Managed(self, host.profile_id.to_owned()))
     }
+}
+
+// Mihomo's built-in selector is independent of the first user group. Reserve
+// the actual reject outbound so a remembered rejection remains selectable.
+fn apply_implicit_global(translation: &mut Translation) -> Result<(), HostIssue> {
+    let invalid = HostIssue::InvalidOutput;
+    let entries = |key| {
+        translation
+            .source
+            .get(key)
+            .and_then(Yaml::as_sequence)
+            .into_iter()
+            .flatten()
+    };
+    if entries("proxy-groups")
+        .any(|group| group.get("name").and_then(Yaml::as_str) == Some("GLOBAL"))
+    {
+        return Ok(());
+    }
+    let mut members = vec!["DIRECT", "REJECT"];
+    let available: std::collections::BTreeSet<_> = ["outbounds", "endpoints"]
+        .into_iter()
+        .filter_map(|key| translation.output.get(key)?.as_array())
+        .flatten()
+        .filter_map(|node| node.get("tag")?.as_str())
+        .collect();
+    if available.contains("REJECT") {
+        return Err(invalid);
+    }
+    for entry in entries("proxies").chain(entries("proxy-groups")) {
+        let name = entry.get("name").and_then(Yaml::as_str).ok_or(invalid)?;
+        if available.contains(name) {
+            members.push(name);
+        }
+    }
+    let outbounds = translation
+        .output
+        .get_mut("outbounds")
+        .and_then(Json::as_array_mut)
+        .ok_or(invalid)?;
+    let global = outbounds
+        .iter_mut()
+        .find(|node| node.get("tag").and_then(Json::as_str) == Some("GLOBAL"))
+        .ok_or(invalid)?;
+    if global.get("type").and_then(Json::as_str) != Some("selector") {
+        return Err(invalid);
+    }
+    *global = json!({"type":"selector","tag":"GLOBAL","default":"DIRECT","outbounds":members});
+    outbounds.push(json!({"type":"block","tag":"REJECT"}));
+    Ok(())
 }
 
 // A DNS overlay can pin a live selection using mihomo's default-selected.

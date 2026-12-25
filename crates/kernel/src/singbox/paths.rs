@@ -295,16 +295,7 @@ fn check_automatic_groups(source: &Yaml, targets: &Index<'_>) -> Result<(), Path
 // The controller inserts GLOBAL when the source has no explicit group of
 // that name. Its ordered choices and default are also effective policy.
 fn global(source: &Yaml, targets: &Index<'_>) -> Result<(), PathIssue> {
-    let mut names = Vec::new();
-    let mut explicit = false;
-    for entry in list(source, "proxy-groups")? {
-        let tag = entry
-            .get("name")
-            .and_then(Yaml::as_str)
-            .ok_or(PathIssue::Graph)?;
-        explicit |= tag == "GLOBAL";
-        names.push(tag);
-    }
+    let mut names = vec!["DIRECT", "REJECT"];
     for entry in list(source, "proxies")? {
         let tag = entry
             .get("name")
@@ -314,9 +305,23 @@ fn global(source: &Yaml, targets: &Index<'_>) -> Result<(), PathIssue> {
             names.push(tag);
         }
     }
-    // Every additional output requires its own proven source mapping before
-    // it can be referenced by any route, selection or DNS server.
-    if names.len() + 1 + usize::from(!explicit) != targets.len() {
+    let mut explicit = false;
+    for entry in list(source, "proxy-groups")? {
+        let tag = entry
+            .get("name")
+            .and_then(Yaml::as_str)
+            .ok_or(PathIssue::Graph)?;
+        explicit |= tag == "GLOBAL";
+        names.push(tag);
+    }
+    // An explicit source group already accounts for GLOBAL. Only the
+    // implicit version introduces both GLOBAL and the block outbound.
+    let expected = if explicit {
+        names.len() - 1
+    } else {
+        names.len() + 1
+    };
+    if expected != targets.len() {
         return Err(PathIssue::Graph);
     }
     let (_, node) = targets
@@ -328,7 +333,11 @@ fn global(source: &Yaml, targets: &Index<'_>) -> Result<(), PathIssue> {
     if explicit {
         return Ok(());
     }
-    names.push("DIRECT");
+    if targets.get("REJECT").map(|(_, v)| *v)
+        != Some(&serde_json::json!({"type":"block","tag":"REJECT"}))
+    {
+        return Err(PathIssue::Global(ImpactCode::RejectionWeakened));
+    }
     let members = node
         .get("outbounds")
         .and_then(Json::as_array)
@@ -704,6 +713,60 @@ mod tests {
 
     #[test]
     fn automatic_global_must_keep_default_order_and_known_targets() -> Result<(), PathIssue> {
+        let global_mode = SOURCE.replace("MATCH,G", "MATCH,GLOBAL") + "mode: global\n";
+        for (text, expected) in [
+            (
+                global_mode.clone(),
+                json!(["DIRECT", "REJECT", "A", "B", "G"]),
+            ),
+            (
+                global_mode.replace(
+                    "proxy-groups: [{type: select, name: G, proxies: [A, DIRECT]}]",
+                    "proxy-groups: []",
+                ),
+                json!(["DIRECT", "REJECT", "A", "B"]),
+            ),
+        ] {
+            let rules = bound(&text)?;
+            let global = rules
+                .managed
+                .0
+                .output
+                .get("outbounds")
+                .and_then(Json::as_array)
+                .and_then(|nodes| {
+                    nodes
+                        .iter()
+                        .find(|v| v.get("tag").and_then(Json::as_str) == Some("GLOBAL"))
+                })
+                .ok_or(PathIssue::Graph)?;
+            assert_eq!(global.get("outbounds"), Some(&expected));
+            assert_eq!(global.get("default"), Some(&json!("DIRECT")));
+            rules.audit_paths(&[])?;
+            for member in ["REJECT", "A"] {
+                assert_eq!(
+                    rules
+                        .audit_paths(&[Selection {
+                            group: "GLOBAL",
+                            member,
+                            origin: SelectionOrigin::Remembered
+                        }])?
+                        .restore,
+                    vec![0]
+                );
+            }
+        }
+        let mut weakened = bound(SOURCE)?;
+        *weakened
+            .managed
+            .0
+            .output
+            .pointer_mut("/outbounds/5/type")
+            .ok_or(PathIssue::Graph)? = json!("direct");
+        assert_eq!(
+            weakened.audit_paths(&[]).err(),
+            Some(PathIssue::Global(ImpactCode::RejectionWeakened))
+        );
         let mut changed = bound(SOURCE)?;
         let global = changed
             .managed
@@ -712,7 +775,7 @@ mod tests {
             .pointer_mut("/outbounds/1")
             .and_then(Json::as_object_mut)
             .ok_or(PathIssue::Graph)?;
-        global.insert("default".to_owned(), json!("DIRECT"));
+        global.insert("default".to_owned(), json!("G"));
         assert_eq!(
             changed.audit_paths(&[]).err(),
             Some(PathIssue::Global(ImpactCode::SelectionLost))
@@ -723,7 +786,7 @@ mod tests {
             .0
             .output
             .pointer_mut("/outbounds/1/outbounds")
-            .ok_or(PathIssue::Graph)? = json!(["DIRECT", "G", "A", "B"]);
+            .ok_or(PathIssue::Graph)? = json!(["DIRECT", "REJECT", "G", "A", "B"]);
         assert_eq!(
             reordered.audit_paths(&[]).err(),
             Some(PathIssue::Global(ImpactCode::GroupLosesExit))
