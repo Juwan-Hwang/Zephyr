@@ -21,6 +21,8 @@ from test_resolution import IP, Receiver, Upstream, V6, request, serve
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from kernel_manifest import MANIFEST, unpack
 
+HEALTH = '127.0.0.3'
+HEALTH_RULE = 'IP-CIDR,127.0.0.3/32,DIRECT,no-resolve'
 SECRET = 'abcdefghijklmnopqrstuvwxyz012345'
 
 
@@ -35,7 +37,10 @@ def controller(port, path):
 
 @contextlib.contextmanager
 def run(directory, command, control, mixed):
-    with subprocess.Popen(command, cwd=directory, env={}, stdout=subprocess.DEVNULL,
+    # A listening socket can precede routing and provider initialization.
+    # Probe only a dedicated control destination before the first test flow.
+    with serve(socketserver.TCPServer((HEALTH, 0), Receiver)) as health, \
+         subprocess.Popen(command, cwd=directory, env={}, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as process:
         try:
             deadline = time.monotonic() + 8
@@ -43,8 +48,8 @@ def run(directory, command, control, mixed):
                 try:
                     if not controller(control, '/version').get('version'):
                         raise RuntimeError('missing kernel version')
-                    with socket.create_connection((IP, mixed), timeout=1):
-                        pass
+                    if request(mixed, HEALTH, health.server_address[1]) != 204 or not health.events:
+                        raise ConnectionError('routing not ready')
                     break
                 except OSError:
                     if time.monotonic() >= deadline:
@@ -62,22 +67,34 @@ def run(directory, command, control, mixed):
                 process.wait()
 
 
-def aaaa(port, label):
-    name = bytes([len(label)]) + label + bytes([7]) + b'invalid' + bytes(1)
-    question = name + struct.pack('!HH', 28, 1)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+def lookup(port, domain, kind=28, *, tcp=False):
+    name = b''.join(bytes([len(label)]) + label for label in domain.split(b'.')) + bytes(1)
+    question = name + struct.pack('!HH', kind, 1)
+    packet = struct.pack('!6H', 1, 256, 1, 0, 0, 0) + question
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as client:
         client.settimeout(3)
         client.connect((IP, port))
-        client.send(struct.pack('!6H', 1, 256, 1, 0, 0, 0) + question)
-        reply = client.recv(4096)
+        if tcp:
+            client.sendall(struct.pack('!H', len(packet)) + packet)
+            with client.makefile('rb') as stream:
+                size, = struct.unpack('!H', stream.read(2))
+                reply = stream.read(size)
+                if len(reply) != size:
+                    raise EOFError('truncated reply')
+        else:
+            client.send(packet)
+            reply = client.recv(4096)
     ident, flags, count, answers, _, _ = struct.unpack_from('!6H', reply)
     if (ident, flags & 0xFA0F, count, reply[12:12 + len(question)]) != (1, 0x8000, 1, question):
-        raise ValueError('invalid AAAA reply')
+        raise ValueError('invalid DNS reply')
     if answers == 0:
         return None
-    if answers != 1 or reply[-26:-22] != struct.pack('!HH', 28, 1):
-        raise ValueError('unexpected AAAA record')
-    return reply[-16:]
+    offset = 12 + len(question)
+    offset += 2 if reply[offset:].startswith(bytes.fromhex('c00c')) else len(name)
+    record, category, _, length = struct.unpack_from('!HHIH', reply, offset)
+    if (answers, record, category, length) != (1, kind, 1, 4 if kind == 1 else 16):
+        raise ValueError('unexpected DNS record')
+    return reply[offset + 10:offset + 10 + length]
 
 
 @unittest.skipUnless(os.environ.get('ZEPHYR_RENDER_FIXTURE'), 'requires both pinned builds and renderer')
@@ -100,9 +117,10 @@ class Managed(unittest.TestCase):
                 ports.add(dual_port(socket.AF_INET, IP))
             mixed, wire, control = ports
             fixtures = []
-            for fake in (False, True):
-                directory = root / ('fake' if fake else 'ordinary')
+            for scenario in ('ordinary', 'fake', 'hosts-off', 'node'):
+                directory = root / scenario
                 directory.mkdir()
+                fake = scenario == 'fake'
                 # IP-based filtering needs a real resolver. Exercise synthetic
                 # answers independently from that guarded routing path.
                 rules = ['MATCH,DIRECT'] if fake else [
@@ -110,11 +128,13 @@ class Managed(unittest.TestCase):
                     'IP-CIDR,127.0.0.1/32,REJECT',
                     'MATCH,DIRECT',
                 ]
+                if scenario == 'node':
+                    rules = ['MATCH,G']
                 source = f'''mixed-port: {mixed}
 external-controller: {IP}:{control}
 secret: {SECRET}
 ipv6: {str(fake).lower()}
-rules: {json.dumps(rules)}
+rules: {json.dumps([HEALTH_RULE, *rules])}
 dns:
   enable: true
   listen: '{IP}:{wire}'
@@ -126,10 +146,17 @@ dns:
   fake-ip-range6: 'fd00::1/64'
   fake-ip-filter: ['real.invalid']
 '''
+                if scenario == 'hosts-off':
+                    source += '  use-hosts: false\n  use-system-hosts: false\n'
+                if scenario == 'node':
+                    source += f'''  proxy-server-nameserver: ['{IP}:{dns.server_address[1]}']
+proxies: [{{name: E, type: http, server: localhost, port: {service}}}]
+proxy-groups: [{{name: G, type: select, proxies: [E]}}]
+'''
                 (directory / 'config.yaml').write_text(source)
                 fixtures.append(directory)
             subprocess.run([os.environ['ZEPHYR_RENDER_FIXTURE'], str(control), *fixtures],
-                           check=True, timeout=180)
+                           check=True, timeout=300)
             for directory in fixtures:
                 for command in ([root / 'mihomo', '-d', directory, '-f', directory / 'config.yaml'],
                                 [target, 'run', '-c', 'config.json']):
@@ -137,10 +164,23 @@ dns:
                         dns.events.clear()
                         web.events.clear()
                         local.events.clear()
-                        self.assertIsNone(aaaa(wire, b'synthetic'))
+                        if directory.name == 'node':
+                            self.assertEqual(controller(control, '/proxies/G')['now'], 'E')
+                            self.assertEqual(request(mixed, 'sample.invalid', 8081), 204)
+                            self.assertEqual(local.events, [b'CONNECT', b'GET'])
+                            self.assertEqual((dns.events, web.events), ([], []))
+                            continue
+                        if directory.name == 'hosts-off':
+                            self.assertEqual(lookup(wire, b'localhost', 1), socket.inet_aton('127.0.0.2'))
+                            self.assertEqual(len(dns.events), 1)
+                            continue
+                        self.assertEqual(lookup(wire, b'localhost', 1), socket.inet_aton(IP))
+                        self.assertEqual(lookup(wire, b'LOCALHOST', 1, tcp=True), socket.inet_aton(IP))
+                        self.assertIsNone(lookup(wire, b'localhost', tcp=True))
+                        self.assertIsNone(lookup(wire, b'synthetic.invalid'))
                         self.assertEqual(dns.events, [])
                         if directory.name == 'fake':
-                            self.assertEqual(aaaa(wire, b'real'), V6)
+                            self.assertEqual(lookup(wire, b'real.invalid'), V6)
                             self.assertEqual(len(dns.events), 1)
                             continue
                         for host in ('localhost', 'child.blocked.invalid'):
