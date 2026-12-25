@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use zephyr_kernel::{ExitClass, Kernel, KernelKind};
+use zephyr_kernel_install::CheckedConfig;
 
+#[cfg(all(test, target_os = "linux"))]
+mod extension_tests;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
@@ -69,14 +72,13 @@ pub struct ExitReport {
 
 struct PendingExit {
     report: ExitReport,
-    kernel: Kernel,
-    log: Option<PathBuf>,
+    log: Option<(Kernel, PathBuf)>,
 }
 
 struct Registration {
     owner: ProcessOwner,
-    kernel: Kernel,
-    log: Option<PathBuf>,
+    kind: KernelKind,
+    log: Option<(Kernel, PathBuf)>,
     exits: mpsc::UnboundedSender<PendingExit>,
 }
 
@@ -84,6 +86,9 @@ struct Process {
     child: Child,
     identity: Option<OwnedPid>,
     registration: Option<Registration>,
+    // Keep the directory and full build pinned until the child has stopped,
+    // even if start was cancelled while the monitor held the process lock.
+    checked: Option<Arc<CheckedConfig>>,
     requested: bool,
 }
 
@@ -94,14 +99,13 @@ impl Process {
         if let Some(reg) = self.registration.take() {
             let _ = reg.exits.send(PendingExit {
                 report: ExitReport {
-                    kind: reg.kernel.kind(),
+                    kind: reg.kind,
                     owner: reg.owner,
                     code: status.code(),
                     class: ExitClass::Unknown,
                     requested: self.requested,
                     process: self.identity,
                 },
-                kernel: reg.kernel,
                 log: reg.log,
             });
         }
@@ -167,6 +171,7 @@ impl From<Child> for ManagedChild {
             child,
             identity,
             registration: None,
+            checked: None,
             requested: false,
         })))
     }
@@ -274,9 +279,9 @@ impl Supervisor {
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
             while let Some(mut exit) = rx.recv().await {
-                if let Some(log) = exit.log {
+                if let Some((kernel, log)) = exit.log {
                     if let Ok(text) = log_tail(&log).await {
-                        exit.report.class = exit.kernel.classify_exit(&text);
+                        exit.report.class = kernel.classify_exit(&text);
                     }
                 }
                 crate::backend_event::emit_to_main(&handle, "kernel-exited", exit.report);
@@ -294,16 +299,56 @@ impl Supervisor {
         }
     }
 
-    pub(crate) fn spawn(command: &mut Command) -> std::io::Result<ManagedChild> {
+    fn spawn_untracked(command: &mut Command) -> std::io::Result<ManagedChild> {
         Self::configure(command);
         let child = command.spawn()?;
         #[cfg(target_os = "windows")]
         crate::core_manager::core::core_process::assign_core_to_job(&child);
-        let managed = ManagedChild::from(child);
+        Ok(ManagedChild::from(child))
+    }
+
+    pub(crate) fn spawn(command: &mut Command) -> std::io::Result<ManagedChild> {
+        let managed = Self::spawn_untracked(command)?;
         if let Some(supervisor) = SUPERVISOR.get() {
             supervisor.track(&managed);
         }
         Ok(managed)
+    }
+
+    /// Start only an externally checked extension, never a pending reload.
+    /// Run on the blocking pool: launch revalidates the build and attachments.
+    /// This establishes process ownership, not readiness or active status.
+    pub fn spawn_checked(
+        checked: CheckedConfig,
+        owner: ProcessOwner,
+    ) -> std::io::Result<ManagedChild> {
+        let supervisor = SUPERVISOR
+            .get()
+            .ok_or_else(|| std::io::Error::other("kernel supervisor not installed"))?;
+        let child = supervisor.start_checked(checked, owner)?;
+        tauri::async_runtime::spawn(monitor(Arc::downgrade(&child.0)));
+        Ok(child)
+    }
+
+    fn start_checked(
+        &self,
+        checked: CheckedConfig,
+        owner: ProcessOwner,
+    ) -> std::io::Result<ManagedChild> {
+        let mut command = checked.run_command()?;
+        let child = Self::spawn_untracked(&mut command)?;
+        {
+            let mut process = lock(&child.0);
+            process.registration = Some(Registration {
+                owner,
+                kind: checked.identity().kind,
+                log: None,
+                exits: self.exits.clone(),
+            });
+            process.checked = Some(Arc::new(checked));
+        }
+        self.track(&child);
+        Ok(child)
     }
 
     pub(crate) fn publish(
@@ -327,8 +372,8 @@ impl Supervisor {
     ) {
         lock(&child.0).registration = Some(Registration {
             owner,
-            kernel,
-            log,
+            kind: kernel.kind(),
+            log: log.map(|path| (kernel, path)),
             exits: self.exits.clone(),
         });
     }
