@@ -125,6 +125,7 @@ fn recover(home: &Path, path: &Path, record: &Path) -> io::Result<File> {
         }
         fs::remove_file(link)?;
     }
+    database.unlock()?;
     drop(database);
     let restored = open_private(path)?;
     if identity(&restored)? != expected {
@@ -159,6 +160,7 @@ pub(super) fn attach(path: &Path, link: &Path) -> io::Result<File> {
     receipt.set_len(0)?;
     write!(receipt, "{:016x}{:016x}/{leaf}", expected.0, expected.1)?;
     receipt.sync_all()?;
+    database.unlock()?;
     drop(database);
     pair(path, link, expected)
 }
@@ -199,6 +201,7 @@ mod tests {
         probe(&b, name)?;
         assert!(attach(&path, &second).is_err());
         verify(&file, &path, &first)?;
+        file.unlock()?; // forked test workers can still hold a duplicate until exec
         drop(file); // simulated owner death before TempDir cleanup
         let record = path.with_extension("location");
         let location = fs::read(&record)?;
