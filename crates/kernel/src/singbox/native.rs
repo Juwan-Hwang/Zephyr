@@ -229,7 +229,7 @@ fn safe_dependency(name: &str) -> bool {
         && !((stem.starts_with("com") || stem.starts_with("lpt")) && stem.len() == 4)
 }
 
-fn inspect_resources(value: &Value, parent: Option<&str>) -> Result<(), NativeIssue> {
+pub(super) fn inspect_resources(value: &Value, parent: Option<&str>) -> Result<(), NativeIssue> {
     match value {
         Value::Object(obj) => {
             for (key, item) in obj {

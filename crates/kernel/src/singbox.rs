@@ -3,7 +3,9 @@
 
 mod document;
 mod native;
+mod outbound;
 pub use native::{NativeConfig, NativeEffects, NativeIssue};
+pub use outbound::{NativeOutbound, NativeTrust, OutboundIssue};
 
 use crate::{BuildFeatures, Feature, ProbeSpec};
 use crate::{BuildIdentity, KernelKind, KernelVersion, Platform};
