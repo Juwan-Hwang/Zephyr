@@ -285,11 +285,66 @@ pub(super) fn policy_members(pattern: &str) -> Result<Vec<String>, ImpactCode> {
     Ok(members)
 }
 
-fn policies<'a>(
-    servers: &mut Servers<'a>,
-    dns: &'a Yaml,
-    main: &str,
-) -> Result<Vec<Json>, ImpactCode> {
+// Only address queries participate in synthesis. An exception skips the
+// synthetic answer and continues through the normal policy table, including
+// any dedicated server. A blanket return to the primary would disclose it.
+fn synthesis(dns: &Yaml) -> Result<Option<Json>, ImpactCode> {
+    let only = match dns.get("fake-ip-filter-mode").map(Yaml::as_str) {
+        Some(Some("whitelist")) => true,
+        Some(Some("blacklist")) | None => false,
+        _ => return Err(LOST),
+    };
+    let filters = strings(dns.get("fake-ip-filter"))?;
+    if filters.is_empty() {
+        return Ok((!only).then(|| json!({"query_type":["A","AAAA"],"server":"dns-fakeip"})));
+    }
+    let mut condition = matchers(&filters, "dns-fakeip")?;
+    let fields = condition.as_object_mut().ok_or(LOST)?;
+    fields.remove("server");
+    if !only {
+        fields.insert("invert".to_owned(), json!(true));
+    }
+    Ok(Some(
+        json!({"type":"logical","mode":"and","rules":[{"query_type":["A","AAAA"]},condition],"server":"dns-fakeip"}),
+    ))
+}
+
+fn prioritize_synthesis(dns: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {
+    if dns.get("enhanced-mode").and_then(Yaml::as_str) != Some("fake-ip") {
+        return Ok(());
+    }
+    let Some(first) = synthesis(dns)? else {
+        return Ok(());
+    };
+    let rules = output
+        .pointer_mut("/dns/rules")
+        .and_then(Json::as_array_mut)
+        .ok_or(LOST)?;
+    // Keep the converter's server assignments and check them independently
+    // against the original policy after the final rule-set binding.
+    let mut count = 0usize;
+    if let Some(policies) = dns.get("nameserver-policy") {
+        for pattern in policies.as_mapping().ok_or(LOST)?.keys() {
+            count = count
+                .checked_add(policy_members(pattern.as_str().ok_or(LOST)?)?.len())
+                .ok_or(LOST)?;
+        }
+    }
+    if rules.len() <= count
+        || rules
+            .last()
+            .and_then(|v| v.get("server"))
+            .and_then(Json::as_str)
+            != Some("dns-fakeip")
+    {
+        return Err(LOST);
+    }
+    rules.truncate(count);
+    rules.insert(0, first);
+    Ok(())
+}
+
+fn policies<'a>(servers: &mut Servers<'a>, dns: &'a Yaml) -> Result<Vec<Json>, ImpactCode> {
     let mut rules = Vec::new();
     if let Some(items) = dns.get("nameserver-policy") {
         for (pattern, values) in items.as_mapping().ok_or(LOST)? {
@@ -306,23 +361,8 @@ fn policies<'a>(
             .push(json!({"type":"local","tag":"dns-local"}));
     }
     if dns.get("enhanced-mode").and_then(Yaml::as_str) == Some("fake-ip") {
-        let only = match dns.get("fake-ip-filter-mode").and_then(Yaml::as_str) {
-            Some("whitelist") => true,
-            Some("blacklist") | None => false,
-            _ => return Err(LOST),
-        };
-        let filters = strings(dns.get("fake-ip-filter"))?;
-        if !filters.is_empty() {
-            let mut rule = matchers(&filters, if only { "dns-fakeip" } else { main })?;
-            if only {
-                rule.as_object_mut()
-                    .ok_or(LOST)?
-                    .insert("query_type".to_owned(), json!(["A", "AAAA"]));
-            }
-            rules.push(rule);
-        }
-        if !only {
-            rules.push(json!({"query_type":["A","AAAA"],"server":"dns-fakeip"}));
+        if let Some(rule) = synthesis(dns)? {
+            rules.insert(0, rule);
         }
         let range = dns
             .get("fake-ip-range")
@@ -370,6 +410,7 @@ pub(super) fn scope_resolvers(source: &Yaml, output: &mut Json) -> Result<(), Im
     else {
         return Ok(());
     };
+    prioritize_synthesis(dns, output)?;
     let main = output
         .pointer("/dns/final")
         .and_then(Json::as_str)
@@ -568,7 +609,7 @@ impl BoundRules {
             Some(url) => Some(servers.server(url)?),
             None => None,
         };
-        let rules = policies(&mut servers, dns, &main)?;
+        let rules = policies(&mut servers, dns)?;
         if local_match(source) {
             servers.expected.push(local_server());
         }

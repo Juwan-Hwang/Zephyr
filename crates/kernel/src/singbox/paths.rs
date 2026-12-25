@@ -1056,7 +1056,7 @@ mod tests {
             ("/dns/final", json!("dns-0")),
             ("/dns/rules/0/server", json!("dns-1")),
             ("/dns/strategy", json!("prefer_ipv6")),
-            ("/dns/rules/1/domain_regex", json!([".*"])),
+            ("/dns/rules/0/rules/1/domain_regex", json!([".*"])),
             ("/route/default_domain_resolver", json!("dns-2")),
         ] {
             let mut candidate = bound(&proxy_only)?;
@@ -1071,6 +1071,50 @@ mod tests {
         assert_eq!(
             bound(&proxy_only.replace("#G", "#missing"))?.audit_dns(),
             Err(ImpactCode::ProtectionLost)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fake_addresses_precede_real_policies_and_exceptions_keep_their_resolver(
+    ) -> Result<(), PathIssue> {
+        let text = SOURCE.replace("MATCH,G", "MATCH,DIRECT").replace("b.invalid","127.0.0.1") + "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: ['127.0.0.1:1153']\n  nameserver-policy: {'foo.invalid': '127.0.0.1:1353'}\n";
+        for (mode, invert) in [("blacklist", true), ("whitelist", false)] {
+            let mut candidate = bound(&format!(
+                "{text}  fake-ip-filter: ['foo.invalid']\n  fake-ip-filter-mode: {mode}\n"
+            ))?;
+            assert_eq!(candidate.audit_dns(), Ok(()));
+            let rules = candidate
+                .managed
+                .0
+                .output
+                .pointer_mut("/dns/rules")
+                .and_then(Json::as_array_mut)
+                .ok_or(PathIssue::Graph)?;
+            let first = rules.first().ok_or(PathIssue::Graph)?;
+            assert_eq!(
+                first.pointer("/rules/0/query_type"),
+                Some(&json!(["A", "AAAA"]))
+            );
+            assert_eq!(
+                first
+                    .pointer("/rules/1/invert")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                invert
+            );
+            assert_eq!(first.get("server"), Some(&json!("dns-fakeip")));
+            assert_eq!(
+                rules.get(1),
+                Some(&json!({"domain":["foo.invalid"],"server":"dns-1"}))
+            );
+            rules.reverse();
+            assert_eq!(candidate.audit_dns(), Err(ImpactCode::ProtectionLost));
+        }
+        let default = bound(&text)?;
+        assert_eq!(
+            default.managed.0.output.pointer("/dns/rules/0"),
+            Some(&json!({"server":"dns-fakeip","query_type":["A","AAAA"]}))
         );
         Ok(())
     }
