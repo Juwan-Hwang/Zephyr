@@ -356,7 +356,7 @@ impl ProviderPlan {
 mod tests {
     use super::*;
     use crate::managed::{prepare, Host, NativeTrust};
-    const SOURCE: &str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxy-providers:\n  pool: {type: file, path: ./local/nodes.yaml}\nproxy-groups: [{name: G, type: select, use: [pool]}]\nrule-providers:\n  one: {type: http, behavior: domain, url: 'https://lists.invalid/?hidden', interval: 60}\n  two: {type: http, behavior: domain, url: 'https://lists.invalid/?hidden', interval: 30}\n  unused: {type: http, url: 'https://unused.invalid/'}\nrules: ['RULE-SET,one,REJECT', 'RULE-SET,two,REJECT', 'MATCH,G']\n";
+    const SOURCE: &str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxy-providers:\n  pool: {type: file, path: ./local/nodes.yaml}\nproxy-groups: [{name: G, type: select, use: [pool]}]\nrule-providers:\n  one: {type: http, behavior: domain, url: 'https://lists.invalid/?hidden', interval: 60}\n  two: {type: http, behavior: domain, url: 'https://lists.invalid/?hidden', interval: 30}\n  unused: {type: http, url: 'https://unused.invalid/'}\nrules: ['RULE-SET,one,REJECT', 'RULE-SET,two,REJECT', 'NETWORK,UDP,REJECT', 'MATCH,G']\n";
     const NODES: &[u8] = b"proxies: [{name: A, type: http, server: 127.0.0.1, port: 11080}]";
     const RULES: &[u8] = b"payload: [foo.invalid]";
 

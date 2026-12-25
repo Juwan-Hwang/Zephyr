@@ -11,13 +11,13 @@ enum Support {
     Unknown,
 }
 
-pub(super) struct Networks<'a>(BTreeMap<&'a str, Support>);
+pub(in crate::singbox) struct Networks<'a>(BTreeMap<&'a str, Support>);
 
 impl<'a> Networks<'a> {
     // Membership and leaf properties are checked against the source in the
     // path audit. Propagate only membership, never the dialer's capabilities.
     // A shared subtree is evaluated once, even in a deeply nested graph.
-    pub(super) fn collect(output: &'a Value) -> Self {
+    pub(in crate::singbox) fn collect(output: &'a Value) -> Self {
         let mut parents = BTreeMap::<&str, Vec<&str>>::new();
         let mut remaining = BTreeMap::new();
         let mut ready = Vec::new();
@@ -77,6 +77,10 @@ impl<'a> Networks<'a> {
             }
         }
         Self(result)
+    }
+
+    pub(in crate::singbox) fn accepts_udp(&self, target: &str) -> bool {
+        matches!(target, "REJECT" | "REJECT-DROP") || self.0.get(target) == Some(&Support::Both)
     }
 
     pub(super) fn restrict(&self, rule: &mut Value) -> Option<()> {

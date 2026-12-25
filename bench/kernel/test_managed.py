@@ -196,7 +196,7 @@ class Managed(unittest.TestCase):
                     'MATCH,DIRECT',
                 ]
                 if scenario == 'node':
-                    rules = ['MATCH,G']
+                    rules = ['NETWORK,UDP,REJECT', 'MATCH,G']
                 source = f'''mixed-port: {mixed}
 external-controller: {IP}:{control}
 secret: {SECRET}
@@ -317,7 +317,7 @@ dns:
                 group = {'name': 'G', 'type': 'select'}
                 source = {
                     'mixed-port': mixed, 'external-controller': f'{IP}:{control}', 'secret': SECRET,
-                    'proxies': [via], 'proxy-groups': [group], 'rules': [HEALTH_RULE, 'MATCH,G'],
+                    'proxies': [via], 'proxy-groups': [group], 'rules': [HEALTH_RULE, 'NETWORK,UDP,REJECT', 'MATCH,G'],
                 }
                 if scenario == 'top':
                     source['proxies'].append(endpoint)

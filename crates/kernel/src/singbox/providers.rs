@@ -475,7 +475,7 @@ mod tests {
     use crate::managed::{prepare, AuditedConfig, Host, NativeTrust, Providers};
     use serde_json::json;
 
-    const SOURCE: &str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies: [{name: E, type: http, server: 127.0.0.1, port: 44444}, {name: B, type: http, server: 127.0.0.1, port: 44445}]\nproxy-providers:\n  z: {type: inline, payload: [{name: P, type: http, server: 127.0.0.1, port: 55555}]}\n  a: {type: http, url: 'https://list.invalid/'}\nproxy-groups: [{name: G, type: select, use: [z,a]}]\nrules: ['MATCH,G']\n";
+    const SOURCE: &str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies: [{name: E, type: http, server: 127.0.0.1, port: 44444}, {name: B, type: http, server: 127.0.0.1, port: 44445}]\nproxy-providers:\n  z: {type: inline, payload: [{name: P, type: http, server: 127.0.0.1, port: 55555}]}\n  a: {type: http, url: 'https://list.invalid/'}\nproxy-groups: [{name: G, type: select, use: [z,a]}]\nrules: ['NETWORK,UDP,REJECT', 'MATCH,G']\n";
     const BODY: &str = "proxies: [{name: Q, type: http, server: 127.0.0.1, port: 4567}]";
 
     fn candidate(text: &str, supplied: &[(&str, &str)]) -> Result<AuditedConfig, &'static str> {

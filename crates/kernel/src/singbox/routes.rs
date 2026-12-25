@@ -3,7 +3,7 @@
 mod network;
 use super::{fallback::mode_boundary, rules::BoundRules};
 use crate::ImpactCode;
-use network::Networks;
+pub(super) use network::Networks;
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 use std::{collections::BTreeSet, ops::Range};
@@ -377,10 +377,11 @@ impl BoundRules {
             .and_then(Yaml::as_sequence)
             .and_then(|v| v.split_last())
             .ok_or_else(|| unknown(0))?;
-        self.audit_fallback().map_err(|code| RouteIssue {
-            source: rules.len(),
-            code,
-        })?;
+        self.fallback_with(networks.as_ref())
+            .map_err(|code| RouteIssue {
+                source: rules.len(),
+                code,
+            })?;
         let last_target = last
             .as_str()
             .and_then(|s| s.split_once(','))

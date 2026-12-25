@@ -1,6 +1,6 @@
 //! Verify the effective terminal policy, including the special case where
 //! sing-box implements a rejecting MATCH with an unconditional last action.
-use super::rules::BoundRules;
+use super::{routes::Networks, rules::BoundRules};
 use crate::ImpactCode;
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
@@ -9,6 +9,12 @@ impl BoundRules {
     /// Verify the terminal policy even if the initial controller mode bypasses it.
     /// Earlier rules and listener-specific overrides still need an ordered audit.
     pub fn audit_fallback(&self) -> Result<(), ImpactCode> {
+        self.fallback_with(Some(&Networks::collect(&self.managed.0.output)))
+    }
+
+    // The preliminary pass that locates missing resolve actions runs before
+    // network restrictions are applied. The final audit always supplies them.
+    pub(super) fn fallback_with(&self, networks: Option<&Networks<'_>>) -> Result<(), ImpactCode> {
         let source = &self.managed.0.source;
         let output = &self.managed.0.output;
         mode_boundary(output)?;
@@ -17,6 +23,7 @@ impl BoundRules {
             .and_then(Yaml::as_sequence)
             .ok_or(ImpactCode::PathUnknown)?;
         let mut final_target = None;
+        let mut udp_handled = false;
         for item in rules {
             let line = item.as_str().ok_or(ImpactCode::PathUnknown)?;
             let (kind, rest) = line.split_once(',').ok_or(ImpactCode::PathUnknown)?;
@@ -28,6 +35,14 @@ impl BoundRules {
                 }
                 final_target = Some(rest.trim());
                 break;
+            }
+            // Only an unconditional UDP decision can make a TCP-only final
+            // safe. The ordered audit separately proves its exact delivery.
+            if kind.trim().eq_ignore_ascii_case("network") {
+                if let Some((network, outbound)) = rest.split_once(',') {
+                    udp_handled |= network.trim().eq_ignore_ascii_case("udp")
+                        && networks.is_some_and(|set| set.accepts_udp(outbound.trim()));
+                }
             }
         }
         let target = final_target.ok_or(ImpactCode::PathUnknown)?;
@@ -67,6 +82,11 @@ impl BoundRules {
         });
         if !found {
             return Err(ImpactCode::RuleTargetLost);
+        }
+        // Mihomo skips a TCP-only MATCH and can implicitly go direct.
+        // Neither invent a direct route nor silently turn it into a timeout.
+        if !udp_handled && networks.is_some_and(|set| !set.accepts_udp(target)) {
+            return Err(ImpactCode::ProtectionLost);
         }
         Ok(())
     }
