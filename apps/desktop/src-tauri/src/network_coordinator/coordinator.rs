@@ -397,7 +397,9 @@ pub fn start_coordinator(app: &AppHandle) -> NetworkCoordinatorHandle {
     };
 
     tauri::async_runtime::spawn(async move {
-        coordinator_actor_loop(app_clone, event_rx, shared).await;
+        if crate::kernel::prepared::native::startup::wait_for_scheduler(&app_clone).await {
+            coordinator_actor_loop(app_clone, event_rx, shared).await;
+        }
     });
 
     // Start native OS event listener
@@ -1157,6 +1159,9 @@ async fn run_prism_apply_task(
     let is_core_running = {
         if let Some(core_state) = app.try_state::<crate::CoreState>() {
             if let Ok(mut guard) = core_state.0.lock() {
+                if guard.native_session().is_some() {
+                    return ApplyOutcome::Deferred;
+                }
                 match guard.process_mut() {
                     Some(child) => match child.try_wait() {
                         Ok(None) => true,

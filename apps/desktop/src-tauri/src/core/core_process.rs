@@ -6,6 +6,7 @@ use tauri::{AppHandle, Manager as _, State};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
+use crate::kernel::prepared::native::startup;
 pub use crate::kernel::supervisor::ensure_executable;
 use crate::kernel::supervisor::{ManagedChild, ProcessOwner, Supervisor};
 
@@ -2671,6 +2672,7 @@ pub async fn start_core_with(
 ) -> Result<CoreStartResult, String> {
     let stops_before = user_stop_begins();
     let user_stopped = move || user_stop_begins() != stops_before;
+    startup::wait_for_ordinary(&app).await?;
     // Wait for any earlier start to finish. Only the start holding the
     // guard releases the lock, so one still running after the timeout (a
     // macOS TUN start waiting for authorization) keeps it: this start gives
@@ -2824,6 +2826,9 @@ async fn start_core_locked(
     force: Option<bool>,
     user_stopped: impl Fn() -> bool + Send + Sync,
 ) -> Result<CoreStartResult, String> {
+    // The caller already owns the start guard. Never wait here for a
+    // recovery worker which may need that same guard to publish.
+    startup::require_ordinary(&app)?;
     let startup_stop_epoch = user_stop_count();
     let safe_custom_args = validate_custom_args(&custom_args)?;
     // Reuse checks compare against the profile this start would actually run: a missing
@@ -4181,6 +4186,7 @@ pub async fn start_core_after_pending(
     expect_started_at: Option<Option<std::time::Instant>>,
     expect_user_stops: Option<u64>,
 ) -> Result<CoreStartResult, String> {
+    startup::wait_for_ordinary(&app).await?;
     let start_guard = wait_for_start_lock(&CORE_START_LOCK, StartLockWait::UntilFree)
         .await
         .ok_or_else(|| CORE_ALREADY_STARTING.to_owned())?;

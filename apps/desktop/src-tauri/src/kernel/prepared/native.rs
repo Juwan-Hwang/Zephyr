@@ -2,6 +2,7 @@
 //! approval permits a check, never a launch or a system proxy takeover.
 pub(crate) mod exit;
 mod observe;
+pub(crate) mod startup;
 use super::{
     admission::Lifecycle, install, managed, AppHandle, Base, Delivery, Issue, NativeDraft,
     PreparedChange, Previews, Uuid,
@@ -231,6 +232,9 @@ impl NativePlan {
     /// Execute on one blocking worker. The authenticated image is the source
     /// of this local attachment. It owns no managed settings or proxy state.
     pub fn run(self, app: &AppHandle) -> Result<NativeResult, NativeError> {
+        if !startup::can_enter(app) {
+            return Err(Failure::Frozen.into());
+        }
         let supervisor = Supervisor::installed().map_err(|_error| Failure::Frozen)?;
         let home = install::root(app).map_err(|_error| Failure::Frozen)?;
         let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
@@ -244,6 +248,7 @@ impl NativePlan {
         let (_lifecycle, applying) = self
             .enter(app, &mut store)
             .map_err(NativeError::Admission)?;
+        startup::handoff(app);
         let change = applying.change();
         let attempted = applying.launch(&mut store, supervisor, &mut host);
         if let Ok(live) = attempted {

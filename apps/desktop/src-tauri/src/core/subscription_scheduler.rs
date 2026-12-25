@@ -197,7 +197,9 @@ pub fn start_scheduler(app: AppHandle) -> Arc<SchedulerState> {
     let state_clone = Arc::clone(&state);
 
     tauri::async_runtime::spawn(async move {
-        run_scheduler_loop(app, state_clone).await;
+        if crate::kernel::prepared::native::startup::wait_for_scheduler(&app).await {
+            run_scheduler_loop(app, state_clone).await;
+        }
     });
 
     state

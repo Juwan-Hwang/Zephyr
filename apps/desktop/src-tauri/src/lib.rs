@@ -3000,6 +3000,7 @@ pub fn run() {
         .manage(CoreState(Mutex::new(CoreData::new())))
         .manage(kernel::install::Installations::default())
         .manage(kernel::prepared::Previews::default())
+        .manage(kernel::prepared::native::startup::Startup::default())
         .manage(TrayState::default())
         .manage(RateLimiter::new())
         .manage(ShortcutRegistry::default())
@@ -3224,6 +3225,7 @@ pub fn run() {
 
             // Initialize Prism Engine extension
             app.manage(prism::PrismState::new(app.handle()));
+            kernel::prepared::native::startup::begin(app.handle(), settings_authoritative);
 
             // Start subscription auto-update scheduler (each sub has its own interval in metadata)
             let scheduler_state = start_scheduler(app.handle().clone());
