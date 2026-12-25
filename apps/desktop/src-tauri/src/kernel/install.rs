@@ -36,6 +36,10 @@ struct State {
 pub(crate) struct Installations(Arc<Mutex<State>>);
 
 impl Installations {
+    fn active(&self, worker: Worker) -> bool {
+        self.0.lock().is_ok_and(|state| state.jobs.active(worker))
+    }
+
     fn advance(&self, worker: Worker, progress: Progress) -> bool {
         let Ok(mut state) = self.0.lock() else {
             return false;
@@ -271,12 +275,18 @@ async fn prepare(
 ) -> Option<BuildFeatures> {
     let kind = worker.kind;
     let local = directory.clone();
+    let local_jobs = store.clone();
     let existing = tauri::async_runtime::spawn_blocking(move || {
-        VerifiedBuild::open(&local, kind)
-            .and_then(VerifiedBuild::probe)
-            .inspect(|probed| {
-                super::version_cache::record(&local, &probed.build);
-            })
+        if !local_jobs.active(worker) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let checked = VerifiedBuild::open(&local, kind)?;
+        let probed = checked.probe_if(&|| local_jobs.active(worker))?;
+        if !local_jobs.advance(worker, Progress::Publishing) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        super::version_cache::record(&local, &probed.build);
+        Ok::<_, std::io::Error>(probed)
     })
     .await
     .ok()?;
@@ -316,6 +326,7 @@ async fn prepare(
     let jobs = store.clone();
     tauri::async_runtime::spawn_blocking(move || {
         use std::io::Read as _;
+        jobs.active(worker).then_some(())?;
         let max_size = pinned_plan(kind).ok()?.size;
         let mut bytes = Vec::new();
         std::fs::File::open(path)
@@ -324,10 +335,13 @@ async fn prepare(
             .read_to_end(&mut bytes)
             .ok()?;
         drop(temporary);
+        jobs.active(worker).then_some(())?;
         let candidate = StagedBuild::pinned(&directory, kind, &bytes).ok()?;
         drop(bytes);
         let installed = candidate
-            .install_if(|| jobs.advance(worker, Progress::Publishing))
+            .install_if(&|| jobs.active(worker), || {
+                jobs.advance(worker, Progress::Publishing)
+            })
             .ok()?;
         super::version_cache::record(&directory, &installed.build);
         Some(installed.features)

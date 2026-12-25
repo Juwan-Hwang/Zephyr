@@ -22,14 +22,19 @@ pub struct ProbedBuild {
 impl StagedBuild {
     /// Verify again before execution and after both isolated checks.
     pub fn install(self) -> io::Result<ProbedBuild> {
-        self.install_if(|| true)
+        self.install_if(&|| true, || true)
     }
 
     /// Only the current worker may commit, even if a blocking probe finished
     /// after every subscriber cancelled and another transfer has started.
-    pub fn install_if(self, admit: impl FnOnce() -> bool) -> io::Result<ProbedBuild> {
+    pub fn install_if(
+        self,
+        active: &dyn Fn() -> bool,
+        admit: impl FnOnce() -> bool,
+    ) -> io::Result<ProbedBuild> {
+        check_active(active)?;
         self.verify()?;
-        let features = probe(&self.executable(), self.identity(), &self.home)?;
+        let features = probe(&self.executable(), self.identity(), &self.home, active)?;
         if !admit() {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -51,13 +56,18 @@ impl StagedBuild {
 
 impl VerifiedBuild {
     pub fn probe(self) -> io::Result<ProbedBuild> {
+        self.probe_if(&|| true)
+    }
+
+    pub fn probe_if(self, active: &dyn Fn() -> bool) -> io::Result<ProbedBuild> {
+        check_active(active)?;
         self.verify()?;
         let home = self
             .dir
             .parent()
             .and_then(Path::parent)
             .ok_or_else(invalid)?;
-        let features = probe(&self.executable(), self.identity(), home)?;
+        let features = probe(&self.executable(), self.identity(), home, active)?;
         Ok(ProbedBuild {
             build: self,
             features,
@@ -65,7 +75,21 @@ impl VerifiedBuild {
     }
 }
 
-fn probe(executable: &Path, identity: &BuildIdentity, home: &Path) -> io::Result<BuildFeatures> {
+fn check_active(active: &dyn Fn() -> bool) -> io::Result<()> {
+    if active() {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::Interrupted.into())
+    }
+}
+
+fn probe(
+    executable: &Path,
+    identity: &BuildIdentity,
+    home: &Path,
+    active: &dyn Fn() -> bool,
+) -> io::Result<BuildFeatures> {
+    check_active(active)?;
     let absolute = executable.canonicalize()?;
     let work = crate::private_workspace(home, ".probe-")?;
     let output = work.path().join("version.txt");
@@ -76,7 +100,9 @@ fn probe(executable: &Path, identity: &BuildIdentity, home: &Path) -> io::Result
         &["version"],
         stdout.into(),
         PROBE_TIMEOUT,
+        active,
     )?;
+    check_active(active)?;
     let mut version = String::new();
     File::open(output)?
         .take(MAX_OUTPUT + 1)
@@ -93,7 +119,9 @@ fn probe(executable: &Path, identity: &BuildIdentity, home: &Path) -> io::Result
         &["check", "-c", "minimal.json"],
         Stdio::null(),
         PROBE_TIMEOUT,
+        active,
     )?;
+    check_active(active)?;
     Ok(features)
 }
 
@@ -103,6 +131,7 @@ fn run(
     args: &[&str],
     stdout: Stdio,
     timeout: Duration,
+    active: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     let mut command = Command::new(executable);
     command
@@ -120,9 +149,13 @@ fn run(
             command.env("SystemRoot", system);
         }
     }
+    check_active(active)?;
     let mut child = command.spawn()?;
     let started = Instant::now();
     let result = loop {
+        if let Err(cancelled) = check_active(active) {
+            break cancelled;
+        }
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(_)) => return Err(invalid()),
@@ -142,6 +175,74 @@ mod tests {
     use std::error::Error;
     use zephyr_kernel::{extension::pinned_plan, KernelKind};
 
+    #[test]
+    fn cancel_after_extraction_and_local_open_skips_both_commands() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let (plan, bytes) = crate::tests::fixture(b"first", false)?;
+        let stage = || StagedBuild::extract(root.path(), plan.clone(), &bytes);
+        let candidate = stage()?;
+        let executable = candidate.executable();
+        let staged = candidate.install_if(&|| false, || true);
+        assert_eq!(
+            staged.err().map(|e| e.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
+        assert!(!executable.exists());
+        stage()?.publish()?;
+        let build = VerifiedBuild::open_plan(root.path(), plan)?;
+        let local = build.probe_if(&|| false);
+        assert_eq!(
+            local.err().map(|e| e.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancels_only_the_running_probe() -> Result<(), Box<dyn Error>> {
+        use crate::transfer::Transfers;
+        let work = tempfile::tempdir()?;
+        let mut jobs = Transfers::default();
+        let kind = KernelKind::SingBox;
+        let worker = jobs.subscribe(kind, 1).ok_or("missing worker")?;
+        let guarded = std::sync::Mutex::new(jobs);
+        let first = std::cell::Cell::new(true);
+        let (ready, started) = std::sync::mpsc::sync_channel(0);
+        let (done, cancelled) = std::sync::mpsc::sync_channel(0);
+        let result = thread::scope(|scope| {
+            let shared = let shared = &jobs;guarded;
+            scope.spawn(move || {
+                if started.recv_timeout(PROBE_TIMEOUT).is_ok() {
+                    if let Ok(mut state) = shared.lock() {
+                        assert!(state.cancel(kind, 1));
+                        assert!(state.subscribe(kind, 2).is_some());
+                    }
+                    let _ = done.send(());
+                }
+            });
+            run(
+                Path::new("/bin/sleep"),
+                work.path(),
+                &["10"],
+                Stdio::null(),
+                PROBE_TIMEOUT,
+                &|| {
+                    if !first.replace(false) {
+                        assert!(ready.send(()).is_ok());
+                        assert!(cancelled.recv_timeout(PROBE_TIMEOUT).is_ok());
+                    }
+                    guarded.lock().is_ok_and(|state| state.active(worker))
+                },
+            )
+        });
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn reaps_stalled_probe_and_rejects_unsuccessful_exit() -> Result<(), Box<dyn Error>> {
@@ -152,6 +253,7 @@ mod tests {
             &["10"],
             Stdio::null(),
             Duration::from_millis(50),
+            &|| true,
         );
         assert_eq!(
             stalled.err().map(|error| error.kind()),
@@ -162,7 +264,8 @@ mod tests {
             work.path(),
             &[],
             Stdio::null(),
-            PROBE_TIMEOUT
+            PROBE_TIMEOUT,
+            &|| true,
         )
         .is_err());
         Ok(())

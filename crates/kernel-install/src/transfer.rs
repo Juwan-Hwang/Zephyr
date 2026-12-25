@@ -93,6 +93,14 @@ impl Transfers {
         self.0.get(&kind).map(|job| &job.progress)
     }
 
+    /// Check generation and subscribers again after each blocking stage.
+    #[must_use]
+    pub fn active(&self, worker: Worker) -> bool {
+        self.0.get(&worker.kind).is_some_and(|job| {
+            job.worker == worker && job.progress.pending() && !job.subscribers.is_empty()
+        })
+    }
+
     /// Call immediately before publishing a checked candidate. A false return
     /// invalidates the worker and its private temporary files.
     #[must_use]
@@ -107,8 +115,8 @@ impl Transfers {
             (_, Progress::Failed)
             | (Progress::Inspecting | Progress::Downloading(_), Progress::Downloading(_))
             | (Progress::Downloading(_), Progress::Verifying)
-            | (Progress::Verifying, Progress::Publishing) => true,
-            (Progress::Inspecting | Progress::Publishing, Progress::Installed(features)) => {
+            | (Progress::Inspecting | Progress::Verifying, Progress::Publishing) => true,
+            (Progress::Publishing, Progress::Installed(features)) => {
                 features.identity.kind == worker.kind
             }
             _ => false,
@@ -130,6 +138,20 @@ mod tests {
     const KIND: KernelKind = KernelKind::SingBox;
 
     #[test]
+    fn cancelled_inspection_cannot_write_labels_for_a_retry() -> Result<(), &'static str> {
+        let mut tasks = Transfers::default();
+        let first = tasks.subscribe(KIND, 1).ok_or("missing worker")?;
+        assert!(tasks.cancel(KIND, 1));
+        let retry = tasks.subscribe(KIND, 2).ok_or("retry")?;
+        assert!(!tasks.active(first));
+        assert!(tasks.active(retry));
+        assert!(!tasks.advance(first, Progress::Publishing));
+        assert!(tasks.advance(retry, Progress::Publishing));
+        assert!(!tasks.cancel(KIND, 2));
+        Ok(())
+    }
+
+    #[test]
     fn consumers_cancel_independently_and_old_workers_cannot_publish() -> Result<(), &'static str> {
         let mut tasks = Transfers::default();
         let first = tasks.subscribe(KIND, 1).ok_or("missing worker")?;
@@ -137,6 +159,7 @@ mod tests {
         assert!(tasks.advance(first, Progress::Downloading(64)));
         assert!(tasks.cancel(KIND, 1));
         assert!(!tasks.cancel(KIND, 1));
+        assert!(tasks.active(first));
         assert_eq!(tasks.progress(KIND), Some(&Progress::Downloading(64)));
         assert!(tasks.advance(first, Progress::Verifying));
         assert!(tasks.cancel(KIND, 2));
