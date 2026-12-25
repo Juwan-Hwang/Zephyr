@@ -209,6 +209,15 @@ export function closeNodeDetails(refocus = false, owner = undefined) {
 }
 
 /**
+ * Whether the card is open for an IP line inside `owner` (the user is
+ * reading or using it, so what it belongs to should not be redrawn).
+ * @param {Element | null | undefined} owner
+ */
+export function nodeDetailsOpenIn(owner) {
+    return !!open && !!owner && (owner.contains(open.anchor) || (!!open.home && owner.contains(open.home)));
+}
+
+/**
  * Fill the card's body for `info` (null: nothing to show right now).
  * @param {HTMLElement} body
  * @param {HTMLElement} foot

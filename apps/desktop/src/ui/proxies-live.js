@@ -1,0 +1,115 @@
+// @ts-check
+/**
+ * What the Proxies page shows of the core's latency history, as pure
+ * functions: the render and the background re-read (live sync) decide with
+ * the same code which nodes "hide timed-out nodes" keeps, so a read in the
+ * background can tell whether the list on screen still matches.
+ *
+ * @module ui/proxies-live
+ */
+
+/** @param {number|null|undefined} d */
+function isInvalidDelay(d) { return d == null || d <= 0 || d >= 999999; }
+
+/**
+ * The last delay in a node's history, or null when it was never tested.
+ * @param {any} proxy
+ * @returns {number|null}
+ */
+export function lastDelayOf(proxy) {
+    const history = proxy?.history;
+    if (!Array.isArray(history) || history.length === 0) return null;
+    const delay = history.at(-1)?.delay;
+    return typeof delay === 'number' ? delay : null;
+}
+
+/**
+ * Apply "hide timed-out nodes". Kept: the nodes in `keep` (the current node,
+ * always), nodes never tested, and a nested group without its own result.
+ * When every node would go, all of them stay (a blank page helps nobody).
+ * @param {string[]} names
+ * @param {Record<string, any>|undefined} proxyMap
+ * @param {Iterable<string|null|undefined>} keep
+ * @returns {{ shown: string[], hidden: number }}
+ */
+export function filterTimedOut(names, proxyMap, keep) {
+    const keepSet = new Set([...keep].filter(Boolean));
+    const shown = names.filter((name) => {
+        if (keepSet.has(name)) return true;
+        const own = lastDelayOf(proxyMap?.[name]);
+        if (own == null) return true;
+        return !isInvalidDelay(own);
+    });
+    if (shown.length === 0 && names.length > 0) return { shown: [...names], hidden: 0 };
+    return { shown, hidden: names.length - shown.length };
+}
+
+/**
+ * The node search: a case-insensitive substring of the name.
+ * @param {string[]} names
+ * @param {string} query already trimmed and lower-cased; empty keeps all
+ * @returns {string[]}
+ */
+export function filterBySearch(names, query) {
+    return query ? names.filter((name) => name.toLowerCase().includes(query)) : names;
+}
+
+/**
+ * A key for the members a group lists, to tell a provider update (members
+ * added or removed, or a member replaced under the same name by another
+ * kind of node or by a group, which its card shows) from a re-read of the
+ * same group.
+ * @param {any} data /proxies payload
+ * @param {string|null|undefined} group
+ * @returns {string}
+ */
+export function groupMembersKey(data, group) {
+    const all = group ? data?.proxies?.[group]?.all : null;
+    if (!Array.isArray(all)) return '';
+    return all.map((/** @type {string} */ name) => {
+        const entry = data.proxies[name];
+        return `${name}\u0002${entry?.type ?? ''}${Array.isArray(entry?.all) ? '\u0002group' : ''}`;
+    }).join('\u0000');
+}
+
+/**
+ * Compare a fresh /proxies read with the list on screen.
+ * @param {object} input
+ * @param {string[]} input.members   every member the render listed (before filters)
+ * @param {string} input.membersKey  groupMembersKey() of the render's read
+ * @param {string} input.group
+ * @param {string|null} input.current the selected node the render showed
+ * @param {string[]} input.onScreen  names of the cards on screen
+ * @param {any} input.data           the fresh /proxies read
+ * @param {boolean} input.hideTimeouts "hide timed-out nodes" applies (and is not shown-anyway)
+ * @param {string} input.query       the search, trimmed and lower-cased
+ * @returns {{ membersChanged: boolean, currentChanged: boolean, entering: string[], leaving: string[], hidden: number, structural: boolean, key: string }}
+ *   structural: the cards on screen differ from what a render would show now (a redraw is needed).
+ *   key: identifies that target state, so the same redraw is not asked for twice.
+ */
+export function planLiveUpdate({ members, membersKey, group, current, onScreen, data, hideTimeouts, query }) {
+    const proxyMap = data?.proxies;
+    const membersChanged = groupMembersKey(data, group) !== membersKey;
+    const now = proxyMap?.[group]?.now;
+    const currentChanged = typeof now === 'string' && now !== '' && now !== current;
+    // A provider update changed the group: the cards the redraw shows come
+    // from the fresh members (a removed node fades out, a new one is filtered).
+    const fresh = proxyMap?.[group]?.all;
+    const listed = membersChanged && Array.isArray(fresh) ? fresh : members;
+    // The render keeps the node selected now; a node it moved away from is
+    // filtered like any other.
+    const selected = currentChanged ? now : current;
+    let shown = listed;
+    let hidden = 0;
+    if (hideTimeouts) {
+        ({ shown, hidden } = filterTimedOut(listed, proxyMap, [selected]));
+    }
+    shown = filterBySearch(shown, query);
+    const screen = new Set(onScreen);
+    const target = new Set(shown);
+    const entering = shown.filter((name) => !screen.has(name));
+    const leaving = onScreen.filter((name) => !target.has(name));
+    const structural = membersChanged || currentChanged || entering.length > 0 || leaving.length > 0;
+    const key = [groupMembersKey(data, group), now ?? '', [...target].sort((a, b) => a.localeCompare(b)).join('\u0000')].join('\u0001');
+    return { membersChanged, currentChanged, entering, leaving, hidden, structural, key };
+}
