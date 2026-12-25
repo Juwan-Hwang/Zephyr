@@ -233,21 +233,54 @@ pub struct SelectorComparison {
     pub revision: [u8; 32],
 }
 
+#[derive(serde::Deserialize)]
+struct Readback {
+    proxies: BTreeMap<String, Entry>,
+}
+#[derive(serde::Deserialize)]
+struct Entry {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    all: Option<Vec<String>>,
+    now: Option<String>,
+    fixed: Option<String>,
+}
+
 impl Graph {
+    // A synthetic GLOBAL, missing group, different membership or a cached
+    // selector overriding our audited default cannot prove readiness.
+    pub(super) fn confirms_initial_groups(&self, body: &[u8]) -> bool {
+        let Ok(live) = serde_json::from_slice::<Readback>(body) else {
+            return false;
+        };
+        self.0.iter().all(|(tag, node)| {
+            if node.members.is_empty() {
+                return true;
+            }
+            let Some(item) = live.proxies.get(tag) else {
+                return false;
+            };
+            let (Some(current), Some(members)) = (&item.now, &item.all) else {
+                return false;
+            };
+            item.name == *tag
+                && members.len() == node.members.len()
+                && members
+                    .iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .eq(node.members.iter())
+                && node.members.contains(current)
+                && if node.automatic {
+                    item.kind == "URLTest"
+                } else {
+                    item.kind == "Selector" && node.next.as_ref() == Some(current)
+                }
+        })
+    }
+
     pub(super) fn compare(&self, body: &[u8]) -> Option<SelectorComparison> {
-        #[derive(serde::Deserialize)]
-        struct Readback {
-            proxies: BTreeMap<String, Entry>,
-        }
-        #[derive(serde::Deserialize)]
-        struct Entry {
-            name: String,
-            #[serde(rename = "type")]
-            kind: String,
-            all: Option<Vec<String>>,
-            now: Option<String>,
-            fixed: Option<String>,
-        }
         let live: Readback = serde_json::from_slice(body).ok()?;
         if live.proxies.is_empty() {
             return None;

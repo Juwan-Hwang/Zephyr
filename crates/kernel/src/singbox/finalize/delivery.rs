@@ -92,6 +92,10 @@ impl Delivery {
         Ok(result)
     }
 
+    pub(super) fn secret(&self) -> Option<&str> {
+        std::str::from_utf8(self.bytes.get(self.controller.clone())?).ok()
+    }
+
     fn fill(&mut self, secret: &str) -> Result<(), AuditIssue> {
         self.bytes
             .get_mut(self.controller.clone())

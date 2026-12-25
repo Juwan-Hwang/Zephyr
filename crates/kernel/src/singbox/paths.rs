@@ -873,6 +873,65 @@ mod tests {
     }
 
     #[test]
+    fn readback_must_cover_audited_groups_and_their_delivered_choices() -> Result<(), PathIssue> {
+        let audit = bound(SOURCE)?
+            .finish(&[])
+            .map_err(|_issue| PathIssue::Graph)?;
+        let host = audit.host().ok_or(PathIssue::Graph)?;
+        assert_eq!(host.controller_port, 19090);
+        let new_secret = "1234567890abcdef1234567890abcdef";
+        let rotated = audit
+            .rotate_controller(new_secret)
+            .map_err(|_issue| PathIssue::Graph)?;
+        let new_host = rotated.host().ok_or(PathIssue::Graph)?;
+        assert!(host.secret != new_host.secret && new_host.secret == new_secret);
+        let config: Json =
+            serde_json::from_slice(rotated.bytes()).map_err(|_e| PathIssue::Graph)?;
+        let mut proxies = serde_json::Map::new();
+        for item in config
+            .get("outbounds")
+            .and_then(Json::as_array)
+            .ok_or(PathIssue::Graph)?
+        {
+            if item.get("type").and_then(Json::as_str) == Some("selector") {
+                let name = item
+                    .get("tag")
+                    .and_then(Json::as_str)
+                    .ok_or(PathIssue::Graph)?;
+                proxies.insert(
+                    name.to_owned(),
+                    json!({"name":name,"type":"Selector","all":item.get("outbounds"),
+                    "now":item.get("default").or_else(||item.pointer("/outbounds/0"))}),
+                );
+            }
+        }
+        let live = json!({"proxies":proxies});
+        let check = |value: &Json| rotated.confirms_initial_groups(value.to_string().as_bytes());
+        assert!(check(&live));
+        for (path, value) in [
+            ("/proxies/GLOBAL/type", json!("Fallback")),
+            ("/proxies/G", Json::Null),
+            ("/proxies/G/now", json!("DIRECT")),
+            ("/proxies/G/name", json!("wrong")),
+            ("/proxies/G/all", json!(["A", "A"])),
+            ("/proxies/G/all", json!(["A", "B"])),
+        ] {
+            let mut changed = live.clone();
+            *changed.pointer_mut(path).ok_or(PathIssue::Graph)? = value;
+            assert!(!check(&changed));
+        }
+        let mut changed = bound(SOURCE)?;
+        *changed
+            .managed
+            .0
+            .output
+            .pointer_mut("/experimental/clash_api/external_controller")
+            .ok_or(PathIssue::Graph)? = json!("127.0.0.1:19091");
+        assert!(changed.finish(&[]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn check_compares_current_choices_without_issuing_restoration_receipts() -> Result<(), PathIssue>
     {
         let source = SOURCE.replace("[A, DIRECT]", "[DIRECT, A]");

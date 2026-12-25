@@ -144,6 +144,7 @@ fn overlaps(left: SocketAddr, right: SocketAddr) -> bool {
 
 pub(super) struct AuditedListeners {
     pub sockets: Vec<Listener>,
+    pub controller_port: u16,
     pub endpoint: Option<ProxyEndpoint>,
     pub tun: bool,
 }
@@ -188,6 +189,13 @@ impl BoundRules {
             .and_then(Json::as_str)
             .and_then(|s| s.parse::<SocketAddr>().ok())
             .ok_or(LOST)?;
+        if controller.ip() != std::net::Ipv4Addr::LOCALHOST
+            || controller.port() == 0
+            || source.get("external-controller").and_then(Yaml::as_str)
+                != Some(controller.to_string().as_str())
+        {
+            return Err(LOST);
+        }
         addresses.insert(controller);
         let mut check = |protocol, tag: &str, listen: &str, number, auth: &[Json]| {
             let (node, fact) = socket(protocol, tag, listen, number, auth)?;
@@ -315,6 +323,7 @@ impl BoundRules {
         verify_bindings(bindings, &overrides)?;
         Ok(AuditedListeners {
             sockets: result,
+            controller_port: controller.port(),
             endpoint,
             tun,
         })

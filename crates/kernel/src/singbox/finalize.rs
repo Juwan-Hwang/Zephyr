@@ -38,6 +38,7 @@ struct Audit {
     build: BuildFeatures,
     modes: super::fallback::ModePolicy,
     expected: RuntimeFacts,
+    controller_port: u16,
     remember: bool,
     profile_id: String,
     files: BTreeMap<String, Arc<[u8]>>,
@@ -51,6 +52,24 @@ struct Audit {
 }
 
 impl AuditedConfig {
+    /// Borrow the actual credentials from this delivery, including any
+    /// rotation. Never reconstruct them from a prior profile or preview.
+    #[must_use]
+    pub fn host(&self) -> Option<super::post::Host<'_>> {
+        Some(super::post::Host {
+            profile_id: self.profile_id(),
+            controller_port: self.audit.controller_port,
+            secret: self.delivery.secret()?,
+        })
+    }
+
+    /// Only meaningful on an authenticated readback from the exact process
+    /// and generation. The source preview comparison has weaker semantics.
+    #[must_use]
+    pub fn confirms_initial_groups(&self, body: &[u8]) -> bool {
+        self.audit.graph.confirms_initial_groups(body)
+    }
+
     /// Probe inputs only. Neither a successful check nor a controller
     /// secret rotation confirms any of these values at runtime.
     #[must_use]
@@ -270,6 +289,7 @@ impl BoundRules {
                     .map_err(|_issue| AuditIssue::Translation)?,
                 modes,
                 expected,
+                controller_port: listeners.controller_port,
                 profile_id: self.managed.1,
                 files: self.files,
                 providers: translation.providers,
