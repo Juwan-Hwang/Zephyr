@@ -135,6 +135,9 @@ impl BundledCheck {
             mut staged,
             copies,
         } = stage(&launch, work, dependencies, active)?;
+        if !zephyr_kernel::mihomo::rollback_rule_files_valid(source.delivered, &copies) {
+            return Err(invalid());
+        }
         staged.push(ProviderFile::verify(
             work,
             filename,

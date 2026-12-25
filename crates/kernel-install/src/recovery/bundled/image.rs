@@ -379,7 +379,7 @@ mod tests {
         fs::write(draft, b"unapplied")?;
         let relative = "rules/local.yaml";
         fs::create_dir(home.join("rules"))?;
-        let content = b"payload: ['+.invalid']\n";
+        let content = b"payload:\n  - '+.invalid'\n";
         fs::write(home.join(relative), content)?;
         let pins = BTreeMap::from([(relative.to_owned(), Sha256::digest(content).into())]);
         let prepare = |text: &str, deps: &BTreeMap<_, _>| {

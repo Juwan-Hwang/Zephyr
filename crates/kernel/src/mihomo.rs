@@ -3,7 +3,7 @@
 mod choices;
 mod dependencies;
 pub use choices::Choices;
-pub use dependencies::rollback_files;
+pub use dependencies::{rollback_files, rollback_rule_files_valid};
 pub mod dist;
 mod launch;
 

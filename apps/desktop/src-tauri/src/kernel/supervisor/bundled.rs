@@ -634,6 +634,56 @@ mod tests {
         .ok_or_else(stale)
     }
 
+    async fn exercise_local_rule(proxy: ProxyEndpoint) -> io::Result<()> {
+        use tokio::{
+            io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+            net::TcpStream,
+        };
+        let receiver = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = receiver.local_addr()?.port();
+        let request = |host: &'static str| async move {
+            let mut stream = TcpStream::connect(("127.0.0.1", proxy.port)).await?;
+            let message = format!("GET http://{host}:{port}/test HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+            stream.write_all(message.as_bytes()).await?;
+            let mut status = String::new();
+            BufReader::new(stream).read_line(&mut status).await?;
+            Ok::<_, io::Error>(status)
+        };
+        let allowed = async {
+            let (socket, _) = receiver.accept().await?;
+            let mut reader = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                if headers.len() > 4096 || reader.read_line(&mut headers).await? == 0 {
+                    return Err(stale());
+                }
+            }
+            assert!(headers.contains("allowed.invalid:"));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        timeout_at(until, async {
+            let (status, ()) = tokio::try_join!(request("allowed.invalid"), allowed)?;
+            assert!(status.starts_with("HTTP/1.1 204 "));
+            let blocked = tokio::select! {
+                result = request("blocked.invalid") => result?,
+                _socket = receiver.accept() => return Err(stale()),
+            };
+            assert!(blocked.starts_with("HTTP/1.1 502 "));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), receiver.accept())
+                    .await
+                    .is_err()
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|_elapsed| io::ErrorKind::TimedOut)?
+    }
+
     #[tokio::test]
     #[ignore = "requires ZEPHYR_RELEASE_DIR with the official unpacked baseline"]
     async fn official_primary_requires_exact_accepted_generation() -> io::Result<()> {
@@ -649,12 +699,12 @@ mod tests {
         let mixed = TcpListener::bind("127.0.0.1:0")?;
         let port = api.local_addr()?.port();
         let proxy = ProxyEndpoint::http(mixed.local_addr()?.port());
-        let rules = b"payload: ['+.invalid']\n";
+        let rules = b"payload:\n  - 'blocked.invalid'\n";
         let local = home.join("local.yaml");
         fs::write(&local, rules)?;
         let pins = BTreeMap::from([("local.yaml".to_owned(), Sha256::digest(rules).into())]);
         let config = format!(
-            "external-controller: 127.0.0.1:{port}\nsecret: fixture\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nproxy-providers: {{P: {{type: inline, payload: [{{name: Local, type: http, server: 127.0.0.1, port: 1}}]}}}}\nproxy-groups: [{{name: Route, type: select, use: [P], proxies: [REJECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','MATCH,Route']\n",
+            "external-controller: 127.0.0.1:{port}\nsecret: fixture\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nhosts: {{blocked.invalid: 127.0.0.1, allowed.invalid: 127.0.0.1}}\nproxy-providers: {{P: {{type: inline, payload: [{{name: Local, type: http, server: 127.0.0.1, port: 1}}]}}}}\nproxy-groups: [{{name: Route, type: select, use: [P], proxies: [REJECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: ./local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','MATCH,DIRECT']\n",
             proxy.port
         );
         fs::write(&launch.paths().rendered, &config)?;
@@ -711,6 +761,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
         };
         assert_eq!(observation.facts.endpoint, Fact::Observed(Some(proxy)));
+        exercise_local_rule(proxy).await?;
         assert_eq!(observation.choices.selected("Route"), Some("REJECT"));
         assert!(observation.reconfirm(until).await);
         select(&verified, "Local", until).await?;
@@ -831,6 +882,20 @@ mod tests {
         .map_err(io::Error::other)??;
         assert_eq!(restored.facts.mode, Fact::Kernel(Mode::Global));
         assert_eq!(fs::read_to_string(&launch.paths().rendered)?, config);
+        // The snapshot intentionally restores Global. Prove the rule set
+        // still governs traffic after returning to Rule on that same child.
+        let peer = restored.child.primary_peer(restored.owner.run);
+        ready::write_primary(
+            &peer,
+            port,
+            "fixture",
+            &ClashRequest::patch_mode("rule"),
+            Instant::now() + Duration::from_secs(2),
+            || true,
+        )
+        .await
+        .ok_or_else(stale)?;
+        exercise_local_rule(proxy).await?;
         restored.child.terminate()
     }
 }

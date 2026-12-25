@@ -49,9 +49,94 @@ pub fn rollback_files(delivered: &[u8]) -> Option<BTreeSet<String>> {
     Some(files.into_keys().collect())
 }
 
+/// The pinned primary reads external YAML rules one line at a time. Its
+/// offline check accepts an inline list even though live traffic then sees
+/// an empty set. Reject ambiguous layouts before retiring the working run.
+#[must_use]
+pub fn rollback_rule_files_valid(delivered: &[u8], files: &BTreeMap<String, Vec<u8>>) -> bool {
+    let Ok(mut root) = serde_yaml::from_slice::<serde_yaml::Value>(delivered) else {
+        return false;
+    };
+    if root.apply_merge().is_err() {
+        return false;
+    }
+    let Some(definitions) = root.get("rule-providers") else {
+        return true;
+    };
+    definitions.as_mapping().is_some_and(|rules| {
+        rules.values().all(|rule| {
+            if rule.get("type").and_then(serde_yaml::Value::as_str) != Some("file") {
+                return true;
+            }
+            let Some(path) = rule.get("path").and_then(serde_yaml::Value::as_str) else {
+                return false;
+            };
+            let Some(bytes) = files.get(path.strip_prefix("./").unwrap_or(path)) else {
+                return false;
+            };
+            match rule.get("format") {
+                None => block_payload(bytes),
+                Some(format) => match format.as_str() {
+                    Some("yaml") => block_payload(bytes),
+                    Some("text" | "mrs") => !bytes.is_empty(),
+                    _ => false,
+                },
+            }
+        })
+    })
+}
+
+fn block_payload(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Ok(document) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
+        return false;
+    };
+    let Some(payload) = document
+        .get("payload")
+        .and_then(serde_yaml::Value::as_sequence)
+    else {
+        return false;
+    };
+    let mut rows = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    if rows
+        .next()
+        .is_none_or(|row| row.split('#').next().map(str::trim) != Some("payload:"))
+    {
+        return false;
+    }
+    !payload.is_empty()
+        && payload.iter().all(|item| {
+            item.as_str().is_some_and(|value| {
+                !value.trim().is_empty() && !value.chars().any(char::is_control)
+            }) && rows.next().is_some_and(|line| line.starts_with("- "))
+        })
+        && rows.next().is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_external_yaml_does_not_prove_a_live_rejection() {
+        let source = b"rule-providers: {local: {type: file, path: ./local.yaml}}";
+        let valid = |body: &[u8]| {
+            rollback_rule_files_valid(
+                source,
+                &BTreeMap::from([("local.yaml".to_owned(), body.to_vec())]),
+            )
+        };
+        assert!(valid(b"# note\r\npayload:\r\n  - 'blocked.invalid'\r\n"));
+        assert!(!valid(b"payload: ['blocked.invalid']\n"));
+        assert!(!valid(b"payload: []\n"));
+        assert!(!valid(b"payload:\n  - |\n    blocked.invalid\n"));
+    }
 
     #[test]
     fn file_requirements_follow_merged_keys_and_reject_ambiguous_sources() {
