@@ -220,6 +220,26 @@ impl CheckedConfig {
         hex::encode(hash.finalize())
     }
 
+    /// Construct only the adapter's exact invocation. The supervisor must
+    /// keep this receipt alive for the child lifetime, including readiness
+    /// and shutdown. A pending signal has no launch authority.
+    pub fn run_command(&self) -> io::Result<std::process::Command> {
+        use std::process::Stdio;
+        self.verify()?;
+        let spec = self.identity().kind.extension_probe().ok_or_else(invalid)?;
+        let mut command = super::isolated_command(
+            &self.probed.build.executable().canonicalize()?,
+            self.working_directory(),
+            spec.run_args,
+        );
+        // Unfiltered extension output can contain entire user configuration.
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Ok(command)
+    }
+
     /// Recheck before admission. Neither prior self-check nor a display label
     /// permits changed files, a changed build or a new Linux grant.
     pub fn verify(&self) -> io::Result<()> {
@@ -448,15 +468,19 @@ mod tests {
         assert!(probed.check_managed(&prepare(&other)?, &|| true).is_err());
         let verified = crate::VerifiedBuild::open(home.path(), kind)?.probe()?;
         let config = prepare(&features)?;
+        let image = verified.build.executable().canonicalize()?;
         let checked = verified.check_managed(&config, &|| true)?;
-        checked.verify()?;
+        let command = checked.run_command()?;
+        assert_eq!(command.get_program(), image);
+        assert_eq!(command.get_current_dir(), Some(checked.working_directory()));
+        assert!(command.get_args().eq(["run", "-c", "config.json"]));
         assert!(fs::read(checked.path())? == config.bytes());
         assert_eq!(config.files().len(), 1);
         let (path, body) = config.files().first_key_value().ok_or("missing file")?;
         let dependency = checked.working_directory().join(path);
         assert!(fs::read(&dependency)? == body.as_ref());
         fs::write(&dependency, b"{}")?;
-        assert!(checked.verify().is_err());
+        assert!(checked.run_command().is_err());
         drop(checked);
         assert!(!dependency.exists());
         Ok(())
@@ -509,7 +533,9 @@ mod tests {
         assert!(plans.take(kind, 1).is_err());
         let checked = plans.take(kind, 2).map_err(|_error| "take")?;
         assert!(plans.take(kind, 2).is_err());
-        checked.verify()?;
+        let command = checked.run_command()?;
+        assert_eq!(command.get_current_dir(), Some(checked.working_directory()));
+        assert!(command.get_args().eq(["run", "-c", "config.json"]));
         assert_eq!(
             fs::read(checked.working_directory().join("local.json"))?,
             dependency
@@ -527,7 +553,7 @@ mod tests {
             Some(io::ErrorKind::WouldBlock)
         );
         fs::write(&path, b"{}")?;
-        assert!(checked.verify().is_err());
+        assert!(checked.run_command().is_err());
         drop(checked);
         assert!(!path.exists());
         crate::uninstall(home.path(), kind)?.cleanup()?;

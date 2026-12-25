@@ -25,6 +25,8 @@ pub struct BuildFeatures {
 pub struct ProbeSpec {
     pub version_args: &'static [&'static str],
     pub check_args: &'static [&'static str],
+    /// Fixed extension arguments, relative to the checked working directory.
+    pub run_args: &'static [&'static str],
     pub filename: &'static str,
     pub minimal: &'static [u8],
     pub parse: fn(&str, &BuildIdentity, &str) -> Option<BuildFeatures>,

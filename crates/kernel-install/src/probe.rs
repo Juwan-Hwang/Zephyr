@@ -205,13 +205,9 @@ fn probe(
     Ok(features)
 }
 
-fn run(
-    executable: &Path,
-    cwd: &Path,
-    args: &[&str],
-    timeout: Duration,
-    active: &dyn Fn() -> bool,
-) -> io::Result<Output> {
+// Keep startup and self-check in the same environment. Never inherit a
+// desktop proxy, controller secret or configuration search path.
+fn isolated_command(executable: &Path, cwd: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(executable);
     command.current_dir(cwd).args(args).env_clear();
     #[cfg(windows)]
@@ -222,6 +218,17 @@ fn run(
             command.env("SystemRoot", system);
         }
     }
+    command
+}
+
+fn run(
+    executable: &Path,
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+    active: &dyn Fn() -> bool,
+) -> io::Result<Output> {
+    let mut command = isolated_command(executable, cwd, args);
     let output = bounded_output(&mut command, timeout, active)?;
     if !output.status.success() {
         return Err(invalid());
