@@ -1,5 +1,7 @@
 //! Desktop-owned on-demand installations. Neither listing nor installing a build
 //! starts a session or takes a lifecycle lock.
+mod recovery;
+
 use crate::{core_manager::resolve_app_paths, updater, SettingsState};
 use serde::Serialize;
 use std::{
@@ -29,6 +31,7 @@ type Channel = (KernelKind, Option<String>);
 #[derive(Default)]
 struct State {
     jobs: Transfers,
+    inventory: BTreeMap<KernelKind, Arc<OnceCell<Vec<zephyr_kernel_install::UpdateSlot>>>>,
     removing: BTreeSet<KernelKind>,
     interrupt: BTreeMap<KernelKind, Arc<Notify>>,
     present: BTreeMap<Channel, Presence>,
@@ -44,7 +47,6 @@ struct State {
 
 struct UpdateInstall {
     receipt: BuildReceipt,
-    retired: bool,
     last_present: bool,
 }
 
@@ -196,7 +198,6 @@ impl Installations {
                 tag,
                 UpdateInstall {
                     receipt: probed.build.receipt(),
-                    retired: false,
                     last_present: true,
                 },
             );
@@ -215,6 +216,7 @@ impl Installations {
         let accepted = state.jobs.advance(worker, progress);
         if accepted && finished {
             state.interrupt.remove(&worker.kind);
+            state.inventory.remove(&worker.kind);
             // A failed probe or post-rename sync says nothing about presence.
             state.invalidate(worker.kind);
             if installed {
@@ -285,6 +287,7 @@ pub(crate) struct Listing {
     latest: Option<ReleaseHint>,
     requested_update: Option<String>,
     installed_updates: Vec<String>,
+    unverified_updates: Vec<recovery::UnverifiedUpdate>,
     pinned_download_bytes: Option<u64>,
     download_bytes: Option<u64>,
     installed: Option<bool>,
@@ -309,6 +312,7 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
         // Never spawn, download or examine any profile just to populate a list.
         if plan.is_some() {
             let directory = root(&app)?;
+            store.recover(kind, &directory).await?;
             let updates: Vec<_> = store
                 .0
                 .lock()
@@ -317,7 +321,6 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
                 .get(&kind)
                 .into_iter()
                 .flatten()
-                .filter(|(_, entry)| !entry.retired)
                 .map(|(tag, entry)| (tag.clone(), entry.receipt.clone()))
                 .collect();
             for (tag, receipt) in updates {
@@ -368,9 +371,6 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             .collect();
         let mut installed_updates = Vec::new();
         for (tag, update) in state.updates.get(&kind).into_iter().flatten() {
-            if update.retired {
-                continue;
-            }
             let key = (kind, Some(tag.clone()));
             if update.last_present {
                 installed_updates.push(tag.clone());
@@ -379,6 +379,7 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
                 storage_issues.push(issue);
             }
         }
+        let unverified_updates = state.pending_updates(kind);
         let pinned_download_bytes = plan.map(|asset| asset.size);
         let download_bytes = state.download_total(kind, pinned_download_bytes);
         drop(state);
@@ -390,6 +391,7 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             latest,
             requested_update,
             installed_updates,
+            unverified_updates,
             pinned_download_bytes,
             download_bytes,
             installed,
@@ -461,7 +463,6 @@ pub(crate) fn install_kernel(
                     .updates
                     .get(&kind)
                     .and_then(|updates| updates.get(tag))
-                    .filter(|entry| !entry.retired)
                     .map(|entry| entry.receipt.clone())
             } else {
                 state.update_target.remove(&kind);
@@ -507,78 +508,96 @@ pub(crate) async fn uninstall_kernel(
     app: AppHandle,
     kind: KernelKind,
     latest_tag: Option<String>,
+    archive_sha256: Option<String>,
+    cleanup_only: Option<bool>,
 ) -> Result<(), &'static str> {
     developer_access()?;
     pinned_plan(kind).map_err(|_error| "KERNEL_NO_EXTENSION")?;
+    if latest_tag.is_none() && (archive_sha256.is_some() || cleanup_only.is_some()) {
+        return Err("KERNEL_BUILD_UNKNOWN");
+    }
     let directory = root(&app)?;
     let store = app.state::<Installations>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let receipt = {
+        {
             let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
-            let receipt = latest_tag
-                .as_ref()
-                .map(|tag| {
-                    state
-                        .updates
-                        .get(&kind)
-                        .and_then(|updates| updates.get(tag))
-                        .map(|entry| entry.receipt.clone())
-                        .ok_or("KERNEL_BUILD_UNKNOWN")
-                })
-                .transpose()?;
             if state.jobs.progress(kind).is_some_and(Progress::pending)
                 || !state.removing.insert(kind)
             {
                 return Err("KERNEL_STORE_BUSY");
             }
-            receipt
-        };
-        let retired = match receipt {
-            Some(update) => update.uninstall(&directory),
-            None => zephyr_kernel_install::uninstall(&directory, kind),
-        };
-        {
-            let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
-            if retired.is_ok() {
-                let key = (kind, latest_tag.clone());
-                state.lookup.remove(&key);
-                state.present.insert(key, Ok(false));
-                if state.update_target.get(&kind) == latest_tag.as_ref() {
-                    state.jobs.forget(kind);
-                    state.update_target.remove(&kind);
-                    state.update_bytes.remove(&kind);
-                }
-                if let Some(tag) = &latest_tag {
-                    if let Some(entry) = state
-                        .updates
-                        .get_mut(&kind)
-                        .and_then(|updates| updates.get_mut(tag))
-                    {
-                        entry.retired = true;
-                    }
-                }
-            }
         }
-        let result = match retired {
-            Ok(build) => {
-                super::version_cache::forget(&directory, kind);
-                build
-                    .cleanup()
-                    .map_err(|_error| "KERNEL_REMOVED_CLEANUP_PENDING")
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err("KERNEL_IN_USE"),
-            Err(_) => Err("KERNEL_REMOVE_FAILED"),
-        };
-        store
-            .0
-            .lock()
-            .map_err(|_poison| "KERNEL_STORE_BUSY")?
-            .removing
-            .remove(&kind);
+        let result = remove_build(
+            &store,
+            &directory,
+            kind,
+            latest_tag,
+            archive_sha256.as_deref(),
+            cleanup_only,
+        );
+        let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+        state.inventory.remove(&kind);
+        state.removing.remove(&kind);
+        drop(state);
         result
     })
     .await
     .map_err(|_join| "KERNEL_STORE_UNAVAILABLE")?
+}
+
+fn remove_build(
+    store: &Installations,
+    directory: &std::path::Path,
+    kind: KernelKind,
+    latest_tag: Option<String>,
+    archive_sha256: Option<&str>,
+    cleanup_only: Option<bool>,
+) -> Result<(), &'static str> {
+    let selected = latest_tag
+        .as_deref()
+        .map(|tag| recovery::select(directory, kind, tag, archive_sha256, cleanup_only))
+        .transpose()?;
+    let retired = match &selected {
+        Some(update) => update.uninstall(directory),
+        None => zephyr_kernel_install::uninstall(directory, kind),
+    };
+    if retired.is_ok() {
+        let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+        state.inventory.remove(&kind);
+        let affected = selected.as_ref().is_none_or(|update| {
+            !update.retired()
+                && state
+                    .updates
+                    .get(&kind)
+                    .and_then(|known| known.get(update.tag()))
+                    .is_none_or(|known| known.receipt.archive_sha256() == update.archive_sha256())
+        });
+        if affected {
+            if state.update_target.get(&kind) == latest_tag.as_ref() {
+                state.jobs.forget(kind);
+                state.update_target.remove(&kind);
+                state.update_bytes.remove(&kind);
+            }
+            if let Some(tag) = &latest_tag {
+                if let Some(updates) = state.updates.get_mut(&kind) {
+                    updates.remove(tag);
+                }
+            }
+            let key = (kind, latest_tag);
+            state.lookup.remove(&key);
+            state.present.insert(key, Ok(false));
+        }
+    }
+    match retired {
+        Ok(build) => {
+            super::version_cache::forget(directory, kind);
+            build
+                .cleanup()
+                .map_err(|_error| "KERNEL_REMOVED_CLEANUP_PENDING")
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err("KERNEL_IN_USE"),
+        Err(_) => Err("KERNEL_REMOVE_FAILED"),
+    }
 }
 
 async fn prepare(
