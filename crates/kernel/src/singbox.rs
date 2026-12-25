@@ -8,6 +8,8 @@ mod outbound;
 pub mod post;
 #[cfg(feature = "singbox")]
 pub mod render;
+#[cfg(feature = "singbox")]
+pub mod rules;
 mod slots;
 pub use native::{NativeConfig, NativeEffects, NativeIssue};
 pub use outbound::{NativeOutbound, NativeTrust, OutboundIssue};

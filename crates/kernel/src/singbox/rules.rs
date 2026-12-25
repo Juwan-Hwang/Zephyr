@@ -1,0 +1,451 @@
+//! Collect actual route and DNS references after conversion, then replace the
+//! referenced remote definitions with immutable, scope-bound local files.
+use super::post::Managed;
+use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+
+const MAX_SETS: usize = 256;
+const MAX_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleIssue {
+    InvalidDefinition,
+    Ambiguous,
+    Missing,
+    InvalidContent,
+    Limit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Format {
+    Binary,
+    Source,
+}
+
+/// The URL can contain credentials. Keys and downloads stay inside the backend.
+/// The caller must enforce the network policy that produced the scope digest.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RuleKey {
+    pub profile_id: String,
+    pub scope: [u8; 32],
+    pub url: String,
+    pub format: Format,
+    pub detour: Option<String>,
+}
+
+impl RuleKey {
+    fn filename(&self, content: &[u8]) -> String {
+        let mut hash = Sha256::new();
+        hash.update(b"zephyr/rule-set/v1");
+        hash.update(self.scope);
+        let extension = match self.format {
+            Format::Binary => "srs",
+            Format::Source => "json",
+        };
+        for field in [
+            self.profile_id.as_str(),
+            self.url.as_str(),
+            extension,
+            self.detour.as_deref().unwrap_or_default(),
+        ] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        hash.update(content);
+        format!("{}.{}", hex::encode(hash.finalize()), extension)
+    }
+}
+
+pub struct PendingRules {
+    managed: Managed,
+    targets: BTreeMap<String, RuleKey>,
+    requests: BTreeMap<RuleKey, Duration>,
+}
+
+/// Retain the exact attachments through final policy validation and self-check.
+pub struct BoundRules {
+    pub(super) managed: Managed,
+    pub(super) files: BTreeMap<String, Arc<[u8]>>,
+    pub(super) manifest: BTreeMap<RuleKey, (Duration, String)>,
+}
+
+impl BoundRules {
+    #[must_use]
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    #[must_use]
+    pub const fn report(&self) -> &crate::RenderReport {
+        self.managed.report()
+    }
+
+    #[must_use]
+    pub const fn manifest(&self) -> &BTreeMap<RuleKey, (Duration, String)> {
+        &self.manifest
+    }
+}
+
+fn references<'a>(rule: &'a Value, tags: &mut BTreeSet<&'a str>) -> Result<(), RuleIssue> {
+    let invalid = RuleIssue::InvalidDefinition;
+    if !rule.is_object() {
+        return Err(invalid);
+    }
+    if let Some(sets) = rule.get("rule_set") {
+        let entries = sets
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(sets), Vec::as_slice);
+        if entries.is_empty() {
+            return Err(invalid);
+        }
+        for entry in entries {
+            tags.insert(entry.as_str().filter(|s| !s.is_empty()).ok_or(invalid)?);
+            if tags.len() > MAX_SETS {
+                return Err(RuleIssue::Limit);
+            }
+        }
+    }
+    if let Some(rules) = rule.get("rules") {
+        for child in rules.as_array().ok_or(invalid)? {
+            references(child, tags)?;
+        }
+    }
+    Ok(())
+}
+
+fn request(
+    set: &Value,
+    profile_id: &str,
+    scope: [u8; 32],
+) -> Result<(RuleKey, Duration), RuleIssue> {
+    let invalid = RuleIssue::InvalidDefinition;
+    let url = set.get("url").and_then(Value::as_str).ok_or(invalid)?;
+    let parsed = url::Url::parse(url).map_err(|_error| invalid)?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.has_host()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || url.len() > 8192
+    {
+        return Err(invalid);
+    }
+    let format = match set.get("format").and_then(Value::as_str) {
+        Some("binary") => Format::Binary,
+        Some("source") => Format::Source,
+        _ => return Err(invalid),
+    };
+    // submorph emits whole seconds for provider intervals. Unknown options
+    // must not silently discard a requirement on the download path.
+    let interval = match set.get("update_interval") {
+        None => 86400,
+        Some(value) => value
+            .as_str()
+            .and_then(|s| s.strip_suffix('s'))
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|n| *n != 0)
+            .ok_or(invalid)?,
+    };
+    let detour = set
+        .get("download_detour")
+        .map(|s| {
+            s.as_str()
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .ok_or(invalid)
+        })
+        .transpose()?;
+    if set.as_object().ok_or(invalid)?.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "tag" | "type" | "url" | "format" | "download_detour" | "update_interval"
+        )
+    }) {
+        return Err(invalid);
+    }
+    Ok((
+        RuleKey {
+            profile_id: profile_id.to_owned(),
+            scope,
+            url: url.to_owned(),
+            format,
+            detour,
+        },
+        Duration::from_secs(u64::from(interval)),
+    ))
+}
+
+impl Managed {
+    pub fn collect_rules(mut self, scope: [u8; 32]) -> Result<PendingRules, RuleIssue> {
+        let mut tags = BTreeSet::new();
+        for section in ["/route/rules", "/dns/rules"] {
+            if let Some(list) = self.0.output.pointer(section) {
+                for rule in list.as_array().ok_or(RuleIssue::InvalidDefinition)? {
+                    references(rule, &mut tags)?;
+                }
+            }
+        }
+        let mut requests = BTreeMap::<RuleKey, Duration>::new();
+        let mut targets = BTreeMap::new();
+        let mut kept = Vec::new();
+        let mut seen = BTreeSet::new();
+        if let Some(list) = self.0.output.pointer("/route/rule_set") {
+            for set in list.as_array().ok_or(RuleIssue::InvalidDefinition)? {
+                let tag = set
+                    .get("tag")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(RuleIssue::InvalidDefinition)?;
+                if !seen.insert(tag) {
+                    return Err(RuleIssue::Ambiguous);
+                }
+                if !tags.remove(tag) {
+                    continue;
+                }
+                match set.get("type").and_then(Value::as_str) {
+                    Some("inline")
+                        if set
+                            .get("rules")
+                            .and_then(Value::as_array)
+                            .is_some_and(|rules| !rules.is_empty()) => {}
+                    Some("remote") => {
+                        let (key, interval) = request(set, self.profile_id(), scope)?;
+                        targets.insert(tag.to_owned(), key.clone());
+                        requests
+                            .entry(key)
+                            .and_modify(|current| *current = (*current).min(interval))
+                            .or_insert(interval);
+                    }
+                    _ => return Err(RuleIssue::InvalidDefinition),
+                }
+                kept.push(set.clone());
+            }
+        }
+        if !tags.is_empty() {
+            return Err(RuleIssue::Missing);
+        }
+        if let Some(list) = self.0.output.pointer_mut("/route/rule_set") {
+            *list = Value::Array(kept);
+        }
+        Ok(PendingRules {
+            managed: self,
+            targets,
+            requests,
+        })
+    }
+}
+
+impl PendingRules {
+    #[must_use]
+    pub const fn requests(&self) -> &BTreeMap<RuleKey, Duration> {
+        &self.requests
+    }
+
+    pub fn bind(mut self, contents: BTreeMap<RuleKey, Arc<[u8]>>) -> Result<BoundRules, RuleIssue> {
+        if !self.requests.keys().eq(contents.keys()) {
+            return Err(RuleIssue::Missing);
+        }
+        let mut files = BTreeMap::new();
+        let mut manifest = BTreeMap::new();
+        let mut remaining = MAX_BYTES;
+        for (key, bytes) in contents {
+            remaining = remaining.checked_sub(bytes.len()).ok_or(RuleIssue::Limit)?;
+            let valid = match key.format {
+                Format::Binary => bytes.len() > 4 && bytes.starts_with(b"SRS"),
+                Format::Source => super::document::parse(&bytes).is_some_and(|value| {
+                    value.get("version").and_then(Value::as_u64).is_some()
+                        && value
+                            .get("rules")
+                            .and_then(Value::as_array)
+                            .is_some_and(|rules| !rules.is_empty())
+                }),
+            };
+            if !valid {
+                return Err(RuleIssue::InvalidContent);
+            }
+            let interval = self.requests.remove(&key).ok_or(RuleIssue::Missing)?;
+            let path = key.filename(&bytes);
+            files.insert(path.clone(), bytes);
+            manifest.insert(key, (interval, path));
+        }
+        if let Some(sets) = self
+            .managed
+            .0
+            .output
+            .pointer_mut("/route/rule_set")
+            .and_then(Value::as_array_mut)
+        {
+            for set in sets {
+                let tag = set
+                    .get("tag")
+                    .and_then(Value::as_str)
+                    .ok_or(RuleIssue::InvalidDefinition)?;
+                if let Some(key) = self.targets.remove(tag) {
+                    let (_, path) = manifest.get(&key).ok_or(RuleIssue::Missing)?;
+                    let format = match key.format {
+                        Format::Binary => "binary",
+                        Format::Source => "source",
+                    };
+                    *set = json!({"type":"local","tag":tag,"format":format,"path":path});
+                }
+            }
+        }
+        if !self.targets.is_empty() {
+            return Err(RuleIssue::Missing);
+        }
+        Ok(BoundRules {
+            managed: self.managed,
+            files,
+            manifest,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::singbox::{
+        post::Host,
+        render::{tests::build, translate, Providers},
+        NativeTrust,
+    };
+
+    const SOURCE: const SOURCE:&str =str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies: []\nproxy-groups: [{type: select, name: GLOBAL, proxies: [DIRECT]}]\nrule-providers:\n  server: {type: http, behavior: domain, format: sing-box-json, url: 'https://lists.invalid/rules?secret=1'}\n  unused: {type: http, behavior: domain, format: sing-box-json, url: 'https://unused.invalid/'}\nrules: ['RULE-SET,server,REJECT', 'MATCH,DIRECT']\n";
+    const JSON: &[u8] = br#"{"version":3,"rules":[{"domain":["example.invalid"]}]}"#;
+
+    fn managed() -> Result<Managed, RuleIssue> {
+        let build_info = build("1.14.10").map_err(|_error| RuleIssue::InvalidDefinition)?;
+        translate(
+            SOURCE,
+            &build_info,
+            Providers::default(),
+            NativeTrust::Unconfirmed,
+        )
+        .map_err(|_error| RuleIssue::InvalidDefinition)?
+        .apply_host(&Host {
+            profile_id: "example",
+            controller_port: 19090,
+            secret: "abcdefghijklmnopqrstuvwxyz012345",
+        })
+        .map_err(|_error| RuleIssue::InvalidDefinition)
+    }
+
+    fn key(pending: &PendingRules) -> Result<RuleKey, RuleIssue> {
+        assert_eq!(pending.requests().len(), 1);
+        pending
+            .requests()
+            .keys()
+            .next()
+            .cloned()
+            .ok_or(RuleIssue::Missing)
+    }
+
+    #[test]
+    fn real_provider_keeps_only_referenced_content_and_erases_download_fields(
+    ) -> Result<(), RuleIssue> {
+        let pending = managed()?.collect_rules([1; 32])?;
+        let source = key(&pending)?;
+        assert_eq!(source.url, "https://lists.invalid/rules?secret=1");
+        let bound = pending.bind(BTreeMap::from([(source, Arc::from(JSON))]))?;
+        let path = bound.files.keys().next().ok_or(RuleIssue::Missing)?;
+        assert_eq!(path.len(), 69);
+        assert!(path.ends_with(".json"));
+        assert_eq!(
+            bound.managed.0.output.pointer("/route/rule_set"),
+            Some(&json!([{"tag":"server","type":"local","format":"source","path":path}]))
+        );
+        assert!(!bound.managed.0.output.to_string().contains("secret=1"));
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_and_missing_definitions_or_wrong_scope_never_bind() -> Result<(), RuleIssue> {
+        let make = || managed()?.collect_rules([1; 32]);
+        let source = key(&make()?)?;
+        let original = source.filename(JSON);
+        for change in ["url", "profile", "policy", "format", "detour"] {
+            let mut other = source.clone();
+            match change {
+                "url" => other.url.push('2'),
+                "profile" => other.profile_id.push('2'),
+                "policy" => other.scope = [2; 32],
+                "format" => other.format = Format::Binary,
+                _ => other.detour = Some("A".to_owned()),
+            }
+            assert_ne!(original, other.filename(JSON));
+            assert_eq!(
+                make()?
+                    .bind(BTreeMap::from([(other, Arc::from(JSON))]))
+                    .err(),
+                Some(RuleIssue::Missing)
+            );
+        }
+        assert_ne!(original, source.filename(b"changed"));
+        assert_eq!(
+            make()?.bind(BTreeMap::new()).err(),
+            Some(RuleIssue::Missing)
+        );
+        assert_eq!(
+            make()?
+                .bind(BTreeMap::from([(
+                    source,
+                    Arc::from(b"{}".as_slice())
+                )]))
+                .err(),
+            Some(RuleIssue::InvalidContent)
+        );
+        let mut duplicate = managed()?;
+        let sets = duplicate
+            .0
+            .output
+            .pointer_mut("/route/rule_set")
+            .and_then(Value::as_array_mut)
+            .ok_or(RuleIssue::Missing)?;
+        sets.push(sets.first().ok_or(RuleIssue::Missing)?.clone());
+        assert_eq!(
+            duplicate.collect_rules([1; 32]).err(),
+            Some(RuleIssue::Ambiguous)
+        );
+        let mut missing = managed()?;
+        *missing
+            .0
+            .output
+            .pointer_mut("/route/rule_set")
+            .ok_or(RuleIssue::Missing)? = json!([]);
+        assert_eq!(
+            missing.collect_rules([1; 32]).err(),
+            Some(RuleIssue::Missing)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_dns_only_references_share_download_and_earliest_refresh() -> Result<(), RuleIssue> {
+        let mut translated = managed()?;
+        translated.0.output = json!({"route":{"rules":[],"rule_set":[
+            {"type":"remote","tag":"../first","format":"binary","url":"https://rules.invalid/x","update_interval":"120s"},
+            {"type":"remote","tag":"second","format":"binary","url":"https://rules.invalid/x","update_interval":"60s"}
+        ]},"dns":{"rules":[{"type":"logical","rules":[{"rule_set":"../first"},{"rule_set":["second"]}]}]}});
+        let pending = translated.collect_rules([1; 32])?;
+        let source = key(&pending)?;
+        assert_eq!(
+            pending.requests().get(&source),
+            Some(&Duration::from_secs(60))
+        );
+        let bound = pending.bind(BTreeMap::from([(source, Arc::from(b"SRS01".as_slice()))]))?;
+        assert_eq!(bound.file_count(), 1);
+        let output = &bound.managed.0.output;
+        let path = output
+            .pointer("/route/rule_set/0/path")
+            .and_then(Value::as_str)
+            .ok_or(RuleIssue::Missing)?;
+        assert!(!path.contains('/'));
+        assert_eq!(output.pointer("/route/rule_set/1/path"), Some(&json!(path)));
+        Ok(())
+    }
+}

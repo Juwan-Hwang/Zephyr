@@ -11,17 +11,19 @@ crate-type = ["rlib"]
 
 [features]
 default = []
-singbox = ["dep:submorph"]
+singbox = ["dep:submorph", "dep:sha2", "dep:hex"]
 
 # Pure logic only: no Tauri, no reqwest, no tokio. Anything that needs I/O is
 # expressed sans-IO (a request to send, a command to run) and executed by the
 # desktop crate.
 [dependencies]
+hex = { version = "0.4", optional = true }
 memchr = "2"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
+sha2 = { version = "0.11", optional = true }
 submorph = { version = "0.1.2", default-features = false, optional = true }
 thiserror = "2"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }

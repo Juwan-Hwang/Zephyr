@@ -25,7 +25,7 @@ pub enum HostIssue {
 }
 
 /// Still needs dependency binding and a comparison against the original policy.
-pub struct Managed(pub(super) Translation);
+pub struct Managed(pub(super) Translation, pub(super) String);
 
 impl Managed {
     #[must_use]
@@ -36,6 +36,11 @@ impl Managed {
     #[must_use]
     pub const fn report(&self) -> &RenderReport {
         self.0.report()
+    }
+
+    #[must_use]
+    pub fn profile_id(&self) -> &str {
+        &self.1
     }
 }
 
@@ -49,13 +54,13 @@ impl Translation {
             _ => return Err(HostIssue::Logging),
         };
         *self.output.get_mut("log").ok_or(HostIssue::Logging)? = log;
+        if host.profile_id.trim().is_empty()
+            || host.profile_id.len() > 256
+            || host.profile_id.chars().any(char::is_control)
+        {
+            return Err(HostIssue::Cache);
+        }
         if let Some(value) = self.output.pointer_mut("/experimental/cache_file") {
-            if host.profile_id.trim().is_empty()
-                || host.profile_id.len() > 256
-                || host.profile_id.chars().any(char::is_control)
-            {
-                return Err(HostIssue::Cache);
-            }
             let cache = value.as_object_mut().ok_or(HostIssue::Cache)?;
             // Relative to the kernel's isolated -D directory. A preview must
             // never open the live database even if the checker creates files.
@@ -81,7 +86,7 @@ impl Translation {
             }),
             _ => return Err(HostIssue::Process),
         }
-        Ok(Managed(self))
+        Ok(Managed(self, host.profile_id.to_owned()))
     }
 }
 
