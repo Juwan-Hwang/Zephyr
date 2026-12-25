@@ -60,6 +60,7 @@ pub enum Failure {
 }
 
 pub struct NativeRun {
+    pub(crate) started_at: std::time::Instant,
     pub child: ManagedChild,
     pub owner: ProcessOwner,
     pub snapshot: Snapshot,
@@ -173,6 +174,7 @@ impl Supervisor {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let child = self.monitored(checked, owner)?;
+        let started_at = std::time::Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let evidence = tokio::runtime::Handle::current()
             .block_on(child.confirm_native(owner, deadline))
@@ -185,6 +187,7 @@ impl Supervisor {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         Ok(NativeRun {
+            started_at,
             child,
             owner,
             snapshot,

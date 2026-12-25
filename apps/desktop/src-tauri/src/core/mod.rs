@@ -97,7 +97,10 @@ pub struct ConfigInfo {
 
 pub use zephyr_kernel::control::{ProxyEndpoint, ProxyScheme};
 
+pub mod native;
+
 pub struct CoreData {
+    native: Option<native::NativeSession>,
     process: Option<ManagedChild>,
     last_secret: String,
     last_config_path: Option<String>,
@@ -125,6 +128,7 @@ impl CoreData {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            native: None,
             process: None,
             last_secret: String::new(),
             last_config_path: None,
@@ -151,6 +155,9 @@ impl CoreData {
     }
     #[must_use]
     pub const fn take_process(&mut self) -> Option<ManagedChild> {
+        if self.native.is_some() {
+            return None;
+        }
         self.process.take()
     }
     #[must_use]
@@ -187,6 +194,9 @@ impl CoreData {
         self.speed_test_group_owned
     }
     pub fn set_speed_test_group_owned(&mut self, owned: Option<bool>) {
+        if self.native.is_some() {
+            return;
+        }
         // None also represents conflicting ownership after an uncertain
         // reload. It must retire an old claim, not preserve stale ownership.
         self.speed_test_group_owned = if self.runtime_reload_unconfirmed {
@@ -206,6 +216,9 @@ impl CoreData {
     }
     #[must_use]
     pub const fn run_ref(&self) -> Option<RunRef> {
+        if let Some(session) = &self.native {
+            return Some(session.owner.run);
+        }
         match &self.applied {
             Some(config) => Some(config.run),
             None => None,
@@ -220,6 +233,9 @@ impl CoreData {
     /// Some paths already number their candidates under the config lock.
     /// A late confirmation may not replace a newer approved delivery.
     pub(crate) const fn accepts_revision(&self, revision: Option<u64>) -> bool {
+        if self.native.is_some() {
+            return false;
+        }
         match (self.run_ref(), revision) {
             (Some(run), Some(incoming)) => incoming > run.apply,
             _ => true,
@@ -247,6 +263,9 @@ impl CoreData {
         report: RenderReport,
         dns: crate::kernel::state::EffectiveDns,
     ) {
+        if self.native.is_some() {
+            return;
+        }
         self.applied = if self.runtime_reload_unconfirmed {
             None
         } else {
@@ -269,6 +288,9 @@ impl CoreData {
         self.runtime_reload_unconfirmed
     }
     pub fn mark_runtime_reload_unconfirmed(&mut self) {
+        if self.native.is_some() {
+            return;
+        }
         // A timed-out request can land after a later same-process reload.
         // Only replacing the process proves that request can no longer apply.
         self.runtime_reload_unconfirmed = true;
@@ -285,18 +307,32 @@ impl CoreData {
     }
 
     pub fn set_process(&mut self, p: Option<ManagedChild>) {
-        self.process = p;
+        if self.native.is_none() {
+            self.process = p;
+        }
     }
     pub fn set_last_secret(&mut self, s: String) {
+        if self.native.is_some() {
+            return;
+        }
         self.last_secret = s;
     }
     pub fn set_last_config_path(&mut self, p: Option<String>) {
+        if self.native.is_some() {
+            return;
+        }
         self.last_config_path = p;
     }
     pub fn set_last_custom_args(&mut self, a: Option<Vec<String>>) {
+        if self.native.is_some() {
+            return;
+        }
         self.last_custom_args = a;
     }
     pub fn set_last_port(&mut self, p: Option<u16>) {
+        if self.native.is_some() {
+            return;
+        }
         self.last_port = p;
         // Every newly published/stopped core needs its own listener confirmation.
         self.speed_test_listener = None;
@@ -304,12 +340,21 @@ impl CoreData {
         self.applied = None;
     }
     pub const fn set_last_proxy_endpoint(&mut self, p: Option<ProxyEndpoint>) {
+        if self.native.is_some() {
+            return;
+        }
         self.runtime_facts = RuntimeFacts::expected(p);
     }
     pub(crate) const fn set_runtime_facts(&mut self, facts: RuntimeFacts) {
+        if self.native.is_some() {
+            return;
+        }
         self.runtime_facts = facts;
     }
     pub fn set_speed_test_listener(&mut self, listener: Option<crate::speed_test::Listener>) {
+        if self.native.is_some() {
+            return;
+        }
         self.speed_test_listener = if self.runtime_reload_unconfirmed {
             None
         } else {
@@ -317,6 +362,9 @@ impl CoreData {
         };
     }
     pub fn set_last_log_path(&mut self, p: Option<String>) {
+        if self.native.is_some() {
+            return;
+        }
         self.last_log_path = p;
     }
     #[must_use]
@@ -324,6 +372,9 @@ impl CoreData {
         self.started_at
     }
     pub fn set_started_at(&mut self, t: Option<std::time::Instant>) {
+        if self.native.is_some() {
+            return;
+        }
         if self.started_at != t {
             self.applied = None;
             self.instance_revision = self.instance_revision.wrapping_add(1);

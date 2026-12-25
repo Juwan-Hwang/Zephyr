@@ -637,7 +637,34 @@ async fn official_native_recovery() -> TestResult {
     assert_eq!(Some(live.evidence), evidence);
     let file = super::lock(&live.child.0).checked.as_ref().unwrap().path();
     assert!(fs::read(file)? == bytes.as_bytes());
-    live.child.terminate()?;
+    let mut state = crate::core_manager::CoreData::new();
+    state.set_last_port(Some(9090));
+    state.set_last_secret("old credential".to_owned());
+    state.set_last_config_path(Some("previous.yaml".to_owned()));
+    state.set_speed_test_group_owned(Some(true));
+    let stale = state.publish_native(1, live).expect_err("wrong revision");
+    assert_eq!(state.last_port(), Some(9090));
+    assert!(state.publish_native(0, *stale).is_ok());
+    state.set_last_secret("late credential".to_owned());
+    state.set_last_port(Some(9090));
+    state.set_confirmed_runtime_config(Some("mode: direct".to_owned()));
+    assert_eq!(state.run_ref(), Some(restored.run));
+    assert_eq!(state.kernel(), kind);
+    assert!(state.last_secret().is_empty());
+    assert!(state.last_config_path().is_none());
+    assert!(state.last_port().is_none());
+    assert!(state.last_proxy_endpoint().is_none());
+    assert!(state.speed_test_group_owned().is_none());
+    assert!(state.confirmed_runtime_config().is_none());
+    assert!(!state.accepts_revision(Some(999)));
+    assert!(state.retire_native(next).is_none());
+    state
+        .retire_native(restored)
+        .ok_or("missing native process")?
+        .terminate()?;
+    assert!(state.run_ref().is_none());
+    assert!(state.native_session().is_none());
+    assert!(state.instance_revision() > restored.run.instance);
     for expected in [owner, next, restored] {
         let exit = exits.try_recv()?.report;
         assert!(exit.requested);

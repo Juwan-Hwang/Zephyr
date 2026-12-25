@@ -12,6 +12,11 @@ pub enum NativeObservation {
 }
 
 impl ManagedChild {
+    pub(crate) fn native_current(&self, owner: ProcessOwner) -> bool {
+        self.native_receipt(owner)
+            .is_some_and(|receipt| receipt.native_probes().is_some())
+    }
+
     fn native_receipt(&self, owner: ProcessOwner) -> Option<Arc<CheckedConfig>> {
         let mut process = self.0.try_lock().ok()?;
         if owner.role != ProcessRole::Primary

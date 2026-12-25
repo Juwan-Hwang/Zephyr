@@ -2464,6 +2464,9 @@ fn store_child_in_core_state(
         Ok(guard) => guard,
         Err(e) => return Err((child, e)),
     };
+    if lock.native_session().is_some() {
+        return Err((child, "Native kernel already owns the session".to_owned()));
+    }
     lock.set_last_secret(resolved_secret);
     lock.set_last_config_path(active_config_name);
     lock.set_last_custom_args(Some(safe_custom_args));
@@ -3014,6 +3017,9 @@ async fn start_core_locked(
 
     let decision: RunningCoreDecision = {
         let mut lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+        if lock.native_session().is_some() {
+            return Err("Native kernel requires a prepared handoff".to_owned());
+        }
         if lock.process().is_some() {
             // Check if the process is actually still alive before deciding what to do.
             // If mihomo crashed, the Child handle still exists but the process
