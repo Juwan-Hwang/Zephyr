@@ -296,6 +296,14 @@ pub(super) fn require_persistent_machine_key() -> Result<(), String> {
     }
 }
 
+/// A session-only key cannot protect a recovery image across an app restart.
+/// Keep the key in the backend. Snapshot encryption authenticates its own
+/// format and random identifier, independently of subscription ciphertext.
+pub(crate) fn kernel_snapshot_key() -> Option<[u8; 32]> {
+    require_persistent_machine_key().ok()?;
+    get_machine_key().try_into().ok()
+}
+
 /// Encrypt a string using AES-256-GCM with the machine key.
 /// Returns base64-encoded ciphertext with version prefix and nonce prepended.
 /// Format: "v2:" + nonce (12 bytes) + ciphertext + auth tag (16 bytes)

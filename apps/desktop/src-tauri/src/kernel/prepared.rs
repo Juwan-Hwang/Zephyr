@@ -3,6 +3,7 @@
 pub mod admission;
 pub(crate) mod check;
 pub mod managed;
+pub mod native;
 use super::{install, providers, state::RunRef};
 use crate::core_manager::{CoreData, CoreState};
 use serde::Serialize;
@@ -36,6 +37,8 @@ pub enum Issue {
     CheckOnly,
     Expired,
     Unconfirmed,
+    Occupied,
+    Recovery,
 }
 
 impl From<AttachmentError> for Issue {
@@ -67,11 +70,17 @@ impl From<PlanError> for Issue {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 struct Base {
     instance: u64,
+    stop_epoch: u64,
     run: Option<RunRef>,
 }
 
 impl Base {
-    const fn capture(core: &CoreData) -> Result<Self, Issue> {
+    fn capture(core: &CoreData) -> Result<Self, Issue> {
+        use crate::core_manager::core::core_process::{user_stop_count, user_stopped_since};
+        let stop_epoch = user_stop_count();
+        if user_stopped_since(stop_epoch) {
+            return Err(Issue::Cancelled);
+        }
         if core.runtime_reload_unconfirmed()
             || core.started_at().is_some() != core.run_ref().is_some()
         {
@@ -79,6 +88,7 @@ impl Base {
         }
         Ok(Self {
             instance: core.instance_revision(),
+            stop_epoch,
             run: core.run_ref(),
         })
     }
@@ -244,6 +254,11 @@ impl Admission {
         observed: Option<&providers::Running>,
     ) -> Result<Delivery, managed::Error> {
         let change = self.claim.candidate();
+        // Native plans require a separate local launch decision and a durable
+        // reservation. The managed callback cannot bypass either step.
+        if matches!(change.delivery, Delivery::Native { .. }) {
+            return Err(Issue::CheckOnly.into());
+        }
         change.require(Base::read(app)?, current)?;
         if let Delivery::Managed { request, decision } = &change.delivery {
             match decision {

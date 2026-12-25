@@ -79,6 +79,15 @@ pub fn has_ownership(app: &AppHandle) -> bool {
     read_ownership(app).is_some()
 }
 
+/// Native profiles cannot inherit a managed system proxy. An unreadable or
+/// malformed marker is an unresolved obligation, including a dangling link.
+pub(crate) fn ownership_absent(app: &AppHandle) -> bool {
+    ownership_path(app).is_some_and(|path| {
+        path.symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// Restore the system proxy Zephyr owns (the ownership marker exists).
 /// Called during startup (crash recovery) and during periodic guard checks.
 ///
