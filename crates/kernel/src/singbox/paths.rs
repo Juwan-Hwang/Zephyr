@@ -1041,6 +1041,33 @@ mod tests {
     }
 
     #[test]
+    fn no_resolver_list_can_silently_degrade_to_its_first_server() -> Result<(), PathIssue> {
+        let config = SOURCE.replace("MATCH,G", "MATCH,DIRECT") + "dns:\n  enable: true\n  default-nameserver: ['127.0.0.1:1053']\n  nameserver: ['127.0.0.1:1153']\n  proxy-server-nameserver: ['127.0.0.1:1253']\n  nameserver-policy: {'foo.invalid': ['127.0.0.1:1353']}\n";
+        for port in [1053, 1153, 1253, 1353] {
+            let original = format!("'127.0.0.1:{port}'");
+            let second = "'127.0.0.1:1453'";
+            for single in [&original, second] {
+                assert_eq!(
+                    bound(&config.replace(&original, single))?.audit_dns(),
+                    Ok(())
+                );
+            }
+            for pair in [
+                format!("{original},{second}"),
+                format!("{second},{original}"),
+            ] {
+                assert_eq!(
+                    bound(&config.replace(&original, &pair))?.finish(&[]).err(),
+                    Some(crate::managed::AuditIssue::Dns(
+                        ImpactCode::ResolverRedundancyLost
+                    ))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_proxy_hostnames_use_the_private_node_resolver() -> Result<(), PathIssue> {
         let config = SOURCE.replace("MATCH,G", "MATCH,DIRECT") + "dns:\n  enable: true\n  nameserver: ['127.0.0.1:1153']\n  proxy-server-nameserver: ['127.0.0.1:1253']\n  nameserver-policy: {'foo.invalid': '127.0.0.1:1353'}\n";
         for prior in [false, true] {

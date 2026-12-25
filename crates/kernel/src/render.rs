@@ -94,6 +94,7 @@ pub enum ImpactCode {
     ImplicitDirect,
     RejectionWeakened,
     ProtectionLost,
+    ResolverRedundancyLost,
     PathUnknown,
 }
 

@@ -113,6 +113,16 @@ fn strings(input: Option<&Yaml>) -> Result<Vec<&str>, ImpactCode> {
     }
 }
 
+// A sing-box route points at just one server. Declaring other servers in
+// the registry does not make them participate when the first one fails.
+fn single_resolver(input: Option<&Yaml>) -> Result<Option<&str>, ImpactCode> {
+    match strings(input)?.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(*only)),
+        _ => Err(ImpactCode::ResolverRedundancyLost),
+    }
+}
+
 struct Servers<'a> {
     tags: BTreeMap<&'a str, String>,
     targets: BTreeSet<&'a str>,
@@ -390,8 +400,7 @@ fn policies<'a>(servers: &mut Servers<'a>, dns: &'a Yaml) -> Result<Vec<Json>, I
     let mut rules = Vec::new();
     if let Some(items) = dns.get("nameserver-policy") {
         for (pattern, values) in items.as_mapping().ok_or(LOST)? {
-            let urls = strings(Some(values))?;
-            let target = servers.server(urls.first().ok_or(LOST)?)?;
+            let target = servers.server(single_resolver(Some(values))?.ok_or(LOST)?)?;
             for item in policy_members(pattern.as_str().ok_or(LOST)?)? {
                 rules.push(matchers(&[&item], &target)?);
             }
@@ -661,16 +670,11 @@ impl BoundRules {
             expected: Vec::new(),
             bootstrap: None,
         };
-        if let Some(url) = strings(dns.get("default-nameserver"))?.first() {
+        if let Some(url) = single_resolver(dns.get("default-nameserver"))? {
             servers.bootstrap = Some(servers.server(url)?);
         }
-        let primary = strings(dns.get("nameserver"))?;
-        let (first, remaining) = primary.split_first().ok_or(LOST)?;
-        let main = servers.server(first)?;
-        for url in remaining {
-            servers.server(url)?;
-        }
-        let proxy = match strings(dns.get("proxy-server-nameserver"))?.first() {
+        let main = servers.server(single_resolver(dns.get("nameserver"))?.ok_or(LOST)?)?;
+        let proxy = match single_resolver(dns.get("proxy-server-nameserver"))? {
             Some(url) => Some(servers.server(url)?),
             None => None,
         };
