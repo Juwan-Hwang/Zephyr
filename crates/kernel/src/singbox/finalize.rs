@@ -1,4 +1,5 @@
 //! Only this boundary releases the final managed bytes to the isolated checker.
+mod delivery;
 use super::{
     listeners::Listener,
     native::{inspect_resources, Section},
@@ -27,11 +28,15 @@ pub enum AuditIssue {
 /// Contains secrets. No Debug, serialization or mutable views. The build and
 /// attached files travel with the bytes, which still require target self-check.
 pub struct AuditedConfig {
+    delivery: delivery::Delivery,
+    audit: Arc<Audit>,
+}
+
+struct Audit {
     build: BuildFeatures,
     modes: super::fallback::ModePolicy,
     remember: bool,
     profile_id: String,
-    bytes: Vec<u8>,
     files: BTreeMap<String, Arc<[u8]>>,
     providers: ProviderManifest,
     manifest: BTreeMap<RuleKey, (Duration, String)>,
@@ -42,64 +47,80 @@ pub struct AuditedConfig {
 }
 
 impl AuditedConfig {
+    /// Output component only. Compare build, permissions, profile, launch
+    /// arguments, choices and dependency contents separately. Never use
+    /// this value as evidence of a successful check of delivered bytes.
     #[must_use]
-    pub const fn remember_selections(&self) -> bool {
-        self.remember
+    pub const fn effective_output(&self) -> [u8; 32] {
+        self.delivery.effective
+    }
+
+    /// A new generation still needs its own validation and delivery receipt.
+    pub fn rotate_controller(&self, secret: &str) -> Result<Self, AuditIssue> {
+        Ok(Self {
+            delivery: self.delivery.rotate(secret)?,
+            audit: Arc::clone(&self.audit),
+        })
     }
 
     #[must_use]
-    pub const fn modes(&self) -> super::fallback::ModePolicy {
-        self.modes
+    pub fn remember_selections(&self) -> bool {
+        self.audit.remember
     }
 
     #[must_use]
-    pub const fn build(&self) -> &BuildFeatures {
-        &self.build
+    pub fn modes(&self) -> super::fallback::ModePolicy {
+        self.audit.modes
+    }
+
+    #[must_use]
+    pub fn build(&self) -> &BuildFeatures {
+        &self.audit.build
     }
 
     #[must_use]
     pub fn profile_id(&self) -> &str {
-        &self.profile_id
+        &self.audit.profile_id
     }
 
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        &self.delivery.bytes
     }
 
     #[must_use]
-    pub const fn files(&self) -> &BTreeMap<String, Arc<[u8]>> {
-        &self.files
+    pub fn files(&self) -> &BTreeMap<String, Arc<[u8]>> {
+        &self.audit.files
     }
 
     #[must_use]
-    pub const fn providers(&self) -> &ProviderManifest {
-        &self.providers
+    pub fn providers(&self) -> &ProviderManifest {
+        &self.audit.providers
     }
 
     #[must_use]
-    pub const fn manifest(&self) -> &BTreeMap<RuleKey, (Duration, String)> {
-        &self.manifest
+    pub fn manifest(&self) -> &BTreeMap<RuleKey, (Duration, String)> {
+        &self.audit.manifest
     }
 
     #[must_use]
-    pub const fn report(&self) -> &RenderReport {
-        &self.report
+    pub fn report(&self) -> &RenderReport {
+        &self.audit.report
     }
 
     #[must_use]
-    pub const fn paths(&self) -> &Paths {
-        &self.paths
+    pub fn paths(&self) -> &Paths {
+        &self.audit.paths
     }
 
     #[must_use]
     pub fn routes(&self) -> &[RouteSpan] {
-        &self.routes
+        &self.audit.routes
     }
 
     #[must_use]
     pub fn listeners(&self) -> &[Listener] {
-        &self.listeners
+        &self.audit.listeners
     }
 }
 
@@ -199,23 +220,28 @@ impl BoundRules {
                 });
             }
         }
-        let bytes =
-            serde_json::to_vec(&translation.output).map_err(|_error| AuditIssue::Translation)?;
+        let secret = translation
+            .source
+            .get("secret")
+            .and_then(serde_yaml::Value::as_str)
+            .ok_or(AuditIssue::Translation)?;
         Ok(AuditedConfig {
-            build: translation.build,
-            remember: super::post::remember(&translation.source)
-                .map_err(|_issue| AuditIssue::Translation)?,
-            modes: super::fallback::ModePolicy::read(&translation.output)
-                .map_err(AuditIssue::Dns)?,
-            profile_id: self.managed.1,
-            bytes,
-            files: self.files,
-            providers: translation.providers,
-            manifest: self.manifest,
-            report,
-            paths,
-            routes,
-            listeners,
+            delivery: delivery::Delivery::encode(&translation.output, secret)?,
+            audit: Arc::new(Audit {
+                build: translation.build,
+                remember: super::post::remember(&translation.source)
+                    .map_err(|_issue| AuditIssue::Translation)?,
+                modes: super::fallback::ModePolicy::read(&translation.output)
+                    .map_err(AuditIssue::Dns)?,
+                profile_id: self.managed.1,
+                files: self.files,
+                providers: translation.providers,
+                manifest: self.manifest,
+                report,
+                paths,
+                routes,
+                listeners,
+            }),
         })
     }
 }

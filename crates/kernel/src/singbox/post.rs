@@ -144,6 +144,19 @@ pub(super) fn remember(source: &Yaml) -> Result<bool, HostIssue> {
         .map_or(Ok(true), |v| v.as_bool().ok_or(HostIssue::Cache))
 }
 
+pub(super) fn cache_id(secret: &str) -> String {
+    hex::encode(
+        Sha256::new()
+            .chain_update(b"zephyr/managed/control-cache/v1")
+            .chain_update(secret.as_bytes())
+            .finalize(),
+    )
+}
+
+pub(super) fn valid_secret(secret: &str) -> bool {
+    secret.len() == 32 && secret.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
 fn apply_cache(translation: &mut Translation, host: &Host<'_>) -> Result<(), HostIssue> {
     remember(&translation.source)?;
     let persist = translation
@@ -164,12 +177,8 @@ fn apply_cache(translation: &mut Translation, host: &Host<'_>) -> Result<(), Hos
     experimental.remove("cache_file");
     if fake_ip {
         let profile = hex::encode(Sha256::digest(host.profile_id.as_bytes()));
-        let epoch = Sha256::new()
-            .chain_update(b"zephyr/managed/control-cache/v1")
-            .chain_update(host.secret.as_bytes())
-            .finalize();
         experimental.insert("cache_file".to_owned(),json!({
-            "enabled":true,"store_fakeip":true,"path":format!("fakeip-{profile}.db"),"cache_id":hex::encode(epoch)
+            "enabled":true,"store_fakeip":true,"path":format!("fakeip-{profile}.db"),"cache_id":cache_id(host.secret)
         }));
     }
     Ok(())
@@ -308,8 +317,7 @@ fn verify_controller(translation: &mut Translation, host: &Host<'_>) -> Result<(
         .ok_or(HostIssue::Controller)?;
     let endpoint = format!("127.0.0.1:{}", host.controller_port);
     if host.controller_port == 0
-        || host.secret.len() != 32
-        || !host.secret.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        || !valid_secret(host.secret)
         || translation
             .source
             .get("external-controller")
