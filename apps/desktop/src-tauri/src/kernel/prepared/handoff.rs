@@ -136,12 +136,19 @@ impl ManagedPlan {
                     .take()
                     .ok_or(Issue::Stale)?
                     .begin(store, retiring, accepted_stale)
-                    .map_err(|error| match error.kind() {
-                        io::ErrorKind::AddrInUse => Issue::Occupied,
-                        io::ErrorKind::InvalidData => Issue::Stale,
-                        _ => Issue::Recovery,
+                    .map_err(|error| {
+                        let kind = error.kind();
+                        let issue = if kind == io::ErrorKind::AddrInUse {
+                            Issue::Occupied
+                        } else if kind == io::ErrorKind::InvalidData {
+                            Issue::Stale
+                        } else if kind == io::ErrorKind::Interrupted {
+                            Issue::Cancelled
+                        } else {
+                            Issue::Recovery
+                        };
+                        Error::from(issue)
                     })
-                    .map_err(Error::from)
             })?;
             Ok((lifecycle, applying))
         })();
