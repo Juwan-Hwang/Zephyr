@@ -576,11 +576,38 @@ async fn official_native_recovery() -> TestResult {
         second_child.confirm_native(next, deadline()).await,
         Some(NativeObservation::ProcessOnly)
     );
-    super::lock(&second_child.0).stop(true)?;
-    drop(store);
-    let mut reopened = Store::acquire(root.path())?;
-    let applying = reopened.read()?;
+    let applying = store.read()?;
     assert_eq!(applying.resume(), Resume::RollBack);
+    let watching = store.update(&applying, |j| j.verified(change))?;
+    let trial = super::recovery::NativeRun {
+        child: second_child,
+        owner: next,
+        snapshot: b,
+        binding: NativeBinding {
+            profile: "trial".to_owned(),
+            source_revision: [2; 32],
+            intent_revision: 2,
+        },
+        evidence: NativeObservation::ProcessOnly,
+        started_at: std::time::Instant::now(),
+    };
+    let mut window = super::native::NativeWindow::begin(&trial).ok_or("missing window")?;
+    assert_eq!(window.change(), change);
+    assert_eq!(
+        window.tick().await,
+        Some(zephyr_kernel::recovery::Health::Pending)
+    );
+    assert!(window.promote(&mut store).is_err());
+    assert_eq!(store.read()?, watching);
+    let mut late_window = super::native::NativeWindow::begin(&trial).ok_or("lost window")?;
+    super::lock(&trial.child.0).stop(true)?;
+    assert_eq!(
+        late_window.tick().await,
+        Some(zephyr_kernel::recovery::Health::Restore)
+    );
+    drop(store);
+    let (mut reopened, interrupted) = Store::startup(root.path())?.ok_or("missing transition")?;
+    assert_eq!(interrupted.resume(), Resume::VerifyTarget);
     struct Host {
         retired: ManagedChild,
         prior: NativeBinding,
@@ -609,19 +636,20 @@ async fn official_native_recovery() -> TestResult {
     let home = root.path().to_owned();
     let live = tokio::task::spawn_blocking(move || {
         let mut host = Host {
-            retired: second_child,
+            retired: trial.child,
             prior,
             committed: false,
         };
         let live = Rollback {
             store: &mut reopened,
-            expected: &applying,
+            expected: &interrupted,
             owner: restored,
             supervisor: &supervisor,
         }
         .native(&home, &key, &mut host, false)
         .expect("verified recovery");
         assert!(host.committed);
+        assert!(late_window.promote(&mut reopened).is_err());
         let done = reopened.read()?;
         assert_eq!(done.resume(), Resume::Normal);
         assert_eq!(

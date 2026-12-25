@@ -76,3 +76,76 @@ impl ManagedChild {
         .flatten()
     }
 }
+
+/// The observation timer must not prolong a retired process or its build lease.
+/// Drop the window on sleep, network change or loss of operation ownership.
+pub struct NativeWindow {
+    process: std::sync::Weak<std::sync::Mutex<super::Process>>,
+    owner: ProcessOwner,
+    evidence: NativeObservation,
+    change: zephyr_kernel::recovery::Change,
+    window: zephyr_kernel::recovery::Observation,
+}
+
+impl NativeWindow {
+    #[must_use]
+    pub fn begin(live: &super::recovery::NativeRun) -> Option<Self> {
+        let change = zephyr_kernel::recovery::Change {
+            operation: live.owner.operation,
+            target: live.snapshot,
+        };
+        if live.owner.run.durable().ok()? != live.snapshot.run
+            || !live.child.native_current(live.owner)
+        {
+            return None;
+        }
+        Some(Self {
+            process: Arc::downgrade(&live.child.0),
+            owner: live.owner,
+            evidence: live.evidence,
+            change,
+            window: zephyr_kernel::recovery::Observation::new(change, std::time::Instant::now()),
+        })
+    }
+
+    #[must_use]
+    pub const fn change(&self) -> zephyr_kernel::recovery::Change {
+        self.change
+    }
+
+    /// At most one probe in flight. Never substitute an external reachability
+    /// result or weaker process-only evidence for a previously verified peer.
+    pub async fn tick(&mut self) -> Option<zephyr_kernel::recovery::Health> {
+        let child = ManagedChild(self.process.upgrade()?);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = child.confirm_native(self.owner, deadline).await;
+        if child.try_wait().ok()?.is_some() {
+            return Some(zephyr_kernel::recovery::Health::Restore);
+        }
+        self.window
+            .sample(
+                self.change,
+                std::time::Instant::now(),
+                status == Some(self.evidence),
+            )
+            .ok()
+    }
+
+    /// On the blocking pool under lifecycle ownership, after rechecking the
+    /// network revision. A newer handoff or stop takes precedence on disk.
+    pub fn promote(
+        self,
+        store: &mut zephyr_kernel_install::recovery::Store,
+    ) -> std::io::Result<()> {
+        let current = store.read()?;
+        if !self
+            .process
+            .upgrade()
+            .is_some_and(|process| ManagedChild(process).native_current(self.owner))
+        {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        store.update(&current, |j| j.promote(&self.window))?;
+        Ok(())
+    }
+}
