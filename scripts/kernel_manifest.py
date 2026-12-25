@@ -108,19 +108,23 @@ def unpack(archive, asset, output):
             copy_binary(binary, output)
 
 
-def fetch_host_extension(directory):
-    """Fetch the pinned host archive for the installer integration test."""
+def fetch_host_archive(directory, kind):
+    """Fetch a pinned host archive for the installer and traffic tests."""
     system = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}[host.system()]
     arch = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64",
             "amd64": "x86_64"}[host.machine().lower()]
-    entry = tomllib.loads(MANIFEST.read_text(encoding="utf-8"))["sing-box"]
+    entry = tomllib.loads(MANIFEST.read_text(encoding="utf-8"))[kind]
     asset = entry["assets"][f"{system}-{arch}"]
     tag = entry["version"]
     name = asset["name"].format(ver=entry.get("asset_version", tag))
-    if (entry["bundled"] or entry["repo"] != "SagerNet/sing-box"
+    bundled, repo, pattern = {
+        "sing-box": (False, "SagerNet/sing-box", r"sing-box-[a-zA-Z0-9._+-]+\.(zip|tar\.gz)"),
+        "mihomo": (True, REPO, r"mihomo-[a-zA-Z0-9._+-]+\.(zip|gz)"),
+    }[kind]
+    if (entry["bundled"] is not bundled or entry["repo"] != repo
             or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag)
-            or not re.fullmatch(r"sing-box-[a-zA-Z0-9._+-]+\.(zip|tar\.gz)", name)):
-        raise ValueError("unexpected extension release")
+            or not re.fullmatch(pattern, name)):
+        raise ValueError("unexpected kernel release")
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory) as folder:
         path = Path(folder) / name
@@ -168,6 +172,7 @@ if __name__ == "__main__":
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("update").add_argument("tag")
     commands.add_parser("fetch-host-extension").add_argument("directory", type=Path)
+    commands.add_parser("fetch-host-mihomo").add_argument("directory", type=Path)
     build = commands.add_parser("bundle")
     build.add_argument("platform")
     build.add_argument("arch")
@@ -177,6 +182,8 @@ if __name__ == "__main__":
         tomllib.loads(content)
         MANIFEST.write_text(content, encoding="utf-8", newline="\n")
     elif args.command == "fetch-host-extension":
-        fetch_host_extension(args.directory)
+        fetch_host_archive(args.directory, "sing-box")
+    elif args.command == "fetch-host-mihomo":
+        fetch_host_archive(args.directory, "mihomo")
     else:
         bundle(args.platform, args.arch)

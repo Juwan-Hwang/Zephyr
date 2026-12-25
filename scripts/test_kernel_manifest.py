@@ -71,10 +71,21 @@ class ManifestTests(unittest.TestCase):
                 patch.object(pins.host, "machine", return_value="arm64"), \
                 patch.object(pins, "download", side_effect=lambda _, dest: dest.write_bytes(b"bad")) as fetch:
             with self.assertRaisesRegex(ValueError, "size mismatch"):
-                pins.fetch_host_extension(self.root)
+                pins.fetch_host_archive(self.root, "sing-box")
             self.assertEqual(fetch.call_args.args[0],
                              f"https://github.com/SagerNet/sing-box/releases/download/v1.14.10/{path.name}")
         self.assertEqual(path.read_bytes(), b"previous")
+
+    def test_host_mihomo_checks_archive_before_publication(self):
+        entry = tomllib.loads(pins.MANIFEST.read_text())["mihomo"]
+        name = entry["assets"]["linux-x86_64"]["name"].format(ver=entry["version"])
+        with patch.object(pins.host, "system", return_value="Linux"), \
+                patch.object(pins.host, "machine", return_value="x86_64"), \
+                patch.object(pins, "download", side_effect=lambda _, dest: dest.write_bytes(b"bad")) as fetch:
+            with self.assertRaisesRegex(ValueError, "size mismatch"):
+                pins.fetch_host_archive(self.root, "mihomo")
+            self.assertEqual(fetch.call_args.args[0], pins.release_url(pins.REPO, entry['version'], name))
+        self.assertFalse((self.root / name).exists())
 
     def test_reject_before_unpack(self):
         archive = self.root / 'artifact.gz'
