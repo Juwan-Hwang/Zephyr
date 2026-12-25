@@ -166,11 +166,17 @@ pub(super) fn fake_ip_database(
         .and_then(|v| v.get("store-fake-ip"))
         .map_or(Ok(true), |v| v.as_bool().ok_or(HostIssue::Cache))?;
     let pool = super::dns::pool(source).map_err(|_invalid| HostIssue::Cache)?;
-    Ok(pool.filter(|_| persist).map(|address| {
-        let profile = hex::encode(Sha256::digest(profile_id.as_bytes()));
-        let range = hex::encode(address);
-        format!("fakeip-{profile}-{range}.db")
-    }))
+    let Some(address) = pool.filter(|_| persist) else {
+        return Ok(None);
+    };
+
+    // Clients can retain an address across resolver, rule and filter changes.
+    // A fresh allocator for the same pool could reassign that address to a
+    // different domain. Bind the map to the effective pool, not DNS policy.
+    // Policy changes still participate in the effective delivery comparison.
+    let profile = hex::encode(Sha256::digest(profile_id.as_bytes()));
+    let range = hex::encode(address);
+    Ok(Some(format!("fakeip-{profile}-{range}.db")))
 }
 
 pub(super) fn cache_settings(filename: &str, secret: &str) -> Json {

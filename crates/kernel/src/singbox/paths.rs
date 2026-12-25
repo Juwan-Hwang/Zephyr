@@ -1248,6 +1248,17 @@ mod tests {
             persistent.fake_ip_database(),
             audit(&different_pool("198.18.0.1/16"))?.fake_ip_database()
         );
+        for policy in [
+            source.replace("127.0.0.1:1153", "127.0.0.1:2153"),
+            source.replace(
+                "enable: true,",
+                "enable: true, fake-ip-filter: ['+.example.org'],",
+            ),
+        ] {
+            let changed = audit(&policy)?;
+            assert_eq!(persistent.fake_ip_database(), changed.fake_ip_database());
+            assert_ne!(persistent.effective_output(), changed.effective_output());
+        }
         for range in ["198.19.0.1/16", "198.18.0.1/17"] {
             let text = different_pool(range);
             let changed = audit(&text)?;

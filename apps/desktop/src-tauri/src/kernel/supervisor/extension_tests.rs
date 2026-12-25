@@ -306,6 +306,7 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     let dns = TcpListener::bind("127.0.0.1:0")?;
     let listener = UdpSocket::bind(dns.local_addr()?).await?;
     let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+    let replacement = UdpSocket::bind("127.0.0.1:0").await?;
     let receiver = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let outbound = receiver.local_addr()?.port();
     let listen = dns.local_addr()?.port();
@@ -322,7 +323,14 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
             secret: &secret,
         };
         let pool = if generation == 6 { 19 } else { 18 };
-        let text = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: '{secret}'\nproxies: [{{name: E, type: http, server: 127.0.0.1, port: {outbound}}}]\nrules: ['DOMAIN,a.invalid,REJECT','DOMAIN,b.invalid,E','MATCH,REJECT']\nprofile: {{store-fake-ip: {persist}}}\ndns: {{enable: true, enhanced-mode: fake-ip, fake-ip-range: '198.{pool}.0.1/16', listen: '127.0.0.1:{listen}', nameserver: ['{}']}}\n", upstream.local_addr()?);
+        // Change only the upstream on the first restart. A new database
+        // here would swap A and B when they are queried in reverse order.
+        let resolver = if generation == 2 {
+            &replacement
+        } else {
+            &upstream
+        };
+        let text = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: '{secret}'\nproxies: [{{name: E, type: http, server: 127.0.0.1, port: {outbound}}}]\nrules: ['DOMAIN,a.invalid,REJECT','DOMAIN,b.invalid,E','MATCH,REJECT']\nprofile: {{store-fake-ip: {persist}}}\ndns: {{enable: true, enhanced-mode: fake-ip, fake-ip-range: '198.{pool}.0.1/16', listen: '127.0.0.1:{listen}', nameserver: ['{}']}}\n", resolver.local_addr()?);
         Ok(Arc::new(
             managed::prepare(
                 &text,
@@ -414,7 +422,7 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
             expected,
             "generation {id}"
         );
-        if id == 7 {
+        if matches!(id, 2 | 7) {
             verify_old_address(mixed, &receiver, a, false).await?;
             verify_old_address(mixed, &receiver, b, true).await?;
         }
@@ -422,10 +430,12 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
         assert_eq!(exits.try_recv()?.report.owner, owner);
     }
     assert!(exits.try_recv().is_err());
-    assert_eq!(
-        upstream.try_recv(&mut [0; 512]).unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    for server in [upstream, replacement] {
+        assert_eq!(
+            server.try_recv(&mut [0; 512]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
     Ok(())
 }
 
