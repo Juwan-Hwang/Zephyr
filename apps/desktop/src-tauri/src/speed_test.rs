@@ -769,11 +769,18 @@ pub fn injected_route(yaml: &serde_yaml::Value) -> DiagnosticRoute {
 }
 
 pub(crate) fn route_with_base(yaml: &serde_yaml::Value, base: Option<&str>) -> DiagnosticRoute {
+    route_with_accepted(yaml, base.map(crate::kernel::state::AcceptedText::new))
+}
+
+pub(crate) fn route_with_accepted(
+    yaml: &serde_yaml::Value,
+    confirmed_config: Option<crate::kernel::state::AcceptedText>,
+) -> DiagnosticRoute {
     let root = untagged_root(yaml);
     DiagnosticRoute {
         listener: injected_listener(root),
         group_owned: app_owned(root.get("proxy-groups"), SPEED_TEST_GROUP) == Some(true),
-        confirmed_config: base.map(crate::kernel::state::AcceptedText::new),
+        confirmed_config,
         dns: crate::kernel::state::EffectiveDns {
             ranges: zephyr_core::config::FakeIpRanges::confirmed(root),
             overlay: false,

@@ -7,11 +7,13 @@ use crate::core_manager::ensure_app_storage;
 use crate::core_manager::CoreState;
 #[allow(unused_imports)]
 use crate::emit_warn;
+use crate::kernel::state::{AcceptedText, ProfileSource};
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tauri::{AppHandle, State};
 use zephyr_core::config::sanitizer::remove_dangerous_keys_internal_pub as remove_dangerous_keys;
 use zephyr_kernel::control::{ClashDialect, RuntimeFacts};
@@ -91,18 +93,82 @@ fn update_runtime_config_with_io<I: ConfigIo>(
     update_config_core(io, path, patch)
 }
 
+/// Record the exact bytes consumed by the merge and passed to the writer.
+/// A draft is still editable, but cannot establish a recovery source.
+struct SettingsIo {
+    real: RealConfigIo,
+    accepted: Option<Arc<AcceptedText>>,
+    matched: std::cell::Cell<bool>,
+    written: std::cell::OnceCell<Arc<str>>,
+}
+
+impl SettingsIo {
+    const fn new(held: Option<u16>, accepted: Option<Arc<AcceptedText>>) -> Self {
+        Self {
+            real: RealConfigIo(held),
+            accepted,
+            matched: std::cell::Cell::new(false),
+            written: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn into_text(
+        self,
+        source: Option<ProfileSource>,
+        current: Option<&Arc<AcceptedText>>,
+    ) -> Option<AcceptedText> {
+        let mut text = AcceptedText::new(self.written.into_inner()?);
+        if self.matched.get()
+            && self
+                .accepted
+                .as_ref()
+                .zip(current)
+                .is_some_and(|(before, now)| Arc::ptr_eq(before, now))
+        {
+            text.profile = source.map(Arc::new);
+        }
+        Some(text)
+    }
+
+    fn input(&self) -> Option<&ProfileSource> {
+        self.accepted
+            .as_ref()
+            .filter(|_| self.matched.get())?
+            .profile
+            .as_deref()
+    }
+}
+
+impl ConfigIo for SettingsIo {
+    fn read_to_string(&self, path: &Path) -> Result<String, String> {
+        let text = self.real.read_to_string(path)?;
+        self.matched
+            .set(self.accepted.as_ref().is_some_and(|old| old.base() == text));
+        Ok(text)
+    }
+
+    fn write_file(&self, path: &Path, content: &str) -> Result<(), String> {
+        if self.written.get().is_some() {
+            return Err("Duplicate settings write".to_owned());
+        }
+        self.real.write_file(path, content)?;
+        self.written
+            .set(Arc::from(content))
+            .map_err(|_duplicate| "Duplicate settings write".to_owned())
+    }
+
+    fn path_exists(&self, path: &Path) -> bool {
+        self.real.path_exists(path)
+    }
+}
+
 fn update_runtime_config_with_webrtc(
     path: &Path,
     patch: &JsonValue,
-    held_port: Option<u16>,
+    io: &impl ConfigIo,
     webrtc_leak_protection: bool,
 ) -> Result<(YamlValue, String), String> {
-    let saved = update_runtime_config_with_io(
-        &RealConfigIo(held_port),
-        path,
-        patch,
-        webrtc_leak_protection,
-    )?;
+    let saved = update_runtime_config_with_io(io, path, patch, webrtc_leak_protection)?;
     // Insertion republishes the dependency's whole compiled configuration,
     // which no longer contains the just-saved settings.
     crate::prism::host::invalidate_rule_insert_cache();
@@ -115,7 +181,7 @@ fn update_runtime_config(
     patch: &JsonValue,
     held_port: Option<u16>,
 ) -> Result<(YamlValue, String), String> {
-    update_runtime_config_with_webrtc(path, patch, held_port, false)
+    update_runtime_config_with_webrtc(path, patch, &RealConfigIo(held_port), false)
 }
 
 #[tauri::command]
@@ -263,6 +329,18 @@ pub fn profile_target(last_config_path: Option<&str>, profiles_dir: &Path) -> Pr
     }
 }
 
+fn edited_source(
+    accepted: Option<&ProfileSource>,
+    content: &str,
+    updated: &str,
+) -> Option<ProfileSource> {
+    let profile = accepted.filter(|prior| prior.original == content)?;
+    Some(ProfileSource {
+        name: profile.name.clone(),
+        original: updated.to_owned(),
+    })
+}
+
 /// Merge `patch` into the profile `profile_name` (at `profile_path` when the
 /// update read the recorded profile), under the profile-transform guard.
 /// Blocking: it runs on the blocking pool, with the run-config lock held.
@@ -273,7 +351,8 @@ fn save_patch_to_profile(
     profile_path: std::path::PathBuf,
     patch: &JsonValue,
     transform_guard: Option<std::sync::MutexGuard<'static, ()>>,
-) -> Result<ProfileSave, String> {
+    accepted: Option<&ProfileSource>,
+) -> Result<(ProfileSave, Option<ProfileSource>), String> {
     let patch_yaml: YamlValue = serde_yaml::to_value(patch)
         .map_err(|e| format!("Failed to convert JSON patch to YAML: {e}"))?;
     // One read-modify-write under the profile-transform guard, so a
@@ -286,8 +365,21 @@ fn save_patch_to_profile(
     // as a failed save.
     let resolve_app = app.clone();
     let owned_profiles_dir = profiles_dir.to_path_buf();
-    let resolve = move || renamed_profile_path(&resolve_app, &owned_profiles_dir, profile_path);
-    let edit = |profile_content: &str| merge_patch_into_profile(profile_content, &patch_yaml);
+    let mut resolved_name = None;
+    let resolve = || {
+        let path = renamed_profile_path(&resolve_app, &owned_profiles_dir, profile_path)?;
+        resolved_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        Ok(path)
+    };
+    let mut edited_profile = None;
+    let edit = |profile_content: &str| {
+        let updated = merge_patch_into_profile(profile_content, &patch_yaml)?;
+        edited_profile = edited_source(accepted, profile_content, &updated);
+        Some(updated)
+    };
     let edited = if let Some(guard) = transform_guard {
         resolve().and_then(|path| {
             crate::core_manager::core::crypto::edit_profile_file_locked(app, &path, edit, guard)
@@ -300,8 +392,11 @@ fn save_patch_to_profile(
             edit,
         )
     };
-    Ok(match edited {
-        Ok(true) => ProfileSave::Saved,
+    let outcome = match edited {
+        Ok(true) => {
+            let source = edited_profile.filter(|p| Some(&p.name) == resolved_name.as_ref());
+            return Ok((ProfileSave::Saved, source));
+        }
         Ok(false) => {
             emit_warn!(
                 Config,
@@ -324,7 +419,8 @@ fn save_patch_to_profile(
                 reason: e,
             }
         }
-    })
+    };
+    Ok((outcome, None))
 }
 
 /// The profile file an update edits, named again under the
@@ -928,7 +1024,11 @@ pub async fn update_config(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let core_state = tauri::Manager::state::<CoreState>(&blocking_app);
-        let current_instance = crate::backend_event::lock_best_effort(&core_state.0).started_at();
+        let (current_instance, accepted) = {
+            let core = crate::backend_event::lock_best_effort(&core_state.0);
+            (core.started_at(), core.profile_input())
+        };
+        let io = SettingsIo::new(crate::speed_test::held_port(&blocking_app), accepted);
         let previous_rules = fs::read_to_string(&blocking_run_config_path)
             .ok()
             .and_then(|content| serde_yaml::from_str(&content).ok())
@@ -945,7 +1045,7 @@ pub async fn update_config(
                 update_runtime_config_with_webrtc(
                     &blocking_run_config_path,
                     &blocking_patch,
-                    crate::speed_test::held_port(&blocking_app),
+                    &io,
                     webrtc_leak_protection,
                 )?
                 .0,
@@ -994,8 +1094,9 @@ pub async fn update_config(
         // this patch was checked against and that the user edits. It takes
         // the patch, so the save is neither lost nor reported as not needed.
         let target_profile = profile_or_checked(last_config_path, profile_at_check);
-        let profile_save = match profile_target(target_profile.as_deref(), &profiles_dir) {
-            ProfileTarget::NoProfile => ProfileSave::NotNeeded,
+        let (profile_save, source) = match profile_target(target_profile.as_deref(), &profiles_dir)
+        {
+            ProfileTarget::NoProfile => (ProfileSave::NotNeeded, None),
             ProfileTarget::Missing(profile_name) => {
                 let profile_path = profiles_dir.join(&profile_name);
                 save_patch_to_profile(
@@ -1005,6 +1106,7 @@ pub async fn update_config(
                     profile_path,
                     &blocking_patch,
                     profile_guard,
+                    io.input(),
                 )?
             }
             ProfileTarget::Present {
@@ -1017,9 +1119,11 @@ pub async fn update_config(
                 profile_path,
                 &blocking_patch,
                 profile_guard,
+                io.input(),
             )?,
         };
         Ok::<_, String>((
+            (io, source),
             current_yaml,
             profile_save,
             port,
@@ -1030,7 +1134,8 @@ pub async fn update_config(
     })
     .await
     .map_err(|e| format!("Config update task failed: {e}"))??;
-    let (saved_yaml, profile_save, port, secret, config_guard, reload_revision) = saved;
+    let ((io, source), saved_yaml, profile_save, port, secret, config_guard, reload_revision) =
+        saved;
     let Some(current_yaml) = saved_yaml else {
         drop(config_guard);
         drop(start_guard);
@@ -1093,7 +1198,11 @@ pub async fn update_config(
         .as_ref()
         .is_ok_and(|response| response.status().is_success());
     if reloaded {
-        let mut candidate = crate::speed_test::injected_route(&current_yaml);
+        let current = crate::backend_event::lock_best_effort(&state.0).profile_input();
+        let mut candidate = crate::speed_test::route_with_accepted(
+            &current_yaml,
+            io.into_text(source, current.as_ref()),
+        );
         candidate.revision = Some(reload_revision);
         candidate.report = report;
         candidate.set_projection(checked.into_projection());
@@ -1218,6 +1327,52 @@ pub async fn update_config(
 )]
 mod tests {
     use super::*;
+
+    fn settings_input() -> Arc<AcceptedText> {
+        let mut input = AcceptedText::new("mixed-port: 7890\r\n");
+        input.profile = Some(Arc::new(ProfileSource {
+            name: "profile.yaml".to_owned(),
+            original: "mode: rule\n".to_owned(),
+        }));
+        Arc::new(input)
+    }
+
+    #[test]
+    fn settings_keep_exact_written_bytes_only_with_the_same_confirmed_source() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("run_config.yaml");
+        let input = settings_input();
+        let patch = serde_json::json!({"mixed-port": 7891});
+        let save = |base: &str, profile: &str, current: &Arc<AcceptedText>| {
+            fs::write(&path, base).unwrap();
+            let io = SettingsIo::new(None, Some(Arc::clone(&input)));
+            update_config_core(&io, &path, &patch).unwrap();
+            assert!(io.write_file(&path, "other").is_err());
+            let source = edited_source(io.input(), profile, "mode: rule\nmixed-port: 7891\n");
+            let text = io.into_text(source, Some(current)).unwrap();
+            assert_eq!(text.base(), fs::read_to_string(&path).unwrap());
+            assert!(text.base().contains("7891"));
+            text.profile
+        };
+        let saved = save(input.base(), "mode: rule\n", &input).unwrap();
+        assert_eq!(saved.name, "profile.yaml");
+        assert_eq!(saved.original, "mode: rule\nmixed-port: 7891\n");
+        assert!(save("mixed-port: 7890\n", "mode: rule\n", &input).is_none());
+        assert!(save(input.base(), "mode: rule \n", &input).is_none());
+        assert!(save(input.base(), "mode: rule\n", &settings_input()).is_none());
+    }
+
+    #[test]
+    fn settings_failed_write_cannot_supply_a_recovery_base() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = settings_input();
+        let io = SettingsIo::new(None, Some(Arc::clone(&input)));
+        let path = dir.path().join("run_config.yaml");
+        fs::write(&path, input.base()).unwrap();
+        io.read_to_string(&path).unwrap();
+        assert!(io.write_file(dir.path(), input.base()).is_err());
+        assert!(io.into_text(None, Some(&input)).is_none());
+    }
 
     #[test]
     fn stopped_save_reports_profile_persistence_without_runtime_publication() {
