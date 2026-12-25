@@ -1,0 +1,7 @@
+mixed-port: 17890
+external-controller: 127.0.0.1:19090
+secret: abcdefghijklmnopqrstuvwxyz012345
+proxies: []
+rule-providers:
+  remote: {type: http, behavior: domain, format: sing-box-json, url: 'https://lists.invalid/rules'}
+rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']

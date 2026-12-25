@@ -411,7 +411,7 @@ mod tests {
         let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
         let archive = fs::read(Path::new(&releases).join(name))?;
         let probed = crate::StagedBuild::pinned(home.path(), kind, &archive)?.install()?;
-        let source = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies: []\nrule-providers:\n  remote: {type: http, behavior: domain, format: sing-box-json, url: 'https://lists.invalid/rules'}\nrules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']\n";
+        let source = include_str!("testdata/managed-rule-provider.yaml");
         let host = managed::Host {
             profile_id: "test",
             controller_port: 19090,
