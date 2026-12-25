@@ -22,6 +22,7 @@ pub struct BundledCheck {
     launch: Arc<BundledLaunch>,
     delivered: Box<[u8]>,
     files: Vec<ProviderFile>,
+    copies: BTreeMap<String, Vec<u8>>,
 }
 
 fn isolated(launch: &BundledLaunch, work: &Path, active: &dyn Fn() -> bool) -> io::Result<()> {
@@ -58,12 +59,19 @@ fn isolated(launch: &BundledLaunch, work: &Path, active: &dyn Fn() -> bool) -> i
     isolated_check(&mut child, active)
 }
 
+struct Staging {
+    live: Vec<ProviderFile>,
+    staged: Vec<ProviderFile>,
+    copies: BTreeMap<String, Vec<u8>>,
+}
+
 fn stage(
     launch: &BundledLaunch,
     work: &Path,
     dependencies: &BTreeMap<String, [u8; 32]>,
     active: &dyn Fn() -> bool,
-) -> io::Result<(Vec<ProviderFile>, Vec<ProviderFile>)> {
+) -> io::Result<Staging> {
+    let mut copies = BTreeMap::new();
     let mut live = Vec::new();
     let mut staged = Vec::new();
     let mut budget = MAX_TOTAL;
@@ -78,8 +86,13 @@ fn stage(
         fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
         write_new_private_file(&path, &bytes)?;
         staged.push(ProviderFile::verify(work, relative, *digest, active)?);
+        copies.insert(relative.clone(), bytes);
     }
-    Ok((live, staged))
+    Ok(Staging {
+        live,
+        staged,
+        copies,
+    })
 }
 
 impl BundledCheck {
@@ -117,7 +130,11 @@ impl BundledCheck {
         let work = directory.path();
         let filename = super::name(&launch.paths().rendered)?;
         write_new_private_file(&work.join(filename), source.delivered)?;
-        let (files, mut staged) = stage(&launch, work, dependencies, active)?;
+        let Staging {
+            live: files,
+            mut staged,
+            copies,
+        } = stage(&launch, work, dependencies, active)?;
         staged.push(ProviderFile::verify(
             work,
             filename,
@@ -131,10 +148,38 @@ impl BundledCheck {
         let receipt = Self {
             launch,
             files,
+            copies,
             delivered: source.delivered.into(),
         };
         receipt.confirm()?;
         Ok(receipt)
+    }
+
+    /// Seal the exact copies used in the isolated check. Never reopen a
+    /// mutable source path to obtain the bytes for the rollback image.
+    pub fn seal(
+        &self,
+        source: &BundledSource<'_>,
+        key: &[u8; 32],
+        id: [u8; 16],
+    ) -> io::Result<crate::recovery::SealedSnapshot> {
+        self.confirm()?;
+        if source.delivered != self.delivered() {
+            return Err(invalid());
+        }
+        source.seal(&self.launch, key, id, &self.copies)
+    }
+
+    pub fn confirm_copies(&self, copies: &BTreeMap<String, &[u8]>) -> io::Result<()> {
+        if copies.len() != self.copies.len()
+            || self
+                .copies
+                .iter()
+                .any(|(name, content)| copies.get(name).copied() != Some(content.as_slice()))
+        {
+            return Err(invalid());
+        }
+        self.confirm()
     }
 
     /// Short admission check. The caller separately revalidates profile,

@@ -1,17 +1,22 @@
 //! A sealed rollback image is not an executable command. Require a second,
 //! independently verified launch and current host intent before replay.
 use super::BundledLaunch;
+use crate::probe::{MAX_DEPENDENCIES, MAX_TOTAL};
+#[cfg(any(target_os = "linux", test))]
+use crate::recovery::codec::put;
+#[cfg(target_os = "linux")]
+use crate::recovery::SealedSnapshot;
 use crate::{
     invalid,
     recovery::{
-        codec::{put, take, CONTEXT, DOCUMENT},
-        SealedSnapshot, Store,
+        codec::{take, CONTEXT, DOCUMENT},
+        Store,
     },
 };
-use std::io;
+use std::{collections::BTreeMap, io};
 use zephyr_kernel::{Canonical, Kernel, Platform, RenderInput, Rendered};
 
-const MAGIC: &[u8] = b"zephyr/bundled/v1";
+const MAGIC: &[u8] = b"zephyr/bundled/v2";
 
 /// Keep the subscription, accepted base and final input separate. In
 /// particular a DNS overlay may only exist in the final input. The delivered
@@ -43,7 +48,8 @@ impl BundledSource<'_> {
         Ok(())
     }
 
-    fn encode(&self, command: &[u8]) -> io::Result<Vec<u8>> {
+    #[cfg(any(target_os = "linux", test))]
+    fn encode(&self, command: &[u8], copies: &BTreeMap<String, Vec<u8>>) -> io::Result<Vec<u8>> {
         let fields = [
             (command, CONTEXT),
             (self.profile.as_bytes(), CONTEXT),
@@ -64,18 +70,47 @@ impl BundledSource<'_> {
         for (field, _) in fields {
             put(&mut bytes, field)?;
         }
+        let names = required(self.delivered)?;
+        if !names.iter().eq(copies.keys()) {
+            return Err(invalid());
+        }
+        // Names are derived from the authenticated delivery, in sorted
+        // order. No path from an attachment record is ever trusted.
+        let mut remaining = MAX_TOTAL;
+        for content in copies.values() {
+            remaining = remaining
+                .checked_sub(content.len() as u64)
+                .ok_or_else(invalid)?;
+            if content.is_empty() {
+                return Err(invalid());
+            }
+            put(&mut bytes, content)?;
+        }
         Ok(bytes)
     }
 
-    pub fn seal(
+    #[cfg(target_os = "linux")]
+    pub(super) fn seal(
         &self,
         launch: &BundledLaunch,
         key: &[u8; 32],
         id: [u8; 16],
+        copies: &BTreeMap<String, Vec<u8>>,
     ) -> io::Result<SealedSnapshot> {
         launch.confirm()?;
-        SealedSnapshot::seal(key, id, self.encode(&launch.evidence()?)?)
+        SealedSnapshot::seal(key, id, self.encode(&launch.evidence()?, copies)?)
     }
+}
+
+fn required(delivered: &[u8]) -> io::Result<std::collections::BTreeSet<String>> {
+    zephyr_kernel::mihomo::rollback_files(delivered)
+        .filter(|names| names.len() <= MAX_DEPENDENCIES)
+        .ok_or_else(invalid)
+}
+
+pub struct BundledReplay<'a> {
+    pub source: BundledSource<'a>,
+    pub copies: BTreeMap<String, &'a [u8]>,
 }
 
 /// Hold the authenticated plaintext without duplicating full YAML documents.
@@ -102,7 +137,7 @@ impl BundledImage {
         launch: &BundledLaunch,
         profile: &str,
         context: &[u8],
-    ) -> io::Result<BundledSource<'_>> {
+    ) -> io::Result<BundledReplay<'_>> {
         launch.confirm()?;
         self.decode(&launch.evidence()?, profile, context)
     }
@@ -112,7 +147,7 @@ impl BundledImage {
         command: &[u8],
         profile: &str,
         context: &[u8],
-    ) -> io::Result<BundledSource<'_>> {
+    ) -> io::Result<BundledReplay<'_>> {
         let mut input = self.0.strip_prefix(MAGIC).ok_or_else(invalid)?;
         if take(&mut input, CONTEXT)? != command {
             return Err(invalid());
@@ -125,11 +160,27 @@ impl BundledImage {
             effective: text(take(&mut input, DOCUMENT)?)?,
             delivered: take(&mut input, DOCUMENT)?,
         };
-        if !input.is_empty() || saved.profile != profile || saved.context != context {
+        if saved.profile != profile
+            || saved.context != context
+            || input.len() as u64 > MAX_TOTAL + 4 * MAX_DEPENDENCIES as u64
+        {
             return Err(invalid());
         }
         saved.verify_projection()?;
-        Ok(saved)
+        let mut remaining = usize::try_from(MAX_TOTAL).map_err(|_limit| invalid())?;
+        let mut copies = BTreeMap::new();
+        for name in required(saved.delivered)? {
+            let content = take(&mut input, remaining)?;
+            remaining = remaining.checked_sub(content.len()).ok_or_else(invalid)?;
+            copies.insert(name, content);
+        }
+        if !input.is_empty() {
+            return Err(invalid());
+        }
+        Ok(BundledReplay {
+            source: saved,
+            copies,
+        })
     }
 }
 
@@ -153,7 +204,7 @@ mod tests {
     fn replay_checks_the_projection_and_all_boundaries() -> io::Result<()> {
         let mut source = sample();
         let command = b"test launch";
-        let mut image = BundledImage(source.encode(command)?);
+        let mut image = BundledImage(source.encode(command, &BTreeMap::new())?);
         let decode = |image: &BundledImage| {
             image
                 .decode(command, source.profile, source.context)
@@ -175,10 +226,36 @@ mod tests {
         image.0.pop();
         assert!(decode(&image).is_err());
         source.delivered = source.base.as_bytes();
-        assert!(source.encode(command).is_err());
+        assert!(source.encode(command, &BTreeMap::new()).is_err());
         source.effective = "proxies: [{name: a, type: naive}]\nproxy-groups: [{name: G, type: select, proxies: [a]}]\nrules: ['MATCH,G']";
         source.delivered = source.effective.as_bytes();
-        assert!(source.encode(command).is_err());
+        assert!(source.encode(command, &BTreeMap::new()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_requires_exact_copies_and_borrows_the_authenticated_bytes() -> io::Result<()> {
+        let effective = "rule-providers: {local: {type: file, path: ./rules/a.yaml}}";
+        let source = BundledSource {
+            effective,
+            delivered: effective.as_bytes(),
+            ..sample()
+        };
+        let command = b"fixture";
+        let bytes = b"payload: ['+.invalid']\r\n";
+        let copies = BTreeMap::from([("rules/a.yaml".to_owned(), bytes.to_vec())]);
+        assert!(source.encode(command, &BTreeMap::new()).is_err());
+        assert!(sample().encode(command, &copies).is_err());
+        let mut image = BundledImage(source.encode(command, &copies)?);
+        let replay = image.decode(command, source.profile, source.context)?;
+        assert_eq!(
+            replay.copies.get("rules/a.yaml").copied(),
+            Some(bytes.as_slice())
+        );
+        image.0.pop();
+        assert!(image
+            .decode(command, source.profile, source.context)
+            .is_err());
         Ok(())
     }
 
@@ -195,12 +272,12 @@ mod tests {
         };
         let command = b"test launch";
         source.delivered = source.effective.as_bytes();
-        assert!(source.encode(command).is_err());
+        assert!(source.encode(command, &BTreeMap::new()).is_err());
         source.delivered = &bytes;
-        let image = BundledImage(source.encode(command)?);
+        let image = BundledImage(source.encode(command, &BTreeMap::new())?);
         let replay = image.decode(command, source.profile, source.context)?;
-        assert_eq!(replay.effective, source.effective);
-        assert_eq!(replay.delivered, bytes);
+        assert_eq!(replay.source.effective, source.effective);
+        assert_eq!(replay.source.delivered, bytes);
         Ok(())
     }
 
@@ -261,7 +338,7 @@ mod tests {
             operation: 1,
             target: Snapshot { id, run },
         };
-        let sealed = source.seal(&launch, &key, id)?;
+        let sealed = source.seal(&launch, &key, id, &BTreeMap::new())?;
         let mut store = Store::acquire(home)?;
         store.reserve(&store.read()?, change, None, &[sealed])?;
         drop(store);
@@ -270,9 +347,9 @@ mod tests {
         let image = BundledImage::open(&store, &key, id)?;
         drop(store);
         let replay = image.replay(&verify(&[])?, source.profile, source.context)?;
-        assert_eq!(replay.original, source.original);
-        assert_eq!(replay.base, source.base);
-        assert_eq!(replay.delivered, source.delivered);
+        assert_eq!(replay.source.original, source.original);
+        assert_eq!(replay.source.base, source.base);
+        assert_eq!(replay.source.delivered, source.delivered);
         let other = verify(&["-m".to_owned()])?;
         assert!(image
             .replay(&other, source.profile, source.context)
@@ -281,7 +358,7 @@ mod tests {
         fs::rename(&exe, &previous)?;
         fs::copy(&previous, &exe)?;
         assert!(launch.confirm().is_err());
-        assert!(source.seal(&launch, &key, id).is_err());
+        assert!(source.seal(&launch, &key, id, &BTreeMap::new()).is_err());
         Ok(())
     }
 

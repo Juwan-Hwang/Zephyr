@@ -307,7 +307,7 @@ impl Observation<'_> {
             delivered: saved.text.delivered().as_bytes(),
         };
         let check = BundledCheck::prepare(root, Arc::clone(launch), &source, dependencies, active)?;
-        let sealed = source.seal(launch, key, id)?;
+        let sealed = check.seal(&source, key, id)?;
         if !active() || !saved.matches(launch) {
             return Err(stale());
         }
@@ -370,7 +370,9 @@ impl Fallback {
         let profile = self.text.profile.as_ref().ok_or_else(stale)?;
         let files = store.hold_snapshot(self.snapshot().id)?;
         let image = BundledImage::open(store, key, self.snapshot().id)?;
-        let source = image.replay(self.check.launch(), &profile.name, &self.binding.encode()?)?;
+        let replay = image.replay(self.check.launch(), &profile.name, &self.binding.encode()?)?;
+        self.check.confirm_copies(&replay.copies)?;
+        let source = replay.source;
         if source.original != profile.original.as_bytes()
             || source.base != self.text.base()
             || source.effective != self.text.effective()

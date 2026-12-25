@@ -6,7 +6,7 @@ mod check;
 #[cfg(target_os = "linux")]
 pub use check::{BundledCheck, BundledDelivery};
 mod image;
-pub use image::{BundledImage, BundledSource};
+pub use image::{BundledImage, BundledReplay, BundledSource};
 
 use super::{
     codec::{put, CONTEXT},
