@@ -114,10 +114,10 @@ fn inspect_controller(view: &Value, effects: &mut NativeEffects) -> Result<(), N
             .and_then(Value::as_str)
             .and_then(|s| s.parse::<SocketAddr>().ok());
         if !controller.is_some_and(|addr| addr.ip().is_loopback() && addr.port() != 0)
-            || !api
+            || api
                 .get("secret")
                 .and_then(Value::as_str)
-                .is_some_and(|secret| !secret.trim().is_empty())
+                .is_none_or(|secret| secret.trim().is_empty())
         {
             return Err(NativeIssue::Controller);
         }
@@ -194,7 +194,7 @@ fn inspect_resources(value: &Value, parent: Option<&str>) -> Result<(), NativeIs
                 inspect_resources(item, None)?;
             }
         }
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
     Ok(())
 }

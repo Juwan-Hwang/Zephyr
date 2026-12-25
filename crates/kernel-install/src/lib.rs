@@ -6,6 +6,7 @@ mod lease;
 pub use lease::{uninstall, RetiredBuild};
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod plans;
 mod probe;
 pub mod transfer;
 pub use probe::{version_output, CheckedConfig, ProbeEvidence, ProbedBuild};
