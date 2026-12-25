@@ -384,6 +384,32 @@ mod tests {
     }
 
     #[test]
+    fn current_uninstall_never_claims_a_digest_only_development_directory(
+    ) -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let (plan, bytes) = crate::tests::fixture(b"first", false)?;
+        let current = StagedBuild::extract(root.path(), plan.clone(), &bytes)?.publish()?;
+        let old = current.with_file_name(plan.expected_sha256.as_str());
+        fs::create_dir(&old)?;
+        let marker = old.join("unverified");
+        fs::write(&marker, b"old")?;
+        let lease = acquire(&root.path().join(plan.kind.id()), &plan)?;
+        assert!(remove(root.path(), &plan).is_err());
+        assert!(current.exists());
+        assert_eq!(fs::read(&marker)?, b"old");
+        drop(lease);
+        remove(root.path(), &plan)?.cleanup()?;
+        assert!(!current.exists());
+        assert!(recover_updates(root.path(), plan.kind)?.is_empty());
+        assert!(matches!(
+            VerifiedBuild::lookup_plan(root.path(), plan),
+            Ok(None)
+        ));
+        assert_eq!(fs::read(&marker)?, b"old");
+        Ok(())
+    }
+
+    #[test]
     fn primary_and_rollback_each_protect_the_whole_build() -> Result<(), Box<dyn Error>> {
         let root = tempfile::tempdir()?;
         let (plan, bytes) = crate::tests::fixture(b"first", false)?;
