@@ -257,6 +257,48 @@ proxy-groups: [{{name: G, type: select, proxies: [E]}}]
                     self.assertEqual((local.events, web.events), ([], [b'GET']))
                     self.assertEqual(len(dns.events), 1)
 
+    def test_pinned_service_records(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp)
+            target = kernels(root)
+            dns = stack.enter_context(serve(socketserver.UDPServer((IP, 0), Upstream)))
+            dns.answers = {}
+            mixed, wire, control = ports(3)
+            fixtures = []
+            for mode, domain in [('blacklist', 'real.invalid'), ('whitelist', 'synthetic.invalid')]:
+                directory = root / mode
+                directory.mkdir()
+                source = f'''mixed-port: {mixed}
+external-controller: {IP}:{control}
+secret: {SECRET}
+rules: ['MATCH,DIRECT']
+dns:
+  enable: true
+  listen: '{IP}:{wire}'
+  nameserver: ['{IP}:{dns.server_address[1]}']
+  enhanced-mode: fake-ip
+  fake-ip-filter-mode: {mode}
+  fake-ip-filter: ['{domain}']
+'''
+                (directory / 'config.yaml').write_text(source)
+                fixtures.append(directory)
+            for directory, command in render_pair(fixtures, target, control):
+                with self.subTest(mode=directory.name, kernel=command[0].name), run(directory, command, control, mixed):
+                    dns.events.clear()
+                    for kind in (64, 65):
+                        self.assertIsNone(lookup(wire, b'synthetic.invalid', kind, tcp=kind == 65))
+                    self.assertEqual(dns.events, [])
+                    # The upstream also answers NOERROR with no records. Require
+                    # exact wire observations to distinguish these two paths.
+                    for kind in (64, 65):
+                        self.assertIsNone(lookup(wire, b'real.invalid', kind, tcp=kind == 64))
+                    self.assertIsNone(lookup(wire, b'synthetic.invalid', 16))
+                    self.assertEqual(dns.events, [
+                        (b'\x04real\x07invalid\0', 64, 1),
+                        (b'\x04real\x07invalid\0', 65, 1),
+                        (b'\x09synthetic\x07invalid\0', 16, 1),
+                    ])
+
     def test_pinned_required_hop(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             root = Path(tmp)
