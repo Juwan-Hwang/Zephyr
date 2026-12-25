@@ -23,6 +23,7 @@ struct Condition<'a> {
     operand: Value,
     target: &'a str,
     resolve: bool,
+    provider: bool,
 }
 
 // Parse from the source independently. An unrecognised condition must never
@@ -74,7 +75,9 @@ fn condition(source: &str) -> Option<Condition<'_>> {
         field,
         operand,
         target,
-        resolve: !no_resolve && (field == "ip_cidr" || kind == "GEOIP"),
+        resolve: !no_resolve
+            && (field == "ip_cidr" || matches!(kind.as_str(), "GEOIP" | "RULE-SET")),
+        provider: kind == "RULE-SET",
     })
 }
 
@@ -98,6 +101,7 @@ fn stun_condition(source: &str) -> Option<Condition<'_>> {
         operand: rules,
         target,
         resolve: false,
+        provider: false,
     })
 }
 
@@ -201,10 +205,51 @@ impl Cursor<'_> {
     }
 }
 
+enum Ordered {
+    Verified(Vec<RouteSpan>),
+    MissingResolve { source: usize, target: usize },
+}
+
 impl BoundRules {
+    // submorph can see top-level CIDRs but not the downloaded contents. Move
+    // its first unconditional resolve forward only at a proven batch boundary.
+    // A second, read-only audit of the resulting rules is still mandatory.
+    pub(super) fn resolve_rule_sets(&mut self) {
+        if !self.destination_ip.values().any(|ip| *ip) {
+            return;
+        }
+        let Ok(Ordered::MissingResolve { target, .. }) = self.ordered() else {
+            return;
+        };
+        let Some(rules) = self
+            .managed
+            .0
+            .output
+            .pointer_mut("/route/rules")
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        let resolve = json!({"action":"resolve"});
+        if let Some(offset) = rules.iter().skip(target).position(|v| v == &resolve) {
+            rules.remove(target + offset);
+        }
+        rules.insert(target, resolve);
+    }
+
     /// Compare the rules after the controller overrides. The caller must also
     /// audit listener-specific rules before the DNS interception boundary.
     pub fn audit_routes(&self) -> Result<Vec<RouteSpan>, RouteIssue> {
+        match self.ordered()? {
+            Ordered::Verified(spans) => Ok(spans),
+            Ordered::MissingResolve { source, .. } => Err(RouteIssue {
+                source,
+                code: ImpactCode::ProtectionLost,
+            }),
+        }
+    }
+
+    fn ordered(&self) -> Result<Ordered, RouteIssue> {
         let source = &self.managed.0.source;
         let output = &self.managed.0.output;
         let unknown = |source| RouteIssue {
@@ -239,10 +284,11 @@ impl BoundRules {
             .flatten()
             .filter_map(|node| node.get("tag")?.as_str())
             .collect();
-        let mut resolved = source.get("dns").is_some_and(|dns| {
+        let fake_ip = source.get("dns").is_some_and(|dns| {
             dns.get("enable").and_then(Yaml::as_bool) == Some(true)
                 && dns.get("enhanced-mode").and_then(Yaml::as_str) == Some("fake-ip")
         });
+        let mut resolved = false;
         let mut batch: Option<Batch<'_>> = None;
         for (index, rule) in rules.iter().enumerate() {
             let item = rule
@@ -255,7 +301,20 @@ impl BoundRules {
                     code: ImpactCode::RuleTargetLost,
                 });
             }
-            let needs_dns = item.resolve && !resolved;
+            let lost = RouteIssue {
+                source: index,
+                code: ImpactCode::ProtectionLost,
+            };
+            let requires_ip = if item.provider {
+                let tag = item.operand.as_str().ok_or(lost)?;
+                *self.destination_ip.get(tag).ok_or(lost)?
+            } else {
+                true
+            };
+            let needs_dns = requires_ip && item.resolve && !resolved;
+            if needs_dns && fake_ip {
+                return Err(lost);
+            }
             if needs_dns
                 || batch
                     .as_ref()
@@ -265,10 +324,18 @@ impl BoundRules {
             }
             if needs_dns {
                 if cursor.rules.get(cursor.index) != Some(&json!({"action":"resolve"})) {
-                    return Err(RouteIssue {
-                        source: index,
-                        code: ImpactCode::ProtectionLost,
-                    });
+                    if item.provider
+                        && cursor
+                            .rules
+                            .get(cursor.index)
+                            .is_some_and(|rule| rule.pointer("/rule_set/0") == Some(&item.operand))
+                    {
+                        return Ok(Ordered::MissingResolve {
+                            source: index,
+                            target: cursor.index,
+                        });
+                    }
+                    return Err(lost);
                 }
                 cursor.index += 1;
                 resolved = true;
@@ -288,6 +355,6 @@ impl BoundRules {
                 target: cursor.index,
             });
         }
-        Ok(cursor.spans)
+        Ok(Ordered::Verified(cursor.spans))
     }
 }

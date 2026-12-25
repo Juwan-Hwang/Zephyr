@@ -72,6 +72,7 @@ pub struct PendingRules {
 /// Retain the exact attachments through final policy validation and self-check.
 pub struct BoundRules {
     pub(super) managed: Managed,
+    pub(super) destination_ip: BTreeMap<String, bool>,
     pub(super) files: BTreeMap<String, Arc<[u8]>>,
     pub(super) manifest: BTreeMap<RuleKey, (Duration, String)>,
 }
@@ -246,6 +247,34 @@ impl Managed {
     }
 }
 
+// Derive DNS requirements while the exact content is in memory. An absent
+// entry means the matching semantics could not be proved (including SRS).
+fn needs_destination_ip(document: &Value) -> Option<bool> {
+    let rules = document.get("rules")?.as_array()?;
+    let mut result = None;
+    for rule in rules {
+        for (key, value) in rule.as_object()? {
+            let ip = match key.as_str() {
+                "ip_cidr" => true,
+                "domain" | "domain_suffix" | "domain_keyword" | "domain_regex" => false,
+                _ => return None,
+            };
+            if result.is_some_and(|previous| previous != ip)
+                || !value.as_array().is_some_and(|items| {
+                    !items.is_empty()
+                        && items
+                            .iter()
+                            .all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                })
+            {
+                return None;
+            }
+            result = Some(ip);
+        }
+    }
+    result
+}
+
 impl PendingRules {
     #[must_use]
     pub const fn requests(&self) -> &BTreeMap<RuleKey, Duration> {
@@ -258,12 +287,16 @@ impl PendingRules {
         }
         let mut files = BTreeMap::new();
         let mut manifest = BTreeMap::new();
+        let mut requirements = BTreeMap::new();
+        let mut destination_ip = BTreeMap::new();
         let mut remaining = MAX_BYTES;
         for (key, bytes) in contents {
             remaining = remaining.checked_sub(bytes.len()).ok_or(RuleIssue::Limit)?;
+            let mut ip = None;
             let valid = match key.format {
                 Format::Binary => bytes.len() > 4 && bytes.starts_with(b"SRS"),
                 Format::Source => super::document::parse(&bytes).is_some_and(|value| {
+                    ip = needs_destination_ip(&value);
                     value.get("version").and_then(Value::as_u64).is_some()
                         && value
                             .get("rules")
@@ -276,6 +309,9 @@ impl PendingRules {
             }
             let interval = self.requests.remove(&key).ok_or(RuleIssue::Missing)?;
             let path = key.filename(&bytes);
+            if let Some(required) = ip {
+                requirements.insert(path.clone(), required);
+            }
             files.insert(path.clone(), bytes);
             manifest.insert(key, (interval, path));
         }
@@ -297,18 +333,26 @@ impl PendingRules {
                         Format::Binary => "binary",
                         Format::Source => "source",
                     };
+                    if let Some(required) = requirements.get(path) {
+                        destination_ip.insert(tag.to_owned(), *required);
+                    }
                     *set = json!({"type":"local","tag":tag,"format":format,"path":path});
+                } else if let Some(required) = needs_destination_ip(set) {
+                    destination_ip.insert(tag.to_owned(), required);
                 }
             }
         }
         if !self.targets.is_empty() {
             return Err(RuleIssue::Missing);
         }
-        Ok(BoundRules {
+        let mut bound = BoundRules {
             managed: self.managed,
+            destination_ip,
             files,
             manifest,
-        })
+        };
+        bound.resolve_rule_sets();
+        Ok(bound)
     }
 }
 
@@ -353,6 +397,79 @@ mod tests {
             .next()
             .cloned()
             .ok_or(RuleIssue::Missing)
+    }
+
+    #[test]
+    fn bound_ip_rules_resolve_in_source_order_except_no_resolve() -> Result<(), RuleIssue> {
+        let pending = managed()?.collect_rules([1; 32])?;
+        let provider = key(&pending)?;
+        let body = br#"{"version":3,"rules":[{"ip_cidr":["127.0.0.0/8"]}]}"#;
+        let bound = pending.bind(BTreeMap::from([(provider, Arc::from(body.as_slice()))]))?;
+        assert!(bound.audit_routes().is_ok());
+        assert_eq!(
+            bound.managed.0.output.pointer("/route/rules/4/action"),
+            Some(&json!("resolve"))
+        );
+        for (behavior, payload, resolve) in [
+            ("ipcidr", "127.0.0.0/8", true),
+            ("classical", "IP-CIDR,127.0.0.0/8", true),
+            ("domain", "localhost", false),
+        ] {
+            let source = SOURCE.replace("type: http, behavior: domain, format: sing-box-json, url: 'https://lists.invalid/rules?secret=1'", &format!("type: inline, behavior: {behavior}, payload: ['{payload}']"));
+            for no_resolve in [false, true] {
+                let rule = if no_resolve {
+                    "RULE-SET,server,REJECT,no-resolve"
+                } else {
+                    "RULE-SET,server,REJECT"
+                };
+                let text = source.replace(
+                    "'RULE-SET,server,REJECT'",
+                    &format!(
+                        "'DOMAIN,first.invalid,DIRECT','{rule}','IP-CIDR,192.0.2.0/24,DIRECT'"
+                    ),
+                );
+                let mut candidate = managed_source(&text)?
+                    .collect_rules([1; 32])?
+                    .bind(BTreeMap::new())?;
+                assert!(candidate.audit_routes().is_ok(), "{behavior} {rule}");
+                let rules = candidate
+                    .managed
+                    .0
+                    .output
+                    .pointer_mut("/route/rules")
+                    .and_then(Value::as_array_mut)
+                    .ok_or(RuleIssue::Missing)?;
+                let at = if resolve && !no_resolve { 5 } else { 6 };
+                assert_eq!(rules.remove(at), json!({"action":"resolve"}));
+                assert_eq!(
+                    candidate.audit_routes().err().map(|issue| issue.code),
+                    Some(crate::ImpactCode::ProtectionLost)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_or_mixed_rule_sets_cannot_silently_skip_dns() -> Result<(), RuleIssue> {
+        for (format, bytes) in [
+            ("srs", b"SRS01".as_slice()),
+            (
+                "sing-box-json",
+                br#"{"version":3,"rules":[{"ip_cidr":["127.0.0.0/8"]},{"domain":["a.invalid"]}]}"#
+                    .as_slice(),
+            ),
+        ] {
+            let pending =
+                managed_source(&SOURCE.replace("sing-box-json", format))?.collect_rules([1; 32])?;
+            let provider = key(&pending)?;
+            let bound = pending.bind(BTreeMap::from([(provider, Arc::from(bytes))]))?;
+            assert_eq!(
+                bound.audit_routes().err().map(|issue| issue.code),
+                Some(crate::ImpactCode::ProtectionLost)
+            );
+        }
+        Ok(())
     }
 
     #[test]
