@@ -4,11 +4,7 @@ pub mod managed;
 use super::{install, providers, state::RunRef};
 use crate::core_manager::{CoreData, CoreState};
 use serde::Serialize;
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 use tauri::{AppHandle, Manager as _};
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
 use uuid::Uuid;
@@ -127,7 +123,7 @@ pub enum Delivery {
 #[derive(Default)]
 pub(crate) struct Previews {
     plans: Arc<Plans<PreparedChange, NativeDraft>>,
-    picker: Mutex<()>,
+    picker: Arc<tokio::sync::Mutex<()>>,
     dependencies: providers::Store,
 }
 
@@ -279,7 +275,13 @@ impl Previews {
     }
 }
 
-fn pick(app: &AppHandle) -> Result<(NativeAttachment, NativeEffects), Issue> {
+fn pick(
+    app: &AppHandle,
+    active: &dyn Fn() -> bool,
+) -> Result<(NativeAttachment, NativeEffects), Issue> {
+    if !active() {
+        return Err(Issue::Cancelled);
+    }
     let document = app
         .dialog()
         .file()
@@ -287,8 +289,14 @@ fn pick(app: &AppHandle) -> Result<(NativeAttachment, NativeEffects), Issue> {
         .add_filter("JSON / JSONC", &["json", "jsonc"])
         .blocking_pick_file()
         .ok_or(Issue::Cancelled)?;
+    if !active() {
+        return Err(Issue::Cancelled);
+    }
     let selected = NativeSource::select(document.as_path().ok_or(Issue::Selection)?)?;
     let count = selected.dependency_count();
+    if !active() {
+        return Err(Issue::Cancelled);
+    }
     let files = if count == 0 {
         Vec::new()
     } else {
@@ -302,6 +310,9 @@ fn pick(app: &AppHandle) -> Result<(NativeAttachment, NativeEffects), Issue> {
             .map(|file| file.as_path().map(PathBuf::from).ok_or(Issue::Selection))
             .collect::<Result<Vec<_>, _>>()?
     };
+    if !active() {
+        return Err(Issue::Cancelled);
+    }
     selected.attach(&files).map_err(Into::into)
 }
 
@@ -331,7 +342,7 @@ fn choose(
     app: &AppHandle,
     active: &dyn Fn() -> bool,
 ) -> Result<(NativeAttachment, NativeEffects), Issue> {
-    let (source, effects) = pick(app)?;
+    let (source, effects) = pick(app, active)?;
     if !active() {
         return Err(Issue::Cancelled);
     }
@@ -342,37 +353,10 @@ fn choose(
         .title(format!("Zephyr · {}", NATIVE.id()))
         .buttons(MessageDialogButtons::OkCancel)
         .blocking_show();
-    if !consent {
+    if !consent || !active() {
         return Err(Issue::Cancelled);
     }
     Ok((source, effects))
-}
-
-fn preview(app: &AppHandle) -> Result<Preview, Issue> {
-    let store = app.state::<Previews>();
-    let picker = store.picker.try_lock().map_err(|_error| Issue::Busy)?;
-    let base = Base::read(app)?;
-    // Reserve before either blocking dialog. A late answer must not replace
-    // an operation that started while the picker or consent prompt was open.
-    let id = Uuid::new_v4();
-    let operation = store.plans.begin(NATIVE, id.as_u128())?;
-    let selected = choose(app, &|| store.plans.active(&operation)).and_then(|(source, effects)| {
-        base.require(Base::read(app)?)?;
-        let deadline = store
-            .plans
-            .preview(operation, NativeDraft { source, base })?;
-        Ok((effects, deadline))
-    });
-    drop(picker);
-    let (effects, deadline) = selected.inspect_err(|_error| {
-        let _removed = store.plans.cancel(NATIVE, id.as_u128());
-    })?;
-    store.expire(NATIVE, id.as_u128(), deadline);
-    Ok(Preview {
-        operation_id: id.to_string(),
-        effects,
-        expires_in_seconds: PLAN_TTL.as_secs(),
-    })
 }
 
 fn check(app: &AppHandle, id: u128) -> Result<Ready, Issue> {
@@ -416,7 +400,6 @@ fn check(app: &AppHandle, id: u128) -> Result<Ready, Issue> {
 async fn worker<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Issue> + Send + 'static,
 ) -> Result<T, Issue> {
-    install::developer_access().map_err(|_error| Issue::Unavailable)?;
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|_error| Issue::Unavailable)?
@@ -424,7 +407,32 @@ async fn worker<T: Send + 'static>(
 
 #[tauri::command]
 pub(crate) async fn preview_native_kernel(app: AppHandle) -> Result<Preview, Issue> {
-    worker(move || preview(&app)).await
+    install::developer_access().map_err(|_error| Issue::Unavailable)?;
+    let store = app.state::<Previews>();
+    let picker = Arc::clone(&store.picker)
+        .try_lock_owned()
+        .map_err(|_error| Issue::Busy)?;
+    let base = Base::read(&app)?;
+    let id = Uuid::new_v4();
+    // Reserve synchronously. A delayed worker only observes this ticket.
+    // Dropping the async call revokes it even if a dialog is already open.
+    let operation = store.plans.begin_preview(NATIVE, id.as_u128())?;
+    let active = operation.observer();
+    let handle = app.clone();
+    let (source, effects) = worker(move || {
+        let selected = choose(&handle, &active);
+        drop(picker);
+        selected
+    })
+    .await?;
+    base.require(Base::read(&app)?)?;
+    let deadline = operation.preview(NativeDraft { source, base })?;
+    store.expire(NATIVE, id.as_u128(), deadline);
+    Ok(Preview {
+        operation_id: id.to_string(),
+        effects,
+        expires_in_seconds: PLAN_TTL.as_secs(),
+    })
 }
 
 #[tauri::command]
@@ -433,6 +441,7 @@ pub(crate) async fn preflight_native_kernel(
     operation_id: String,
 ) -> Result<Ready, Issue> {
     let id = Uuid::parse_str(&operation_id).map_err(|_error| Issue::Stale)?;
+    install::developer_access().map_err(|_error| Issue::Unavailable)?;
     worker(move || check(&app, id.as_u128())).await
 }
 

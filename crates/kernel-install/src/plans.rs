@@ -47,6 +47,15 @@ impl<T, D> Work<T, D> {
         }
     }
 
+    /// Commit a picked file only while the original async caller still
+    /// owns the operation. No blocking worker can publish on its own.
+    pub fn preview(self, draft: D) -> Result<Instant, PlanError> {
+        self.plans
+            .finish(&self.operation, Instant::now(), |deadline| {
+                Stage::AwaitingApproval(deadline, draft)
+            })
+    }
+
     pub fn publish(self, candidate: T) -> Result<Instant, PlanError> {
         self.plans
             .finish(&self.operation, Instant::now(), |deadline| {
@@ -167,6 +176,19 @@ impl<T, D> Plans<T, D> {
     /// the map lock during a filesystem cleanup, a download or a self-check.
     pub fn begin(&self, target: KernelKind, id: u128) -> Result<Preparation, PlanError> {
         self.insert(target, id, id)
+    }
+
+    /// Reserve picker ownership before submitting blocking file selection.
+    pub fn begin_preview(
+        self: &Arc<Self>,
+        target: KernelKind,
+        id: u128,
+    ) -> Result<Work<T, D>, PlanError> {
+        let operation = Arc::new(self.begin(target, id)?);
+        Ok(Work {
+            plans: Arc::clone(self),
+            operation,
+        })
     }
 
     /// A managed operation has a public cancellation ticket from the start.
@@ -413,6 +435,34 @@ impl<T, D> Plans<T, D> {
 mod tests {
     use super::*;
     const TARGET: KernelKind = KernelKind::SingBox;
+
+    #[test]
+    fn queued_picker_cannot_supersede_a_later_delivery() -> Result<(), PlanError> {
+        let plans = Arc::new(Plans::<u32, &str>::default());
+        for cancelled in [true, false] {
+            let queued = plans.begin_preview(TARGET, 1)?;
+            let active = queued.observer();
+            let (send, receive) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || receive.recv().is_ok() && active());
+            plans.begin_work(TARGET, 2, 3)?.publish(42)?;
+            if cancelled {
+                drop(queued);
+            } else {
+                assert_eq!(queued.preview("old"), Err(PlanError::Superseded));
+            }
+            send.send(()).map_err(|_e| PlanError::Unavailable)?;
+            assert!(!worker.join().map_err(|_e| PlanError::Unavailable)?);
+            assert_eq!(plans.claim(TARGET, 3)?.admit()?, 42);
+        }
+        let pending = plans.begin_preview(TARGET, 4)?;
+        let active = pending.observer();
+        drop(pending);
+        assert!(!active());
+        assert!(!plans.cancel(TARGET, 4)?);
+        plans.begin_preview(TARGET, 5)?.preview("fresh")?;
+        assert_eq!(plans.approve(TARGET, 5, 6)?.1, "fresh");
+        Ok(())
+    }
 
     #[test]
     fn verification_remains_cancellable_until_atomic_admission() -> Result<(), PlanError> {
