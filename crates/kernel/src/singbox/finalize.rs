@@ -242,19 +242,43 @@ impl BoundRules {
 
     /// All checks run on the same frozen output. Count losses by source
     /// index, never by the number of diagnostics emitted for a node.
-    pub fn finish(mut self, selections: &[VerifiedSelection]) -> Result<AuditedConfig, AuditIssue> {
+    pub fn finish(self, selections: &[VerifiedSelection]) -> Result<AuditedConfig, AuditIssue> {
         let pairs: Vec<_> = selections.iter().map(VerifiedSelection::pair).collect();
+        self.finish_with(&pairs, |graph| graph.verify(&pairs, selections))
+            .map(|(audit, ())| audit)
+    }
+
+    /// For an authenticated local rollback image only. Rebuild the selected
+    /// paths from the audited graph and withhold their receipts until even the
+    /// rotated host fields reproduce the previous delivery byte for byte.
+    pub fn replay(
+        self,
+        pairs: &[Selection<'_>],
+        secret: &str,
+        delivered: &[u8],
+    ) -> Result<(AuditedConfig, Vec<VerifiedSelection>), AuditIssue> {
+        let (template, choices) = self.finish_with(pairs, |graph| graph.record(pairs))?;
+        let audit = template.rotate_controller(secret)?;
+        if audit.bytes() != delivered {
+            return Err(AuditIssue::Translation);
+        }
+        Ok((audit, choices))
+    }
+
+    fn finish_with<T>(
+        mut self,
+        pairs: &[Selection<'_>],
+        verify: impl FnOnce(&Graph) -> Result<T, PathIssue>,
+    ) -> Result<(AuditedConfig, T), AuditIssue> {
         let paths = self
-            .audit_paths(&pairs)
+            .audit_paths(pairs)
             .map_err(|issue| self.path_issue(issue))?;
         // Prove the translator preserved source defaults first. The only
         // permitted overrides are unique, audited selector/member pairs.
         // Apply them before the first connection, including on GLOBAL.
-        self.restore_defaults(&paths, &pairs)?;
+        self.restore_defaults(&paths, pairs)?;
         let graph = Graph::new(&self.managed).map_err(|issue| self.path_issue(issue))?;
-        graph
-            .verify(&pairs, selections)
-            .map_err(|issue| self.path_issue(issue))?;
+        let verified = verify(&graph).map_err(|issue| self.path_issue(issue))?;
         let routes = self.audit_routes().map_err(AuditIssue::Route)?;
         let listeners = self.checked_listeners().map_err(AuditIssue::Listener)?;
         self.audit_dns().map_err(AuditIssue::Dns)?;
@@ -326,7 +350,7 @@ impl BoundRules {
             endpoint: Fact::Expected(listeners.endpoint),
             tun_enabled: Fact::Expected(listeners.tun),
         };
-        Ok(AuditedConfig {
+        let audit = AuditedConfig {
             delivery: delivery::Delivery::encode(&translation.output, secret)?,
             audit: Arc::new(Audit {
                 source_revision: translation.source_revision,
@@ -348,6 +372,7 @@ impl BoundRules {
                 routes,
                 listeners: listeners.sockets,
             }),
-        })
+        };
+        Ok((audit, verified))
     }
 }

@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeMap, io, sync::Arc};
 use zephyr_kernel::managed::{
     AuditedConfig, BoundRules, PendingRules, ProviderFormat, ProviderKey, ProviderPlan,
-    ProviderSource, Providers, RuleBehavior, RuleFormat, RuleKey,
+    ProviderSource, Providers, RuleBehavior, RuleFormat, RuleKey, Selection, VerifiedSelection,
 };
 
 const MAGIC: &[u8] = b"zephyr/managed/v1";
@@ -269,6 +269,17 @@ impl ManagedImage {
     pub fn rules(&self, pending: PendingRules) -> io::Result<BoundRules> {
         let contents = bind(pending.requests(), &self.rules, rule_id)?;
         pending.bind(contents).map_err(|_rule| invalid())
+    }
+
+    pub fn replay(
+        &self,
+        pending: PendingRules,
+        pairs: &[Selection<'_>],
+        secret: &str,
+    ) -> io::Result<(AuditedConfig, Vec<VerifiedSelection>)> {
+        self.rules(pending)?
+            .replay(pairs, secret, &self.delivered)
+            .map_err(|_audit| invalid())
     }
 
     pub fn recheck(

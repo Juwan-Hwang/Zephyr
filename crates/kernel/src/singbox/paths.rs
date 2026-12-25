@@ -1419,6 +1419,32 @@ mod tests {
     }
 
     #[test]
+    fn offline_replay_reissues_choices_only_for_the_exact_delivery() -> Result<(), PathIssue> {
+        let pairs = [selected("DIRECT", SelectionOrigin::Manual)];
+        let prior = recorded(SOURCE, &pairs)?;
+        let secret = "1234567890abcdef1234567890abcdef";
+        let live = bound(SOURCE)?
+            .finish(&prior)
+            .and_then(|template| template.rotate_controller(secret))
+            .map_err(|_issue| PathIssue::Graph)?;
+        let (replayed, choices) = bound(SOURCE)?
+            .replay(&pairs, secret, live.bytes())
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert!(choices == prior && replayed.bytes() == live.bytes());
+        assert!(bound(SOURCE)?.replay(&[], secret, live.bytes()).is_err());
+        assert!(bound(SOURCE)?
+            .replay(&pairs, "0123456789abcdef0123456789abcdef", live.bytes())
+            .is_err());
+        let changed = SOURCE.replace("b.invalid", "other.invalid");
+        assert!(bound(&changed)?
+            .replay(&pairs, secret, live.bytes())
+            .is_err());
+        let lost = [selected("missing", SelectionOrigin::Manual)];
+        assert!(bound(SOURCE)?.replay(&lost, secret, live.bytes()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn readback_must_cover_audited_groups_and_their_delivered_choices() -> Result<(), PathIssue> {
         let audit = bound(SOURCE)?
             .finish(&[])
