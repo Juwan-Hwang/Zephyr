@@ -63,6 +63,7 @@ jobs:
           python3 -B -m unittest discover -v -s bench/kernel 2>&1 | tee "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_dns_inbound .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_same_source .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_udp_policy .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_service_records .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_required_hop .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_mixed_payload .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"

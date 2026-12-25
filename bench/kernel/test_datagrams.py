@@ -1,0 +1,124 @@
+"""Check the complete UDP destination, including skipped rule targets."""
+import contextlib
+import json
+import os
+from pathlib import Path
+import socket
+import socketserver
+import struct
+import tempfile
+import unittest
+
+from test_managed import HEALTH_RULE, IP, SECRET, kernels, ports, render_pair, run, serve
+
+
+class Destination(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sock = self.request
+        self.server.events.append(data)
+        sock.sendto(b'direct', self.client_address)
+
+
+class Relay(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sock = self.request
+        self.server.events.append(data)
+        sock.sendto(data[:10] + b'relay', self.client_address)
+
+
+class Association(socketserver.StreamRequestHandler):
+    timeout = 5
+
+    def handle(self):
+        self.server.events.append('connect')
+        version, count = self.rfile.read(2)
+        if version != 5 or 0 not in self.rfile.read(count):
+            return
+        self.wfile.write(bytes([5, 0]))
+        # Both an unspecified IPv4 address and an unspecified IPv6 address
+        # request a relay. The inner datagram still names the exact receiver.
+        header = self.rfile.read(4)
+        if header not in (bytes([5, 3, 0, 1]), bytes([5, 3, 0, 4])):
+            return
+        size = 6 if header[3] == 1 else 18
+        if self.rfile.read(size) != bytes(size):
+            return
+        self.wfile.write(bytes([5, 0, 0, 1]) + socket.inet_aton(IP) + struct.pack('!H', self.server.port))
+        with contextlib.suppress(OSError):
+            self.rfile.read(1)
+
+
+def datagram(mixed, packet):
+    with socket.create_connection((IP, mixed), timeout=3) as client, client.makefile('rb') as stream, \
+         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        client.sendall(bytes([5, 1, 0]))
+        if stream.read(2) != bytes([5, 0]):
+            raise ValueError('SOCKS negotiation failed')
+        client.sendall(bytes([5, 3, 0, 1]) + bytes(6))
+        header = stream.read(4)
+        if header not in (bytes([5, 0, 0, 1]), bytes([5, 0, 0, 4])):
+            raise ValueError('UDP association failed')
+        stream.read(4 if header[3] == 1 else 16)
+        port, = struct.unpack('!H', stream.read(2))
+        udp.settimeout(1.5)
+        udp.connect((IP, port))
+        udp.send(packet)
+        try:
+            return udp.recv(256)
+        except TimeoutError:
+            return None
+
+
+@unittest.skipUnless(os.environ.get('ZEPHYR_RENDER_FIXTURE'), 'requires both pinned builds and renderer')
+class Datagrams(unittest.TestCase):
+    def test_pinned_udp_policy(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp)
+            target = kernels(root)
+            fixture = root / 'datagrams'
+            fixture.mkdir()
+            relay = stack.enter_context(serve(socketserver.UDPServer((IP, 0), Relay)))
+            allowed, forbidden = [stack.enter_context(serve(socketserver.ThreadingTCPServer((IP, 0), Association)))
+                                  for _ in range(2)]
+            allowed.port = forbidden.port = relay.server_address[1]
+            receivers = []
+            rules = [HEALTH_RULE, 'NETWORK,UDP,Default']
+            for first, second, expected in [
+                ('Default', 'REJECT', None), ('Group', 'REJECT', None), ('Off', 'REJECT', None),
+                ('Enabled', 'REJECT', b'relay'), ('Off', 'DIRECT', b'direct'),
+                ('HTTP', 'DIRECT', b'direct'), ('Group', 'Enabled', b'relay'),
+            ]:
+                destination = stack.enter_context(serve(socketserver.UDPServer((IP, 0), Destination)))
+                port = destination.server_address[1]
+                rules.extend(f'DST-PORT,{port},{name}' for name in (first, second))
+                receivers.append((port, destination, expected))
+            mixed, control = ports(2)
+            proxies = []
+            for name in ('Default', 'Off', 'HTTP', 'Enabled'):
+                server = allowed if name == 'Enabled' else forbidden
+                proxy = dict(name=name, type='http' if name == 'HTTP' else 'socks5',
+                             server=IP, port=server.server_address[1])
+                if name in ('Off', 'Enabled'):
+                    proxy['udp'] = name == 'Enabled'
+                proxies.append(proxy)
+            source = {'mixed-port': mixed, 'external-controller': f'{IP}:{control}', 'secret': SECRET,
+                      'proxies': proxies, 'proxy-groups': [{'name': 'Group', 'type': 'select', 'proxies': ['Default']}],
+                      'rules': [*rules, 'MATCH,REJECT']}
+            (fixture / 'config.yaml').write_text(json.dumps(source))
+            for directory, command in render_pair([fixture], target, control):
+                with self.subTest(kernel=command[0].name), run(directory, command, control, mixed):
+                    allowed.events.clear()
+                    relay.events.clear()
+                    forbidden.events.clear()
+                    relayed = []
+                    for index, (port, receiver, expected) in enumerate(receivers):
+                        receiver.events.clear()
+                        header = bytes([0, 0, 0, 1]) + socket.inet_aton(IP) + struct.pack('!H', port)
+                        body = f'sample-{index}'.encode()
+                        reply = datagram(mixed, header + body)
+                        if expected == b'relay':
+                            relayed.append(header + body)
+                        self.assertEqual(reply, header + expected if expected else None, index)
+                        self.assertEqual(receiver.events, [body] if expected == b'direct' else [], index)
+                        self.assertEqual(relay.events, relayed, index)
+                        self.assertEqual(forbidden.events, [], index)
