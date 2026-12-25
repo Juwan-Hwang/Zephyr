@@ -88,7 +88,7 @@ enum Stage<T, D> {
 /// A single reader can verify a candidate outside lifecycle locks. The table
 /// retains its cancellation ticket and original deadline until handoff.
 pub struct Claim<T, D = ()> {
-    guard: Work<T, D>,
+    ticket: AdmissionTicket<T, D>,
     candidate: T,
 }
 
@@ -98,6 +98,30 @@ impl<T, D> Claim<T, D> {
         &self.candidate
     }
 
+    /// Move the payload into an expensive preparation step without consuming
+    /// the admission right or extending the time available for review.
+    #[must_use]
+    pub fn split(self) -> (T, AdmissionTicket<T, D>) {
+        (self.candidate, self.ticket)
+    }
+
+    pub fn check(&self) -> Result<(), PlanError> {
+        self.ticket.check()
+    }
+
+    pub fn admit(self) -> Result<T, PlanError> {
+        self.ticket.admit()?;
+        Ok(self.candidate)
+    }
+}
+
+/// The original claim stays cancellable while the payload is transformed.
+/// This ticket cannot be cloned or obtained by supplying the plan ID again.
+pub struct AdmissionTicket<T, D = ()> {
+    guard: Work<T, D>,
+}
+
+impl<T, D> AdmissionTicket<T, D> {
     /// A long verification must stop on cancellation, replacement or expiry
     /// even when the deferred cleanup task has not yet run.
     pub fn check(&self) -> Result<(), PlanError> {
@@ -128,11 +152,11 @@ impl<T, D> Claim<T, D> {
 
     /// Call only after admission checks, immediately before the irreversible
     /// part of the handoff. Supersession and cancellation remain atomic here.
-    pub fn admit(self) -> Result<T, PlanError> {
+    pub fn admit(self) -> Result<(), PlanError> {
         self.admit_at(Instant::now())
     }
 
-    fn admit_at(self, now: Instant) -> Result<T, PlanError> {
+    fn admit_at(self, now: Instant) -> Result<(), PlanError> {
         let operation = &self.guard.operation;
         let mut plans = self
             .guard
@@ -152,7 +176,7 @@ impl<T, D> Claim<T, D> {
         if now >= deadline {
             return Err(PlanError::Expired);
         }
-        Ok(self.candidate)
+        Ok(())
     }
 }
 
@@ -412,9 +436,11 @@ impl<T, D> Plans<T, D> {
         let owner = Arc::clone(&entry.owner);
         drop(plans);
         Ok(Claim {
-            guard: Work {
-                plans: Arc::clone(self),
-                operation: Arc::new(Preparation { target, id, owner }),
+            ticket: AdmissionTicket {
+                guard: Work {
+                    plans: Arc::clone(self),
+                    operation: Arc::new(Preparation { target, id, owner }),
+                },
             },
             candidate,
         })
@@ -523,6 +549,27 @@ mod tests {
     }
 
     #[test]
+    fn moving_material_keeps_original_cancellation_and_ownership() -> Result<(), PlanError> {
+        let plans = Arc::new(Plans::<String>::default());
+        plans.begin_work(TARGET, 1, 2)?.publish("first".into())?;
+        let (first, cancelled) = plans.claim(TARGET, 2)?.split();
+        assert_eq!(first.into_bytes(), b"first");
+        assert!(plans.cancel(TARGET, 1)?);
+        assert_eq!(cancelled.admit(), Err(PlanError::Superseded));
+        plans.begin_work(TARGET, 1, 2)?.publish("second".into())?;
+        let (_, replaced) = plans.claim(TARGET, 2)?.split();
+        plans.begin_work(TARGET, 1, 2)?.publish("third".into())?;
+        assert_eq!(replaced.check(), Err(PlanError::Superseded));
+        drop(replaced);
+        let (third, current) = plans.claim(TARGET, 2)?.split();
+        assert_eq!(third, "third");
+        assert_eq!(plans.claim(TARGET, 2).err(), Some(PlanError::Busy));
+        current.admit()?;
+        assert!(!plans.cancel(TARGET, 1)?);
+        Ok(())
+    }
+
+    #[test]
     fn verification_remains_cancellable_until_atomic_admission() -> Result<(), PlanError> {
         let plans = Arc::new(Plans::<u32, &str>::default());
         let native = plans.begin(TARGET, 1)?;
@@ -544,7 +591,8 @@ mod tests {
         assert_eq!(checked.check(), Err(PlanError::Superseded));
         assert_eq!(checked.admit(), Err(PlanError::Superseded));
         let end = plans.begin_work(TARGET, 6, 7)?.publish(1)?;
-        let expiring = plans.claim(TARGET, 7)?;
+        let (payload, expiring) = plans.claim(TARGET, 7)?.split();
+        assert_eq!(payload, 1);
         assert_eq!(expiring.check_at(end), Err(PlanError::Expired));
         assert_eq!(expiring.admit_at(end), Err(PlanError::Expired));
         plans.begin_work(TARGET, 8, 9)?.publish(2)?;
