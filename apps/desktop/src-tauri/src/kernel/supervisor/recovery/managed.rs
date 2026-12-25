@@ -152,7 +152,7 @@ impl Rollback<'_, '_> {
 }
 
 impl super::ClaimedRollback<'_> {
-    pub(in crate::kernel::supervisor) fn execute_managed(
+    pub(crate) fn execute_managed(
         self,
         key: &[u8; 32],
         resolve: impl FnOnce(&Binding) -> io::Result<VerifiedBuild>,

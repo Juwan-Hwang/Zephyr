@@ -710,7 +710,7 @@ async fn official_native_recovery() -> TestResult {
         binding: prior.clone(),
         evidence,
     };
-    assert!(slot.lock().unwrap().publish_extension(0, base).is_ok());
+    assert!(slot.lock().unwrap().publish_extension(0, base, ()).is_ok());
     let (published, mut writer, monitor, mut window, mut late_window) =
         tokio::task::spawn_blocking(move || {
             let allowed = |current: &NativeBinding| {
@@ -829,10 +829,10 @@ async fn official_native_recovery() -> TestResult {
     state.set_last_config_path(Some("previous.yaml".to_owned()));
     state.set_speed_test_group_owned(Some(true));
     let stale = state
-        .publish_extension(1, live)
+        .publish_extension(1, live, ())
         .expect_err("wrong revision");
     assert_eq!(state.last_port(), Some(9090));
-    assert!(state.publish_extension(0, *stale).is_ok());
+    assert!(state.publish_extension(0, *stale, ()).is_ok());
     state.set_last_secret("late credential".to_owned());
     state.set_last_port(Some(9090));
     state.set_confirmed_runtime_config(Some("mode: direct".to_owned()));
@@ -1134,10 +1134,12 @@ fn check_managed_restart(
 ) -> std::io::Result<()> {
     use super::retry::RetryRequest;
     use zephyr_kernel_install::{recovery::Store, VerifiedBuild};
-    let (owner, snapshot, stop, receipt) = {
+    let (owner, snapshot, stop, receipt, access) = {
         let slot = state.lock().unwrap();
         let session = slot.extension_session().unwrap();
-        let crate::core_manager::core::session::Mode::Managed { receipt, .. } = &session.mode
+        let crate::core_manager::core::session::Mode::Managed {
+            receipt, access, ..
+        } = &session.mode
         else {
             panic!("missing checked build receipt");
         };
@@ -1146,6 +1148,7 @@ fn check_managed_restart(
             session.snapshot,
             session.stop_request(),
             Arc::clone(receipt),
+            access.clone(),
         );
         let child = Arc::clone(&slot.process().unwrap().0);
         drop(slot);
@@ -1179,7 +1182,7 @@ fn check_managed_restart(
             Store::acquire(root)?,
             key,
             |binding| {
-                assert_eq!(binding.profile, "test");
+                (access.authorize)(binding)?;
                 // Expensive verification must not monopolize the writer.
                 drop(Store::acquire(root)?);
                 VerifiedBuild::reopen(root, &binding.build, Some(&receipt))
@@ -1199,7 +1202,7 @@ fn check_managed_restart(
     assert!(run.instance > owner.run.instance);
     let current = Arc::clone(&replacement.audited);
     assert_rotation(previous, &current);
-    host.publish(replacement)?;
+    host.publish_with(replacement, access)?;
     assert!(RetryRequest::schedule(&writer, &exit).is_err());
     assert!(stop.execute(&mut writer, state).is_err());
     check_managed_publication(state, run, mixed, current.bytes()).execute(&mut writer, state)?;
@@ -1293,7 +1296,11 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let pid = live.child.identity();
         let first_run = live.owner.run;
         let archived = Arc::clone(&live.audited);
-        host.slot.publish(live)?;
+        let access = crate::core_manager::core::session::ManagedAccess {
+            authorize: Arc::new(allowed),
+            resolve: Arc::new(|_| panic!("live retry must use its own receipt")),
+        };
+        host.slot.publish_with(live, access.clone())?;
         let late_stop = check_managed_publication(&state, first_run, mixed, &bytes);
         assert!(NativeOwner::capture(&state, first_run.instance, &|| false, &|_| Ok(())).is_err());
         host.slot = ManagedSlot::capture(&state, first_run.instance, &|| false, &allowed)?;
@@ -1348,7 +1355,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         assert_eq!(store.read()?.resume(), Resume::Normal);
         assert!(live_again.current());
         let restored = live_again.owner.run;
-        host.slot.publish(live_again)?;
+        host.slot.publish_with(live_again, access)?;
         assert!(late_stop.execute(&mut store, &state).is_err());
         assert!(window.promote(&mut store).is_err());
         assert_eq!(runtime.block_on(window.tick()), None);

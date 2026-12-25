@@ -4,12 +4,16 @@ use super::{
     admission::{HandoffError, HandoffResult, Lifecycle},
     install,
     managed::{Error, Request},
-    native::{eligible, startup},
+    native::{eligible, observe, startup},
     providers::{recovery::Binding, Decision},
     AppHandle, Base, CoreState, Delivery, Issue, NativeDraft, PreparedChange, ProviderFile, Uuid,
 };
 use crate::{
-    core_manager::core::{core_process::user_stopped_since, crypto, session::SessionOwner},
+    core_manager::core::{
+        core_process::user_stopped_since,
+        crypto,
+        session::{ManagedAccess, SessionOwner},
+    },
     kernel::supervisor::{
         observe::StabilityWindow,
         recovery::{
@@ -181,9 +185,7 @@ impl ManagedPlan {
         self,
         app: &AppHandle,
         read: impl FnOnce() -> Result<Arc<Request>, Issue>,
-        authorize: impl Fn(&Binding) -> io::Result<()>,
-        resolve: impl Fn(&Binding) -> io::Result<VerifiedBuild>,
-        observe: impl FnOnce(StabilityWindow, u64),
+        access: ManagedAccess,
     ) -> Result<HandoffResult, HandoffError> {
         if !startup::can_enter(app) {
             return Err(Failure::Frozen.into());
@@ -194,6 +196,7 @@ impl ManagedPlan {
         let base = self.base;
         let state = app.state::<CoreState>();
         let stopping = || user_stopped_since(base.stop_epoch);
+        let authorize = Arc::clone(&access.authorize);
         let allowed = |binding: &Binding| {
             eligible(app).map_err(|_guard| io::ErrorKind::PermissionDenied)?;
             authorize(binding)
@@ -209,7 +212,7 @@ impl ManagedPlan {
                 host.snapshot(),
                 Authority {
                     key: &key,
-                    resolve: &resolve,
+                    resolve: access.resolve.as_ref(),
                     authorize: &allowed,
                 },
                 read,
@@ -218,12 +221,12 @@ impl ManagedPlan {
         startup::handoff(app);
         let change = applying.change();
         if let Ok(live) = applying.launch(&mut store, supervisor, &mut host) {
-            if let Some(window) =
-                StabilityWindow::managed(&live).filter(|_| host.publish(live).is_ok())
+            if let Some(window) = StabilityWindow::managed(&live)
+                .filter(|_| host.publish_with(live, access.clone()).is_ok())
             {
                 drop(store);
                 drop(lifecycle);
-                observe(window, base.stop_epoch);
+                observe::schedule(app.clone(), window, base.stop_epoch);
                 return Ok(HandoffResult::Observing);
             }
         }
@@ -256,8 +259,9 @@ impl ManagedPlan {
             },
             supervisor,
         }
-        .managed(&key, resolve, &mut host, false)?;
-        host.publish(restored).map_err(|_proof| Failure::Frozen)?;
+        .managed(&key, access.resolve.as_ref(), &mut host, false)?;
+        host.publish_with(restored, access)
+            .map_err(|_proof| Failure::Frozen)?;
         drop(store);
         drop(lifecycle);
         Ok(HandoffResult::RolledBack)

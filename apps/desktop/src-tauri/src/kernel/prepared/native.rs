@@ -1,7 +1,7 @@
 //! Only a locally reviewed plan may enter the native launch path. A picker
 //! approval permits a check, never a launch or a system proxy takeover.
 pub(crate) mod exit;
-mod observe;
+pub(super) mod observe;
 pub(crate) mod startup;
 use super::{
     admission::{HandoffError, HandoffResult, Lifecycle},

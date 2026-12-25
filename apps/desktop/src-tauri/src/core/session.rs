@@ -13,6 +13,21 @@ use crate::kernel::{
 };
 use zephyr_kernel::{recovery::Snapshot, KernelKind};
 
+/// Keep the host's revocable policy with the foreground generation. The
+/// callbacks must read current host state, never capture a positive decision.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct ManagedAccess {
+    pub authorize: std::sync::Arc<Authorize>,
+    pub resolve: std::sync::Arc<Resolve>,
+}
+
+#[cfg(target_os = "linux")]
+type Authorize = dyn Fn(&Binding) -> std::io::Result<()> + Send + Sync;
+#[cfg(target_os = "linux")]
+type Resolve =
+    dyn Fn(&Binding) -> std::io::Result<zephyr_kernel_install::VerifiedBuild> + Send + Sync;
+
 pub struct ExtensionSession {
     pub owner: ProcessOwner,
     pub snapshot: Snapshot,
@@ -27,22 +42,56 @@ pub enum Mode {
     #[cfg(target_os = "linux")]
     Managed {
         binding: Binding,
+        access: ManagedAccess,
         receipt: std::sync::Arc<zephyr_kernel_install::BuildReceipt>,
         audited: std::sync::Arc<zephyr_kernel::managed::AuditedConfig>,
         effective: std::sync::Arc<Effective>,
     },
 }
 
+/// Copy the policy and checked identity, without retaining the process, a
+/// build lease or the delivery bytes across a delay.
+pub(crate) enum RecoveryAccess {
+    Native(NativeBinding),
+    #[cfg(target_os = "linux")]
+    Managed {
+        binding: Binding,
+        receipt: std::sync::Arc<zephyr_kernel_install::BuildReceipt>,
+        access: ManagedAccess,
+    },
+}
+
+impl ExtensionSession {
+    pub(crate) fn recovery_access(&self) -> RecoveryAccess {
+        match &self.mode {
+            Mode::Native { binding, .. } => RecoveryAccess::Native(binding.clone()),
+            #[cfg(target_os = "linux")]
+            Mode::Managed {
+                binding,
+                receipt,
+                access,
+                ..
+            } => RecoveryAccess::Managed {
+                binding: binding.clone(),
+                receipt: std::sync::Arc::clone(receipt),
+                access: access.clone(),
+            },
+        }
+    }
+}
+
 pub(crate) trait ForegroundRun: Sized {
     type Binding: Clone + Eq;
+    type Access;
     fn accepts(mode: &Mode) -> bool;
     fn identity(&self) -> (ProcessOwner, Snapshot, &Self::Binding);
     fn current(&self) -> bool;
-    fn into_state(self) -> CoreData;
+    fn into_state(self, access: Self::Access) -> CoreData;
 }
 
 impl ForegroundRun for NativeRun {
     type Binding = NativeBinding;
+    type Access = ();
     fn accepts(mode: &Mode) -> bool {
         matches!(mode, Mode::Native { .. })
     }
@@ -52,7 +101,7 @@ impl ForegroundRun for NativeRun {
     fn current(&self) -> bool {
         self.child.native_current(self.owner)
     }
-    fn into_state(self) -> CoreData {
+    fn into_state(self, (): ()) -> CoreData {
         CoreData {
             process: Some(self.child),
             kernel: KernelKind::SingBox,
@@ -74,6 +123,7 @@ impl ForegroundRun for NativeRun {
 #[cfg(target_os = "linux")]
 impl ForegroundRun for ManagedRun {
     type Binding = Binding;
+    type Access = ManagedAccess;
     fn accepts(mode: &Mode) -> bool {
         matches!(mode, Mode::Managed { .. })
     }
@@ -83,7 +133,7 @@ impl ForegroundRun for ManagedRun {
     fn current(&self) -> bool {
         self.current()
     }
-    fn into_state(self) -> CoreData {
+    fn into_state(self, access: ManagedAccess) -> CoreData {
         // Keep the rotated credential in the checked configuration. Legacy
         // port-only requests must never acquire it or modify this process.
         CoreData {
@@ -98,6 +148,7 @@ impl ForegroundRun for ManagedRun {
                 mode: Mode::Managed {
                     binding: self.binding,
                     receipt: self.receipt,
+                    access,
                     audited: self.audited,
                     effective: self.effective,
                 },
@@ -126,6 +177,7 @@ impl CoreData {
         &mut self,
         expected: u64,
         live: R,
+        access: R::Access,
     ) -> Result<(), Box<R>> {
         let (owner, snapshot, _) = live.identity();
         if self.instance_revision != expected
@@ -139,7 +191,7 @@ impl CoreData {
         {
             return Err(Box::new(live));
         }
-        *self = live.into_state();
+        *self = live.into_state(access);
         Ok(())
     }
 
@@ -227,6 +279,12 @@ impl ExtensionStop {
 /// The two callbacks re-read stop intent and the fields this action owns.
 pub(crate) type NativeOwner<'a> = SessionOwner<'a, NativeRun>;
 
+impl NativeOwner<'_> {
+    pub fn publish(&mut self, live: NativeRun) -> std::io::Result<()> {
+        self.publish_with(live, ())
+    }
+}
+
 pub(crate) struct SessionOwner<'a, R: ForegroundRun> {
     slot: &'a std::sync::Mutex<CoreData>,
     revision: u64,
@@ -278,7 +336,7 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
 
     /// Publish only the exact authorized result, after its durable transition.
     /// Drop a rejected handle outside the state mutex.
-    pub fn publish(&mut self, live: R) -> std::io::Result<()> {
+    pub fn publish_with(&mut self, live: R, access: R::Access) -> std::io::Result<()> {
         let (live_owner, live_snapshot, live_binding) = live.identity();
         if self.uncertain
             || (self.stopping)()
@@ -299,7 +357,7 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
             drop(state);
             return Err(changed());
         }
-        let published = state.publish_extension(self.revision, live);
+        let published = state.publish_extension(self.revision, live, access);
         drop(state);
         published.map_err(|_retire| changed())?;
         self.committed = None;

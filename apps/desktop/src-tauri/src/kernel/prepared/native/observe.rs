@@ -4,7 +4,10 @@ use super::{
     authorize, crypto, install, managed, user_stopped_since, AppHandle, CoreState, Failure, Issue,
     Lifecycle, NativeOwner, ProcessOwner, Resume, Rollback, StabilityWindow, Store, Supervisor,
 };
-use crate::kernel::state::RunRef;
+use crate::{
+    core_manager::core::session::{ForegroundRun, RecoveryAccess, SessionOwner},
+    kernel::{state::RunRef, supervisor::recovery::ClaimedRollback},
+};
 use std::time::Duration;
 use tauri::Manager as _;
 use zephyr_kernel::recovery::{Change, Health};
@@ -28,7 +31,11 @@ fn notify(app: &AppHandle, change: Change, status: &'static str) {
     }
 }
 
-pub(super) fn schedule(app: AppHandle, mut window: StabilityWindow, stop_epoch: u64) {
+pub(in crate::kernel::prepared) fn schedule(
+    app: AppHandle,
+    mut window: StabilityWindow,
+    stop_epoch: u64,
+) {
     tauri::async_runtime::spawn(async move {
         let change = window.change();
         'observe: loop {
@@ -109,11 +116,9 @@ fn finish(
     }
     let state = app.state::<CoreState>();
     let stopping = || user_stopped_since(stop_epoch);
-    let allowed = |binding: &super::NativeBinding| authorize(app, binding);
     let instance = change.target.run.instance;
-    let mut host = NativeOwner::capture(&state.0, instance, &stopping, &allowed)
-        .map_err(|_owner| Failure::Stale)?;
-    if host.snapshot() != Some(change.target) || stopping() {
+    let access = current(&state, change)?;
+    if stopping() {
         return Err(Failure::Stale);
     }
     if !window.evidence_current() {
@@ -122,7 +127,19 @@ fn finish(
     match decision {
         Health::Pending => return Ok(Action::Recheck),
         Health::Stable => {
-            super::eligible(app).map_err(|_guard| Failure::Frozen)?;
+            match &access {
+                RecoveryAccess::Native(binding) => authorize(app, binding),
+                #[cfg(target_os = "linux")]
+                RecoveryAccess::Managed {
+                    binding,
+                    access: policy,
+                    ..
+                } => {
+                    super::eligible(app).map_err(|_guard| Failure::Frozen)?;
+                    (policy.authorize)(binding)
+                }
+            }
+            .map_err(|_permission| Failure::Frozen)?;
             match lifecycle.with_config(|| {
                 if stopping() {
                     return Err(Issue::Stale.into());
@@ -153,21 +170,90 @@ fn finish(
                 owner,
                 supervisor,
             };
-            let claim = match lifecycle.with_config(|| {
-                if !window.evidence_current() {
-                    return Err(Issue::Stale.into());
+            let action = match access {
+                RecoveryAccess::Native(_) => {
+                    let allowed = |binding: &super::NativeBinding| authorize(app, binding);
+                    let mut host = NativeOwner::capture(&state.0, instance, &stopping, &allowed)
+                        .map_err(|_owner| Failure::Stale)?;
+                    restore(
+                        lifecycle,
+                        window,
+                        rollback,
+                        &mut host,
+                        (),
+                        |claimed, slot| claimed.execute(&home, &key, slot),
+                    )?
                 }
-                Ok(rollback.claim(&mut host, false))
-            }) {
-                Ok(result) => result?,
-                Err(managed::Error::State(Issue::Busy)) => return Ok(Action::Retry),
-                Err(managed::Error::State(Issue::Stale)) => return Ok(Action::Recheck),
-                Err(_) => return Err(Failure::Frozen),
+                #[cfg(target_os = "linux")]
+                RecoveryAccess::Managed { access: policy, .. } => {
+                    use crate::kernel::supervisor::recovery::managed::ManagedRun;
+                    let allowed = |binding: &crate::kernel::providers::recovery::Binding| {
+                        super::eligible(app)
+                            .map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
+                        (policy.authorize)(binding)
+                    };
+                    let mut host = SessionOwner::<ManagedRun>::capture(
+                        &state.0, instance, &stopping, &allowed,
+                    )
+                    .map_err(|_owner| Failure::Stale)?;
+                    restore(
+                        lifecycle,
+                        window,
+                        rollback,
+                        &mut host,
+                        policy.clone(),
+                        |claimed, slot| {
+                            claimed.execute_managed(&key, policy.resolve.as_ref(), slot)
+                        },
+                    )?
+                }
             };
-            let restored = claim.execute(&home, &key, &mut host)?;
-            host.publish(restored).map_err(|_commit| Failure::Frozen)?;
-            notify(app, change, "rolled_back");
+            if matches!(action, Action::Done) {
+                notify(app, change, "rolled_back");
+            }
+            return Ok(action);
         }
     }
     Ok(Action::Done)
+}
+
+fn restore<R: ForegroundRun>(
+    lifecycle: &Lifecycle,
+    window: &StabilityWindow,
+    rollback: Rollback<'_, '_>,
+    host: &mut SessionOwner<'_, R>,
+    access: R::Access,
+    execute: impl FnOnce(ClaimedRollback<'_>, &mut SessionOwner<'_, R>) -> Result<R, Failure>,
+) -> Result<Action, Failure> {
+    let claim = match lifecycle.with_config(|| {
+        if !window.evidence_current() {
+            return Err(Issue::Stale.into());
+        }
+        Ok(rollback.claim(host, false))
+    }) {
+        Ok(result) => result?,
+        Err(managed::Error::State(Issue::Busy)) => return Ok(Action::Retry),
+        Err(managed::Error::State(Issue::Stale)) => return Ok(Action::Recheck),
+        Err(_) => return Err(Failure::Frozen),
+    };
+    let restored = execute(claim, host)?;
+    host.publish_with(restored, access)
+        .map_err(|_commit| Failure::Frozen)?;
+    Ok(Action::Done)
+}
+
+fn current(state: &CoreState, change: Change) -> Result<RecoveryAccess, Failure> {
+    let slot = state.0.lock().map_err(|_lock| Failure::Frozen)?;
+    let session = slot
+        .extension_session()
+        .filter(|session| {
+            session.owner.operation == change.operation
+                && session.snapshot == change.target
+                && slot.run_ref() == Some(session.owner.run)
+                && !slot.runtime_reload_unconfirmed()
+        })
+        .ok_or(Failure::Stale)?;
+    let policy = session.recovery_access();
+    drop(slot);
+    Ok(policy)
 }
