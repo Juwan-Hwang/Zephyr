@@ -2448,6 +2448,7 @@ async fn apply_runtime_dns_inner(
         // DNS is an overlay. Preserve its pre-overlay base for disable/reapply;
         // a save-only disk candidate must never become this reload's source.
         route.confirmed_config = Some(source);
+        route.dns.overlay = requested_enabled;
         if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
             return Ok(());
         }
@@ -2456,7 +2457,8 @@ async fn apply_runtime_dns_inner(
             zephyr_kernel::Canonical::Parsed(&candidate),
         )
         .map_err(current_error)?;
-        route.revision = Some(crate::config_manager::next_reload_revision());
+        let revision = crate::config_manager::next_reload_revision();
+        route.revision = Some(revision);
         route.report = report;
         let sent = crate::kernel::reload::ReloadExecutor::prepare(
             port,
@@ -2504,8 +2506,9 @@ async fn apply_runtime_dns_inner(
                     ));
                 }
                 {
-                    let mut core = crate::backend_event::lock_best_effort(&state.0);
-                    let retired = core.last_port() != Some(port)
+                    let core = crate::backend_event::lock_best_effort(&state.0);
+                    let retired = core.run_ref().is_none_or(|run| run.apply != revision)
+                        || core.last_port() != Some(port)
                         || core.last_secret() != secret
                         || core.started_at() != instance;
                     if retired {
@@ -2517,7 +2520,6 @@ async fn apply_runtime_dns_inner(
                                 .to_owned(),
                         );
                     }
-                    core.set_dns_overlay_applied(requested_enabled);
                 }
                 if let Some((previous_generation, generation)) = diagnostics.finish_preserving() {
                     let _ = app.emit(
@@ -3400,16 +3402,20 @@ dns:
     fn dns_overlay_tracking_does_not_survive_a_replacement_or_unknown_base() {
         let mut core = crate::core_manager::core::CoreData::new();
         core.set_last_port(Some(9090));
-        core.set_confirmed_runtime_config(Some("dns: {enable: true}".to_owned()));
-        core.set_dns_overlay_applied(true);
+        let overlay = |core: &mut crate::core_manager::core::CoreData| {
+            let mut route = crate::speed_test::route_from_config("dns: {enable: true}");
+            route.dns.overlay = true;
+            core.record_applied(route.confirmed_config, None, route.report, route.dns);
+        };
+        overlay(&mut core);
         assert!(core.dns_overlay_applied());
         core.set_confirmed_runtime_config(Some("dns: {enable: false}".to_owned()));
         assert!(!core.dns_overlay_applied());
-        core.set_dns_overlay_applied(true);
+        overlay(&mut core);
         core.set_confirmed_runtime_config(None);
         assert!(!core.dns_overlay_applied());
         assert!(core.confirmed_runtime_config().is_none());
-        core.set_dns_overlay_applied(true);
+        overlay(&mut core);
         core.set_last_port(None);
         assert!(!core.dns_overlay_applied());
     }

@@ -101,17 +101,24 @@ impl Policy {
         let state = app.state::<CoreState>();
         let core = state.0.lock().map_err(|_e| Failure::Busy)?;
         let route = Route::read(&core)?;
-        let text = core.confirmed_runtime_config().map(str::to_owned);
+        let ranges = Self::effective_ranges(&core)?;
         drop(core);
-        if let Some(config) = &text {
-            serde_yaml::from_str::<serde_yaml::Mapping>(config).map_err(|_e| Failure::StaleRun)?;
-        }
-        let mut policy = Self::new(profile, home, files, private, text.as_deref());
+        let mut policy = Self::new(profile, home, files, private, ranges);
         policy.runtime = Some(Runtime {
             app: app.clone(),
             route,
         });
         Ok(policy)
+    }
+
+    fn effective_ranges(core: &CoreData) -> Result<FakeIpRanges, Failure> {
+        match core.applied() {
+            Some(applied) => applied.dns.ranges.clone().ok_or(Failure::StaleRun),
+            None if core.started_at().is_none() && !core.runtime_reload_unconfirmed() => {
+                Ok(FakeIpRanges::default())
+            }
+            None => Err(Failure::StaleRun),
+        }
     }
 
     pub(super) fn run(&self) -> Option<RunRef> {
@@ -137,6 +144,47 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_uses_applied_ranges_across_overlays_with_a_constant_base() -> Result<(), Failure> {
+        let mut core = CoreData::new();
+        core.set_started_at(Some(std::time::Instant::now()));
+        assert_eq!(Policy::effective_ranges(&core), Err(Failure::StaleRun));
+        let base = "dns: {<<: {fake-ip-range: 192.0.2.4/24}}";
+        let mut apply = |yaml: &str, overlay: bool, address: &str| -> Result<_, Failure> {
+            let mut route = crate::speed_test::route_from_config(yaml);
+            route.dns.overlay = overlay;
+            let previous = core.run_ref();
+            core.record_applied(Some(base.to_owned()), None, route.report, route.dns);
+            assert_ne!(previous, core.run_ref());
+            assert_eq!(core.confirmed_runtime_config(), Some(base));
+            assert_eq!(core.dns_overlay_applied(), overlay);
+            let ranges = Policy::effective_ranges(&core)?;
+            assert!(ranges.contains_host_literal(address));
+            Ok(Policy::new(
+                "profile".to_owned(),
+                PathBuf::from("home"),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                ranges,
+            )
+            .scope)
+        };
+        let initial = apply(base, false, "192.0.2.1")?;
+        let first = apply("dns: {fake-ip-range: 192.0.3.22/24}", true, "192.0.3.1")?;
+        let second = apply("dns: {fake-ip-range: 192.0.4.22/24}", true, "192.0.4.1")?;
+        assert_ne!(initial, first);
+        assert_ne!(first, second);
+        assert_eq!(
+            initial,
+            apply("dns: {fake-ip-range: 192.0.2.0/24}", false, "192.0.2.1")?
+        );
+        assert_eq!(
+            apply("dns: {fake-ip-range: bad}", true, "192.0.2.1"),
+            Err(Failure::StaleRun)
+        );
+        Ok(())
+    }
 
     #[test]
     fn route_rejects_unconfirmed_reloads_and_late_endpoint_changes() -> Result<(), Failure> {

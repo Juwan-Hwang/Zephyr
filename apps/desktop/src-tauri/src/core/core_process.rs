@@ -2365,13 +2365,16 @@ async fn confirm_started_root_listener(
         // The start guard still excludes runtime writers. The root helper
         // rewrote TUN defaults in this launch file after the route was built.
         // Keep its listener, but never publish the earlier text as a baseline.
-        listener.confirmed_config = if replacement_confirmed {
+        let replacement = if replacement_confirmed {
             std::fs::read_to_string(run_config_path)
                 .ok()
-                .and_then(|text| crate::speed_test::route_from_config(&text).confirmed_config)
+                .map(|text| crate::speed_test::route_from_config(&text))
+                .unwrap_or_default()
         } else {
-            None
+            crate::speed_test::DiagnosticRoute::default()
         };
+        listener.confirmed_config = replacement.confirmed_config;
+        listener.dns = replacement.dns;
         if let Some((port, secret, instance)) = expected {
             let _ = crate::speed_test::confirm_listener(
                 &app_for_listener,

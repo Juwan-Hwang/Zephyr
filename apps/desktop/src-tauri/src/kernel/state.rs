@@ -29,6 +29,15 @@ pub struct AppliedConfig {
     pub run: RunRef,
     pub report: RenderReport,
     pub(crate) canonical: String,
+    pub(crate) dns: EffectiveDns,
+}
+
+/// Resolved from the final candidate before dispatch, alongside the route.
+/// Missing facts must never grant a running generation network authority.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EffectiveDns {
+    pub ranges: Option<zephyr_core::config::FakeIpRanges>,
+    pub overlay: bool,
 }
 
 #[cfg(test)]

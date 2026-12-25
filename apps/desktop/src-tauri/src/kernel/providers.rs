@@ -43,23 +43,21 @@ impl Policy {
         home: PathBuf,
         files: BTreeSet<String>,
         private: BTreeSet<String>,
-        runtime_config: Option<&str>,
+        ranges: FakeIpRanges,
     ) -> Self {
         let mut hash = Sha256::new();
-        hash.update(b"zephyr/dependency-scope/v1");
-        let ranges =
-            runtime_config.map_or_else(FakeIpRanges::default, FakeIpRanges::from_config_yaml);
-        // Only the synthetic ranges affect the fetch policy. Controller
-        // tokens and unrelated source edits rotate independently of content.
-        let config =
-            runtime_config.and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(text).ok());
-        for field in ["fake-ip-range", "fake-ip-range6"] {
-            let value = config
-                .as_ref()
-                .and_then(|v| v.get("dns")?.get(field)?.as_str())
-                .unwrap_or_default();
-            hash.update((value.len() as u64).to_be_bytes());
-            hash.update(value.as_bytes());
+        hash.update(b"zephyr/dependency-scope/v2");
+        for (address, prefix) in ranges.networks() {
+            match address {
+                std::net::IpAddr::V4(ip) => {
+                    hash.update([4, prefix]);
+                    hash.update(ip.octets());
+                }
+                std::net::IpAddr::V6(ip) => {
+                    hash.update([6, prefix]);
+                    hash.update(ip.octets());
+                }
+            }
         }
         let path = home.as_os_str().as_encoded_bytes();
         hash.update((path.len() as u64).to_be_bytes());
@@ -505,7 +503,7 @@ mod tests {
             home.path().to_owned(),
             BTreeSet::from(["source".to_owned()]),
             BTreeSet::new(),
-            None,
+            FakeIpRanges::default(),
         ));
         let key = ProviderKey {
             profile_id: policy.profile.clone(),
@@ -538,13 +536,15 @@ mod tests {
 
     #[test]
     fn authority_fields_have_distinct_boundaries() {
-        let policy = |files: &[&str], urls: &[&str], config| {
+        let policy = |files: &[&str], urls: &[&str], config: Option<&str>| {
             Policy::new(
                 "profile".to_owned(),
                 PathBuf::from("home"),
                 files.iter().map(|s| (*s).to_owned()).collect(),
                 urls.iter().map(|s| (*s).to_owned()).collect(),
-                config,
+                config.map_or_else(FakeIpRanges::default, |yaml| {
+                    FakeIpRanges::confirmed(&serde_yaml::from_str(yaml).unwrap()).unwrap()
+                }),
             )
             .scope
         };
@@ -590,7 +590,7 @@ mod tests {
             home.path().to_owned(),
             BTreeSet::from(["local.yaml".to_owned()]),
             BTreeSet::from([format!("http://{addr}/list")]),
-            None,
+            FakeIpRanges::default(),
         ));
         let text = include_str!("testdata/managed-dependencies.yaml")
             .replace("PORT", &addr.port().to_string());

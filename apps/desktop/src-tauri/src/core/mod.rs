@@ -188,7 +188,6 @@ pub struct CoreData {
     kernel: KernelKind,
     applied: Option<AppliedConfig>,
     runtime_reload_unconfirmed: bool,
-    dns_overlay_applied: bool,
     last_log_path: Option<String>,
     /// Monotonic time when mihomo process was spawned (None if not started).
     started_at: Option<std::time::Instant>,
@@ -218,7 +217,6 @@ impl CoreData {
             kernel: KernelKind::Mihomo,
             applied: None,
             runtime_reload_unconfirmed: false,
-            dns_overlay_applied: false,
             last_log_path: None,
             started_at: None,
             instance_revision: 0,
@@ -307,13 +305,26 @@ impl CoreData {
         }
     }
     pub fn set_confirmed_runtime_config(&mut self, config: Option<String>) {
-        self.record_applied(config, None, RenderReport::default());
+        let ranges = config.as_deref().and_then(|text| {
+            let value = serde_yaml::from_str(text).ok()?;
+            zephyr_core::config::FakeIpRanges::confirmed(&value)
+        });
+        self.record_applied(
+            config,
+            None,
+            RenderReport::default(),
+            crate::kernel::state::EffectiveDns {
+                ranges,
+                overlay: false,
+            },
+        );
     }
     pub(crate) fn record_applied(
         &mut self,
         config: Option<String>,
         revision: Option<u64>,
         report: RenderReport,
+        dns: crate::kernel::state::EffectiveDns,
     ) {
         self.applied = if self.runtime_reload_unconfirmed {
             None
@@ -324,13 +335,13 @@ impl CoreData {
                     revision.unwrap_or_else(crate::config_manager::next_reload_revision),
                 ),
                 canonical,
+                dns,
                 report,
             })
         };
         if let (Some(child), Some(run)) = (self.process(), self.run_ref()) {
             child.update_run(run);
         }
-        self.dns_overlay_applied = false;
     }
     #[must_use]
     pub const fn runtime_reload_unconfirmed(&self) -> bool {
@@ -345,10 +356,7 @@ impl CoreData {
     }
     #[must_use]
     pub const fn dns_overlay_applied(&self) -> bool {
-        self.dns_overlay_applied
-    }
-    pub const fn set_dns_overlay_applied(&mut self, applied: bool) {
-        self.dns_overlay_applied = applied;
+        matches!(&self.applied, Some(config) if config.dns.overlay)
     }
     #[must_use]
     pub fn last_log_path(&self) -> Option<&str> {
@@ -373,7 +381,6 @@ impl CoreData {
         self.speed_test_listener = None;
         self.speed_test_group_owned = None;
         self.applied = None;
-        self.dns_overlay_applied = false;
     }
     pub const fn set_last_proxy_endpoint(&mut self, p: Option<ProxyEndpoint>) {
         self.runtime_facts = RuntimeFacts::expected(p);

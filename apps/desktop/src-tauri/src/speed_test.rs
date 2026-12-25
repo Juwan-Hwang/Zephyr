@@ -750,6 +750,7 @@ pub struct DiagnosticRoute {
     pub group_owned: bool,
     // Captured with the route before dispatch, published only after acceptance.
     pub(crate) confirmed_config: Option<String>,
+    pub(crate) dns: crate::kernel::state::EffectiveDns,
     pub(crate) revision: Option<u64>,
     pub(crate) report: zephyr_kernel::RenderReport,
 }
@@ -761,6 +762,10 @@ pub fn injected_route(yaml: &serde_yaml::Value) -> DiagnosticRoute {
         listener: injected_listener(root),
         group_owned: app_owned(root.get("proxy-groups"), SPEED_TEST_GROUP) == Some(true),
         confirmed_config: serde_yaml::to_string(yaml).ok(),
+        dns: crate::kernel::state::EffectiveDns {
+            ranges: zephyr_core::config::FakeIpRanges::confirmed(root),
+            overlay: false,
+        },
         revision: None,
         report: zephyr_kernel::RenderReport::default(),
     }
@@ -952,6 +957,7 @@ pub fn confirm_listener(
                 candidate.confirmed_config,
                 candidate.revision,
                 candidate.report,
+                candidate.dns,
             );
             return !core.runtime_reload_unconfirmed();
         }
