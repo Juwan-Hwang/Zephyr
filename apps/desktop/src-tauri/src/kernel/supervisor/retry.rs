@@ -246,11 +246,14 @@ impl<B, D> PreparedRetry<B, D> {
                 host.authorize(&material.binding)
                     .map_err(|_error| Failure::Frozen)?;
                 check_listeners(&material.sockets, None).map_err(|_error| Failure::Frozen)?;
-                store.charge(permit).map_err(|_error| Failure::Frozen)?;
+                let run = owner.run.durable().map_err(|_id| Failure::Frozen)?;
+                let claimed = store
+                    .charge_restart(permit, run)
+                    .map_err(|_error| Failure::Frozen)?;
                 Action::Restart {
                     store,
                     supervisor,
-                    expected: Box::new(expected),
+                    expected: Box::new(claimed),
                     owner,
                     material,
                 }
@@ -435,7 +438,8 @@ mod tests {
             run: retry.owner.run.durable()?,
             ..target
         };
-        let current = store.update(&stable, |j| j.restarted(target, verified))?;
+        let claimed = store.update(&stable, |j| j.claim_restart(target.run, verified.run))?;
+        let current = store.update(&claimed, |j| j.restarted(target, verified))?;
         assert!(matches!(
             RetryRequest::startup(&store, stable),
             Err(Failure::Stale)

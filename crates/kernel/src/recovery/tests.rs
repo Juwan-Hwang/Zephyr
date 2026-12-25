@@ -154,7 +154,9 @@ fn stable_target_retains_previous_good_for_one_crash_loop_recovery() -> Test {
     assert_eq!(failed.restart_failed(b.target), Err(Error::Stale));
     restart(&stable, Resume::Normal)?;
     let replacement = Snapshot { run, ..b.target };
-    let new_owner = stable.restarted(b.target, replacement)?;
+    let new_owner = stable
+        .claim_restart(b.target.run, replacement.run)?
+        .restarted(b.target, replacement)?;
     restart(&new_owner, Resume::Normal)?;
     assert_eq!(
         new_owner.restore(b, change(4).target.run, true),
@@ -297,7 +299,9 @@ fn interrupted_restore_rebinds_once_per_session_and_cannot_rearm_rollback() -> T
         ),
         Err(Error::Stale)
     );
-    let rebound = done.restarted(a, verified)?;
+    let rebound = done
+        .claim_restart(a.run, verified.run)?
+        .restarted(a, verified)?;
     assert_eq!(rebound.restart_failed(a), Err(Error::Stale));
     restart(&rebound.restart_failed(verified)?, Resume::Repair)?;
     assert_eq!(
@@ -376,6 +380,61 @@ fn stopped_restore_reserves_its_process_even_before_publication() -> Test {
             }
         }
         restart(&stopped.prepare_after_stop(next)?, Resume::Stopped)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unpublished_retries_and_failed_restores_cannot_reuse_their_instance() -> Test {
+    let a = Some(change(1).target);
+    let b = change(2);
+    let run = change(4).target.run;
+    let now = Instant::now();
+    let mut observation = Observation::new(b, now);
+    observation.sample(b, now + Duration::from_secs(10), true)?;
+    let observing = Journal::default().prepare(b, a)?.apply(b, a)?.verified(b)?;
+    let stable = observing.promote(&observation)?;
+    let claim = stable.claim_restart(b.target.run, run)?;
+    restart(&claim, Resume::Repair)?;
+    assert_eq!(claim.claim_restart(b.target.run, run), Err(Error::Stale));
+    assert_eq!(
+        claim.restore(b, change(5).target.run, true),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        claim.restarted(
+            b.target,
+            Snapshot {
+                run: change(5).target.run,
+                ..b.target
+            }
+        ),
+        Err(Error::Stale)
+    );
+    let failed = observing
+        .restore(b, run, false)?
+        .finish_restore(b, run, None)?;
+    for journal in [failed, claim.restart_failed(b.target)?, claim] {
+        let stopped = journal.stop()?;
+        restart(&stopped, Resume::Stopped)?;
+        assert_eq!(
+            stopped
+                .active()
+                .ok_or(Error::Stale)?
+                .next_launch_instance(run)?,
+            5
+        );
+        assert_eq!(stopped.prepare_after_stop(change(4)), Err(Error::Stale));
+        let next = change(5);
+        let live = stopped
+            .prepare_after_stop(next)?
+            .apply(next, None)?
+            .verified(next)?;
+        assert_eq!(live.promote(&observation), Err(Error::Stale));
+        assert_eq!(
+            live.restart_failed(Snapshot { run, ..b.target }),
+            Err(Error::Stale)
+        );
     }
     Ok(())
 }

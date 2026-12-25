@@ -54,6 +54,10 @@ pub struct Transition {
     /// recovery if the stable target subsequently enters a crash loop.
     pub fallback: Option<Snapshot>,
     pub stage: Stage,
+    /// Allocated before charging a stable restart. Also retain failed
+    /// restore generations, even if the process never reached publication.
+    #[serde(default)]
+    attempted: Option<Run>,
 }
 
 impl Transition {
@@ -88,6 +92,7 @@ impl Transition {
             self.displaced.map(|s| s.run),
             self.fallback.map(|s| s.run),
             recovery,
+            self.attempted,
         ]
         .into_iter()
         .flatten()
@@ -107,6 +112,17 @@ impl Transition {
     }
 
     fn valid(&self) -> bool {
+        if let Some(run) = self.attempted {
+            if !matches!(
+                self.stage,
+                Stage::Stable | Stage::Restored(_) | Stage::RecoveryFailed
+            ) || !self.fresh_process(run)
+                || matches!(self.stage, Stage::Restored(old)
+                    if old.session == run.session && old.instance >= run.instance)
+            {
+                return false;
+            }
+        }
         let target = self.change.target;
         if [self.displaced, self.fallback]
             .into_iter()
@@ -223,7 +239,10 @@ fn valid_reservation(active: Option<Transition>, pending: Reservation) -> bool {
         return false;
     }
     active.is_none_or(|t| {
-        t.current().is_some() && pending.base == t.current() && !t.conflicts(target)
+        t.attempted.is_none()
+            && t.current().is_some()
+            && pending.base == t.current()
+            && !t.conflicts(target)
     })
 }
 
@@ -287,6 +306,7 @@ impl Journal {
         }
         match self.active {
             None => Resume::Normal,
+            Some(t) if t.attempted.is_some() => Resume::Repair,
             Some(t) => match t.stage {
                 Stage::Applying => Resume::RollBack,
                 Stage::Observing => Resume::VerifyTarget,
@@ -385,6 +405,7 @@ impl Journal {
             displaced: base,
             fallback,
             stage: Stage::Applying,
+            attempted: None,
         });
         Ok(next)
     }
@@ -422,6 +443,7 @@ impl Journal {
             matches!(active.stage, Stage::Applying | Stage::Observing)
         };
         if !allowed
+            || active.attempted.is_some()
             || !active.fresh_process(run)
             || self.prepared.is_some_and(|p| {
                 p.change.target.run.session == run.session
@@ -453,12 +475,30 @@ impl Journal {
         self.advance(change, Stage::Restoring(retired), Stage::Restoring(run))
     }
 
+    /// Write the intended run before debiting the budget. A crash on either
+    /// side of the debit requires explicit repair, never an uncharged spawn
+    /// or an automatic retry of an already consumed exit.
+    pub fn claim_restart(&self, previous: Run, run: Run) -> Result<Self, Error> {
+        let active = self.active.ok_or(Error::Stale)?;
+        if self.resume() != Resume::Normal
+            || active.current().map(|s| s.run) != Some(previous)
+            || active.next_launch_instance(run)? != run.instance
+        {
+            return Err(Error::Stale);
+        }
+        let mut next = self.next()?;
+        next.active.as_mut().ok_or(Error::Stale)?.attempted = Some(run);
+        Ok(next)
+    }
+
     /// After a verified restart of the exact stable material, move ownership
     /// to the new process. A restored run stays restored: a subsequent crash
     /// cannot re-arm the fallback and cause a loop between two builds.
     pub fn restarted(&self, previous: Snapshot, verified: Snapshot) -> Result<Self, Error> {
         let active = self.active.ok_or(Error::Stale)?;
-        if self.resume() != Resume::Normal
+        if self.stopped
+            || self.prepared.is_some()
+            || active.attempted != Some(verified.run)
             || active.current() != Some(previous)
             || previous.id != verified.id
             || (previous.run.session == verified.run.session
@@ -469,6 +509,7 @@ impl Journal {
         }
         let mut next = self.next()?;
         let transition = next.active.as_mut().ok_or(Error::Stale)?;
+        transition.attempted = None;
         match active.stage {
             Stage::Stable => transition.change.target = verified,
             Stage::Restored(_) => transition.stage = Stage::Restored(verified.run),
@@ -486,7 +527,11 @@ impl Journal {
     /// treating a failed launch as another retryable process exit.
     pub fn restart_failed(&self, previous: Snapshot) -> Result<Self, Error> {
         let active = self.active.ok_or(Error::Stale)?;
-        if self.resume() != Resume::Normal || active.current() != Some(previous) {
+        if self.stopped
+            || self.prepared.is_some()
+            || !matches!(active.stage, Stage::Stable | Stage::Restored(_))
+            || active.current() != Some(previous)
+        {
             return Err(Error::Stale);
         }
         self.advance(active.change, active.stage, Stage::RecoveryFailed)
@@ -510,7 +555,11 @@ impl Journal {
         } else {
             Stage::RecoveryFailed
         };
-        self.advance(change, Stage::Restoring(run), stage)
+        let mut next = self.advance(change, Stage::Restoring(run), stage)?;
+        if stage == Stage::RecoveryFailed {
+            next.active.as_mut().ok_or(Error::Stale)?.attempted = Some(run);
+        }
+        Ok(next)
     }
 
     /// Retain the active references until owned resources have actually been

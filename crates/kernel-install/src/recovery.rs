@@ -122,7 +122,17 @@ impl Store {
         if !self.stop_requested()? {
             return Ok(journal);
         }
-        let stopped = self.update(&journal, Journal::stop)?;
+        // A cancelled initial reservation leaves an empty Normal journal.
+        // There is no extension to resurrect or explicit stop to consume.
+        // Never discard the veto while a reservation or process still exists.
+        let stopped = if journal.active().is_none()
+            && journal.resume() == zephyr_kernel::recovery::Resume::Normal
+        {
+            self.require_retired()?;
+            journal
+        } else {
+            self.update(&journal, Journal::stop)?
+        };
         self.verify()?;
         fs::remove_file(self.root.join(STOP))?;
         #[cfg(unix)]
@@ -148,7 +158,6 @@ impl Store {
         };
         store.verify()?;
         primary::initialize(&store.root)?;
-        store.reconcile_retry()?;
         Ok(store)
     }
 
@@ -284,19 +293,6 @@ impl Store {
         self.uncertain = false;
         Ok(())
     }
-
-    pub(super) fn remove_slot(&mut self, name: &str) -> io::Result<()> {
-        self.verify()?;
-        match fs::remove_file(self.root.join(name)) {
-            Ok(()) => {
-                #[cfg(unix)]
-                File::open(&self.root)?.sync_all()?;
-                Ok(())
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
 }
 
 fn checksum(name: &str, data: &[u8]) -> [u8; 32] {
@@ -327,6 +323,27 @@ mod tests {
 
     fn material() -> io::Result<SealedSnapshot> {
         SealedSnapshot::seal(&[8; 32], TARGET.target.id, vec![1])
+    }
+
+    #[test]
+    fn cancelled_first_reservation_and_clean_exit_allow_ordinary_startup() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::acquire(root.path())?;
+        let reserved = store.reserve(&store.read()?, TARGET, None, &[material()?])?;
+        let empty = store.update(&reserved, |j| j.cancel(TARGET))?;
+        let live = primary_input(root.path())?;
+        Store::request_stop(root.path())?;
+        assert!(store.reconcile_stop().is_err());
+        assert!(store.stop_requested()?);
+        drop((store, live));
+        for _ in 0..2 {
+            let (writer, record) = Store::startup(root.path())?.ok_or_else(invalid)?;
+            assert_eq!(record, empty);
+            assert_eq!(record.resume(), Resume::Normal);
+            assert!(!writer.stop_requested()?);
+            drop(primary_input(root.path())?);
+        }
+        Ok(())
     }
 
     #[test]
