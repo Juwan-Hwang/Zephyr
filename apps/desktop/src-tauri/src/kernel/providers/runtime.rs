@@ -114,6 +114,10 @@ impl Policy {
         Ok(policy)
     }
 
+    pub(super) fn run(&self) -> Option<RunRef> {
+        self.runtime.as_ref()?.route.run
+    }
+
     pub(super) fn flight(&self) -> super::pool::Flight {
         self.runtime.as_ref().map_or((0, None), |runtime| {
             (

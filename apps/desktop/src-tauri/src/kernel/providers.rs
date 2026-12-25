@@ -1,9 +1,11 @@
 //! Scoped, read-only preparation. The source and the rendered config never
 //! grant access to a local path, private URL or temporary global mode.
+mod effective;
 mod pool;
 mod render;
 mod runtime;
 use crate::core_manager::core::fetch_util::{fetch_dependency, DependencyError, DependencyRoute};
+pub use effective::{Effective, Launch, Retention, Running};
 use futures_util::{stream, StreamExt as _};
 pub use pool::Failure;
 use pool::{Loaded, Pool, PARALLEL};
@@ -251,6 +253,7 @@ impl Store {
 pub struct Input {
     pub source: Arc<str>,
     pub controller_port: u16,
+    pub launch: Launch,
     pub secret: String,
     /// Independent approval is specific to the exact snapshot.
     pub approved_native_revision: Option<[u8; 32]>,
@@ -283,7 +286,13 @@ impl From<Failure> for Issue {
     }
 }
 
+pub enum Decision {
+    CheckPassed(Box<Candidate>),
+    Retain(Retention),
+}
+
 pub struct Candidate {
+    effective: Arc<Effective>,
     audited: managed::AuditedConfig,
     controller_secret: String,
     checked: CheckedConfig,
@@ -293,6 +302,11 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    #[must_use]
+    pub fn effective(&self) -> Arc<Effective> {
+        Arc::clone(&self.effective)
+    }
+
     #[must_use]
     pub const fn audited(&self) -> &managed::AuditedConfig {
         &self.audited
@@ -349,8 +363,27 @@ impl Store {
         build: ProbedBuild,
         active: Active,
     ) -> Result<Candidate, Issue> {
+        match self.preflight(policy, input, build, active, None).await? {
+            Decision::CheckPassed(candidate) => Ok(*candidate),
+            Decision::Retain(_) => Err(Issue::Check),
+        }
+    }
+
+    /// Supply a running receipt only for ordinary reapplication. Explicit
+    /// checks, restarts and switches must always verify a fresh delivery.
+    pub async fn preflight(
+        &self,
+        policy: Arc<Policy>,
+        input: Arc<Input>,
+        build: ProbedBuild,
+        active: Active,
+        running: Option<&Running>,
+    ) -> Result<Decision, Issue> {
         policy.current()?;
-        let prepare = self.prepare(&policy, &input, build, &active);
+        if build.build.identity() != &build.evidence.features().identity {
+            return Err(Issue::Check);
+        }
+        let prepare = self.prepare(&policy, &input, build, &active, running);
         let cancelled = async {
             while active() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -369,13 +402,24 @@ impl Store {
         input: &Arc<Input>,
         build: ProbedBuild,
         active: &Active,
-    ) -> Result<Candidate, Issue> {
+        running: Option<&Running>,
+    ) -> Result<Decision, Issue> {
         use rand::RngExt as _;
+        let snapshot = self.render(policy, input, &build.evidence, active).await?;
+        if !active() {
+            return Err(Failure::Cancelled.into());
+        }
+        policy.current()?;
+        if let Some(retained) = running.and_then(|old| snapshot.retention(policy.run(), old)) {
+            self.cache.remember(&snapshot.render);
+            return Ok(Decision::Retain(retained));
+        }
         let render::Snapshot {
             render,
             providers,
             rules,
-        } = self.render(policy, input, &build.evidence, active).await?;
+        } = snapshot;
+        let effective = Arc::clone(&render.effective);
         let live = Arc::clone(active);
         let cached = Arc::clone(&render);
         let (audited, checked, controller_secret) = work(active, move || {
@@ -402,13 +446,14 @@ impl Store {
         providers.checked(self, Key::Provider, &mut expired);
         rules.checked(self, Key::Rule, &mut expired);
         self.cache.remember(&render);
-        Ok(Candidate {
+        Ok(Decision::CheckPassed(Box::new(Candidate {
+            effective,
             audited,
             controller_secret,
             checked,
             expired,
             providers,
-        })
+        })))
     }
 }
 
@@ -520,6 +565,7 @@ mod tests {
         let input = Arc::new(Input {
             source: text.into(),
             controller_port: 19090,
+            launch: Launch::default(),
             secret: "abcdefghijklmnopqrstuvwxyz012345".to_owned(),
             approved_native_revision: None,
             speed: None,
@@ -600,10 +646,38 @@ mod tests {
                 .map_err(|_e| "stale")?
                 .rendered_sha256()
         );
+        assert!(first.effective() == second.effective());
         let active: Active = Arc::new(|| true);
         let refresh = || store.render(&policy, &input, &evidence, &active);
+        let run = crate::kernel::state::RunRef {
+            session: "test",
+            instance: 4,
+            apply: 3,
+        };
+        let mut observed = Running {
+            run,
+            effective: first.effective(),
+            healthy: true,
+            repair_pending: false,
+        };
+        let mut same = refresh().await.map_err(|e| format!("warm {e:?}"))?;
+        let retained = same.retention(Some(run), &observed).ok_or("warm miss")?;
+        assert!(retained.revalidate(&observed).is_ok());
+        assert!(same.retention(None, &observed).is_none());
+        observed.run.apply += 1;
+        assert!(retained.revalidate(&observed).is_err());
+        observed.run = run;
+        observed.healthy = false;
+        assert!(same.retention(Some(run), &observed).is_none());
+        observed.healthy = true;
+        observed.repair_pending = true;
+        assert!(retained.revalidate(&observed).is_err());
+        observed.repair_pending = false;
+        same.rules.0.values_mut().next().ok_or("rule")?.stale = true;
+        assert!(same.retention(Some(run), &observed).is_none());
         fs::write(&local, b"payload: [changed.invalid]\n")?;
         let edited = refresh().await.map_err(|e| format!("local change {e:?}"))?;
+        assert!(edited.retention(Some(run), &observed).is_none());
         assert_ne!(
             edited.render.template.effective_output(),
             first.audited().effective_output()
@@ -620,6 +694,7 @@ mod tests {
             .map_err(|_e| "refresh")?;
         store.pool.remember(&key, &replacement.sample);
         let changed = refresh().await.map_err(|e| format!("rule change {e:?}"))?;
+        assert!(changed.retention(Some(run), &observed).is_none());
         assert_ne!(
             changed.render.template.effective_output(),
             first.audited().effective_output()

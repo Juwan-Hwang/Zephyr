@@ -1,8 +1,8 @@
 //! Process-local, one-entry render cache. A hit may reuse an audit only.
 //! It grants neither permission to start nor evidence about a running process.
 use super::{
-    managed, work, Active, Batch, Failure, Input, Issue, Key, Policy, ProviderKey, ProviderPlan,
-    RuleKey, Store, PROVIDER_BYTES, RULE_BYTES,
+    managed, work, Active, Batch, Effective, Failure, Input, Issue, Key, Policy, ProviderKey,
+    ProviderPlan, RuleKey, Store, PROVIDER_BYTES, RULE_BYTES,
 };
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -27,6 +27,7 @@ struct KeyInputs {
 pub(super) struct Render {
     key: KeyInputs,
     pub(super) template: managed::AuditedConfig,
+    pub(super) effective: Arc<Effective>,
 }
 
 #[derive(Default)]
@@ -145,7 +146,14 @@ impl KeyInputs {
             .map_err(Issue::Rule)?
             .finish(&selections)
             .map_err(Issue::Audit)?;
+        let effective = Arc::new(Effective::new(
+            &template,
+            &self.input,
+            self.scope,
+            self.evidence.clone(),
+        ));
         Ok(Render {
+            effective,
             key: self,
             template,
         })
