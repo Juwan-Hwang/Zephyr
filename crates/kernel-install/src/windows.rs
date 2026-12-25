@@ -257,6 +257,18 @@ pub(super) fn protect(file: &File) -> io::Result<()> {
     policy.verify(file, false)
 }
 
+pub(super) fn verify_provider(file: &File) -> io::Result<()> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The opened file remains live and the typed output is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 pub(super) fn verify_file(file: &File) -> io::Result<()> {
     Descriptor::private(false)?.verify(file, false)
 }
