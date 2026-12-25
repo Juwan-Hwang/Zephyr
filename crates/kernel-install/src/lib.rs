@@ -2,6 +2,8 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 #![cfg_attr(windows, deny(unsafe_code))]
 
+mod attachment;
+pub use attachment::{AttachmentError, NativeAttachment};
 mod lease;
 pub use lease::{recover_updates, uninstall, RetiredBuild, UpdateSlot};
 #[cfg(target_os = "linux")]

@@ -12,8 +12,8 @@ use std::{
 use tempfile::TempDir;
 use zephyr_kernel::{BuildIdentity, NativeConfig};
 
-const MAX_DEPENDENCIES: usize = 256;
-const MAX_TOTAL: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_DEPENDENCIES: usize = 256;
+pub(crate) const MAX_TOTAL: u64 = 128 * 1024 * 1024;
 
 struct BoundFile {
     len: u64,
