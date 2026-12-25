@@ -508,7 +508,7 @@ async fn check_idle(refresh: &super::idle::RefreshHandle, mixed: u16) -> TestRes
 #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
 async fn official_native_recovery() -> TestResult {
     use super::native::NativeObservation;
-    use super::recovery::{NativeBinding, NativeHost, Rollback};
+    use super::recovery::{NativeBinding, Rollback, SessionHost};
     use crate::core_manager::core::native::NativeOwner;
     use std::io;
     use zephyr_kernel::recovery::{Journal, Resume, Snapshot};
@@ -678,7 +678,7 @@ async fn official_native_recovery() -> TestResult {
         prior: NativeBinding,
         committed: bool,
     }
-    impl NativeHost for Host {
+    impl SessionHost for Host {
         fn stopping(&self) -> bool {
             false
         }

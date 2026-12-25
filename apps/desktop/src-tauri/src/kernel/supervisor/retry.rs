@@ -3,7 +3,7 @@
 use super::{
     native::check_listeners,
     network,
-    recovery::{ClaimedRollback, Failure, NativeBinding, NativeHost, NativeRun, Rollback},
+    recovery::{ClaimedRollback, Failure, NativeBinding, NativeRun, Rollback, SessionHost},
     ExitReport, ProcessOwner, ProcessRole, Supervisor,
 };
 use std::{collections::BTreeSet, net::SocketAddr, path::Path, time::Instant};
@@ -181,7 +181,7 @@ impl PreparedRetry {
         self,
         store: &'a mut Store,
         supervisor: &'a Supervisor,
-        host: &mut impl NativeHost,
+        host: &mut impl SessionHost,
     ) -> Result<AdmittedRetry<'a>, Failure> {
         let NativeRetry {
             expected,
@@ -255,7 +255,7 @@ impl AdmittedRetry<'_> {
         self,
         root: &Path,
         key: &[u8; 32],
-        host: &mut impl NativeHost,
+        host: &mut impl SessionHost,
     ) -> Result<NativeRun, Failure> {
         let (store, supervisor, expected, owner, material) = match self.0 {
             Action::Restart {

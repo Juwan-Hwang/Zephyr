@@ -15,7 +15,7 @@ use crate::{
     kernel::supervisor::{
         native::{check_listeners, NativeWindow},
         recovery::{
-            Failure, NativeApplying, NativeBinding, NativeCandidate, NativeHost as _, Rollback,
+            Failure, NativeApplying, NativeBinding, NativeCandidate, Rollback, SessionHost as _,
         },
         ProcessOwner, Supervisor,
     },

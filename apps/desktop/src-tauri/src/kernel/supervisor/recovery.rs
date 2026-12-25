@@ -43,13 +43,13 @@ impl NativeBinding {
 /// The lifecycle owner supplies real retirement and settings checks. Do not
 /// infer retirement from a dead controller. On application restart reconcile
 /// ownership of the previously recorded processes before returning success.
-pub trait NativeHost {
+pub trait SessionHost<B = NativeBinding, R = NativeRun> {
     fn stopping(&self) -> bool;
     fn retire(&mut self, transition: &Transition) -> io::Result<()>;
-    /// Reject a newer intent, changed source or a managed proxy/TUN obligation.
-    fn authorize(&self, previous: &NativeBinding) -> io::Result<()>;
+    /// Reject a newer intent, changed source or unowned proxy/TUN state.
+    fn authorize(&self, previous: &B) -> io::Result<()>;
     /// Compare and restore only fields still owned by the failed transaction.
-    fn commit(&mut self, live: &NativeRun) -> io::Result<()>;
+    fn commit(&mut self, live: &R) -> io::Result<()>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,13 +73,16 @@ pub struct NativeRun {
 
 /// The encrypted material and the launch receipt cannot be substituted
 /// between reservation and delivery. The outer lifecycle owns the writer.
-pub struct NativeCandidate {
+pub struct Candidate<B, D> {
     change: Change,
     owner: ProcessOwner,
-    checked: CheckedConfig,
-    binding: NativeBinding,
+    checked: D,
+    binding: B,
     material: SealedSnapshot,
 }
+
+pub type NativeCandidate = Candidate<NativeBinding, CheckedConfig>;
+pub type NativeApplying = Applying<NativeBinding, CheckedConfig>;
 
 impl NativeCandidate {
     /// On the blocking pool before lifecycle admission. Bind the source once,
@@ -91,6 +94,19 @@ impl NativeCandidate {
         owner: ProcessOwner,
         binding: NativeBinding,
     ) -> io::Result<Self> {
+        Self::prepare_with(owner, binding, checked, |metadata, receipt, id| {
+            metadata.seal(source, receipt, key, id)
+        })
+    }
+}
+
+impl<B, D> Candidate<B, D> {
+    fn prepare_with(
+        owner: ProcessOwner,
+        binding: B,
+        checked: D,
+        seal: impl FnOnce(&B, &D, [u8; 16]) -> io::Result<SealedSnapshot>,
+    ) -> io::Result<Self> {
         if owner.role != ProcessRole::Primary || owner.run != RunRef::new(owner.run.instance, 0) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -98,7 +114,7 @@ impl NativeCandidate {
             id: uuid::Uuid::new_v4().into_bytes(),
             run: owner.run.durable().map_err(io::Error::other)?,
         };
-        let material = binding.seal(source, &checked, key, target.id)?;
+        let material = seal(&binding, &checked, target.id)?;
         Ok(Self {
             change: Change {
                 operation: owner.operation,
@@ -119,7 +135,7 @@ impl NativeCandidate {
         current: &Journal,
         base: Option<Snapshot>,
         previous: Option<SealedSnapshot>,
-    ) -> io::Result<NativeReservation> {
+    ) -> io::Result<Reservation<B, D>> {
         let expected =
             if current.resume() == Resume::Stopped && base.is_none() && previous.is_none() {
                 // The snapshot is sealed by ID. Bind the actual launch
@@ -137,7 +153,7 @@ impl NativeCandidate {
                 fresh.push(self.material);
                 store.reserve(current, self.change, base, &fresh)?
             };
-        Ok(NativeReservation {
+        Ok(Reservation {
             expected,
             change: self.change,
             owner: self.owner,
@@ -148,16 +164,16 @@ impl NativeCandidate {
     }
 }
 
-pub struct NativeReservation {
+pub struct Reservation<B, D> {
     expected: Journal,
     change: Change,
     owner: ProcessOwner,
-    checked: CheckedConfig,
-    binding: NativeBinding,
+    checked: D,
+    binding: B,
     base: Option<Snapshot>,
 }
 
-impl NativeReservation {
+impl<B, D> Reservation<B, D> {
     pub fn cancel(self, store: &mut Store) -> io::Result<()> {
         store.update(&self.expected, |j| j.cancel(self.change))?;
         Ok(())
@@ -165,24 +181,24 @@ impl NativeReservation {
 
     /// Call under the short admission guard after revalidating the source,
     /// intent, stop epoch, endpoint ownership and current process generation.
-    pub fn begin(self, store: &mut Store) -> io::Result<NativeApplying> {
+    pub fn begin(self, store: &mut Store) -> io::Result<Applying<B, D>> {
         if store.stop_requested()? {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let expected = store.update(&self.expected, |j| j.apply(self.change, self.base))?;
-        Ok(NativeApplying {
+        Ok(Applying {
             expected,
             candidate: self,
         })
     }
 }
 
-pub struct NativeApplying {
+pub struct Applying<B, D> {
     expected: Journal,
-    candidate: NativeReservation,
+    candidate: Reservation<B, D>,
 }
 
-impl NativeApplying {
+impl<B, D> Applying<B, D> {
     #[must_use]
     pub const fn change(&self) -> Change {
         self.candidate.change
@@ -190,13 +206,13 @@ impl NativeApplying {
 
     /// Any error after Applying is owned by this transaction. Reconcile the
     /// durable record before attempting another launch or allowing publication.
-    pub fn launch(
+    fn launch_with<R, H: SessionHost<B, R>>(
         self,
         store: &mut Store,
-        supervisor: &Supervisor,
-        host: &mut impl NativeHost,
-    ) -> io::Result<NativeRun> {
-        let NativeReservation {
+        host: &mut H,
+        start: impl FnOnce(D, B, ProcessOwner, Snapshot, &mut H) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let Reservation {
             owner,
             checked,
             binding,
@@ -207,7 +223,7 @@ impl NativeApplying {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let transition = self.expected.active().ok_or(io::ErrorKind::InvalidData)?;
-        let launch = || -> io::Result<NativeRun> {
+        let launch = || -> io::Result<R> {
             host.authorize(&binding)?;
             if host.stopping() || store.stop_requested()? {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -216,7 +232,7 @@ impl NativeApplying {
             if store.stop_requested()? {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            supervisor.start_native(checked, binding, owner, change.target, host)
+            start(checked, binding, owner, change.target, host)
         };
         let result = launch();
         if host.stopping() || store.stop_requested()? {
@@ -226,6 +242,19 @@ impl NativeApplying {
         let live = result?;
         store.update(&self.expected, |j| j.verified(change))?;
         Ok(live)
+    }
+}
+
+impl NativeApplying {
+    pub fn launch(
+        self,
+        store: &mut Store,
+        supervisor: &Supervisor,
+        host: &mut impl SessionHost,
+    ) -> io::Result<NativeRun> {
+        self.launch_with(store, host, |checked, binding, owner, target, lifecycle| {
+            supervisor.start_native(checked, binding, owner, target, lifecycle)
+        })
     }
 }
 
@@ -255,7 +284,7 @@ impl<'a> Rollback<'a, '_> {
         self,
         root: &Path,
         key: &[u8; 32],
-        host: &mut impl NativeHost,
+        host: &mut impl SessionHost,
         crash_loop: bool,
     ) -> Result<NativeRun, Failure> {
         self.claim(host, crash_loop)?.execute(root, key, host)
@@ -263,9 +292,9 @@ impl<'a> Rollback<'a, '_> {
 
     /// For a live observation this only checks the exact generation and
     /// writes the transition. Cold resume also proves prior retirement.
-    pub(crate) fn claim(
+    pub(crate) fn claim<B, R>(
         self,
-        host: &mut impl NativeHost,
+        host: &mut impl SessionHost<B, R>,
         crash_loop: bool,
     ) -> Result<ClaimedRollback<'a>, Failure> {
         let expected = self.expected;
@@ -322,8 +351,26 @@ impl ClaimedRollback<'_> {
         self,
         root: &Path,
         key: &[u8; 32],
-        host: &mut impl NativeHost,
+        host: &mut impl SessionHost,
     ) -> Result<NativeRun, Failure> {
+        self.execute_with(host, |store, supervisor, owner, snapshot, lifecycle| {
+            let image = NativeImage::open(store, key, snapshot.id)?;
+            let live = supervisor.restore_native(image, root, owner, snapshot, lifecycle)?;
+            Ok((live.snapshot, live))
+        })
+    }
+
+    fn execute_with<B, R, H: SessionHost<B, R>>(
+        self,
+        host: &mut H,
+        restore: impl FnOnce(
+            &Store,
+            &Supervisor,
+            ProcessOwner,
+            Snapshot,
+            &mut H,
+        ) -> io::Result<(Snapshot, R)>,
+    ) -> Result<R, Failure> {
         let Self {
             store,
             supervisor,
@@ -348,8 +395,7 @@ impl ClaimedRollback<'_> {
             && !host.stopping()
             && !store.stop_requested().map_err(|_io| Failure::Frozen)?
         {
-            NativeImage::open(store, key, snapshot.id)
-                .and_then(|image| supervisor.restore_native(image, root, owner, snapshot, host))
+            restore(store, supervisor, owner, snapshot, host)
         } else {
             Err(io::ErrorKind::Interrupted.into())
         };
@@ -359,11 +405,14 @@ impl ClaimedRollback<'_> {
                 .map_err(|_io| Failure::Frozen)?;
             return Err(Failure::Stopped);
         }
-        let verified = result.as_ref().ok().map(|live| live.snapshot);
+        let verified = result.as_ref().ok().map(|(proof, _)| *proof);
         store
             .update(&claimed, |j| j.finish_restore(change, run, verified))
             .map_err(|_io| Failure::Frozen)?;
-        result.map_err(|_io| Failure::RecoveryFailed)
+        match result {
+            Ok((proof, live)) if proof == snapshot => Ok(live),
+            _ => Err(Failure::RecoveryFailed),
+        }
     }
 }
 
@@ -374,7 +423,7 @@ impl Supervisor {
         root: &Path,
         owner: ProcessOwner,
         snapshot: Snapshot,
-        host: &mut impl NativeHost,
+        host: &mut impl SessionHost,
     ) -> io::Result<NativeRun> {
         let binding: NativeBinding = serde_json::from_slice(image.context())?;
         host.authorize(&binding)?;
@@ -389,7 +438,7 @@ impl Supervisor {
         binding: NativeBinding,
         owner: ProcessOwner,
         snapshot: Snapshot,
-        host: &mut impl NativeHost,
+        host: &mut impl SessionHost,
     ) -> io::Result<NativeRun> {
         if checked.native_revision() != Some(binding.source_revision)
             || owner.role != ProcessRole::Primary
@@ -437,7 +486,7 @@ mod tests {
         stop_at: Option<usize>,
     }
 
-    impl NativeHost for Host {
+    impl SessionHost for Host {
         fn stopping(&self) -> bool {
             Some(self.retired) == self.stop_at
         }
@@ -515,6 +564,66 @@ mod tests {
             assert_eq!(store.read()?.resume(), resume);
             assert!(exits.try_recv().is_err());
         }
+        Ok(())
+    }
+
+    struct ProofHost;
+    impl SessionHost<(), ()> for ProofHost {
+        fn stopping(&self) -> bool {
+            false
+        }
+        fn retire(&mut self, _: &Transition) -> io::Result<()> {
+            Ok(())
+        }
+        fn authorize(&self, _: &()) -> io::Result<()> {
+            Ok(())
+        }
+        fn commit(&mut self, _: &()) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mismatched_restore_proof_fails_the_caller_and_the_journal(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (supervisor, mut exits) = Supervisor::channel();
+        let root = tempfile::tempdir()?;
+        let mut store = Store::acquire(root.path())?;
+        let image = |id: u8| SealedSnapshot::seal(&[9; 32], [id; 16], vec![id]);
+        let snapshot = |id: u8| -> io::Result<Snapshot> {
+            Ok(Snapshot {
+                id: [id; 16],
+                run: ProcessOwner::primary(u64::from(id))
+                    .run
+                    .durable()
+                    .map_err(io::Error::other)?,
+            })
+        };
+        let old = snapshot(1)?;
+        let change = Change {
+            operation: 3,
+            target: snapshot(2)?,
+        };
+        let pending = store.reserve(&store.read()?, change, Some(old), &[image(1)?, image(2)?])?;
+        let applying = store.update(&pending, |j| j.apply(change, Some(old)))?;
+        let mut host = ProofHost;
+        let claim = Rollback {
+            store: &mut store,
+            expected: &applying,
+            owner: ProcessOwner::primary(3),
+            supervisor: &supervisor,
+        }
+        .claim(&mut host, false)
+        .map_err(|_failed| "claim")?;
+        // Simulate successful host checks for the right bytes on a retired run.
+        let result = claim.execute_with(&mut host, |_, _, _, expected, _| {
+            assert_eq!(expected.id, old.id);
+            assert_ne!(expected.run, old.run);
+            Ok((old, ()))
+        });
+        assert_eq!(result.err(), Some(Failure::RecoveryFailed));
+        assert_eq!(store.read()?.resume(), Resume::Repair);
+        assert!(exits.try_recv().is_err());
         Ok(())
     }
 }

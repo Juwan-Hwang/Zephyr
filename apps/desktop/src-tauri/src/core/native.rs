@@ -213,7 +213,7 @@ fn changed() -> std::io::Error {
     std::io::ErrorKind::Interrupted.into()
 }
 
-impl crate::kernel::supervisor::recovery::NativeHost for NativeOwner<'_> {
+impl crate::kernel::supervisor::recovery::SessionHost for NativeOwner<'_> {
     fn stopping(&self) -> bool {
         (self.stopping)()
     }
