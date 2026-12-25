@@ -610,20 +610,31 @@ static GLOBAL_MODE_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<(
 // Neither user intent nor lifecycle operations wait for network I/O.
 static NORMAL_DOWNLOADS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-pub(crate) async fn reserve_normal_download(
-    app: &AppHandle,
-) -> Result<tokio::sync::RwLockReadGuard<'static, ()>, String> {
-    let mode = lock_mode_for_overlay(app).await?;
+/// Poll the controller and the entire response under the same read lease.
+/// Cancelling the last shared waiter drops the transfer and its lease.
+pub(crate) async fn with_normal_download<T>(
+    marker: Option<std::path::PathBuf>,
+    transfer: impl std::future::Future<Output = T> + Send,
+) -> Result<T, String> {
+    let mode = lock_mode_for_marker(marker).await?;
     let lease = NORMAL_DOWNLOADS
         .try_read()
         .map_err(|_e| "Proxy route is changing".to_owned())?;
     drop(mode);
-    Ok(lease)
+    let result = transfer.await;
+    drop(lease);
+    Ok(result)
 }
 
 /// Keep a full runtime overlay ordered with user and temporary mode changes.
 pub(crate) async fn lock_mode_for_overlay(
     app: &AppHandle,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    lock_mode_for_marker(global_mode_restore_path(app)).await
+}
+
+async fn lock_mode_for_marker(
+    path: Option<std::path::PathBuf>,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
     let guard = tokio::time::timeout(
         Duration::from_millis(1500),
@@ -636,8 +647,7 @@ pub(crate) async fn lock_mode_for_overlay(
     if GLOBAL_FALLBACK_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("Subscription fallback is active; retry the runtime update".to_owned());
     }
-    let marker = global_mode_restore_path(app)
-        .ok_or("Cannot determine subscription mode restoration state")?;
+    let marker = path.ok_or("Cannot determine subscription mode restoration state")?;
     tokio::task::spawn_blocking(move || {
         // Keep mode ownership even if the awaiting overlay is cancelled.
         let marker_guard = lock_marker_io();
@@ -2186,6 +2196,26 @@ async fn do_download_stream(
     Ok((bytes, sub_info_header, requested_url, disp_filename))
 }
 
+async fn admit_global_download(
+    lock_wait: Duration,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, DownloadStreamError> {
+    let lock_guard = tokio::time::timeout(lock_wait, GLOBAL_MODE_LOCK.clone().lock_owned())
+        .await
+        .map_err(|_timeout| {
+            DownloadStreamError::Transport("Global-mode: Skipped due to lock contention".to_owned())
+        })?;
+
+    // Both admissions hold GLOBAL_MODE_LOCK. No new reader can enter
+    // between this check and publication of GLOBAL_FALLBACK_ACTIVE.
+    if NORMAL_DOWNLOADS.try_write().is_err() {
+        return Err(DownloadStreamError::Transport(
+            "Global-mode: A normal proxy download is in progress".to_owned(),
+        ));
+    }
+
+    Ok(lock_guard)
+}
+
 async fn try_global_mode_tier(
     app: &AppHandle,
     m_url: &str,
@@ -2202,19 +2232,7 @@ async fn try_global_mode_tier(
     }
 
     let lock_wait = remaining.min(Duration::from_millis(1500));
-    let lock_guard = tokio::time::timeout(lock_wait, GLOBAL_MODE_LOCK.clone().lock_owned())
-        .await
-        .map_err(|_timeout| {
-            DownloadStreamError::Transport("Global-mode: Skipped due to lock contention".to_owned())
-        })?;
-
-    // Both admissions hold GLOBAL_MODE_LOCK. No new reader can enter
-    // between this check and publication of GLOBAL_FALLBACK_ACTIVE.
-    if NORMAL_DOWNLOADS.try_write().is_err() {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: A normal proxy download is in progress".to_owned(),
-        ));
-    }
+    let lock_guard = admit_global_download(lock_wait).await?;
 
     // The active fake-IP ranges come from the caller's single verified read of the
     // running configuration. Re-reading here would silently fall back to the
@@ -4840,6 +4858,113 @@ mod tests {
             super::SUBSCRIPTION_SAVE_TIMEOUT
         );
         assert!(expired.begin_commit(deadline).is_err());
+    }
+
+    #[tokio::test]
+    async fn normal_download_and_global_exclude_each_other_through_body_and_restore() {
+        use super::{admit_global_download, with_normal_download, GLOBAL_FALLBACK_ACTIVE};
+        use crate::core_manager::core::{
+            fetch_util::{fetch_dependency, DependencyRoute},
+            ProxyEndpoint,
+        };
+        use futures_util::FutureExt as _;
+        use std::{sync::atomic::Ordering, time::Duration};
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+            time::Instant,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(super::GLOBAL_MODE_RESTORE_FILE);
+        let controller = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = controller.local_addr().unwrap().port();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = ProxyEndpoint::http(proxy.local_addr().unwrap().port());
+        let timeout = Duration::from_secs(10);
+        let download = || {
+            with_normal_download(Some(marker.clone()), async {
+                let observed = crate::config_manager::core_reported_endpoint(port, "test-token")
+                    .await
+                    .flatten();
+                assert!(observed == Some(endpoint));
+                fetch_dependency(
+                    None,
+                    "http://1.1.1.1/list",
+                    DependencyRoute::Proxy(endpoint),
+                    Instant::now() + timeout,
+                    &zephyr_core::config::FakeIpRanges::default(),
+                )
+                .await
+            })
+        };
+        async fn request(stream: &mut tokio::net::TcpStream, prefix: &[u8]) {
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                assert!(bytes.len() < 8192);
+                bytes.push(stream.read_u8().await.unwrap());
+            }
+            assert!(bytes.starts_with(prefix));
+        }
+
+        let (sent, headers) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut api, _) = controller.accept().await.unwrap();
+            request(&mut api, b"GET /configs ").await;
+            let body = format!(r#"{{"port":{}}}"#, endpoint.port);
+            api.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            request(&mut stream, b"GET http://1.1.1.1/list ").await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+                .await
+                .unwrap();
+            sent.send(()).unwrap();
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            (controller, proxy)
+        });
+        let first = download().shared();
+        let other = first.clone();
+        let pending = tokio::select! {
+            ready = tokio::time::timeout(timeout, headers) => ready.unwrap().is_ok(),
+            _ = first.clone() => false,
+        };
+        assert!(pending);
+        let mut writes = 0;
+        let mut switch = |guard: tokio::sync::OwnedMutexGuard<()>| {
+            writes += 1;
+            GLOBAL_FALLBACK_ACTIVE.store(true, Ordering::SeqCst);
+            drop(guard);
+        };
+        if let Ok(guard) = admit_global_download(timeout).await {
+            switch(guard);
+        }
+        drop(first);
+        assert!(admit_global_download(timeout).await.is_err());
+        drop(other);
+        let (controller, proxy) = tokio::time::timeout(timeout, server)
+            .await
+            .unwrap()
+            .unwrap();
+        switch(admit_global_download(timeout).await.unwrap());
+        assert_eq!(writes, 1);
+        let active = download().await;
+        GLOBAL_FALLBACK_ACTIVE.store(false, Ordering::SeqCst);
+        assert!(active.is_err());
+        std::fs::write(&marker, "pending").unwrap();
+        assert!(download().await.is_err());
+        std::fs::remove_file(&marker).unwrap();
+        assert!(with_normal_download(Some(marker), async {}).await.is_ok());
+        assert!(controller.accept().now_or_never().is_none());
+        assert!(proxy.accept().now_or_never().is_none());
     }
 
     #[test]

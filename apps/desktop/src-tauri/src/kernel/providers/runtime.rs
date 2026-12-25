@@ -3,7 +3,10 @@
 use super::{fetch_dependency, DependencyError, DependencyRoute, Failure, FakeIpRanges, Policy};
 use crate::{
     core_manager::{
-        core::{subscription::reserve_normal_download, ProxyEndpoint},
+        core::{
+            subscription::{global_mode_restore_path, with_normal_download},
+            ProxyEndpoint,
+        },
         CoreData, CoreState,
     },
     kernel::state::RunRef,
@@ -61,30 +64,29 @@ impl Runtime {
         ranges: &FakeIpRanges,
         deadline: Instant,
     ) -> Result<Result<Vec<u8>, DependencyError>, Failure> {
-        let lease = reserve_normal_download(&self.app)
-            .await
-            .map_err(|_e| Failure::Busy)?;
-        let (observed_port, secret) =
-            self.inspect(|core| (core.last_port(), core.last_secret().to_owned()))?;
-        let port = observed_port
-            .filter(|p| *p != 0 && !secret.is_empty())
-            .ok_or(Failure::StaleRun)?;
-        let endpoint = crate::config_manager::core_reported_endpoint(port, &secret)
-            .await
-            .flatten()
-            .filter(|endpoint| Some(*endpoint) == self.route.endpoint && endpoint.port != 0)
-            .ok_or(Failure::StaleRun)?;
-        self.inspect(|_| ())?;
-        let result = fetch_dependency(
-            Some(&self.app),
-            url,
-            DependencyRoute::Proxy(endpoint),
-            deadline,
-            ranges,
-        )
-        .await;
-        drop(lease);
-        Ok(result)
+        with_normal_download(global_mode_restore_path(&self.app), async {
+            let (observed_port, secret) =
+                self.inspect(|core| (core.last_port(), core.last_secret().to_owned()))?;
+            let port = observed_port
+                .filter(|p| *p != 0 && !secret.is_empty())
+                .ok_or(Failure::StaleRun)?;
+            let endpoint = crate::config_manager::core_reported_endpoint(port, &secret)
+                .await
+                .flatten()
+                .filter(|endpoint| Some(*endpoint) == self.route.endpoint && endpoint.port != 0)
+                .ok_or(Failure::StaleRun)?;
+            self.inspect(|_| ())?;
+            Ok(fetch_dependency(
+                Some(&self.app),
+                url,
+                DependencyRoute::Proxy(endpoint),
+                deadline,
+                ranges,
+            )
+            .await)
+        })
+        .await
+        .map_err(|_e| Failure::Busy)?
     }
 }
 
