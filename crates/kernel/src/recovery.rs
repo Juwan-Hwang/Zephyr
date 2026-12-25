@@ -56,6 +56,46 @@ pub struct Transition {
 }
 
 impl Transition {
+    fn uses_run(&self, run: Run) -> bool {
+        self.change.target.run == run
+            || self.displaced.is_some_and(|s| s.run == run)
+            || self.fallback.is_some_and(|s| s.run == run)
+    }
+
+    fn conflicts(&self, target: Snapshot) -> bool {
+        self.uses_run(target.run)
+            || self.current().is_some_and(|s| s.run == target.run)
+            || self.change.target.id == target.id
+            || self.displaced.is_some_and(|s| s.id == target.id)
+            || self.fallback.is_some_and(|s| s.id == target.id)
+    }
+
+    fn valid(&self) -> bool {
+        let target = self.change.target;
+        if [self.displaced, self.fallback]
+            .into_iter()
+            .flatten()
+            .any(|s| s.id == target.id || s.run == target.run)
+        {
+            return false;
+        }
+        if let Some(old) = self.fallback {
+            let Some(base) = self.displaced else {
+                return false;
+            };
+            if (old.id == base.id) != (old.run == base.run) {
+                return false;
+            }
+        }
+        match self.stage {
+            Stage::Restoring(run) | Stage::Restored(run) => {
+                self.fallback.is_some() && !self.uses_run(run)
+            }
+            Stage::StartFailed => self.fallback.is_none(),
+            Stage::Applying | Stage::Observing | Stage::Stable | Stage::RecoveryFailed => true,
+        }
+    }
+
     fn current(&self) -> Option<Snapshot> {
         match self.stage {
             Stage::Observing | Stage::Stable => Some(self.change.target),
@@ -87,13 +127,55 @@ struct Reservation {
 
 /// Preparing C must not destroy B's observation or A's recovery material.
 /// On restart discard only the reservation, then reconcile the prior stage.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct Journal {
     revision: u64,
     stopped: bool,
     prepared: Option<Reservation>,
     active: Option<Transition>,
+}
+
+impl<'de> Deserialize<'de> for Journal {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Record {
+            revision: u64,
+            stopped: bool,
+            prepared: Option<Reservation>,
+            active: Option<Transition>,
+        }
+        let Record {
+            revision,
+            stopped,
+            prepared,
+            active,
+        } = Record::deserialize(decoder)?;
+        if active.is_some_and(|t| !t.valid())
+            || prepared.is_some_and(|p| !valid_reservation(active, p))
+        {
+            return Err(serde::de::Error::custom(Error::Invalid));
+        }
+        Ok(Self {
+            revision,
+            stopped,
+            prepared,
+            active,
+        })
+    }
+}
+
+fn valid_reservation(active: Option<Transition>, pending: Reservation) -> bool {
+    let target = pending.change.target;
+    if pending
+        .base
+        .is_some_and(|b| b.run == target.run || b.id == target.id)
+    {
+        return false;
+    }
+    active.is_none_or(|t| {
+        t.current().is_some() && pending.base == t.current() && !t.conflicts(target)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -160,17 +242,15 @@ impl Journal {
         if self.prepared.is_some() || self.stopped {
             return Err(Error::Frozen);
         }
-        if let Some(active) = self.active {
-            let current = active.current().ok_or(Error::Frozen)?;
-            if base != Some(current) || active.change == change {
-                return Err(Error::Stale);
-            }
+        if self.active.is_some_and(|t| t.current().is_none()) {
+            return Err(Error::Frozen);
         }
-        if base.is_some_and(|b| b.run == change.target.run || b.id == change.target.id) {
+        let pending = Reservation { change, base };
+        if !valid_reservation(self.active, pending) {
             return Err(Error::Stale);
         }
         let mut next = self.next()?;
-        next.prepared = Some(Reservation { change, base });
+        next.prepared = Some(pending);
         Ok(next)
     }
 
@@ -237,7 +317,10 @@ impl Journal {
         } else {
             matches!(active.stage, Stage::Applying | Stage::Observing)
         };
-        if !allowed || run == change.target.run || active.fallback.is_some_and(|b| b.run == run) {
+        if !allowed
+            || active.uses_run(run)
+            || self.prepared.is_some_and(|p| p.change.target.run == run)
+        {
             return Err(Error::Stale);
         }
         let stage = if active.fallback.is_some() {

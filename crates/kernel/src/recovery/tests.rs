@@ -143,3 +143,50 @@ fn stable_target_retains_previous_good_for_one_crash_loop_recovery() -> Test {
     assert_eq!(attempt.restore(b, run, true), Err(Error::Stale));
     Ok(())
 }
+
+#[test]
+fn every_referenced_generation_and_snapshot_is_reserved_even_after_restart() -> Test {
+    let a = change(1).target;
+    let b = change(2);
+    let c = change(3);
+    let observed = Journal::default()
+        .prepare(b, Some(a))?
+        .apply(b, Some(a))?
+        .verified(b)?;
+    let base = Some(b.target);
+    for target in [
+        Snapshot {
+            id: a.id,
+            ..c.target
+        },
+        Snapshot {
+            run: a.run,
+            ..c.target
+        },
+    ] {
+        let alias = Change { target, ..c };
+        assert_eq!(observed.prepare(alias, base), Err(Error::Stale));
+        let mut forged = observed.clone();
+        forged.prepared = Some(Reservation {
+            change: alias,
+            base,
+        });
+        assert!(serde_json::from_slice::<Journal>(&serde_json::to_vec(&forged)?).is_err());
+    }
+    let handoff = observed.prepare(c, base)?.apply(c, base)?;
+    for retired in [a.run, b.target.run, c.target.run] {
+        assert_eq!(handoff.restore(c, retired, false), Err(Error::Stale));
+        for stage in [Stage::Restoring(retired), Stage::Restored(retired)] {
+            let mut forged = handoff.clone();
+            forged.active.as_mut().ok_or(Error::Invalid)?.stage = stage;
+            assert!(serde_json::from_slice::<Journal>(&serde_json::to_vec(&forged)?).is_err());
+        }
+    }
+    let run = change(4).target.run;
+    let restored =
+        handoff
+            .restore(c, run, false)?
+            .finish_restore(c, run, Some(Snapshot { run, ..a }))?;
+    restart(&restored, Resume::Normal)?;
+    Ok(())
+}
