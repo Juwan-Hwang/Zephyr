@@ -64,10 +64,23 @@ fn publishes_complete_sets_and_preserves_previous_library() -> TestResult {
         profile_id: "local".to_owned(),
         source_sha256: "b".repeat(64),
         rendered_sha256: "c".repeat(64),
+        dependencies_sha256: "f".repeat(64),
         validated_at_unix_ms: 42,
     };
-    assert!(validation.matches(original.identity(), "local", &validation.source_sha256));
-    assert!(!validation.matches(replacement.identity(), "local", &validation.source_sha256));
+    assert!(validation.matches_delivery(
+        original.identity(),
+        "local",
+        &validation.source_sha256,
+        &validation.rendered_sha256,
+        &validation.dependencies_sha256
+    ));
+    assert!(!validation.matches_delivery(
+        replacement.identity(),
+        "local",
+        &validation.source_sha256,
+        &validation.rendered_sha256,
+        &validation.dependencies_sha256
+    ));
     assert_ne!(first, next);
     assert_eq!(fs::read(first.join("lib.so"))?, b"first");
     assert_eq!(fs::read(next.join("lib.so"))?, b"next");

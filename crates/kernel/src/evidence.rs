@@ -119,12 +119,19 @@ pub struct ProfileValidation {
     pub source_sha256: String,
     /// SHA-256 of the final rendered bytes accepted by the target's checker.
     pub rendered_sha256: String,
+    /// Digest of the scoped, ordered dependency manifest for those bytes.
+    pub dependencies_sha256: String,
     pub validated_at_unix_ms: u64,
 }
 
 impl ProfileValidation {
     #[must_use]
-    pub fn matches(&self, build: &BuildIdentity, profile_id: &str, source_sha256: &str) -> bool {
+    pub fn matches_source(
+        &self,
+        build: &BuildIdentity,
+        profile_id: &str,
+        source_sha256: &str,
+    ) -> bool {
         &self.build == build
             && self.build.valid()
             && valid_sha256(&self.source_sha256)
@@ -132,6 +139,24 @@ impl ProfileValidation {
             && self.profile_id == profile_id
             && self.source_sha256.eq_ignore_ascii_case(source_sha256)
             && valid_sha256(&self.rendered_sha256)
+            && valid_sha256(&self.dependencies_sha256)
+    }
+
+    /// Source equality alone never establishes that this delivery was checked.
+    #[must_use]
+    pub fn matches_delivery(
+        &self,
+        build: &BuildIdentity,
+        profile_id: &str,
+        source_sha256: &str,
+        rendered_sha256: &str,
+        dependencies_sha256: &str,
+    ) -> bool {
+        self.matches_source(build, profile_id, source_sha256)
+            && self.rendered_sha256.eq_ignore_ascii_case(rendered_sha256)
+            && self
+                .dependencies_sha256
+                .eq_ignore_ascii_case(dependencies_sha256)
     }
 }
 
@@ -185,11 +210,18 @@ mod tests {
             profile_id: "profile-a".to_owned(),
             source_sha256: "b".repeat(64),
             rendered_sha256: "c".repeat(64),
+            dependencies_sha256: "f".repeat(64),
             validated_at_unix_ms: 42,
         };
-        assert!(evidence.matches(&build, "profile-a", &"B".repeat(64)));
-        assert!(!evidence.matches(&build, "profile-b", &"b".repeat(64)));
-        assert!(!evidence.matches(&build, "profile-a", &"d".repeat(64)));
+        assert!(evidence.matches_source(&build, "profile-a", &"B".repeat(64)));
+        assert!(!evidence.matches_source(&build, "profile-b", &"b".repeat(64)));
+        assert!(!evidence.matches_source(&build, "profile-a", &"d".repeat(64)));
+        let checked = |bytes: &str, deps: &str| {
+            evidence.matches_delivery(&build, "profile-a", &"b".repeat(64), bytes, deps)
+        };
+        assert!(checked(&"C".repeat(64), &"F".repeat(64)));
+        assert!(!checked(&"a".repeat(64), &"f".repeat(64)));
+        assert!(!checked(&"c".repeat(64), &"a".repeat(64)));
         let other_build = BuildIdentity::new(
             KernelKind::SingBox,
             KernelVersion::parse_token("1.14.10")?,
@@ -198,7 +230,7 @@ mod tests {
             "e".repeat(64),
         )
         .ok_or("valid digest rejected")?;
-        assert!(!evidence.matches(&other_build, "profile-a", &"b".repeat(64)));
+        assert!(!evidence.matches_source(&other_build, "profile-a", &"b".repeat(64)));
         Ok(())
     }
 
@@ -253,15 +285,16 @@ mod tests {
             "profile_id": "profile-a",
             "source_sha256": "b".repeat(64),
             "rendered_sha256": "c".repeat(64),
+            "dependencies_sha256": "f".repeat(64),
             "validated_at_unix_ms": 2
         }))?;
-        assert!(validation.matches(&valid, "profile-a", &"b".repeat(64)));
-        assert!(!validation.matches(&valid, "profile-a", "not-a-digest"));
+        assert!(validation.matches_source(&valid, "profile-a", &"b".repeat(64)));
+        assert!(!validation.matches_source(&valid, "profile-a", "not-a-digest"));
         let malformed = ProfileValidation {
             source_sha256: "not-a-digest".to_owned(),
             ..validation.clone()
         };
-        assert!(!malformed.matches(&valid, "profile-a", "not-a-digest"));
+        assert!(!malformed.matches_source(&valid, "profile-a", "not-a-digest"));
         let malformed_build = ProfileValidation {
             build: BuildIdentity {
                 executable_sha256: "bad".to_owned(),
@@ -269,15 +302,23 @@ mod tests {
             },
             ..validation.clone()
         };
-        assert!(!malformed_build.matches(&malformed_build.build, "profile-a", &"b".repeat(64)));
+        assert!(!malformed_build.matches_source(
+            &malformed_build.build,
+            "profile-a",
+            &"b".repeat(64)
+        ));
         let mut malformed_archive = validation.clone();
         malformed_archive.build.archive_sha256.clear();
-        assert!(!malformed_archive.matches(&malformed_archive.build, "profile-a", &"b".repeat(64)));
+        assert!(!malformed_archive.matches_source(
+            &malformed_archive.build,
+            "profile-a",
+            &"b".repeat(64)
+        ));
         let malformed_render = ProfileValidation {
             rendered_sha256: "bad".to_owned(),
             ..validation
         };
-        assert!(!malformed_render.matches(&valid, "profile-a", &"b".repeat(64)));
+        assert!(!malformed_render.matches_source(&valid, "profile-a", &"b".repeat(64)));
         Ok(())
     }
 
