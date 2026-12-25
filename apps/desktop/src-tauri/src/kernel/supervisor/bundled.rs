@@ -3,7 +3,10 @@
 use super::{linux, PrimaryPeer};
 use crate::{
     core_manager::CoreData,
-    kernel::{control::ready, state::AcceptedText},
+    kernel::{
+        control::ready,
+        state::{AcceptedText, ProfileSource},
+    },
 };
 use std::{io, path::Path, sync::Arc};
 use tokio::time::{timeout_at, Instant};
@@ -24,7 +27,7 @@ pub struct Capture {
     peer: PrimaryPeer,
     network: u64,
     text: Arc<AcceptedText>,
-    profile: String,
+    profile: Arc<ProfileSource>,
     args: Vec<String>,
     port: u16,
     secret: String,
@@ -35,7 +38,11 @@ impl Capture {
     #[must_use]
     pub fn read(core: &CoreData) -> Option<Self> {
         let applied = core.applied()?;
+        let profile = applied.text.profile.as_ref()?;
         if core.kernel() != Kernel::default().kind()
+            || profile.name.is_empty()
+            || profile.original.is_empty()
+            || core.last_config_path() != Some(profile.name.as_str())
             || core.runtime_reload_unconfirmed()
             || core.run_ref() != Some(applied.run)
             || core.last_secret().is_empty()
@@ -47,10 +54,7 @@ impl Capture {
             peer: core.process()?.primary_peer(applied.run),
             network: super::network::revision(),
             text: Arc::clone(&applied.text),
-            profile: core
-                .last_config_path()
-                .filter(|p| !p.is_empty())?
-                .to_owned(),
+            profile: Arc::clone(profile),
             args: core.last_custom_args()?.to_vec(),
             port: core.last_port().filter(|p| *p != 0)?,
             secret: core.last_secret().to_owned(),
@@ -211,7 +215,7 @@ impl Verified {
                 .is_some_and(|p| saved.peer.process.ptr_eq(&Arc::downgrade(&p.0)))
             && core.last_port() == Some(saved.port)
             && core.last_secret() == saved.secret
-            && core.last_config_path() == Some(saved.profile.as_str())
+            && core.last_config_path() == Some(saved.profile.name.as_str())
             && core.last_proxy_endpoint() == Some(saved.proxy)
             && core.last_custom_args() == Some(saved.args.as_slice())
             && saved.matches(&self.launch)
@@ -237,15 +241,9 @@ impl Observation<'_> {
             .is_some_and(|fresh| fresh.facts == self.facts && fresh.choices == self.choices)
     }
 
-    /// Caller supplies the independently captured profile and conditional
-    /// host settings. Never read the mutable run file as the accepted base.
-    pub fn seal(
-        &self,
-        original: &[u8],
-        context: &[u8],
-        key: &[u8; 32],
-        id: [u8; 16],
-    ) -> io::Result<SealedSnapshot> {
+    /// Only the profile that produced the accepted generation can be sealed.
+    /// Independently compare it with the current disk source before handoff.
+    pub fn seal(&self, context: &[u8], key: &[u8; 32], id: [u8; 16]) -> io::Result<SealedSnapshot> {
         let launch = &self.verified.launch;
         let saved = &self.verified.capture;
         if context.is_empty() || !saved.matches(launch) {
@@ -254,9 +252,9 @@ impl Observation<'_> {
         let bound =
             serde_json::to_vec(&(context, self.facts, &self.choices)).map_err(|_error| stale())?;
         BundledSource {
-            profile: &saved.profile,
+            profile: &saved.profile.name,
             context: &bound,
-            original,
+            original: saved.profile.original.as_bytes(),
             base: saved.text.base(),
             effective: saved.text.effective(),
             delivered: saved.text.delivered().as_bytes(),
@@ -337,6 +335,21 @@ mod tests {
         core.set_last_port(Some(port));
         core.set_last_proxy_endpoint(Some(proxy));
         core.set_confirmed_runtime_config(Some(config.clone()));
+        assert!(Capture::read(&core).is_none());
+        let mut text = AcceptedText::new(config.clone());
+        text.profile = Some(Arc::new(ProfileSource {
+            name: "sample".to_owned(),
+            original: "# preserved\r\nmode: rule\r\n".to_owned(),
+        }));
+        core.record_applied(
+            Some(text),
+            None,
+            zephyr_kernel::RenderReport::default(),
+            crate::kernel::state::EffectiveDns::default(),
+        );
+        core.set_last_config_path(Some("changed".to_owned()));
+        assert!(Capture::read(&core).is_none());
+        core.set_last_config_path(Some("sample".to_owned()));
         let verified = Capture::read(&core)
             .ok_or_else(stale)?
             .verify(home, &exe, &|| true)?;
@@ -365,7 +378,7 @@ mod tests {
         assert!(observation.reconfirm(until).await);
         assert!(verified.observe(Mode::Direct, until).await.is_none());
         fs::write(&launch.paths().rendered, "mode: direct")?;
-        let seal = || observation.seal(config.as_bytes(), b"intent", &[2; 32], [3; 16]);
+        let seal = || observation.seal(b"intent", &[2; 32], [3; 16]);
         let _sealed = seal()?;
         core.set_last_custom_args(Some(vec!["-m".to_owned()]));
         assert!(!verified.current(&core));

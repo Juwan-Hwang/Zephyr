@@ -7,6 +7,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::kernel::prepared::native::startup;
+use crate::kernel::state::ProfileSource;
 pub use crate::kernel::supervisor::ensure_executable;
 use crate::kernel::supervisor::{ManagedChild, ProcessOwner, Supervisor};
 
@@ -1351,7 +1352,7 @@ fn select_runtime_config(
     preferred_path: &Path,
     secret: &str,
     prefs: Option<&GlobalPreferences>,
-) -> Result<(Option<String>, String, u16, Option<ProxyEndpoint>), String> {
+) -> Result<(Option<ProfileSource>, String, u16, Option<ProxyEndpoint>), String> {
     if preferred_path.exists() {
         let preferred_content = super::crypto::read_profile_file(preferred_path)
             .map_err(|e| format!("Failed to read config: {e}"))?;
@@ -1359,7 +1360,10 @@ fn select_runtime_config(
             prepare_runtime_config(&preferred_content, secret, prefs)
         {
             return Ok((
-                Some(preferred_name.to_owned()),
+                Some(ProfileSource {
+                    name: preferred_name.to_owned(),
+                    original: preferred_content,
+                }),
                 final_config,
                 config_port,
                 proxy_port,
@@ -1412,7 +1416,15 @@ fn select_runtime_config(
                 CONFIG_PARSE_FAILED,
                 "Requested config {preferred_name} is not valid, falling back to {file_name}"
             );
-            return Ok((Some(file_name), final_config, config_port, proxy_port));
+            return Ok((
+                Some(ProfileSource {
+                    name: file_name,
+                    original: content,
+                }),
+                final_config,
+                config_port,
+                proxy_port,
+            ));
         }
     }
 
@@ -3311,7 +3323,7 @@ async fn start_core_locked(
     // The start guard now keeps diagnostics blocked through publication.
     drop(replacement_diagnostics);
 
-    let (active_config_name, final_config, config_port, proxy_port) = select_runtime_config(
+    let (profile, final_config, config_port, proxy_port) = select_runtime_config(
         &paths,
         &resolved_config_name,
         &resolved_config_path,
@@ -3319,6 +3331,10 @@ async fn start_core_locked(
         global_prefs.as_ref(),
     )?;
     let mut speed_test_listener = crate::speed_test::route_from_config(&final_config);
+    let active_config_name = profile.as_ref().map(|source| source.name.clone());
+    if let Some(text) = &mut speed_test_listener.confirmed_config {
+        text.profile = profile.map(std::sync::Arc::new);
+    }
     let (startup_config, startup_report) =
         crate::kernel::preflight::Preflight::startup(&final_config)?;
 
@@ -6089,7 +6105,9 @@ mod tests {
         // 1. Preferred profile is valid
         let (name, yaml, port, proxy) =
             select_runtime_config(&paths, "pref.yaml", &preferred_path, "sec123", None).unwrap();
-        assert_eq!(name, Some("pref.yaml".to_owned()));
+        let source = name.unwrap();
+        assert_eq!(source.name, "pref.yaml");
+        assert_eq!(source.original, valid_yaml);
         assert_eq!(port, 9090);
         assert_eq!(proxy, Some(ProxyEndpoint::http(7890)));
         assert!(yaml.contains("secret: sec123"));
@@ -6102,7 +6120,9 @@ mod tests {
 
         let (fb_name, fb_yaml, fb_port, fb_proxy) =
             select_runtime_config(&paths, "invalid.yaml", &invalid_path, "sec456", None).unwrap();
-        assert_eq!(fb_name, Some("fallback.yaml".to_owned()));
+        let fallback = fb_name.unwrap();
+        assert_eq!(fallback.name, "fallback.yaml");
+        assert_eq!(fallback.original, "port: 7895\nmode: rule");
         assert_eq!(fb_port, 9090);
         assert_eq!(fb_proxy, Some(ProxyEndpoint::http(7895)));
         assert!(fb_yaml.contains("secret: sec456"));
@@ -6114,7 +6134,7 @@ mod tests {
 
         let (no_name, min_yaml, min_port, min_proxy) =
             select_runtime_config(&empty_paths, "bad.yaml", &bad_path, "sec789", None).unwrap();
-        assert_eq!(no_name, None);
+        assert!(no_name.is_none());
         assert_eq!(min_port, 9090);
         assert_eq!(min_proxy, Some(ProxyEndpoint::http(DEFAULT_MIXED_PORT)));
         assert!(min_yaml.contains("secret: sec789"));

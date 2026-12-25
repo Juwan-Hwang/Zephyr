@@ -2353,7 +2353,7 @@ async fn apply_runtime_dns_inner(
                         .to_owned(),
                 );
             }
-            let source = core.confirmed_runtime_config().ok_or(
+            let source = core.applied().ok_or(
                 "DNS update requires a confirmed core configuration; reload or restart first",
             )?;
             // A recreated page confirms its saved-off preference through this
@@ -2368,7 +2368,7 @@ async fn apply_runtime_dns_inner(
                 port,
                 core.last_secret().to_owned(),
                 core.started_at(),
-                source.to_owned(),
+                std::sync::Arc::clone(&source.text),
             )
         };
         let client = reqwest::blocking::Client::builder()
@@ -2424,7 +2424,7 @@ async fn apply_runtime_dns_inner(
             .ok()
             .is_some_and(|paths| core_has_geosite(&paths.core_dir));
         let mut candidate = dns_candidate_with_context(
-            &source,
+            source.base(),
             &live,
             requested_enabled,
             requested_dns.as_ref(),
@@ -2446,7 +2446,7 @@ async fn apply_runtime_dns_inner(
         }
         // DNS is an overlay. Preserve its pre-overlay base for disable/reapply;
         // a save-only disk candidate must never become this reload's source.
-        let mut route = crate::speed_test::route_with_base(&candidate, Some(source));
+        let mut route = crate::speed_test::route_with_base(&candidate, None);
         route.dns.overlay = requested_enabled;
         if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
             return Ok(());
@@ -2467,10 +2467,8 @@ async fn apply_runtime_dns_inner(
         )
         .map_err(current_error)?
         .reload_sync(&client);
-        route.set_projection(checked.into_projection());
-        if let Some(text) = &mut route.confirmed_config {
-            text.dns_input = Some(payload);
-        }
+        let projection = checked.into_projection();
+        route.confirmed_config = Some(source.with_dns(payload, projection));
         match sent {
             Ok(reload_response) if reload_response.status().is_success() => {
                 if !same_core() {

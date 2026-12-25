@@ -1,5 +1,5 @@
 //! Identity of the running process and its most recently accepted configuration.
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use zephyr_kernel::RenderReport;
 
 /// Shared by all instances in this app process. No controller credentials are
@@ -33,22 +33,42 @@ impl RunRef {
     }
 }
 
-/// Keep only distinct stages. Ordinary identity delivery stores a single
-/// string. A DNS update can also rewrite selector order when disabling the
-/// overlay. Its actual input cannot be inferred from the enable flag.
+/// Decrypted source before injection, always paired with the profile that
+/// supplied it. Contains secrets. Never log or expose it to the webview.
+pub struct ProfileSource {
+    pub name: String,
+    pub original: String,
+}
+
+/// Keep one base buffer for identity delivery in addition to the original
+/// profile. A DNS edit can rewrite selector order even on overlay removal.
+/// Its actual input cannot be inferred from the enable flag.
 #[derive(Clone)]
 pub struct AcceptedText {
-    base: String,
+    base: Arc<String>,
+    pub(crate) profile: Option<Arc<ProfileSource>>,
     pub(crate) dns_input: Option<String>,
     pub(crate) projection: Option<String>,
 }
 
 impl AcceptedText {
-    pub(crate) const fn new(base: String) -> Self {
+    pub(crate) fn new(base: String) -> Self {
         Self {
-            base,
+            base: Arc::new(base),
+            profile: None,
             dns_input: None,
             projection: None,
+        }
+    }
+
+    /// Carry the same accepted base and its provenance through DNS edits.
+    /// Neither the previous overlay nor its projection belongs to this edit.
+    pub(crate) fn with_dns(&self, input: String, projection: Option<String>) -> Self {
+        Self {
+            base: Arc::clone(&self.base),
+            profile: self.profile.clone(),
+            dns_input: Some(input),
+            projection,
         }
     }
 
@@ -101,6 +121,31 @@ mod tests {
         assert_eq!(accepted.base(), original);
         assert!(std::ptr::eq(accepted.base(), accepted.effective()));
         assert!(std::ptr::eq(accepted.effective(), accepted.delivered()));
+        Ok(())
+    }
+
+    #[test]
+    fn dns_keeps_source_and_base_but_replaces_the_previous_delivery() -> Result<(), &'static str> {
+        use super::{AcceptedText, Arc, ProfileSource};
+        let mut text = AcceptedText::new("mode: rule".to_owned());
+        let profile = Arc::new(ProfileSource {
+            name: "selected.yaml".to_owned(),
+            original: "# source\r\nmode: rule\r\n".to_owned(),
+        });
+        text.profile = Some(Arc::clone(&profile));
+        let first = text.with_dns("overlay".to_owned(), Some("projected".to_owned()));
+        let next = first.with_dns("restored".to_owned(), None);
+        assert_eq!(first.delivered(), "projected");
+        assert_eq!(next.delivered(), "restored");
+        assert!(std::ptr::eq(next.base(), text.base()));
+        assert!(Arc::ptr_eq(
+            next.profile.as_ref().ok_or("missing profile")?,
+            &profile
+        ));
+        assert!(AcceptedText::new(String::new())
+            .with_dns(String::new(), None)
+            .profile
+            .is_none());
         Ok(())
     }
 
