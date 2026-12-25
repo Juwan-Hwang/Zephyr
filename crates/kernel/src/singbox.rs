@@ -4,8 +4,10 @@
 mod document;
 mod native;
 mod outbound;
+mod slots;
 pub use native::{NativeConfig, NativeEffects, NativeIssue};
 pub use outbound::{NativeOutbound, NativeTrust, OutboundIssue};
+pub use slots::translate_with_native;
 
 use crate::{BuildFeatures, Feature, ProbeSpec};
 use crate::{BuildIdentity, KernelKind, KernelVersion, Platform};
