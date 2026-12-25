@@ -1,6 +1,8 @@
 //! One writer per installation. Only bounded, typed metadata goes into the
 //! journal. Hold this lease through reconciliation, never while preparing a
 //! candidate. All methods are blocking and belong on the blocking pool.
+mod bundled;
+pub use bundled::BundledLaunch;
 pub(crate) mod codec;
 #[cfg(feature = "singbox")]
 mod managed;

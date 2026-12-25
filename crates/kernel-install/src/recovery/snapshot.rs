@@ -38,7 +38,7 @@ struct BuildPin {
     _lease: crate::lease::Lease,
 }
 
-fn open_root(path: &Path) -> io::Result<fs::File> {
+pub(super) fn open_root(path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
         use rustix::fs::{open, Mode, OFlags};
@@ -61,9 +61,9 @@ fn open_root(path: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(unix)]
-use crate::private::identity as directory_id;
+pub(super) use crate::private::identity as directory_id;
 #[cfg(windows)]
-use crate::windows::directory_identity as directory_id;
+pub(super) use crate::windows::directory_identity as directory_id;
 
 impl SealedSnapshot {
     pub fn seal(key: &[u8; 32], id: [u8; 16], mut bytes: Vec<u8>) -> io::Result<Self> {
