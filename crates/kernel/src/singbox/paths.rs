@@ -367,28 +367,49 @@ fn check_automatic_groups(source: &Yaml, targets: &Index<'_>) -> Result<(), Path
                 .get("name")
                 .and_then(Yaml::as_str)
                 .ok_or(PathIssue::Graph)?;
-            pending.push((i, name));
+            pending.push((i, name, false));
         }
     }
-    let mut visited = BTreeSet::new();
-    while let Some((origin, name)) = pending.pop() {
-        if !visited.insert(name) {
+    // validate_edges proved this is a DAG. Memoize homogeneous subtrees
+    // so overlapping groups do not repeatedly walk the same members.
+    let mut direct = BTreeMap::new();
+    while let Some((origin, name, leaving)) = pending.pop() {
+        if direct.contains_key(name) {
             continue;
         }
         let (_, node) = targets.get(name).ok_or(PathIssue::Graph)?;
-        match node.get("type").and_then(Json::as_str) {
-            Some("direct") => return Err(PathIssue::Group(origin, ImpactCode::ImplicitDirect)),
+        let is_direct = match node.get("type").and_then(Json::as_str) {
+            Some("direct") if name == "DIRECT" => true,
+            Some("direct") | None => return Err(PathIssue::Group(origin, ImpactCode::PathUnknown)),
             Some("selector" | "urltest") => {
-                for member in node
+                let members = node
                     .get("outbounds")
                     .and_then(Json::as_array)
-                    .ok_or(PathIssue::Graph)?
-                {
-                    pending.push((origin, member.as_str().ok_or(PathIssue::Graph)?));
+                    .ok_or(PathIssue::Graph)?;
+                if !leaving {
+                    pending.push((origin, name, true));
+                    for member in members {
+                        pending.push((origin, member.as_str().ok_or(PathIssue::Graph)?, false));
+                    }
+                    continue;
                 }
+                let mut exits = members.iter().map(|m| {
+                    m.as_str()
+                        .and_then(|tag| direct.get(tag))
+                        .copied()
+                        .ok_or(PathIssue::Graph)
+                });
+                let first = exits.next().ok_or(PathIssue::Graph)??;
+                for exit in exits {
+                    if exit? != first {
+                        return Err(PathIssue::Group(origin, ImpactCode::ImplicitDirect));
+                    }
+                }
+                first
             }
-            _ => {}
-        }
+            Some(_) => false,
+        };
+        direct.insert(name, is_direct);
     }
     Ok(())
 }
@@ -439,9 +460,6 @@ fn global(
     let (_, node) = targets
         .get("GLOBAL")
         .ok_or(PathIssue::Global(ImpactCode::GroupLosesExit))?;
-    if node.get("type").and_then(Json::as_str) != Some("selector") {
-        return Err(PathIssue::Global(ImpactCode::PathUnknown));
-    }
     if (!explicit || speed)
         && targets.get("REJECT").map(|(_, v)| *v)
             != Some(&serde_json::json!({"type":"block","tag":"REJECT"}))
@@ -450,6 +468,9 @@ fn global(
     }
     if explicit {
         return Ok(());
+    }
+    if node.get("type").and_then(Json::as_str) != Some("selector") {
+        return Err(PathIssue::Global(ImpactCode::PathUnknown));
     }
     let members = node
         .get("outbounds")
@@ -1297,6 +1318,64 @@ mod tests {
             assert_eq!(
                 bound(&config(busy))?.audit_listeners(),
                 Err(ImpactCode::ProtectionLost)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_direct_is_safe_when_every_possible_exit_is_identical() -> Result<(), PathIssue> {
+        for kind in ["fallback", "load-balance"] {
+            let source = SOURCE
+                .replace("type: select", &format!("type: {kind}"))
+                .replace("A, DIRECT", "DIRECT");
+            let nested = source.replace(
+                "[DIRECT]}",
+                "[D, DIRECT]}, {name: D, type: select, proxies: [DIRECT]}",
+            );
+            for text in [&source, &nested] {
+                let config = bound(text)?
+                    .finish(&[])
+                    .map_err(|_issue| PathIssue::Graph)?;
+                assert!(config
+                    .report()
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.kind == crate::render::DiagKind::Approximated));
+            }
+            let mixed = nested.replace("proxies: [DIRECT]", "proxies: [A]");
+            assert_eq!(
+                bound(&mixed)?.audit_paths(&[]).err(),
+                Some(PathIssue::Group(0, ImpactCode::ImplicitDirect))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_global_can_be_automatic_but_not_manually_restored() -> Result<(), PathIssue> {
+        let source = SOURCE
+            .replace(
+                "type: select, name: G, proxies: [A, DIRECT]",
+                "type: url-test, name: GLOBAL, proxies: [A]",
+            )
+            .replace("MATCH,G", "MATCH,GLOBAL");
+        let choice = |origin| Selection {
+            group: "GLOBAL",
+            member: "A",
+            origin,
+        };
+        bound(&source)?
+            .finish(&[])
+            .map_err(|_issue| PathIssue::Graph)?;
+        let observed = bound(&source)?
+            .finish(&[choice(SelectionOrigin::Automatic)])
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert!(observed.paths().restore.is_empty());
+        for origin in [SelectionOrigin::Remembered, SelectionOrigin::Manual] {
+            assert_eq!(
+                bound(&source)?.audit_paths(&[choice(origin)]).err(),
+                Some(PathIssue::Selection(0, ImpactCode::SelectionLost))
             );
         }
         Ok(())
