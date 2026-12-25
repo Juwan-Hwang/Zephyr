@@ -495,16 +495,16 @@ fn resolver_tag(node: &Json) -> Option<&str> {
 // Incoming DNS questions and internal hostname lookups have independent
 // defaults in Mihomo. A global dns.strategy would also alter the other path.
 fn inbound_guards(source: &Yaml, dns: &Yaml) -> Result<Vec<Json>, ImpactCode> {
-    if !v4_only(source)
+    let aaaa = !v4_only(source)
         && dns
             .get("ipv6")
-            .map_or(Ok(false), |v| v.as_bool().ok_or(LOST))?
-    {
-        return Ok(Vec::new());
-    }
-    let mut guards = Vec::new();
+            .map_or(Ok(false), |v| v.as_bool().ok_or(LOST))?;
+    let hosts = dns
+        .get("use-hosts")
+        .map_or(Ok(true), |v| v.as_bool().ok_or(LOST))?;
+    let mut origins = Vec::new();
     if listener(source)?.is_some() {
-        guards.push(json!({"inbound":["dns-in"],"query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"}));
+        origins.push(json!({"inbound":["dns-in"]}));
     }
     if source
         .get("tun")
@@ -512,11 +512,30 @@ fn inbound_guards(source: &Yaml, dns: &Yaml) -> Result<Vec<Json>, ImpactCode> {
         .and_then(Yaml::as_bool)
         == Some(true)
     {
-        guards.push(json!({"inbound":["tun-in"],"port":[53],"query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"}));
+        origins.push(json!({"inbound":["tun-in"],"port":[53]}));
     }
-    guards.push(
-        json!({"protocol":["dns"],"query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"}),
-    );
+    origins.push(json!({"protocol":["dns"]}));
+    let mut guards = Vec::new();
+    // Only inbound questions use dns.use-hosts. These guards precede both
+    // synthesis and split policies. The built-in host has no AAAA record.
+    for mut origin in origins {
+        if !aaaa || hosts {
+            let mut empty = json!({"query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"});
+            let fields = empty.as_object_mut().ok_or(LOST)?;
+            fields.extend(origin.as_object().ok_or(LOST)?.clone());
+            if aaaa {
+                fields.insert("domain".to_owned(), json!(LOCAL));
+            }
+            guards.push(empty);
+        }
+        if hosts {
+            let fields = origin.as_object_mut().ok_or(LOST)?;
+            fields.insert("domain".to_owned(), json!(LOCAL));
+            fields.insert("query_type".to_owned(), json!(["A"]));
+            fields.insert("server".to_owned(), json!("local-hosts"));
+            guards.push(origin);
+        }
+    }
     Ok(guards)
 }
 

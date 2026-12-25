@@ -1295,7 +1295,7 @@ mod tests {
     #[test]
     fn dns_server_detour_bootstrap_policy_and_fake_ip_are_not_interchangeable(
     ) -> Result<(), PathIssue> {
-        let source = format!("{SOURCE}dns:\n  enable: true\n  ipv6: true\n  default-nameserver: ['[::1]:1053']\n  nameserver: ['https://resolver.test:8443/q#G']\n  proxy-server-nameserver: ['tcp://127.0.0.1:15353']\n  nameserver-policy: {{'+.local': 'tcp://127.0.0.1:15353'}}\n  enhanced-mode: fake-ip\n  fake-ip-filter: ['*.lan', '+.internal']\n");
+        let source = format!("{SOURCE}dns:\n  enable: true\n  use-hosts: false\n  ipv6: true\n  default-nameserver: ['[::1]:1053']\n  nameserver: ['https://resolver.test:8443/q#G']\n  proxy-server-nameserver: ['tcp://127.0.0.1:15353']\n  nameserver-policy: {{'+.local': 'tcp://127.0.0.1:15353'}}\n  enhanced-mode: fake-ip\n  fake-ip-filter: ['*.lan', '+.internal']\n");
         assert_eq!(bound(&source)?.audit_dns(), Err(ImpactCode::ProtectionLost));
         let proxy_only = source.replace("MATCH,G", "MATCH,B");
         assert_eq!(bound(SOURCE)?.audit_dns(), Ok(()));
@@ -1329,7 +1329,7 @@ mod tests {
     #[test]
     fn fake_addresses_precede_real_policies_and_exceptions_keep_their_resolver(
     ) -> Result<(), PathIssue> {
-        let text = SOURCE.replace("MATCH,G", "MATCH,DIRECT").replace("b.invalid","127.0.0.1") + "dns:\n  enable: true\n  ipv6: true\n  enhanced-mode: fake-ip\n  nameserver: ['127.0.0.1:1153']\n  nameserver-policy: {'foo.invalid': '127.0.0.1:1353'}\n";
+        let text = SOURCE.replace("MATCH,G", "MATCH,DIRECT").replace("b.invalid","127.0.0.1") + "dns:\n  enable: true\n  use-hosts: false\n  ipv6: true\n  enhanced-mode: fake-ip\n  nameserver: ['127.0.0.1:1153']\n  nameserver-policy: {'foo.invalid': '127.0.0.1:1353'}\n";
         for (mode, invert) in [("blacklist", true), ("whitelist", false)] {
             let mut candidate = bound(&format!(
                 "{text}  fake-ip-filter: ['foo.invalid']\n  fake-ip-filter-mode: {mode}\n"
@@ -1381,7 +1381,7 @@ mod tests {
             "  fake-ip-range6: '2001:db8::1/64'",
             "  fake-ip-range6: 'fd00::1/64'",
         ] {
-            let text = format!("{base}ipv6: true\ndns:\n  enable: true\n  ipv6: true\n  enhanced-mode: fake-ip\n  nameserver: ['127.0.0.1:1153']\n  fake-ip-filter: ['real.invalid']\n{pool}\n");
+            let text = format!("{base}ipv6: true\ndns:\n  enable: true\n  use-hosts: false\n  ipv6: true\n  enhanced-mode: fake-ip\n  nameserver: ['127.0.0.1:1153']\n  fake-ip-filter: ['real.invalid']\n{pool}\n");
             let mut candidate = bound(&text)?;
             assert_eq!(candidate.audit_dns(), Ok(()));
             let output = &mut candidate.managed.0.output;
@@ -1426,6 +1426,38 @@ mod tests {
             assert_eq!(candidate.audit_dns(), Err(ImpactCode::ProtectionLost));
             for alias in ["LOCALHOST", "localhost.", "LocalHost."] {
                 assert!(bound(&text.replace("localhost", alias)).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_dns_answers_precede_synthesis_and_are_audited_by_origin() -> Result<(), PathIssue> {
+        for (hosts, local) in [
+            ("", true),
+            ("use-hosts: true, ", true),
+            ("use-hosts: false, ", false),
+        ] {
+            let source = format!("{SOURCE}dns: {{{hosts}enable: true, ipv6: true, listen: '127.0.0.1:1053', nameserver: ['127.0.0.1:1153'], enhanced-mode: fake-ip}}");
+            let mut candidate = bound(&source)?;
+            assert_eq!(candidate.audit_dns(), Ok(()));
+            let rules = candidate
+                .managed
+                .0
+                .output
+                .pointer_mut("/dns/rules")
+                .and_then(Json::as_array_mut)
+                .ok_or(PathIssue::Graph)?;
+            let fake = rules
+                .iter()
+                .position(|v| v.get("server") == Some(&json!("dns-fakeip")));
+            assert_eq!(fake, Some(if local { 4 } else { 0 }));
+            if local {
+                let a = rules.get(1).ok_or(PathIssue::Graph)?;
+                assert_eq!(a.get("inbound"), Some(&json!(["dns-in"])));
+                assert_eq!(a.get("server"), Some(&json!("local-hosts")));
+                rules.reverse();
+                assert_eq!(candidate.audit_dns(), Err(ImpactCode::ProtectionLost));
             }
         }
         Ok(())
@@ -1478,7 +1510,9 @@ mod tests {
                         .and_then(Json::as_object_mut)
                         .ok_or(PathIssue::Graph)?;
                     if !v4 && flag == "ipv6: true, " {
-                        assert!(!dns.contains_key("rules"));
+                        let local = dns.get("rules").ok_or(PathIssue::Graph)?;
+                        assert_eq!(local.pointer("/0/domain/0"), Some(&json!("localhost")));
+                        assert_eq!(local.pointer("/1/server"), Some(&json!("local-hosts")));
                         dns.insert("strategy".to_owned(), json!("ipv4_only"));
                     } else {
                         let guards = dns.remove("rules").ok_or(PathIssue::Graph)?;
