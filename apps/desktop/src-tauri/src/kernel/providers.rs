@@ -1,0 +1,480 @@
+//! Scoped, read-only preparation. The source and the rendered config never
+//! grant access to a local path, private URL or temporary global mode.
+mod pool;
+use crate::core_manager::core::fetch_util::{fetch_dependency, DependencyError, DependencyRoute};
+use futures_util::{stream, StreamExt as _};
+pub use pool::Failure;
+use pool::{Loaded, Pool, PARALLEL};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{sync::OwnedSemaphorePermit, time::Instant};
+use zephyr_core::config::FakeIpRanges;
+use zephyr_kernel::managed::{self, ProviderKey, ProviderPlan, ProviderSource, RuleKey};
+use zephyr_kernel_install::{read_provider_file, CheckedConfig, ProbedBuild};
+
+const PROVIDER_BYTES: usize = 32 * 1024 * 1024;
+const RULE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Never pass this object over IPC. Grants are independent of subscription data.
+pub struct Policy {
+    profile: String,
+    home: PathBuf,
+    files: BTreeSet<String>,
+    private: BTreeSet<String>,
+    ranges: FakeIpRanges,
+    scope: [u8; 32],
+}
+
+impl Policy {
+    /// Bind the effective network policy and independently granted resources
+    /// with explicit field boundaries. Never use a tag or URL as a filename.
+    #[must_use]
+    pub fn new(
+        profile: String,
+        home: PathBuf,
+        files: BTreeSet<String>,
+        private: BTreeSet<String>,
+        runtime_config: Option<&str>,
+    ) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"zephyr/dependency-scope/v1");
+        let ranges =
+            runtime_config.map_or_else(FakeIpRanges::default, FakeIpRanges::from_config_yaml);
+        hash.update(Sha256::digest(
+            runtime_config.unwrap_or_default().as_bytes(),
+        ));
+        let path = home.as_os_str().as_encoded_bytes();
+        hash.update((path.len() as u64).to_be_bytes());
+        hash.update(path);
+        for grants in [&files, &private] {
+            hash.update((grants.len() as u64).to_be_bytes());
+            for item in grants {
+                hash.update((item.len() as u64).to_be_bytes());
+                hash.update(item.as_bytes());
+            }
+        }
+        Self {
+            profile,
+            home,
+            files,
+            private,
+            ranges,
+            scope: hash.finalize().into(),
+        }
+    }
+
+    fn validate(&self, key: &Key) -> Result<(), Failure> {
+        let (profile, scope, detour) = match key {
+            Key::Provider(k) => (&k.profile_id, k.scope, &k.detour),
+            Key::Rule(k) => (&k.profile_id, k.scope, &k.detour),
+        };
+        if profile != &self.profile
+            || scope != self.scope
+            || !matches!(detour.as_deref(), None | Some("DIRECT"))
+            || key.file().is_some_and(|file| !self.files.contains(file))
+        {
+            return Err(Failure::Policy);
+        }
+        Ok(())
+    }
+
+    async fn fetch(&self, key: &Key, permit: OwnedSemaphorePermit) -> Result<Vec<u8>, Failure> {
+        let url = match key {
+            Key::Provider(k) => match &k.source {
+                ProviderSource::File(path) => {
+                    let home = self.home.clone();
+                    let relative = path.clone();
+                    let owner = Arc::new(());
+                    let active = Arc::downgrade(&owner);
+                    let result = tokio::task::spawn_blocking(move || {
+                        let bytes =
+                            read_provider_file(&home, &relative, PROVIDER_BYTES as u64, &|| {
+                                active.strong_count() != 0
+                            });
+                        drop(permit);
+                        bytes.map_err(|_e| Failure::File)
+                    })
+                    .await
+                    .map_err(|_e| Failure::File)?;
+                    drop(owner);
+                    return result;
+                }
+                ProviderSource::Http(url) => url,
+            },
+            Key::Rule(k) => &k.url,
+        };
+        let approved_private_url = self.private.get(url).map(String::as_str);
+        let result = fetch_dependency(
+            None,
+            url,
+            DependencyRoute::Direct {
+                approved_private_url,
+            },
+            Instant::now() + Duration::from_secs(30),
+            &self.ranges,
+        )
+        .await;
+        drop(permit);
+        result.map_err(|error| match error {
+            DependencyError::Policy => Failure::Policy,
+            DependencyError::Response => Failure::Invalid,
+            DependencyError::Transport | DependencyError::Deadline => Failure::Offline,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Provider(ProviderKey),
+    Rule(RuleKey),
+}
+
+impl Key {
+    fn file(&self) -> Option<&str> {
+        match self {
+            Self::Provider(ProviderKey {
+                source: ProviderSource::File(path),
+                ..
+            }) => Some(path),
+            Self::Provider(_) | Self::Rule(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Store(Pool<Key>);
+
+struct Batch<K>(BTreeMap<K, Loaded>);
+
+impl<K: Ord + Clone> Batch<K> {
+    fn contents(&self) -> BTreeMap<K, Arc<[u8]>> {
+        self.0
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(&v.sample.bytes)))
+            .collect()
+    }
+
+    fn checked(&self, store: &Store, wrap: fn(K) -> Key, expired: &mut Vec<Instant>) {
+        for (k, item) in &self.0 {
+            let key = wrap(k.clone());
+            if item.stale {
+                expired.push(item.sample.fetched);
+            } else if key.file().is_none() {
+                store.0.remember(&key, &item.sample);
+            }
+        }
+    }
+}
+
+impl Store {
+    async fn batch<K: Ord + Clone + Send + Sync>(
+        &self,
+        policy: &Arc<Policy>,
+        requests: &BTreeMap<K, Duration>,
+        wrap: fn(K) -> Key,
+        limit: usize,
+    ) -> Result<Batch<K>, Failure> {
+        for k in requests.keys() {
+            policy.validate(&wrap(k.clone()))?;
+        }
+        let mut pending = stream::iter(requests)
+            .map(|(k, interval)| async move {
+                let key = wrap(k.clone());
+                let duration = key.file().is_none().then_some(*interval);
+                let scope = Arc::clone(policy);
+                let source = key.clone();
+                let item = self
+                    .0
+                    .load(&key, duration, move |slot| async move {
+                        scope.fetch(&source, slot).await
+                    })
+                    .await?;
+                Ok::<_, Failure>((k.clone(), item))
+            })
+            .buffer_unordered(PARALLEL);
+        let mut items = BTreeMap::new();
+        let mut remaining = limit;
+        while let Some(result) = pending.next().await {
+            let (k, item) = result?;
+            remaining = remaining
+                .checked_sub(item.sample.bytes.len())
+                .ok_or(Failure::Limit)?;
+            items.insert(k, item);
+        }
+        Ok(Batch(items))
+    }
+}
+
+/// The desktop takes one immutable source snapshot before leaving the locks.
+pub struct Input {
+    pub source: Arc<str>,
+    pub controller_port: u16,
+    pub secret: String,
+    /// Independent approval is specific to the exact snapshot.
+    pub approved_native_revision: Option<[u8; 32]>,
+    pub speed: Option<Speed>,
+    pub selections: Vec<(String, String, managed::SelectionOrigin)>,
+}
+
+pub struct Speed {
+    pub owner: String,
+    pub username: String,
+    pub password: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Issue {
+    Fetch(Failure),
+    Source(managed::TranslationIssue),
+    Prepare(managed::PrepareIssue),
+    Rule(managed::RuleIssue),
+    Audit(managed::AuditIssue),
+    Check,
+    Worker,
+}
+
+impl From<Failure> for Issue {
+    fn from(value: Failure) -> Self {
+        Self::Fetch(value)
+    }
+}
+
+pub struct Candidate {
+    audited: managed::AuditedConfig,
+    checked: CheckedConfig,
+    expired: Vec<Instant>,
+    // Retain the exact provider payloads even if newer entries replace them.
+    providers: Batch<ProviderKey>,
+}
+
+impl Candidate {
+    #[must_use]
+    pub const fn audited(&self) -> &managed::AuditedConfig {
+        &self.audited
+    }
+
+    #[must_use]
+    pub fn stale_ages(&self) -> Vec<Duration> {
+        self.expired.iter().map(Instant::elapsed).collect()
+    }
+
+    #[must_use]
+    pub fn provider_count(&self) -> usize {
+        self.providers.0.len()
+    }
+
+    /// A stale candidate is gated by consent on the specific opaque plan.
+    pub const fn checked(&self, accepted_stale: bool) -> Result<&CheckedConfig, Failure> {
+        if !accepted_stale && !self.expired.is_empty() {
+            return Err(Failure::Offline);
+        }
+        Ok(&self.checked)
+    }
+}
+
+type Active = Arc<dyn Fn() -> bool + Send + Sync>;
+
+async fn work<T: Send + 'static>(
+    active: &Active,
+    task: impl FnOnce() -> Result<T, Issue> + Send + 'static,
+) -> Result<T, Issue> {
+    let live = Arc::clone(active);
+    tokio::task::spawn_blocking(move || {
+        if !live() {
+            return Err(Failure::Cancelled.into());
+        }
+        task()
+    })
+    .await
+    .map_err(|_e| Issue::Worker)?
+}
+
+impl Store {
+    /// One concurrency limit covers both batches. Cancellation drops only this
+    /// operation's subscriptions and interrupts a running kernel check.
+    pub async fn check(
+        &self,
+        policy: Arc<Policy>,
+        input: Arc<Input>,
+        build: ProbedBuild,
+        active: Active,
+    ) -> Result<Candidate, Issue> {
+        let prepare = self.prepare(&policy, &input, build, &active);
+        let cancelled = async {
+            while active() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancelled => Err(Failure::Cancelled.into()),
+            result = prepare => result,
+        }
+    }
+
+    async fn prepare(
+        &self,
+        policy: &Arc<Policy>,
+        input: &Arc<Input>,
+        build: ProbedBuild,
+        active: &Active,
+    ) -> Result<Candidate, Issue> {
+        let source = Arc::clone(&input.source);
+        let profile = policy.profile.clone();
+        let scope = policy.scope;
+        let plan = work(active, move || {
+            ProviderPlan::collect(&source, &profile, scope).map_err(Issue::Source)
+        })
+        .await?;
+        let providers = self
+            .batch(policy, plan.requests(), Key::Provider, PROVIDER_BYTES)
+            .await?;
+        let contents = providers.contents();
+        let snapshot = Arc::clone(input);
+        let features = build.evidence.features().clone();
+        let profile_id = policy.profile.clone();
+        let pending = work(active, move || {
+            let host = managed::Host {
+                controller_port: snapshot.controller_port,
+                secret: &snapshot.secret,
+                profile_id: &profile_id,
+            };
+            let speed = snapshot.speed.as_ref().map(|proof| managed::SpeedTest {
+                owner: &proof.owner,
+                username: &proof.username,
+                password: &proof.password,
+                port: proof.port,
+            });
+            let trust = if snapshot.approved_native_revision.is_some_and(|revision| {
+                revision == <[u8; 32]>::from(Sha256::digest(snapshot.source.as_bytes()))
+            }) {
+                managed::NativeTrust::ApprovedSnapshot
+            } else {
+                managed::NativeTrust::Unconfirmed
+            };
+            let inputs = plan.bind(contents).map_err(Issue::Source)?;
+            managed::prepare(
+                &snapshot.source,
+                &features,
+                inputs,
+                trust,
+                &host,
+                speed.as_ref(),
+                scope,
+            )
+            .map_err(Issue::Prepare)
+        })
+        .await?;
+        let rules = self
+            .batch(policy, pending.requests(), Key::Rule, RULE_BYTES)
+            .await?;
+        let attachments = rules.contents();
+        let choices = Arc::clone(input);
+        let live = Arc::clone(active);
+        let (audited, checked) = work(active, move || {
+            let selections: Vec<_> = choices
+                .selections
+                .iter()
+                .map(|(group, member, origin)| managed::Selection {
+                    group,
+                    member,
+                    origin: *origin,
+                })
+                .collect();
+            let audited = pending
+                .bind(attachments)
+                .map_err(Issue::Rule)?
+                .finish(&selections)
+                .map_err(Issue::Audit)?;
+            let checked = build
+                .check_managed(&audited, &*live)
+                .map_err(|_e| Issue::Check)?;
+            Ok((audited, checked))
+        })
+        .await?;
+        if !active() {
+            return Err(Failure::Cancelled.into());
+        }
+        let mut expired = Vec::new();
+        providers.checked(self, Key::Provider, &mut expired);
+        rules.checked(self, Key::Rule, &mut expired);
+        Ok(Candidate {
+            audited,
+            checked,
+            expired,
+            providers,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use zephyr_kernel::managed::ProviderFormat;
+
+    #[tokio::test]
+    async fn exact_file_authority_budget_and_edits() -> Result<(), Failure> {
+        let home = tempfile::tempdir().map_err(|_e| Failure::File)?;
+        let file = home.path().join("source");
+        fs::write(&file, b"abc").map_err(|_e| Failure::File)?;
+        let policy = Arc::new(Policy::new(
+            "profile".to_owned(),
+            home.path().to_owned(),
+            BTreeSet::from(["source".to_owned()]),
+            BTreeSet::new(),
+            None,
+        ));
+        let key = ProviderKey {
+            profile_id: policy.profile.clone(),
+            scope: policy.scope,
+            source: ProviderSource::File("source".to_owned()),
+            format: ProviderFormat::Proxies,
+            detour: None,
+        };
+        let requests = BTreeMap::from([(key.clone(), Duration::from_secs(20))]);
+        let store = Store::default();
+        let read = |limit| store.batch(&policy, &requests, Key::Provider, limit);
+        let first = read(3).await?;
+        assert!(matches!(read(2).await, Err(Failure::Limit)));
+        first.checked(&store, Key::Provider, &mut Vec::new());
+        fs::write(&file, b"def").map_err(|_e| Failure::File)?;
+        assert_eq!(read(3).await?.contents()[&key].as_ref(), b"def");
+        assert_eq!(first.contents()[&key].as_ref(), b"abc");
+        for change in ["scope", "profile", "file", "detour"] {
+            let mut other = key.clone();
+            match change {
+                "scope" => other.scope = [9; 32],
+                "profile" => other.profile_id.push('2'),
+                "file" => other.source = ProviderSource::File("other".to_owned()),
+                _ => other.detour = Some("GLOBAL".to_owned()),
+            }
+            assert_eq!(policy.validate(&Key::Provider(other)), Err(Failure::Policy));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn authority_fields_have_distinct_boundaries() {
+        let policy = |files: &[&str], urls: &[&str], config| {
+            Policy::new(
+                "profile".to_owned(),
+                PathBuf::from("home"),
+                files.iter().map(|s| (*s).to_owned()).collect(),
+                urls.iter().map(|s| (*s).to_owned()).collect(),
+                config,
+            )
+            .scope
+        };
+        let expected = policy(&["ab", "c"], &[], None);
+        assert_ne!(expected, policy(&["a", "bc"], &[], None));
+        assert_ne!(expected, policy(&["ab"], &["c"], None));
+        assert_ne!(expected, policy(&["ab", "c"], &[], Some("dns: {}")));
+    }
+}

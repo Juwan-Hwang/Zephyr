@@ -10,6 +10,7 @@ pub(crate) mod install;
 pub(crate) mod launch;
 pub(crate) mod preflight;
 pub(crate) mod prepared;
+pub mod providers;
 pub(crate) mod reload;
 pub mod state;
 pub mod supervisor;
