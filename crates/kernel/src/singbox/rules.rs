@@ -1,5 +1,6 @@
 //! Collect actual route and DNS references after conversion, then replace the
 //! referenced remote definitions with immutable, scope-bound local files.
+mod inline;
 mod origins;
 use self::origins::Origin;
 use super::post::Managed;
@@ -20,6 +21,7 @@ pub enum RuleIssue {
     Ambiguous,
     Missing,
     InvalidContent,
+    ProtectionLost,
     Limit,
 }
 
@@ -66,6 +68,7 @@ impl RuleKey {
 pub struct PendingRules {
     managed: Managed,
     targets: BTreeMap<String, RuleKey>,
+    inline_ip: BTreeMap<String, bool>,
     requests: BTreeMap<RuleKey, Duration>,
 }
 
@@ -197,6 +200,7 @@ impl Managed {
         }
         let mut requests = BTreeMap::<RuleKey, Duration>::new();
         let mut targets = BTreeMap::new();
+        let mut inline_ip = BTreeMap::new();
         let mut kept = Vec::new();
         let mut seen = BTreeSet::new();
         if let Some(list) = self.0.output.pointer("/route/rule_set") {
@@ -214,12 +218,12 @@ impl Managed {
                 }
                 let origin = origins.remove(tag).ok_or(RuleIssue::InvalidDefinition)?;
                 match set.get("type").and_then(Value::as_str) {
-                    Some("inline")
-                        if matches!(origin, Origin::Provider(_))
-                            && set
-                                .get("rules")
-                                .and_then(Value::as_array)
-                                .is_some_and(|rules| !rules.is_empty()) => {}
+                    Some("inline") => {
+                        let Origin::Provider(node) = origin else {
+                            return Err(RuleIssue::InvalidDefinition);
+                        };
+                        inline_ip.insert(tag.to_owned(), inline::verify(node, set)?);
+                    }
                     Some("remote") => {
                         let (mut key, mut interval) = request(set, self.profile_id(), scope)?;
                         origin.verify(&mut key, &mut interval)?;
@@ -250,6 +254,7 @@ impl Managed {
         Ok(PendingRules {
             managed: self,
             targets,
+            inline_ip,
             requests,
         })
     }
@@ -296,7 +301,7 @@ impl PendingRules {
         let mut files = BTreeMap::new();
         let mut manifest = BTreeMap::new();
         let mut requirements = BTreeMap::new();
-        let mut destination_ip = BTreeMap::new();
+        let mut destination_ip = self.inline_ip;
         let mut remaining = MAX_BYTES;
         for (key, bytes) in contents {
             remaining = remaining.checked_sub(bytes.len()).ok_or(RuleIssue::Limit)?;
@@ -345,8 +350,6 @@ impl PendingRules {
                         destination_ip.insert(tag.to_owned(), *required);
                     }
                     *set = json!({"type":"local","tag":tag,"format":format,"path":path});
-                } else if let Some(required) = needs_destination_ip(set) {
-                    destination_ip.insert(tag.to_owned(), required);
                 }
             }
         }
@@ -455,6 +458,58 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    fn classical(payload: &str) -> String {
+        SOURCE.replace("type: http, behavior: domain, format: sing-box-json, url: 'https://lists.invalid/rules?secret=1'", &format!("type: inline, behavior: classical, payload: [{payload}]"))
+    }
+
+    #[test]
+    fn classical_entries_and_inner_no_resolve_survive_binding() -> Result<(), RuleIssue> {
+        for suffix in ["", ",no-resolve"] {
+            for (target, fallback) in [("REJECT", "DIRECT"), ("DIRECT", "REJECT")] {
+                let text = classical("'IP-CIDR,127.0.0.0/8,no-resolve'")
+                    .replace("server,REJECT", &format!("server,{target}{suffix}"))
+                    .replace("MATCH,DIRECT", &format!("MATCH,{fallback}"));
+                let bound = managed_source(&text)?
+                    .collect_rules([1; 32])?
+                    .bind(BTreeMap::new())?;
+                assert!(bound.audit_routes().is_ok());
+                assert_eq!(
+                    bound.managed.0.output.pointer("/route/rules/4/rule_set/0"),
+                    Some(&json!("server"))
+                );
+            }
+        }
+        for entry in ["IN-PORT,17890", "DSCP,0", "IP-SUFFIX,127.0.0.1/32"] {
+            let text = classical(&format!("'DOMAIN,unrelated.invalid','{entry}'"));
+            assert_eq!(
+                managed_source(&text)?.collect_rules([1; 32]).err(),
+                Some(RuleIssue::ProtectionLost)
+            );
+            let unused = text.replace("'RULE-SET,server,REJECT', ", "");
+            assert!(managed_source(&unused)?
+                .collect_rules([1; 32])?
+                .bind(BTreeMap::new())?
+                .finish(&[])
+                .is_ok());
+        }
+        let mixed = classical("'IP-CIDR,127.0.0.0/8,no-resolve','IP-CIDR,192.0.2.0/24'");
+        assert_eq!(
+            managed_source(&mixed)?.collect_rules([1; 32]).err(),
+            Some(RuleIssue::ProtectionLost)
+        );
+        let mut changed = managed_source(&classical("'DOMAIN,x.invalid','DOMAIN,y.invalid'"))?;
+        *changed
+            .0
+            .output
+            .pointer_mut("/route/rule_set/0/rules/1/domain/0")
+            .ok_or(RuleIssue::Missing)? = json!("x.invalid");
+        assert_eq!(
+            changed.collect_rules([1; 32]).err(),
+            Some(RuleIssue::ProtectionLost)
+        );
         Ok(())
     }
 
