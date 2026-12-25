@@ -21,6 +21,7 @@ pub enum HostIssue {
     Selection(usize),
     Cache,
     Logging,
+    Protection,
     Process,
     InvalidOutput,
 }
@@ -74,6 +75,14 @@ impl Translation {
             .get_mut("route")
             .and_then(Json::as_object_mut)
             .ok_or(HostIssue::InvalidOutput)?;
+        let guards = super::guards::prefix(&self.source).map_err(|_issue| HostIssue::Protection)?;
+        if !guards.is_empty() {
+            let rules = route
+                .get_mut("rules")
+                .and_then(Json::as_array_mut)
+                .ok_or(HostIssue::Protection)?;
+            rules.splice(0..0, guards);
+        }
         route.remove("find_process");
         match setting(&self.source, "find-process-mode", "off") {
             Some("always") => {

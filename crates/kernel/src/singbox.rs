@@ -5,6 +5,8 @@ mod document;
 #[cfg(feature = "singbox")]
 mod fallback;
 #[cfg(feature = "singbox")]
+mod guards;
+#[cfg(feature = "singbox")]
 pub mod listeners;
 mod native;
 mod outbound;

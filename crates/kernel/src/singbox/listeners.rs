@@ -111,14 +111,21 @@ impl BoundRules {
             .and_then(Json::as_array)
             .and_then(|rules| rules.get(..end))
             .ok_or(LOST)?;
-        let mut expected = vec![json!({"action":"sniff"})];
+        let mut expected = super::guards::prefix(source)?;
+        expected.push(json!({"action":"sniff"}));
         let empty = Vec::new();
-        let mut inbounds = output
+        let all = output
             .get("inbounds")
-            .map_or(Ok(&empty), |v| v.as_array().ok_or(LOST))?
-            .iter();
+            .map_or(Ok(&empty), |v| v.as_array().ok_or(LOST))?;
+        let tun = super::guards::verify_tun(source, output, all)?;
+        let mut inbounds = all
+            .iter()
+            .filter(|node| node.get("type").and_then(Json::as_str) != Some("tun"));
         let mut result = Vec::new();
         let mut tags = BTreeSet::new();
+        if tun {
+            tags.insert("tun-in".to_owned());
+        }
         let mut addresses = BTreeSet::new();
         let controller = output
             .pointer("/experimental/clash_api/external_controller")
@@ -178,13 +185,6 @@ impl BoundRules {
                 check(protocol, tag, listen, port(value)?, &auth)?;
             }
         }
-        if source
-            .get("tun")
-            .and_then(|t| t.get("enable"))
-            .is_some_and(|v| v.as_bool() != Some(false))
-        {
-            return Err(LOST);
-        }
         if let Some(items) = source.get("listeners") {
             for item in items.as_sequence().ok_or(LOST)? {
                 let kind = match item.get("type").and_then(Yaml::as_str) {
@@ -198,7 +198,7 @@ impl BoundRules {
                         k.as_str(),
                         Some("name" | "type" | "listen" | "port" | "users" | "proxy" | "udp")
                     )
-                }) || item.get("udp").is_some_and(|v| v.as_bool() != Some(true))
+                }) || item.get("udp").is_some_and(|v| v.as_bool().is_none())
                 {
                     return Err(LOST);
                 }

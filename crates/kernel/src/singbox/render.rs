@@ -257,6 +257,18 @@ fn check_features(output: &Json, build: &BuildFeatures) -> Result<(), Translatio
     if output.pointer("/experimental/clash_api").is_some() {
         require(Feature::ClashApi)?;
     }
+    if let Some(inbounds) = output.get("inbounds") {
+        for inbound in inbounds.as_array().ok_or(TranslationIssue::InvalidOutput)? {
+            if inbound.get("type").and_then(Json::as_str) == Some("tun")
+                && matches!(
+                    inbound.get("stack").and_then(Json::as_str),
+                    Some("mixed" | "gvisor")
+                )
+            {
+                require(Feature::Gvisor)?;
+            }
+        }
+    }
     if let Some(servers) = output.pointer("/dns/servers") {
         for server in servers.as_array().ok_or(TranslationIssue::InvalidOutput)? {
             if matches!(

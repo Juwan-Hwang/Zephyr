@@ -375,6 +375,47 @@ mod tests {
     }
 
     #[test]
+    fn tun_and_tcp_only_listener_protection_precede_sniff_and_dispatch() -> Result<(), PathIssue> {
+        let source = format!("{SOURCE}interface-name: eth0\nrouting-mark: 77\ntun: {{enable: true, dns-hijack: ['any:53','tcp://any:53'], strict-route: true, stack: system, mtu: 1400, route-exclude-address: ['192.0.2.0/24']}}\nlisteners: [{{type: mixed, listen: '127.0.0.1', name: probe, port: 7891, udp: false, proxy: G}}]\n");
+        let candidate = bound(&source)?;
+        candidate
+            .audit_listeners()
+            .map_err(|_issue| PathIssue::Graph)?;
+        candidate
+            .audit_routes()
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert_eq!(
+            candidate.managed.0.output.pointer("/route/rules/0"),
+            Some(&json!({"inbound":["tun-in"],"port":[53],"action":"hijack-dns"}))
+        );
+        assert_eq!(
+            candidate.managed.0.output.pointer("/route/rules/1"),
+            Some(&json!({"inbound":["probe"],"network":["udp"],"action":"reject","method":"drop"}))
+        );
+        for (path, value) in [
+            ("/inbounds/1/strict_route", json!(false)),
+            ("/inbounds/1/route_exclude_address", json!(["0.0.0.0/0"])),
+            ("/route/auto_detect_interface", json!(false)),
+            ("/route/default_interface", json!("lo")),
+            ("/route/default_mark", json!(0)),
+            ("/route/rules/0/port", json!([80])),
+            ("/route/rules/1/network", json!(["tcp"])),
+        ] {
+            let mut changed = bound(&source)?;
+            *changed
+                .managed
+                .0
+                .output
+                .pointer_mut(path)
+                .ok_or(PathIssue::Graph)? = value;
+            assert_eq!(changed.audit_listeners(), Err(ImpactCode::ProtectionLost));
+        }
+        assert!(bound(&source.replace("'tcp://any:53'", "'tcp://any:54'")).is_err());
+        assert!(bound(&source.replace("stack: system", "stack: mixed")).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn lost_proxy_cannot_turn_into_a_group_with_implicit_direct() -> Result<(), PathIssue> {
         let lost = SOURCE.replace(
             "type: socks5, server: a.invalid",
