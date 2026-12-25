@@ -106,6 +106,24 @@ fn normalize(node: &mut Value) -> Result<(), TranslationIssue> {
     Ok(())
 }
 
+fn normalize_proxy(node: &mut Value) -> Result<(), TranslationIssue> {
+    normalize(node)?;
+    if node
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("vmess"))
+    {
+        let fields = node.as_mapping_mut().ok_or(INVALID)?;
+        if let Some(value) = fields.remove("alterid") {
+            if fields.contains_key("alter-id") {
+                return Err(INVALID);
+            }
+            fields.insert(Value::from("alterId"), value);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn normalize_fields(source: &mut Value) -> Result<(), TranslationIssue> {
     for section in ["proxy-providers", "rule-providers"] {
         if let Some(map) = source.get_mut(section) {
@@ -383,7 +401,7 @@ pub(super) fn expand(
         return Err(INVALID);
     }
     for node in &mut proxies {
-        normalize(node)?;
+        normalize_proxy(node)?;
     }
     let mut sorted = proxies
         .iter()
@@ -422,7 +440,7 @@ pub(super) fn expand(
         batches.insert(id, proxies.len()..proxies.len() + batch.len());
         let mut names = Vec::with_capacity(batch.len());
         for (member, mut node) in batch.into_iter().enumerate() {
-            normalize(&mut node)?;
+            normalize_proxy(&mut node)?;
             if node
                 .get("type")
                 .and_then(Value::as_str)

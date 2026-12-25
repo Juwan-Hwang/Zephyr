@@ -251,6 +251,29 @@ pub(super) fn bind_datagram_network(source: &Yaml, output: &mut Json) {
     }
 }
 
+// Check the replayed variant independently of submorph. A missing target
+// value means zero. Reject malformed values and competing source aliases.
+fn vmess_alter_id(node: &Yaml, actual: &Json) -> bool {
+    let mut source = None;
+    for (key, value) in node.as_mapping().into_iter().flatten() {
+        let Some(name) = key.as_str() else {
+            return false;
+        };
+        if name.eq_ignore_ascii_case("alterId") || name.eq_ignore_ascii_case("alter-id") {
+            if source.is_some() {
+                return false;
+            }
+            let Some(n) = value.as_u64().or_else(|| value.as_str()?.parse().ok()) else {
+                return false;
+            };
+            source = Some(n);
+        }
+    }
+    let expected = source.unwrap_or(0);
+    u16::try_from(expected).is_ok()
+        && actual.get("alter_id").map_or(Some(0), Json::as_u64) == Some(expected)
+}
+
 fn proxy(
     source: &Yaml,
     node: &Yaml,
@@ -280,6 +303,9 @@ fn proxy(
         return Err(PathIssue::Proxy(i, ImpactCode::PathUnknown));
     }
     if kind.eq_ignore_ascii_case("http") && real != "http" {
+        return Err(PathIssue::Proxy(i, ImpactCode::ProtectionLost));
+    }
+    if kind.eq_ignore_ascii_case("vmess") && !vmess_alter_id(node, actual) {
         return Err(PathIssue::Proxy(i, ImpactCode::ProtectionLost));
     }
     if let Some(protocol) = opt_in_datagrams(kind) {
@@ -734,25 +760,24 @@ mod tests {
     const SOURCE: &str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies:\n  - {name: A, type: socks5, server: a.invalid, port: 1234, udp: true, dialer-proxy: B}\n  - {name: B, type: socks5, server: b.invalid, port: 4321, udp: true}\nproxy-groups: [{type: select, name: G, proxies: [A, DIRECT]}]\nrules: ['MATCH,G']\n";
 
     fn bound(text: &str) -> Result<BoundRules, PathIssue> {
+        with_providers(text, Providers::default())
+    }
+
+    fn with_providers(text: &str, providers: Providers) -> Result<BoundRules, PathIssue> {
         let mut build_info = build("1.14.10").map_err(|_error| PathIssue::Graph)?;
         build_info.advertised = Some(vec![crate::Feature::ClashApi, crate::Feature::Utls]);
-        translate(
-            text,
-            &build_info,
-            Providers::default(),
-            NativeTrust::Unconfirmed,
-        )
-        .map_err(|_error| PathIssue::Graph)?
-        .apply_host(&Host {
-            profile_id: "a",
-            controller_port: 19090,
-            secret: "abcdefghijklmnopqrstuvwxyz012345",
-        })
-        .map_err(|_error| PathIssue::Graph)?
-        .collect_rules([1; 32])
-        .map_err(|_error| PathIssue::Graph)?
-        .bind(BTreeMap::new())
-        .map_err(|_error| PathIssue::Graph)
+        translate(text, &build_info, providers, NativeTrust::Unconfirmed)
+            .map_err(|_error| PathIssue::Graph)?
+            .apply_host(&Host {
+                profile_id: "a",
+                controller_port: 19090,
+                secret: "abcdefghijklmnopqrstuvwxyz012345",
+            })
+            .map_err(|_error| PathIssue::Graph)?
+            .collect_rules([1; 32])
+            .map_err(|_error| PathIssue::Graph)?
+            .bind(BTreeMap::new())
+            .map_err(|_error| PathIssue::Graph)
     }
 
     #[test]
@@ -941,6 +966,36 @@ mod tests {
                     rules.audit_paths(&[]).err(),
                     Some(PathIssue::Proxy(0, ImpactCode::ProtectionLost))
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vmess_alter_id_survives_top_level_inline_and_file_sources() -> Result<(), PathIssue> {
+        let head = SOURCE.split_once("proxies:").ok_or(PathIssue::Graph)?.0;
+        for (field, expected) in [
+            ("alterId: 8", Some(8)),
+            ("alterId: 0", Some(0)),
+            ("alterId: 8, alter-id: 0", None),
+            ("alterId: 8, ALTERID: 0", None),
+            ("alterId: 8, x-variants: {sing-box: {alterId: 4}}", Some(4)),
+        ] {
+            let node = format!("{{name: A, type: vmess, uuid: 00000000-0000-4000-8000-000000000001, cipher: auto, server: 127.0.0.1, port: 1234, udp: true, {field}}}");
+            let group = "proxy-groups: [{name: G, type: select, use: [P]}]";
+            for (text, files) in [
+                (format!("proxies: [{node}]\nproxy-groups: [{{name: G, type: select, proxies: [A]}}]"), vec![]),
+                (format!("proxy-providers: {{P: {{type: inline, payload: [{node}]}}}}\n{group}"), vec![]),
+                (format!("proxy-providers: {{P: {{type: file, path: ./list.yaml}}}}\n{group}"), vec![("P".to_owned(), format!("proxies: [{node}]").into_bytes())]),
+            ] {
+                let result = with_providers(&format!("{head}{text}\nrules: ['MATCH,G']\n"), Providers { proxies: files, ..Providers::default() });
+                let Some(value) = expected else { assert!(result.is_err()); continue };
+                let mut candidate = result?;
+                candidate.audit_paths(&[])?;
+                let outbound = candidate.managed.0.output.get_mut("outbounds").and_then(Json::as_array_mut).and_then(|nodes| nodes.iter_mut().find(|node| node.get("tag") == Some(&json!("A")))).and_then(Json::as_object_mut).ok_or(PathIssue::Graph)?;
+                assert_eq!(outbound.get("alter_id").map_or(Some(0), Json::as_u64), Some(value));
+                outbound.insert("alter_id".to_owned(), json!(value + 1));
+                assert_eq!(candidate.audit_paths(&[]).err(), Some(PathIssue::Proxy(0, ImpactCode::ProtectionLost)));
             }
         }
         Ok(())
