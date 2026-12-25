@@ -319,4 +319,33 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn terminal_route_must_preserve_explicit_direct_and_reject_actions() -> Result<(), PathIssue> {
+        for target in ["DIRECT", "G", "REJECT", "REJECT-DROP"] {
+            let mut rules = bound(&SOURCE.replace("MATCH,G", &format!("MATCH,{target}")))?;
+            assert_eq!(rules.audit_fallback(), Ok(()));
+            if target.starts_with("REJECT") {
+                let last = rules
+                    .managed
+                    .0
+                    .output
+                    .pointer_mut("/route/rules")
+                    .and_then(Json::as_array_mut)
+                    .and_then(|items| items.last_mut())
+                    .ok_or(PathIssue::Graph)?;
+                *last = json!({"action":"reject","network":"tcp"});
+                assert_eq!(rules.audit_fallback(), Err(ImpactCode::RejectionWeakened));
+            } else if target == "G" {
+                *rules
+                    .managed
+                    .0
+                    .output
+                    .pointer_mut("/route/final")
+                    .ok_or(PathIssue::Graph)? = json!("DIRECT");
+                assert_eq!(rules.audit_fallback(), Err(ImpactCode::ImplicitDirect));
+            }
+        }
+        Ok(())
+    }
 }

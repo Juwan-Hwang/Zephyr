@@ -2,6 +2,8 @@
 //! not observations of a running controller or validation of a user's profile.
 
 mod document;
+#[cfg(feature = "singbox")]
+mod fallback;
 mod native;
 mod outbound;
 #[cfg(feature = "singbox")]
