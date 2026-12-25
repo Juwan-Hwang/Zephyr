@@ -72,9 +72,35 @@ impl Transition {
             .all(|s| s.run.session != run.session || s.run.instance < run.instance)
     }
 
+    /// A stop can land between spawn and publication. The in-memory slot
+    /// then lags behind the journal, including any attempted restore.
+    pub fn next_launch_instance(&self, proposed: Run) -> Result<u64, Error> {
+        let recovery = match self.stage {
+            Stage::Restoring(run) | Stage::Restored(run) => Some(run),
+            Stage::Applying
+            | Stage::Observing
+            | Stage::Stable
+            | Stage::RecoveryFailed
+            | Stage::StartFailed => None,
+        };
+        [
+            Some(self.change.target.run),
+            self.displaced.map(|s| s.run),
+            self.fallback.map(|s| s.run),
+            recovery,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|r| r.session == proposed.session)
+        .try_fold(proposed.instance, |next, retired| {
+            Ok(next.max(retired.instance.checked_add(1).ok_or(Error::Invalid)?))
+        })
+    }
+
     fn conflicts(&self, target: Snapshot) -> bool {
         self.uses_run(target.run)
-            || self.current().is_some_and(|s| s.run == target.run)
+            || matches!(self.stage, Stage::Restoring(run) | Stage::Restored(run)
+                if run == target.run)
             || self.change.target.id == target.id
             || self.displaced.is_some_and(|s| s.id == target.id)
             || self.fallback.is_some_and(|s| s.id == target.id)
@@ -184,7 +210,11 @@ impl<'de> Deserialize<'de> for Journal {
 fn valid_reservation(active: Option<Transition>, pending: Reservation) -> bool {
     let target = pending.change.target;
     if pending.after_stop {
-        return pending.base.is_none() && active.is_none_or(|t| !t.conflicts(target));
+        return pending.base.is_none()
+            && active.is_none_or(|t| {
+                !t.conflicts(target)
+                    && t.next_launch_instance(target.run) == Ok(target.run.instance)
+            });
     }
     if pending
         .base
@@ -470,7 +500,11 @@ impl Journal {
         run: Run,
         verified: Option<Snapshot>,
     ) -> Result<Self, Error> {
-        let old = self.active.and_then(|t| t.fallback).ok_or(Error::Stale)?;
+        let active = self.active.ok_or(Error::Stale)?;
+        let old = active.fallback.ok_or(Error::Stale)?;
+        if !active.fresh_process(run) {
+            return Err(Error::Stale);
+        }
         let stage = if verified == Some(Snapshot { run, ..old }) {
             Stage::Restored(run)
         } else {

@@ -336,3 +336,46 @@ fn stopped_reservation_never_reactivates_before_admission() -> Test {
     assert_eq!(live.snapshot_ids().len(), 1);
     Ok(())
 }
+
+#[test]
+fn stopped_restore_reserves_its_process_even_before_publication() -> Test {
+    let a = change(1).target;
+    let b = change(2);
+    let run = change(3).target.run;
+    let restoring = Journal::default()
+        .prepare(b, Some(a))?
+        .apply(b, Some(a))?
+        .restore(b, run, false)?;
+    let restored = restoring.finish_restore(b, run, Some(Snapshot { run, ..a }))?;
+    for stopped in [restoring.stop()?, restored.stop()?] {
+        let next = change(4);
+        let prior = stopped.active().ok_or(Error::Invalid)?;
+        assert_eq!(prior.next_launch_instance(a.run)?, 4);
+        assert_eq!(prior.next_launch_instance(change(7).target.run)?, 7);
+        assert_eq!(
+            prior.next_launch_instance(Run {
+                session: [2; 16],
+                ..a.run
+            })?,
+            1
+        );
+        let mut exhausted = *prior;
+        exhausted.stage = Stage::Restoring(Run {
+            instance: u64::MAX,
+            ..run
+        });
+        assert_eq!(exhausted.next_launch_instance(a.run), Err(Error::Invalid));
+        for retired in [a.run, b.target.run, run] {
+            for apply in [retired.apply, retired.apply + 1] {
+                let mut alias = next;
+                alias.target.run = Run { apply, ..retired };
+                assert_eq!(stopped.prepare_after_stop(alias), Err(Error::Stale));
+                let mut forged = stopped.prepare_after_stop(next)?;
+                forged.prepared.as_mut().ok_or(Error::Invalid)?.change = alias;
+                assert!(serde_json::from_slice::<Journal>(&serde_json::to_vec(&forged)?).is_err());
+            }
+        }
+        restart(&stopped.prepare_after_stop(next)?, Resume::Stopped)?;
+    }
+    Ok(())
+}

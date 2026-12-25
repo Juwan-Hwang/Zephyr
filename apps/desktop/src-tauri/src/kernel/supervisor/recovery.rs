@@ -114,7 +114,7 @@ impl NativeCandidate {
     /// Performs large immutable writes before entering the short file section.
     /// Supply the base image only for a previously unjournaled process.
     pub fn reserve(
-        self,
+        mut self,
         store: &mut Store,
         current: &Journal,
         base: Option<Snapshot>,
@@ -122,6 +122,15 @@ impl NativeCandidate {
     ) -> io::Result<NativeReservation> {
         let expected =
             if current.resume() == Resume::Stopped && base.is_none() && previous.is_none() {
+                // The snapshot is sealed by ID. Bind the actual launch
+                // generation only once the previous writer is excluded.
+                if let Some(retired) = current.active() {
+                    let run = &mut self.change.target.run;
+                    run.instance = retired
+                        .next_launch_instance(*run)
+                        .map_err(io::Error::other)?;
+                    self.owner.run.instance = run.instance;
+                }
                 store.reserve_after_stop(current, self.change, &self.material)?
             } else {
                 let mut fresh = Vec::from_iter(previous);
