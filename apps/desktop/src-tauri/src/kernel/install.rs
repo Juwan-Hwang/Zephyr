@@ -105,6 +105,38 @@ struct Request {
 pub(crate) struct Installations(Arc<Mutex<State>>);
 
 impl Installations {
+    /// A failure enumerating unknown updates does not invalidate an independent
+    /// pin or a receipt. Only failure to access shared state affects the list.
+    async fn inspect_extension(
+        &self,
+        kind: KernelKind,
+        directory: PathBuf,
+    ) -> Result<Option<&'static str>, &'static str> {
+        let inventory_issue = self.recover(kind, &directory).await.err();
+        let updates: Vec<_> = self
+            .0
+            .lock()
+            .map_err(|_poison| "KERNEL_STORE_BUSY")?
+            .updates
+            .get(&kind)
+            .into_iter()
+            .flatten()
+            .map(|(tag, entry)| (tag.clone(), entry.receipt.clone()))
+            .collect();
+        for (tag, receipt) in updates {
+            let folder = directory.clone();
+            self.inspect((kind, Some(tag)), move || {
+                receipt.lookup(&folder).map(|build| build.is_some())
+            })
+            .await?;
+        }
+        self.inspect((kind, None), move || {
+            VerifiedBuild::lookup(&directory, kind).map(|build| build.is_some())
+        })
+        .await?;
+        Ok(inventory_issue)
+    }
+
     /// All readers share a cell until the next installation or retirement.
     /// Never hold the store mutex over the disk read or while waiting for it.
     async fn inspect(
@@ -287,7 +319,8 @@ pub(crate) struct Listing {
     latest: Option<ReleaseHint>,
     requested_update: Option<String>,
     installed_updates: Vec<String>,
-    unverified_updates: Vec<recovery::UnverifiedUpdate>,
+    unverified_updates: Option<Vec<recovery::UnverifiedUpdate>>,
+    inventory_issue: Option<&'static str>,
     pinned_download_bytes: Option<u64>,
     download_bytes: Option<u64>,
     installed: Option<bool>,
@@ -310,33 +343,14 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             .map_err(|_error| "KERNEL_INVALID_MANIFEST")?;
         // First access after restart rechecks the files off the UI thread.
         // Never spawn, download or examine any profile just to populate a list.
-        if plan.is_some() {
-            let directory = root(&app)?;
-            store.recover(kind, &directory).await?;
-            let updates: Vec<_> = store
-                .0
-                .lock()
-                .map_err(|_poison| "KERNEL_STORE_BUSY")?
-                .updates
-                .get(&kind)
-                .into_iter()
-                .flatten()
-                .map(|(tag, entry)| (tag.clone(), entry.receipt.clone()))
-                .collect();
-            for (tag, receipt) in updates {
-                let folder = directory.clone();
-                store
-                    .inspect((kind, Some(tag)), move || {
-                        receipt.lookup(&folder).map(|build| build.is_some())
-                    })
-                    .await?;
+        let inventory_issue = if plan.is_some() {
+            match root(&app) {
+                Ok(directory) => store.inspect_extension(kind, directory).await?,
+                Err(issue) => Some(issue),
             }
-            store
-                .inspect((kind, None), move || {
-                    VerifiedBuild::lookup(&directory, kind).map(|build| build.is_some())
-                })
-                .await?;
-        }
+        } else {
+            None
+        };
         let state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
         let (progress, received_bytes, features) = match state.jobs.progress(kind) {
             None => ("idle", None, None),
@@ -379,7 +393,11 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
                 storage_issues.push(issue);
             }
         }
-        let unverified_updates = state.pending_updates(kind);
+        let unverified_updates = match (plan.is_some(), inventory_issue) {
+            (false, _) => Some(Vec::new()),
+            (true, Some(_)) => None,
+            (true, None) => state.pending_updates(kind),
+        };
         let pinned_download_bytes = plan.map(|asset| asset.size);
         let download_bytes = state.download_total(kind, pinned_download_bytes);
         drop(state);
@@ -392,6 +410,7 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             requested_update,
             installed_updates,
             unverified_updates,
+            inventory_issue,
             pinned_download_bytes,
             download_bytes,
             installed,
