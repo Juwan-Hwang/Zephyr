@@ -209,16 +209,16 @@ impl Store {
     async fn batch<K: Ord + Clone + Send + Sync>(
         &self,
         policy: &Arc<Policy>,
-        requests: &BTreeMap<K, Duration>,
+        requests: &BTreeMap<K, managed::FetchPolicy>,
         wrap: fn(K) -> Key,
         limit: usize,
     ) -> Result<Batch<K>, Failure> {
         let mut jobs = Vec::with_capacity(requests.len());
-        for (k, interval) in requests {
+        for (k, request) in requests {
             let key = wrap(k.clone());
             policy.validate(&key)?;
             jobs.push(async move {
-                let duration = key.file().is_none().then_some(*interval);
+                let duration = key.file().is_none().then_some(request.interval);
                 let scope = Arc::clone(policy);
                 let source = key.clone();
                 let item = self

@@ -4,7 +4,7 @@ mod inline;
 mod origins;
 pub(super) mod snapshot;
 use self::origins::Origin;
-use super::post::Managed;
+use super::{post::Managed, FetchPolicy};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -69,9 +69,8 @@ impl RuleKey {
 pub struct PendingRules {
     managed: Managed,
     targets: BTreeMap<String, RuleKey>,
-    limits: BTreeMap<RuleKey, u64>,
     inline_ip: BTreeMap<String, bool>,
-    requests: BTreeMap<RuleKey, Duration>,
+    requests: BTreeMap<RuleKey, FetchPolicy>,
 }
 
 /// Retain the exact attachments through final policy validation and self-check.
@@ -79,7 +78,7 @@ pub struct BoundRules {
     pub(super) managed: Managed,
     pub(super) destination_ip: BTreeMap<String, bool>,
     pub(super) files: BTreeMap<String, Arc<[u8]>>,
-    pub(super) manifest: BTreeMap<RuleKey, (Duration, String)>,
+    pub(super) manifest: BTreeMap<RuleKey, (FetchPolicy, String)>,
 }
 
 impl BoundRules {
@@ -94,7 +93,7 @@ impl BoundRules {
     }
 
     #[must_use]
-    pub const fn manifest(&self) -> &BTreeMap<RuleKey, (Duration, String)> {
+    pub const fn manifest(&self) -> &BTreeMap<RuleKey, (FetchPolicy, String)> {
         &self.manifest
     }
 }
@@ -210,9 +209,8 @@ impl Managed {
                 }
             }
         }
-        let mut requests = BTreeMap::<RuleKey, Duration>::new();
+        let mut requests = BTreeMap::<RuleKey, FetchPolicy>::new();
         let mut targets = BTreeMap::new();
-        let mut limits = BTreeMap::<RuleKey, u64>::new();
         let mut inline_ip = BTreeMap::new();
         let mut kept = Vec::new();
         let mut seen = BTreeSet::new();
@@ -247,7 +245,7 @@ impl Managed {
                         {
                             return Err(RuleIssue::InvalidDefinition);
                         }
-                        if let Origin::Provider(node) = origin {
+                        let max_bytes = if let Origin::Provider(node) = origin {
                             let limit = super::providers::plan::size_limit(node)
                                 .map_err(|_e| RuleIssue::Limit)?;
                             // A transformed upstream format has different byte boundaries.
@@ -257,16 +255,19 @@ impl Managed {
                             {
                                 return Err(RuleIssue::Limit);
                             }
-                            limits
-                                .entry(key.clone())
-                                .and_modify(|prior| *prior = (*prior).min(limit))
-                                .or_insert(limit);
-                        }
+                            limit
+                        } else {
+                            u64::MAX
+                        };
+                        let policy = FetchPolicy {
+                            interval,
+                            max_bytes,
+                        };
                         targets.insert(tag.to_owned(), key.clone());
                         requests
                             .entry(key)
-                            .and_modify(|current| *current = (*current).min(interval))
-                            .or_insert(interval);
+                            .and_modify(|current| current.combine(policy))
+                            .or_insert(policy);
                     }
                     _ => return Err(RuleIssue::InvalidDefinition),
                 }
@@ -282,7 +283,6 @@ impl Managed {
         Ok(PendingRules {
             managed: self,
             targets,
-            limits,
             inline_ip,
             requests,
         })
@@ -319,7 +319,7 @@ fn needs_destination_ip(document: &Value) -> Option<bool> {
 
 impl PendingRules {
     #[must_use]
-    pub const fn requests(&self) -> &BTreeMap<RuleKey, Duration> {
+    pub const fn requests(&self) -> &BTreeMap<RuleKey, FetchPolicy> {
         &self.requests
     }
 
@@ -333,11 +333,8 @@ impl PendingRules {
         let mut destination_ip = self.inline_ip;
         let mut remaining = MAX_BYTES;
         for (key, bytes) in contents {
-            if self
-                .limits
-                .get(&key)
-                .is_some_and(|limit| bytes.len() as u64 > *limit)
-            {
+            let policy = self.requests.remove(&key).ok_or(RuleIssue::Missing)?;
+            if bytes.len() as u64 > policy.max_bytes {
                 return Err(RuleIssue::Limit);
             }
             remaining = remaining.checked_sub(bytes.len()).ok_or(RuleIssue::Limit)?;
@@ -356,13 +353,12 @@ impl PendingRules {
             if !valid {
                 return Err(RuleIssue::InvalidContent);
             }
-            let interval = self.requests.remove(&key).ok_or(RuleIssue::Missing)?;
             let path = key.filename(&bytes);
             if let Some(required) = ip {
                 requirements.insert(path.clone(), required);
             }
             files.insert(path.clone(), bytes);
-            manifest.insert(key, (interval, path));
+            manifest.insert(key, (policy, path));
         }
         if let Some(sets) = self
             .managed
@@ -762,7 +758,7 @@ mod tests {
         let source = key(&pending)?;
         assert_eq!(source.detour.as_deref(), Some("DIRECT"));
         assert_eq!(
-            pending.requests().get(&source),
+            pending.requests().get(&source).map(|v| &v.interval),
             Some(&Duration::from_secs(720))
         );
         let wrong = explicit.replace("proxy: DIRECT", "proxy: missing");
@@ -939,7 +935,7 @@ mod tests {
         let pending = translated.collect_rules([1; 32])?;
         let source = key(&pending)?;
         assert_eq!(
-            pending.requests().get(&source),
+            pending.requests().get(&source).map(|v| &v.interval),
             Some(&Duration::from_secs(60))
         );
         let bound = pending.bind(BTreeMap::from([(source, Arc::from(b"SRS01".as_slice()))]))?;

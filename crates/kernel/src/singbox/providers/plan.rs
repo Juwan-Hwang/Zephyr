@@ -44,12 +44,27 @@ pub struct ProviderKey {
     pub detour: Option<String>,
 }
 
-pub type ProviderManifest = BTreeMap<ProviderKey, (Duration, [u8; 32])>;
+/// A single batch needs every alias. Use the earliest refresh and the
+/// strictest HTTP budget, including when repeating a cached render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FetchPolicy {
+    pub interval: Duration,
+    pub max_bytes: u64,
+}
+
+impl FetchPolicy {
+    pub(in crate::singbox) fn combine(&mut self, other: Self) {
+        self.interval = self.interval.min(other.interval);
+        self.max_bytes = self.max_bytes.min(other.max_bytes);
+    }
+}
+
+pub type ProviderManifest = BTreeMap<ProviderKey, (FetchPolicy, [u8; 32])>;
 
 pub struct ProviderPlan {
     source: Value,
     revision: [u8; 32],
-    requests: BTreeMap<ProviderKey, Duration>,
+    requests: BTreeMap<ProviderKey, FetchPolicy>,
     names: Vec<(String, ProviderKey, u64)>,
 }
 
@@ -201,7 +216,7 @@ impl ProviderPlan {
                     .filter_map(|node| node.get("name")?.as_str()),
             );
         }
-        let mut requests = BTreeMap::<ProviderKey, Duration>::new();
+        let mut requests = BTreeMap::<ProviderKey, FetchPolicy>::new();
         let mut names = Vec::new();
         for (key, proxies) in [("proxy-providers", true), ("rule-providers", false)] {
             let Some(value) = source.get(key) else {
@@ -242,12 +257,19 @@ impl ProviderPlan {
                     .map_or(Some(86400), Value::as_u64)
                     .filter(|n| *n > 0 && u32::try_from(*n).is_ok())
                     .ok_or(INVALID)?;
-                let interval = Duration::from_secs(seconds);
+                let max_bytes = match &request.source {
+                    ProviderSource::Http(_) => size_limit(node)?,
+                    ProviderSource::File(_) => u64::MAX,
+                };
+                let policy = FetchPolicy {
+                    interval: Duration::from_secs(seconds),
+                    max_bytes,
+                };
                 requests
                     .entry(request.clone())
-                    .and_modify(|prior| *prior = (*prior).min(interval))
-                    .or_insert(interval);
-                names.push((tag.to_owned(), request, size_limit(node)?));
+                    .and_modify(|prior| prior.combine(policy))
+                    .or_insert(policy);
+                names.push((tag.to_owned(), request, max_bytes));
             }
         }
         Ok(Self {
@@ -259,7 +281,7 @@ impl ProviderPlan {
     }
 
     #[must_use]
-    pub const fn requests(&self) -> &BTreeMap<ProviderKey, Duration> {
+    pub const fn requests(&self) -> &BTreeMap<ProviderKey, FetchPolicy> {
         &self.requests
     }
 
@@ -283,11 +305,11 @@ impl ProviderPlan {
             }
             // Count expanded aliases against the budget before allocating.
             remaining = remaining.checked_sub(bytes.len()).ok_or(INVALID)?;
-            let interval = *self.requests.get(&key).ok_or(INVALID)?;
+            let policy = *self.requests.get(&key).ok_or(INVALID)?;
             let format = key.format;
             manifest
                 .entry(key)
-                .or_insert_with(|| (interval, Sha256::digest(bytes).into()));
+                .or_insert_with(|| (policy, Sha256::digest(bytes).into()));
             match format {
                 ProviderFormat::Proxies => providers.proxies.push((name, bytes.to_vec())),
                 ProviderFormat::Yaml(_) | ProviderFormat::Text(_) => providers.rules.push((
@@ -456,10 +478,20 @@ mod tests {
                 let text = SOURCE.replace(field, &format!("{field}, size-limit: {limit}"));
                 let plan = ProviderPlan::collect(&text, "p", [1; 32])?;
                 assert_eq!(plan.requests().len(), 2);
+                let file = field == "type: file";
+                for (key, policy) in plan.requests() {
+                    let expected =
+                        if !file && limit != 0 && matches!(key.source, ProviderSource::Http(_)) {
+                            limit as u64
+                        } else {
+                            u64::MAX
+                        };
+                    assert_eq!(policy.max_bytes, expected);
+                }
                 let data = bodies(&plan);
                 assert_eq!(
                     plan.bind(data).err(),
-                    (!allowed).then_some(TranslationIssue::ProviderSizeLimit)
+                    (!file && !allowed).then_some(TranslationIssue::ProviderSizeLimit)
                 );
             }
         }
@@ -515,7 +547,7 @@ mod tests {
                             NODES
                         }
                         ProviderSource::Http(_) => {
-                            assert_eq!(refresh.as_secs(), 30);
+                            assert_eq!(refresh.interval.as_secs(), 30);
                             RULES
                         }
                     };

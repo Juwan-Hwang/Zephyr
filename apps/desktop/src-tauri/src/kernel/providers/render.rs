@@ -8,7 +8,6 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use zephyr_kernel_install::ProbeEvidence;
 
@@ -53,10 +52,12 @@ pub(super) struct Snapshot {
     pub(super) rules: Batch<RuleKey>,
 }
 
-fn requests<K: Ord + Clone, V>(manifest: &BTreeMap<K, (Duration, V)>) -> BTreeMap<K, Duration> {
+fn requests<K: Ord + Clone, V>(
+    manifest: &BTreeMap<K, (managed::FetchPolicy, V)>,
+) -> BTreeMap<K, managed::FetchPolicy> {
     manifest
         .iter()
-        .map(|(k, (interval, _))| (k.clone(), *interval))
+        .map(|(k, (policy, _))| (k.clone(), *policy))
         .collect()
 }
 

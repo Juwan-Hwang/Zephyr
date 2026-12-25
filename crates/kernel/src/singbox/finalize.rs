@@ -4,7 +4,7 @@ use super::{
     listeners::Listener,
     native::{inspect_resources, Section},
     paths::{PathIssue, Paths, Selection},
-    providers::plan::ProviderManifest,
+    providers::plan::{FetchPolicy, ProviderManifest},
     routes::{RouteIssue, RouteSpan},
     rules::{BoundRules, RuleKey},
     selection::{Graph, VerifiedSelection},
@@ -14,7 +14,7 @@ use crate::{
     BuildFeatures, Impact, ImpactCode, RenderReport, SourceRef,
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditIssue {
@@ -40,7 +40,7 @@ struct Audit {
     profile_id: String,
     files: BTreeMap<String, Arc<[u8]>>,
     providers: ProviderManifest,
-    manifest: BTreeMap<RuleKey, (Duration, String)>,
+    manifest: BTreeMap<RuleKey, (FetchPolicy, String)>,
     report: RenderReport,
     paths: Paths,
     graph: Graph,
@@ -110,7 +110,7 @@ impl AuditedConfig {
     }
 
     #[must_use]
-    pub fn manifest(&self) -> &BTreeMap<RuleKey, (Duration, String)> {
+    pub fn manifest(&self) -> &BTreeMap<RuleKey, (FetchPolicy, String)> {
         &self.audit.manifest
     }
 
