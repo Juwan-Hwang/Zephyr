@@ -17,7 +17,39 @@ const MAX_OUTPUT: u64 = 16 * 1024;
 /// The minimal check does not authorize starting a profile.
 pub struct ProbedBuild {
     pub build: VerifiedBuild,
-    pub features: BuildFeatures,
+    pub evidence: ProbeEvidence,
+}
+
+/// Process-local only. A display label or a serialized capability list cannot
+/// manufacture this receipt. The process fixes the architecture and adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeEvidence {
+    features: BuildFeatures,
+    permissions: Permissions,
+}
+
+impl ProbeEvidence {
+    #[must_use]
+    pub const fn features(&self) -> &BuildFeatures {
+        &self.features
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Permissions {
+    #[cfg(target_os = "linux")]
+    capabilities: crate::linux::FileCapabilities,
+}
+
+fn permissions(dir: &Path, plan: &zephyr_kernel::dist::InstallPlan) -> io::Result<Permissions> {
+    let file = crate::verify_files(dir, plan)?;
+    #[cfg(target_os = "linux")]
+    let capabilities = crate::linux::inspect(&file)?;
+    drop(file);
+    Ok(Permissions {
+        #[cfg(target_os = "linux")]
+        capabilities,
+    })
 }
 
 impl StagedBuild {
@@ -34,7 +66,7 @@ impl StagedBuild {
         admit: impl FnOnce() -> bool,
     ) -> io::Result<ProbedBuild> {
         check_active(active)?;
-        self.verify()?;
+        let permissions = permissions(self.dir.path(), &self.plan)?;
         let features = probe(&self.executable(), self.identity(), &self.home, active)?;
         if !admit() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -50,7 +82,10 @@ impl StagedBuild {
                 plan,
                 identity,
             },
-            features,
+            evidence: ProbeEvidence {
+                features,
+                permissions,
+            },
         })
     }
 }
@@ -61,17 +96,46 @@ impl VerifiedBuild {
     }
 
     pub fn probe_if(self, active: &dyn Fn() -> bool) -> io::Result<ProbedBuild> {
+        self.probe_reusing(active, None)
+    }
+
+    pub fn probe_reusing(
+        self,
+        active: &dyn Fn() -> bool,
+        prior: Option<ProbeEvidence>,
+    ) -> io::Result<ProbedBuild> {
+        self.probe_using(active, prior, |build| {
+            let home = build
+                .dir
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(invalid)?;
+            probe(&build.executable(), build.identity(), home, active)
+        })
+    }
+
+    fn probe_using(
+        self,
+        active: &dyn Fn() -> bool,
+        prior: Option<ProbeEvidence>,
+        run_probe: impl FnOnce(&Self) -> io::Result<BuildFeatures>,
+    ) -> io::Result<ProbedBuild> {
         check_active(active)?;
-        self.verify()?;
-        let home = self
-            .dir
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(invalid)?;
-        let features = probe(&self.executable(), self.identity(), home, active)?;
+        let permissions = permissions(&self.dir, &self.plan)?;
+        check_active(active)?;
+        let evidence = if let Some(cached) = prior.filter(|proof| {
+            proof.features.identity == self.identity && proof.permissions == permissions
+        }) {
+            cached
+        } else {
+            ProbeEvidence {
+                features: run_probe(&self)?,
+                permissions,
+            }
+        };
         Ok(ProbedBuild {
             build: self,
-            features,
+            evidence,
         })
     }
 }
@@ -202,6 +266,40 @@ mod tests {
     use zephyr_kernel::{extension::pinned_plan, KernelKind};
 
     #[test]
+    fn unchanged_build_reuses_only_matching_process_evidence() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let calls = std::cell::Cell::new(0);
+        let run = |build: &VerifiedBuild| {
+            calls.set(calls.get() + 1);
+            Ok(BuildFeatures {
+                identity: build.identity().clone(),
+                advertised: None,
+            })
+        };
+        let (plan, bytes) = crate::tests::fixture(b"first", false)?;
+        StagedBuild::extract(root.path(), plan.clone(), &bytes)?.publish()?;
+        let open = || VerifiedBuild::open_plan(root.path(), plan.clone());
+        let first = open()?.probe_using(&|| true, None, run)?;
+        let second = open()?.probe_using(&|| true, Some(first.evidence), run)?;
+        assert_eq!(calls.get(), 1);
+        let (other, archive) = crate::tests::fixture(b"changed library", false)?;
+        StagedBuild::extract(root.path(), other.clone(), &archive)?.publish()?;
+        let changed = VerifiedBuild::open_plan(root.path(), other)?;
+        let third = changed.probe_using(&|| true, Some(second.evidence), run)?;
+        assert_eq!(calls.get(), 2);
+        #[cfg(target_os = "linux")]
+        {
+            let mut stale = third.evidence;
+            stale.permissions.capabilities = crate::linux::FileCapabilities::Tun;
+            third.build.probe_using(&|| true, Some(stale), run)?;
+            assert_eq!(calls.get(), 3);
+        }
+        #[cfg(not(target_os = "linux"))]
+        drop(third);
+        Ok(())
+    }
+
+    #[test]
     fn cancel_after_extraction_and_local_open_skips_both_commands() -> Result<(), Box<dyn Error>> {
         let root = tempfile::tempdir()?;
         let (plan, bytes) = crate::tests::fixture(b"first", false)?;
@@ -328,9 +426,13 @@ mod tests {
         let root = tempfile::tempdir()?;
         let installed = StagedBuild::pinned(root.path(), plan.kind, &bytes)?.install()?;
         let reopened = VerifiedBuild::open(root.path(), plan.kind)?.probe()?;
-        assert_eq!(installed.features, reopened.features);
-        assert_eq!(installed.build.identity(), &installed.features.identity);
+        assert_eq!(installed.evidence, reopened.evidence);
+        assert_eq!(
+            installed.build.identity(),
+            &installed.evidence.features.identity
+        );
         assert!(installed
+            .evidence
             .features
             .advertised
             .as_ref()

@@ -78,6 +78,12 @@ fn save(root: &Path, kind: KernelKind, stamp: Stamp, version: &str) {
         return;
     }
     let mut labels = load(root).unwrap_or_default();
+    if labels
+        .get(&kind)
+        .is_some_and(|old| old.stamp == stamp && old.version == version)
+    {
+        return;
+    }
     labels.insert(
         kind,
         Label {
@@ -177,6 +183,32 @@ mod tests {
         check(KernelKind::SingBox, &other)?;
         check(first, &other)?;
         assert_eq!(probes.get(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_record_does_not_rewrite_the_same_label() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("kernel");
+        fs::write(&exe, b"fixture")?;
+        let record = || -> Result<(), Box<dyn Error>> {
+            save(
+                dir.path(),
+                KernelKind::SingBox,
+                Stamp::read(&exe).ok_or("stamp")?,
+                "v1.2.3",
+            );
+            Ok(())
+        };
+        record()?;
+        let cache = dir.path().join("installed.json");
+        let sentinel = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        File::options()
+            .write(true)
+            .open(&cache)?
+            .set_modified(sentinel)?;
+        record()?;
+        assert_eq!(fs::metadata(&cache)?.modified()?, sentinel);
         Ok(())
     }
 

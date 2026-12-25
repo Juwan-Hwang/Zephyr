@@ -1,8 +1,9 @@
 //! One pinned download per kernel family. Tickets belong to consumers, while a
 //! generation belongs to a worker. A cancelled worker cannot publish for a retry.
 
+use crate::ProbeEvidence;
 use std::collections::{BTreeMap, BTreeSet};
-use zephyr_kernel::{singbox::BuildFeatures, KernelKind};
+use zephyr_kernel::KernelKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Worker {
@@ -43,7 +44,7 @@ pub enum Progress {
     Downloading(u64),
     Verifying,
     Publishing,
-    Installed(BuildFeatures),
+    Installed(ProbeEvidence),
     Failed(Failure),
     Cancelled,
 }
@@ -144,7 +145,7 @@ impl Transfers {
             | (Progress::Downloading(_), Progress::Verifying)
             | (Progress::Inspecting | Progress::Verifying, Progress::Publishing) => true,
             (Progress::Publishing, Progress::Installed(features)) => {
-                features.identity.kind == worker.kind
+                features.features().identity.kind == worker.kind
             }
             _ => false,
         };

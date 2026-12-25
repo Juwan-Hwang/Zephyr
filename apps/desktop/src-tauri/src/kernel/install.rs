@@ -19,7 +19,7 @@ use zephyr_kernel::{
 };
 use zephyr_kernel_install::{
     transfer::{Failure, Progress, Transfers, Worker},
-    StagedBuild, VerifiedBuild,
+    ProbeEvidence, StagedBuild, VerifiedBuild,
 };
 
 type Presence = Result<bool, Failure>;
@@ -82,8 +82,8 @@ impl Installations {
     fn after_inspection(
         &self,
         worker: Worker,
-        local: Result<Option<BuildFeatures>, Failure>,
-    ) -> Result<Option<BuildFeatures>, Failure> {
+        local: Result<Option<ProbeEvidence>, Failure>,
+    ) -> Result<Option<ProbeEvidence>, Failure> {
         let existing = local?;
         if existing.is_none() && !self.advance(worker, Progress::Downloading(0)) {
             return Err(Failure::Cancelled);
@@ -183,7 +183,9 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             Some(Progress::Downloading(bytes)) => ("downloading", Some(*bytes), None),
             Some(Progress::Verifying) => ("verifying", None, None),
             Some(Progress::Publishing) => ("publishing", None, None),
-            Some(Progress::Installed(features)) => ("installed", None, Some(features.clone())),
+            Some(Progress::Installed(features)) => {
+                ("installed", None, Some(features.features().clone()))
+            }
             Some(Progress::Failed(_)) => ("failed", None, None),
             Some(Progress::Cancelled) => ("cancelled", None, None),
         };
@@ -257,15 +259,20 @@ pub(crate) fn install_kernel(app: AppHandle, kind: KernelKind) -> Result<String,
         if state.removing.contains(&kind) {
             return Err("KERNEL_STORE_BUSY");
         }
+        let prior = if let Some(Progress::Installed(evidence)) = state.jobs.progress(kind) {
+            Some(evidence.clone())
+        } else {
+            None
+        };
         state.jobs.subscribe(kind, ticket.as_u128()).map(|worker| {
             let interrupt = Arc::new(Notify::new());
             state.interrupt.insert(kind, Arc::clone(&interrupt));
-            (worker, interrupt)
+            (worker, interrupt, prior)
         })
     };
-    if let Some((worker, interrupt)) = started {
+    if let Some((worker, interrupt, prior)) = started {
         tauri::async_runtime::spawn(async move {
-            let result = prepare(&app, &store, worker, &plan, directory, &interrupt).await;
+            let result = prepare(&app, &store, worker, &plan, directory, &interrupt, prior).await;
             store.advance(
                 worker,
                 result.map_or_else(Progress::Failed, Progress::Installed),
@@ -340,7 +347,8 @@ async fn prepare(
     plan: &InstallPlan,
     directory: PathBuf,
     interrupt: &Notify,
-) -> Result<BuildFeatures, Failure> {
+    prior: Option<ProbeEvidence>,
+) -> Result<ProbeEvidence, Failure> {
     let kind = worker.kind;
     let local = directory.clone();
     let local_jobs = store.clone();
@@ -352,13 +360,13 @@ async fn prepare(
             return Ok(None);
         };
         let probed = checked
-            .probe_if(&|| local_jobs.active(worker))
+            .probe_reusing(&|| local_jobs.active(worker), prior)
             .map_err(|_error| Failure::Probe)?;
         if !local_jobs.advance(worker, Progress::Publishing) {
             return Err(Failure::Cancelled);
         }
         super::version_cache::record(&local, &probed.build);
-        Ok(Some(probed.features))
+        Ok(Some(probed.evidence))
     })
     .await
     .map_err(|_join| Failure::Store)?;
@@ -430,7 +438,7 @@ async fn prepare(
                 }
             })?;
         super::version_cache::record(&directory, &installed.build);
-        Ok(installed.features)
+        Ok(installed.evidence)
     })
     .await
     .map_err(|_join| Failure::Store)?
