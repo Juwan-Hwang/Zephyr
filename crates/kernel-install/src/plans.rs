@@ -60,7 +60,7 @@ impl<T, D> Drop for Work<T, D> {
         if let Ok(mut plans) = self.plans.0.lock() {
             let target = self.operation.target;
             if plans.get(&target).is_some_and(|entry| {
-                matches!(entry.stage, Stage::Working)
+                matches!(entry.stage, Stage::Working | Stage::Claimed(_))
                     && Arc::ptr_eq(&entry.owner, &self.operation.owner)
             }) {
                 plans.remove(&target);
@@ -73,6 +73,50 @@ enum Stage<T, D> {
     Working,
     AwaitingApproval(Instant, D),
     Ready(Instant, T),
+    Claimed(Instant),
+}
+
+/// A single reader can verify a candidate outside lifecycle locks. The table
+/// retains its cancellation ticket and original deadline until handoff.
+pub struct Claim<T, D = ()> {
+    guard: Work<T, D>,
+    candidate: T,
+}
+
+impl<T, D> Claim<T, D> {
+    #[must_use]
+    pub const fn candidate(&self) -> &T {
+        &self.candidate
+    }
+
+    /// Call only after admission checks, immediately before the irreversible
+    /// part of the handoff. Supersession and cancellation remain atomic here.
+    pub fn admit(self) -> Result<T, PlanError> {
+        self.admit_at(Instant::now())
+    }
+
+    fn admit_at(self, now: Instant) -> Result<T, PlanError> {
+        let operation = &self.guard.operation;
+        let mut plans = self
+            .guard
+            .plans
+            .0
+            .lock()
+            .map_err(|_e| PlanError::Unavailable)?;
+        let entry = plans
+            .get(&operation.target)
+            .filter(|entry| Arc::ptr_eq(&entry.owner, &operation.owner))
+            .ok_or(PlanError::Superseded)?;
+        let Stage::Claimed(deadline) = entry.stage else {
+            return Err(PlanError::Superseded);
+        };
+        plans.remove(&operation.target);
+        drop(plans);
+        if now >= deadline {
+            return Err(PlanError::Expired);
+        }
+        Ok(self.candidate)
+    }
 }
 
 struct Entry<T, D> {
@@ -264,9 +308,9 @@ impl<T, D> Plans<T, D> {
                 entry.id == id
                     && match entry.stage {
                         Stage::Working => false,
-                        Stage::AwaitingApproval(deadline, _) | Stage::Ready(deadline, _) => {
-                            clock >= deadline
-                        }
+                        Stage::AwaitingApproval(deadline, _)
+                        | Stage::Ready(deadline, _)
+                        | Stage::Claimed(deadline) => clock >= deadline,
                     }
             }
         }) {
@@ -275,6 +319,39 @@ impl<T, D> Plans<T, D> {
         let removed = plans.remove(&target);
         drop(plans);
         Ok(removed.is_some())
+    }
+
+    /// Claim without holding the table mutex across disk or authorization
+    /// checks. Dropping the claim discards only this operation's entry.
+    pub fn claim(self: &Arc<Self>, target: KernelKind, id: u128) -> Result<Claim<T, D>, PlanError> {
+        let mut plans = self.0.lock().map_err(|_e| PlanError::Unavailable)?;
+        let entry = plans
+            .get_mut(&target)
+            .filter(|entry| entry.id == id)
+            .ok_or(PlanError::Superseded)?;
+        let Stage::Ready(deadline, _) = entry.stage else {
+            return Err(PlanError::Busy);
+        };
+        if Instant::now() >= deadline {
+            let expired = plans.remove(&target);
+            drop(plans);
+            drop(expired);
+            return Err(PlanError::Expired);
+        }
+        let Stage::Ready(_, candidate) =
+            std::mem::replace(&mut entry.stage, Stage::Claimed(deadline))
+        else {
+            return Err(PlanError::Busy);
+        };
+        let owner = Arc::clone(&entry.owner);
+        drop(plans);
+        Ok(Claim {
+            guard: Work {
+                plans: Arc::clone(self),
+                operation: Arc::new(Preparation { target, id, owner }),
+            },
+            candidate,
+        })
     }
 
     /// Consume once. Callers must revalidate the returned snapshot and files
@@ -308,6 +385,38 @@ impl<T, D> Plans<T, D> {
 mod tests {
     use super::*;
     const TARGET: KernelKind = KernelKind::SingBox;
+
+    #[test]
+    fn verification_remains_cancellable_until_atomic_admission() -> Result<(), PlanError> {
+        let plans = Arc::new(Plans::<u32, &str>::default());
+        let native = plans.begin(TARGET, 1)?;
+        let work = plans.begin_work(TARGET, 2, 3)?;
+        assert_eq!(plans.preview(native, "late"), Err(PlanError::Superseded));
+        work.publish(42)?;
+        let old = plans.claim(TARGET, 3)?;
+        assert_eq!(*old.candidate(), 42);
+        assert_eq!(plans.claim(TARGET, 3).err(), Some(PlanError::Busy));
+        let fresh = plans.begin(TARGET, 4)?;
+        plans.preview(fresh, "native")?;
+        assert_eq!(old.admit(), Err(PlanError::Superseded));
+        let (check, _) = plans.approve(TARGET, 4, 5)?;
+        plans.publish(check, 63)?;
+        let checked = plans.claim(TARGET, 5)?;
+        assert!(plans.cancel(TARGET, 4)?);
+        assert_eq!(checked.admit(), Err(PlanError::Superseded));
+        let end = plans.begin_work(TARGET, 6, 7)?.publish(1)?;
+        assert_eq!(
+            plans.claim(TARGET, 7)?.admit_at(end),
+            Err(PlanError::Expired)
+        );
+        plans.begin_work(TARGET, 8, 9)?.publish(2)?;
+        drop(plans.claim(TARGET, 9)?);
+        assert!(!plans.cancel(TARGET, 9)?);
+        plans.begin_work(TARGET, 10, 11)?.publish(3)?;
+        assert_eq!(plans.claim(TARGET, 11)?.admit()?, 3);
+        assert!(!plans.cancel(TARGET, 10)?);
+        Ok(())
+    }
 
     #[test]
     fn dropped_future_cancels_only_its_own_workers_and_never_publishes_by_ticket(
