@@ -21,6 +21,7 @@ pub mod macos_root;
 pub mod native;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod receipt;
+pub mod recovery;
 #[cfg(target_os = "linux")]
 pub mod signal;
 #[cfg(unix)]
@@ -419,7 +420,15 @@ impl Supervisor {
         let supervisor = SUPERVISOR
             .get()
             .ok_or_else(|| std::io::Error::other("kernel supervisor not installed"))?;
-        let child = supervisor.start_checked(checked, owner)?;
+        supervisor.monitored(checked, owner)
+    }
+
+    fn monitored(
+        &self,
+        checked: CheckedConfig,
+        owner: ProcessOwner,
+    ) -> std::io::Result<ManagedChild> {
+        let child = self.start_checked(checked, owner)?;
         tauri::async_runtime::spawn(monitor(Arc::downgrade(&child.0)));
         Ok(child)
     }

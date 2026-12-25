@@ -498,8 +498,10 @@ async fn check_idle(refresh: &super::idle::RefreshHandle, mixed: u16) -> TestRes
 #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
 async fn official_native_recovery() -> TestResult {
     use super::native::NativeObservation;
+    use super::recovery::{NativeBinding, NativeHost, Rollback};
+    use std::io;
     use zephyr_kernel::recovery::{Change, Resume, Snapshot};
-    use zephyr_kernel_install::{recovery::Store, NativeImage, NativeSource, VerifiedBuild};
+    use zephyr_kernel_install::{recovery::Store, NativeSource, VerifiedBuild};
     let root = tempfile::tempdir()?;
     let kind = KernelKind::SingBox;
     let plan = pinned_plan(kind)?;
@@ -547,8 +549,13 @@ async fn official_native_recovery() -> TestResult {
         target: b,
     };
     assert!(old.seal_native(&other, &key, a.id, b"a").is_err());
+    let prior = NativeBinding {
+        profile: "older".to_owned(),
+        source_revision: [1; 32],
+        intent_revision: 1,
+    };
     let fresh = [
-        old.seal_native(&checked, &key, a.id, b"a")?,
+        prior.seal(&old, &checked, &key, a.id)?,
         second.seal_native(&other, &key, b.id, b"b")?,
     ];
     drop((old, second, listener));
@@ -569,24 +576,68 @@ async fn official_native_recovery() -> TestResult {
         second_child.confirm_native(next, deadline()).await,
         Some(NativeObservation::ProcessOnly)
     );
-    second_child.terminate()?;
+    super::lock(&second_child.0).stop(true)?;
     drop(store);
     let mut reopened = Store::acquire(root.path())?;
     let applying = reopened.read()?;
     assert_eq!(applying.resume(), Resume::RollBack);
-    let restoring = reopened.update(&applying, |j| j.restore(change, run, false))?;
-    let image = NativeImage::open(&reopened, &key, a.id)?;
-    let (_, receipt) = image.recheck(VerifiedBuild::open(root.path(), kind)?, &|| true)?;
-    assert!(fs::read(receipt.path())? == bytes.as_bytes());
-    let child = supervisor.start_checked(receipt, restored)?;
-    assert_eq!(child.confirm_native(restored, deadline()).await, evidence);
-    let verified = Snapshot { run, ..a };
-    let done = reopened.update(&restoring, |j| {
-        j.finish_restore(change, run, Some(verified))
-    })?;
-    assert_eq!(done.resume(), Resume::Normal);
-    reopened.update(&done, zephyr_kernel::recovery::Journal::stop)?;
-    child.terminate()?;
+    struct Host {
+        retired: ManagedChild,
+        prior: NativeBinding,
+        committed: bool,
+    }
+    impl NativeHost for Host {
+        fn stopping(&self) -> bool {
+            false
+        }
+        fn retire(&mut self, transition: &zephyr_kernel::recovery::Transition) -> io::Result<()> {
+            assert_eq!(transition.change.target.run.instance, 2);
+            assert!(self.retired.try_wait()?.is_some());
+            Ok(())
+        }
+        fn authorize(&self, previous: &NativeBinding) -> io::Result<()> {
+            assert!(previous == &self.prior);
+            Ok(())
+        }
+        fn commit(&mut self, previous: &NativeBinding) -> io::Result<()> {
+            self.authorize(previous)?;
+            assert!(!self.committed);
+            self.committed = true;
+            Ok(())
+        }
+    }
+    let home = root.path().to_owned();
+    let live = tokio::task::spawn_blocking(move || {
+        let mut host = Host {
+            retired: second_child,
+            prior,
+            committed: false,
+        };
+        let live = Rollback {
+            store: &mut reopened,
+            expected: &applying,
+            owner: restored,
+            supervisor: &supervisor,
+        }
+        .native(&home, &key, &mut host, false)
+        .expect("verified recovery");
+        assert!(host.committed);
+        let done = reopened.read()?;
+        assert_eq!(done.resume(), Resume::Normal);
+        assert_eq!(
+            done.active().unwrap().stage,
+            zephyr_kernel::recovery::Stage::Restored(run)
+        );
+        reopened.update(&done, zephyr_kernel::recovery::Journal::stop)?;
+        Ok::<_, io::Error>(live)
+    })
+    .await??;
+    assert_eq!(live.owner, restored);
+    assert_eq!(live.snapshot, Snapshot { run, ..a });
+    assert_eq!(Some(live.evidence), evidence);
+    let file = super::lock(&live.child.0).checked.as_ref().unwrap().path();
+    assert!(fs::read(file)? == bytes.as_bytes());
+    live.child.terminate()?;
     for expected in [owner, next, restored] {
         let exit = exits.try_recv()?.report;
         assert!(exit.requested);
