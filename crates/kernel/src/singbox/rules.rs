@@ -609,6 +609,57 @@ mod tests {
     }
 
     #[test]
+    fn dns_policy_list_keeps_every_reference_and_its_resolver() -> Result<(), RuleIssue> {
+        let base = SOURCE.replace("RULE-SET,server,REJECT", "IP-CIDR,127.0.0.0/8,REJECT");
+        let source = format!("{base}dns:\n  enable: true\n  nameserver: ['127.0.0.1:15353']\n  nameserver-policy: {{'rule-set:server,unused': '127.0.0.1:15354'}}\n");
+        let pending = managed_source(&source)?.collect_rules([1; 32])?;
+        assert_eq!(pending.requests().len(), 2);
+        let files = pending
+            .requests()
+            .keys()
+            .map(|key| (key.clone(), Arc::from(JSON)))
+            .collect();
+        let mut bound = pending.bind(files)?;
+        assert!(bound.audit_dns().is_ok());
+        assert_eq!(
+            bound.managed.0.output.pointer("/dns/rules"),
+            Some(&json!([
+                {"rule_set":["server"],"server":"dns-1"},
+                {"rule_set":["unused"],"server":"dns-1"}
+            ]))
+        );
+        *bound
+            .managed
+            .0
+            .output
+            .pointer_mut("/dns/rules/1")
+            .ok_or(RuleIssue::Missing)? = json!({"domain":["unused"],"server":"dns-1"});
+        assert_eq!(bound.audit_dns(), Err(crate::ImpactCode::ProtectionLost));
+        for bad in [
+            "rule-set:server,missing",
+            "rule-set:server,Unused",
+            "rule-set:server,server",
+            "rule-set:server,",
+            "geosite:cn,CN",
+            "RULE-SET:server,unused",
+        ] {
+            let text = source.replace("rule-set:server,unused", bad);
+            assert!(
+                managed_source(&text)
+                    .and_then(|managed| managed.collect_rules([1; 32]))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        let geo = source.replace("rule-set:server,unused", "geosite:CN,private");
+        let pending = managed_source(&geo)?.collect_rules([1; 32])?;
+        assert_eq!(pending.requests().len(), 2);
+        assert!(pending.targets.contains_key("geosite-cn"));
+        assert!(pending.targets.contains_key("geosite-private"));
+        Ok(())
+    }
+
+    #[test]
     fn nested_dns_only_references_share_download_and_earliest_refresh() -> Result<(), RuleIssue> {
         let mut translated = managed()?;
         translated.0.source = serde_yaml::from_str("dns: {enable: true, nameserver-policy: {'rule-set:../first': 1.1.1.1, 'rule-set:second': 1.1.1.1}}\nrule-providers:\n  ../first: {format: srs, url: 'https://rules.invalid/x', interval: 120}\n  second: {format: srs, url: 'https://rules.invalid/x', interval: 60}").map_err(|_error| RuleIssue::InvalidDefinition)?;

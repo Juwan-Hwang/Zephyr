@@ -79,18 +79,25 @@ impl<'a> Origin<'a> {
                 .and_then(Yaml::as_sequence)
                 .into_iter()
                 .flatten();
-            for pattern in policies
-                .chain(filters)
-                .filter_map(Yaml::as_str)
-                .flat_map(|s| s.split(','))
-                .map(str::trim)
-            {
+            let mut reference = |pattern: &str| {
                 if let Some(name) = pattern.strip_prefix("geosite:") {
                     record("GEOSITE", name)?;
                 }
                 if let Some(name) = pattern.strip_prefix("rule-set:") {
                     record("RULE-SET", name)?;
                 }
+                Ok(())
+            };
+            for key in policies {
+                let pattern = key.as_str().ok_or(RuleIssue::InvalidDefinition)?;
+                for member in super::super::dns::policy_members(pattern)
+                    .map_err(|_lost| RuleIssue::InvalidDefinition)?
+                {
+                    reference(&member)?;
+                }
+            }
+            for filter in filters.filter_map(Yaml::as_str) {
+                reference(filter)?;
             }
         }
         Ok(origins)

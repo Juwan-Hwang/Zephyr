@@ -184,6 +184,34 @@ fn matchers(patterns: &[&str], target: &str) -> Result<Json, ImpactCode> {
     Ok(rule)
 }
 
+// In Mihomo the leading category applies to the whole comma-separated
+// list. submorph parses a prefix on each token instead. Keep provider names
+// case sensitive and reject ambiguous combinations before fetching assets.
+pub(super) fn policy_members(pattern: &str) -> Result<Vec<String>, ImpactCode> {
+    let (prefix, body) = match pattern.trim().split_once(':') {
+        Some((kind @ ("rule-set" | "geosite"), body)) => (kind, body),
+        Some(_) => return Err(LOST),
+        None => ("", pattern),
+    };
+    let mut seen = BTreeSet::new();
+    let mut members = Vec::new();
+    for term in body.split(',').map(str::trim) {
+        if term.is_empty() || term.contains(':') {
+            return Err(LOST);
+        }
+        let member = match prefix {
+            "geosite" => format!("geosite:{}", term.to_ascii_lowercase()),
+            "rule-set" => format!("rule-set:{term}"),
+            _ => term.to_owned(),
+        };
+        if !seen.insert(member.clone()) {
+            return Err(LOST);
+        }
+        members.push(member);
+    }
+    Ok(members)
+}
+
 fn policies<'a>(
     servers: &mut Servers<'a>,
     dns: &'a Yaml,
@@ -194,8 +222,8 @@ fn policies<'a>(
         for (pattern, values) in items.as_mapping().ok_or(LOST)? {
             let urls = strings(Some(values))?;
             let target = servers.server(urls.first().ok_or(LOST)?)?;
-            for item in pattern.as_str().ok_or(LOST)?.split(',') {
-                rules.push(matchers(&[item.trim()], &target)?);
+            for item in policy_members(pattern.as_str().ok_or(LOST)?)? {
+                rules.push(matchers(&[&item], &target)?);
             }
         }
     }

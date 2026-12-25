@@ -191,6 +191,13 @@ pub fn translate(
         let yaml =
             serde_yaml::to_string(working).map_err(|_error| TranslationIssue::InvalidSource)?;
         let (mut config, mut findings) = parse_source(working, &yaml, &opts.parse)?;
+        if let Some(dns) = config.dns.as_mut().filter(|dns| dns.enable) {
+            for (pattern, _) in &mut dns.nameserver_policy {
+                *pattern = super::dns::policy_members(pattern)
+                    .map_err(|_lost| TranslationIssue::InvalidSource)?
+                    .join(",");
+            }
+        }
         submorph::apply_provider_contents(&mut config, &opts, &mut findings);
         // submorph also writes the initial mode into route.final. With a
         // controller that terminal action survives a later switch to Rule.
