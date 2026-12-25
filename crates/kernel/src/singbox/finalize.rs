@@ -49,6 +49,13 @@ struct Audit {
 }
 
 impl AuditedConfig {
+    /// Compare an authenticated, same-run source readback to the audited
+    /// defaults without creating any authority to restore selections.
+    #[must_use]
+    pub fn compare_selectors(&self, body: &[u8]) -> Option<super::selection::SelectorComparison> {
+        self.audit.graph.compare(body)
+    }
+
     /// Record the complete set of controller choices from this generation.
     /// Callers must bind the readback to the confirmed running instance.
     pub fn record_selections(

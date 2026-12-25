@@ -846,6 +846,34 @@ mod tests {
     }
 
     #[test]
+    fn check_compares_current_choices_without_issuing_restoration_receipts() -> Result<(), PathIssue>
+    {
+        let source = SOURCE.replace("[A, DIRECT]", "[DIRECT, A]");
+        let audit = bound(&source)?
+            .finish(&[])
+            .map_err(|_issue| PathIssue::Graph)?;
+        let compare = |now: &str, delay: u32| {
+            let body = json!({"proxies":{"G":{"type":"Selector","name":"G","now":now,
+                "all":["A","DIRECT","gone"],"history":[{"delay":delay}]}}});
+            audit
+                .compare_selectors(body.to_string().as_bytes())
+                .ok_or(PathIssue::Graph)
+        };
+        let direct = compare("DIRECT", 1)?;
+        assert_eq!(direct.same, 1);
+        assert_eq!(direct.changed, 0);
+        assert_eq!(direct.revision, compare("DIRECT", 2)?.revision);
+        let manual = compare("A", 1)?;
+        assert_eq!(manual.changed, 1);
+        assert_ne!(manual.revision, direct.revision);
+        assert_eq!(compare("gone", 3)?.missing, 1);
+        assert!(compare("unexpected", 3)?.unchecked > direct.unchecked);
+        assert!(audit.compare_selectors(br#"{"proxies":{}}"#).is_none());
+        assert!(audit.compare_selectors(b"invalid").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn restore_traces_nested_defaults_and_detours_and_checks_profile() -> Result<(), PathIssue> {
         let source = SOURCE.replace(
             "name: G, proxies: [A, DIRECT]",

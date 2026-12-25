@@ -222,3 +222,78 @@ impl Graph {
         Ok(())
     }
 }
+
+/// Read-only comparison of selector members. A matching name alone does
+/// not issue a `VerifiedSelection` or authorize restoring a remote endpoint.
+pub struct SelectorComparison {
+    pub same: usize,
+    pub changed: usize,
+    pub missing: usize,
+    pub unchecked: usize,
+    pub revision: [u8; 32],
+}
+
+impl Graph {
+    pub(super) fn compare(&self, body: &[u8]) -> Option<SelectorComparison> {
+        #[derive(serde::Deserialize)]
+        struct Readback {
+            proxies: BTreeMap<String, Entry>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            name: String,
+            #[serde(rename = "type")]
+            kind: String,
+            all: Option<Vec<String>>,
+            now: Option<String>,
+            fixed: Option<String>,
+        }
+        let live: Readback = serde_json::from_slice(body).ok()?;
+        if live.proxies.is_empty() {
+            return None;
+        }
+        let mut summary = SelectorComparison {
+            same: 0,
+            changed: 0,
+            missing: 0,
+            unchecked: 0,
+            revision: [0; 32],
+        };
+        let mut revision = BTreeMap::new();
+        for (tag, item) in &live.proxies {
+            if item.name != *tag {
+                return None;
+            }
+            if item.kind != "Selector" && item.all.is_none() {
+                continue;
+            }
+            revision.insert(tag, (&item.kind, &item.now, &item.fixed));
+            let (Some(current), Some(members)) = (&item.now, &item.all) else {
+                summary.unchecked += 1;
+                continue;
+            };
+            if item.kind != "Selector" || current.is_empty() || !members.contains(current) {
+                summary.unchecked += 1;
+                continue;
+            }
+            match self.0.get(tag) {
+                Some(node) if node.automatic => summary.unchecked += 1,
+                Some(node) if node.members.contains(current) => {
+                    if node.next.as_ref() == Some(current) {
+                        summary.same += 1;
+                    } else {
+                        summary.changed += 1;
+                    }
+                }
+                _ => summary.missing += 1,
+            }
+        }
+        summary.unchecked += self
+            .0
+            .iter()
+            .filter(|(tag, node)| !node.members.is_empty() && !revision.contains_key(tag))
+            .count();
+        summary.revision = digest(&revision).ok()?;
+        Some(summary)
+    }
+}

@@ -7,7 +7,7 @@ pub use crate::singbox::{
     post::{Host, HostIssue},
     render::{Providers, TranslationIssue},
     rules::{BoundRules, Format as RuleFormat, PendingRules, RuleIssue, RuleKey},
-    selection::VerifiedSelection,
+    selection::{SelectorComparison, VerifiedSelection},
     speed::SpeedTest,
     AuditIssue, AuditedConfig, FetchPolicy, ModePolicy, NativeTrust, ProviderFormat, ProviderKey,
     ProviderManifest, ProviderPlan, ProviderSource, RuleBehavior,
