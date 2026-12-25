@@ -193,10 +193,17 @@ impl Saved {
             .translate(image.providers(plan)?)
             .map_err(|_prepare| invalid())?;
         let pairs: Vec<_> = context.choices.iter().map(Choice::pair).collect();
-        let (audit, choices) = image.replay(pending, &pairs, &context.delivered_secret)?;
+        // First reproduce the sealed delivery byte-for-byte. Only after that
+        // proof is complete do we rotate the controller and cache namespace
+        // for the new supervised process.
+        let (archived, choices) = image.replay(pending, &pairs, &context.delivered_secret)?;
+        let fresh_secret = uuid::Uuid::new_v4().simple().to_string();
+        let audit = archived
+            .rotate_controller(&fresh_secret)
+            .map_err(|_issue| invalid())?;
         Arc::get_mut(&mut key.input).ok_or_else(invalid)?.selections = choices;
         let effective = Effective::new(&audit, &key.input, key.scope, key.evidence);
-        let checked = image.recheck(probed, &audit, active)?;
+        let checked = image.recheck_rotated(probed, &archived, &audit, active)?;
         Ok(Delivery {
             checked,
             audited: Arc::new(audit),

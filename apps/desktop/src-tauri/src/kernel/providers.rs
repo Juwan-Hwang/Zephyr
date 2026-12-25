@@ -1011,8 +1011,12 @@ mod tests {
         assert!(read()?.replay(build()?, &newer, &|| true).is_err());
         let delivery = read()?.replay(build()?, &binding, &|| true)?;
         assert!(delivery.effective == first.effective());
-        assert!(delivery.audited.bytes() == first.audited().bytes());
-        assert!(delivery.checked.checked_managed(first.audited()));
+        assert!(delivery.audited.bytes() != first.audited().bytes());
+        assert_ne!(
+            delivery.audited.host().ok_or("host")?.secret,
+            first.audited().host().ok_or("host")?.secret
+        );
+        assert!(delivery.checked.checked_managed(&delivery.audited));
         delivery.checked.verify()
     }
 }

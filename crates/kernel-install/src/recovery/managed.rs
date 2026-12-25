@@ -311,11 +311,46 @@ impl ManagedImage {
         audit: &AuditedConfig,
         active: &dyn Fn() -> bool,
     ) -> io::Result<CheckedConfig> {
+        self.verify_audit(audit, true)?;
         if self.build != launch(&build.build)?
             || self.evidence != build.evidence.recovery_evidence()?
-            || self.profile != audit.profile_id()
+        {
+            return Err(invalid());
+        }
+        build.check_managed(audit, active)
+    }
+
+    /// Verify the archived delivery first, then accept only a host-credential
+    /// rotation that keeps the audited source, build and attachments identical.
+    pub fn recheck_rotated(
+        self,
+        build: ProbedBuild,
+        archived: &AuditedConfig,
+        current: &AuditedConfig,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<CheckedConfig> {
+        self.verify_audit(archived, true)?;
+        self.verify_audit(current, false)?;
+        if archived.effective_output() != current.effective_output()
+            || archived.source_revision() != current.source_revision()
+            || archived.profile_id() != current.profile_id()
+            || archived.build() != current.build()
+            || archived.files() != current.files()
+        {
+            return Err(invalid());
+        }
+        if self.build != launch(&build.build)?
+            || self.evidence != build.evidence.recovery_evidence()?
+        {
+            return Err(invalid());
+        }
+        build.check_managed(current, active)
+    }
+
+    fn verify_audit(&self, audit: &AuditedConfig, delivered: bool) -> io::Result<()> {
+        if self.profile != audit.profile_id()
             || Digest::from(Sha256::digest(self.effective.as_bytes())) != audit.source_revision()
-            || self.delivered != audit.bytes()
+            || (delivered && self.delivered != audit.bytes())
             || self.rules != rule_files(audit)?
             || self.providers.len() != audit.providers().len()
             || audit.providers().iter().any(|(key, (_, digest))| {
@@ -326,7 +361,7 @@ impl ManagedImage {
         {
             return Err(invalid());
         }
-        build.check_managed(audit, active)
+        Ok(())
     }
 }
 
