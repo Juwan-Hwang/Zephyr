@@ -926,3 +926,172 @@ async fn official_cold_recovery_stop_during_last_authorization() -> TestResult {
     assert!(NativeRetry::startup(&lease, record).is_err());
     Ok(())
 }
+
+#[derive(Default)]
+struct ManagedHost {
+    active: Option<super::recovery::managed::ManagedRun>,
+    commits: Vec<u64>,
+}
+
+impl
+    super::recovery::SessionHost<
+        crate::kernel::providers::recovery::Binding,
+        super::recovery::managed::ManagedRun,
+    > for ManagedHost
+{
+    fn stopping(&self) -> bool {
+        false
+    }
+
+    fn retire(&mut self, transition: &zephyr_kernel::recovery::Transition) -> std::io::Result<()> {
+        if let Some(old) = self.active.take() {
+            assert_eq!(transition.displaced, Some(old.snapshot));
+            assert!(old.current());
+            old.child.terminate()?;
+        }
+        Ok(())
+    }
+
+    fn authorize(
+        &self,
+        binding: &crate::kernel::providers::recovery::Binding,
+    ) -> std::io::Result<()> {
+        assert_eq!(binding.profile, "test");
+        Ok(())
+    }
+
+    fn commit(&mut self, live: &super::recovery::managed::ManagedRun) -> std::io::Result<()> {
+        assert!(live.current());
+        assert!(matches!(live.facts.endpoint, Fact::Observed(Some(_))));
+        self.commits.push(live.owner.run.instance);
+        if live.owner.run.instance == 3 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
+async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> TestResult {
+    use super::recovery::{managed::ManagedCandidate, Rollback};
+    use crate::kernel::providers::{self, recovery::Binding};
+    use sha2::{Digest as _, Sha256};
+    use zephyr_kernel::recovery::{Journal, Observation, Resume};
+    use zephyr_kernel_install::{recovery::Store, VerifiedBuild};
+    let root = tempfile::tempdir()?;
+    let kind = KernelKind::SingBox;
+    let plan = pinned_plan(kind)?;
+    let filename = plan.url.path().rsplit('/').next().ok_or("archive")?;
+    let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+    let archive = fs::read(Path::new(&releases).join(filename))?;
+    let build = StagedBuild::pinned(root.path(), kind, &archive)?.install()?;
+    let other = VerifiedBuild::open(root.path(), kind)?
+        .probe_reusing(&|| true, Some(build.evidence.clone()))?;
+    let controller = TcpListener::bind("127.0.0.1:0")?;
+    let proxy = TcpListener::bind("127.0.0.1:0")?;
+    let port = controller.local_addr()?.port();
+    let mixed = proxy.local_addr()?.port();
+    let file = root.path().join("domains.yaml");
+    fs::write(&file, b"payload: [local.invalid]\n")?;
+    let policy = Arc::new(providers::Policy::local_fixture(
+        root.path().to_owned(),
+        "domains.yaml".to_owned(),
+    ));
+    let source = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies: []\nrule-providers:\n  local: {{type: file, behavior: domain, path: ./domains.yaml}}\nrules: ['RULE-SET,local,REJECT','MATCH,DIRECT']\n");
+    let input = Arc::new(providers::Input {
+        source: source.clone().into(),
+        controller_port: port,
+        launch: providers::Launch::default(),
+        secret: "abcdefghijklmnopqrstuvwxyz012345".to_owned(),
+        approved_native_revision: None,
+        speed: None,
+        selections: Vec::new(),
+    });
+    let pool = providers::Store::default();
+    let prepare = |build| {
+        pool.check(
+            Arc::clone(&policy),
+            Arc::clone(&input),
+            build,
+            Arc::new(|| true),
+        )
+    };
+    let first = prepare(build).await.map_err(|_error| "first delivery")?;
+    let second = prepare(other).await.map_err(|_error| "second delivery")?;
+    let bytes = first.audited().bytes().to_vec();
+    let key = [4; 32];
+    let binding = Binding {
+        profile: "test".to_owned(),
+        source_revision: Sha256::digest(source.as_bytes()).into(),
+        selection_revision: None,
+        intent_revision: 1,
+    };
+    let candidate = |owner, checked| {
+        ManagedCandidate::prepare(source.as_bytes(), checked, &key, owner, binding.clone())
+    };
+    let old = candidate(ProcessOwner::primary(1), first)?;
+    let next = candidate(ProcessOwner::primary(3), second)?;
+    drop((proxy, controller));
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let (supervisor, _exits) = Supervisor::channel();
+        let mut host = ManagedHost::default();
+        let mut store = Store::acquire(root.path())?;
+        let applying = old
+            .reserve(&mut store, &Journal::default(), None, None)?
+            .begin(&mut store, None, false)?;
+        let mut window = Observation::new(applying.change(), std::time::Instant::now());
+        let live = applying.launch(&mut store, &supervisor, &mut host)?;
+        let base = live.snapshot;
+        let pid = live.child.identity();
+        host.active = Some(live);
+        window
+            .sample(
+                store
+                    .read()?
+                    .active()
+                    .ok_or(std::io::ErrorKind::InvalidData)?
+                    .change,
+                std::time::Instant::now() + Duration::from_secs(11),
+                true,
+            )
+            .map_err(std::io::Error::other)?;
+        let stable = store.update(&store.read()?, |j| j.promote(&window))?;
+        let applying_next = next
+            .reserve(&mut store, &stable, Some(base), None)?
+            .begin(&mut store, pid, false)?;
+        let operation = applying_next.change().operation;
+        let failed = applying_next.launch(&mut store, &supervisor, &mut host);
+        assert_eq!(
+            failed.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        fs::remove_file(file)?;
+        let journal = store.read()?;
+        assert_eq!(journal.resume(), Resume::RollBack);
+        let live_again = Rollback {
+            store: &mut store,
+            expected: &journal,
+            supervisor: &supervisor,
+            owner: ProcessOwner {
+                operation,
+                ..ProcessOwner::primary(4)
+            },
+        }
+        .managed(
+            &key,
+            |_| VerifiedBuild::open(root.path(), kind),
+            &mut host,
+            false,
+        )
+        .map_err(|failure| std::io::Error::other(format!("restore {failure:?}")))?;
+        assert_eq!(live_again.snapshot.id, base.id);
+        assert!(live_again.audited.bytes() == bytes);
+        assert_eq!(host.commits, [1, 3, 4]);
+        assert_eq!(store.read()?.resume(), Resume::Normal);
+        assert!(live_again.current());
+        live_again.child.terminate()
+    })
+    .await??;
+    Ok(())
+}

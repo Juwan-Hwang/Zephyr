@@ -1,6 +1,8 @@
 //! One blocking worker owns the journal from admission to a verified result.
 //! A retired process, an authenticated snapshot and a conditional host commit
 //! are all required. A successful check alone cannot yield a restored run.
+#[cfg(target_os = "linux")]
+pub mod managed;
 use super::{
     native::NativeObservation, ManagedChild, ProcessOwner, ProcessRole, RunRef, Supervisor,
 };
@@ -181,7 +183,7 @@ impl<B, D> Reservation<B, D> {
 
     /// Call under the short admission guard after revalidating the source,
     /// intent, stop epoch, endpoint ownership and current process generation.
-    pub fn begin(self, store: &mut Store) -> io::Result<Applying<B, D>> {
+    fn apply(self, store: &mut Store) -> io::Result<Applying<B, D>> {
         if store.stop_requested()? {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -190,6 +192,12 @@ impl<B, D> Reservation<B, D> {
             expected,
             candidate: self,
         })
+    }
+}
+
+impl Reservation<NativeBinding, CheckedConfig> {
+    pub fn begin(self, store: &mut Store) -> io::Result<NativeApplying> {
+        self.apply(store)
     }
 }
 

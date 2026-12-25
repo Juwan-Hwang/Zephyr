@@ -6,7 +6,7 @@ use rand::RngExt as _;
 use std::{io, os::fd::AsRawFd as _, sync::Arc, time::Duration};
 use tokio::time::{sleep_until, timeout_at, Instant};
 use zephyr_kernel::{
-    control::{Fact, RuntimeFacts},
+    control::RuntimeFacts,
     managed::{AuditedConfig, PendingSignal},
 };
 use zephyr_kernel_install::{SignalWrite, StagedSignal};
@@ -67,7 +67,7 @@ fn stale() -> io::Error {
 
 fn eligible(config: &AuditedConfig) -> bool {
     // A controller handshake alone cannot verify the device or routes.
-    config.expected_facts().tun_enabled == Fact::Expected(false)
+    config.loopback_bindings().is_some()
 }
 
 impl Process {
@@ -97,6 +97,36 @@ impl Process {
 }
 
 impl ManagedChild {
+    pub(crate) fn managed_current(&self, owner: ProcessOwner, config: &Arc<AuditedConfig>) -> bool {
+        let Ok(mut process) = self.0.lock() else {
+            return false;
+        };
+        process.accepts(owner)
+            && process
+                .delivery
+                .confirmed
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, config))
+    }
+
+    // The monitor briefly locks the same child to open its pidfd. Wait for
+    // contention only, and never hold the guard over a suspension point.
+    async fn with_process<T>(
+        &self,
+        deadline: Instant,
+        read: impl FnOnce(&mut Process) -> Option<T>,
+    ) -> Option<T> {
+        while Instant::now() < deadline {
+            match self.0.try_lock() {
+                Ok(mut process) => return read(&mut process),
+                Err(std::sync::TryLockError::Poisoned(_)) => return None,
+                Err(std::sync::TryLockError::WouldBlock) => (),
+            }
+            sleep_until(deadline.min(Instant::now() + Duration::from_millis(5))).await;
+        }
+        None
+    }
+
     /// Bind the first successful observation to the exact bytes that were
     /// launched. No disk reads or control requests under the process lock.
     pub async fn confirm_managed(
@@ -105,14 +135,17 @@ impl ManagedChild {
         config: Arc<AuditedConfig>,
         deadline: Instant,
     ) -> Option<RuntimeFacts> {
-        let receipt = {
-            let mut process = self.0.try_lock().ok()?;
-            if !eligible(&config) || !process.accepts(owner) || process.delivery.confirmed.is_some()
-            {
-                return None;
-            }
-            Arc::clone(process.checked.as_ref()?)
-        };
+        let receipt = self
+            .with_process(deadline, |process| {
+                if !eligible(&config)
+                    || !process.accepts(owner)
+                    || process.delivery.confirmed.is_some()
+                {
+                    return None;
+                }
+                process.checked.clone()
+            })
+            .await?;
         let verified = timeout_at(
             deadline,
             tokio::task::spawn_blocking(move || {
@@ -124,16 +157,14 @@ impl ManagedChild {
         .ok()?
         .ok()??;
         let facts = self.sample(&verified, None, deadline).await?;
-        let mut process = self.0.try_lock().ok()?;
-        if !process.accepts(owner)
-            || process.delivery.confirmed.is_some()
-            || Instant::now() >= deadline
-        {
-            return None;
-        }
-        process.delivery.confirmed = Some(verified);
-        drop(process);
-        Some(facts)
+        self.with_process(deadline, |process| {
+            if !process.accepts(owner) || process.delivery.confirmed.is_some() {
+                return None;
+            }
+            process.delivery.confirmed = Some(verified);
+            Some(facts)
+        })
+        .await
     }
 
     async fn sample(
@@ -145,7 +176,20 @@ impl ManagedChild {
         while Instant::now() < deadline {
             let start = previous.map_or(Start::Spawn, |old| Start::Signal { previous: old });
             if let Some(facts) = initial(self, next, start, deadline).await {
-                return Some(facts);
+                let required = next.loopback_bindings()?;
+                let identity = self
+                    .with_process(deadline, |process| process.identity)
+                    .await?;
+                let owned = timeout_at(
+                    deadline,
+                    tokio::task::spawn_blocking(move || linux::owns_listeners(identity, &required)),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                if owned {
+                    return Some(facts);
+                }
             }
             if let Ok(mut process) = self.0.try_lock() {
                 if process.requested || !matches!(process.try_wait(), Ok(None)) {
@@ -256,7 +300,9 @@ impl ManagedChild {
         target: ProcessOwner,
         deadline: Instant,
     ) -> Option<SignalProof> {
-        let attempt = Arc::clone(self.0.try_lock().ok()?.waiting(target)?);
+        let attempt = self
+            .with_process(deadline, |process| process.waiting(target).cloned())
+            .await?;
         if !attempt.sent {
             return None;
         }

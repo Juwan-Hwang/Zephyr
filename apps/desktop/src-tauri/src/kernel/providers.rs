@@ -37,6 +37,17 @@ pub struct Policy {
 }
 
 impl Policy {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn local_fixture(home: PathBuf, file: String) -> Self {
+        Self::new(
+            "test".to_owned(),
+            home,
+            BTreeSet::from([file]),
+            BTreeSet::new(),
+            FakeIpRanges::default(),
+        )
+    }
+
     /// Bind the effective network policy and independently granted resources
     /// with explicit field boundaries. Never use a tag or URL as a filename.
     fn new(
