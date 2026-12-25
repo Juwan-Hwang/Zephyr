@@ -238,6 +238,16 @@ fn check_features(output: &Json, build: &BuildFeatures) -> Result<(), Translatio
     if output.pointer("/experimental/clash_api").is_some() {
         require(Feature::ClashApi)?;
     }
+    if let Some(servers) = output.pointer("/dns/servers") {
+        for server in servers.as_array().ok_or(TranslationIssue::InvalidOutput)? {
+            if matches!(
+                server.get("type").and_then(Json::as_str),
+                Some("quic" | "h3")
+            ) {
+                require(Feature::Quic)?;
+            }
+        }
+    }
     for key in ["outbounds", "endpoints"] {
         let Some(items) = output.get(key) else {
             continue;
@@ -248,6 +258,9 @@ fn check_features(output: &Json, build: &BuildFeatures) -> Result<(), Translatio
                 Some("wireguard") => require(Feature::WireGuard)?,
                 Some("tuic" | "hysteria" | "hysteria2") => require(Feature::Quic)?,
                 _ => {}
+            }
+            if item.pointer("/transport/type").and_then(Json::as_str) == Some("quic") {
+                require(Feature::Quic)?;
             }
             if item.pointer("/tls/utls/enabled").and_then(Json::as_bool) == Some(true) {
                 require(Feature::Utls)?;
@@ -482,6 +495,39 @@ pub(super) mod tests {
         ] {
             assert_eq!(run(bad).err(), Some(TranslationIssue::InvalidSource));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn quic_evidence_covers_transports_and_resolvers() -> Result<(), TranslationIssue> {
+        let tcp = build("1.14.10")?;
+        let mut quic = tcp.clone();
+        quic.advertised = Some(vec![Feature::ClashApi, Feature::Quic]);
+        let run = |text: &str, features: &BuildFeatures| {
+            translate(
+                text,
+                features,
+                Providers::default(),
+                NativeTrust::ApprovedSnapshot,
+            )
+        };
+        let node = "proxies: [{name: n, type: x-native, kernel: sing-box, outbound: {type: vmess, server: 127.0.0.1, server_port: 443, transport: {type: quic}}}]\nrules: ['MATCH,n']";
+        let dns = |address: &str| {
+            format!("dns: {{enable: true, nameserver: ['{address}']}}\nrules: ['MATCH,DIRECT']")
+        };
+        for source in [
+            node.to_owned(),
+            dns("quic://127.0.0.1:853"),
+            dns("h3://127.0.0.1:443/dns-query"),
+        ] {
+            assert_eq!(
+                run(&source, &tcp).err(),
+                Some(TranslationIssue::MissingFeature(Feature::Quic))
+            );
+            run(&source, &quic)?;
+        }
+        run(&node.replace(", transport: {type: quic}", ""), &tcp)?;
+        run(&dns("https://127.0.0.1/dns-query"), &tcp)?;
         Ok(())
     }
 
