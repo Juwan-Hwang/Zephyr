@@ -1,0 +1,232 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createLiveSync, createIdleGate } from './live-sync.js';
+
+let hidden = false;
+
+function setHidden(value) {
+    hidden = value;
+    document.dispatchEvent(new Event('visibilitychange'));
+}
+
+beforeEach(() => {
+    hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    vi.useFakeTimers();
+});
+
+afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    document.body.replaceChildren();
+});
+
+describe('createLiveSync', () => {
+    it('reads once per interval while started and visible, and never before the first interval', async () => {
+        const run = vi.fn();
+        const sync = createLiveSync({ intervalMs: 1000, run });
+        sync.start();
+        sync.start(); // idempotent
+        expect(run).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(run).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(run).toHaveBeenCalledTimes(3);
+        sync.stop();
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(run).toHaveBeenCalledTimes(3);
+        expect(sync.isRunning()).toBe(false);
+    });
+
+    it('sleeps while the window is hidden and reads again after it shows', async () => {
+        const run = vi.fn();
+        const sync = createLiveSync({ intervalMs: 1000, wakeDelayMs: 200, run });
+        sync.start();
+        setHidden(true);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(run).not.toHaveBeenCalled();
+        setHidden(false);
+        await vi.advanceTimersByTimeAsync(200);
+        expect(run).toHaveBeenCalledTimes(1);
+        sync.stop();
+    });
+
+    it('stops for good once its view is gone', async () => {
+        let active = true;
+        const run = vi.fn();
+        const sync = createLiveSync({ intervalMs: 1000, run, isActive: () => active });
+        sync.start();
+        await vi.advanceTimersByTimeAsync(1000);
+        active = false;
+        await vi.advanceTimersByTimeAsync(1000);
+        active = true;
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(sync.isRunning()).toBe(false);
+        // A hidden → visible flip does not bring a stopped sync back either.
+        setHidden(true); setHidden(false);
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(run).toHaveBeenCalledTimes(1);
+    });
+
+    it('never overlaps a slow read and waits a full interval after it', async () => {
+        /** @type {() => void} */
+        let finish = () => {};
+        const run = vi.fn(() => new Promise((resolve) => { finish = () => resolve(undefined); }));
+        const sync = createLiveSync({ intervalMs: 1000, run });
+        sync.start();
+        await vi.advanceTimersByTimeAsync(1000);
+        await sync.syncNow(); // skipped: one is in flight
+        expect(run).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(run).toHaveBeenCalledTimes(1);
+        finish();
+        await vi.advanceTimersByTimeAsync(999);
+        expect(run).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(run).toHaveBeenCalledTimes(2);
+        sync.stop();
+    });
+
+    it('hands a failed read to onError and keeps going', async () => {
+        const onError = vi.fn();
+        const run = vi.fn().mockRejectedValueOnce(new Error('core down')).mockResolvedValue(undefined);
+        const sync = createLiveSync({ intervalMs: 1000, run, onError });
+        sync.start();
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(onError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'core down' }));
+        expect(run).toHaveBeenCalledTimes(2);
+        sync.stop();
+    });
+});
+
+describe('createIdleGate', () => {
+    /** @returns {HTMLElement} */
+    function list() {
+        const el = document.createElement('div');
+        document.body.appendChild(el);
+        return el;
+    }
+
+    it('runs at once when nobody is using the element', () => {
+        const gate = createIdleGate(list(), { quietMs: 500 });
+        const run = vi.fn();
+        gate.whenIdle(run);
+        expect(gate.isIdle()).toBe(true);
+        expect(run).toHaveBeenCalledTimes(1);
+        gate.dispose();
+    });
+
+    it('tells the user\'s part (isQuiet) apart from other work (isBusy)', () => {
+        const el = list();
+        let busy = true;
+        const gate = createIdleGate(el, { quietMs: 500, isBusy: () => busy });
+        expect(gate.isQuiet()).toBe(true);
+        expect(gate.isIdle()).toBe(false);
+        busy = false;
+        el.dispatchEvent(new Event('pointerenter'));
+        expect(gate.isQuiet()).toBe(false);
+        gate.dispose();
+    });
+
+    it('waits while the pointer is over the element, then a quiet period after it leaves', async () => {
+        const el = list();
+        const gate = createIdleGate(el, { quietMs: 500 });
+        const run = vi.fn();
+        el.dispatchEvent(new Event('pointerenter'));
+        gate.whenIdle(run);
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(run).not.toHaveBeenCalled();
+        el.dispatchEvent(new Event('pointerleave'));
+        await vi.advanceTimersByTimeAsync(499);
+        expect(run).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(run).toHaveBeenCalledTimes(1);
+        gate.dispose();
+    });
+
+    it('waits while a press lasts (a scrollbar drag) and while the element scrolls', async () => {
+        const el = list();
+        const gate = createIdleGate(el, { quietMs: 500 });
+        const run = vi.fn();
+        el.dispatchEvent(new Event('pointerdown'));
+        gate.whenIdle(run);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(run).not.toHaveBeenCalled();
+        window.dispatchEvent(new Event('pointerup'));
+        await vi.advanceTimersByTimeAsync(300);
+        el.dispatchEvent(new Event('scroll'));
+        await vi.advanceTimersByTimeAsync(300);
+        expect(run).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(200);
+        expect(run).toHaveBeenCalledTimes(1);
+        gate.dispose();
+    });
+
+    it('ends a press when the window loses focus (a release outside the window never arrives)', async () => {
+        const el = list();
+        const gate = createIdleGate(el, { quietMs: 500 });
+        const run = vi.fn();
+        el.dispatchEvent(new Event('pointerdown'));
+        gate.whenIdle(run);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(run).not.toHaveBeenCalled();
+        window.dispatchEvent(new Event('blur'));
+        await vi.advanceTimersByTimeAsync(500);
+        expect(run).toHaveBeenCalledTimes(1);
+        gate.dispose();
+    });
+
+    it('counts typing in a watched input (the search box) as use', async () => {
+        const el = list();
+        const input = document.createElement('input');
+        document.body.appendChild(input);
+        const gate = createIdleGate(el, { quietMs: 500, watch: [input, null] });
+        input.dispatchEvent(new Event('input'));
+        const run = vi.fn();
+        gate.whenIdle(run);
+        expect(run).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(500);
+        expect(run).toHaveBeenCalledTimes(1);
+        gate.dispose();
+    });
+
+    it('looks at a busy state without events of its own again after each quiet period', async () => {
+        let busy = true;
+        const gate = createIdleGate(list(), { quietMs: 500, isBusy: () => busy });
+        const run = vi.fn();
+        gate.whenIdle(run);
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(run).not.toHaveBeenCalled();
+        busy = false;
+        await vi.advanceTimersByTimeAsync(500);
+        expect(run).toHaveBeenCalledTimes(1);
+        gate.dispose();
+    });
+
+    it('keeps only the newest deferred change, and a cancelled or disposed one never runs', async () => {
+        const el = list();
+        const gate = createIdleGate(el, { quietMs: 500 });
+        el.dispatchEvent(new Event('pointerenter'));
+        const older = vi.fn();
+        const newer = vi.fn();
+        gate.whenIdle(older);
+        const cancel = gate.whenIdle(newer);
+        el.dispatchEvent(new Event('pointerleave'));
+        await vi.advanceTimersByTimeAsync(500);
+        expect(older).not.toHaveBeenCalled();
+        expect(newer).toHaveBeenCalledTimes(1);
+
+        el.dispatchEvent(new Event('pointerenter'));
+        const cancelled = vi.fn();
+        gate.whenIdle(cancelled)();
+        const disposed = vi.fn();
+        gate.whenIdle(disposed);
+        gate.dispose();
+        el.dispatchEvent(new Event('pointerleave'));
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(cancelled).not.toHaveBeenCalled();
+        expect(disposed).not.toHaveBeenCalled();
+        expect(gate.isIdle()).toBe(false);
+        cancel(); // a cancel after it ran is a no-op
+    });
+});
