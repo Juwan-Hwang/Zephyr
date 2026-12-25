@@ -117,6 +117,11 @@ impl RetryRequest {
     {
         for _ in 0..2 {
             match attempt().await {
+                Err(Failure::Busy) => {
+                    // The worker has already released its writer and both
+                    // lifecycle guards. Re-read the original exit after delay.
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
                 Err(Failure::Stale) => {}
                 outcome => return outcome,
             }

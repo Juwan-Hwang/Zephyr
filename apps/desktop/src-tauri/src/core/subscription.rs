@@ -626,37 +626,58 @@ pub(crate) async fn with_normal_download<T>(
     Ok(result)
 }
 
+#[derive(Debug)]
+pub(crate) enum ModeLockError {
+    Busy(&'static str),
+    Unverified(String),
+}
+
+impl From<ModeLockError> for String {
+    fn from(issue: ModeLockError) -> Self {
+        match issue {
+            ModeLockError::Busy(message) => message.to_owned(),
+            ModeLockError::Unverified(message) => message,
+        }
+    }
+}
+
 /// Keep a full runtime overlay ordered with user and temporary mode changes.
 pub(crate) async fn lock_mode_for_overlay(
     app: &AppHandle,
-) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+) -> Result<tokio::sync::OwnedMutexGuard<()>, ModeLockError> {
     lock_mode_for_marker(global_mode_restore_path(app)).await
 }
 
 async fn lock_mode_for_marker(
     path: Option<std::path::PathBuf>,
-) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+) -> Result<tokio::sync::OwnedMutexGuard<()>, ModeLockError> {
     let guard = tokio::time::timeout(
         Duration::from_millis(1500),
         GLOBAL_MODE_LOCK.clone().lock_owned(),
     )
     .await
-    .map_err(|_elapsed| "Proxy mode is changing; retry the runtime update".to_owned())?;
+    .map_err(|_elapsed| ModeLockError::Busy("Proxy mode is changing; retry the runtime update"))?;
     // Temporary downloads release the mode lock while streaming. A full
     // reload would reset their selected route, so wait for their restore.
     if GLOBAL_FALLBACK_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err("Subscription fallback is active; retry the runtime update".to_owned());
+        return Err(ModeLockError::Busy(
+            "Subscription fallback is active; retry the runtime update",
+        ));
     }
-    let marker = path.ok_or("Cannot determine subscription mode restoration state")?;
+    let marker = path.ok_or_else(|| {
+        ModeLockError::Unverified("Cannot determine subscription mode restoration state".to_owned())
+    })?;
     tokio::task::spawn_blocking(move || {
         // Keep mode ownership even if the awaiting overlay is cancelled.
         let marker_guard = lock_marker_io();
-        require_absent_restore_markers(&marker)?;
+        require_absent_restore_markers(&marker).map_err(ModeLockError::Unverified)?;
         drop(marker_guard);
         Ok(guard)
     })
     .await
-    .map_err(|error| format!("Subscription restoration check failed: {error}"))?
+    .map_err(|error| {
+        ModeLockError::Unverified(format!("Subscription restoration check failed: {error}"))
+    })?
 }
 
 #[allow(clippy::filetype_is_file)] // Only regular readable files may prove neutralization.

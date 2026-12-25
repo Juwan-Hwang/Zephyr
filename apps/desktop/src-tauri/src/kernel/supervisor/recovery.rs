@@ -58,6 +58,8 @@ pub trait SessionHost<B = NativeBinding, R = NativeRun> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
+    /// The admission callback did not run. No retry was charged.
+    Busy,
     Stale,
     Stopped,
     StartFailed,

@@ -1,7 +1,7 @@
 //! Exit delivery stays lossless. Each task can only act on its original dead
 //! process. The retry budget and the journal are rechecked at admission.
 use super::{
-    authorize, crypto, eligible, install, user_stopped_since, AppHandle, CoreState, Failure,
+    authorize, crypto, eligible, install, user_stopped_since, AppHandle, CoreState, Failure, Issue,
     Lifecycle, NativeBinding, NativeOwner, Store, Supervisor,
 };
 use crate::{
@@ -87,9 +87,10 @@ impl ExtensionExit {
         })
         .await
         .map_err(|_worker| Failure::Frozen)??;
-        let lifecycle = Lifecycle::acquire(app)
-            .await
-            .map_err(|_busy| Failure::Frozen)?;
+        let lifecycle = Lifecycle::acquire(app).await.map_err(|issue| match issue {
+            Issue::Busy => Failure::Busy,
+            _ => Failure::Frozen,
+        })?;
         let handle = app.clone();
         tokio::task::spawn_blocking(move || {
             let sources = death.current(&handle)?;
@@ -101,7 +102,7 @@ impl ExtensionExit {
             let mut store = Store::existing(&home)
                 .map_err(|issue| {
                     if issue.kind() == std::io::ErrorKind::WouldBlock {
-                        Failure::Stale
+                        Failure::Busy
                     } else {
                         Failure::Frozen
                     }
@@ -167,8 +168,7 @@ impl Admission<'_> {
                 .map_err(|_owner| Failure::Stale)?;
                 let admission = self
                     .lifecycle
-                    .with_config(|| Ok(plan.admit(store, supervisor, &mut host)))
-                    .map_err(|_busy| Failure::Frozen)??;
+                    .admit_retry(|| plan.admit(store, supervisor, &mut host))?;
                 let live = admission.launch(&mut host)?;
                 self.check_stop(store)?;
                 host.publish_retry(live, (), fallback)
@@ -196,8 +196,7 @@ impl Admission<'_> {
                 .map_err(|_owner| Failure::Stale)?;
                 let admission = self
                     .lifecycle
-                    .with_config(|| Ok(plan.admit(store, supervisor, &mut host)))
-                    .map_err(|_busy| Failure::Frozen)??;
+                    .admit_retry(|| plan.admit(store, supervisor, &mut host))?;
                 let live = admission.launch_managed(&mut host)?;
                 self.check_stop(store)?;
                 host.publish_retry(live, access.clone(), fallback)
@@ -228,7 +227,7 @@ fn writer(home: &Path) -> Result<Store, Failure> {
             Err(_) => return Err(Failure::Frozen),
         }
     }
-    Err(Failure::Stale)
+    Err(Failure::Busy)
 }
 
 pub(crate) fn dispatch(app: &AppHandle, report: &ExitReport) {
@@ -245,7 +244,7 @@ pub(crate) fn dispatch(app: &AppHandle, report: &ExitReport) {
         let status = match death.recover(&handle).await {
             Ok(status) => status,
             Err(Failure::Stale | Failure::Stopped) => return,
-            Err(Failure::Frozen) => "frozen",
+            Err(Failure::Busy | Failure::Frozen) => "frozen",
             Err(Failure::StartFailed | Failure::RecoveryFailed) => "recovery_failed",
         };
         crate::backend_event::emit_to_main(

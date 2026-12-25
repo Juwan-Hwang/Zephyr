@@ -2,7 +2,8 @@
 //! is scoped to one admission or publication and cannot escape the callback.
 use super::{managed, providers, Admission, AppHandle, Delivery, Issue};
 use crate::core_manager::core::{
-    subscription::lock_mode_for_overlay, wait_for_start_lock, StartLockWait, CORE_START_LOCK,
+    subscription::{lock_mode_for_overlay, ModeLockError},
+    wait_for_start_lock, StartLockWait, CORE_START_LOCK,
 };
 use crate::kernel::supervisor::recovery::Failure;
 use std::sync::{Arc, Mutex, TryLockError};
@@ -48,7 +49,10 @@ impl Lifecycle {
             .ok_or(Issue::Busy)?;
         let mode = lock_mode_for_overlay(app)
             .await
-            .map_err(|_reason| Issue::Busy)?;
+            .map_err(|issue| match issue {
+                ModeLockError::Busy(_) => Issue::Busy,
+                ModeLockError::Unverified(_) => Issue::Unavailable,
+            })?;
         Ok(Self {
             _mode: mode,
             _start: start,
@@ -81,6 +85,25 @@ impl Lifecycle {
     ) -> Result<T, managed::Error> {
         try_publish(self.files, publish)
     }
+
+    pub(super) fn admit_retry<T>(
+        &self,
+        admit: impl FnOnce() -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        try_admit_retry(self.files, admit)
+    }
+}
+
+fn try_admit_retry<T>(
+    files: &Mutex<()>,
+    admit: impl FnOnce() -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    // Only a lock miss before the callback can requeue an exit. In particular,
+    // a failed journal write after charging a retry must remain frozen.
+    try_publish(files, || Ok(admit())).map_err(|issue| match issue {
+        managed::Error::State(Issue::Busy) => Failure::Busy,
+        _ => Failure::Frozen,
+    })?
 }
 
 fn try_publish<T>(
@@ -99,6 +122,58 @@ fn try_publish<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_contention_before_admission_may_retry_an_exit() {
+        use crate::kernel::supervisor::retry::RetryRequest;
+        use std::cell::Cell;
+        for (case, expected, attempts, charges) in [
+            ("released", Ok(()), 2, 1),
+            ("stop", Err(Failure::Stopped), 2, 0),
+            ("poisoned", Err(Failure::Frozen), 1, 0),
+            ("uncertain", Err(Failure::Frozen), 1, 1),
+            ("held", Err(Failure::Busy), 3, 0),
+        ] {
+            let files = Mutex::new(());
+            if case == "poisoned" {
+                let _ = std::panic::catch_unwind(|| {
+                    let _guard = files.lock().unwrap();
+                    panic!("interrupted config write");
+                });
+            }
+            let rounds = Cell::new(0);
+            let admitted = Cell::new(0);
+            let stopped = Cell::new(false);
+            let result = RetryRequest::reschedule(|| async {
+                if rounds.get() > 0 {
+                    assert!(files.try_lock().is_ok());
+                }
+                rounds.set(rounds.get() + 1);
+                if stopped.get() {
+                    return Err(Failure::Stopped);
+                }
+                let _writer = (case == "held"
+                    || (rounds.get() == 1 && matches!(case, "released" | "stop")))
+                .then(|| files.lock().unwrap());
+                let outcome = try_admit_retry(&files, || {
+                    admitted.set(admitted.get() + 1);
+                    if case == "uncertain" {
+                        Err(Failure::Frozen)
+                    } else {
+                        Ok(())
+                    }
+                });
+                stopped.set(case == "stop");
+                outcome
+            })
+            .await;
+            assert_eq!(
+                (result, rounds.get(), admitted.get()),
+                (expected, attempts, charges),
+                "{case}"
+            );
+        }
+    }
 
     #[test]
     fn network_and_stop_epochs_invalidate_even_an_idle_plan() {

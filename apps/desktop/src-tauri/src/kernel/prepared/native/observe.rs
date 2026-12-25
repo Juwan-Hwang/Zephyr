@@ -88,7 +88,7 @@ pub(in crate::kernel::prepared) fn schedule(
                         let status = match failure {
                             Failure::StartFailed => "start_failed",
                             Failure::RecoveryFailed => "recovery_failed",
-                            Failure::Frozen => "frozen",
+                            Failure::Busy | Failure::Frozen => "frozen",
                             Failure::Stopped | Failure::Stale => return,
                         };
                         notify(&app, change, status);
