@@ -487,8 +487,21 @@ async fn drain_connections_if_alive(port: u16, secret_val: &str) {
 #[cfg(target_os = "windows")]
 const WINDOWS_KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+fn persist_kernel_stop(app: &AppHandle) -> Result<(), String> {
+    let root = resolve_app_paths(app)?.app_data_dir.join("kernels");
+    zephyr_kernel_install::recovery::Store::request_stop(&root)
+        .map_err(|_io| "Failed to persist kernel stop".to_owned())
+}
+
 /// Terminate children by handle, including a start still awaiting readiness.
-pub fn kill_cores_on_exit(_app: &AppHandle) {
+pub fn kill_cores_on_exit(app: &AppHandle) {
+    if persist_kernel_stop(app).is_err() {
+        emit_warn!(
+            Core,
+            CORE_STOP_FAILED,
+            "Failed to persist kernel stop on exit"
+        );
+    }
     Supervisor::terminate_owned();
     #[cfg(target_os = "windows")]
     win_job::terminate_all(WINDOWS_KILL_WAIT);
@@ -4424,6 +4437,14 @@ pub(super) fn terminate_child_process(child: ManagedChild) -> Result<(), String>
 /// Internal: stop the core process (no rate limiter reset).
 pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String> {
     let _diagnostics = crate::speed_test::ReloadGuard::acquire();
+    // During handoff the foreground slot may be temporarily empty. Persist
+    // the user's request before sampling it, including during application quit.
+    let deliberate = USER_STOPS_RUNNING.load(std::sync::atomic::Ordering::SeqCst) > 0;
+    let persisted = if deliberate {
+        persist_kernel_stop(app)
+    } else {
+        Ok(())
+    };
     let native = {
         let lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
         lock.native_session()
@@ -4431,13 +4452,18 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
     };
     if let Some(request) = native {
         let root = resolve_app_paths(app)?.app_data_dir.join("kernels");
-        let mut store = zephyr_kernel_install::recovery::Store::existing(&root)
-            .map_err(|_io| "Native recovery is busy or unavailable")?
-            .ok_or("Missing native recovery record")?;
-        request
-            .execute(&mut store, &state.0)
-            .map_err(|_io| "Native stop requires reconciliation")?;
-        drop(store);
+        match zephyr_kernel_install::recovery::Store::existing(&root) {
+            Ok(Some(mut store)) => request.execute(&mut store, &state.0),
+            Err(error)
+                if deliberate
+                    && persisted.is_ok()
+                    && error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                request.interrupt(&state.0)
+            }
+            Ok(None) | Err(_) => return Err("Native recovery is busy or unavailable".to_owned()),
+        }
+        .map_err(|_io| "Native stop requires reconciliation")?;
         let handle = app.clone();
         std::thread::spawn(move || crate::tray::refresh_tray_icon(&handle));
         return Ok(());
@@ -4531,7 +4557,7 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
         return Err(err);
     }
 
-    Ok(())
+    persisted
 }
 
 // Stop and prepared-build rollback must not recreate each other's retired file.

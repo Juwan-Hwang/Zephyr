@@ -112,7 +112,7 @@ impl Store {
         clock: Instant,
     ) -> io::Result<Result<Retry, Limit>> {
         let journal = self.read()?;
-        if journal.resume() != Resume::Normal {
+        if journal.resume() != Resume::Normal || self.stop_requested()? {
             return Err(invalid());
         }
         let role_name = match role {
@@ -153,6 +153,7 @@ impl Store {
             || ticket.installation != super::identity(&self.owner)?
             || journal.revision() != ticket.revision
             || journal.resume() != Resume::Normal
+            || self.stop_requested()?
         {
             return Err(invalid());
         }
@@ -264,6 +265,24 @@ mod tests {
         assert!(store
             .admit(expired, 32_000, due + Duration::from_secs(31))
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_stop_vetoes_sleeping_ticket_before_the_writer_reconciles() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut store = Store::acquire(home.path())?;
+        let stopped = store.update(&Journal::default(), Journal::stop)?;
+        let running = store.update(&stopped, Journal::start_after_stop)?;
+        let clock = Instant::now();
+        let pending = ticket(&store, 1, 0, clock)?;
+        Store::request_stop(home.path())?;
+        assert_eq!(store.read()?, running);
+        assert!(store
+            .admit(pending, 1000, clock + Duration::from_secs(1))
+            .is_err());
+        assert!(ticket(&store, 2, 1000, clock).is_err());
+        assert!(store.read_slot("retry-sing-box-primary.v1")?.is_none());
         Ok(())
     }
 

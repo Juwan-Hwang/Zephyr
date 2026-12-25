@@ -168,7 +168,12 @@ impl NativePlan {
         } = self;
         ticket.check().map_err(Issue::from)?;
         let previous = Self::current(app, base, &sockets)?;
-        let journal = store.read().map_err(|_error| Issue::Recovery)?;
+        let journal = if previous.is_none() {
+            store.reconcile_stop()
+        } else {
+            store.read()
+        }
+        .map_err(|_error| Issue::Recovery)?;
         let mut pending = Some(
             candidate
                 .reserve(store, &journal, previous, None)

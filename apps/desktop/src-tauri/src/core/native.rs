@@ -84,6 +84,21 @@ impl NativeSession {
 }
 
 impl NativeStop {
+    /// The user has already persisted a stop while a transition owns the
+    /// writer. Take only the captured handle, never a later replacement.
+    pub(crate) fn interrupt(self, state: &std::sync::Mutex<CoreData>) -> std::io::Result<()> {
+        let mut slot = state.lock().map_err(|_poison| changed())?;
+        if slot
+            .native_session()
+            .is_none_or(|s| s.snapshot != self.snapshot)
+        {
+            return Err(changed());
+        }
+        let child = slot.retire_native(self.owner).ok_or_else(changed)?;
+        drop(slot);
+        child.terminate()
+    }
+
     /// Hold the installation writer until the child has actually exited. A
     /// stale UI request may neither stop nor mark a replacement as stopped.
     pub fn execute(
@@ -111,8 +126,7 @@ impl NativeStop {
         if journal.resume() != Resume::Stopped {
             store.update(&journal, Journal::stop)?;
         }
-        let child = lock()?.retire_native(self.owner).ok_or_else(stale)?;
-        child.terminate()
+        self.interrupt(state)
     }
 }
 

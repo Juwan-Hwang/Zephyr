@@ -157,6 +157,9 @@ impl NativeReservation {
     /// Call under the short admission guard after revalidating the source,
     /// intent, stop epoch, endpoint ownership and current process generation.
     pub fn begin(self, store: &mut Store) -> io::Result<NativeApplying> {
+        if store.stop_requested()? {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let expected = store.update(&self.expected, |j| j.apply(self.change, self.base))?;
         Ok(NativeApplying {
             expected,
@@ -269,7 +272,7 @@ impl<'a> Rollback<'a, '_> {
         if expected.resume() == Resume::Stopped {
             return Err(Failure::Stopped);
         }
-        if host.stopping() {
+        if host.stopping() || store.stop_requested().map_err(|_io| Failure::Frozen)? {
             store
                 .update(expected, Journal::stop)
                 .map_err(|_io| Failure::Frozen)?;

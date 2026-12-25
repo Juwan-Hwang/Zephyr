@@ -95,21 +95,28 @@ impl Store {
         Ok(())
     }
 
+    /// A malformed marker or inaccessible directory cannot authorize a run.
+    pub fn stop_requested(&self) -> io::Result<bool> {
+        self.verify()?;
+        match open_private(&self.root.join(STOP)) {
+            Ok(file) if file.metadata()?.len() == 0 => Ok(true),
+            Ok(_) => Err(invalid()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Fold a veto into the journal before deleting it. A crash on either
     /// side of the rename is safe. Only startup and an explicit admission
     /// may consume it, with the in-memory stop epoch still checked at apply.
     pub fn reconcile_stop(&mut self) -> io::Result<Journal> {
         let journal = self.read()?;
-        let marker = self.root.join(STOP);
-        match open_private(&marker) {
-            Ok(file) if file.metadata()?.len() == 0 => drop(file),
-            Ok(_) => return Err(invalid()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(journal),
-            Err(error) => return Err(error),
+        if !self.stop_requested()? {
+            return Ok(journal);
         }
         let stopped = self.update(&journal, Journal::stop)?;
         self.verify()?;
-        fs::remove_file(marker)?;
+        fs::remove_file(self.root.join(STOP))?;
         #[cfg(unix)]
         File::open(&self.root)?.sync_all()?;
         Ok(stopped)
@@ -372,7 +379,9 @@ mod tests {
         let mut store = Store::acquire(home)?;
         let ready = store.reserve(&store.read()?, TARGET, None, &[material()?])?;
         let applying = store.update(&ready, |j| j.apply(TARGET, None))?;
+        assert!(!store.stop_requested()?);
         Store::request_stop(home)?;
+        assert!(store.stop_requested()?);
         Store::request_stop(home)?;
         let observed = store.update(&applying, |j| j.verified(TARGET))?;
         drop(store);
@@ -383,6 +392,7 @@ mod tests {
         assert!(!writer.root.join(STOP).exists());
         Store::request_stop(home)?;
         let repeated = writer.reconcile_stop()?;
+        assert!(!writer.stop_requested()?);
         assert_eq!(repeated.resume(), Resume::Stopped);
         assert!(repeated.revision() > journal.revision());
         Ok(())
