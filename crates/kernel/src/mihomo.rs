@@ -1,5 +1,7 @@
 //! The mihomo adapter.
 
+mod choices;
+pub use choices::Choices;
 pub mod dist;
 mod launch;
 
