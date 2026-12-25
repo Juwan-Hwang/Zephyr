@@ -172,3 +172,48 @@ class Resolution(unittest.TestCase):
         self.assertCountEqual(dns.events, expected)
         methods = [b'CONNECT', b'GET'] if mode == 'node' else [b'GET']
         self.assertEqual(web.events, methods if dial else [])
+
+    def test_pinned_root_dot_and_rejection(self):
+        with serve(socketserver.UDPServer((IP, 0), Upstream)) as dns, \
+                serve(socketserver.TCPServer((IP, 0), Receiver)) as web:
+            dns.answers = {1: socket.inet_aton(IP)}
+            for field, values, root, child in [
+                ('domain', ['foo.invalid', 'foo.invalid.'], True, False),
+                ('domain_suffix', ['foo.invalid', 'foo.invalid.'], True, True),
+                ('domain_suffix', ['.foo.invalid', '.foo.invalid.'], False, True),
+                ('domain_keyword', ['foo'], True, True),
+                ('domain_regex', [r'(?i)^FoO\.invalid[.]?$'], True, False),
+            ]:
+                for inline in (False, True):
+                    with self.subTest(field=field, values=values, inline=inline):
+                        self.check_reject(dns, web, {field: values}, inline, root, child)
+            self.check_reject(dns, web, None, False, True, False)
+
+    def check_reject(self, dns, web, predicate, inline, root, child):
+        def configure(config):
+            route = config['route']
+            if predicate is None:
+                config['dns']['servers'].append({'type': 'hosts', 'tag': 'local-hosts',
+                                                 'predefined': {'localhost': IP}})
+                route['rules'].extend([
+                    {'domain': ['localhost', 'localhost.'], 'action': 'resolve', 'server': 'local-hosts'},
+                    {'ip_cidr': ['127.0.0.0/8'], 'action': 'reject'}])
+            elif inline:
+                route['rule_set'] = [{'type': 'inline', 'tag': 'list', 'rules': [predicate]}]
+                route['rules'].append({'rule_set': ['list'], 'action': 'reject'})
+            else:
+                route['rules'].append({**predicate, 'action': 'reject'})
+
+        name = 'foo.invalid' if predicate else 'localhost'
+        cases = [(name, root), (name + '.', root), (name.upper() + '.', root), ('other.invalid', False)]
+        if predicate:
+            cases.append(('a.foo.invalid.', child))
+        with managed(self.exe, dns, configure) as (_, mixed):
+            for host, denied in cases:
+                with self.subTest(host=host):
+                    web.events.clear()
+                    dns.events.clear()
+                    self.assertEqual(request(mixed, host, web.server_address[1]), 502 if denied else 204)
+                    self.assertEqual(web.events, [] if denied else [b'GET'])
+                    if denied:
+                        self.assertFalse(dns.events)
