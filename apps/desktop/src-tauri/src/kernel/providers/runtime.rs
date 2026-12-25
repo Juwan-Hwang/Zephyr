@@ -160,7 +160,7 @@ mod tests {
             route.dns.overlay = overlay;
             let previous = core.run_ref();
             core.record_applied(
-                Some(crate::kernel::state::AcceptedText::new(base.to_owned())),
+                Some(crate::kernel::state::AcceptedText::new(base)),
                 None,
                 route.report,
                 route.dns,

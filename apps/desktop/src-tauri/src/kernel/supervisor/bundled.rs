@@ -336,7 +336,7 @@ mod tests {
         core.set_last_proxy_endpoint(Some(proxy));
         core.set_confirmed_runtime_config(Some(config.clone()));
         assert!(Capture::read(&core).is_none());
-        let mut text = AcceptedText::new(config.clone());
+        let mut text = AcceptedText::new(config.as_str());
         text.profile = Some(Arc::new(ProfileSource {
             name: "sample".to_owned(),
             original: "# preserved\r\nmode: rule\r\n".to_owned(),

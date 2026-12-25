@@ -436,7 +436,7 @@ mod tests {
         let effective = "mode: rule\ndns: {enable: false}\nx-origin: custom\n";
         let projected = "mode: rule\ndns: {enable: false}\n";
         for overlay in [true, false] {
-            let mut accepted = AcceptedText::new(base.to_owned());
+            let mut accepted = AcceptedText::new(base);
             accepted.dns_input = Some(effective.to_owned());
             accepted.projection = Some(projected.to_owned());
             let dns = EffectiveDns {

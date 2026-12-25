@@ -45,16 +45,16 @@ pub struct ProfileSource {
 /// Its actual input cannot be inferred from the enable flag.
 #[derive(Clone)]
 pub struct AcceptedText {
-    base: Arc<String>,
+    base: Arc<str>,
     pub(crate) profile: Option<Arc<ProfileSource>>,
     pub(crate) dns_input: Option<String>,
     pub(crate) projection: Option<String>,
 }
 
 impl AcceptedText {
-    pub(crate) fn new(base: String) -> Self {
+    pub(crate) fn new(base: impl Into<Arc<str>>) -> Self {
         Self {
-            base: Arc::new(base),
+            base: base.into(),
             profile: None,
             dns_input: None,
             projection: None,
@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn dns_keeps_source_and_base_but_replaces_the_previous_delivery() -> Result<(), &'static str> {
         use super::{AcceptedText, Arc, ProfileSource};
-        let mut text = AcceptedText::new("mode: rule".to_owned());
+        let mut text = AcceptedText::new("mode: rule");
         let profile = Arc::new(ProfileSource {
             name: "selected.yaml".to_owned(),
             original: "# source\r\nmode: rule\r\n".to_owned(),

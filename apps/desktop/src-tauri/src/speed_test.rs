@@ -765,10 +765,10 @@ impl DiagnosticRoute {
 
 #[must_use]
 pub fn injected_route(yaml: &serde_yaml::Value) -> DiagnosticRoute {
-    route_with_base(yaml, serde_yaml::to_string(yaml).ok())
+    route_with_base(yaml, serde_yaml::to_string(yaml).ok().as_deref())
 }
 
-pub(crate) fn route_with_base(yaml: &serde_yaml::Value, base: Option<String>) -> DiagnosticRoute {
+pub(crate) fn route_with_base(yaml: &serde_yaml::Value, base: Option<&str>) -> DiagnosticRoute {
     let root = untagged_root(yaml);
     DiagnosticRoute {
         listener: injected_listener(root),
@@ -841,7 +841,7 @@ pub fn held_port(app: &tauri::AppHandle) -> Option<u16> {
 #[must_use]
 pub fn route_from_config(config: &str) -> DiagnosticRoute {
     serde_yaml::from_str(config)
-        .map(|yaml| route_with_base(&yaml, Some(config.to_owned())))
+        .map(|yaml| route_with_base(&yaml, Some(config)))
         .unwrap_or_default()
 }
 
