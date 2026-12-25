@@ -1158,11 +1158,11 @@ async fn run_prism_apply_task(
     //    API failure detection.
     let is_core_running = {
         if let Some(core_state) = app.try_state::<crate::CoreState>() {
-            if let Ok(mut guard) = core_state.0.lock() {
-                if guard.native_session().is_some() {
+            if let Ok(guard) = core_state.0.lock() {
+                if guard.extension_session().is_some() {
                     return ApplyOutcome::Deferred;
                 }
-                match guard.process_mut() {
+                match guard.process() {
                     Some(child) => match child.try_wait() {
                         Ok(None) => true,
                         Ok(Some(_)) => false,

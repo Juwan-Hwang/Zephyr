@@ -2478,8 +2478,11 @@ fn store_child_in_core_state(
         Ok(guard) => guard,
         Err(e) => return Err((child, e)),
     };
-    if lock.native_session().is_some() {
-        return Err((child, "Native kernel already owns the session".to_owned()));
+    if lock.extension_session().is_some() {
+        return Err((
+            child,
+            "Extension kernel already owns the session".to_owned(),
+        ));
     }
     lock.set_last_secret(resolved_secret);
     lock.set_last_config_path(active_config_name);
@@ -3034,16 +3037,16 @@ async fn start_core_locked(
     }
 
     let decision: RunningCoreDecision = {
-        let mut lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
-        if lock.native_session().is_some() {
-            return Err("Native kernel requires a prepared handoff".to_owned());
+        let lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+        if lock.extension_session().is_some() {
+            return Err("Extension kernel requires a prepared handoff".to_owned());
         }
         if lock.process().is_some() {
             // Check if the process is actually still alive before deciding what to do.
             // If mihomo crashed, the Child handle still exists but the process
             // is dead — we must restart instead of returning stale info or draining.
             let alive = lock
-                .process_mut()
+                .process()
                 .is_some_and(|p| matches!(p.try_wait(), Ok(None)));
 
             if !alive {
@@ -4451,12 +4454,12 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
     } else {
         Ok(())
     };
-    let native = {
+    let extension = {
         let lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
-        lock.native_session()
-            .map(super::native::NativeSession::stop_request)
+        lock.extension_session()
+            .map(super::session::ExtensionSession::stop_request)
     };
-    if let Some(request) = native {
+    if let Some(request) = extension {
         let root = resolve_app_paths(app)?.app_data_dir.join("kernels");
         match zephyr_kernel_install::recovery::Store::existing(&root) {
             Ok(Some(mut store)) => request.execute(&mut store, &state.0),
@@ -4467,9 +4470,9 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
             {
                 request.interrupt(&state.0)
             }
-            Ok(None) | Err(_) => return Err("Native recovery is busy or unavailable".to_owned()),
+            Ok(None) | Err(_) => return Err("Extension recovery is busy or unavailable".to_owned()),
         }
-        .map_err(|_io| "Native stop requires reconciliation")?;
+        .map_err(|_io| "Extension stop requires reconciliation")?;
         let handle = app.clone();
         std::thread::spawn(move || crate::tray::refresh_tray_icon(&handle));
         return Ok(());
@@ -4517,7 +4520,7 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
             .0
             .lock()
             .map_err(|e| format!("Failed to lock state: {e}"))?;
-        if lock.native_session().is_some() {
+        if lock.extension_session().is_some() {
             return Err("Kernel session changed during stop".to_owned());
         }
         let child = lock.take_process();
@@ -4610,7 +4613,7 @@ pub async fn get_core_uptime(app: AppHandle) -> Result<Option<u64>, String> {
     // If we have a Child handle, verify liveness via try_wait().
     // Distinguish "process exited" from "try_wait error" — only clear
     // started_at when the process actually exited.
-    if let Some(child) = lock.process_mut() {
+    if let Some(child) = lock.process() {
         match child.try_wait() {
             Ok(None) => { /* alive — proceed */ }
             Ok(Some(_)) => {

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     core_manager::{
-        core::{core_process::user_stopped_since, crypto, native::NativeOwner, tun_manager},
+        core::{core_process::user_stopped_since, crypto, session::NativeOwner, tun_manager},
         CoreState,
     },
     kernel::supervisor::{

@@ -509,7 +509,7 @@ async fn check_idle(refresh: &super::idle::RefreshHandle, mixed: u16) -> TestRes
 async fn official_native_recovery() -> TestResult {
     use super::native::NativeObservation;
     use super::recovery::{NativeBinding, Rollback, SessionHost};
-    use crate::core_manager::core::native::NativeOwner;
+    use crate::core_manager::core::session::NativeOwner;
     use std::io;
     use zephyr_kernel::recovery::{Journal, Resume, Snapshot};
     use zephyr_kernel_install::{recovery::Store, NativeSource, VerifiedBuild};
@@ -617,7 +617,7 @@ async fn official_native_recovery() -> TestResult {
         binding: prior.clone(),
         evidence,
     };
-    assert!(slot.lock().unwrap().publish_native(0, base).is_ok());
+    assert!(slot.lock().unwrap().publish_extension(0, base).is_ok());
     let (published, mut writer, monitor, mut window, mut late_window) =
         tokio::task::spawn_blocking(move || {
             let allowed = |current: &NativeBinding| {
@@ -664,7 +664,7 @@ async fn official_native_recovery() -> TestResult {
     assert!(!window.evidence_current());
     assert!(window.promote(&mut writer).is_err());
     assert_eq!(writer.read()?, watching);
-    let retired = published.lock().unwrap().retire_native(next).unwrap();
+    let retired = published.lock().unwrap().retire_extension(next).unwrap();
     super::lock(&retired.0).stop(true)?;
     assert_eq!(
         late_window.tick().await,
@@ -735,9 +735,11 @@ async fn official_native_recovery() -> TestResult {
     state.set_last_secret("old credential".to_owned());
     state.set_last_config_path(Some("previous.yaml".to_owned()));
     state.set_speed_test_group_owned(Some(true));
-    let stale = state.publish_native(1, live).expect_err("wrong revision");
+    let stale = state
+        .publish_extension(1, live)
+        .expect_err("wrong revision");
     assert_eq!(state.last_port(), Some(9090));
-    assert!(state.publish_native(0, *stale).is_ok());
+    assert!(state.publish_extension(0, *stale).is_ok());
     state.set_last_secret("late credential".to_owned());
     state.set_last_port(Some(9090));
     state.set_confirmed_runtime_config(Some("mode: direct".to_owned()));
@@ -750,7 +752,7 @@ async fn official_native_recovery() -> TestResult {
     assert!(state.speed_test_group_owned().is_none());
     assert!(state.confirmed_runtime_config().is_none());
     assert!(!state.accepts_revision(Some(999)));
-    assert!(state.retire_native(next).is_none());
+    assert!(state.retire_extension(next).is_none());
     for expected in [owner, next] {
         let exit = exits.try_recv()?.report;
         assert!(exit.requested);
@@ -823,7 +825,7 @@ async fn official_native_recovery() -> TestResult {
 #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
 async fn official_cold_recovery_stop_during_last_authorization() -> TestResult {
     use super::{recovery::NativeBinding, retry::NativeRetry};
-    use crate::core_manager::{core::native::NativeOwner, CoreData};
+    use crate::core_manager::{core::session::NativeOwner, CoreData};
     use std::{cell::Cell, io, sync::Mutex};
     use zephyr_kernel::recovery::{Change, Journal, Observation, Resume, Snapshot};
     use zephyr_kernel_install::{recovery::Store, NativeSource};
@@ -927,9 +929,11 @@ async fn official_cold_recovery_stop_during_last_authorization() -> TestResult {
     Ok(())
 }
 
-#[derive(Default)]
-struct ManagedHost {
-    active: Option<super::recovery::managed::ManagedRun>,
+type ManagedSlot<'a> =
+    crate::core_manager::core::session::SessionOwner<'a, super::recovery::managed::ManagedRun>;
+
+struct ManagedHost<'a> {
+    slot: ManagedSlot<'a>,
     commits: Vec<u64>,
 }
 
@@ -937,32 +941,27 @@ impl
     super::recovery::SessionHost<
         crate::kernel::providers::recovery::Binding,
         super::recovery::managed::ManagedRun,
-    > for ManagedHost
+    > for ManagedHost<'_>
 {
     fn stopping(&self) -> bool {
         false
     }
 
     fn retire(&mut self, transition: &zephyr_kernel::recovery::Transition) -> std::io::Result<()> {
-        if let Some(old) = self.active.take() {
-            assert_eq!(transition.displaced, Some(old.snapshot));
-            assert!(old.current());
-            old.child.terminate()?;
-        }
-        Ok(())
+        self.slot.retire(transition)
     }
 
     fn authorize(
         &self,
         binding: &crate::kernel::providers::recovery::Binding,
     ) -> std::io::Result<()> {
-        assert_eq!(binding.profile, "test");
-        Ok(())
+        self.slot.authorize(binding)
     }
 
     fn commit(&mut self, live: &super::recovery::managed::ManagedRun) -> std::io::Result<()> {
         assert!(live.current());
         assert!(matches!(live.facts.endpoint, Fact::Observed(Some(_))));
+        self.slot.commit(live)?;
         self.commits.push(live.owner.run.instance);
         if live.owner.run.instance == 3 {
             return Err(std::io::ErrorKind::PermissionDenied.into());
@@ -1035,7 +1034,19 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
     drop((proxy, controller));
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let (supervisor, _exits) = Supervisor::channel();
-        let mut host = ManagedHost::default();
+        use crate::core_manager::{
+            core::session::{Mode, NativeOwner},
+            CoreData,
+        };
+        let state = std::sync::Mutex::new(CoreData::new());
+        let allowed = |binding: &Binding| {
+            assert_eq!(binding.profile, "test");
+            Ok(())
+        };
+        let mut host = ManagedHost {
+            slot: ManagedSlot::capture(&state, 0, &|| false, &allowed)?,
+            commits: Vec::new(),
+        };
         let mut store = Store::acquire(root.path())?;
         let applying = old
             .reserve(&mut store, &Journal::default(), None, None)?
@@ -1044,7 +1055,34 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let live = applying.launch(&mut store, &supervisor, &mut host)?;
         let base = live.snapshot;
         let pid = live.child.identity();
-        host.active = Some(live);
+        let first_run = live.owner.run;
+        host.slot.publish(live)?;
+        let late_stop = {
+            let mut active = state.lock().unwrap();
+            assert_eq!(active.run_ref(), Some(first_run));
+            assert!(active.native_session().is_none());
+            assert!(active.take_process().is_none());
+            active.set_last_secret("stale".to_owned());
+            active.set_last_port(Some(1));
+            active.set_started_at(None);
+            active.mark_runtime_reload_unconfirmed();
+            active.set_last_proxy_endpoint(None);
+            assert!(active.last_secret().is_empty());
+            assert!(active.last_port().is_none());
+            assert_eq!(active.last_proxy_endpoint().unwrap().port, mixed);
+            assert_eq!(active.run_ref(), Some(first_run));
+            let session = active.extension_session().unwrap();
+            let stop = session.stop_request();
+            let Mode::Managed { audited, .. } = &session.mode else {
+                panic!("lost managed state")
+            };
+            let config = Arc::clone(audited);
+            drop(active);
+            assert!(config.bytes() == bytes);
+            stop
+        };
+        assert!(NativeOwner::capture(&state, first_run.instance, &|| false, &|_| Ok(())).is_err());
+        host.slot = ManagedSlot::capture(&state, first_run.instance, &|| false, &allowed)?;
         window
             .sample(
                 store
@@ -1090,7 +1128,19 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         assert_eq!(host.commits, [1, 3, 4]);
         assert_eq!(store.read()?.resume(), Resume::Normal);
         assert!(live_again.current());
-        live_again.child.terminate()
+        let restored = live_again.owner.run;
+        host.slot.publish(live_again)?;
+        assert!(late_stop.execute(&mut store, &state).is_err());
+        let stop = {
+            let active = state.lock().unwrap();
+            assert_eq!(active.run_ref(), Some(restored));
+            active.extension_session().unwrap().stop_request()
+        };
+        stop.execute(&mut store, &state)?;
+        store.require_retired()?;
+        assert_eq!(store.read()?.resume(), Resume::Stopped);
+        assert!(state.lock().unwrap().run_ref().is_none());
+        Ok(())
     })
     .await??;
     Ok(())

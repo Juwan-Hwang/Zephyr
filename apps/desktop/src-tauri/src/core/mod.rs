@@ -97,10 +97,10 @@ pub struct ConfigInfo {
 
 pub use zephyr_kernel::control::{ProxyEndpoint, ProxyScheme};
 
-pub mod native;
+pub mod session;
 
 pub struct CoreData {
-    native: Option<native::NativeSession>,
+    extension: Option<session::ExtensionSession>,
     process: Option<ManagedChild>,
     last_secret: String,
     last_config_path: Option<String>,
@@ -128,7 +128,7 @@ impl CoreData {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            native: None,
+            extension: None,
             process: None,
             last_secret: String::new(),
             last_config_path: None,
@@ -150,12 +150,9 @@ impl CoreData {
     pub const fn process(&self) -> Option<&ManagedChild> {
         self.process.as_ref()
     }
-    pub const fn process_mut(&mut self) -> Option<&mut ManagedChild> {
-        self.process.as_mut()
-    }
     #[must_use]
     pub const fn take_process(&mut self) -> Option<ManagedChild> {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return None;
         }
         self.process.take()
@@ -194,7 +191,7 @@ impl CoreData {
         self.speed_test_group_owned
     }
     pub fn set_speed_test_group_owned(&mut self, owned: Option<bool>) {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return;
         }
         // None also represents conflicting ownership after an uncertain
@@ -216,7 +213,7 @@ impl CoreData {
     }
     #[must_use]
     pub const fn run_ref(&self) -> Option<RunRef> {
-        if let Some(session) = &self.native {
+        if let Some(session) = &self.extension {
             return Some(session.owner.run);
         }
         match &self.applied {
@@ -233,7 +230,7 @@ impl CoreData {
     /// Some paths already number their candidates under the config lock.
     /// A late confirmation may not replace a newer approved delivery.
     pub(crate) const fn accepts_revision(&self, revision: Option<u64>) -> bool {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return false;
         }
         match (self.run_ref(), revision) {
@@ -263,7 +260,7 @@ impl CoreData {
         report: RenderReport,
         dns: crate::kernel::state::EffectiveDns,
     ) {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return;
         }
         self.applied = if self.runtime_reload_unconfirmed {
@@ -288,7 +285,7 @@ impl CoreData {
         self.runtime_reload_unconfirmed
     }
     pub fn mark_runtime_reload_unconfirmed(&mut self) {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return;
         }
         // A timed-out request can land after a later same-process reload.
@@ -307,30 +304,30 @@ impl CoreData {
     }
 
     pub fn set_process(&mut self, p: Option<ManagedChild>) {
-        if self.native.is_none() {
+        if self.extension.is_none() {
             self.process = p;
         }
     }
     pub fn set_last_secret(&mut self, s: String) {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return;
         }
         self.last_secret = s;
     }
     pub fn set_last_config_path(&mut self, p: Option<String>) {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return;
         }
         self.last_config_path = p;
     }
     pub fn set_last_custom_args(&mut self, a: Option<Vec<String>>) {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return;
         }
         self.last_custom_args = a;
     }
     pub fn set_last_port(&mut self, p: Option<u16>) {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return;
         }
         self.last_port = p;
@@ -340,19 +337,19 @@ impl CoreData {
         self.applied = None;
     }
     pub const fn set_last_proxy_endpoint(&mut self, p: Option<ProxyEndpoint>) {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return;
         }
         self.runtime_facts = RuntimeFacts::expected(p);
     }
     pub(crate) const fn set_runtime_facts(&mut self, facts: RuntimeFacts) {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return;
         }
         self.runtime_facts = facts;
     }
     pub fn set_speed_test_listener(&mut self, listener: Option<crate::speed_test::Listener>) {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return;
         }
         self.speed_test_listener = if self.runtime_reload_unconfirmed {
@@ -362,7 +359,7 @@ impl CoreData {
         };
     }
     pub fn set_last_log_path(&mut self, p: Option<String>) {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return;
         }
         self.last_log_path = p;
@@ -372,7 +369,7 @@ impl CoreData {
         self.started_at
     }
     pub fn set_started_at(&mut self, t: Option<std::time::Instant>) {
-        if self.native.is_some() {
+        if self.extension.is_some() {
             return;
         }
         if self.started_at != t {

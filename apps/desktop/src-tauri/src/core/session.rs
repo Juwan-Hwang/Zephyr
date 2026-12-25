@@ -1,61 +1,151 @@
-//! A native session has no canonical YAML or managed control plane. Publish
-//! the evidence and process together under the same `CoreState` guard.
+//! One foreground slot for supervised extensions. The checked delivery and
+//! controller are available only through a generation-bound managed session.
 use super::{CoreData, ManagedChild};
 use crate::kernel::supervisor::{
     native::NativeObservation,
-    recovery::{NativeBinding, NativeRun},
+    recovery::{NativeBinding, NativeRun, SessionHost},
     ProcessOwner,
+};
+#[cfg(target_os = "linux")]
+use crate::kernel::{
+    providers::{recovery::Binding, Effective},
+    supervisor::recovery::managed::ManagedRun,
 };
 use zephyr_kernel::{recovery::Snapshot, KernelKind};
 
-pub struct NativeSession {
+pub struct ExtensionSession {
     pub owner: ProcessOwner,
     pub snapshot: Snapshot,
-    pub binding: NativeBinding,
-    pub evidence: NativeObservation,
+    pub mode: Mode,
+}
+
+pub enum Mode {
+    Native {
+        binding: NativeBinding,
+        evidence: NativeObservation,
+    },
+    #[cfg(target_os = "linux")]
+    Managed {
+        binding: Binding,
+        audited: std::sync::Arc<zephyr_kernel::managed::AuditedConfig>,
+        effective: std::sync::Arc<Effective>,
+    },
+}
+
+pub(crate) trait ForegroundRun: Sized {
+    type Binding: Clone + Eq;
+    fn accepts(mode: &Mode) -> bool;
+    fn identity(&self) -> (ProcessOwner, Snapshot, &Self::Binding);
+    fn current(&self) -> bool;
+    fn into_state(self) -> CoreData;
+}
+
+impl ForegroundRun for NativeRun {
+    type Binding = NativeBinding;
+    fn accepts(mode: &Mode) -> bool {
+        matches!(mode, Mode::Native { .. })
+    }
+    fn identity(&self) -> (ProcessOwner, Snapshot, &NativeBinding) {
+        (self.owner, self.snapshot, &self.binding)
+    }
+    fn current(&self) -> bool {
+        self.child.native_current(self.owner)
+    }
+    fn into_state(self) -> CoreData {
+        CoreData {
+            process: Some(self.child),
+            kernel: KernelKind::SingBox,
+            instance_revision: self.owner.run.instance,
+            started_at: Some(self.started_at),
+            extension: Some(ExtensionSession {
+                owner: self.owner,
+                snapshot: self.snapshot,
+                mode: Mode::Native {
+                    binding: self.binding,
+                    evidence: self.evidence,
+                },
+            }),
+            ..CoreData::new()
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ForegroundRun for ManagedRun {
+    type Binding = Binding;
+    fn accepts(mode: &Mode) -> bool {
+        matches!(mode, Mode::Managed { .. })
+    }
+    fn identity(&self) -> (ProcessOwner, Snapshot, &Binding) {
+        (self.owner, self.snapshot, &self.binding)
+    }
+    fn current(&self) -> bool {
+        self.current()
+    }
+    fn into_state(self) -> CoreData {
+        // Keep the rotated credential in the checked configuration. Legacy
+        // port-only requests must never acquire it or modify this process.
+        CoreData {
+            process: Some(self.child),
+            kernel: KernelKind::SingBox,
+            instance_revision: self.owner.run.instance,
+            started_at: Some(self.started_at),
+            runtime_facts: self.facts,
+            extension: Some(ExtensionSession {
+                owner: self.owner,
+                snapshot: self.snapshot,
+                mode: Mode::Managed {
+                    binding: self.binding,
+                    audited: self.audited,
+                    effective: self.effective,
+                },
+            }),
+            ..CoreData::new()
+        }
+    }
 }
 
 impl CoreData {
     #[must_use]
-    pub const fn native_session(&self) -> Option<&NativeSession> {
-        self.native.as_ref()
+    pub const fn extension_session(&self) -> Option<&ExtensionSession> {
+        self.extension.as_ref()
+    }
+
+    #[must_use]
+    pub fn native_session(&self) -> Option<&ExtensionSession> {
+        self.extension
+            .as_ref()
+            .filter(|s| NativeRun::accepts(&s.mode))
     }
 
     /// A stale result returns its own handle for retirement outside the lock.
-    /// Recovery can skip the failed instance, but may never reuse its revision.
-    pub fn publish_native(&mut self, expected: u64, live: NativeRun) -> Result<(), Box<NativeRun>> {
-        let run = live.owner.run;
+    /// Recovery can skip a failed instance, but may never reuse its revision.
+    pub(crate) fn publish_extension<R: ForegroundRun>(
+        &mut self,
+        expected: u64,
+        live: R,
+    ) -> Result<(), Box<R>> {
+        let (owner, snapshot, _) = live.identity();
         if self.instance_revision != expected
             || self.started_at.is_some()
             || self.process.is_some()
+            || self.run_ref().is_some()
             || self.runtime_reload_unconfirmed
-            || run.instance <= expected
-            || run.durable().ok() != Some(live.snapshot.run)
-            || !live.child.native_current(live.owner)
+            || owner.run.instance <= expected
+            || owner.run.durable().ok() != Some(snapshot.run)
+            || !live.current()
         {
             return Err(Box::new(live));
         }
-        *self = Self {
-            process: Some(live.child),
-            kernel: KernelKind::SingBox,
-            instance_revision: run.instance,
-            started_at: Some(live.started_at),
-            native: Some(NativeSession {
-                owner: live.owner,
-                snapshot: live.snapshot,
-                binding: live.binding,
-                evidence: live.evidence,
-            }),
-            ..Self::new()
-        };
+        *self = live.into_state();
         Ok(())
     }
 
     /// Delayed exits and timers cannot take the handle from a newer owner.
     /// The caller persists the stop or restore intent before taking the child.
     #[must_use]
-    pub fn retire_native(&mut self, owner: ProcessOwner) -> Option<ManagedChild> {
-        if self.native.as_ref()?.owner != owner {
+    pub(crate) fn retire_extension(&mut self, owner: ProcessOwner) -> Option<ManagedChild> {
+        if self.extension.as_ref()?.owner != owner {
             return None;
         }
         let child = self.process.take()?;
@@ -68,33 +158,33 @@ impl CoreData {
 }
 
 /// Captured under the state lock. No lock is held across file I/O or wait.
-pub struct NativeStop {
+pub struct ExtensionStop {
     owner: ProcessOwner,
     snapshot: Snapshot,
 }
 
-impl NativeSession {
+impl ExtensionSession {
     #[must_use]
-    pub const fn stop_request(&self) -> NativeStop {
-        NativeStop {
+    pub const fn stop_request(&self) -> ExtensionStop {
+        ExtensionStop {
             owner: self.owner,
             snapshot: self.snapshot,
         }
     }
 }
 
-impl NativeStop {
+impl ExtensionStop {
     /// The user has already persisted a stop while a transition owns the
     /// writer. Take only the captured handle, never a later replacement.
     pub(crate) fn interrupt(self, state: &std::sync::Mutex<CoreData>) -> std::io::Result<()> {
         let mut slot = state.lock().map_err(|_poison| changed())?;
         if slot
-            .native_session()
+            .extension_session()
             .is_none_or(|s| s.snapshot != self.snapshot)
         {
             return Err(changed());
         }
-        let child = slot.retire_native(self.owner).ok_or_else(changed)?;
+        let child = slot.retire_extension(self.owner).ok_or_else(changed)?;
         drop(slot);
         child.terminate()
     }
@@ -108,7 +198,7 @@ impl NativeStop {
     ) -> std::io::Result<()> {
         use std::io;
         use zephyr_kernel::recovery::{Journal, Resume};
-        let stale = || io::Error::other("native session changed");
+        let stale = || io::Error::other("extension session changed");
         let journal = store.read()?;
         let active = journal.active().ok_or_else(stale)?;
         if active.change.operation != self.owner.operation
@@ -118,7 +208,7 @@ impl NativeStop {
         }
         let lock = || state.lock().map_err(|_poison| stale());
         if !lock()?
-            .native_session()
+            .extension_session()
             .is_some_and(|session| session.owner == self.owner && session.snapshot == self.snapshot)
         {
             return Err(stale());
@@ -133,27 +223,32 @@ impl NativeStop {
 /// Ownership of the foreground slot while the lifecycle guards are held.
 /// Only capture a stopped slot after reconciling any durable prior run.
 /// The two callbacks re-read stop intent and the fields this action owns.
-pub struct NativeOwner<'a> {
+pub(crate) type NativeOwner<'a> = SessionOwner<'a, NativeRun>;
+
+pub(crate) struct SessionOwner<'a, R: ForegroundRun> {
     slot: &'a std::sync::Mutex<CoreData>,
     revision: u64,
     active: Option<(ProcessOwner, Snapshot)>,
     stopping: &'a dyn Fn() -> bool,
-    allowed: &'a dyn Fn(&NativeBinding) -> std::io::Result<()>,
-    committed: Option<(ProcessOwner, Snapshot, NativeBinding)>,
+    allowed: &'a dyn Fn(&R::Binding) -> std::io::Result<()>,
+    committed: Option<(ProcessOwner, Snapshot, R::Binding)>,
     uncertain: bool,
 }
 
-impl<'a> NativeOwner<'a> {
+impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
     /// The stop callback only samples the atomic stop epoch. It must be safe
     /// to call under the foreground slot lock and cannot perform file I/O.
     pub fn capture(
         slot: &'a std::sync::Mutex<CoreData>,
         revision: u64,
         stopping: &'a dyn Fn() -> bool,
-        allowed: &'a dyn Fn(&NativeBinding) -> std::io::Result<()>,
+        allowed: &'a dyn Fn(&R::Binding) -> std::io::Result<()>,
     ) -> std::io::Result<Self> {
         let state = slot.lock().map_err(|_poison| changed())?;
-        let active = state.native_session().map(|s| (s.owner, s.snapshot));
+        let active = state
+            .extension_session()
+            .filter(|s| R::accepts(&s.mode))
+            .map(|s| (s.owner, s.snapshot));
         if state.instance_revision() != revision
             || state.runtime_reload_unconfirmed()
             || state.process().is_some() != active.is_some()
@@ -181,19 +276,20 @@ impl<'a> NativeOwner<'a> {
 
     /// Publish only the exact authorized result, after its durable transition.
     /// Drop a rejected handle outside the state mutex.
-    pub fn publish(&mut self, live: NativeRun) -> std::io::Result<()> {
+    pub fn publish(&mut self, live: R) -> std::io::Result<()> {
+        let (live_owner, live_snapshot, live_binding) = live.identity();
         if self.uncertain
             || (self.stopping)()
             || self
                 .committed
                 .as_ref()
                 .is_none_or(|(owner, snapshot, binding)| {
-                    *owner != live.owner || *snapshot != live.snapshot || *binding != live.binding
+                    *owner != live_owner || *snapshot != live_snapshot || binding != live_binding
                 })
         {
             return Err(changed());
         }
-        (self.allowed)(&live.binding)?;
+        (self.allowed)(live_binding)?;
         let mut state = self.slot.lock().map_err(|_poison| changed())?;
         // A stop can finish while authorization is reading system state. If
         // it starts after this sample, its slot lookup will see the new run.
@@ -201,7 +297,7 @@ impl<'a> NativeOwner<'a> {
             drop(state);
             return Err(changed());
         }
-        let published = state.publish_native(self.revision, live);
+        let published = state.publish_extension(self.revision, live);
         drop(state);
         published.map_err(|_retire| changed())?;
         self.committed = None;
@@ -213,7 +309,7 @@ fn changed() -> std::io::Error {
     std::io::ErrorKind::Interrupted.into()
 }
 
-impl crate::kernel::supervisor::recovery::SessionHost for NativeOwner<'_> {
+impl<R: ForegroundRun> SessionHost<R::Binding, R> for SessionOwner<'_, R> {
     fn stopping(&self) -> bool {
         (self.stopping)()
     }
@@ -242,12 +338,12 @@ impl crate::kernel::supervisor::recovery::SessionHost for NativeOwner<'_> {
             && Some(snapshot) == transition.current();
         if !(displaced || current)
             || state
-                .native_session()
+                .extension_session()
                 .is_none_or(|s| s.snapshot != snapshot)
         {
             return Err(changed());
         }
-        let child = state.retire_native(owner).ok_or_else(changed)?;
+        let child = state.retire_extension(owner).ok_or_else(changed)?;
         self.revision = state.instance_revision();
         drop(state);
         self.uncertain = true;
@@ -257,15 +353,16 @@ impl crate::kernel::supervisor::recovery::SessionHost for NativeOwner<'_> {
         Ok(())
     }
 
-    fn authorize(&self, binding: &NativeBinding) -> std::io::Result<()> {
+    fn authorize(&self, binding: &R::Binding) -> std::io::Result<()> {
         if self.uncertain || self.stopping() {
             return Err(changed());
         }
         (self.allowed)(binding)
     }
 
-    fn commit(&mut self, live: &NativeRun) -> std::io::Result<()> {
-        self.authorize(&live.binding)?;
+    fn commit(&mut self, live: &R) -> std::io::Result<()> {
+        let (owner, snapshot, binding) = live.identity();
+        self.authorize(binding)?;
         let state = self.slot.lock().map_err(|_poison| changed())?;
         if self.active.is_some()
             || self.committed.is_some()
@@ -277,7 +374,7 @@ impl crate::kernel::supervisor::recovery::SessionHost for NativeOwner<'_> {
             return Err(changed());
         }
         drop(state);
-        self.committed = Some((live.owner, live.snapshot, live.binding.clone()));
+        self.committed = Some((owner, snapshot, binding.clone()));
         Ok(())
     }
 }

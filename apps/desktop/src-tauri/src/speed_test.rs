@@ -969,7 +969,7 @@ fn recorded_listener(app: &tauri::AppHandle) -> Option<Listener> {
     use tauri::Manager as _;
     let state = app.state::<crate::core_manager::CoreState>();
     let mut core = state.0.lock().ok()?;
-    if let Some(child) = core.process_mut() {
+    if let Some(child) = core.process() {
         match child.try_wait() {
             Ok(None) => {}
             Ok(Some(_)) => {
