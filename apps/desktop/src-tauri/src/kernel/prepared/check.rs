@@ -188,6 +188,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn desktop_preflight_arguments_use_the_real_channel_parser() -> Result<(), serde_json::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Args {
+            intent: Intent,
+            on_started: tauri::ipc::JavaScriptChannelId,
+        }
+        let args: Args = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../src/kernel-client/preflight.test.json"
+        )))?;
+        let Intent::Check { kind } = args.intent;
+        assert_eq!(kind, super::super::NATIVE);
+        let _ticket_channel = args.on_started;
+        Ok(())
+    }
+
+    #[test]
     fn check_accepts_only_a_target_and_reports_indices_without_payloads(
     ) -> Result<(), serde_json::Error> {
         let check = json!({"action": "check", "kind": super::super::NATIVE.id()});

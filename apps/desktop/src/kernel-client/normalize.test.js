@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import contract from '../../../../crates/kernel/tests/control/mihomo/desktop.json';
+import preflightArgs from './preflight.test.json';
 import labels from './translations.test.json';
 import { normalize } from './normalize.js';
 import * as client from '../kernel-client.js';
@@ -144,9 +145,7 @@ describe('managed kernel preflight', () => {
         expect(await result).toBe(ready);
         controller.abort();
         send({ index: 0, message: 'late' });
-        expect(invoke.mock.calls).toEqual([['preflight_kernel', {
-            intent: { action: 'check', kind: 'sing-box' }, onStarted: '__CHANNEL__17',
-        }]]);
+        expect(invoke.mock.calls).toEqual([['preflight_kernel', preflightArgs]]);
         expect(unregisterCallback.mock.calls).toEqual([[17]]);
     });
 

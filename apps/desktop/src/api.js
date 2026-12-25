@@ -191,7 +191,7 @@ export async function invokeWithStartTicket(command, args, onTicket) {
   }
   const id = _t.transformCallback(handle);
   try {
-    return await invoke(command, { ...args, onStarted: '__CHANNEL__' + id });
+    return await invoke(command, { ...args, onStarted: '__CHANNEL__:' + id });
   } finally {
     listening = false;
     _t.unregisterCallback(id);
