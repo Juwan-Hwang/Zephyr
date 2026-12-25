@@ -1,5 +1,5 @@
-//! The generic DNS sniff rule alone does not cover unrecognised traffic on
-//! port 53. Mixed and SOCKS inbounds also ignore mihomo's udp: false.
+//! Restrict DNS interception to authorized inbounds. Mixed and SOCKS
+//! inbounds also need explicit enforcement of mihomo's udp: false.
 use crate::ImpactCode;
 use serde_json::{json, Value as Json};
 use serde_yaml::Value as Yaml;
@@ -16,7 +16,41 @@ fn active(source: &Yaml) -> Result<Option<&Yaml>, ImpactCode> {
     }
 }
 
+// The converter always emits these two rules, even for a source without
+// DNS or sniffing. An HTTP Host must not become a numeric dial's route key,
+// and a DNS frame on an ordinary proxy must still traverse the source policy.
+pub(super) fn remove_unscoped_defaults(output: &mut Json) -> Result<(), ImpactCode> {
+    let rules = output
+        .pointer_mut("/route/rules")
+        .and_then(Json::as_array_mut)
+        .ok_or(LOST)?;
+    let hijack = rules
+        .iter()
+        .position(|rule| rule.get("clash_mode").is_some())
+        .and_then(|at| at.checked_sub(1))
+        .ok_or(LOST)?;
+    if rules.first() != Some(&json!({"action":"sniff"}))
+        || rules.get(hijack) != Some(&json!({"protocol":"dns","action":"hijack-dns"}))
+    {
+        return Err(LOST);
+    }
+    rules.remove(hijack);
+    rules.remove(0);
+    Ok(())
+}
+
 pub(super) fn prefix(source: &Yaml) -> Result<Vec<Json>, ImpactCode> {
+    // No equivalent mapping yet for forced domains, protocol-specific
+    // ports and override-destination. Do not silently disable user policy.
+    if let Some(sniffer) = source.get("sniffer") {
+        let config = sniffer.as_mapping().ok_or(LOST)?;
+        if config
+            .get("enable")
+            .is_some_and(|v| v.as_bool() != Some(false))
+        {
+            return Err(LOST);
+        }
+    }
     let mut rules = Vec::new();
     if super::dns::listener(source)?.is_some() {
         rules.push(json!({"inbound":["dns-in"],"action":"hijack-dns"}));
@@ -58,6 +92,7 @@ pub(super) fn prefix(source: &Yaml) -> Result<Vec<Json>, ImpactCode> {
             json!({"inbound":restricted,"network":["udp"],"action":"reject","method":"drop"}),
         );
     }
+    rules.push(super::dns::local_rule());
     Ok(rules)
 }
 

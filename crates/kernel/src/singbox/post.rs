@@ -75,6 +75,8 @@ impl Translation {
             return Err(HostIssue::Cache);
         }
         apply_cache(&mut self, host)?;
+        super::guards::remove_unscoped_defaults(&mut self.output)
+            .map_err(|_issue| HostIssue::Protection)?;
         super::dns::scope_resolvers(&self.source, &mut self.output)
             .map_err(|_issue| HostIssue::Protection)?;
         super::dns::supply_local_address(&self.source, &mut self.output)
@@ -97,7 +99,7 @@ impl Translation {
                 return Err(HostIssue::Protection);
             }
             // A direct inbound only receives local DNS. Its dedicated hijack
-            // rule runs before sniffing, listener overrides or mode dispatch.
+            // rule runs before listener overrides or mode dispatch.
             entries.push(json!({"type":"direct","tag":"dns-in","listen":address.ip(),"listen_port":address.port()}));
         }
         let route = self
@@ -106,13 +108,11 @@ impl Translation {
             .and_then(Json::as_object_mut)
             .ok_or(HostIssue::InvalidOutput)?;
         let guards = super::guards::prefix(&self.source).map_err(|_issue| HostIssue::Protection)?;
-        if !guards.is_empty() {
-            let rules = route
-                .get_mut("rules")
-                .and_then(Json::as_array_mut)
-                .ok_or(HostIssue::Protection)?;
-            rules.splice(0..0, guards);
-        }
+        route
+            .get_mut("rules")
+            .and_then(Json::as_array_mut)
+            .ok_or(HostIssue::Protection)?
+            .splice(0..0, guards);
         route.remove("find_process");
         match setting(&self.source, "find-process-mode", "off").as_deref() {
             Some("always") => {

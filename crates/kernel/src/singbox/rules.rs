@@ -466,7 +466,7 @@ mod tests {
         let bound = pending.bind(BTreeMap::from([(provider, Arc::from(body.as_slice()))]))?;
         assert!(bound.audit_routes().is_ok());
         assert_eq!(
-            bound.managed.0.output.pointer("/route/rules/5/action"),
+            bound.managed.0.output.pointer("/route/rules/3/action"),
             Some(&json!("resolve"))
         );
         for (behavior, payload, resolve) in [
@@ -498,7 +498,7 @@ mod tests {
                     .pointer_mut("/route/rules")
                     .and_then(Value::as_array_mut)
                     .ok_or(RuleIssue::Missing)?;
-                let at = if resolve && !no_resolve { 6 } else { 7 };
+                let at = if resolve && !no_resolve { 4 } else { 5 };
                 assert_eq!(
                     rules.remove(at),
                     json!({"domain":["localhost","localhost."],"invert":true,"action":"resolve"})
@@ -584,7 +584,7 @@ mod tests {
                     .bind(BTreeMap::new())?;
                 assert!(bound.audit_routes().is_ok());
                 assert_eq!(
-                    bound.managed.0.output.pointer("/route/rules/5/rule_set/0"),
+                    bound.managed.0.output.pointer("/route/rules/3/rule_set/0"),
                     Some(&json!("server"))
                 );
             }

@@ -11,8 +11,8 @@ use std::{
 
 const LOST: ImpactCode = ImpactCode::ProtectionLost;
 
-// Every managed controller can switch to Direct. Supply this host after
-// sniffing and before listener, mode or user policy, without consulting
+// Every managed controller can switch to Direct. Supply this host
+// before listener, mode or user policy, without consulting
 // any upstream. A second resolve would overwrite the local result.
 const LOCAL: [&str; 2] = ["localhost", "localhost."];
 
@@ -34,14 +34,6 @@ pub(super) fn supply_local_address(source: &Yaml, output: &mut Json) -> Result<(
         .and_then(Json::as_array_mut)
         .ok_or(LOST)?
         .push(local_server());
-    let rules = output
-        .pointer_mut("/route/rules")
-        .and_then(Json::as_array_mut)
-        .ok_or(LOST)?;
-    if rules.first() != Some(&json!({"action":"sniff"})) {
-        return Err(LOST);
-    }
-    rules.insert(1, local_rule());
     Ok(())
 }
 
@@ -514,7 +506,6 @@ fn inbound_guards(source: &Yaml, dns: &Yaml) -> Result<Vec<Json>, ImpactCode> {
     {
         origins.push(json!({"inbound":["tun-in"],"port":[53]}));
     }
-    origins.push(json!({"protocol":["dns"]}));
     let mut guards = Vec::new();
     // Only inbound questions use dns.use-hosts. These guards precede both
     // synthesis and split policies. The built-in host has no AAAA record.

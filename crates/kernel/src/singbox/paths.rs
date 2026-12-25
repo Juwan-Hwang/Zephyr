@@ -1072,7 +1072,7 @@ mod tests {
                     .managed
                     .0
                     .output
-                    .pointer_mut("/route/rules/2")
+                    .pointer_mut("/route/rules/1")
                     .ok_or(PathIssue::Graph)? = wrong;
                 assert_eq!(candidate.audit_listeners(), Err(ImpactCode::ProtectionLost));
             }
@@ -1087,7 +1087,7 @@ mod tests {
             .and_then(Json::as_array_mut)
             .ok_or(PathIssue::Graph)?;
         rules.splice(
-            2..4,
+            1..3,
             [json!({"inbound":["one","two"], "outbound":"DIRECT"})],
         );
         assert_eq!(mixed.audit_listeners(), Err(ImpactCode::ProtectionLost));
@@ -1107,7 +1107,7 @@ mod tests {
             ("/inbounds/0/listen", json!("::")),
             ("/inbounds/1/listen_port", json!(19090)),
             ("/route/rules/0", json!({"outbound":"DIRECT"})),
-            ("/route/rules/2/outbound", json!("DIRECT")),
+            ("/route/rules/1/outbound", json!("DIRECT")),
         ] {
             let mut candidate = bound(&source)?;
             *candidate
@@ -1132,7 +1132,39 @@ mod tests {
     }
 
     #[test]
-    fn tun_and_tcp_only_listener_protection_precede_sniff_and_dispatch() -> Result<(), PathIssue> {
+    fn only_explicit_dns_inbounds_may_bypass_normal_policy() -> Result<(), PathIssue> {
+        for sniffer in ["", "sniffer: {enable: false, override-destination: true}\n"] {
+            for listen in ["", "listen: '127.0.0.1:1053', "] {
+                let text = format!("{SOURCE}{sniffer}dns: {{{listen}enable: true, nameserver: ['127.0.0.1:1153']}}\n");
+                for added in [
+                    json!({"action":"sniff"}),
+                    json!({"protocol":"dns", "action":"hijack-dns"}),
+                    json!({"inbound":["mixed-in"], "action":"hijack-dns"}),
+                ] {
+                    let mut candidate = bound(&text)?;
+                    assert!(candidate.audit_listeners().is_ok());
+                    let rules = candidate
+                        .managed
+                        .0
+                        .output
+                        .pointer_mut("/route/rules")
+                        .and_then(Json::as_array_mut)
+                        .ok_or(PathIssue::Graph)?;
+                    assert!(!rules.contains(&added));
+                    rules.insert(1, added);
+                    assert_eq!(candidate.audit_listeners(), Err(ImpactCode::ProtectionLost));
+                    assert!(candidate.finish(&[]).is_err());
+                }
+            }
+        }
+        for spec in ["{enable: true}", "{enable: bad}", "true"] {
+            assert!(bound(&format!("{SOURCE}sniffer: {spec}\n")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tun_and_tcp_only_listener_protection_precede_dispatch() -> Result<(), PathIssue> {
         let source = format!("{SOURCE}interface-name: eth0\nrouting-mark: 77\ntun: {{enable: true, dns-hijack: ['any:53','tcp://any:53'], strict-route: true, stack: system, mtu: 1400, route-exclude-address: ['192.0.2.0/24']}}\nlisteners: [{{type: mixed, listen: '127.0.0.1', name: probe, port: 7891, udp: false, proxy: G}}]\n");
         let candidate = bound(&source)?;
         candidate
@@ -1227,13 +1259,13 @@ mod tests {
                     (server == "b.invalid").then_some("dns-1")
                 );
                 assert_eq!(
-                    output.pointer("/route/rules/6"),
+                    output.pointer("/route/rules/4"),
                     Some(
                         &json!({"domain":["localhost","localhost."],"invert":true,"action":"resolve"})
                     )
                 );
                 *output
-                    .pointer_mut("/route/rules/6")
+                    .pointer_mut("/route/rules/4")
                     .ok_or(PathIssue::Graph)? = json!({"action":"sniff"});
                 assert_eq!(candidate.audit_dns(), Err(ImpactCode::ProtectionLost));
             }
@@ -1451,7 +1483,7 @@ mod tests {
             let fake = rules
                 .iter()
                 .position(|v| v.get("server") == Some(&json!("dns-fakeip")));
-            assert_eq!(fake, Some(if local { 4 } else { 0 }));
+            assert_eq!(fake, Some(if local { 2 } else { 0 }));
             if local {
                 let a = rules.get(1).ok_or(PathIssue::Graph)?;
                 assert_eq!(a.get("inbound"), Some(&json!(["dns-in"])));
@@ -1490,7 +1522,7 @@ mod tests {
                         assert_eq!(output.pointer(path), Some(&expected));
                     }
                     let action = output
-                        .pointer_mut("/route/rules/6")
+                        .pointer_mut("/route/rules/4")
                         .ok_or(PathIssue::Graph)?;
                     assert_eq!(
                         action.get("strategy"),
@@ -1818,7 +1850,7 @@ mod tests {
                         .managed
                         .0
                         .output
-                        .pointer_mut("/route/rules/5")
+                        .pointer_mut("/route/rules/3")
                         .ok_or(PathIssue::Graph)?;
                     assert_eq!(
                         guard,
@@ -1829,11 +1861,7 @@ mod tests {
                 }
             }
         }
-        for path in [
-            "/route/rules/2/action",
-            "/route/rules/3/outbound",
-            "/route/rules/4/clash_mode",
-        ] {
+        for path in ["/route/rules/1/outbound", "/route/rules/2/clash_mode"] {
             let mut candidate = bound(SOURCE)?;
             *candidate
                 .managed
@@ -1880,7 +1908,7 @@ mod tests {
                 .managed
                 .0
                 .output
-                .pointer_mut(&format!("/route/rules/5/{field}"))
+                .pointer_mut(&format!("/route/rules/3/{field}"))
                 .ok_or(PathIssue::Graph)?;
             assert_eq!(*values, expected);
             *values = json!(["FoO.invalid"]);
@@ -1915,7 +1943,7 @@ mod tests {
                         bound(&text)?.audit_routes(),
                         Ok(vec![RouteSpan {
                             source: 0..1,
-                            target: 5
+                            target: 3
                         }])
                     );
                 }
@@ -1944,43 +1972,43 @@ mod tests {
             vec![
                 RouteSpan {
                     source: 0..3,
-                    target: 5
+                    target: 3
                 },
                 RouteSpan {
                     source: 3..4,
-                    target: 6
+                    target: 4
                 },
                 RouteSpan {
                     source: 4..5,
-                    target: 8
+                    target: 6
                 },
                 RouteSpan {
                     source: 5..6,
-                    target: 9
+                    target: 7
                 }
             ]
         );
         for (path, value, index, code) in [
             (
-                "/route/rules/5/domain_suffix",
+                "/route/rules/3/domain_suffix",
                 json!(["elsewhere.test"]),
                 0,
                 ImpactCode::RejectionWeakened,
             ),
             (
-                "/route/rules/6/outbound",
+                "/route/rules/4/outbound",
                 json!("DIRECT"),
                 3,
                 ImpactCode::ImplicitDirect,
             ),
             (
-                "/route/rules/7/action",
+                "/route/rules/5/action",
                 json!("sniff"),
                 4,
                 ImpactCode::ProtectionLost,
             ),
             (
-                "/route/rules/9/method",
+                "/route/rules/7/method",
                 json!("default"),
                 5,
                 ImpactCode::RejectionWeakened,
@@ -2023,7 +2051,7 @@ mod tests {
                 .managed
                 .0
                 .output
-                .pointer_mut("/route/rules/1/domain/0")
+                .pointer_mut("/route/rules/0/domain/0")
                 .ok_or(PathIssue::Graph)? = json!("sample.invalid");
             assert!(candidate.audit_listeners().is_err());
             let server = candidate
@@ -2054,7 +2082,7 @@ mod tests {
             .managed
             .0
             .output
-            .pointer_mut("/route/rules/6/rules/0/port/0")
+            .pointer_mut("/route/rules/4/rules/0/port/0")
             .ok_or(PathIssue::Graph)? = json!(80);
         assert_eq!(
             candidate.audit_routes().err().map(|issue| issue.source),

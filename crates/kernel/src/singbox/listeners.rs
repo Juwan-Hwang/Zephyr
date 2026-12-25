@@ -143,22 +143,20 @@ fn overlaps(left: SocketAddr, right: SocketAddr) -> bool {
 }
 
 impl BoundRules {
-    /// Include the exact prefix before the generic DNS and mode rules. Extra
+    /// Include the exact prefix before the mode rules. Extra
     /// inbounds, discarded access controls and unclaimed overrides all block.
     pub fn audit_listeners(&self) -> Result<Vec<Listener>, ImpactCode> {
         let source = &self.managed.0.source;
         let public = self.managed.0.public_tags();
         let output = &self.managed.0.output;
         let modes = mode_section(output)?;
-        let end = modes.start.checked_sub(1).ok_or(LOST)?;
+        let end = modes.start;
         let prefix = output
             .pointer("/route/rules")
             .and_then(Json::as_array)
             .and_then(|rules| rules.get(..end))
             .ok_or(LOST)?;
-        let mut expected = super::guards::prefix(source)?;
-        expected.push(json!({"action":"sniff"}));
-        expected.push(super::dns::local_rule());
+        let expected = super::guards::prefix(source)?;
         let bindings = prefix.strip_prefix(expected.as_slice()).ok_or(LOST)?;
         let mut overrides = Vec::new();
         let empty = Vec::new();

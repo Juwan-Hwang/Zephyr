@@ -105,11 +105,12 @@ pub(super) fn mode_section(output: &Value) -> Result<std::ops::Range<usize>, Imp
         .enumerate()
         .filter(|(_, item)| item.get("clash_mode").is_some());
     let (at, direct) = modes.next().ok_or(lost)?;
-    let before = at.checked_sub(1).ok_or(lost)?;
-    let start = match rules.get(before) {
-        Some(rule)
-            if rule == &super::dns::direct_resolve(false)
-                || rule == &super::dns::direct_resolve(true) =>
+    let start = match at.checked_sub(1) {
+        Some(before)
+            if rules.get(before).is_some_and(|rule| {
+                rule == &super::dns::direct_resolve(false)
+                    || rule == &super::dns::direct_resolve(true)
+            }) =>
         {
             before
         }
@@ -117,8 +118,6 @@ pub(super) fn mode_section(output: &Value) -> Result<std::ops::Range<usize>, Imp
     };
     let (end, global) = modes.next().ok_or(lost)?;
     if at + 1 != end
-        || start.checked_sub(1).and_then(|i| rules.get(i))
-            != Some(&json!({"protocol":"dns", "action":"hijack-dns"}))
         || direct != &json!({"clash_mode":"direct", "outbound":"DIRECT"})
         || (global != &json!({"clash_mode":"global", "outbound":"GLOBAL"})
             && (at == start || global != &rule_guard()))
