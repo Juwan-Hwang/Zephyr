@@ -20,6 +20,41 @@ pub struct RouteIssue {
     pub code: ImpactCode,
 }
 
+// A generated tag is not a name in the source kernel. Register only
+// built-in names with a measured contract, plus explicitly named listeners.
+// None denotes a collision. The listener audit separately checks all sockets.
+struct InboundNames<'a>(std::collections::BTreeMap<&'a str, Option<&'a str>>);
+
+impl<'a> InboundNames<'a> {
+    fn collect(source: &'a Yaml) -> Self {
+        let mut names = std::collections::BTreeMap::new();
+        if source
+            .get("mixed-port")
+            .and_then(Yaml::as_u64)
+            .is_some_and(|v| v > 0)
+        {
+            names.insert("DEFAULT-MIXED", Some("mixed-in"));
+        }
+        for name in source
+            .get("listeners")
+            .and_then(Yaml::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("name")?.as_str())
+        {
+            names
+                .entry(name)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(name));
+        }
+        Self(names)
+    }
+
+    fn tag(&self, name: &str) -> Option<&str> {
+        self.0.get(name).copied().flatten()
+    }
+}
+
 struct Condition<'a> {
     field: &'static str,
     operand: Value,
@@ -244,6 +279,34 @@ enum Ordered {
 }
 
 impl BoundRules {
+    // Generated listener overrides already refer to target tags. Translate
+    // only user policy after the mode boundary, before network intersection.
+    pub(super) fn bind_inbound_names(&mut self) {
+        let names = InboundNames::collect(&self.managed.0.source);
+        let output = &mut self.managed.0.output;
+        let Ok(start) = mode_boundary(output) else {
+            return;
+        };
+        for rule in output
+            .pointer_mut("/route/rules")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .skip(start)
+        {
+            for value in rule
+                .get_mut("inbound")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(tag) = value.as_str().and_then(|name| names.tag(name)) {
+                    *value = Value::String(tag.to_owned());
+                }
+            }
+        }
+    }
+
     // submorph can see top-level CIDRs but not the downloaded contents. Move
     // its first unconditional resolve forward only at a proven batch boundary.
     // A second, read-only audit of the resulting rules is still mandatory.
@@ -333,6 +396,7 @@ impl BoundRules {
             spans: Vec::new(),
         };
         let tags = self.managed.0.public_tags();
+        let names = InboundNames::collect(source);
         if !matches!(last_target, "REJECT" | "REJECT-DROP") && !tags.contains(last_target) {
             return Err(RouteIssue {
                 source: rules.len(),
@@ -346,10 +410,18 @@ impl BoundRules {
         let mut resolved = false;
         let mut batch: Option<Batch<'_>> = None;
         for (index, rule) in rules.iter().enumerate() {
-            let item = rule
+            let mut item = rule
                 .as_str()
                 .and_then(|line| condition(line, &tags))
                 .ok_or_else(|| unknown(index))?;
+            if item.field == "inbound" {
+                let tag = item
+                    .operand
+                    .as_str()
+                    .and_then(|name| names.tag(name))
+                    .ok_or_else(|| unknown(index))?;
+                item.operand = Value::String(tag.to_owned());
+            }
             if !matches!(item.target, "REJECT" | "REJECT-DROP") && !tags.contains(item.target) {
                 return Err(RouteIssue {
                     source: index,

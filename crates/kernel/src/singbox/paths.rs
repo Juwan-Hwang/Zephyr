@@ -2229,6 +2229,41 @@ mod tests {
     }
 
     #[test]
+    fn inbound_names_are_resolved_from_the_source_not_generated_tags() -> Result<(), PathIssue> {
+        let top = SOURCE.replace("'MATCH,G'", "'IN-NAME,DEFAULT-MIXED,REJECT','MATCH,DIRECT'");
+        let mut candidate = bound(&top)?;
+        assert!(candidate.audit_routes().is_ok());
+        let field = candidate
+            .managed
+            .0
+            .output
+            .pointer_mut("/route/rules/3/inbound")
+            .ok_or(PathIssue::Graph)?;
+        assert_eq!(*field, json!(["mixed-in"]));
+        *field = json!(["DEFAULT-MIXED"]);
+        assert_eq!(candidate.audit_routes().err().map(|e| e.source), Some(0));
+        let reversed = SOURCE.replace("'MATCH,G'", "'IN-NAME,mixed-in,DIRECT','MATCH,REJECT'");
+        let custom = reversed.replace(
+            "mixed-port: 17890",
+            "listeners: [{name: mixed-in, type: mixed, listen: 127.0.0.1, port: 17890}]",
+        );
+        assert!(bound(&custom)?.finish(&[]).is_ok());
+        let collision =
+            format!("{top}listeners: [{{name: DEFAULT-MIXED, type: mixed, port: 17990}}]\n");
+        for invalid in [
+            &reversed,
+            &collision,
+            &top.replace("DEFAULT-MIXED", "unknown"),
+        ] {
+            assert_eq!(
+                bound(invalid)?.audit_routes().err().map(|e| e.source),
+                Some(0)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn route_names_cover_rooted_requests_and_preserve_regex_escapes() -> Result<(), PathIssue> {
         let config = |operand: &str| {
             SOURCE.replace("'MATCH,G'", &format!("'{operand},REJECT','MATCH,DIRECT'"))

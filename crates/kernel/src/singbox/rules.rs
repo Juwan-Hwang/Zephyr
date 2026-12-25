@@ -400,6 +400,7 @@ impl PendingRules {
             files,
             manifest,
         };
+        bound.bind_inbound_names();
         bound.resolve_rule_sets();
         bound.restrict_networks();
         Ok(bound)
