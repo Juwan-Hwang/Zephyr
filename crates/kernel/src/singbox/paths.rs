@@ -1685,6 +1685,61 @@ mod tests {
     }
 
     #[test]
+    fn route_names_cover_rooted_requests_and_preserve_regex_escapes() -> Result<(), PathIssue> {
+        let config = |operand: &str| {
+            SOURCE.replace("'MATCH,G'", &format!("'{operand},REJECT','MATCH,DIRECT'"))
+        };
+        for (line, field, expected) in [
+            (
+                "DOMAIN,FoO.invalid",
+                "domain",
+                json!(["foo.invalid", "foo.invalid."]),
+            ),
+            (
+                "DOMAIN-SUFFIX,FoO.invalid",
+                "domain_suffix",
+                json!(["foo.invalid", "foo.invalid."]),
+            ),
+            ("DOMAIN-KEYWORD,FoO", "domain_keyword", json!(["foo"])),
+            (
+                r"DOMAIN-REGEX,^FoO\.invalid$",
+                "domain_regex",
+                json!([r"(?i)^FoO\.invalid[.]?$"]),
+            ),
+            (
+                "DOMAIN-REGEX,(?i)^FoO[.]invalid$",
+                "domain_regex",
+                json!(["(?i)^FoO[.]invalid[.]?$"]),
+            ),
+        ] {
+            let mut candidate = bound(&config(line))?;
+            assert!(candidate.audit_routes().is_ok(), "{line}");
+            let values = candidate
+                .managed
+                .0
+                .output
+                .pointer_mut(&format!("/route/rules/4/{field}"))
+                .ok_or(PathIssue::Graph)?;
+            assert_eq!(*values, expected);
+            *values = json!(["FoO.invalid"]);
+            assert_eq!(
+                candidate.audit_routes().err().map(|issue| issue.code),
+                Some(ImpactCode::RejectionWeakened)
+            );
+        }
+        for bad in [
+            "DOMAIN,foo.invalid.",
+            "DOMAIN-SUFFIX,invalid.",
+            "DOMAIN-REGEX,(?-i)^Foo$",
+            r"DOMAIN-REGEX,^foo\D$",
+            "DOMAIN-REGEX,^a|b$",
+        ] {
+            assert!(bound(&config(bad))?.audit_routes().is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn regex_operands_keep_internal_commas_and_target_boundaries() -> Result<(), PathIssue> {
         use crate::singbox::routes::RouteSpan;
         for kind in ["DOMAIN-REGEX", "PROCESS-PATH-REGEX"] {

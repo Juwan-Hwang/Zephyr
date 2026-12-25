@@ -60,7 +60,7 @@ fn local_server() -> Json {
 }
 
 pub(super) fn local_rule() -> Json {
-    json!({"domain":["localhost"],"action":"resolve","server":"local-hosts"})
+    json!({"domain":["localhost","localhost."],"action":"resolve","server":"local-hosts"})
 }
 
 pub(super) fn supply_local_address(source: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {

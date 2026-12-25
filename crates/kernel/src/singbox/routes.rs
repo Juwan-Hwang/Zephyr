@@ -172,12 +172,19 @@ impl<'a> Batch<'a> {
             }
             fields.insert(next.field.to_owned(), next.operand);
         } else if self.seen.insert((next.field, next.operand.to_string())) {
-            fields
+            let items = fields
                 .entry(next.field)
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
-                .ok_or(invalid)?
-                .push(next.operand);
+                .ok_or(invalid)?;
+            if super::domains::is_domain(next.field) {
+                items.extend(
+                    super::domains::values(next.field, next.operand.as_str().ok_or(invalid)?)
+                        .ok_or(invalid)?,
+                );
+            } else {
+                items.push(next.operand);
+            }
         }
         Ok(())
     }

@@ -1,6 +1,7 @@
 //! Compare the exact headless predicates, including source-only DNS flags.
 //! A nonempty target is insufficient evidence for a partially dropped list.
 use super::RuleIssue;
+use crate::singbox::domains;
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 
@@ -51,7 +52,7 @@ pub(super) fn verify(provider: &Yaml, set: &Value) -> Result<bool, RuleIssue> {
                     .or_insert_with(|| json!([]))
                     .as_array_mut()
                     .ok_or(LOST)?
-                    .push(json!(value));
+                    .extend(domains::values(key, value).ok_or(LOST)?);
             }
             if actual != &[expected] {
                 return Err(LOST);
@@ -77,10 +78,19 @@ pub(super) fn verify(provider: &Yaml, set: &Value) -> Result<bool, RuleIssue> {
                     _ => return Err(LOST),
                 };
                 let ip = field == "ip_cidr";
+                let expected = if ip {
+                    json!([operand.trim()])
+                } else {
+                    Value::Array(
+                        domains::values(field, operand.trim())
+                            .ok_or(LOST)?
+                            .collect(),
+                    )
+                };
                 if operand.trim().is_empty()
                     || (skip && !ip)
                     || (field != "domain_regex" && operand.contains(','))
-                    || predicate != &json!({(field): [operand.trim()]})
+                    || predicate != &json!({(field): expected})
                     || requirement
                         .replace((ip, skip))
                         .is_some_and(|prior| prior != (ip, skip))

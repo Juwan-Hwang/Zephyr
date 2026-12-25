@@ -514,6 +514,36 @@ mod tests {
     }
 
     #[test]
+    fn inline_names_require_both_spellings_and_keep_provider_identity() -> Result<(), RuleIssue> {
+        let source = classical("'DOMAIN,FoO.invalid','DOMAIN-SUFFIX,BAr.invalid','DOMAIN-KEYWORD,Baz','DOMAIN-REGEX,^FoO[.]invalid$'");
+        let mut config = managed_source(&source)?;
+        assert_eq!(
+            config.0.output.pointer("/route/rule_set/0/rules"),
+            Some(&json!([
+                {"domain":["foo.invalid","foo.invalid."]},
+                {"domain_suffix":["bar.invalid","bar.invalid."]},
+                {"domain_keyword":["baz"]},
+                {"domain_regex":["(?i)^FoO[.]invalid[.]?$"]}
+            ]))
+        );
+        assert!(managed_source(&source)?
+            .collect_rules([1; 32])?
+            .bind(BTreeMap::new())?
+            .finish(&[])
+            .is_ok());
+        *config
+            .0
+            .output
+            .pointer_mut("/route/rule_set/0/rules/0/domain")
+            .ok_or(RuleIssue::Missing)? = json!(["foo.invalid"]);
+        assert_eq!(
+            config.collect_rules([1; 32]).err(),
+            Some(RuleIssue::ProtectionLost)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn classical_entries_and_inner_no_resolve_survive_binding() -> Result<(), RuleIssue> {
         for suffix in ["", ",no-resolve"] {
             for (target, fallback) in [("REJECT", "DIRECT"), ("DIRECT", "REJECT")] {

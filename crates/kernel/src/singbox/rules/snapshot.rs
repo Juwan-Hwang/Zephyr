@@ -173,6 +173,24 @@ mod tests {
     }
 
     #[test]
+    fn external_domains_retain_mixed_case_semantics_and_reject_ambiguous_root_dots() {
+        for (behavior, entry) in [
+            ("domain", "FoO.invalid"),
+            ("domain", "+.FOO.invalid"),
+            ("classical", "DOMAIN-SUFFIX,FoO.invalid"),
+        ] {
+            let source = BASE.replace("classical", behavior);
+            let text = source.replace("format: yaml", "format: text");
+            assert!(accepts(
+                &source,
+                &[("test", &format!("payload: ['{entry}']"))]
+            ));
+            assert!(accepts(&text, &[("test", entry)]));
+            assert!(!accepts(&text, &[("test", &format!("{entry}."))]));
+        }
+    }
+
+    #[test]
     fn exact_snapshot_preserves_flags_and_never_replaces_inline_or_native_data() {
         assert!(accepts(BASE, &[("test", YAML)]));
         let file = BASE

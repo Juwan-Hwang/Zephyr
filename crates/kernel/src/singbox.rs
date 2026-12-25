@@ -5,6 +5,8 @@
 mod dns;
 mod document;
 #[cfg(feature = "singbox")]
+mod domains;
+#[cfg(feature = "singbox")]
 mod fallback;
 #[cfg(feature = "singbox")]
 pub use fallback::ModePolicy;

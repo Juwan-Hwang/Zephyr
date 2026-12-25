@@ -279,6 +279,7 @@ pub fn translate(
                     .ok_or(TranslationIssue::InvalidOutput)?;
             }
         }
+        super::domains::expand_routes(&mut output);
         Ok(output)
     };
     // Avoid copying an entire subscription for the ordinary managed case.
@@ -570,7 +571,7 @@ pub(super) mod tests {
                 .pointer("/route/rules")
                 .and_then(Json::as_array)
                 .and_then(|r| r.last()),
-            Some(&json!({"domain":["block.invalid"],"action":"reject"}))
+            Some(&json!({"domain":["block.invalid","block.invalid."],"action":"reject"}))
         );
         let rejected = run("rules: ['MATCH,REJECT']")?;
         assert!(rejected.output.pointer("/route/final").is_none());
