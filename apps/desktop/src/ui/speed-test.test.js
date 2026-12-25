@@ -17,12 +17,12 @@ const api = vi.hoisted(() => ({
 const settings = vi.hoisted(() => ({ value: /** @type {any} */ ({}) }));
 
 vi.mock('../api.js', () => api);
-vi.mock('./cache.js', () => ({ getSettingsCached: vi.fn(async () => settings.value) }));
+vi.mock('./cache.js', () => ({ getSettingsCached: vi.fn(async () => settings.value), invalidateProxiesCache: vi.fn() }));
 vi.mock('./settings-helpers.js', () => ({ saveSettingsChecked: vi.fn(async () => {}) }));
 
 const st = await import('./speed-test.js');
 const { saveSettingsChecked } = await import('./settings-helpers.js');
-const { getSettingsCached } = await import('./cache.js');
+const { getSettingsCached, invalidateProxiesCache } = await import('./cache.js');
 
 beforeEach(() => {
     vi.clearAllMocks();
@@ -88,6 +88,12 @@ describe('startSpeedTest', () => {
         expect(st.speedOf('a')?.state).toBe('done');
         expect(st.speedOf('b')).toBeUndefined();
         expect(st.sortBySpeed(['b', 'a'])).toEqual(['a', 'b']);
+    });
+
+    it('drops the cached node list when a result is published, so no older read retires it', async () => {
+        await st.startSpeedTest(['a']);
+        expect(st.speedOf('a')?.state).toBe('done');
+        expect(invalidateProxiesCache).toHaveBeenCalled();
     });
 
     it('discards a measurement when the adapter changes during the download', async () => {

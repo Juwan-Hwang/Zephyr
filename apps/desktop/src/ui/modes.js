@@ -8,7 +8,7 @@ import { invoke, closeAllConnections, switchProxyResult, SWITCH_BUSY, getProxies
 import { fetchProxyGroups } from './proxy-groups.js';
 import { showNotification } from './notifications.js';
 import { translations, currentLang } from '../i18n.js';
-import { invalidateSettingsCache } from './cache.js';
+import { invalidateSettingsCache, invalidateProxiesCache } from './cache.js';
 import { Bus, Events } from './events.js';
 import { modesLogger } from '../utils/logger.js';
 import { toError } from '../types/guards.js';
@@ -90,10 +90,15 @@ export async function applyMode(mode, { silent = false } = {}) {
             // reconcile the buttons with the live core instead of leaving
             // the previous mode highlighted. Awaited while the switch guard
             // is still held, so a later switch cannot be overwritten by
-            // this older snapshot.
+            // this older snapshot. A read of the groups begun before the
+            // switch may describe the old mode: it is dropped.
+            invalidateProxiesCache();
             try {
                 const m = await import('./proxies.js');
                 await m.syncCoreConfig();
+                // The node list follows the mode the core now runs (a
+                // background read only repaints figures, not another mode's groups).
+                void m.refreshProxies();
             } catch (e) {
                 modesLogger.warn('Failed to reconcile mode after switch failure', e);
             }
