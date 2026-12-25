@@ -217,8 +217,8 @@ impl<B, D> Reservation<B, D> {
         match verify() {
             Ok((files, standby)) => Ok(Ready {
                 standby,
-                pending: self,
                 files,
+                pending: self,
             }),
             Err(error) => {
                 self.cancel(store)?;
@@ -232,12 +232,15 @@ impl<B, D> Reservation<B, D> {
 /// have finished, but replacement while waiting for admission is still fatal.
 pub struct Ready<B, D> {
     standby: Option<Standby>,
-    pending: Reservation<B, D>,
+    // Windows denies deletion while a file is pinned. Drop all pins before
+    // the pending receipt's TempDir, including on unwinding or abandonment.
     files: Vec<AdmissionFiles>,
+    pending: Reservation<B, D>,
 }
 
 impl<B, D> Ready<B, D> {
     pub fn cancel(self, store: &mut Store) -> io::Result<()> {
+        drop(self.files);
         self.pending.cancel(store)
     }
 
@@ -263,14 +266,13 @@ impl<B, D> Ready<B, D> {
             self.cancel(store)?;
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let candidate = self.pending;
-        let expected = store.update(&candidate.expected, |j| {
-            j.apply(candidate.change, candidate.base)
+        let expected = store.update(&self.pending.expected, |j| {
+            j.apply(self.pending.change, self.pending.base)
         })?;
         Ok(Applying {
             standby: self.standby,
             expected,
-            candidate,
+            candidate: self.pending,
         })
     }
 }
@@ -590,6 +592,86 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official host archive"]
+    fn official_abandoned_admission_removes_plaintext() -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+        use zephyr_kernel::extension::pinned_plan;
+        use zephyr_kernel_install::{NativeSource, StagedBuild};
+
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let kind = KernelKind::SingBox;
+        let plan = pinned_plan(kind)?;
+        let name = plan.url.path().rsplit('/').next().ok_or("archive")?;
+        let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+        let archive = fs::read(Path::new(&releases).join(name))?;
+        drop(StagedBuild::pinned(root, kind, &archive)?.install()?);
+        let original = root.join("source.jsonc");
+        let rules = root.join("local.json");
+        fs::write(&original, br#"{"route":{"rule_set":[{"type":"local","tag":"test","format":"source","path":"local.json"}]}}"#)?;
+        fs::write(
+            &rules,
+            br#"{"version":3,"rules":[{"domain":["fixture.invalid"]}]}"#,
+        )?;
+        let (source, _) = NativeSource::select(&original)
+            .and_then(|doc| doc.attach(&[rules]))
+            .map_err(|_issue| "attachment")?;
+        let mut store = Store::acquire(root)?;
+        let key = [8; 32];
+        let check = FallbackCheck {
+            root,
+            key: &key,
+            source: None,
+            authorize: &|_| Ok(()),
+        };
+        for action in 0..3 {
+            let checked = source
+                .check(VerifiedBuild::open(root, kind)?, &|| true)
+                .map_err(|_issue| "check")?;
+            let work = checked.working_directory().to_owned();
+            let outer = work
+                .ancestors()
+                .find(|path| {
+                    path.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(".candidate-"))
+                })
+                .ok_or("workspace")?;
+            let binding = NativeBinding {
+                profile: "cleanup".to_owned(),
+                source_revision: checked.native_revision().ok_or("revision")?,
+                intent_revision: 1,
+            };
+            let current = store.read()?;
+            let ready = NativeCandidate::prepare(
+                &source,
+                checked,
+                &key,
+                ProcessOwner::primary(1),
+                binding,
+            )?
+            .reserve(&mut store, &current, None, None)?
+            .preflight(&mut store, &check)?;
+            assert!(work.join("local.json").is_file());
+            match action {
+                0 => ready.cancel(&mut store)?,
+                1 => {
+                    let change = ready.pending.change;
+                    drop(ready);
+                    store.update(&store.read()?, |j| j.cancel(change))?;
+                }
+                _ => {
+                    Store::request_stop(root)?;
+                    assert!(ready.begin(&mut store, None).is_err());
+                    assert!(store.stop_requested()?);
+                }
+            }
+            assert!(!outer.try_exists()?);
+            assert_eq!(store.read()?.resume(), Resume::Normal);
+        }
+        Ok(())
+    }
 
     #[derive(Default)]
     struct Host {
