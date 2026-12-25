@@ -79,12 +79,49 @@ fn flag(group: &mut Mapping, key: &str) -> Result<bool, TranslationIssue> {
         .map_or(Ok(false), |v| v.as_bool().ok_or(INVALID))
 }
 
+struct Names {
+    entries: Vec<String>,
+    bytes: usize,
+}
+
+impl Names {
+    fn new(entries: Vec<String>) -> Result<Self, TranslationIssue> {
+        let bytes = entries
+            .iter()
+            .try_fold(0usize, |sum, name| sum.checked_add(name.len()))
+            .ok_or(INVALID)?;
+        Ok(Self { entries, bytes })
+    }
+}
+
+struct Budget {
+    edges: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn extend(
+        &mut self,
+        index: usize,
+        members: &mut Vec<Value>,
+        batch: &Names,
+    ) -> Result<(), TranslationIssue> {
+        let issue = TranslationIssue::GroupExpansionLimit(index);
+        let edges = self.edges.checked_sub(batch.entries.len()).ok_or(issue)?;
+        let bytes = self.bytes.checked_sub(batch.bytes).ok_or(issue)?;
+        *self = Self { edges, bytes };
+        members.extend(batch.entries.iter().cloned().map(Value::String));
+        Ok(())
+    }
+}
+
 fn expand_group(
+    index: usize,
     group: &mut Value,
-    local: &[String],
-    providers: &BTreeMap<String, Vec<String>>,
+    local: &Names,
+    providers: &BTreeMap<String, Names>,
     declared: &BTreeSet<String>,
-    budget: &mut usize,
+    budget: &mut Budget,
 ) -> Result<(), TranslationIssue> {
     // Leave the host group intact for its separate owner/credential check.
     if name(group)? == "ZEPHYR-SPEED-TEST" && group.get("x-zephyr-owner").is_some() {
@@ -122,11 +159,7 @@ fn expand_group(
         .or_insert_with(|| Value::Sequence(Vec::new()))
         .as_sequence_mut()
         .ok_or(INVALID)?;
-    let mut extend = |items: &[String]| -> Result<(), TranslationIssue> {
-        *budget = budget.checked_sub(items.len()).ok_or(INVALID)?;
-        members.extend(items.iter().cloned().map(Value::String));
-        Ok(())
-    };
+    let mut extend = |items: &Names| budget.extend(index, members, items);
     if own {
         extend(local)?;
     }
@@ -229,7 +262,7 @@ pub(super) fn expand(
             names.push(name(&node)?.to_owned());
             proxies.push(node);
         }
-        expanded.insert(id.to_owned(), names);
+        expanded.insert(id.to_owned(), Names::new(names)?);
     }
     if !bodies.is_empty() {
         return Err(INVALID);
@@ -237,15 +270,19 @@ pub(super) fn expand(
     if !proxies.is_empty() {
         root.insert(Value::from("proxies"), Value::Sequence(proxies));
     }
-    let mut budget = MAX_EDGES;
+    let local = Names::new(local)?;
+    let mut budget = Budget {
+        edges: MAX_EDGES,
+        bytes: MAX_BYTES,
+    };
     if let Some(groups) = root.get_mut("proxy-groups") {
         let list = groups.as_sequence_mut().ok_or(INVALID)?;
-        let mut declared: BTreeSet<_> = local.iter().cloned().collect();
+        let mut declared: BTreeSet<_> = local.entries.iter().cloned().collect();
         for group in list.iter() {
             declared.insert(name(group)?.to_owned());
         }
-        for group in list {
-            expand_group(group, &local, &expanded, &declared, &mut budget)?;
+        for (index, group) in list.iter_mut().enumerate() {
+            expand_group(index, group, &local, &expanded, &declared, &mut budget)?;
         }
     }
     automatic.extend(batches.into_values().flatten());
@@ -301,6 +338,45 @@ mod tests {
         .map_err(|_issue| "translation")?
         .bind(BTreeMap::new())
         .map_err(|_issue| "binding")
+    }
+
+    #[test]
+    fn group_budget_counts_every_local_and_repeated_provider_name_before_copy(
+    ) -> Result<(), TranslationIssue> {
+        let local = Names::new(vec!["甲".to_owned()])?;
+        let remote = Names::new(vec!["bb".to_owned()])?;
+        let providers = BTreeMap::from([("p".to_owned(), remote)]);
+        let group = || {
+            serde_yaml::from_str::<Value>(
+                "name: G\ntype: select\ninclude-all-proxies: true\nuse: [p,p]",
+            )
+            .map_err(|_e| INVALID)
+        };
+        for (edges, bytes, ok) in [(3, 7, true), (3, 6, false), (2, 7, false)] {
+            let mut budget = Budget { edges, bytes };
+            let mut source = group()?;
+            let result = expand_group(
+                9,
+                &mut source,
+                &local,
+                &providers,
+                &BTreeSet::new(),
+                &mut budget,
+            );
+            assert_eq!(
+                result.err(),
+                (!ok).then_some(TranslationIssue::GroupExpansionLimit(9))
+            );
+            assert_eq!(
+                source
+                    .get("proxies")
+                    .and_then(Value::as_sequence)
+                    .map(Vec::len),
+                Some(if ok { 3 } else { 2 })
+            );
+            assert_eq!(budget.bytes, if ok { 0 } else { bytes - 5 });
+        }
+        Ok(())
     }
 
     #[test]

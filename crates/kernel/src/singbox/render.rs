@@ -26,6 +26,7 @@ pub enum TranslationIssue {
     InvalidSource,
     Provider,
     ProviderSizeLimit,
+    GroupExpansionLimit(usize),
     AmbiguousName,
     Native(OutboundIssue),
     InvalidOutput,
