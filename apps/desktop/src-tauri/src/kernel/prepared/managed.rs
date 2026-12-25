@@ -31,7 +31,7 @@ pub struct Request {
     pub sequence: u64,
     pub profile: String,
     pub source_revision: [u8; 32],
-    pub selection_revision: u64,
+    pub selection_revision: Option<[u8; 32]>,
     pub input: Arc<providers::Input>,
     pub home: PathBuf,
     pub files: BTreeSet<String>,
@@ -71,12 +71,25 @@ impl From<providers::Failure> for Error {
     }
 }
 
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Defaults {
+    Unchecked,
+    Compared {
+        same: usize,
+        changed: usize,
+        missing: usize,
+        unchecked: usize,
+    },
+}
+
 /// Only allowlisted categories, counts, ages and intent leave the backend.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Review {
     intent: Intent,
     retain: bool,
+    selector_defaults: Defaults,
     stale_seconds: Vec<u64>,
     providers: usize,
     unused_providers: Vec<usize>,
@@ -106,6 +119,7 @@ impl Review {
         } = audit.report();
         Self {
             intent,
+            selector_defaults: Defaults::Unchecked,
             retain: matches!(decision, providers::Decision::Retain(_)),
             stale_seconds,
             providers: audit.providers().len(),
@@ -154,51 +168,51 @@ impl Operation {
 
     pub async fn prepare(
         self,
-        input: Arc<Request>,
+        request: Request,
         running: Option<&providers::Running>,
     ) -> Result<Ready, Error> {
         let store = self.app.state::<Previews>();
         let app = self.app.clone();
-        let request = Arc::clone(&input);
         let prior = store.dependencies.probe_evidence();
         let active = self.work.observer();
         let base = self.base;
-        let (policy, build) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
-            if !active() {
-                return Err(Issue::Cancelled.into());
-            }
-            base.require(Base::read(&app)?)?;
-            let policy = providers::Policy::capture(
-                &app,
-                request.profile.clone(),
-                request.home.clone(),
-                request.files.clone(),
-                request.private_urls.clone(),
-            )?;
-            base.require(Base::read(&app)?)?;
-            let root = install::root(&app).map_err(|_error| Issue::Unavailable)?;
-            let installed = match &request.build {
-                Some(receipt) => receipt.lookup(&root),
-                None => VerifiedBuild::lookup(&root, NATIVE),
-            }
-            .map_err(|_error| Issue::Build)?
-            .ok_or(Issue::MissingBuild)?;
-            if installed.identity().kind != NATIVE {
-                return Err(Issue::Build.into());
-            }
-            let probed = installed.probe_reusing(&active, prior).map_err(|_error| {
-                if active() {
-                    Issue::Probe
-                } else {
-                    Issue::Cancelled
+        let (policy, build, mut input) =
+            tokio::task::spawn_blocking(move || -> Result<_, Error> {
+                if !active() {
+                    return Err(Issue::Cancelled.into());
                 }
-            })?;
-            Ok((Arc::new(policy), probed))
-        })
-        .await
-        .map_err(|_error| Issue::Unavailable)??;
+                base.require(Base::read(&app)?)?;
+                let policy = providers::Policy::capture(
+                    &app,
+                    request.profile.clone(),
+                    request.home.clone(),
+                    request.files.clone(),
+                    request.private_urls.clone(),
+                )?;
+                base.require(Base::read(&app)?)?;
+                let root = install::root(&app).map_err(|_error| Issue::Unavailable)?;
+                let installed = match &request.build {
+                    Some(receipt) => receipt.lookup(&root),
+                    None => VerifiedBuild::lookup(&root, NATIVE),
+                }
+                .map_err(|_error| Issue::Build)?
+                .ok_or(Issue::MissingBuild)?;
+                if installed.identity().kind != NATIVE {
+                    return Err(Issue::Build.into());
+                }
+                let probed = installed.probe_reusing(&active, prior).map_err(|_error| {
+                    if active() {
+                        Issue::Probe
+                    } else {
+                        Issue::Cancelled
+                    }
+                })?;
+                Ok((Arc::new(policy), probed, request))
+            })
+            .await
+            .map_err(|_error| Issue::Unavailable)??;
         let identity = build.build.identity().clone();
-        let decision = store
+        let mut decision = store
             .dependencies
             .preflight(
                 policy,
@@ -209,7 +223,42 @@ impl Operation {
             )
             .await
             .map_err(Error::Prepare)?;
-        let review = Review::new(input.intent, &decision);
+        let mut review = Review::new(input.intent, &decision);
+        if input.intent == Intent::Check {
+            self.base.require(Base::read(&self.app)?)?;
+            let still_current = self.work.observer();
+            if !still_current() {
+                return Err(Issue::Cancelled.into());
+            }
+            // Observe after lengthy preparation, without modifying the checked
+            // candidate or treating source names as restoration credentials.
+            let live =
+                super::check::read_selectors(input.input.controller_port, &input.input.secret)
+                    .await;
+            self.base.require(Base::read(&self.app)?)?;
+            let (returned, compared) = tokio::task::spawn_blocking(move || {
+                let audit = match &decision {
+                    providers::Decision::CheckPassed(candidate) => candidate.audited(),
+                    providers::Decision::Retain(keep) => keep.audited(),
+                };
+                let comparison = live
+                    .as_deref()
+                    .and_then(|body| audit.compare_selectors(body));
+                (decision, comparison)
+            })
+            .await
+            .map_err(|_error| Issue::Unavailable)?;
+            decision = returned;
+            input.selection_revision = compared.as_ref().map(|v| v.revision);
+            if let Some(summary) = compared {
+                review.selector_defaults = Defaults::Compared {
+                    same: summary.same,
+                    changed: summary.changed,
+                    missing: summary.missing,
+                    unchecked: summary.unchecked,
+                };
+            }
+        }
         let summary = Ready::new(self.plan, &identity, Some(review));
         self.base.require(Base::read(&self.app)?)?;
         let deadline = self
@@ -217,7 +266,7 @@ impl Operation {
             .publish(PreparedChange {
                 base: self.base,
                 delivery: Delivery::Managed {
-                    request: input,
+                    request: Arc::new(input),
                     decision,
                 },
             })
@@ -237,7 +286,7 @@ mod tests {
             sequence: 17,
             profile: "private-profile".to_owned(),
             source_revision: [5; 32],
-            selection_revision: 4,
+            selection_revision: Some([4; 32]),
             input: Arc::new(providers::Input {
                 source: "private-source".into(),
                 controller_port: 19090,
@@ -266,7 +315,7 @@ mod tests {
             |r| r.sequence += 1,
             |r| r.profile.push('2'),
             |r| r.source_revision = [6; 32],
-            |r| r.selection_revision += 1,
+            |r| r.selection_revision = None,
             |r| r.home.push("other"),
             |r| r.files.clear(),
             |r| r.private_urls.clear(),
