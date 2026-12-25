@@ -19,7 +19,7 @@ vi.mock('../api.js', () => api);
 vi.mock('./proxy-groups.js', () => ({ fetchProxyGroups: vi.fn() }));
 vi.mock('./notifications.js', () => ({ showNotification: vi.fn() }));
 vi.mock('../i18n.js', () => ({ translations: { en: {} }, currentLang: 'en' }));
-vi.mock('./cache.js', () => ({ invalidateSettingsCache: vi.fn() }));
+vi.mock('./cache.js', () => ({ invalidateSettingsCache: vi.fn(), invalidateProxiesCache: vi.fn() }));
 vi.mock('./events.js', () => ({ Bus: { emit: vi.fn(), on: vi.fn() }, Events: { MODE_CHANGED: 'mode-changed' } }));
 vi.mock('../utils/logger.js', () => ({ modesLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 const store = new Map();
@@ -47,6 +47,17 @@ describe('carrying the node over on a mode switch', () => {
         groups.fetchProxyGroups
             .mockResolvedValueOnce({ current: 'node-b.example.com', uiGroupName: 'GLOBAL', proxies: [] })
             .mockResolvedValueOnce({ current: 'node-a.example.com', uiGroupName: 'Proxy', proxies: ['node-a.example.com', 'node-b.example.com'] });
+    });
+
+    it('drops group reads begun before a switch the backend reports as failed', async () => {
+        const cache = await import('./cache.js');
+        api.invoke.mockImplementation(async (cmd) => {
+            if (cmd === 'get_settings') return { last_config: 'a.yaml' };
+            if (cmd === 'switch_mode') throw new Error('settings write failed');
+            return null;
+        });
+        await expect(applyMode('global', { silent: true })).rejects.toThrow('settings write failed');
+        expect(cache.invalidateProxiesCache).toHaveBeenCalled();
     });
 
     it.each([null, 'DIRECT', 'REJECT'])('opens GLOBAL when %s does not need carrying', async (current) => {
