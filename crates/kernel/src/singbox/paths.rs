@@ -1446,6 +1446,42 @@ mod tests {
     }
 
     #[test]
+    fn upstream_addresses_have_their_own_hosts_and_bootstrap_policy() -> Result<(), PathIssue> {
+        let base = SOURCE
+            .replace("b.invalid", "127.0.0.1")
+            .replace("MATCH,G", "MATCH,DIRECT");
+        for name in ["localhost", "LOCALHOST", "localhost.", "normal.invalid"] {
+            for policy in [false, true] {
+                let settings = if policy {
+                    format!("  nameserver: ['127.0.0.1:15354']\n  nameserver-policy: {{'query.invalid': '{name}:15355'}}")
+                } else {
+                    format!("  nameserver: ['{name}:15355']")
+                };
+                let text = format!("{base}ipv6: false\ndns:\n  enable: true\n  default-nameserver: ['127.0.0.1:15353']\n{settings}\n");
+                let mut candidate = bound(&text)?;
+                assert_eq!(candidate.audit_dns(), Ok(()), "{name} {policy}");
+                let index = if policy { 2 } else { 1 };
+                let actual = candidate
+                    .managed
+                    .0
+                    .output
+                    .pointer_mut(&format!("/dns/servers/{index}/domain_resolver"))
+                    .ok_or(PathIssue::Graph)?;
+                let local = name.eq_ignore_ascii_case("localhost");
+                let resolver = if local { "local-hosts" } else { "dns-0" };
+                assert_eq!(*actual, json!({"server":resolver,"strategy":"ipv4_only"}));
+                *actual = json!({"server":"wrong","strategy":"ipv4_only"});
+                assert_eq!(candidate.audit_dns(), Err(ImpactCode::ProtectionLost));
+                if local {
+                    let detour = text.replace(":15355'", ":15355#G'");
+                    assert!(bound(&detour).is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn localhost_proxy_never_inherits_the_upstream_node_resolver() -> Result<(), PathIssue> {
         for extra in ["", "dns: {enable: true, nameserver: ['127.0.0.1:1153']}\n",
             "ipv6: false\ndns: {enable: true, nameserver: ['127.0.0.1:1153'], proxy-server-nameserver: ['127.0.0.1:1253']}\n"] {

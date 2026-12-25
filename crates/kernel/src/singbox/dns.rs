@@ -119,7 +119,9 @@ impl<'a> Servers<'a> {
                     (_, Some("")) => {}
                     _ => return Err(LOST),
                 }
-                if host.parse::<IpAddr>().is_err() {
+                if local_upstream(host, proxy.is_some_and(|target| target != "DIRECT"))? {
+                    fields.insert("domain_resolver".to_owned(), local_dial());
+                } else if host.parse::<IpAddr>().is_err() {
                     fields.insert(
                         "domain_resolver".to_owned(),
                         dial(self.source, self.bootstrap.as_ref().ok_or(LOST)?),
@@ -438,6 +440,19 @@ fn local_node(node: &Json) -> Result<bool, ImpactCode> {
     }
 }
 
+// Unlike proxy nodes, resolver hostnames are case-insensitive in mihomo.
+// A root dot explicitly goes through bootstrap. A detour can delegate the
+// name to another peer, so do not assume that peer has our hosts table.
+fn local_upstream(host: &str, detour: bool) -> Result<bool, ImpactCode> {
+    if !host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+        return Ok(false);
+    }
+    if detour || host.ends_with("..") {
+        return Err(LOST);
+    }
+    Ok(!host.ends_with('.'))
+}
+
 fn local_dial() -> Json {
     json!({"server":"local-hosts","strategy":"ipv4_only"})
 }
@@ -575,7 +590,16 @@ fn restrict_dials(source: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {
         .and_then(Json::as_array_mut)
         .ok_or(LOST)?
     {
-        if let Some(resolver) = server.get_mut("domain_resolver") {
+        let address = server
+            .get("server")
+            .and_then(Json::as_str)
+            .unwrap_or_default();
+        if local_upstream(address, server.get("detour").is_some())? {
+            server
+                .as_object_mut()
+                .ok_or(LOST)?
+                .insert("domain_resolver".to_owned(), local_dial());
+        } else if let Some(resolver) = server.get_mut("domain_resolver") {
             *resolver = dial(source, resolver.as_str().ok_or(LOST)?);
         }
     }
