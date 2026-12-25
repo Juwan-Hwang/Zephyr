@@ -470,7 +470,7 @@ mod tests {
         let bound = pending.bind(BTreeMap::from([(provider, Arc::from(body.as_slice()))]))?;
         assert!(bound.audit_routes().is_ok());
         assert_eq!(
-            bound.managed.0.output.pointer("/route/rules/4/action"),
+            bound.managed.0.output.pointer("/route/rules/5/action"),
             Some(&json!("resolve"))
         );
         for (behavior, payload, resolve) in [
@@ -502,8 +502,11 @@ mod tests {
                     .pointer_mut("/route/rules")
                     .and_then(Value::as_array_mut)
                     .ok_or(RuleIssue::Missing)?;
-                let at = if resolve && !no_resolve { 5 } else { 6 } + usize::from(no_resolve);
-                assert_eq!(rules.remove(at), json!({"action":"resolve"}));
+                let at = if resolve && !no_resolve { 6 } else { 7 };
+                assert_eq!(
+                    rules.remove(at),
+                    json!({"domain":["localhost","localhost."],"invert":true,"action":"resolve"})
+                );
                 assert_eq!(
                     candidate.audit_routes().err().map(|issue| issue.code),
                     Some(crate::ImpactCode::ProtectionLost)

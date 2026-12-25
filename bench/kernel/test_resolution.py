@@ -217,3 +217,45 @@ class Resolution(unittest.TestCase):
                     self.assertEqual(web.events, [] if denied else [b'GET'])
                     if denied:
                         self.assertFalse(dns.events)
+
+    def test_pinned_local_address_survives_resolution(self):
+        with serve(socketserver.UDPServer((IP, 0), Upstream)) as dns, \
+                serve(socketserver.TCPServer((IP, 0), Receiver)) as local, \
+                serve(socketserver.TCPServer(('127.0.0.2', local.server_address[1]), Receiver)) as other:
+            dns.answers = {1: socket.inet_aton('127.0.0.2')}
+            for mode in ('rule', 'direct', 'split', 'plain'):
+                with self.subTest(mode=mode):
+                    self.check_local(dns, local, other, mode)
+
+    def check_local(self, dns, local, other, mode):
+        def configure(config):
+            config['dns']['servers'].append({'type': 'hosts', 'tag': 'local-hosts',
+                                             'predefined': {'localhost': IP}})
+            rules = config['route']['rules']
+            names = ['localhost', 'localhost.']
+            rules.insert(2, {'domain': names, 'action': 'resolve', 'server': 'local-hosts'})
+            remote = {'domain': names, 'invert': True}
+            if mode == 'split':
+                config['experimental'] = {'clash_api': {'default_mode': 'direct'}}
+                rules.append({'type': 'logical', 'mode': 'and', 'action': 'resolve',
+                              'rules': [{'clash_mode': 'direct'}, remote]})
+            elif mode != 'plain':
+                rules.append({**remote, 'action': 'resolve'})
+            if mode == 'rule':
+                rules.append({'ip_cidr': ['127.0.0.1/32'], 'action': 'reject'})
+
+        service = local.server_address[1]
+        with managed(self.exe, dns, configure) as (_, mixed):
+            for name in ['localhost', 'localhost.', 'LOCALHOST', 'LOCALHOST.']:
+                dns.events.clear()
+                local.events.clear()
+                other.events.clear()
+                self.assertEqual(request(mixed, name, service), 502 if mode == 'rule' else 204)
+                self.assertEqual(local.events, [] if mode == 'rule' else [b'GET'])
+                self.assertFalse(other.events)
+                self.assertFalse(dns.events)
+            local.events.clear()
+            self.assertEqual(request(mixed, 'other.invalid', service), 204)
+            self.assertFalse(local.events)
+            self.assertEqual(other.events, [b'GET'])
+            self.assertIn((b'\x05other\x07invalid\0', 1, 1), dns.events)

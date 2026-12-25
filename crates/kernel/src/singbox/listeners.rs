@@ -158,6 +158,7 @@ impl BoundRules {
             .ok_or(LOST)?;
         let mut expected = super::guards::prefix(source)?;
         expected.push(json!({"action":"sniff"}));
+        expected.push(super::dns::local_rule());
         let bindings = prefix.strip_prefix(expected.as_slice()).ok_or(LOST)?;
         let mut overrides = Vec::new();
         let empty = Vec::new();

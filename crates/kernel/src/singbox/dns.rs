@@ -11,76 +11,36 @@ use std::{
 
 const LOST: ImpactCode = ImpactCode::ProtectionLost;
 
-// Mihomo has localhost available for address matching even when a rule
-// forbids a network lookup. Do not resolve other names as a side effect.
-pub(super) fn local_match(source: &Yaml) -> bool {
-    let skip = |line: &str| {
-        line.rsplit_once(',')
-            .is_some_and(|(_, flag)| flag.trim().eq_ignore_ascii_case("no-resolve"))
-    };
-    let inner: BTreeSet<_> = source
-        .get("rule-providers")
-        .and_then(Yaml::as_mapping)
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, provider)| {
-            provider
-                .get("payload")?
-                .as_sequence()?
-                .iter()
-                .filter_map(Yaml::as_str)
-                .any(skip)
-                .then(|| name.as_str())
-                .flatten()
-        })
-        .collect();
-    source
-        .get("rules")
-        .and_then(Yaml::as_sequence)
-        .into_iter()
-        .flatten()
-        .filter_map(Yaml::as_str)
-        .any(|line| {
-            let mut parts = line.split(',').map(str::trim);
-            match parts
-                .next()
-                .unwrap_or_default()
-                .to_ascii_uppercase()
-                .as_str()
-            {
-                "RULE-SET" => skip(line) || parts.next().is_some_and(|tag| inner.contains(tag)),
-                "IP-CIDR" | "IP-CIDR6" | "IP6-CIDR" | "GEOIP" => skip(line),
-                _ => false,
-            }
-        })
-}
+// Every managed controller can switch to Direct. Supply this host after
+// sniffing and before listener, mode or user policy, without consulting
+// any upstream. A second resolve would overwrite the local result.
+const LOCAL: [&str; 2] = ["localhost", "localhost."];
 
 fn local_server() -> Json {
     json!({"type":"hosts","tag":"local-hosts","predefined":{"localhost":"127.0.0.1"}})
 }
 
 pub(super) fn local_rule() -> Json {
-    json!({"domain":["localhost","localhost."],"action":"resolve","server":"local-hosts"})
+    json!({"domain":LOCAL,"action":"resolve","server":"local-hosts"})
 }
 
 pub(super) fn supply_local_address(source: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {
-    if !local_match(source) {
-        return Ok(());
-    }
     if source.get("hosts").is_some() {
         return Err(LOST);
     }
-    let at = super::fallback::mode_boundary(output)?;
     output
         .pointer_mut("/dns/servers")
         .and_then(Json::as_array_mut)
         .ok_or(LOST)?
         .push(local_server());
-    output
+    let rules = output
         .pointer_mut("/route/rules")
         .and_then(Json::as_array_mut)
-        .ok_or(LOST)?
-        .insert(at, local_rule());
+        .ok_or(LOST)?;
+    if rules.first() != Some(&json!({"action":"sniff"})) {
+        return Err(LOST);
+    }
+    rules.insert(1, local_rule());
     Ok(())
 }
 
@@ -510,17 +470,18 @@ fn v4_only(source: &Yaml) -> bool {
 
 pub(super) fn resolve(source: &Yaml) -> Json {
     if v4_only(source) {
-        json!({"action":"resolve","strategy":"ipv4_only"})
+        json!({"domain":LOCAL,"invert":true,"action":"resolve","strategy":"ipv4_only"})
     } else {
-        json!({"action":"resolve"})
+        json!({"domain":LOCAL,"invert":true,"action":"resolve"})
     }
 }
 
-fn direct_resolve(source: &Yaml) -> Json {
-    if v4_only(source) {
-        json!({"clash_mode":"direct","action":"resolve","strategy":"ipv4_only"})
+pub(super) fn direct_resolve(v4: bool) -> Json {
+    let predicate = json!([{"clash_mode":"direct"}, {"domain":LOCAL,"invert":true}]);
+    if v4 {
+        json!({"type":"logical","mode":"and","rules":predicate,"action":"resolve","strategy":"ipv4_only"})
     } else {
-        json!({"clash_mode":"direct","action":"resolve"})
+        json!({"type":"logical","mode":"and","rules":predicate,"action":"resolve"})
     }
 }
 
@@ -533,9 +494,6 @@ fn dial(source: &Yaml, server: &str) -> Json {
 }
 
 fn restrict_dials(source: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {
-    if !v4_only(source) {
-        return Ok(());
-    }
     let plain = json!({"action":"resolve"});
     for rule in output
         .pointer_mut("/route/rules")
@@ -648,7 +606,7 @@ pub(super) fn scope_resolvers(source: &Yaml, output: &mut Json) -> Result<(), Im
         if unsafe_global {
             rules.splice(modes.start + 1..modes.end, [super::fallback::rule_guard()]);
         }
-        rules.insert(modes.start, direct_resolve(source));
+        rules.insert(modes.start, direct_resolve(v4_only(source)));
         let resolve = resolve(source);
         if terminal && !rules.contains(&resolve) {
             rules.push(resolve);
@@ -699,7 +657,7 @@ fn check_split_routes(source: &Yaml, output: &Json) -> Result<(), ImpactCode> {
         .and_then(Json::as_array)
         .ok_or(LOST)?;
     let start = super::fallback::mode_section(output)?.start;
-    if rules.get(start) != Some(&direct_resolve(source)) {
+    if rules.get(start) != Some(&direct_resolve(v4_only(source))) {
         return Err(LOST);
     }
     let reachable = direct_paths(output)?;
@@ -775,10 +733,7 @@ impl BoundRules {
             .get("dns")
             .filter(|node| node.get("enable").and_then(Yaml::as_bool) != Some(false))
         else {
-            let mut servers = vec![json!({"type":"local","tag":"dns-local"})];
-            if local_match(source) {
-                servers.push(local_server());
-            }
+            let servers = vec![json!({"type":"local","tag":"dns-local"}), local_server()];
             if resolver != &dial(source, "dns-local")
                 || actual != &json!({"servers":servers,"final":"dns-local"})
             {
@@ -817,9 +772,7 @@ impl BoundRules {
         };
         let mut rules = inbound_guards(source, dns)?;
         rules.extend(policies(&mut servers, dns)?);
-        if local_match(source) {
-            servers.expected.push(local_server());
-        }
+        servers.expected.push(local_server());
         let mut expected = json!({"servers":servers.expected,"final":main});
         let fields = expected.as_object_mut().ok_or(LOST)?;
         if !rules.is_empty() {
