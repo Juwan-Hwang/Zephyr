@@ -17,7 +17,7 @@ use zephyr_kernel_install::{
 
 /// Private, authenticated metadata. The profile ID is never used as a path.
 /// A native run cannot acquire a managed endpoint, controller or device.
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NativeBinding {
     pub profile: String,
@@ -49,7 +49,7 @@ pub trait NativeHost {
     /// Reject a newer intent, changed source or a managed proxy/TUN obligation.
     fn authorize(&self, previous: &NativeBinding) -> io::Result<()>;
     /// Compare and restore only fields still owned by the failed transaction.
-    fn commit(&mut self, previous: &NativeBinding) -> io::Result<()>;
+    fn commit(&mut self, live: &NativeRun) -> io::Result<()>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,18 +341,19 @@ impl Supervisor {
         if host.stopping() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        host.commit(&binding)?;
-        if child.try_wait()?.is_some() {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        Ok(NativeRun {
+        let live = NativeRun {
             started_at,
             child,
             owner,
             snapshot,
             binding,
             evidence,
-        })
+        };
+        host.commit(&live)?;
+        if live.child.try_wait()?.is_some() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(live)
     }
 }
 
@@ -377,7 +378,7 @@ mod tests {
         fn authorize(&self, _: &NativeBinding) -> io::Result<()> {
             panic!("invalid material reached authorization")
         }
-        fn commit(&mut self, _: &NativeBinding) -> io::Result<()> {
+        fn commit(&mut self, _: &NativeRun) -> io::Result<()> {
             panic!("unexpected commit")
         }
     }

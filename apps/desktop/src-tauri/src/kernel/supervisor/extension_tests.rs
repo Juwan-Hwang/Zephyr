@@ -499,6 +499,7 @@ async fn check_idle(refresh: &super::idle::RefreshHandle, mixed: u16) -> TestRes
 async fn official_native_recovery() -> TestResult {
     use super::native::NativeObservation;
     use super::recovery::{NativeBinding, NativeHost, Rollback};
+    use crate::core_manager::core::native::NativeOwner;
     use std::io;
     use zephyr_kernel::recovery::{Journal, Resume, Snapshot};
     use zephyr_kernel_install::{recovery::Store, NativeSource, VerifiedBuild};
@@ -530,10 +531,10 @@ async fn official_native_recovery() -> TestResult {
     let mut store = Store::acquire(root.path())?;
     let key = [8; 32];
     let owner = ProcessOwner::primary(1);
-    let next = ProcessOwner::primary(2);
+    let next = ProcessOwner::primary(3);
     let restored = ProcessOwner {
         operation: next.operation,
-        ..ProcessOwner::primary(3)
+        ..ProcessOwner::primary(5)
     };
     let run = restored.run.durable()?;
     let a = Snapshot {
@@ -561,52 +562,54 @@ async fn official_native_recovery() -> TestResult {
         .confirm_native(ProcessOwner::primary(2), deadline())
         .await
         .is_none());
-    let evidence = Some(NativeObservation::LocalHandshakes(1));
-    assert_eq!(first.confirm_native(owner, deadline()).await, evidence);
+    let evidence = NativeObservation::LocalHandshakes(1);
+    assert_eq!(
+        first.confirm_native(owner, deadline()).await,
+        Some(evidence)
+    );
     let reservation =
         candidate.reserve(&mut store, &Journal::default(), Some(a), Some(previous))?;
-    assert_eq!(first.confirm_native(owner, deadline()).await, evidence);
+    assert_eq!(
+        first.confirm_native(owner, deadline()).await,
+        Some(evidence)
+    );
     let delivery = reservation.begin(&mut store)?;
     let change = delivery.change();
     assert_eq!(store.read()?.resume(), Resume::RollBack);
-    struct Apply {
-        child: Option<ManagedChild>,
-        committed: bool,
-    }
-    impl NativeHost for Apply {
-        fn stopping(&self) -> bool {
-            false
-        }
-        fn retire(&mut self, transition: &zephyr_kernel::recovery::Transition) -> io::Result<()> {
-            assert_eq!(transition.displaced.unwrap().run.instance, 1);
-            self.child.take().unwrap().terminate()
-        }
-        fn authorize(&self, current: &NativeBinding) -> io::Result<()> {
-            assert_eq!(current.intent_revision, 2);
-            assert_eq!(current.profile, "trial");
-            Ok(())
-        }
-        fn commit(&mut self, current: &NativeBinding) -> io::Result<()> {
-            self.authorize(current)?;
-            assert!(self.child.is_none() && !self.committed);
-            self.committed = true;
-            Ok(())
-        }
-    }
-    let (trial, mut writer, monitor) = tokio::task::spawn_blocking(move || {
-        let mut applying = Apply {
-            child: Some(first),
-            committed: false,
-        };
-        let trial = delivery.launch(&mut store, &supervisor, &mut applying)?;
-        assert!(applying.committed);
-        Ok::<_, io::Error>((trial, store, supervisor))
-    })
-    .await??;
-    assert_eq!(trial.evidence, NativeObservation::ProcessOnly);
+    let slot = std::sync::Mutex::new(crate::core_manager::CoreData::new());
+    let base = super::recovery::NativeRun {
+        child: first,
+        owner,
+        started_at: std::time::Instant::now(),
+        snapshot: a,
+        binding: prior.clone(),
+        evidence,
+    };
+    assert!(slot.lock().unwrap().publish_native(0, base).is_ok());
+    let (published, mut writer, monitor, mut window, mut late_window) =
+        tokio::task::spawn_blocking(move || {
+            let allowed = |current: &NativeBinding| {
+                assert_eq!(current.intent_revision, 2);
+                assert_eq!(current.profile, "trial");
+                Ok(())
+            };
+            assert!(NativeOwner::capture(&slot, 0, &|| false, &allowed).is_err());
+            let mut applying = NativeOwner::capture(&slot, 1, &|| false, &allowed)?;
+            assert_eq!(applying.snapshot(), Some(a));
+            let mut unrelated = *store.read()?.active().unwrap();
+            unrelated.displaced = None;
+            assert!(applying.retire(&unrelated).is_err());
+            let trial = delivery.launch(&mut store, &supervisor, &mut applying)?;
+            assert_eq!(trial.evidence, NativeObservation::ProcessOnly);
+            let window = super::native::NativeWindow::begin(&trial).unwrap();
+            let late = super::native::NativeWindow::begin(&trial).unwrap();
+            applying.publish(trial)?;
+            assert_eq!(slot.lock().unwrap().run_ref(), Some(next.run));
+            Ok::<_, io::Error>((slot, store, supervisor, window, late))
+        })
+        .await??;
     let watching = writer.read()?;
     assert_eq!(watching.resume(), Resume::VerifyTarget);
-    let mut window = super::native::NativeWindow::begin(&trial).ok_or("missing window")?;
     assert_eq!(window.change(), change);
     assert_eq!(
         window.tick().await,
@@ -614,8 +617,8 @@ async fn official_native_recovery() -> TestResult {
     );
     assert!(window.promote(&mut writer).is_err());
     assert_eq!(writer.read()?, watching);
-    let mut late_window = super::native::NativeWindow::begin(&trial).ok_or("lost window")?;
-    super::lock(&trial.child.0).stop(true)?;
+    let retired = published.lock().unwrap().retire_native(next).unwrap();
+    super::lock(&retired.0).stop(true)?;
     assert_eq!(
         late_window.tick().await,
         Some(zephyr_kernel::recovery::Health::Restore)
@@ -633,7 +636,7 @@ async fn official_native_recovery() -> TestResult {
             false
         }
         fn retire(&mut self, transition: &zephyr_kernel::recovery::Transition) -> io::Result<()> {
-            assert_eq!(transition.change.target.run.instance, 2);
+            assert_eq!(transition.change.target.run.instance, 3);
             assert!(self.retired.try_wait()?.is_some());
             Ok(())
         }
@@ -641,8 +644,8 @@ async fn official_native_recovery() -> TestResult {
             assert!(previous == &self.prior);
             Ok(())
         }
-        fn commit(&mut self, previous: &NativeBinding) -> io::Result<()> {
-            self.authorize(previous)?;
+        fn commit(&mut self, live: &super::recovery::NativeRun) -> io::Result<()> {
+            self.authorize(&live.binding)?;
             assert!(!self.committed);
             self.committed = true;
             Ok(())
@@ -651,7 +654,7 @@ async fn official_native_recovery() -> TestResult {
     let home = root.path().to_owned();
     let live = tokio::task::spawn_blocking(move || {
         let mut host = Host {
-            retired: trial.child,
+            retired,
             prior,
             committed: false,
         };
@@ -677,7 +680,7 @@ async fn official_native_recovery() -> TestResult {
     .await??;
     assert_eq!(live.owner, restored);
     assert_eq!(live.snapshot, Snapshot { run, ..a });
-    assert_eq!(Some(live.evidence), evidence);
+    assert_eq!(live.evidence, evidence);
     let file = super::lock(&live.child.0).checked.as_ref().unwrap().path();
     assert!(fs::read(file)? == bytes.as_bytes());
     let mut state = crate::core_manager::CoreData::new();

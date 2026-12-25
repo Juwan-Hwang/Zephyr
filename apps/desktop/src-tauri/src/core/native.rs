@@ -123,3 +123,145 @@ impl NativeStop {
         child.terminate()
     }
 }
+
+/// Ownership of the foreground slot while the lifecycle guards are held.
+/// Only capture a stopped slot after reconciling any durable prior run.
+/// The two callbacks re-read stop intent and the fields this action owns.
+pub struct NativeOwner<'a> {
+    slot: &'a std::sync::Mutex<CoreData>,
+    revision: u64,
+    active: Option<(ProcessOwner, Snapshot)>,
+    stopping: &'a dyn Fn() -> bool,
+    allowed: &'a dyn Fn(&NativeBinding) -> std::io::Result<()>,
+    committed: Option<(ProcessOwner, Snapshot, NativeBinding)>,
+    uncertain: bool,
+}
+
+impl<'a> NativeOwner<'a> {
+    pub fn capture(
+        slot: &'a std::sync::Mutex<CoreData>,
+        revision: u64,
+        stopping: &'a dyn Fn() -> bool,
+        allowed: &'a dyn Fn(&NativeBinding) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
+        let state = slot.lock().map_err(|_poison| changed())?;
+        let active = state.native_session().map(|s| (s.owner, s.snapshot));
+        if state.instance_revision() != revision
+            || state.runtime_reload_unconfirmed()
+            || state.process().is_some() != active.is_some()
+            || state.started_at().is_some() != active.is_some()
+            || state.run_ref() != active.map(|(owner, _)| owner.run)
+        {
+            return Err(changed());
+        }
+        drop(state);
+        Ok(Self {
+            slot,
+            revision,
+            active,
+            stopping,
+            allowed,
+            committed: None,
+            uncertain: false,
+        })
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        self.active.map(|(_, snapshot)| snapshot)
+    }
+
+    /// Publish only the exact authorized result, after its durable transition.
+    /// Drop a rejected handle outside the state mutex.
+    pub fn publish(&mut self, live: NativeRun) -> std::io::Result<()> {
+        if self.uncertain
+            || (self.stopping)()
+            || self
+                .committed
+                .as_ref()
+                .is_none_or(|(owner, snapshot, binding)| {
+                    *owner != live.owner || *snapshot != live.snapshot || *binding != live.binding
+                })
+        {
+            return Err(changed());
+        }
+        (self.allowed)(&live.binding)?;
+        let mut state = self.slot.lock().map_err(|_poison| changed())?;
+        let published = state.publish_native(self.revision, live);
+        drop(state);
+        published.map_err(|_retire| changed())?;
+        self.committed = None;
+        Ok(())
+    }
+}
+
+fn changed() -> std::io::Error {
+    std::io::ErrorKind::Interrupted.into()
+}
+
+impl crate::kernel::supervisor::recovery::NativeHost for NativeOwner<'_> {
+    fn stopping(&self) -> bool {
+        (self.stopping)()
+    }
+
+    fn retire(&mut self, transition: &zephyr_kernel::recovery::Transition) -> std::io::Result<()> {
+        if self.uncertain {
+            return Err(changed());
+        }
+        let mut state = self.slot.lock().map_err(|_poison| changed())?;
+        if state.instance_revision() != self.revision {
+            return Err(changed());
+        }
+        self.committed = None;
+        let Some((owner, snapshot)) = self.active else {
+            if state.process().is_some()
+                || state.started_at().is_some()
+                || state.run_ref().is_some()
+            {
+                return Err(changed());
+            }
+            return Ok(());
+        };
+        let target = transition.change;
+        if (Some(snapshot) != transition.displaced
+            && (snapshot != target.target || owner.operation != target.operation))
+            || state
+                .native_session()
+                .is_none_or(|s| s.snapshot != snapshot)
+        {
+            return Err(changed());
+        }
+        let child = state.retire_native(owner).ok_or_else(changed)?;
+        self.revision = state.instance_revision();
+        drop(state);
+        self.uncertain = true;
+        child.terminate()?;
+        self.uncertain = false;
+        self.active = None;
+        Ok(())
+    }
+
+    fn authorize(&self, binding: &NativeBinding) -> std::io::Result<()> {
+        if self.uncertain || self.stopping() {
+            return Err(changed());
+        }
+        (self.allowed)(binding)
+    }
+
+    fn commit(&mut self, live: &NativeRun) -> std::io::Result<()> {
+        self.authorize(&live.binding)?;
+        let state = self.slot.lock().map_err(|_poison| changed())?;
+        if self.active.is_some()
+            || self.committed.is_some()
+            || state.instance_revision() != self.revision
+            || state.process().is_some()
+            || state.started_at().is_some()
+            || state.run_ref().is_some()
+        {
+            return Err(changed());
+        }
+        drop(state);
+        self.committed = Some((live.owner, live.snapshot, live.binding.clone()));
+        Ok(())
+    }
+}
