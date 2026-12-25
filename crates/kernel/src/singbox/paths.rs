@@ -984,6 +984,53 @@ mod tests {
     }
 
     #[test]
+    fn merged_bindings_require_exact_order_and_identical_complete_actions() -> Result<(), PathIssue>
+    {
+        let listeners = |first: &str, second: &str| {
+            format!("{SOURCE}listeners: [{{name: one, type: http, listen: 127.0.0.1, port: 17001, proxy: {first}}}, {{name: two, type: http, listen: 127.0.0.1, port: 17002, proxy: {second}}}]\n")
+        };
+        for target in ["REJECT", "DIRECT", "G"] {
+            let source = listeners(target, target);
+            let checked = bound(&source)?
+                .finish(&[])
+                .map_err(|_issue| PathIssue::Graph)?;
+            assert_eq!(checked.listeners().len(), 3);
+            for wrong in [
+                json!({"inbound":[], "action":"reject"}),
+                json!({"inbound":["one"], "action":"reject"}),
+                json!({"inbound":["one","one"], "action":"reject"}),
+                json!({"inbound":["two","one"], "action":"reject"}),
+                json!({"inbound":["one","two"], "action":"reject","network":["tcp"]}),
+                json!({"inbound":["one","two"], "action":"reject","outbound":"DIRECT"}),
+            ] {
+                let mut candidate = bound(&source)?;
+                *candidate
+                    .managed
+                    .0
+                    .output
+                    .pointer_mut("/route/rules/1")
+                    .ok_or(PathIssue::Graph)? = wrong;
+                assert_eq!(candidate.audit_listeners(), Err(ImpactCode::ProtectionLost));
+            }
+        }
+        let mut mixed = bound(&listeners("REJECT", "DIRECT"))?;
+        assert!(mixed.audit_listeners().is_ok());
+        let rules = mixed
+            .managed
+            .0
+            .output
+            .pointer_mut("/route/rules")
+            .and_then(Json::as_array_mut)
+            .ok_or(PathIssue::Graph)?;
+        rules.splice(
+            1..3,
+            [json!({"inbound":["one","two"], "outbound":"DIRECT"})],
+        );
+        assert_eq!(mixed.audit_listeners(), Err(ImpactCode::ProtectionLost));
+        Ok(())
+    }
+
+    #[test]
     fn only_expected_sockets_users_and_pre_dns_bindings_are_accepted() -> Result<(), PathIssue> {
         let source = format!("{SOURCE}authentication: ['global:pass:with:colons']\nlisteners: [{{type: mixed, listen: '::1', name: probe, port: 7891, users: [{{username: local, password: token}}], proxy: G}}]\n");
         let listeners = bound(&source)?

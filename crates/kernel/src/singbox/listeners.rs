@@ -93,12 +93,39 @@ fn socket(
     Ok((item, Listener { protocol, address }))
 }
 
-fn binding(tag: &str, target: &str) -> Json {
+fn binding(tags: &[Json], target: &str) -> Json {
     match target {
-        "REJECT" => json!({"inbound":[tag],"action":"reject"}),
-        "REJECT-DROP" => json!({"inbound":[tag],"action":"reject","method":"drop"}),
-        _ => json!({"inbound":[tag],"outbound":target}),
+        "REJECT" => json!({"inbound":tags,"action":"reject"}),
+        "REJECT-DROP" => json!({"inbound":tags,"action":"reject","method":"drop"}),
+        _ => json!({"inbound":tags,"outbound":target}),
     }
+}
+
+// A single target rule can cover consecutive listener bindings. Consume
+// their source coordinates in order and compare the complete action once.
+fn verify_bindings(rules: &[Json], expected: &[(&str, &str)]) -> Result<(), ImpactCode> {
+    let mut remaining = expected.iter();
+    for rule in rules {
+        let tags = rule
+            .get("inbound")
+            .and_then(Json::as_array)
+            .filter(|list| !list.is_empty())
+            .ok_or(LOST)?;
+        let &(_, target) = remaining.as_slice().first().ok_or(LOST)?;
+        for tag in tags {
+            let &(name, destination) = remaining.next().ok_or(LOST)?;
+            if destination != target || tag.as_str() != Some(name) {
+                return Err(LOST);
+            }
+        }
+        if *rule != binding(tags, target) {
+            return Err(LOST);
+        }
+    }
+    if remaining.next().is_some() {
+        return Err(LOST);
+    }
+    Ok(())
 }
 
 // All managed listeners currently bind TCP, including the UDP-capable
@@ -131,6 +158,8 @@ impl BoundRules {
             .ok_or(LOST)?;
         let mut expected = super::guards::prefix(source)?;
         expected.push(json!({"action":"sniff"}));
+        let bindings = prefix.strip_prefix(expected.as_slice()).ok_or(LOST)?;
+        let mut overrides = Vec::new();
         let empty = Vec::new();
         let all = output
             .get("inbounds")
@@ -240,7 +269,7 @@ impl BoundRules {
                     {
                         return Err(LOST);
                     }
-                    expected.push(binding(tag, destination));
+                    overrides.push((tag, destination));
                 }
             }
         }
@@ -253,9 +282,10 @@ impl BoundRules {
                 &[],
             )?;
         }
-        if inbounds.next().is_some() || expected != prefix {
+        if inbounds.next().is_some() {
             return Err(LOST);
         }
+        verify_bindings(bindings, &overrides)?;
         Ok(result)
     }
 }
