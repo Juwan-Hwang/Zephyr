@@ -3,7 +3,7 @@
 use super::{
     managed,
     render::{Render, Snapshot},
-    Failure, Input, ProviderKey, RuleKey,
+    Failure, Freshness, Input, ProviderKey, RuleKey,
 };
 use crate::kernel::state::RunRef;
 use std::{collections::BTreeMap, ffi::OsString, sync::Arc};
@@ -91,6 +91,7 @@ impl Running {
 pub struct Retention {
     run: RunRef,
     render: Arc<Render>,
+    freshness: Freshness,
 }
 
 impl Snapshot {
@@ -99,17 +100,13 @@ impl Snapshot {
         current: Option<RunRef>,
         observed: &Running,
     ) -> Option<Retention> {
-        if !observed.permits(current, &self.render.effective)
-            || self
-                .providers
-                .0
-                .values()
-                .chain(self.rules.0.values())
-                .any(|v| v.stale)
-        {
+        if !observed.permits(current, &self.render.effective) {
             return None;
         }
+        let freshness = Freshness::capture(self.providers.0.values().chain(self.rules.0.values()));
+        freshness.require(false).ok()?;
         Some(Retention {
+            freshness,
             run: observed.run,
             render: Arc::clone(&self.render),
         })
@@ -121,6 +118,7 @@ impl Retention {
         if !observed.permits(Some(self.run), &self.render.effective) {
             return Err(Failure::StaleRun);
         }
+        self.freshness.require(false)?;
         Ok(self.render.template.report())
     }
 }

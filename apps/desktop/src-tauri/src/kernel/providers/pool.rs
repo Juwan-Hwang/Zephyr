@@ -29,6 +29,7 @@ pub enum Failure {
     File,
     Cancelled,
     StaleRun,
+    Expired,
 }
 
 #[derive(Clone)]
@@ -39,9 +40,50 @@ pub(super) struct Sample {
 }
 
 pub(super) struct Loaded {
+    interval: Option<Duration>,
     pub sample: Sample,
     /// The exact pinned bytes must be confirmed before a stale plan can run.
     pub stale: bool,
+}
+
+/// Freeze the list shown for consent. Approval of one stale dependency
+/// cannot silently cover another that expires while the preview is open.
+pub(super) struct Freshness {
+    pub stale: Vec<Instant>,
+    pub deadline: Option<Instant>,
+}
+
+impl Freshness {
+    pub fn capture<'a>(items: impl Iterator<Item = &'a Loaded>) -> Self {
+        let now = Instant::now();
+        let mut stale = Vec::new();
+        let mut deadline = None;
+        for item in items {
+            let fetched = item.sample.fetched;
+            let Some(interval) = item.interval else {
+                continue;
+            };
+            if let Some(end) = fetched
+                .checked_add(interval)
+                .filter(|end| !item.stale && *end > now)
+            {
+                deadline = Some(deadline.map_or(end, |old: Instant| old.min(end)));
+            } else {
+                stale.push(fetched);
+            }
+        }
+        Self { stale, deadline }
+    }
+
+    pub fn require(&self, accepted_stale: bool) -> Result<(), Failure> {
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(Failure::Expired);
+        }
+        if !accepted_stale && !self.stale.is_empty() {
+            return Err(Failure::Offline);
+        }
+        Ok(())
+    }
 }
 
 type Transfer = BoxFuture<'static, Result<Sample, Failure>>;
@@ -139,6 +181,7 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
         if let (Some(duration), Some(sample)) = (interval, previous.as_ref()) {
             if sample.fetched.elapsed() < duration {
                 return Ok(Loaded {
+                    interval,
                     sample: sample.clone(),
                     stale: false,
                 });
@@ -146,10 +189,12 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
         }
         match self.join(key, flight, fetch)?.await {
             Ok(sample) => Ok(Loaded {
+                interval,
                 sample,
                 stale: false,
             }),
             Err(Failure::Offline) if interval.is_some() => Ok(Loaded {
+                interval,
                 sample: previous.ok_or(Failure::Offline)?,
                 stale: true,
             }),
@@ -266,6 +311,34 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consent_is_limited_to_disclosed_stale_entries() -> Result<(), Failure> {
+        let pool = Pool::default();
+        let fetch = |_| async { Ok(vec![1]) };
+        let flight = (1, None);
+        let interval = Some(Duration::from_secs(10));
+        let first = pool.load(&1, flight, interval, fetch).await?;
+        pool.remember(&1, &first.sample);
+        tokio::time::advance(Duration::from_secs(12)).await;
+        let stale = pool
+            .load(&1, flight, interval, |_| async { Err(Failure::Offline) })
+            .await?;
+        let other = pool.load(&2, flight, interval, fetch).await?;
+        let file = pool.load(&3, flight, None, fetch).await?;
+        let review = || Freshness::capture([&stale, &other, &file].into_iter());
+        let approval = review();
+        assert_eq!(approval.stale.len(), 1);
+        assert_eq!(approval.require(false), Err(Failure::Offline));
+        approval.require(true)?;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(approval.require(true), Err(Failure::Expired));
+        let revised = review();
+        assert_eq!(revised.stale.len(), 2);
+        assert!(revised.deadline.is_none());
+        assert_eq!(revised.require(false), Err(Failure::Offline));
+        revised.require(true)
     }
 
     #[tokio::test]

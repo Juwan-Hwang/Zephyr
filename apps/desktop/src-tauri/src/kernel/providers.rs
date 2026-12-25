@@ -8,7 +8,7 @@ use crate::core_manager::core::fetch_util::{fetch_dependency, DependencyError, D
 pub use effective::{Effective, Launch, Retention, Running};
 use futures_util::{stream, StreamExt as _};
 pub use pool::Failure;
-use pool::{Loaded, Pool, PARALLEL};
+use pool::{Freshness, Loaded, Pool, PARALLEL};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -197,12 +197,10 @@ impl<K: Ord + Clone> Batch<K> {
             .collect()
     }
 
-    fn checked(&self, store: &Store, wrap: fn(K) -> Key, expired: &mut Vec<Instant>) {
+    fn promote(&self, store: &Store, wrap: fn(K) -> Key) {
         for (k, item) in &self.0 {
             let key = wrap(k.clone());
-            if item.stale {
-                expired.push(item.sample.fetched);
-            } else if key.file().is_none() {
+            if !item.stale && key.file().is_none() {
                 store.pool.remember(&key, &item.sample);
             }
         }
@@ -296,7 +294,7 @@ pub struct Candidate {
     audited: managed::AuditedConfig,
     controller_secret: String,
     checked: CheckedConfig,
-    expired: Vec<Instant>,
+    freshness: Freshness,
     // Retain the exact provider payloads even if newer entries replace them.
     providers: Batch<ProviderKey>,
 }
@@ -319,7 +317,7 @@ impl Candidate {
 
     #[must_use]
     pub fn stale_ages(&self) -> Vec<Duration> {
-        self.expired.iter().map(Instant::elapsed).collect()
+        self.freshness.stale.iter().map(Instant::elapsed).collect()
     }
 
     #[must_use]
@@ -328,10 +326,8 @@ impl Candidate {
     }
 
     /// A stale candidate is gated by consent on the specific opaque plan.
-    pub const fn checked(&self, accepted_stale: bool) -> Result<&CheckedConfig, Failure> {
-        if !accepted_stale && !self.expired.is_empty() {
-            return Err(Failure::Offline);
-        }
+    pub fn checked(&self, accepted_stale: bool) -> Result<&CheckedConfig, Failure> {
+        self.freshness.require(accepted_stale)?;
         Ok(&self.checked)
     }
 }
@@ -442,16 +438,16 @@ impl Store {
             return Err(Failure::Cancelled.into());
         }
         policy.current()?;
-        let mut expired = Vec::new();
-        providers.checked(self, Key::Provider, &mut expired);
-        rules.checked(self, Key::Rule, &mut expired);
+        let freshness = Freshness::capture(providers.0.values().chain(rules.0.values()));
+        providers.promote(self, Key::Provider);
+        rules.promote(self, Key::Rule);
         self.cache.remember(&render);
         Ok(Decision::CheckPassed(Box::new(Candidate {
             effective,
             audited,
             controller_secret,
             checked,
-            expired,
+            freshness,
             providers,
         })))
     }
@@ -487,7 +483,7 @@ mod tests {
         let read = |limit| store.batch(&policy, &requests, Key::Provider, limit);
         let first = read(3).await?;
         assert!(matches!(read(2).await, Err(Failure::Limit)));
-        first.checked(&store, Key::Provider, &mut Vec::new());
+        first.promote(&store, Key::Provider);
         fs::write(&file, b"def").map_err(|_e| Failure::File)?;
         assert_eq!(read(3).await?.contents()[&key].as_ref(), b"def");
         assert_eq!(first.contents()[&key].as_ref(), b"abc");
