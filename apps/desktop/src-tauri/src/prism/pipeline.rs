@@ -14,6 +14,7 @@ use tauri::Manager as _;
 
 use crate::core_manager::core::secure_io::write_file_secure_atomic;
 use crate::core_manager::ensure_app_storage;
+use crate::kernel::state::ProfileSource;
 use crate::prism::PrismState;
 use crate::CoreState;
 
@@ -281,6 +282,7 @@ fn send_hot_reload(
         zephyr_kernel::Canonical::Text(config.as_deref().unwrap_or_default()),
     )
     .map_err(ReloadError::not_applied)?;
+    attach_rebuild_source(&mut listener);
     listener.revision = Some(revision);
     listener.report = report;
     let executor = crate::kernel::reload::ReloadExecutor::prepare(
@@ -673,7 +675,13 @@ pub(super) fn reload_prepared_locked(app: &AppHandle) -> Result<bool, ReloadErro
     Ok(true)
 }
 
-type RuntimeCandidate = std::rc::Rc<std::cell::RefCell<Option<String>>>;
+#[derive(Default)]
+struct TrackedCandidate {
+    content: Option<String>,
+    source: Option<std::sync::Arc<ProfileSource>>,
+}
+
+type RuntimeCandidate = std::rc::Rc<std::cell::RefCell<TrackedCandidate>>;
 
 thread_local! {
     static RUNTIME_WRITE_EPOCH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -733,16 +741,38 @@ pub(crate) fn write_runtime_candidate(path: &std::path::Path, content: &str) -> 
         return Err("Runtime write cancelled because the core was stopped".to_owned());
     }
     write_file_secure_atomic(path, content)?;
-    track_runtime_candidate(Some(content));
+    update_candidate(|candidate| candidate.content = Some(content.to_owned()));
     Ok(())
 }
 
-fn track_runtime_candidate(content: Option<&str>) {
+fn update_candidate(update: impl FnOnce(&mut TrackedCandidate)) {
     RUNTIME_WRITE_CANDIDATE.with(|current| {
         if let Some(candidate) = current.borrow().as_ref() {
-            *candidate.borrow_mut() = content.map(str::to_owned);
+            update(&mut candidate.borrow_mut());
         }
     });
+}
+
+/// Only a clean rebuild establishes provenance. Its synchronous nested
+/// writers share the same epoch until the final reload or rollback.
+pub(super) fn write_clean_runtime_candidate(
+    path: &std::path::Path,
+    content: &str,
+    source: Option<ProfileSource>,
+) -> Result<(), String> {
+    write_runtime_candidate(path, content)?;
+    update_candidate(|candidate| candidate.source = source.map(std::sync::Arc::new));
+    Ok(())
+}
+
+pub(super) fn attach_rebuild_source(route: &mut crate::speed_test::DiagnosticRoute) {
+    if let Some(text) = &mut route.confirmed_config {
+        update_candidate(|candidate| {
+            if candidate.content.as_deref() == Some(text.base()) {
+                text.profile = candidate.source.clone();
+            }
+        });
+    }
 }
 
 /// Failed combined builds must not leave a partial candidate for a later reload.
@@ -842,6 +872,7 @@ impl PreparedConfigRollback {
                         .runtime_epoch
                         .candidate
                         .borrow()
+                        .content
                         .as_ref()
                         .is_some_and(|candidate| {
                             std::fs::read_to_string(&self.path)
@@ -864,7 +895,10 @@ impl PreparedConfigRollback {
             },
         };
         if restored.is_ok() && (!stopped || owned_after_stop) {
-            track_runtime_candidate(self.previous.as_deref());
+            update_candidate(|candidate| {
+                candidate.content = self.previous.take();
+                candidate.source = None;
+            });
         }
         drop(cleanup);
         if let Err(error) = restored {
@@ -1492,11 +1526,56 @@ mod tests {
         {
             let nested = RuntimeWriteEpoch::enter();
             write_runtime_candidate(&path, "second").unwrap();
-            assert_eq!(outer.candidate.borrow().as_deref(), Some("second"));
+            assert_eq!(outer.candidate.borrow().content.as_deref(), Some("second"));
             assert!(std::rc::Rc::ptr_eq(&outer.candidate, &nested.candidate));
         }
         write_runtime_candidate(&path, "restored first").unwrap();
-        assert_eq!(outer.candidate.borrow().as_deref(), Some("restored first"));
+        assert_eq!(
+            outer.candidate.borrow().content.as_deref(),
+            Some("restored first")
+        );
+    }
+
+    #[test]
+    fn clean_profile_only_follows_its_own_written_candidate() {
+        let _config = RUN_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run_config.yaml");
+        let source = ProfileSource {
+            name: "a.yaml".to_owned(),
+            original: "# original\r\nmode: rule\r\n".to_owned(),
+        };
+        let selected = |value: &str| {
+            let mut route = crate::speed_test::route_from_config(value);
+            attach_rebuild_source(&mut route);
+            route.confirmed_config.unwrap().profile
+        };
+        let first = "mode: rule";
+        let second = "mode: global";
+        {
+            let _outer = RuntimeWriteEpoch::enter();
+            write_clean_runtime_candidate(&path, first, Some(source)).unwrap();
+            let original = selected(first).unwrap();
+            assert_eq!(original.original, "# original\r\nmode: rule\r\n");
+            assert!(selected(second).is_none());
+            {
+                let _nested = RuntimeWriteEpoch::enter();
+                write_runtime_candidate(&path, second).unwrap();
+                assert!(selected(first).is_none());
+            }
+            assert!(std::sync::Arc::ptr_eq(
+                &original,
+                &selected(second).unwrap()
+            ));
+            assert!(write_clean_runtime_candidate(directory.path(), first, None).is_err());
+            assert!(selected(second).is_some());
+        }
+        assert!(selected(second).is_none());
+        let _next = RuntimeWriteEpoch::enter();
+        write_runtime_candidate(&path, second).unwrap();
+        assert!(selected(second).is_none());
     }
 
     #[test]
@@ -1576,10 +1655,20 @@ mod tests {
         };
         rollback.preserve_patch(existing.clone()).unwrap();
         rollback.preserve_patch(added.clone()).unwrap();
-        std::fs::write(&config, "partial runtime").unwrap();
+        let candidate = std::rc::Rc::clone(&rollback.runtime_epoch.candidate);
+        write_clean_runtime_candidate(
+            &config,
+            "partial runtime",
+            Some(ProfileSource {
+                name: "a.yaml".to_owned(),
+                original: "mode: global".to_owned(),
+            }),
+        )
+        .unwrap();
         std::fs::write(&existing, "changed patch").unwrap();
         std::fs::write(&added, "new patch").unwrap();
         drop(rollback);
+        assert!(candidate.borrow().source.is_none());
         assert_eq!(std::fs::read_to_string(config).unwrap(), "old runtime");
         assert_eq!(std::fs::read_to_string(existing).unwrap(), "old patch");
         assert!(!added.exists());

@@ -419,7 +419,7 @@ pub fn prism_read_raw_profile(
 pub(super) fn prepare_clean_runtime_base_with_live(
     app: &tauri::AppHandle,
     live_proxies: Option<&serde_json::Value>,
-) -> Result<String, String> {
+) -> Result<(String, Option<crate::kernel::state::ProfileSource>), String> {
     if super::pipeline::core_start_in_progress() {
         return Err("Runtime rebuild unavailable during core startup or reload".to_owned());
     }
@@ -433,9 +433,9 @@ pub(super) fn prepare_clean_runtime_base_with_live(
         let guard = lock_best_effort(&settings.0);
         guard.to_global_prefs()
     };
-    let raw = if let Some(profile_name) = profile {
+    let raw = if let Some(profile_name) = &profile {
         let paths = crate::core_manager::ensure_app_storage(app)?;
-        read_profile_file(&paths.profiles_dir.join(&profile_name))
+        read_profile_file(&paths.profiles_dir.join(profile_name))
             .map_err(|error| format!("Failed to read profile '{profile_name}': {error}"))?
     } else {
         core_process::build_minimal_runtime_config("").0
@@ -460,7 +460,13 @@ pub(super) fn prepare_clean_runtime_base_with_live(
     if super::pipeline::core_start_in_progress() {
         return Err("Runtime rebuild unavailable during core startup or reload".to_owned());
     }
-    Ok(prepared)
+    Ok((
+        prepared,
+        profile.map(|name| crate::kernel::state::ProfileSource {
+            name,
+            original: raw,
+        }),
+    ))
 }
 
 /// Rebuild: reset `run_config.yaml` to the original subscription profile, then
@@ -575,15 +581,19 @@ pub async fn prism_rebuild(
         {
             let paths = crate::core_manager::ensure_app_storage(&app)?;
             let run_config_path = paths.core_dir.join("run_config.yaml");
-            let prepared = prepare_clean_runtime_base_with_live(
+            let (prepared, source) = prepare_clean_runtime_base_with_live(
                 &app,
                 selections
                     .as_ref()
                     .map(crate::runtime_dns::RebuildSelections::live_proxies),
             )
             .map_err(|error| preparation_failure(&mut rollback, error))?;
-            crate::prism::pipeline::write_runtime_candidate(&run_config_path, &prepared)
-                .map_err(|error| preparation_failure(&mut rollback, error))?;
+            crate::prism::pipeline::write_clean_runtime_candidate(
+                &run_config_path,
+                &prepared,
+                source,
+            )
+            .map_err(|error| preparation_failure(&mut rollback, error))?;
         }
 
         // Synchronize enabled overrides before the only Prism compilation:

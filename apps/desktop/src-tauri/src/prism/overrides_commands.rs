@@ -1570,7 +1570,7 @@ fn override_apply_all_locked(
     if removed.is_empty() {
         cleanup_rollback.disarm();
     } else {
-        let prepared = crate::prism::commands_core::prepare_clean_runtime_base_with_live(
+        let (prepared, source) = crate::prism::commands_core::prepare_clean_runtime_base_with_live(
             &state.app,
             selections
                 .as_ref()
@@ -1580,7 +1580,7 @@ fn override_apply_all_locked(
         let path = crate::core_manager::ensure_app_storage(&state.app)?
             .core_dir
             .join("run_config.yaml");
-        crate::prism::pipeline::write_runtime_candidate(&path, &prepared)
+        crate::prism::pipeline::write_clean_runtime_candidate(&path, &prepared, source)
             .map_err(|error| cleanup_rollback.with_restore_error(error))?;
     }
     if js_scripts.is_empty() && prism_patches.is_empty() && removed.is_empty() {

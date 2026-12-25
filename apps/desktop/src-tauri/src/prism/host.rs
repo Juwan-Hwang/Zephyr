@@ -1052,6 +1052,7 @@ impl PrismHost for ZephyrPrismHost {
             let code = executor.reload_blocking(connected_stream);
             if code.is_some_and(crate::network_coordinator::is_http_success) {
                 let mut candidate = crate::speed_test::route_from_config(config_to_write);
+                super::pipeline::attach_rebuild_source(&mut candidate);
                 candidate.revision = Some(revision);
                 candidate.report = report;
                 candidate.set_projection(projection);
