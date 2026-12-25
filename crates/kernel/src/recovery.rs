@@ -106,7 +106,11 @@ impl Transition {
         }
     }
 
-    fn current(&self) -> Option<Snapshot> {
+    /// Last verified owner of this transition. A restored snapshot keeps its
+    /// original bytes but belongs to the new run. Check the journal's stop
+    /// and reservation state separately before scheduling any work.
+    #[must_use]
+    pub fn current(&self) -> Option<Snapshot> {
         match self.stage {
             Stage::Observing | Stage::Stable => Some(self.change.target),
             Stage::Restored(run) => Some(Snapshot {

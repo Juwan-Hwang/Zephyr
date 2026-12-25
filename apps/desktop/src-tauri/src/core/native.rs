@@ -92,21 +92,13 @@ impl NativeStop {
         state: &std::sync::Mutex<CoreData>,
     ) -> std::io::Result<()> {
         use std::io;
-        use zephyr_kernel::recovery::{Journal, Resume, Stage};
+        use zephyr_kernel::recovery::{Journal, Resume};
         let stale = || io::Error::other("native session changed");
         let journal = store.read()?;
         let active = journal.active().ok_or_else(stale)?;
-        let current = match active.stage {
-            Stage::Observing | Stage::Stable => active.change.target,
-            Stage::Restored(run) => Snapshot {
-                run,
-                ..active.fallback.ok_or_else(stale)?
-            },
-            Stage::Applying | Stage::Restoring(_) | Stage::RecoveryFailed | Stage::StartFailed => {
-                return Err(stale())
-            }
-        };
-        if active.change.operation != self.owner.operation || current != self.snapshot {
+        if active.change.operation != self.owner.operation
+            || active.current() != Some(self.snapshot)
+        {
             return Err(stale());
         }
         let lock = || state.lock().map_err(|_poison| stale());
@@ -222,9 +214,11 @@ impl crate::kernel::supervisor::recovery::NativeHost for NativeOwner<'_> {
             }
             return Ok(());
         };
-        let target = transition.change;
-        if (Some(snapshot) != transition.displaced
-            && (snapshot != target.target || owner.operation != target.operation))
+        let displaced = transition.stage == zephyr_kernel::recovery::Stage::Applying
+            && Some(snapshot) == transition.displaced;
+        let current = owner.operation == transition.change.operation
+            && Some(snapshot) == transition.current();
+        if !(displaced || current)
             || state
                 .native_session()
                 .is_none_or(|s| s.snapshot != snapshot)

@@ -33,11 +33,17 @@ fn interrupted_boundaries_restore_only_a_verified_new_instance() -> Test {
     restart(&pending, Resume::Discard(b))?;
     assert_eq!(pending.apply(b, None), Err(Error::Stale));
     let applying = pending.apply(b, Some(old))?;
+    assert_eq!(applying.active().and_then(Transition::current), None);
     restart(&applying, Resume::RollBack)?;
     let observing = applying.verified(b)?;
+    assert_eq!(
+        observing.active().and_then(Transition::current),
+        Some(b.target)
+    );
     restart(&observing, Resume::VerifyTarget)?;
     for interrupted in [applying, observing] {
         let restoring = interrupted.restore(b, run, false)?;
+        assert_eq!(restoring.active().and_then(Transition::current), None);
         restart(&restoring, Resume::VerifyRestore(run))?;
         assert_eq!(restoring.restore(b, run, false), Err(Error::Stale));
         assert_eq!(restoring.verified(b), Err(Error::Stale));
@@ -48,6 +54,10 @@ fn interrupted_boundaries_restore_only_a_verified_new_instance() -> Test {
             assert_eq!(failed.prepare(change(4), None), Err(Error::Frozen));
         }
         let restored = restoring.finish_restore(b, run, Some(Snapshot { run, ..old }))?;
+        assert_eq!(
+            restored.active().and_then(Transition::current),
+            Some(Snapshot { run, ..old })
+        );
         restart(&restored, Resume::Normal)?;
         assert_eq!(
             restored.active().map(|a| a.stage),
@@ -282,6 +292,10 @@ fn interrupted_restore_rebinds_once_per_session_and_cannot_rearm_rollback() -> T
         Err(Error::Stale)
     );
     let rebound = done.restarted(a, verified)?;
+    assert_eq!(
+        rebound.active().and_then(Transition::current),
+        Some(verified)
+    );
     restart(&rebound, Resume::Normal)?;
     assert_eq!(rebound.restarted(a, verified), Err(Error::Stale));
     assert_eq!(rebound.restarted(verified, a), Err(Error::Stale));
