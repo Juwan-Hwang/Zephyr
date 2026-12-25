@@ -122,3 +122,49 @@ class Datagrams(unittest.TestCase):
                         self.assertEqual(receiver.events, [body] if expected == b'direct' else [], index)
                         self.assertEqual(relay.events, relayed, index)
                         self.assertEqual(forbidden.events, [], index)
+
+    def test_pinned_shadowsocks_udp_policy(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp)
+            target = kernels(root)
+            fixture = root / 'ss'
+            fixture.mkdir()
+            mixed, control = ports(2)
+            proxies, groups, cases = [], [], []
+            rules = [HEALTH_RULE]
+            for name, enabled in [('Default', None), ('Off', False), ('On', True)]:
+                proxy = stack.enter_context(serve(socketserver.UDPServer((IP, 0), PacketSize)))
+                node = dict(name=name, type='ss', server=IP, port=proxy.server_address[1],
+                            cipher='aes-128-gcm', password='fixture')
+                if enabled is not None:
+                    node['udp'] = enabled
+                proxies.append(node)
+                groups.append(dict(name=name + 'Group', type='select', proxies=[name]))
+                for route in (name, name + 'Group'):
+                    direct = stack.enter_context(serve(socketserver.UDPServer((IP, 0), PacketSize)))
+                    port = direct.server_address[1]
+                    rules.append(f'DST-PORT,{port},{route}')
+                    cases.append((route, direct, proxy, enabled))
+            source = {'mixed-port': mixed, 'external-controller': f'{IP}:{control}', 'secret': SECRET,
+                      'proxies': proxies, 'proxy-groups': groups, 'rules': [*rules, 'MATCH,REJECT']}
+            (fixture / 'config.yaml').write_text(json.dumps(source))
+            for directory, command in render_pair([fixture], target, control):
+                with self.subTest(kernel=command[0].name), run(directory, command, control, mixed):
+                    expected = {server: [] for _, direct, proxy, _ in cases for server in (direct, proxy)}
+                    for server in expected:
+                        server.events.clear()
+                    for route, direct, proxy, enabled in cases:
+                        port = direct.server_address[1]
+                        header = bytes([0, 0, 0, 1]) + socket.inet_aton(IP) + struct.pack('!H', port)
+                        body = route.encode()
+                        self.assertIsNone(datagram(mixed, header + body))
+                        if enabled:
+                            # Salt, IPv4 destination, payload, authentication tag.
+                            expected[proxy].append(16 + 7 + len(body) + 16)
+                        for server, sizes in expected.items():
+                            self.assertEqual(server.events, sizes, route)
+
+
+class PacketSize(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.server.events.append(len(self.request[0]))
