@@ -792,6 +792,67 @@ function formatLastUpdated(timestamp, t) {
 }
 
 /**
+ * Write a card's "Updated 5 min ago" from its last update (unix seconds).
+ * @param {HTMLElement} el
+ * @param {number} lastUpdated
+ * @param {Record<string, any>} t
+ */
+function paintSubUpdatedAgo(el, lastUpdated, t) {
+    const ago = formatLastUpdated(lastUpdated, t);
+    const text = tr('subUpdatedAgo', { time: ago });
+    if (el.textContent !== text) el.textContent = text;
+    if (t.consoleSubLastUpdate) el.title = `${t.consoleSubLastUpdate}: ${ago}`;
+    el.dataset.updatedAt = String(lastUpdated);
+}
+
+/**
+ * Write a card's "N days left" / "Expired" from the expiry (unix seconds).
+ * @param {HTMLElement} el
+ * @param {number} expireTs
+ * @param {Record<string, any>} t
+ */
+function paintSubExpiry(el, expireTs, t) {
+    const secsLeft = expireTs - Date.now() / 1000;
+    // Round up: a subscription with 5 hours left still has "1 day", not "Expired".
+    const daysLeft = Math.ceil(secsLeft / 86400);
+    let text;
+    /** @type {string | undefined} */
+    let tone;
+    if (secsLeft <= 0) {
+        text = t.subExpired || 'Expired';
+        tone = 'danger';
+    } else {
+        text = tr('consoleSubDaysLeft', daysLeft, { d: String(daysLeft) });
+        if (daysLeft < 7) tone = 'warning';
+    }
+    if (el.textContent !== text) el.textContent = text;
+    if (tone) el.dataset.tone = tone;
+    else delete el.dataset.tone;
+    const expDate = new Date(expireTs * 1000).toLocaleDateString(appStore.get('currentLang') || undefined);
+    el.title = `${t.consoleSubExpiry || 'Expires'}: ${expDate}`;
+    el.dataset.expire = String(expireTs);
+}
+
+/**
+ * Bring the cards' relative times up to date in place: "Updated 5 min ago"
+ * and "N days left" age while the list stays open, with no new data.
+ * @param {ParentNode | null | undefined} root
+ */
+export function refreshSubscriptionAges(root) {
+    if (!root) return;
+    const t = (/** @type {Record<string, any>} */ (translations))[appStore.get('currentLang')] || {};
+    root.querySelectorAll('[data-updated-at]').forEach((el) => {
+        paintSubUpdatedAgo(/** @type {HTMLElement} */ (el), Number(/** @type {HTMLElement} */ (el).dataset.updatedAt), t);
+    });
+    root.querySelectorAll('[data-expire]').forEach((el) => {
+        paintSubExpiry(/** @type {HTMLElement} */ (el), Number(/** @type {HTMLElement} */ (el).dataset.expire), t);
+    });
+}
+
+/** How often the open list's relative times are brought up to date. */
+const SUB_AGE_REFRESH_MS = 30_000;
+
+/**
  * "Today 21:40" / "Tomorrow 09:00" / a short date, for the edit panel's next-update line.
  * @param {number} lastUpdated unix seconds @param {number} interval seconds
  * @returns {string} empty when auto-update is off; "soon" when it never ran or is due
@@ -1309,15 +1370,42 @@ async function showEditPanel(configInfo) {
         });
     });
     syncTablist(intervalGroup);
+    // A scheduled update made while the panel is open moves it (see below).
+    let lastUpdated = configInfo.last_updated || 0;
     // "Next update: today 21:40" under the interval, following the selected tab.
     function renderNextUpdate() {
         const el = modal.querySelector('#edit-next-update');
         if (!el) return;
-        const text = formatNextUpdate(configInfo.last_updated || 0, Number.parseInt(intervalGroup?.dataset.value || '0', 10));
+        const text = formatNextUpdate(lastUpdated, Number.parseInt(intervalGroup?.dataset.value || '0', 10));
         el.textContent = text;
         el.classList.toggle('hidden', !text);
     }
     renderNextUpdate();
+    // The line ages while the panel stays open ("today 21:40" becomes "soon",
+    // "tomorrow" becomes "today"), and a scheduled update of this
+    // subscription made meanwhile moves the next one.
+    const nextUpdateTimer = setInterval(() => {
+        if (!modal.isConnected) { stopNextUpdate(); return; }
+        if (!document.hidden) renderNextUpdate();
+    }, SUB_AGE_REFRESH_MS);
+    // Each update starts its own read: only the newest one's answer counts,
+    // so an older list answering last does not bring back an older time.
+    let nextUpdateRead = 0;
+    const offNextUpdate = Bus.on(Events.SUBSCRIPTION_UPDATED, (/** @type {{ name?: string | null } | undefined} */ data) => {
+        if (!modal.isConnected) { stopNextUpdate(); return; }
+        if (data?.name && data.name !== configInfo.name) return;
+        const read = ++nextUpdateRead;
+        void invoke(COMMANDS.LIST_CONFIGS).then((/** @type {any[]} */ list) => {
+            const fresh = Array.isArray(list) ? list.find((c) => c?.name === configInfo.name) : null;
+            if (read !== nextUpdateRead || !modal.isConnected || !fresh?.last_updated) return;
+            lastUpdated = fresh.last_updated;
+            renderNextUpdate();
+        }).catch(() => {});
+    });
+    function stopNextUpdate() {
+        clearInterval(nextUpdateTimer);
+        offNextUpdate();
+    }
     activeEditDropdown = null;
 
     const uaDropdown = initCustomDropdown({
@@ -1332,6 +1420,7 @@ async function showEditPanel(configInfo) {
     const closeModal = () => {
         if (isClosing || isSaving) return;
         isClosing = true;
+        stopNextUpdate();
         uaDropdown?.dispose();
         activeEditDropdown = null;
         activeEditUADropdown = null;
@@ -3084,15 +3173,11 @@ export function initSubscriptionSettings({
                             timeEl.className = 'text-[var(--zephyr-color-danger)]';
                             timeEl.title = failure;
                         } else {
-                            timeEl.textContent = tr('subUpdatedAgo', { time: lastUpdatedText });
-                            if (t3.consoleSubLastUpdate) timeEl.title = `${t3.consoleSubLastUpdate}: ${lastUpdatedText}`;
+                            paintSubUpdatedAgo(timeEl, configInfo.last_updated, t3);
                         }
                         metaEl.appendChild(timeEl);
                     }
                     if (hasExpiry) {
-                        const secsLeft = expireTs - Date.now() / 1000;
-                        // Round up: a subscription with 5 hours left still has "1 day", not "Expired".
-                        const daysLeft = Math.ceil(secsLeft / 86400);
                         if (showTime) {
                             const sep = document.createElement('span');
                             sep.setAttribute('aria-hidden', 'true');
@@ -3101,15 +3186,7 @@ export function initSubscriptionSettings({
                         }
                         const expEl = document.createElement('span');
                         expEl.className = 'sub-expiry';
-                        if (secsLeft <= 0) {
-                            expEl.textContent = t3.subExpired || 'Expired';
-                            expEl.dataset.tone = 'danger';
-                        } else {
-                            expEl.textContent = tr('consoleSubDaysLeft', daysLeft, { d: String(daysLeft) });
-                            if (daysLeft < 7) expEl.dataset.tone = 'warning';
-                        }
-                        const expDate = new Date(expireTs * 1000).toLocaleDateString(appStore.get('currentLang') || undefined);
-                        expEl.title = `${t3.consoleSubExpiry || 'Expires'}: ${expDate}`;
+                        paintSubExpiry(expEl, expireTs, t3);
                         metaEl.appendChild(expEl);
                     }
                     infoRow.appendChild(metaEl);
@@ -3157,11 +3234,22 @@ export function initSubscriptionSettings({
     // Pages are shown and hidden by their `hidden` class.
     const listPage = configsList?.closest('[data-page]') ?? configsList?.parentElement ?? null;
     const _pageShownObserver = listPage ? new MutationObserver(() => {
-        if (!_staleWhileHidden || !listInView()) return;
+        if (!listInView()) return;
+        // Shown again with nothing new: only the relative times moved on.
+        if (!_staleWhileHidden) { refreshSubscriptionAges(configsList); return; }
         _staleWhileHidden = false;
         void renderConfigs(true);
     }) : null;
     if (listPage) _pageShownObserver?.observe(listPage, { attributes: true, attributeFilter: ['class'] });
+
+    // "Updated 5 min ago" and "N days left" age while the list is open: bring
+    // them up to date in place (no read, no redraw) while it can be seen.
+    const _ageTimer = setInterval(() => {
+        if (document.hidden || !listInView()) return;
+        refreshSubscriptionAges(configsList);
+    }, SUB_AGE_REFRESH_MS);
+    const _onVisible = () => { if (!document.hidden && listInView()) refreshSubscriptionAges(configsList); };
+    document.addEventListener('visibilitychange', _onVisible);
 
     // A scheduled update changed a card's traffic, expiry and update times.
     const _subscriptionUpdatedUnsub = Bus.on(Events.SUBSCRIPTION_UPDATED, () => {
@@ -3190,6 +3278,8 @@ export function initSubscriptionSettings({
             cleanupMountedMenu();
             _configUpdatedUnsub();
             _subscriptionUpdatedUnsub();
+            clearInterval(_ageTimer);
+            document.removeEventListener('visibilitychange', _onVisible);
             _pageShownObserver?.disconnect();
             // A card held mid-drag goes back and its floating copy goes away:
             // the listeners that would end the drag are removed next.

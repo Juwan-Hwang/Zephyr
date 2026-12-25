@@ -1604,6 +1604,27 @@ html:not(.dark) .form-control:focus {
   position: relative;
 }
 
+/* A background latency read hides or brings back cards ("hide timed-out
+   nodes"): those leaving fade out before the list redraws (180ms, the
+   LIVE_FADE_MS in proxies.js), those coming back fade in. */
+.proxy-wrapper.is-live-leaving {
+  opacity: 0;
+  transform: scale(.97);
+  transition: opacity 180ms ease-in, transform 180ms ease-in;
+  pointer-events: none;
+}
+.proxy-wrapper.is-live-entering {
+  animation: proxy-live-enter 240ms ease-out both;
+}
+@keyframes proxy-live-enter {
+  from { opacity: 0; transform: scale(.97); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .proxy-wrapper.is-live-leaving { transition: none; }
+  .proxy-wrapper.is-live-entering { animation: none; }
+}
+
 .conn-row:hover {
   background: var(--zephyr-bg-muted) !important;
   border-color: var(--zephyr-border-default) !important;
@@ -2512,6 +2533,9 @@ html:not(.dark) .seg-tabs:not(.has-thumb) .seg-tab:is(.active, [aria-selected="t
 .sub-expiry { font-variant-numeric: tabular-nums; }
 .sub-expiry[data-tone="warning"] { color: var(--zephyr-color-warning); font-weight: 600; }
 .sub-expiry[data-tone="danger"] { color: var(--zephyr-color-danger); font-weight: 600; }
+/* Light theme: the warning token (#d97706) is about 3.2:1 on the card; the
+   small expiry text takes the darker ink other small warning text uses. */
+html:not(.dark) .sub-expiry[data-tone="warning"] { color: color-mix(in srgb, var(--zephyr-color-warning) 62%, #000); }
 
 /* ═══════════════════════════════════════════════════════════════════════════
    Page transitions (transform + opacity only; disabled under reduced motion)
