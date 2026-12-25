@@ -23,29 +23,37 @@ pub struct Preparation {
     owner: Arc<()>,
 }
 
-struct Entry<T> {
-    id: u128,
-    owner: Arc<()>,
-    ready: Option<(Instant, T)>,
+enum Stage<T, D> {
+    Working,
+    AwaitingApproval(Instant, D),
+    Ready(Instant, T),
 }
 
-pub struct Plans<T>(Mutex<BTreeMap<KernelKind, Entry<T>>>);
+struct Entry<T, D> {
+    operation_id: u128,
+    id: u128,
+    owner: Arc<()>,
+    stage: Stage<T, D>,
+}
 
-impl<T> Default for Plans<T> {
+pub struct Plans<T, D = ()>(Mutex<BTreeMap<KernelKind, Entry<T, D>>>);
+
+impl<T, D> Default for Plans<T, D> {
     fn default() -> Self {
         Self(Mutex::default())
     }
 }
 
-impl<T> Plans<T> {
+impl<T, D> Plans<T, D> {
     /// Replace the old intent before starting work. In particular, never hold
     /// the map lock during a filesystem cleanup, a download or a self-check.
     pub fn begin(&self, target: KernelKind, id: u128) -> Result<Preparation, PlanError> {
         let owner = Arc::new(());
         let entry = Entry {
+            operation_id: id,
             id,
             owner: Arc::clone(&owner),
-            ready: None,
+            stage: Stage::Working,
         };
         let displaced = self
             .0
@@ -60,13 +68,67 @@ impl<T> Plans<T> {
     pub fn active(&self, operation: &Preparation) -> bool {
         self.0.lock().is_ok_and(|plans| {
             plans.get(&operation.target).is_some_and(|entry| {
-                entry.ready.is_none() && Arc::ptr_eq(&entry.owner, &operation.owner)
+                matches!(entry.stage, Stage::Working) && Arc::ptr_eq(&entry.owner, &operation.owner)
             })
         })
     }
 
-    /// Only a completed preview gets an idle deadline. A slow transfer does
-    /// not consume the user's time to inspect it.
+    /// A draft cannot be taken for delivery. Only its owner can resume it,
+    /// and a second approval cannot replace an already running check.
+    pub fn preview(&self, operation: Preparation, draft: D) -> Result<Instant, PlanError> {
+        self.finish(operation, Instant::now(), |deadline| {
+            Stage::AwaitingApproval(deadline, draft)
+        })
+    }
+
+    pub fn approve(
+        &self,
+        target: KernelKind,
+        id: u128,
+        plan_id: u128,
+    ) -> Result<(Preparation, D), PlanError> {
+        self.approve_at(target, id, plan_id, Instant::now())
+    }
+
+    fn approve_at(
+        &self,
+        target: KernelKind,
+        id: u128,
+        plan_id: u128,
+        now: Instant,
+    ) -> Result<(Preparation, D), PlanError> {
+        let mut plans = self.0.lock().map_err(|_error| PlanError::Unavailable)?;
+        let entry = plans
+            .get_mut(&target)
+            .filter(|entry| entry.id == id && plan_id != id)
+            .ok_or(PlanError::Superseded)?;
+        let Stage::AwaitingApproval(deadline, _) = entry.stage else {
+            return Err(PlanError::Busy);
+        };
+        if now >= deadline {
+            let expired = plans.remove(&target);
+            drop(plans);
+            drop(expired);
+            return Err(PlanError::Expired);
+        }
+        let Stage::AwaitingApproval(_, draft) = std::mem::replace(&mut entry.stage, Stage::Working)
+        else {
+            return Err(PlanError::Busy);
+        };
+        entry.id = plan_id;
+        let owner = Arc::clone(&entry.owner);
+        drop(plans);
+        Ok((
+            Preparation {
+                target,
+                id: plan_id,
+                owner,
+            },
+            draft,
+        ))
+    }
+
+    /// A slow transfer or self-check does not consume the user's review time.
     pub fn publish(&self, operation: Preparation, candidate: T) -> Result<Instant, PlanError> {
         self.publish_at(operation, candidate, Instant::now())
     }
@@ -77,13 +139,27 @@ impl<T> Plans<T> {
         candidate: T,
         now: Instant,
     ) -> Result<Instant, PlanError> {
+        self.finish(operation, now, |deadline| Stage::Ready(deadline, candidate))
+    }
+
+    fn finish(
+        &self,
+        operation: Preparation,
+        now: Instant,
+        make: impl FnOnce(Instant) -> Stage<T, D>,
+    ) -> Result<Instant, PlanError> {
         let deadline = now.checked_add(PLAN_TTL).ok_or(PlanError::Expired)?;
+        let stage = make(deadline);
         let mut plans = self.0.lock().map_err(|_error| PlanError::Unavailable)?;
         let entry = plans
             .get_mut(&operation.target)
-            .filter(|entry| entry.id == operation.id && Arc::ptr_eq(&entry.owner, &operation.owner))
+            .filter(|entry| {
+                entry.id == operation.id
+                    && Arc::ptr_eq(&entry.owner, &operation.owner)
+                    && matches!(entry.stage, Stage::Working)
+            })
             .ok_or(PlanError::Superseded)?;
-        entry.ready = Some((deadline, candidate));
+        entry.stage = stage;
         drop(plans);
         Ok(deadline)
     }
@@ -105,14 +181,19 @@ impl<T> Plans<T> {
         now: Option<Instant>,
     ) -> Result<bool, PlanError> {
         let mut plans = self.0.lock().map_err(|_error| PlanError::Unavailable)?;
-        if !plans.get(&target).is_some_and(|entry| {
-            entry.id == id
-                && now.is_none_or(|clock| {
-                    entry
-                        .ready
-                        .as_ref()
-                        .is_some_and(|(deadline, _)| clock >= *deadline)
-                })
+        // A caller cancelling a running check knows only the original ID.
+        // A timer, in contrast, may only expire the stage that scheduled it.
+        if !plans.get(&target).is_some_and(|entry| match now {
+            None => entry.id == id || entry.operation_id == id,
+            Some(clock) => {
+                entry.id == id
+                    && match entry.stage {
+                        Stage::Working => false,
+                        Stage::AwaitingApproval(deadline, _) | Stage::Ready(deadline, _) => {
+                            clock >= deadline
+                        }
+                    }
+            }
         }) {
             return Ok(false);
         }
@@ -133,14 +214,14 @@ impl<T> Plans<T> {
             .get(&target)
             .filter(|entry| entry.id == id)
             .ok_or(PlanError::Superseded)?;
-        if entry.ready.is_none() {
+        if !matches!(entry.stage, Stage::Ready(..)) {
             return Err(PlanError::Busy);
         }
         let entry = plans.remove(&target);
         drop(plans);
-        let (deadline, candidate) = entry
-            .and_then(|removed| removed.ready)
-            .ok_or(PlanError::Superseded)?;
+        let Some(Stage::Ready(deadline, candidate)) = entry.map(|removed| removed.stage) else {
+            return Err(PlanError::Superseded);
+        };
         if now >= deadline {
             return Err(PlanError::Expired);
         }
@@ -155,7 +236,7 @@ mod tests {
 
     #[test]
     fn supersession_cancellation_and_one_shot_admission() -> Result<(), PlanError> {
-        let plans = Plans::default();
+        let plans = Plans::<_>::default();
         let a = plans.begin(TARGET, 1)?;
         assert_eq!(plans.take(TARGET, 1), Err(PlanError::Busy));
         let b = plans.begin(TARGET, 2)?;
@@ -180,7 +261,7 @@ mod tests {
     fn late_timer_cannot_evict_new_plan_and_take_checks_its_own_deadline() -> Result<(), PlanError>
     {
         let now = Instant::now();
-        let plans = Plans::default();
+        let plans = Plans::<_>::default();
         let a = plans.begin(TARGET, 1)?;
         let deadline = plans.publish_at(a, 1, now)?;
         assert!(!plans.expire(TARGET, 1, now)?);
@@ -192,6 +273,50 @@ mod tests {
         plans.publish_at(c, 3, now)?;
         assert!(plans.expire(TARGET, 3, deadline)?);
         assert_eq!(plans.take(TARGET, 3), Err(PlanError::Superseded));
+        Ok(())
+    }
+
+    #[test]
+    fn approval_exchanges_the_draft_for_a_distinct_single_use_plan() -> Result<(), PlanError> {
+        let plans = Plans::<u32, &str>::default();
+        let a = plans.begin(TARGET, 1)?;
+        let deadline = plans.preview(a, "snapshot")?;
+        assert_eq!(plans.take(TARGET, 1), Err(PlanError::Busy));
+        assert!(plans.approve(TARGET, 1, 1).is_err());
+        let (check, draft) = plans.approve(TARGET, 1, 2)?;
+        assert_eq!(draft, "snapshot");
+        assert!(plans.approve(TARGET, 1, 3).is_err());
+        assert!(plans.active(&check));
+        let end = plans.publish(check, 42)?;
+        assert!(!plans.expire(TARGET, 1, end.max(deadline))?);
+        assert_eq!(plans.take(TARGET, 1), Err(PlanError::Superseded));
+        assert_eq!(plans.take(TARGET, 2)?, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_or_cancelled_drafts_cannot_publish_even_during_check() -> Result<(), PlanError> {
+        let plans = Plans::<u32, &str>::default();
+        let a = plans.begin(TARGET, 1)?;
+        let deadline = plans.preview(a, "first")?;
+        assert_eq!(
+            plans.approve_at(TARGET, 1, 2, deadline).err(),
+            Some(PlanError::Expired)
+        );
+        for cancel_after_publish in [false, true] {
+            let b = plans.begin(TARGET, 3)?;
+            plans.preview(b, "second")?;
+            let (check, _) = plans.approve(TARGET, 3, 4)?;
+            if cancel_after_publish {
+                plans.publish(check, 0)?;
+                assert!(plans.cancel(TARGET, 3)?);
+            } else {
+                assert!(plans.cancel(TARGET, 3)?);
+                assert!(!plans.active(&check));
+                assert_eq!(plans.publish(check, 0), Err(PlanError::Superseded));
+            }
+            assert_eq!(plans.take(TARGET, 4), Err(PlanError::Superseded));
+        }
         Ok(())
     }
 }
