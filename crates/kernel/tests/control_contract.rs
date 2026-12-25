@@ -10,6 +10,7 @@ use zephyr_kernel::{ClashDialect, ClashRequest, HttpMethod};
 fn fixture(dialect: ClashDialect, name: &str) -> Value {
     let dir = match dialect {
         ClashDialect::Mihomo => "mihomo",
+        ClashDialect::SingBox => "sing-box",
     };
     let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/control")
@@ -19,7 +20,7 @@ fn fixture(dialect: ClashDialect, name: &str) -> Value {
     serde_json::from_str(&text).expect("valid control fixture")
 }
 
-const DIALECTS: [ClashDialect; 1] = [ClashDialect::Mihomo];
+const DIALECTS: [ClashDialect; 2] = [ClashDialect::Mihomo, ClashDialect::SingBox];
 
 #[test]
 fn configs_answer_reports_mode_and_tun() {
@@ -28,12 +29,12 @@ fn configs_answer_reports_mode_and_tun() {
         assert_eq!(dialect.config_mode(&configs), Some("rule"), "{dialect:?}");
         assert_eq!(
             dialect.config_tun_enabled(&configs),
-            Some(false),
+            (dialect == ClashDialect::Mihomo).then_some(false),
             "{dialect:?}"
         );
         assert_eq!(
             dialect.config_tun_enabled(&serde_json::json!({"tun":{"enable":true}})),
-            Some(true)
+            (dialect == ClashDialect::Mihomo).then_some(true)
         );
         assert_eq!(dialect.config_mode(&Value::Null), None);
         assert_eq!(dialect.config_tun_enabled(&serde_json::json!({})), None);
@@ -53,17 +54,49 @@ fn group_answer_reports_selection() {
 fn connections_answer_is_counted() {
     for dialect in DIALECTS {
         assert_eq!(
-            dialect.connection_count(&fixture(dialect, "connections.json")),
-            2,
-            "{dialect:?}"
+            dialect.connection_count(&fixture(ClashDialect::Mihomo, "connections.json")),
+            Some(2)
         );
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({"connections":false}),
+        ] {
+            assert_eq!(dialect.connection_count(&invalid), None);
+        }
         // mihomo reports `null`, not `[]`, once every connection is closed.
         assert_eq!(
             dialect.connection_count(&fixture(dialect, "connections_empty.json")),
-            0,
+            Some(0),
             "{dialect:?}"
         );
     }
+}
+
+#[test]
+fn managed_controls_require_a_real_selector_and_report_only_supported_facts() {
+    let dialect = ClashDialect::SingBox;
+    for proxy in [
+        fixture(dialect, "synthetic_global.json"),
+        serde_json::json!({"type":"Selector","now":"Proxy","all":["DIRECT"]}),
+    ] {
+        assert_eq!(dialect.proxy_now(&proxy), None);
+    }
+    assert_eq!(
+        dialect.connection_count(&serde_json::json!({"connections":null})),
+        None
+    );
+    assert_eq!(
+        dialect.config_mode(&serde_json::json!({"mode":"Global"})),
+        Some("global")
+    );
+    assert_eq!(
+        dialect.config_mode(&serde_json::json!({"mode":"Other"})),
+        None
+    );
+    assert!(dialect.patch_tun(true).is_none());
+    assert!(dialect
+        .put_configs(zephyr_kernel::ReloadSource::Inline("{}"))
+        .is_none());
 }
 
 #[test]

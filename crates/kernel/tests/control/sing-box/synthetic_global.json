@@ -1,0 +1,10 @@
+{
+  "all": [
+    "Choice"
+  ],
+  "history": [],
+  "name": "GLOBAL",
+  "now": "Choice",
+  "type": "Fallback",
+  "udp": true
+}

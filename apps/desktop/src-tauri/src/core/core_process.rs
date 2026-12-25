@@ -442,7 +442,7 @@ async fn drain_connections_if_alive(port: u16, secret_val: &str) {
             Ok(resp) if resp.status().is_success() => {
                 match resp.json::<serde_json::Value>().await {
                     Ok(body) => {
-                        if ClashDialect::Mihomo.connection_count(&body) == 0 {
+                        if ClashDialect::Mihomo.connection_count(&body) == Some(0) {
                             return;
                         }
                     }

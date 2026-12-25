@@ -165,6 +165,8 @@ impl ClashRequest {
 pub enum ClashDialect {
     /// mihomo's Clash API.
     Mihomo,
+    /// The authenticated Clash API on managed sing-box builds.
+    SingBox,
 }
 
 impl ClashDialect {
@@ -173,17 +175,18 @@ impl ClashDialect {
     /// that cannot reload in process.
     #[must_use]
     pub fn put_configs(self, source: ReloadSource<'_>) -> Option<ClashRequest> {
+        if self == Self::SingBox {
+            return None;
+        }
         let body = match source {
             ReloadSource::File(path) => serde_json::json!({ "path": path.to_string_lossy() }),
             ReloadSource::Inline(payload) => serde_json::json!({ "payload": payload }),
         };
-        match self {
-            Self::Mihomo => Some(
-                ClashRequest::new(HttpMethod::Put, &["configs"])
-                    .with_query("force", "true")
-                    .with_body(body),
-            ),
-        }
+        Some(
+            ClashRequest::new(HttpMethod::Put, &["configs"])
+                .with_query("force", "true")
+                .with_body(body),
+        )
     }
 
     /// `PATCH /configs {"tun": {"enable": ..}}`: switch TUN at run time.
@@ -191,6 +194,7 @@ impl ClashDialect {
     #[must_use]
     pub fn patch_tun(self, enable: bool) -> Option<ClashRequest> {
         match self {
+            Self::SingBox => None,
             Self::Mihomo => Some(
                 ClashRequest::new(HttpMethod::Patch, &["configs"])
                     .with_body(serde_json::json!({ "tun": { "enable": enable } })),
@@ -198,11 +202,17 @@ impl ClashDialect {
         }
     }
 
-    /// The mode in a `GET /configs` answer, as the kernel spelled it.
+    /// The mode in a `GET /configs` answer, normalized for managed sing-box.
     #[must_use]
     pub fn config_mode(self, configs: &Value) -> Option<&str> {
         match self {
             Self::Mihomo => configs.get("mode")?.as_str(),
+            Self::SingBox => {
+                let reported = configs.get("mode")?.as_str()?;
+                ["rule", "global", "direct"]
+                    .into_iter()
+                    .find(|m| reported.eq_ignore_ascii_case(m))
+            }
         }
     }
 
@@ -210,6 +220,7 @@ impl ClashDialect {
     #[must_use]
     pub fn config_tun_enabled(self, configs: &Value) -> Option<bool> {
         match self {
+            Self::SingBox => None,
             Self::Mihomo => configs.get("tun")?.get("enable")?.as_bool(),
         }
     }
@@ -219,18 +230,32 @@ impl ClashDialect {
     pub fn proxy_now(self, proxy: &Value) -> Option<&str> {
         match self {
             Self::Mihomo => proxy.get("now")?.as_str(),
+            // The synthetic GLOBAL fallback has no per-group API and cannot
+            // be selected. Only a real selector can prove a writable choice.
+            Self::SingBox => {
+                if proxy.get("type")?.as_str()? != "Selector" {
+                    return None;
+                }
+                let now = proxy.get("now")?.as_str().filter(|name| !name.is_empty())?;
+                proxy
+                    .get("all")?
+                    .as_array()?
+                    .iter()
+                    .any(|name| name.as_str() == Some(now))
+                    .then_some(now)
+            }
         }
     }
 
-    /// How many connections a `GET /connections` answer lists.
+    /// An unreadable sample is never evidence of an idle kernel. Only
+    /// mihomo uses an explicit null for its empty connection list.
     #[must_use]
-    pub fn connection_count(self, connections: &Value) -> usize {
-        match self {
-            Self::Mihomo => connections
-                .get("connections")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len),
+    pub fn connection_count(self, connections: &Value) -> Option<usize> {
+        let open = connections.get("connections")?;
+        if open.is_null() && self == Self::Mihomo {
+            return Some(0);
         }
+        open.as_array().map(Vec::len)
     }
 }
 
