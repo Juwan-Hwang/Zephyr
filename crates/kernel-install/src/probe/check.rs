@@ -670,6 +670,7 @@ mod tests {
             .rotate_controller("1234567890abcdef1234567890abcdef")
             .map_err(|_issue| "rotate")?;
         assert!(!checked.checked_managed(&rotated));
+        replay_managed(home.path(), source, &host, &checked, &config, &rotated)?;
         let (command, _lease) = checked.run_command()?;
         assert_eq!(command.get_program(), image);
         assert_eq!(command.get_current_dir(), Some(checked.working_directory()));
@@ -683,6 +684,89 @@ mod tests {
         assert!(checked.run_command().is_err());
         drop(checked);
         assert!(!dependency.exists());
+        Ok(())
+    }
+
+    #[cfg(feature = "singbox")]
+    fn replay_managed(
+        home: &Path,
+        source: &str,
+        host: &zephyr_kernel::managed::Host<'_>,
+        checked: &CheckedConfig,
+        config: &zephyr_kernel::managed::AuditedConfig,
+        rotated: &zephyr_kernel::managed::AuditedConfig,
+    ) -> Result<(), Box<dyn Error>> {
+        use crate::recovery::{ManagedImage, ManagedSource, Store};
+        use zephyr_kernel::{
+            managed,
+            recovery::{Change, Journal, Run, Snapshot},
+        };
+        let original = b"# original before injection\r\nmixed-port: 17890\r\n";
+        let material = ManagedSource {
+            original,
+            effective: source,
+            context: b"conditional",
+            providers: &BTreeMap::new(),
+        };
+        let key = [5; 32];
+        let id = [2; 16];
+        assert!(material.seal(checked, rotated, &key, id).is_err());
+        let changed = ManagedSource {
+            effective: &format!("# changed\n{source}"),
+            ..material
+        };
+        assert!(changed.seal(checked, config, &key, id).is_err());
+        let sealed = material.seal(checked, config, &key, id)?;
+        let target = Snapshot {
+            id,
+            run: Run {
+                session: [1; 16],
+                instance: 1,
+                apply: 0,
+            },
+        };
+        let change = Change {
+            operation: 1,
+            target,
+        };
+        let mut store = Store::acquire(home)?;
+        store.reserve(&Journal::default(), change, None, &[sealed])?;
+        drop(store);
+        let store = Store::acquire(home)?;
+        assert!(ManagedImage::open(&store, &[6; 32], id).is_err());
+        let saved = ManagedImage::open(&store, &key, id)?;
+        drop(store);
+        assert!(saved.original() == original && saved.context() == b"conditional");
+        assert!(saved.effective() == source && saved.profile() == host.profile_id);
+        let open = || crate::VerifiedBuild::open(home, KernelKind::SingBox);
+        assert!(
+            matches!(open()?.probe_recovery_if(b"\0\0\0\x01?", &|| true),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+        );
+        let probed = saved.probe(open()?, &|| true)?;
+        let restore = |scope| -> Result<_, Box<dyn Error>> {
+            let plan = managed::ProviderPlan::collect(saved.effective(), saved.profile(), scope)
+                .map_err(|_issue| "providers")?;
+            let pending = managed::prepare(
+                saved.effective(),
+                probed.evidence.features(),
+                saved.providers(plan)?,
+                managed::NativeTrust::Unconfirmed,
+                host,
+                None,
+                scope,
+            )
+            .map_err(|_issue| "translation")?;
+            Ok(saved.rules(pending))
+        };
+        assert!(restore([2; 32])?.is_err());
+        let replayed = restore([1; 32])??.finish(&[]).map_err(|_issue| "audit")?;
+        let recovered = saved.recheck(probed, &replayed, &|| true)?;
+        assert!(recovered.checked_managed(config));
+        assert!(fs::read(recovered.path())? == config.bytes());
+        for (path, bytes) in config.files() {
+            assert!(fs::read(recovered.working_directory().join(path))? == bytes.as_ref());
+        }
         Ok(())
     }
 

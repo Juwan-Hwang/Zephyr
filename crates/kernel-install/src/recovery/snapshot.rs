@@ -10,7 +10,9 @@ use std::{
 use zephyr_kernel::recovery::{Change, Journal, Snapshot};
 
 const PREFIX: &str = "snapshot.v1-";
-const MAX_BYTES: u64 = 192 * 1024 * 1024;
+// Both dependency batches (32 + 128 MiB), three documents (48 MiB),
+// four metadata fields (4 MiB) and bounded managed record framing.
+const MAX_BYTES: u64 = 216 * 1024 * 1024;
 const NONCE: usize = 12;
 const OVERHEAD: u64 = 16 + NONCE as u64;
 

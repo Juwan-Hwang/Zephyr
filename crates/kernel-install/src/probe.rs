@@ -37,15 +37,10 @@ impl ProbeEvidence {
     /// An equality check against a fresh probe, never an execution receipt.
     #[cfg(feature = "singbox")]
     pub(crate) fn recovery_evidence(&self) -> io::Result<Vec<u8>> {
-        #[cfg(target_os = "linux")]
-        let grant = match self.permissions.capabilities {
-            crate::linux::FileCapabilities::Absent => "absent",
-            crate::linux::FileCapabilities::Unsupported => "unsupported",
-            crate::linux::FileCapabilities::Tun => "tun",
-        };
-        #[cfg(not(target_os = "linux"))]
-        let grant = "ordinary";
-        serde_json::to_vec(&(self.features(), grant)).map_err(|_encoding| invalid())
+        let mut bytes = Vec::new();
+        crate::recovery::codec::put(&mut bytes, &self.permissions.grant()?)?;
+        serde_json::to_writer(&mut bytes, self.features()).map_err(|_encoding| invalid())?;
+        Ok(bytes)
     }
 
     #[must_use]
@@ -61,6 +56,19 @@ struct Permissions {
 }
 
 impl Permissions {
+    #[cfg(feature = "singbox")]
+    fn grant(self) -> io::Result<Vec<u8>> {
+        #[cfg(target_os = "linux")]
+        let grant = match self.capabilities {
+            crate::linux::FileCapabilities::Absent => "absent",
+            crate::linux::FileCapabilities::Unsupported => "unsupported",
+            crate::linux::FileCapabilities::Tun => "tun",
+        };
+        #[cfg(not(target_os = "linux"))]
+        let grant = "ordinary";
+        serde_json::to_vec(&(std::env::consts::OS, grant)).map_err(|_encoding| invalid())
+    }
+
     fn require_native(self) -> io::Result<()> {
         check_native_privileges()?;
         #[cfg(target_os = "linux")]
@@ -135,6 +143,22 @@ impl VerifiedBuild {
         prior: Option<ProbeEvidence>,
     ) -> io::Result<ProbedBuild> {
         self.probe_using(active, prior, |build, _permissions| build.run_probe(active))
+    }
+
+    #[cfg(feature = "singbox")]
+    pub(crate) fn probe_recovery_if(
+        self,
+        mut expected: &[u8],
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<ProbedBuild> {
+        let grant = crate::recovery::codec::take(&mut expected, 128)?;
+        self.probe_using(active, None, |build, permissions| {
+            check_native_privileges()?;
+            if grant != permissions.grant()? {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            build.run_probe(active)
+        })
     }
 
     pub(crate) fn probe_native_if(self, active: &dyn Fn() -> bool) -> io::Result<ProbedBuild> {

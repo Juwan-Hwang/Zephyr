@@ -244,6 +244,23 @@ impl ManagedImage {
         &self.effective
     }
 
+    /// Reject changed launch material, platform or grants before executing
+    /// even the version probe. Compare fresh capabilities before rendering.
+    pub fn probe(
+        &self,
+        build: crate::VerifiedBuild,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<ProbedBuild> {
+        if self.build != launch(&build)? {
+            return Err(invalid());
+        }
+        let probed = build.probe_recovery_if(&self.evidence, active)?;
+        if self.evidence != probed.evidence.recovery_evidence()? {
+            return Err(invalid());
+        }
+        Ok(probed)
+    }
+
     pub fn providers(&self, plan: ProviderPlan) -> io::Result<Providers> {
         let contents = bind(plan.requests(), &self.providers, provider_id)?;
         plan.bind(contents).map_err(|_source| invalid())
