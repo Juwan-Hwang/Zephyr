@@ -16,6 +16,7 @@ pub enum Location {
 pub enum PathIssue {
     Graph,
     Selector(usize),
+    Global(ImpactCode),
     Proxy(usize, ImpactCode),
     Group(usize, ImpactCode),
     Selection(usize),
@@ -224,6 +225,64 @@ fn group(source: &Yaml, node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Lo
     Ok(location)
 }
 
+// The controller inserts GLOBAL when the source has no explicit group of
+// that name. Its ordered choices and default are also effective policy.
+fn global(source: &Yaml, targets: &Index<'_>) -> Result<(), PathIssue> {
+    let mut names = Vec::new();
+    let mut explicit = false;
+    for entry in list(source, "proxy-groups")? {
+        let tag = entry
+            .get("name")
+            .and_then(Yaml::as_str)
+            .ok_or(PathIssue::Graph)?;
+        explicit |= tag == "GLOBAL";
+        names.push(tag);
+    }
+    for entry in list(source, "proxies")? {
+        let tag = entry
+            .get("name")
+            .and_then(Yaml::as_str)
+            .ok_or(PathIssue::Graph)?;
+        if targets.contains_key(tag) {
+            names.push(tag);
+        }
+    }
+    // Every additional output requires its own proven source mapping before
+    // it can be referenced by any route, selection or DNS server.
+    if names.len() + 1 + usize::from(!explicit) != targets.len() {
+        return Err(PathIssue::Graph);
+    }
+    let (_, node) = targets
+        .get("GLOBAL")
+        .ok_or(PathIssue::Global(ImpactCode::GroupLosesExit))?;
+    if node.get("type").and_then(Json::as_str) != Some("selector") {
+        return Err(PathIssue::Global(ImpactCode::PathUnknown));
+    }
+    if explicit {
+        return Ok(());
+    }
+    names.push("DIRECT");
+    let members = node
+        .get("outbounds")
+        .and_then(Json::as_array)
+        .ok_or(PathIssue::Graph)?;
+    if !names
+        .iter()
+        .copied()
+        .map(Some)
+        .eq(members.iter().map(Json::as_str))
+    {
+        return Err(PathIssue::Global(ImpactCode::GroupLosesExit));
+    }
+    if node
+        .get("default")
+        .is_some_and(|v| v.as_str() != names.first().copied())
+    {
+        return Err(PathIssue::Global(ImpactCode::SelectionLost));
+    }
+    Ok(())
+}
+
 impl BoundRules {
     /// Check every remembered and currently selected pair, including GLOBAL.
     /// Route checks must still prove that every missing node is unreferenced.
@@ -240,6 +299,7 @@ impl BoundRules {
             .enumerate()
             .map(|(i, node)| group(source, node, i, &targets))
             .collect::<Result<_, _>>()?;
+        global(source, &targets)?;
         for (i, (name, selected)) in selections.iter().enumerate() {
             let valid = targets
                 .get(name)
@@ -481,6 +541,51 @@ mod tests {
                 Err(ImpactCode::ProtectionLost)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_global_must_keep_default_order_and_known_targets() -> Result<(), PathIssue> {
+        let mut changed = bound(SOURCE)?;
+        let global = changed
+            .managed
+            .0
+            .output
+            .pointer_mut("/outbounds/1")
+            .and_then(Json::as_object_mut)
+            .ok_or(PathIssue::Graph)?;
+        global.insert("default".to_owned(), json!("DIRECT"));
+        assert_eq!(
+            changed.audit_paths(&[]).err(),
+            Some(PathIssue::Global(ImpactCode::SelectionLost))
+        );
+        let mut reordered = bound(SOURCE)?;
+        *reordered
+            .managed
+            .0
+            .output
+            .pointer_mut("/outbounds/1/outbounds")
+            .ok_or(PathIssue::Graph)? = json!(["DIRECT", "G", "A", "B"]);
+        assert_eq!(
+            reordered.audit_paths(&[]).err(),
+            Some(PathIssue::Global(ImpactCode::GroupLosesExit))
+        );
+        let mut extra = bound(SOURCE)?;
+        extra
+            .managed
+            .0
+            .output
+            .get_mut("outbounds")
+            .and_then(Json::as_array_mut)
+            .ok_or(PathIssue::Graph)?
+            .push(json!({"tag":"extra","type":"direct"}));
+        assert_eq!(extra.audit_paths(&[]).err(), Some(PathIssue::Graph));
+        bound(
+            &SOURCE
+                .replace("name: G,", "name: GLOBAL,")
+                .replace("MATCH,G", "MATCH,GLOBAL"),
+        )?
+        .audit_paths(&[])?;
         Ok(())
     }
 
