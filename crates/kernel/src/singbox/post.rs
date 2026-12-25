@@ -59,7 +59,10 @@ impl Translation {
         verify_controller(&mut self, host)?;
         apply_implicit_global(&mut self)?;
         apply_selections(&mut self)?;
-        let log = match setting(&self.source, "log-level", "info").ok_or(HostIssue::Logging)? {
+        let log = match setting(&self.source, "log-level", "info")
+            .as_deref()
+            .ok_or(HostIssue::Logging)?
+        {
             "silent" => json!({"disabled":true}),
             "warning" | "warn" => json!({"timestamp":true,"level":"warn"}),
             level @ ("error" | "info" | "debug") => json!({"timestamp":true,"level":level}),
@@ -110,7 +113,7 @@ impl Translation {
             rules.splice(0..0, guards);
         }
         route.remove("find_process");
-        match setting(&self.source, "find-process-mode", "off") {
+        match setting(&self.source, "find-process-mode", "off").as_deref() {
             Some("always") => {
                 route.insert("find_process".to_owned(), json!(true));
             }
@@ -284,8 +287,11 @@ fn apply_selections(translation: &mut Translation) -> Result<(), HostIssue> {
     Ok(())
 }
 
-fn setting<'a>(source: &'a Yaml, key: &str, default: &'a str) -> Option<&'a str> {
-    source.get(key).map_or(Some(default), Yaml::as_str)
+fn setting(source: &Yaml, key: &str, default: &str) -> Option<String> {
+    source
+        .get(key)
+        .map_or(Some(default), Yaml::as_str)
+        .map(str::to_ascii_lowercase)
 }
 
 fn verify_controller(translation: &mut Translation, host: &Host<'_>) -> Result<(), HostIssue> {
@@ -315,9 +321,7 @@ fn verify_controller(translation: &mut Translation, host: &Host<'_>) -> Result<(
     {
         return Err(HostIssue::Controller);
     }
-    let mode = setting(&translation.source, "mode", "rule")
-        .ok_or(HostIssue::Mode)?
-        .to_ascii_lowercase();
+    let mode = setting(&translation.source, "mode", "rule").ok_or(HostIssue::Mode)?;
     if !matches!(mode.as_str(), "rule" | "global" | "direct")
         || api.get("default_mode").and_then(Json::as_str) != Some(mode.as_str())
     {
@@ -398,6 +402,40 @@ mod tests {
             .output
             .pointer("/experimental/cache_file")
             .is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn enum_case_does_not_change_output_or_diagnostics() -> Result<(), HostIssue> {
+        for level in ["INFO", "WARNING", "ERROR", "Silent", "dEbUg"] {
+            for mode in ["Always", "OFF", "sTRICT"] {
+                let config = format!(
+                    "{}find-process-mode: {mode}\n",
+                    CONFIG.replace("warning", level)
+                );
+                let lower = config
+                    .replace(level, &level.to_ascii_lowercase())
+                    .replace(mode, &mode.to_ascii_lowercase());
+                let first = translated(&config, Platform::Linux)?.apply_host(&HOST)?;
+                let second = translated(&lower, Platform::Linux)?.apply_host(&HOST)?;
+                assert!(first.0.output == second.0.output);
+                assert_eq!(first.report(), second.report());
+            }
+        }
+        for invalid in ["true", "42", "null", "unknown"] {
+            for (text, reason) in [
+                (CONFIG.replace("warning", invalid), HostIssue::Logging),
+                (
+                    format!("{CONFIG}find-process-mode: {invalid}\n"),
+                    HostIssue::Process,
+                ),
+            ] {
+                assert_eq!(
+                    translated(&text, Platform::Linux)?.apply_host(&HOST).err(),
+                    Some(reason)
+                );
+            }
+        }
         Ok(())
     }
 
