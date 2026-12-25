@@ -16,11 +16,11 @@ use zephyr_kernel_install::ProbeEvidence;
 // Keep structural boundaries (including optional approvals and proof fields),
 // not a concatenation of user-controlled strings. Payloads are checked below.
 #[derive(PartialEq, Eq)]
-struct KeyInputs {
-    input: Arc<Input>,
-    profile: String,
-    scope: [u8; 32],
-    evidence: ProbeEvidence,
+pub(super) struct KeyInputs {
+    pub(super) input: Arc<Input>,
+    pub(super) profile: String,
+    pub(super) scope: [u8; 32],
+    pub(super) evidence: ProbeEvidence,
 }
 
 pub(super) struct Render {
@@ -96,7 +96,7 @@ impl KeyInputs {
         })
     }
 
-    fn collect(&self) -> Result<ProviderPlan, Issue> {
+    pub(super) fn collect(&self) -> Result<ProviderPlan, Issue> {
         ProviderPlan::collect_with_speed(
             &self.input.source,
             &self.profile,
@@ -106,10 +106,9 @@ impl KeyInputs {
         .map_err(Issue::Source)
     }
 
-    fn translate(
+    pub(super) fn translate(
         &self,
-        plan: ProviderPlan,
-        providers: &Batch<ProviderKey>,
+        providers: managed::Providers,
     ) -> Result<managed::PendingRules, Issue> {
         let input = &self.input;
         let host = managed::Host {
@@ -128,7 +127,7 @@ impl KeyInputs {
         managed::prepare(
             &input.source,
             self.evidence.features(),
-            plan.bind(providers.contents()).map_err(Issue::Source)?,
+            providers,
             trust,
             &host,
             speed.as_ref(),
@@ -230,7 +229,10 @@ impl Store {
             if collected.requests() != &sources {
                 return Err(Failure::Policy.into());
             }
-            let pending = key.translate(collected, &providers)?;
+            let bound = collected
+                .bind(providers.contents())
+                .map_err(Issue::Source)?;
+            let pending = key.translate(bound)?;
             Ok((key, pending, providers))
         })
         .await?;

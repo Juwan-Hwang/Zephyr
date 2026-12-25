@@ -1,0 +1,206 @@
+//! Replay only authenticated local snapshots. Saved selections carry intent,
+//! never authorization. Rollback must not contact a provider.
+use super::{managed, render::KeyInputs, Candidate, Effective, Input, Launch, Speed};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::{io, sync::Arc};
+use zephyr_kernel_install::{
+    recovery::{ManagedImage, ManagedSource, SealedSnapshot, Store},
+    CheckedConfig, VerifiedBuild,
+};
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    pub profile: String,
+    pub source_revision: [u8; 32],
+    pub selection_revision: Option<[u8; 32]>,
+    pub intent_revision: u64,
+}
+
+impl Binding {
+    fn verify(&self, profile: &str, original: &[u8]) -> io::Result<()> {
+        if profile != self.profile
+            || self.source_revision != <[u8; 32]>::from(Sha256::digest(original))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum Origin {
+    Manual,
+    Remembered,
+    Automatic,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Choice {
+    group: String,
+    member: String,
+    origin: Origin,
+}
+
+impl Choice {
+    fn save(choice: &managed::VerifiedSelection) -> Self {
+        let pair = choice.pair();
+        Self {
+            group: pair.group.to_owned(),
+            member: pair.member.to_owned(),
+            origin: match pair.origin {
+                managed::SelectionOrigin::Manual => Origin::Manual,
+                managed::SelectionOrigin::Remembered => Origin::Remembered,
+                managed::SelectionOrigin::Automatic => Origin::Automatic,
+            },
+        }
+    }
+
+    fn pair(&self) -> managed::Selection<'_> {
+        managed::Selection {
+            group: &self.group,
+            member: &self.member,
+            origin: match self.origin {
+                Origin::Manual => managed::SelectionOrigin::Manual,
+                Origin::Remembered => managed::SelectionOrigin::Remembered,
+                Origin::Automatic => managed::SelectionOrigin::Automatic,
+            },
+        }
+    }
+}
+
+// Never exposed to IPC, backup export, diagnostics or the journal.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Context {
+    binding: Binding,
+    scope: [u8; 32],
+    controller_port: u16,
+    injected_secret: String,
+    delivered_secret: String,
+    approved_native_revision: Option<[u8; 32]>,
+    speed: Option<Speed>,
+    choices: Vec<Choice>,
+}
+
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+impl Candidate {
+    /// Outside lifecycle locks after consent. This adapter supports the fixed
+    /// command only. Never lose flags or silently downgrade a privileged run.
+    pub fn seal(
+        &self,
+        original: &[u8],
+        binding: &Binding,
+        key: &[u8; 32],
+        id: [u8; 16],
+    ) -> io::Result<SealedSnapshot> {
+        binding.verify(self.audited.profile_id(), original)?;
+        let input = &self.input;
+        if input.launch != Launch::default() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let context = Context {
+            binding: binding.clone(),
+            scope: self.scope,
+            controller_port: input.controller_port,
+            injected_secret: input.secret.clone(),
+            delivered_secret: self.controller_secret.clone(),
+            approved_native_revision: input.approved_native_revision,
+            speed: input.speed.clone(),
+            choices: input.selections.iter().map(Choice::save).collect(),
+        };
+        let bytes = serde_json::to_vec(&context).map_err(|_encoding| invalid())?;
+        ManagedSource {
+            original,
+            effective: &input.source,
+            context: &bytes,
+            providers: &self.providers.contents(),
+        }
+        .seal(&self.checked, &self.audited, key, id)
+    }
+
+    /// Only after one-shot admission. The durable snapshot owns the rollback copy.
+    #[must_use]
+    pub fn into_delivery(self) -> Delivery {
+        Delivery {
+            checked: self.checked,
+            audited: Arc::new(self.audited),
+            effective: self.effective,
+        }
+    }
+}
+
+pub struct Delivery {
+    pub checked: CheckedConfig,
+    pub audited: Arc<managed::AuditedConfig>,
+    pub effective: Arc<Effective>,
+}
+
+pub struct Saved {
+    image: ManagedImage,
+    context: Context,
+}
+
+impl Saved {
+    pub fn open(store: &Store, key: &[u8; 32], id: [u8; 16]) -> io::Result<Self> {
+        let image = ManagedImage::open(store, key, id)?;
+        let context: Context =
+            serde_json::from_slice(image.context()).map_err(|_encoding| invalid())?;
+        context.binding.verify(image.profile(), image.original())?;
+        Ok(Self { image, context })
+    }
+
+    #[must_use]
+    pub const fn binding(&self) -> &Binding {
+        &self.context.binding
+    }
+
+    /// Release the writer before probing. Supply an independently verified
+    /// build and a host authorization for the same intent. Admission must
+    /// still check ownership, stop and network revisions again.
+    pub fn replay(
+        self,
+        build: VerifiedBuild,
+        expected: &Binding,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Delivery> {
+        if self.binding() != expected {
+            return Err(invalid());
+        }
+        let Self { image, context } = self;
+        let probed = image.probe(build, active)?;
+        let mut key = KeyInputs {
+            input: Arc::new(Input {
+                source: Arc::from(image.effective()),
+                controller_port: context.controller_port,
+                launch: Launch::default(),
+                secret: context.injected_secret,
+                approved_native_revision: context.approved_native_revision,
+                speed: context.speed,
+                selections: Vec::new(),
+            }),
+            profile: context.binding.profile,
+            scope: context.scope,
+            evidence: probed.evidence.clone(),
+        };
+        let plan = key.collect().map_err(|_source| invalid())?;
+        let pending = key
+            .translate(image.providers(plan)?)
+            .map_err(|_prepare| invalid())?;
+        let pairs: Vec<_> = context.choices.iter().map(Choice::pair).collect();
+        let (audit, choices) = image.replay(pending, &pairs, &context.delivered_secret)?;
+        Arc::get_mut(&mut key.input).ok_or_else(invalid)?.selections = choices;
+        let effective = Effective::new(&audit, &key.input, key.scope, key.evidence);
+        let checked = image.recheck(probed, &audit, active)?;
+        Ok(Delivery {
+            checked,
+            audited: Arc::new(audit),
+            effective: Arc::new(effective),
+        })
+    }
+}

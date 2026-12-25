@@ -2,6 +2,7 @@
 //! grant access to a local path, private URL or temporary global mode.
 mod effective;
 mod pool;
+pub mod recovery;
 mod render;
 mod runtime;
 use crate::core_manager::core::fetch_util::{fetch_dependency, DependencyError, DependencyRoute};
@@ -282,7 +283,8 @@ pub struct Input {
     pub selections: Vec<managed::VerifiedSelection>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Speed {
     pub owner: String,
     pub username: String,
@@ -351,6 +353,8 @@ impl Decision {
 }
 
 pub struct Candidate {
+    input: Arc<Input>,
+    scope: [u8; 32],
     effective: Arc<Effective>,
     audited: managed::AuditedConfig,
     controller_secret: String,
@@ -507,6 +511,8 @@ impl Store {
         rules.promote(self, Key::Rule);
         self.cache.remember(&render);
         Ok(Decision::CheckPassed(Box::new(Candidate {
+            input: Arc::clone(input),
+            scope: policy.scope,
             effective,
             audited,
             controller_secret,
@@ -950,6 +956,52 @@ mod tests {
             Err(Issue::Fetch(Failure::File))
         ));
         checked.verify()?;
+        // Neither provider is available. The first delivery retained both
+        // original payloads even though another candidate replaced the cache.
+        fs::remove_file(other)?;
+        restore_offline(home.path(), &first)?;
         Ok(())
+    }
+
+    fn restore_offline(home: &std::path::Path, first: &Candidate) -> std::io::Result<()> {
+        use recovery::{Binding, Saved};
+        use zephyr_kernel::recovery::{Change, Journal, Run, Snapshot};
+        use zephyr_kernel_install::{recovery::Store as JournalStore, VerifiedBuild};
+        let original = b"# before injection\r\nmixed-port: 17890\r\n";
+        let binding = Binding {
+            profile: first.audited().profile_id().to_owned(),
+            source_revision: Sha256::digest(original).into(),
+            selection_revision: Some([7; 32]),
+            intent_revision: 3,
+        };
+        let id = [2; 16];
+        let key = [3; 32];
+        assert!(first.seal(b"changed", &binding, &key, id).is_err());
+        let sealed = first.seal(original, &binding, &key, id)?;
+        let target = Snapshot {
+            id,
+            run: Run {
+                session: [1; 16],
+                instance: 1,
+                apply: 0,
+            },
+        };
+        let change = Change {
+            operation: 1,
+            target,
+        };
+        let mut journal = JournalStore::acquire(home)?;
+        journal.reserve(&Journal::default(), change, None, &[sealed])?;
+        drop(journal);
+        let read = || Saved::open(&JournalStore::acquire(home)?, &key, id);
+        let build = || VerifiedBuild::open(home, zephyr_kernel::KernelKind::SingBox);
+        let mut newer = binding.clone();
+        newer.intent_revision += 1;
+        assert!(read()?.replay(build()?, &newer, &|| true).is_err());
+        let delivery = read()?.replay(build()?, &binding, &|| true)?;
+        assert!(delivery.effective == first.effective());
+        assert!(delivery.audited.bytes() == first.audited().bytes());
+        assert!(delivery.checked.checked_managed(first.audited()));
+        delivery.checked.verify()
     }
 }
