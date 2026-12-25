@@ -42,7 +42,9 @@ import { currentProfile, followProfileName } from './active-profile.js';
 import { readRunningProfile } from './running-profile.js';
 import { fetchProxyGroups } from './proxy-groups.js';
 import { saveProxySelection } from './proxy-memory.js';
-import { invalidateProxiesCache, invalidateSettingsCache, invalidateConfigsCache, getSettingsCached } from './cache.js';
+import { invalidateProxiesCache, invalidateSettingsCache, invalidateConfigsCache, getSettingsCached, getProxiesCached } from './cache.js';
+import { createLiveSync, createIdleGate } from './live-sync.js';
+import { lastDelayOf } from './proxies-live.js';
 import { getRunConfigCached, invalidateRunConfigCache } from './run-config-cache.js';
 import { getSubscriptionUserAgent } from './settings.js';
 import { setHomeUnlockNode } from './unlock/entry.js';
@@ -1049,10 +1051,11 @@ async function buildPickerFromProxyGroups(proxyGroupsResult, generation, preferr
 
 /**
  * Refresh node data from the backend.
- * @param {{ forceInvalidate?: boolean }} [opts] - pass forceInvalidate:true after
- *   subscription switch or CONFIG_UPDATED to bypass cache TTL.
+ * @param {{ forceInvalidate?: boolean, background?: boolean }} [opts] - pass forceInvalidate:true after
+ *   subscription switch or CONFIG_UPDATED to bypass cache TTL. background: a
+ *   live-sync refresh, which gives way when the user opened the picker during its reads.
  */
-async function refreshNodeData({ forceInvalidate = false } = {}) {
+async function refreshNodeData({ forceInvalidate = false, background = false } = {}) {
     if (!isActive) return;
     if (_refreshInFlight) {
         // Record this request so it can be replayed after the current one settles.
@@ -1091,6 +1094,9 @@ async function refreshNodeData({ forceInvalidate = false } = {}) {
             scheduleNodeRetry();
             return;
         }
+        // The user opened the picker while this read waited: leave the list
+        // they are looking at; the next background read tries again.
+        if (background && consoleNodeBusy({ ignoreRefresh: true })) return;
 
         const built = await buildPickerFromProxyGroups(proxyGroupsResult, generation, preferredGroupName, selectionRevision);
         if (!built || selectionRevision !== nodeSelectionRevision || generation !== latencyGeneration) {
@@ -1104,6 +1110,8 @@ async function refreshNodeData({ forceInvalidate = false } = {}) {
 
         // Update node card
         renderNodeCard(currentNodeName, proxyMap, hostMap);
+        // Background reads compare against what the card now shows.
+        consoleLiveSignature = consoleNodeSignature(proxyMap, pickerGroupName);
 
         // Consider success only if we got a real node name to display
         success = !!currentNodeName;
@@ -3024,6 +3032,11 @@ export function activateConsole() {
     if (logList) logList.replaceChildren();
     loadInitialLogs();
     if (!connPollTimer) connPollTimer = setInterval(pollConnections, 2000);
+    // The baseline is what this visit's refresh paints (refreshNodeData).
+    consoleLiveSignature = '';
+    consoleLiveSync.start();
+    // Watch the card from now on, so use that began before a change is seen counts.
+    consoleIdleGate();
     // The node may have changed elsewhere (Proxies, the tray) while Console
     // was away: the unlock row offers nothing until this visit's read paints
     // the node in use again. A refresh still running from the previous
@@ -3039,11 +3052,117 @@ export function activateConsole() {
     });
 }
 
+// ── Live sync: the node card follows the core's background results ──────
+//
+// mihomo re-measures on its own (an Auto / Fallback group may move to
+// another node, health checks rewrite every node's history) and so do the
+// scheduled tests, with no event here: the node card, its latency and the
+// lower-latency list kept the read from when Console was opened. While
+// Console and the window are visible the shared /proxies cache is read
+// again every CONSOLE_LIVE_SYNC_MS; only when what the card shows changed
+// is the card read anew, and not while the user is working with it (the
+// node picker open, the pointer on the card or its list).
+
+const CONSOLE_LIVE_SYNC_MS = 30_000;
+/** What the card shows (set when refreshNodeData paints it), so only a change redraws it. */
+let consoleLiveSignature = '';
+/** @type {import('./live-sync.js').IdleGate | null} */
+let consoleLiveGate = null;
+/** @type {(() => void) | null} */
+let consoleLiveCancel = null;
+
+/**
+ * What the node card shows of a /proxies read: the group's route to its
+ * node, that node's delay and the delays of the nodes the lower-latency
+ * list picks from. Exported for tests.
+ * @param {Record<string, any> | undefined} proxies
+ * @param {string} group
+ * @returns {string}
+ */
+export function consoleNodeSignature(proxies, group) {
+    if (!proxies || !group || !proxies[group]) return '';
+    const leaf = resolveLeafNode(group, proxies) || '';
+    const altGroup = altsGroup(proxies, group);
+    const members = Array.isArray(proxies[altGroup]?.all) ? proxies[altGroup].all : [];
+    // Each result with its time: a newer check that repeats an older figure
+    // still wins over a local reading in latencyToShow, so it counts as a change.
+    /** @param {string} name */
+    const result = (name) => {
+        const history = proxies[name]?.history;
+        const at = Array.isArray(history) && history.length > 0 ? history[history.length - 1]?.time ?? '' : '';
+        return `${lastDelayOf(proxies[name]) ?? ''}@${at}`;
+    };
+    return [group, proxies[group]?.now ?? '', leaf, result(leaf),
+        ...members.map((/** @type {string} */ name) => `${name}=${result(name)}`)].join('\u0000');
+}
+
+function consoleShown() {
+    if (document.hidden || !isActive) return false;
+    const page = document.querySelector('[data-page="console"]');
+    return !!page && !page.classList.contains('hidden');
+}
+
+/**
+ * The user is working with the node card, or something else is redrawing it.
+ * @param {{ ignoreRefresh?: boolean }} [opts] ignoreRefresh: asked from inside a refresh
+ */
+function consoleNodeBusy({ ignoreRefresh = false } = {}) {
+    return !$('dz-node-picker')?.classList.contains('dz-hidden')
+        || pendingOuterSwitches > 0 || (!ignoreRefresh && _refreshInFlight) || nodeRetryTimer !== null
+        || latencyProbes.size > 0 || manualLatencyTests.size > 0;
+}
+
+/** The idle gate on the node card, made once per card element. */
+function consoleIdleGate() {
+    const wrap = /** @type {HTMLElement | null} */ (document.querySelector('.dz-node-wrap'));
+    if (!wrap) return null;
+    if (consoleLiveGate?.target !== wrap) {
+        consoleLiveGate?.dispose();
+        consoleLiveGate = createIdleGate(wrap, { isBusy: () => consoleNodeBusy() });
+    }
+    return consoleLiveGate;
+}
+
+/** One background read for Console. Exported for tests. */
+export async function syncConsoleLive() {
+    if (!consoleShown()) return;
+    // The subscription card's "updated 5 min ago" ages while Console stays open.
+    if (_subConfig) renderSubscriptionCard();
+    const group = pickerIsCurrent() ? pickerGroupName : '';
+    if (!group || consoleNodeBusy()) return;
+    const generation = latencyGeneration;
+    const selection = nodeSelectionRevision;
+    const data = await getProxiesCached().then(getProxiesMerged);
+    if (!consoleShown() || generation !== latencyGeneration || selection !== nodeSelectionRevision) return;
+    const signature = consoleNodeSignature(data?.proxies, group);
+    // Not painted yet (the opening refresh sets the baseline), or no change.
+    // The baseline moves only when a refresh paints the card, so a change
+    // that could not be shown (window hidden, picker opened) is tried again.
+    if (!consoleLiveSignature || !signature || signature === consoleLiveSignature) return;
+    const gate = consoleIdleGate();
+    if (!gate) return;
+    consoleLiveCancel?.();
+    consoleLiveCancel = gate.whenIdle(() => {
+        consoleLiveCancel = null;
+        if (consoleShown()) void refreshNodeData({ background: true });
+    });
+}
+
+const consoleLiveSync = createLiveSync({
+    intervalMs: CONSOLE_LIVE_SYNC_MS,
+    isActive: consoleShown,
+    run: syncConsoleLive,
+    onError: (e) => consoleLogger.debug('background node read failed', e),
+});
+
 /**
  * Deactivate the console page (called when navigating away).
  */
 export function deactivateConsole() {
     isActive = false;
+    consoleLiveSync.stop();
+    consoleLiveCancel?.();
+    consoleLiveCancel = null;
     nodeIpAsk++;
     pendingNodeIpResume?.();
     pendingNodeIpResume = null;
