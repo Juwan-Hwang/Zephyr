@@ -1,5 +1,6 @@
 //! Backend-owned preflight. Neither a selected file nor a successful check
 //! commits an intent, writes a profile or changes a running session.
+pub(crate) mod check;
 pub mod managed;
 use super::{install, providers, state::RunRef};
 use crate::core_manager::{CoreData, CoreState};

@@ -3588,6 +3588,7 @@ pub fn run() {
             kernel::install::install_kernel,
             kernel::install::cancel_kernel_install,
             kernel::install::uninstall_kernel,
+            kernel::prepared::check::preflight_kernel,
             kernel::prepared::preview_native_kernel,
             kernel::prepared::preflight_native_kernel,
             kernel::prepared::cancel_native_preflight,

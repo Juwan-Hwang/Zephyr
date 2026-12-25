@@ -213,12 +213,11 @@ impl Store {
         wrap: fn(K) -> Key,
         limit: usize,
     ) -> Result<Batch<K>, Failure> {
-        for k in requests.keys() {
-            policy.validate(&wrap(k.clone()))?;
-        }
-        let mut pending = stream::iter(requests)
-            .map(|(k, interval)| async move {
-                let key = wrap(k.clone());
+        let mut jobs = Vec::with_capacity(requests.len());
+        for (k, interval) in requests {
+            let key = wrap(k.clone());
+            policy.validate(&key)?;
+            jobs.push(async move {
                 let duration = key.file().is_none().then_some(*interval);
                 let scope = Arc::clone(policy);
                 let source = key.clone();
@@ -229,8 +228,9 @@ impl Store {
                     })
                     .await?;
                 Ok::<_, Failure>((k.clone(), item))
-            })
-            .buffer_unordered(PARALLEL);
+            });
+        }
+        let mut pending = stream::iter(jobs).buffer_unordered(PARALLEL);
         let mut items = BTreeMap::new();
         let mut remaining = limit;
         while let Some(result) = pending.next().await {

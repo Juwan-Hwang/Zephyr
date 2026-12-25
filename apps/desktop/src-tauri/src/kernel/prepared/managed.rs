@@ -121,17 +121,16 @@ impl Review {
 
 pub struct Operation {
     app: AppHandle,
-    base: Base,
+    pub(super) base: Base,
     ticket: Uuid,
     plan: Uuid,
-    request: Arc<Request>,
-    work: Work<PreparedChange, super::NativeDraft>,
+    pub(super) work: Work<PreparedChange, super::NativeDraft>,
 }
 
 impl Operation {
     /// Reserve synchronously before scheduling workers. New requests for
     /// this target supersede either a native draft or a managed preview.
-    pub fn begin(app: &AppHandle, request: Arc<Request>) -> Result<Self, Issue> {
+    pub fn begin(app: &AppHandle) -> Result<Self, Issue> {
         let base = Base::read(app)?;
         let ticket = Uuid::new_v4();
         let plan = Uuid::new_v4();
@@ -144,7 +143,6 @@ impl Operation {
             base,
             ticket,
             plan,
-            request,
             work,
         })
     }
@@ -154,10 +152,14 @@ impl Operation {
         self.ticket
     }
 
-    pub async fn prepare(self, running: Option<&providers::Running>) -> Result<Ready, Error> {
+    pub async fn prepare(
+        self,
+        input: Arc<Request>,
+        running: Option<&providers::Running>,
+    ) -> Result<Ready, Error> {
         let store = self.app.state::<Previews>();
         let app = self.app.clone();
-        let request = Arc::clone(&self.request);
+        let request = Arc::clone(&input);
         let prior = store.dependencies.probe_evidence();
         let active = self.work.observer();
         let base = self.base;
@@ -200,14 +202,14 @@ impl Operation {
             .dependencies
             .preflight(
                 policy,
-                Arc::clone(&self.request.input),
+                Arc::clone(&input.input),
                 build,
                 Arc::new(self.work.observer()),
-                running.filter(|_| self.request.intent == Intent::Reapply),
+                running.filter(|_| input.intent == Intent::Reapply),
             )
             .await
             .map_err(Error::Prepare)?;
-        let review = Review::new(self.request.intent, &decision);
+        let review = Review::new(input.intent, &decision);
         let summary = Ready::new(self.plan, &identity, Some(review));
         self.base.require(Base::read(&self.app)?)?;
         let deadline = self
@@ -215,7 +217,7 @@ impl Operation {
             .publish(PreparedChange {
                 base: self.base,
                 delivery: Delivery::Managed {
-                    request: self.request,
+                    request: input,
                     decision,
                 },
             })
