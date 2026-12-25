@@ -47,6 +47,7 @@ jobs:
         run: |
           python3 scripts/kernel_manifest.py fetch-host-extension "$ZEPHYR_RELEASE_DIR"
           cargo test --locked -p zephyr-kernel-install -j 2 --lib -- --ignored --exact probe::tests::official_native_probe
+          cargo test --locked -p zephyr-kernel-install -j 2 --lib -- --ignored --exact probe::check::tests::official_native_attachment_keeps_bytes_and_lease
 
   # ============================================================
   # 前端：i18n 检查 + ESLint + typecheck + vitest

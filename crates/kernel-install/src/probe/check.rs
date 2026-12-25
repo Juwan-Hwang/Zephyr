@@ -333,6 +333,8 @@ mod tests {
     #[test]
     #[ignore = "requires ZEPHYR_RELEASE_DIR with the official host archive"]
     fn official_native_attachment_keeps_bytes_and_lease() -> Result<(), Box<dyn Error>> {
+        use crate::{plans::Plans, NativeSource, VerifiedBuild};
+
         let home = tempfile::tempdir()?;
         let kind = KernelKind::SingBox;
         let plan = pinned_plan(kind)?;
@@ -344,13 +346,42 @@ mod tests {
             .ok_or("missing filename")?;
         let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
         let archive = fs::read(Path::new(&releases).join(name))?;
-        let probed = crate::StagedBuild::pinned(home.path(), kind, &archive)?.install()?;
+        drop(crate::StagedBuild::pinned(home.path(), kind, &archive)?.install()?);
+        let selected = tempfile::tempdir()?;
+        let source = selected.path().join("selected.jsonc");
+        let rules = selected.path().join("local.json");
         let original = br#"{ // keep this local attachment intact
             "inbounds": [{"type":"mixed", "listen":"127.0.0.1", "listen_port":22201}],
             "outbounds": [{"type":"direct"}],
+            "route": {"rule_set":[{"type":"local", "tag":"local", "format":"source", "path":"local.json"}]},
         }"#;
-        let config = NativeConfig::inspect(original).map_err(|_error| "valid input")?;
-        let checked = probed.check_native(&config, &BTreeMap::new(), &|| true)?;
+        let dependency = br#"{"version":3,"rules":[{"domain":["fixture.invalid"]}]}"#;
+        fs::write(&source, original)?;
+        fs::write(&rules, dependency)?;
+        let (draft, effects) = NativeSource::select(&source)
+            .and_then(|doc| doc.attach(&[rules]))
+            .map_err(|_error| "select")?;
+        assert_eq!(effects.local_rule_sets, 1);
+        let plans = Plans::default();
+        let picker = plans.begin(kind, 1).map_err(|_error| "begin")?;
+        plans.preview(picker, draft).map_err(|_error| "preview")?;
+        selected.close()?;
+        let (operation, snapshot) = plans.approve(kind, 1, 2).map_err(|_error| "approve")?;
+        let verified = VerifiedBuild::open(home.path(), kind)?;
+        let candidate = snapshot
+            .check(verified, &|| plans.active(&operation))
+            .map_err(|_error| "native self-check")?;
+        plans
+            .publish(operation, candidate)
+            .map_err(|_error| "publish")?;
+        assert!(plans.take(kind, 1).is_err());
+        let checked = plans.take(kind, 2).map_err(|_error| "take")?;
+        assert!(plans.take(kind, 2).is_err());
+        checked.verify()?;
+        assert_eq!(
+            fs::read(checked.working_directory().join("local.json"))?,
+            dependency
+        );
         let path = checked.path();
         assert_eq!(fs::read(&path)?, original);
         assert_eq!(
