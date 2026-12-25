@@ -44,6 +44,7 @@ impl From<OutboundIssue> for TranslationIssue {
 
 /// Opaque intermediate. Contains secrets, no Debug, serialization or byte access.
 pub struct Translation {
+    pub(super) source_revision: [u8; 32],
     pub(super) source: Yaml,
     pub(super) build: BuildFeatures,
     pub(super) output: Json,
@@ -235,8 +236,9 @@ pub fn translate(
     trust: NativeTrust,
 ) -> Result<Translation, TranslationIssue> {
     let opts = options(build)?;
+    let source_revision = <[u8; 32]>::from(Sha256::digest(text.as_bytes()));
     let (mut source, manifest) = if let Some(snapshot) = providers.snapshot {
-        if snapshot.revision != <[u8; 32]>::from(Sha256::digest(text.as_bytes())) {
+        if snapshot.revision != source_revision {
             return Err(TranslationIssue::Provider);
         }
         (snapshot.source, snapshot.manifest)
@@ -363,6 +365,7 @@ pub fn translate(
         });
     }
     Ok(Translation {
+        source_revision,
         source,
         build: build.clone(),
         output,

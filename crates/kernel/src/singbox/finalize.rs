@@ -36,6 +36,7 @@ pub struct AuditedConfig {
 }
 
 struct Audit {
+    source_revision: [u8; 32],
     build: BuildFeatures,
     modes: super::fallback::ModePolicy,
     expected: RuntimeFacts,
@@ -55,6 +56,13 @@ struct Audit {
 }
 
 impl AuditedConfig {
+    /// The exact injected YAML before conversion, independent of the
+    /// original profile revision and any rotated delivery credentials.
+    #[must_use]
+    pub fn source_revision(&self) -> [u8; 32] {
+        self.audit.source_revision
+    }
+
     /// Borrow the actual credentials from this delivery, including any
     /// rotation. Never reconstruct them from a prior profile or preview.
     #[must_use]
@@ -321,6 +329,7 @@ impl BoundRules {
         Ok(AuditedConfig {
             delivery: delivery::Delivery::encode(&translation.output, secret)?,
             audit: Arc::new(Audit {
+                source_revision: translation.source_revision,
                 build: translation.build,
                 remember: super::post::remember(&translation.source)
                     .map_err(|_issue| AuditIssue::Translation)?,

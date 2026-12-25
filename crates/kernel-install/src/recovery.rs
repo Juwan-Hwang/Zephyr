@@ -1,6 +1,11 @@
 //! One writer per installation. Only bounded, typed metadata goes into the
 //! journal. Hold this lease through reconciliation, never while preparing a
 //! candidate. All methods are blocking and belong on the blocking pool.
+pub(crate) mod codec;
+#[cfg(feature = "singbox")]
+mod managed;
+#[cfg(feature = "singbox")]
+pub use managed::{ManagedImage, ManagedSource};
 mod primary;
 pub(crate) use primary::primary_input;
 mod retry;

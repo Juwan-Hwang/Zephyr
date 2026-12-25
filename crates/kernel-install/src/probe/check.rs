@@ -279,6 +279,18 @@ impl CheckedConfig {
             })
     }
 
+    #[cfg(feature = "singbox")]
+    pub(crate) fn managed_build(
+        &self,
+        config: &zephyr_kernel::managed::AuditedConfig,
+    ) -> io::Result<&ProbedBuild> {
+        if !self.checked_managed(config) {
+            return Err(invalid());
+        }
+        self.probed.verify_check_build(self.policy)?;
+        Ok(&self.probed)
+    }
+
     #[must_use]
     pub const fn identity(&self) -> &BuildIdentity {
         self.probed.build.identity()

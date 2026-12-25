@@ -34,6 +34,20 @@ pub struct ProbeEvidence {
 }
 
 impl ProbeEvidence {
+    /// An equality check against a fresh probe, never an execution receipt.
+    #[cfg(feature = "singbox")]
+    pub(crate) fn recovery_evidence(&self) -> io::Result<Vec<u8>> {
+        #[cfg(target_os = "linux")]
+        let grant = match self.permissions.capabilities {
+            crate::linux::FileCapabilities::Absent => "absent",
+            crate::linux::FileCapabilities::Unsupported => "unsupported",
+            crate::linux::FileCapabilities::Tun => "tun",
+        };
+        #[cfg(not(target_os = "linux"))]
+        let grant = "ordinary";
+        serde_json::to_vec(&(self.features(), grant)).map_err(|_encoding| invalid())
+    }
+
     #[must_use]
     pub const fn features(&self) -> &BuildFeatures {
         &self.features
