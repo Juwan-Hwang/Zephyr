@@ -141,7 +141,45 @@ fn shadow_tls<'a>(
     Some((location, inner))
 }
 
+// submorph removes the built-in DIRECT dialer and reports FieldDropped.
+// Only a literal-IP server with no routing overrides can use an unqualified
+// dial in its place. The original diagnostic stays in the preview.
+fn equivalent_direct(source: &Yaml, node: &Yaml, actual: &Json, targets: &Index<'_>) -> bool {
+    targets.get("DIRECT").map(|(_, v)| *v)
+        == Some(&serde_json::json!({"type":"direct","tag":"DIRECT"}))
+        && node
+            .get("server")
+            .and_then(Yaml::as_str)
+            .is_some_and(|server| server.parse::<std::net::IpAddr>().is_ok())
+        && actual.get("server").and_then(Json::as_str) == node.get("server").and_then(Yaml::as_str)
+        && actual.get("detour").is_none()
+        && [
+            "interface-name",
+            "routing-mark",
+            "ip-version",
+            "bind-interface",
+            "mptcp",
+            "tfo",
+        ]
+        .iter()
+        .all(|key| source.get(*key).is_none() && node.get(*key).is_none())
+        && ["tun", "hosts", "dns", "tcp-concurrent"]
+            .iter()
+            .all(|key| source.get(*key).is_none())
+        && [
+            "bind_interface",
+            "routing_mark",
+            "domain_resolver",
+            "inet4_bind_address",
+            "inet6_bind_address",
+            "network_strategy",
+        ]
+        .iter()
+        .all(|key| actual.get(*key).is_none())
+}
+
 fn proxy(
+    source: &Yaml,
     node: &Yaml,
     i: usize,
     targets: &Index<'_>,
@@ -189,7 +227,9 @@ fn proxy(
         .map(|v| v.as_str().ok_or(PathIssue::Graph))
         .transpose()?
         .filter(|s| !s.is_empty());
-    if detour != remote.get("detour").and_then(Json::as_str) {
+    let omitted_direct =
+        !native && detour == Some("DIRECT") && equivalent_direct(source, node, actual, targets);
+    if !omitted_direct && detour != remote.get("detour").and_then(Json::as_str) {
         return Err(PathIssue::Proxy(i, ImpactCode::DialerLost));
     }
     if !native {
@@ -438,7 +478,7 @@ impl BoundRules {
             .map(|(i, node)| {
                 let form = crate::canonical::target_form(node, crate::KernelKind::SingBox.id())
                     .ok_or(PathIssue::Proxy(i, ImpactCode::PathUnknown))?;
-                proxy(&form, i, &targets, &mut transports)
+                proxy(source, &form, i, &targets, &mut transports)
             })
             .collect::<Result<_, _>>()?;
         let groups = list(source, "proxy-groups")?
@@ -584,6 +624,36 @@ mod tests {
             .ok_or(PathIssue::Graph)?
             .insert("detour".to_owned(), json!("B"));
         candidate.audit_paths(&[])?;
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_builtin_direct_requires_an_unconstrained_literal_address() -> Result<(), PathIssue> {
+        let text = SOURCE
+            .replace("a.invalid", "127.0.0.1")
+            .replace("dialer-proxy: B", "dialer-proxy: DIRECT")
+            .replace("type: socks5, server: 127", "type: http, server: 127");
+        let candidate = bound(&text)?;
+        candidate.audit_paths(&[])?;
+        assert!(candidate
+            .report()
+            .diagnostics
+            .iter()
+            .any(|item| item.kind == crate::render::DiagKind::FieldDropped));
+        for blocked in [
+            text.replace("127.0.0.1,", "a.invalid,"),
+            text.replace("dialer-proxy:", "routing-mark: 12, dialer-proxy:"),
+            text.replace("dialer-proxy:", "interface-name: eth0, dialer-proxy:"),
+            format!("{text}routing-mark: 12\n"),
+            format!("{text}dns: {{enable: true, nameserver: [127.0.0.1]}}\n"),
+            text.replace("dialer-proxy: DIRECT", "dialer-proxy: absent"),
+        ] {
+            assert_eq!(
+                bound(&blocked)?.audit_paths(&[]).err(),
+                Some(PathIssue::Proxy(0, ImpactCode::DialerLost))
+            );
+        }
+        assert!(bound(&text.replace("name: B", "name: DIRECT")).is_err());
         Ok(())
     }
 
