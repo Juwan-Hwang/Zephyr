@@ -217,3 +217,153 @@ async fn official_checked_child_retains_lease_until_exit() -> TestResult {
     zephyr_kernel_install::uninstall(root.path(), kind)?.cleanup()?;
     Ok(())
 }
+
+async fn fake_address(listen: u16, label: u8) -> Result<[u8; 4], Box<dyn std::error::Error>> {
+    let client = UdpSocket::bind("127.0.0.1:0").await?;
+    client
+        .connect((std::net::Ipv4Addr::LOCALHOST, listen))
+        .await?;
+    let mut query =
+        *b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x07invalid\x00\x00\x01\x00\x01";
+    query[13] = label;
+    client.send(&query).await?;
+    let mut packet = [0; 2048];
+    let size = timeout(Duration::from_secs(5), client.recv(&mut packet)).await??;
+    assert!(size >= query.len() + 16);
+    assert_eq!(packet[..2], query[..2]);
+    assert_eq!(packet[2] & 0xfa, 0x80);
+    assert_eq!(packet[3] & 15, 0);
+    assert_eq!(&packet[4..8], &[0, 1, 0, 1]);
+    assert_eq!(packet[12..query.len()], query[12..]);
+    let answer = query.len()
+        + if packet[query.len()] == 0xc0 {
+            assert_eq!(packet[query.len() + 1], 12);
+            2
+        } else {
+            assert_eq!(
+                &packet[query.len()..query.len() * 2 - 16],
+                &query[12..query.len() - 4]
+            );
+            query.len() - 16
+        };
+    assert!(size >= answer + 14);
+    assert_eq!(&packet[answer..answer + 4], &[0, 1, 0, 1]);
+    assert_eq!(&packet[answer + 8..answer + 12], &[0, 4, 198, 18]);
+    Ok(packet[answer + 10..answer + 14].try_into()?)
+}
+
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
+async fn official_fake_addresses_follow_profile_across_checked_restarts() -> TestResult {
+    use zephyr_kernel_install::VerifiedBuild;
+    let root = tempfile::tempdir()?;
+    let kind = KernelKind::SingBox;
+    let plan = pinned_plan(kind)?;
+    let filename = plan.url.path().rsplit('/').next().ok_or("archive")?;
+    let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+    let archive = fs::read(Path::new(&releases).join(filename))?;
+    let build = StagedBuild::pinned(root.path(), kind, &archive)?.install()?;
+    let controller = TcpListener::bind("127.0.0.1:0")?;
+    let proxy = TcpListener::bind("127.0.0.1:0")?;
+    let dns = TcpListener::bind("127.0.0.1:0")?;
+    let listener = UdpSocket::bind(dns.local_addr()?).await?;
+    let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+    let listen = dns.local_addr()?.port();
+    let port = controller.local_addr()?.port();
+    let mixed = proxy.local_addr()?.port();
+    let make = |profile_id: &str,
+                persist: bool,
+                generation: u64|
+     -> Result<_, Box<dyn std::error::Error>> {
+        let secret = format!("{generation:032}");
+        let host = managed::Host {
+            profile_id,
+            controller_port: port,
+            secret: &secret,
+        };
+        let text = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: '{secret}'\nrules: ['MATCH,DIRECT']\nprofile: {{store-fake-ip: {persist}}}\ndns: {{enable: true, enhanced-mode: fake-ip, listen: '127.0.0.1:{listen}', nameserver: ['{}']}}\n", upstream.local_addr()?);
+        Ok(Arc::new(
+            managed::prepare(
+                &text,
+                build.evidence.features(),
+                managed::Providers::default(),
+                managed::NativeTrust::Unconfirmed,
+                &host,
+                None,
+                [1; 32],
+            )
+            .map_err(|_issue| "translation")?
+            .bind(BTreeMap::new())
+            .map_err(|_issue| "binding")?
+            .finish(&[])
+            .map_err(|_issue| "audit")?,
+        ))
+    };
+    let check = |config: &managed::AuditedConfig| {
+        VerifiedBuild::open(root.path(), kind)?
+            .probe_reusing(&|| true, Some(build.evidence.clone()))?
+            .check_managed(config, &|| true)
+    };
+    let (supervisor, mut exits) = Supervisor::channel();
+    drop((controller, proxy, dns, listener));
+    let first = make("primary", true, 1)?;
+    let checked = check(&first)?;
+    let original = checked.path();
+    let database = first.fake_ip_database().ok_or("missing database")?;
+    let home = root.path().join(kind.id()).join(".fake-ip");
+    assert!(!home.exists());
+    let owner = ProcessOwner::primary(1);
+    let child = supervisor.start_checked(checked, owner)?;
+    child
+        .confirm_managed(owner, Arc::clone(&first), deadline())
+        .await
+        .ok_or("initial")?;
+    let a = fake_address(listen, b'a').await?;
+    let b = fake_address(listen, b'b').await?;
+    assert_ne!(a, b);
+    let second = make("primary", true, 2)?;
+    let mut restart = check(&second)?;
+    assert_ne!(restart.path(), original);
+    assert!(!restart.working_directory().join(database).exists());
+    assert_eq!(
+        restart.run_command().err().map(|error| error.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    assert_eq!(fake_address(listen, b'a').await?, a);
+    child.terminate()?;
+    assert!(exits.try_recv()?.report.requested);
+    assert!(!original.exists());
+    assert!(home.join(database).metadata()?.len() > 0);
+    let other = make("other", true, 3)?;
+    let rollback = make("primary", true, 4)?;
+    let transient = make("primary", false, 5)?;
+    for (id, receipt, config, expected) in [
+        (2, restart, second, [b, a]),
+        (3, check(&other)?, other, [a, b]),
+        (4, check(&rollback)?, rollback, [b, a]),
+        (5, check(&transient)?, transient, [a, b]),
+    ] {
+        let owner = ProcessOwner::primary(id);
+        let child = supervisor.start_checked(receipt, owner)?;
+        child
+            .confirm_managed(owner, config, deadline())
+            .await
+            .ok_or("restart")?;
+        assert_eq!(
+            [
+                fake_address(listen, b'b').await?,
+                fake_address(listen, b'a').await?
+            ],
+            expected,
+            "generation {id}"
+        );
+        child.terminate()?;
+        assert_eq!(exits.try_recv()?.report.owner, owner);
+    }
+    assert!(exits.try_recv().is_err());
+    assert_eq!(
+        upstream.try_recv(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
