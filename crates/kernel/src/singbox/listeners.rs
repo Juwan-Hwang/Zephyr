@@ -1,0 +1,225 @@
+//! Check the source sockets, credentials and policy bindings before accepting
+//! any of the rules that follow DNS interception. Never expose credentials in
+//! the returned facts or errors.
+use super::{fallback::mode_boundary, rules::BoundRules};
+use crate::ImpactCode;
+use serde_json::{json, Value as Json};
+use serde_yaml::Value as Yaml;
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, SocketAddr},
+};
+
+const LOST: ImpactCode = ImpactCode::ProtectionLost;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Mixed,
+    Http,
+    Socks,
+    Redirect,
+    TProxy,
+}
+
+impl Protocol {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::Http => "http",
+            Self::Socks => "socks",
+            Self::Redirect => "redirect",
+            Self::TProxy => "tproxy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listener {
+    pub protocol: Protocol,
+    pub address: SocketAddr,
+}
+
+fn users(source: &Yaml, local: Option<&Yaml>) -> Result<Vec<Json>, ImpactCode> {
+    let mut users = Vec::new();
+    if let Some(list) = local {
+        for user in list.as_sequence().ok_or(LOST)? {
+            let name = user
+                .get("username")
+                .and_then(Yaml::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or(LOST)?;
+            let password = user.get("password").and_then(Yaml::as_str).ok_or(LOST)?;
+            users.push(json!({"username":name,"password":password}));
+        }
+    } else if let Some(list) = source.get("authentication") {
+        for item in list.as_sequence().ok_or(LOST)? {
+            let (name, password) = item
+                .as_str()
+                .and_then(|v| v.split_once(':'))
+                .filter(|(s, _)| !s.is_empty())
+                .ok_or(LOST)?;
+            users.push(json!({"username":name,"password":password}));
+        }
+    }
+    Ok(users)
+}
+
+fn port(value: &Yaml) -> Result<u16, ImpactCode> {
+    value
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| *n != 0)
+        .ok_or(LOST)
+}
+
+fn socket(
+    protocol: Protocol,
+    tag: &str,
+    listen: &str,
+    number: u16,
+    auth: &[Json],
+) -> Result<(Json, Listener), ImpactCode> {
+    let mut item =
+        json!({"type":protocol.name(), "tag":tag, "listen":listen, "listen_port":number});
+    if matches!(protocol, Protocol::Mixed | Protocol::Http | Protocol::Socks) && !auth.is_empty() {
+        item.as_object_mut()
+            .ok_or(LOST)?
+            .insert("users".to_owned(), Json::Array(auth.to_vec()));
+    }
+    let address = SocketAddr::new(listen.parse::<IpAddr>().map_err(|_error| LOST)?, number);
+    Ok((item, Listener { protocol, address }))
+}
+
+fn binding(tag: &str, target: &str) -> Json {
+    match target {
+        "REJECT" => json!({"inbound":[tag],"action":"reject"}),
+        "REJECT-DROP" => json!({"inbound":[tag],"action":"reject","method":"drop"}),
+        _ => json!({"inbound":[tag],"outbound":target}),
+    }
+}
+
+impl BoundRules {
+    /// Include the exact prefix before the generic DNS and mode rules. Extra
+    /// inbounds, discarded access controls and unclaimed overrides all block.
+    pub fn audit_listeners(&self) -> Result<Vec<Listener>, ImpactCode> {
+        let source = &self.managed.0.source;
+        let output = &self.managed.0.output;
+        let end = mode_boundary(output)?.checked_sub(3).ok_or(LOST)?;
+        let prefix = output
+            .pointer("/route/rules")
+            .and_then(Json::as_array)
+            .and_then(|rules| rules.get(..end))
+            .ok_or(LOST)?;
+        let mut expected = vec![json!({"action":"sniff"})];
+        let empty = Vec::new();
+        let mut inbounds = output
+            .get("inbounds")
+            .map_or(Ok(&empty), |v| v.as_array().ok_or(LOST))?
+            .iter();
+        let mut result = Vec::new();
+        let mut tags = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        let controller = output
+            .pointer("/experimental/clash_api/external_controller")
+            .and_then(Json::as_str)
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+            .ok_or(LOST)?;
+        addresses.insert(controller);
+        let mut check = |protocol, tag: &str, listen, number, auth: &[Json]| {
+            let (node, fact) = socket(protocol, tag, listen, number, auth)?;
+            if inbounds.next() != Some(&node)
+                || !tags.insert(tag.to_owned())
+                || !addresses.insert(fact.address)
+            {
+                return Err(LOST);
+            }
+            result.push(fact);
+            Ok(())
+        };
+        let allow_lan = source
+            .get("allow-lan")
+            .map_or(Ok(false), |v| v.as_bool().ok_or(LOST))?;
+        if [
+            "skip-auth-prefixes",
+            "lan-allowed-ips",
+            "lan-disallowed-ips",
+            "tunnels",
+        ]
+        .iter()
+        .any(|k| {
+            source
+                .get(*k)
+                .is_some_and(|v| !v.as_sequence().is_some_and(Vec::is_empty))
+        }) {
+            return Err(LOST);
+        }
+        let listen = if allow_lan {
+            match source
+                .get("bind-address")
+                .map(|v| v.as_str().ok_or(LOST))
+                .transpose()?
+            {
+                Some("*") | None => "::",
+                Some(s) => s,
+            }
+        } else {
+            "127.0.0.1"
+        };
+        let auth = users(source, None)?;
+        for (key, protocol, tag) in [
+            ("mixed-port", Protocol::Mixed, "mixed-in"),
+            ("port", Protocol::Http, "http-in"),
+            ("socks-port", Protocol::Socks, "socks-in"),
+            ("redir-port", Protocol::Redirect, "redir-in"),
+            ("tproxy-port", Protocol::TProxy, "tproxy-in"),
+        ] {
+            if let Some(value) = source.get(key).filter(|v| v.as_u64() != Some(0)) {
+                check(protocol, tag, listen, port(value)?, &auth)?;
+            }
+        }
+        if source
+            .get("tun")
+            .and_then(|t| t.get("enable"))
+            .is_some_and(|v| v.as_bool() != Some(false))
+        {
+            return Err(LOST);
+        }
+        if let Some(items) = source.get("listeners") {
+            for item in items.as_sequence().ok_or(LOST)? {
+                let kind = match item.get("type").and_then(Yaml::as_str) {
+                    Some("mixed") => Protocol::Mixed,
+                    Some("http") => Protocol::Http,
+                    Some("socks") => Protocol::Socks,
+                    _ => return Err(LOST),
+                };
+                if item.as_mapping().ok_or(LOST)?.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        Some("name" | "type" | "listen" | "port" | "users" | "proxy" | "udp")
+                    )
+                }) || item.get("udp").is_some_and(|v| v.as_bool() != Some(true))
+                {
+                    return Err(LOST);
+                }
+                let tag = item
+                    .get("name")
+                    .and_then(Yaml::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(LOST)?;
+                let host = item
+                    .get("listen")
+                    .map_or(Ok("0.0.0.0"), |v| v.as_str().ok_or(LOST))?;
+                let number = port(item.get("port").ok_or(LOST)?)?;
+                check(kind, tag, host, number, &users(source, item.get("users"))?)?;
+                if let Some(target) = item.get("proxy") {
+                    expected.push(binding(tag, target.as_str().ok_or(LOST)?));
+                }
+            }
+        }
+        if inbounds.next().is_some() || expected != prefix {
+            return Err(LOST);
+        }
+        Ok(result)
+    }
+}

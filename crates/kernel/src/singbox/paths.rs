@@ -338,6 +338,43 @@ mod tests {
     }
 
     #[test]
+    fn only_expected_sockets_users_and_pre_dns_bindings_are_accepted() -> Result<(), PathIssue> {
+        let source = format!("{SOURCE}authentication: ['global:pass:with:colons']\nlisteners: [{{type: mixed, listen: '::1', name: probe, port: 7891, users: [{{username: local, password: token}}], proxy: G}}]\n");
+        let listeners = bound(&source)?
+            .audit_listeners()
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert_eq!(listeners.len(), 2);
+        for (path, value) in [
+            ("/inbounds/0/users", json!([])),
+            ("/inbounds/1/users/0/password", json!("changed")),
+            ("/inbounds/0/listen", json!("::")),
+            ("/inbounds/1/listen_port", json!(19090)),
+            ("/route/rules/0", json!({"outbound":"DIRECT"})),
+            ("/route/rules/1/outbound", json!("DIRECT")),
+        ] {
+            let mut candidate = bound(&source)?;
+            *candidate
+                .managed
+                .0
+                .output
+                .pointer_mut(path)
+                .ok_or(PathIssue::Graph)? = value;
+            assert_eq!(candidate.audit_listeners(), Err(ImpactCode::ProtectionLost));
+        }
+        let mut extra = bound(&source)?;
+        extra
+            .managed
+            .0
+            .output
+            .pointer_mut("/route/rules")
+            .and_then(Json::as_array_mut)
+            .ok_or(PathIssue::Graph)?
+            .insert(1, json!({"outbound":"DIRECT"}));
+        assert_eq!(extra.audit_listeners(), Err(ImpactCode::ProtectionLost));
+        Ok(())
+    }
+
+    #[test]
     fn lost_proxy_cannot_turn_into_a_group_with_implicit_direct() -> Result<(), PathIssue> {
         let lost = SOURCE.replace(
             "type: socks5, server: a.invalid",
