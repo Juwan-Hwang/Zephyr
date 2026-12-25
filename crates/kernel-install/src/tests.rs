@@ -229,8 +229,15 @@ fn latest_member_pins_come_from_verified_bytes_and_follow_the_lease() -> TestRes
         receipt.uninstall(root.path()).err().map(|err| err.kind()),
         Some(io::ErrorKind::WouldBlock)
     );
+    let exact = running.identity().clone();
+    assert!(VerifiedBuild::reopen(root.path(), &exact, Some(&receipt)).is_ok());
+    assert!(VerifiedBuild::reopen(root.path(), &exact, None).is_err());
+    let mut different = exact.clone();
+    different.archive_sha256 = "0".repeat(64);
+    assert!(VerifiedBuild::reopen(root.path(), &different, Some(&receipt)).is_err());
     drop(running);
     fs::write(dir.join("lib.so"), b"after")?;
+    assert!(VerifiedBuild::reopen(root.path(), &exact, Some(&receipt)).is_err());
     assert!(matches!(
         receipt.lookup(root.path()),
         Err(transfer::Failure::Corrupt)

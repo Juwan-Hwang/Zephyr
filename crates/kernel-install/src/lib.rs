@@ -286,6 +286,24 @@ impl VerifiedBuild {
         BuildReceipt(self.plan.clone())
     }
 
+    /// Recovery may use an independently issued update receipt or the exact
+    /// embedded pin. An image identity is comparison data only. Never try
+    /// another channel if the chosen receipt is stale or its files are gone.
+    pub fn reopen(
+        root: &Path,
+        expected: &BuildIdentity,
+        receipt: Option<&BuildReceipt>,
+    ) -> io::Result<Self> {
+        let plan = match receipt {
+            Some(verified) => verified.0.clone(),
+            None => pinned_plan(expected.kind).map_err(io::Error::other)?,
+        };
+        if pinned_identity(&plan)? != *expected {
+            return Err(invalid());
+        }
+        Self::open_plan(root, plan)
+    }
+
     pub fn open(root: &Path, kind: KernelKind) -> io::Result<Self> {
         let plan = pinned_plan(kind).map_err(io::Error::other)?;
         Self::open_plan(root, plan)

@@ -70,12 +70,14 @@ impl ManagedPlan {
             operation: id.as_u64_pair().0,
             ..ProcessOwner::primary(instance)
         };
-        let binding = Binding {
-            profile: request.profile.clone(),
-            source_revision: request.source_revision,
-            selection_revision: request.selection_revision,
-            intent_revision: request.sequence,
-        };
+        let binding = checked.binding(
+            request.source_revision,
+            request.selection_revision,
+            request.sequence,
+        );
+        if binding.profile != request.profile {
+            return Err(Issue::Stale.into());
+        }
         let key = crypto::kernel_snapshot_key().ok_or(Issue::Recovery)?;
         let candidate = ManagedCandidate::prepare(original, *checked, &key, owner, binding.clone())
             .map_err(|_check| Issue::Check)?;

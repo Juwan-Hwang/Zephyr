@@ -291,6 +291,12 @@ impl CheckedConfig {
         Ok(&self.probed)
     }
 
+    /// Retain the actual checked file pins independently of a release tag.
+    #[must_use]
+    pub fn receipt(&self) -> crate::BuildReceipt {
+        self.probed.build.receipt()
+    }
+
     #[must_use]
     pub const fn identity(&self) -> &BuildIdentity {
         self.probed.build.identity()

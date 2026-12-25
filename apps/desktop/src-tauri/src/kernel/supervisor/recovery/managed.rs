@@ -22,6 +22,7 @@ pub struct ManagedRun {
     pub owner: ProcessOwner,
     pub snapshot: Snapshot,
     pub binding: Binding,
+    pub receipt: Arc<zephyr_kernel_install::BuildReceipt>,
     pub audited: Arc<AuditedConfig>,
     pub effective: Arc<Effective>,
     pub facts: RuntimeFacts,
@@ -187,6 +188,7 @@ impl Supervisor {
             || owner.run != RunRef::new(snapshot.run.instance, 0)
             || owner.run.durable().ok() != Some(snapshot.run)
             || binding.profile != delivery.audited.profile_id()
+            || binding.build.as_ref() != delivery.checked.identity()
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -195,6 +197,7 @@ impl Supervisor {
         if host.stopping() {
             return Err(io::ErrorKind::Interrupted.into());
         }
+        let receipt = Arc::new(delivery.checked.receipt());
         let child = self.monitored(delivery.checked, owner)?;
         let started_at = std::time::Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -207,6 +210,7 @@ impl Supervisor {
             owner,
             snapshot,
             binding,
+            receipt,
             audited: delivery.audited,
             effective: delivery.effective,
             facts,

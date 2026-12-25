@@ -13,6 +13,8 @@ use zephyr_kernel_install::{
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub profile: String,
+    pub build: Box<zephyr_kernel::BuildIdentity>,
+    pub scope: [u8; 32],
     pub source_revision: [u8; 32],
     pub selection_revision: Option<[u8; 32]>,
     pub intent_revision: u64,
@@ -76,7 +78,6 @@ impl Choice {
 #[serde(deny_unknown_fields)]
 struct Context {
     binding: Binding,
-    scope: [u8; 32],
     controller_port: u16,
     injected_secret: String,
     delivered_secret: String,
@@ -90,6 +91,24 @@ fn invalid() -> io::Error {
 }
 
 impl Candidate {
+    /// Only the checked delivery supplies build identity and grant scope.
+    #[must_use]
+    pub fn binding(
+        &self,
+        source_revision: [u8; 32],
+        selection_revision: Option<[u8; 32]>,
+        intent_revision: u64,
+    ) -> Binding {
+        Binding {
+            profile: self.audited.profile_id().to_owned(),
+            build: Box::new(self.checked.identity().clone()),
+            scope: self.scope,
+            source_revision,
+            selection_revision,
+            intent_revision,
+        }
+    }
+
     /// Outside lifecycle locks after consent. This adapter supports the fixed
     /// command only. Never lose flags or silently downgrade a privileged run.
     pub fn seal(
@@ -100,13 +119,15 @@ impl Candidate {
         id: [u8; 16],
     ) -> io::Result<SealedSnapshot> {
         binding.verify(self.audited.profile_id(), original)?;
+        if binding.build.as_ref() != self.checked.identity() || binding.scope != self.scope {
+            return Err(invalid());
+        }
         let input = &self.input;
         if input.launch != Launch::default() {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let context = Context {
             binding: binding.clone(),
-            scope: self.scope,
             controller_port: input.controller_port,
             injected_secret: input.secret.clone(),
             delivered_secret: self.controller_secret.clone(),
@@ -169,7 +190,7 @@ impl Saved {
         expected: &Binding,
         active: &dyn Fn() -> bool,
     ) -> io::Result<Delivery> {
-        if self.binding() != expected {
+        if self.binding() != expected || expected.build.as_ref() != build.identity() {
             return Err(invalid());
         }
         let Self { image, context } = self;
@@ -185,7 +206,7 @@ impl Saved {
                 selections: Vec::new(),
             }),
             profile: context.binding.profile,
-            scope: context.scope,
+            scope: context.binding.scope,
             evidence: probed.evidence.clone(),
         };
         let plan = key.collect().map_err(|_source| invalid())?;

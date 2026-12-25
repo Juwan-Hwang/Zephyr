@@ -975,16 +975,16 @@ mod tests {
     }
 
     fn restore_offline(home: &std::path::Path, first: &Candidate) -> std::io::Result<()> {
-        use recovery::{Binding, Saved};
+        use recovery::Saved;
         use zephyr_kernel::recovery::{Change, Journal, Run, Snapshot};
         use zephyr_kernel_install::{recovery::Store as JournalStore, VerifiedBuild};
         let original = b"# before injection\r\nmixed-port: 17890\r\n";
-        let binding = Binding {
-            profile: first.audited().profile_id().to_owned(),
-            source_revision: Sha256::digest(original).into(),
-            selection_revision: Some([7; 32]),
-            intent_revision: 3,
-        };
+        let binding = first.binding(Sha256::digest(original).into(), Some([7; 32]), 3);
+        let mut wrong_scope = binding.clone();
+        wrong_scope.scope[0] ^= 1;
+        assert!(first
+            .seal(original, &wrong_scope, &[3; 32], [2; 16])
+            .is_err());
         let id = [2; 16];
         let key = [3; 32];
         assert!(first.seal(b"changed", &binding, &key, id).is_err());

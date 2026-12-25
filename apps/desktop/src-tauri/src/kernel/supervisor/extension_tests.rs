@@ -1134,10 +1134,19 @@ fn check_managed_restart(
 ) -> std::io::Result<()> {
     use super::retry::RetryRequest;
     use zephyr_kernel_install::{recovery::Store, VerifiedBuild};
-    let (owner, snapshot, stop) = {
+    let (owner, snapshot, stop, receipt) = {
         let slot = state.lock().unwrap();
         let session = slot.extension_session().unwrap();
-        let target = (session.owner, session.snapshot, session.stop_request());
+        let crate::core_manager::core::session::Mode::Managed { receipt, .. } = &session.mode
+        else {
+            panic!("missing checked build receipt");
+        };
+        let target = (
+            session.owner,
+            session.snapshot,
+            session.stop_request(),
+            Arc::clone(receipt),
+        );
         let child = Arc::clone(&slot.process().unwrap().0);
         drop(slot);
         super::lock(&child).child.kill()?;
@@ -1173,7 +1182,7 @@ fn check_managed_restart(
                 assert_eq!(binding.profile, "test");
                 // Expensive verification must not monopolize the writer.
                 drop(Store::acquire(root)?);
-                VerifiedBuild::open(root, KernelKind::SingBox)
+                VerifiedBuild::reopen(root, &binding.build, Some(&receipt))
             },
             &|| true,
         )
@@ -1254,12 +1263,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
     let second = prepare(other).await.map_err(|_error| "second delivery")?;
     let bytes = first.audited().bytes().to_vec();
     let key = [4; 32];
-    let binding = Binding {
-        profile: "test".to_owned(),
-        source_revision: Sha256::digest(source.as_bytes()).into(),
-        selection_revision: None,
-        intent_revision: 1,
-    };
+    let binding = first.binding(Sha256::digest(source.as_bytes()).into(), None, 1);
     let candidate = |owner, checked| {
         ManagedCandidate::prepare(source.as_bytes(), checked, &key, owner, binding.clone())
     };

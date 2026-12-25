@@ -27,6 +27,7 @@ pub enum Mode {
     #[cfg(target_os = "linux")]
     Managed {
         binding: Binding,
+        receipt: std::sync::Arc<zephyr_kernel_install::BuildReceipt>,
         audited: std::sync::Arc<zephyr_kernel::managed::AuditedConfig>,
         effective: std::sync::Arc<Effective>,
     },
@@ -96,6 +97,7 @@ impl ForegroundRun for ManagedRun {
                 snapshot: self.snapshot,
                 mode: Mode::Managed {
                     binding: self.binding,
+                    receipt: self.receipt,
                     audited: self.audited,
                     effective: self.effective,
                 },
