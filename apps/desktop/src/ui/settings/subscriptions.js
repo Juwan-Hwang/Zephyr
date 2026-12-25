@@ -1325,9 +1325,14 @@ async function showEditPanel(configInfo) {
     });
     activeEditUADropdown = uaDropdown;
 
+    // A delayed callback belongs only to this panel, even if Edit reopens.
+    const focusTimer = setTimeout(() => {
+        if (editNameInput?.isConnected && !isClosing) editNameInput.focus();
+    }, 100);
     const closeModal = () => {
         if (isClosing || isSaving) return;
         isClosing = true;
+        clearTimeout(focusTimer);
         uaDropdown?.dispose();
         activeEditDropdown = null;
         activeEditUADropdown = null;
@@ -1349,7 +1354,7 @@ async function showEditPanel(configInfo) {
         },
     });
     // Closed before the first frame: never arm the trap for a removed modal.
-    requestAnimationFrame(() => { if (!isClosing) trap.activate(); });
+    requestAnimationFrame(() => { if (!isClosing && modal.isConnected) trap.activate(); });
     modal.addEventListener('keydown', (e) => {
         const target = /** @type {HTMLElement} */ (e.target);
         if (e.key === 'Enter' && target instanceof HTMLInputElement && target.type !== 'checkbox' && !e.isComposing) {
@@ -1523,9 +1528,6 @@ async function showEditPanel(configInfo) {
             showNotification(String(err), 'error');
         }
     });
-
-    // Focus name input
-    setTimeout(() => document.getElementById('edit-name')?.focus(), 100);
 }
 
 /**

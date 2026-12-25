@@ -101,6 +101,23 @@ describe('edit subscription: allow local network addresses (#284)', () => {
         } finally { ctl.destroy(); }
     });
 
+    it('a removed panel cannot focus a new input with the same id', async () => {
+        vi.useFakeTimers();
+        try {
+            const { ctl, modal } = await openEdit({ name: 'home.yaml', url_display: 'https://sub.example.com/***' });
+            ctl.destroy();
+            modal.remove();
+            const replacement = document.createElement('input');
+            replacement.id = 'edit-name';
+            document.body.appendChild(replacement);
+            const focus = vi.spyOn(replacement, 'focus');
+            await vi.advanceTimersByTimeAsync(101);
+            expect(focus).not.toHaveBeenCalled();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('turning it on saves the opt-in for this subscription', async () => {
         const { ctl, toggle } = await openEdit({ name: 'home.yaml', url_display: 'https://sub.example.com/***' });
         try {
