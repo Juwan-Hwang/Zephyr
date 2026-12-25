@@ -30,6 +30,7 @@ pub mod manifest;
 pub mod mihomo;
 pub mod platform;
 mod probe;
+pub mod recovery;
 pub mod reload;
 pub mod render;
 pub mod singbox;
