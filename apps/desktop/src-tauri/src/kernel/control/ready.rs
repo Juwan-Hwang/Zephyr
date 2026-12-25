@@ -1,7 +1,7 @@
-//! Local readiness evidence only. Keep the original TCP connection after
+//! Local readiness and guarded restoration. Keep the original TCP connection after
 //! peer verification. No DNS, environment proxy, redirects or pooled sockets.
 use crate::kernel::supervisor::ManagedChild;
-use http_body_util::{BodyExt as _, Empty, Limited};
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{body::Bytes, client::conn::http1, header, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::{
@@ -12,7 +12,7 @@ use tokio::{
 use zephyr_kernel::{
     control::{Fact, ProxyScheme, RuntimeFacts},
     managed::AuditedConfig,
-    ClashDialect, ClashRequest,
+    ClashDialect, ClashRequest, HttpMethod,
 };
 
 // Keep control response bytes private. Do not propagate a transport error
@@ -25,15 +25,36 @@ async fn get(
     limit: usize,
     current: impl Fn() -> bool + Send + Sync,
 ) -> Option<Bytes> {
+    if request.method != HttpMethod::Get || request.body.is_some() {
+        return None;
+    }
+    exchange(stream, secret, request, status, limit, current).await
+}
+
+async fn exchange(
+    stream: TcpStream,
+    secret: &str,
+    request: &ClashRequest,
+    status: StatusCode,
+    limit: usize,
+    current: impl Fn() -> bool + Send + Sync,
+) -> Option<Bytes> {
     let host = stream.peer_addr().ok()?;
     let mut bearer = header::HeaderValue::from_str(&format!("Bearer {secret}")).ok()?;
     bearer.set_sensitive(true);
-    let message = Request::get(request.path_and_query())
+    let mut builder = Request::builder()
+        .method(request.method.as_str())
+        .uri(request.path_and_query())
         .header(header::HOST, host.to_string())
         .header(header::CONNECTION, "close")
-        .header(header::AUTHORIZATION, bearer)
-        .body(Empty::<Bytes>::new())
-        .ok()?;
+        .header(header::AUTHORIZATION, bearer);
+    let body = if let Some(value) = &request.body {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Bytes::from(serde_json::to_vec(value).ok()?)
+    } else {
+        Bytes::new()
+    };
+    let message = builder.body(Full::new(body)).ok()?;
     let (mut sender, connection) = http1::Builder::new()
         .max_buf_size(32 * 1024)
         .handshake(TokioIo::new(stream))
@@ -101,6 +122,30 @@ pub(crate) async fn read_primary(
         let current = || active() && peer.current();
         let body = get(stream, secret, request, StatusCode::OK, limit, current).await?;
         current().then_some(body)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// An acknowledgement alone cannot prove that the selection took effect.
+/// Re-read all groups and the mode before publishing the replacement.
+pub(crate) async fn write_primary(
+    peer: &crate::kernel::supervisor::PrimaryPeer,
+    port: u16,
+    secret: &str,
+    request: &ClashRequest,
+    deadline: Instant,
+    active: impl Fn() -> bool + Send + Sync,
+) -> Option<()> {
+    if request.method == HttpMethod::Get || !active() {
+        return None;
+    }
+    timeout_at(deadline, async {
+        let stream = peer.connect(port, deadline).await?;
+        let current = || active() && peer.current() && Instant::now() < deadline;
+        exchange(stream, secret, request, StatusCode::NO_CONTENT, 0, current).await?;
+        current().then_some(())
     })
     .await
     .ok()
@@ -281,6 +326,34 @@ mod tests {
         assert!(response.is_none());
         let mut bytes = Vec::new();
         assert_eq!(peer.read_to_end(&mut bytes).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_read_or_retired_writer_cannot_submit_changes() -> io::Result<()> {
+        for request in [
+            ClashRequest::patch_mode("rule"),
+            ClashRequest::select("group", "candidate"),
+            ClashRequest::release_pin("group"),
+        ] {
+            let (client, mut peer) = pair().await?;
+            assert!(get(client, "sample", &request, StatusCode::OK, 64, || true)
+                .await
+                .is_none());
+            assert_eq!(peer.read_to_end(&mut Vec::new()).await?, 0);
+            let (client, mut peer) = pair().await?;
+            assert!(exchange(
+                client,
+                "sample",
+                &request,
+                StatusCode::NO_CONTENT,
+                0,
+                || false
+            )
+            .await
+            .is_none());
+            assert_eq!(peer.read_to_end(&mut Vec::new()).await?, 0);
+        }
         Ok(())
     }
 

@@ -216,7 +216,7 @@ impl Choices {
 
     /// Stable serialization for the host's topology digest. Preserve group member
     /// order, provider and dialer identity but exclude the mutable pins.
-#[must_use]
+    #[must_use]
     pub fn topology(&self) -> impl Serialize + '_ {
         self.0
             .iter()

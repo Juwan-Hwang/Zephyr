@@ -338,25 +338,17 @@ mod tests {
     use zephyr_kernel::Platform;
 
     async fn select(verified: &Verified, member: &str, until: Instant) -> io::Result<()> {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let capture = &verified.capture;
-        let mut stream = capture
-            .peer
-            .connect(capture.port, until)
-            .await
-            .ok_or_else(stale)?;
-        let request = ClashRequest::select("Route", member);
-        let body = request.body.as_ref().ok_or_else(stale)?.to_string();
-        let message = format!("PUT {} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", request.path_and_query(), capture.secret, body.len());
-        timeout_at(until, async {
-            stream.write_all(message.as_bytes()).await?;
-            let mut line = [0; 12];
-            stream.read_exact(&mut line).await?;
-            assert_eq!(&line, b"HTTP/1.1 204");
-            Ok(())
-        })
+        ready::write_primary(
+            &capture.peer,
+            capture.port,
+            &capture.secret,
+            &ClashRequest::select("Route", member),
+            until,
+            || capture.network == super::super::network::revision(),
+        )
         .await
-        .map_err(|_elapsed| io::ErrorKind::TimedOut)?
+        .ok_or_else(stale)
     }
 
     #[tokio::test]
@@ -489,6 +481,7 @@ mod tests {
         core.set_confirmed_runtime_config(Some(config.clone()));
         assert!(!verified.current(&core));
         assert!(seal().is_err());
+        assert!(select(&verified, "Local", until).await.is_err());
         assert!(verified.observe(Mode::Rule, until).await.is_none());
         core.take_process().ok_or_else(stale)?.terminate()
     }
