@@ -45,9 +45,23 @@ impl VerifiedBuild {
     /// Validate the entire build before attaching file authorization evidence.
     /// This does not prove that an actual TUN device can be created.
     pub fn tun_authorization(&self) -> io::Result<AuthorizationEvidence> {
+        self.authorization_with(inspect)
+    }
+
+    fn authorization_with(
+        &self,
+        read_caps: impl FnOnce(&File) -> io::Result<FileCapabilities>,
+    ) -> io::Result<AuthorizationEvidence> {
+        use std::os::unix::fs::MetadataExt as _;
         use std::time::{SystemTime, UNIX_EPOCH};
-        self.verify()?;
-        if inspect(&File::open(self.executable())?)? != FileCapabilities::Tun {
+        let file = crate::verify_files(&self.dir, &self.plan)?;
+        let caps = read_caps(&file)?;
+        let actual = file.metadata()?;
+        let current = self.executable().symlink_metadata()?;
+        if !current.is_file() || actual.dev() != current.dev() || actual.ino() != current.ino() {
+            return Err(invalid());
+        }
+        if caps != FileCapabilities::Tun {
             return Ok(AuthorizationEvidence::Unknown);
         }
         let now = SystemTime::now()
@@ -89,6 +103,30 @@ mod tests {
         ] {
             assert!(parse_capabilities(&encoded(&invalid_words)).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_during_authorization_cannot_inherit_the_verified_digest(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::{fs, os::unix::fs::MetadataExt as _};
+        let root = tempfile::tempdir()?;
+        let (plan, bytes) = crate::tests::fixture(b"lib", false)?;
+        crate::StagedBuild::extract(root.path(), plan.clone(), &bytes)?.publish()?;
+        let build = VerifiedBuild::open_plan(root.path(), plan)?;
+        let path = build.executable();
+        let original = path.metadata()?.ino();
+        let replacement = root.path().join("replacement");
+        fs::write(&replacement, b"different program")?;
+        let mut observed = None;
+        let evidence = build.authorization_with(|file| {
+            fs::rename(replacement, &path)?;
+            observed = Some(file.metadata()?.ino());
+            Ok(FileCapabilities::Tun)
+        });
+        assert_eq!(observed, Some(original));
+        assert_ne!(path.metadata()?.ino(), original);
+        assert!(evidence.is_err_and(|error| error.kind() == io::ErrorKind::InvalidData));
         Ok(())
     }
 

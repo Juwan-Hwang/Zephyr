@@ -124,7 +124,7 @@ impl StagedBuild {
 
     /// Recheck disk contents immediately before consuming the candidate.
     pub fn verify(&self) -> io::Result<()> {
-        verify_files(self.dir.path(), &self.plan)
+        verify_files(self.dir.path(), &self.plan).map(drop)
     }
 
     /// Publish the complete build in an immutable, same-volume directory.
@@ -233,11 +233,13 @@ impl VerifiedBuild {
     }
 
     pub fn verify(&self) -> io::Result<()> {
-        verify_files(&self.dir, &self.plan)
+        verify_files(&self.dir, &self.plan).map(drop)
     }
 }
 
-fn verify_files(dir: &Path, plan: &InstallPlan) -> io::Result<()> {
+/// Return the actual executable handle only after all companion checks pass.
+/// Linux authorization must inspect this same file description.
+fn verify_files(dir: &Path, plan: &InstallPlan) -> io::Result<File> {
     if !dir.symlink_metadata()?.is_dir() || fs::read_dir(dir)?.count() != plan.files.len() {
         return Err(invalid());
     }
@@ -248,6 +250,7 @@ fn verify_files(dir: &Path, plan: &InstallPlan) -> io::Result<()> {
             return Err(invalid());
         }
     }
+    let mut executable = None;
     for (name, expected) in &plan.files {
         let path = dir.join(name);
         let meta = path.symlink_metadata()?;
@@ -295,8 +298,11 @@ fn verify_files(dir: &Path, plan: &InstallPlan) -> io::Result<()> {
         if hex::encode(digest.finalize()) != expected.as_str() {
             return Err(invalid());
         }
+        if name == plan.install_name {
+            executable = Some(file.into_inner());
+        }
     }
-    Ok(())
+    executable.ok_or_else(invalid)
 }
 
 struct Extraction<'a> {
