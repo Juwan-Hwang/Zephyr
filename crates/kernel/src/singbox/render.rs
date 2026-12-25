@@ -12,8 +12,8 @@ use submorph::{ConvertOptions, SingBoxVersion};
 
 #[derive(Default)]
 pub struct Providers {
-    pub rules: Vec<(String, String)>,
-    pub proxies: Vec<(String, Vec<u8>)>,
+    pub(super) rules: Vec<(String, String)>,
+    pub(super) proxies: Vec<(String, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,10 +59,7 @@ impl Translation {
     }
 }
 
-fn options(
-    build: &BuildFeatures,
-    rules: Vec<(String, String)>,
-) -> Result<ConvertOptions, TranslationIssue> {
+fn options(build: &BuildFeatures) -> Result<ConvertOptions, TranslationIssue> {
     if build.identity.kind != KernelKind::SingBox || build.advertised.is_none() {
         return Err(TranslationIssue::UnsupportedBuild);
     }
@@ -74,7 +71,6 @@ fn options(
         (1, 14) => SingBoxVersion::V1_14,
         _ => return Err(TranslationIssue::UnsupportedBuild),
     };
-    opts.provider_contents = rules;
     Ok(opts)
 }
 
@@ -179,7 +175,7 @@ pub fn translate(
     providers: Providers,
     trust: NativeTrust,
 ) -> Result<Translation, TranslationIssue> {
-    let opts = options(build, providers.rules)?;
+    let opts = options(build)?;
     let mut source: Yaml =
         serde_yaml::from_str(text).map_err(|_error| TranslationIssue::InvalidSource)?;
     source
@@ -188,6 +184,7 @@ pub fn translate(
     if !source.is_mapping() {
         return Err(TranslationIssue::InvalidSource);
     }
+    super::rules::snapshot::expand(&mut source, providers.rules)?;
     let expansion = super::providers::expand(&mut source, providers.proxies)?;
     check_names(&source)?;
     let mut report = RenderReport::default();
@@ -196,7 +193,7 @@ pub fn translate(
     let convert = |working: &Yaml| -> Result<Json, TranslationIssue> {
         let yaml =
             serde_yaml::to_string(working).map_err(|_error| TranslationIssue::InvalidSource)?;
-        let (mut config, mut findings) = parse_source(working, &yaml, &opts.parse)?;
+        let (mut config, findings) = parse_source(working, &yaml, &opts.parse)?;
         if let Some(dns) = config.dns.as_mut().filter(|dns| dns.enable) {
             // Mihomo suppresses AAAA by default, independently of the top-level
             // IPv6 switch and the address family of the local DNS listener.
@@ -207,7 +204,6 @@ pub fn translate(
                     .join(",");
             }
         }
-        submorph::apply_provider_contents(&mut config, &opts, &mut findings);
         // submorph also writes the initial mode into route.final. With a
         // controller that terminal action survives a later switch to Rule.
         // Render Rule once and let the controller select the initial mode.

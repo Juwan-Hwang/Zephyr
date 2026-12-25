@@ -2,6 +2,7 @@
 //! referenced remote definitions with immutable, scope-bound local files.
 mod inline;
 mod origins;
+pub(super) mod snapshot;
 use self::origins::Origin;
 use super::post::Managed;
 use serde_json::{json, Value};
