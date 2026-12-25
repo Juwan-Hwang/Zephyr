@@ -13,7 +13,8 @@ use zephyr_kernel_install::{SignalWrite, StagedSignal};
 
 #[derive(Default)]
 pub(super) struct Delivery {
-    confirmed: Option<Arc<AuditedConfig>>,
+    pub(super) confirmed: Option<Arc<AuditedConfig>>,
+    pub(super) refresh: Option<super::idle::RefreshState>,
     pending: Option<Arc<Attempt>>,
 }
 
@@ -281,6 +282,7 @@ impl ManagedChild {
         process.registration.as_mut()?.owner = target;
         process.delivery.confirmed = Some(Arc::clone(&next));
         process.delivery.pending = None;
+        process.delivery.refresh = None;
         drop(process);
         drop(proof.attempt);
         Some((next, proof.facts))

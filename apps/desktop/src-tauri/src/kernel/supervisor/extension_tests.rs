@@ -187,6 +187,8 @@ async fn official_checked_child_retains_lease_until_exit() -> TestResult {
         .await
         .ok_or("live group read")?;
     assert!(second.confirms_initial_groups(&groups));
+    let refresh = child.refresh_handle(owner.run);
+    check_idle(&refresh, mixed).await?;
     assert!(file.is_file());
     assert_eq!(
         zephyr_kernel_install::uninstall(root.path(), kind)
@@ -202,6 +204,8 @@ async fn official_checked_child_retains_lease_until_exit() -> TestResult {
     check_dns(listen, &servers, 0).await?;
     reload(&child, owner, change(1), &second, &file).await?;
     assert!(!peer.current());
+    assert!(refresh.pending().is_none());
+    assert!(refresh.tick().await.is_none());
     check_dns(listen, &servers, 1).await?;
     reload(&child, change(1), change(2), &third, &file).await?;
     check_dns(listen, &servers, 2).await?;
@@ -422,5 +426,70 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
         upstream.try_recv(&mut [0; 512]).unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    Ok(())
+}
+
+// Keep an idle TCP tunnel open. A flat traffic graph alone must not trigger
+// a restart. Verify the tunnel survived before releasing it for quiet sampling.
+async fn check_idle(refresh: &super::idle::RefreshHandle, mixed: u16) -> TestResult {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use zephyr_kernel::reload::{
+        idle::{Decision, Refresh},
+        ReloadCause,
+    };
+    let request = Refresh {
+        operation: 1,
+        cause: ReloadCause::SubscriptionUpdate,
+    };
+    let next = Refresh {
+        operation: 2,
+        cause: ReloadCause::RuleSetRefresh,
+    };
+    assert!(refresh.tick().await.is_none());
+    let receiver = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = receiver.local_addr()?;
+    let mut client = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, mixed)).await?;
+    client
+        .write_all(format!("CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\nhello").as_bytes())
+        .await?;
+    let (mut server, _) = timeout(Duration::from_secs(5), receiver.accept()).await??;
+    let mut packet = [0; 5];
+    timeout(Duration::from_secs(5), server.read_exact(&mut packet)).await??;
+    assert_eq!(&packet, b"hello");
+    assert_eq!(refresh.submit(request), Some(Decision::Waiting));
+    for _ in 0..6 {
+        assert_eq!(refresh.tick().await, Some(Decision::Waiting));
+        tokio::time::sleep(Duration::from_millis(850)).await;
+    }
+    client.write_all(b"again").await?;
+    timeout(Duration::from_secs(5), server.read_exact(&mut packet)).await??;
+    assert_eq!(&packet, b"again");
+    drop((server, client));
+    assert_eq!(refresh.submit(next), Some(Decision::Waiting));
+    assert_eq!(refresh.defer(request.operation), Some(Decision::Stale));
+    let start = Instant::now();
+    timeout(Duration::from_secs(20), async {
+        loop {
+            match refresh.tick().await {
+                Some(Decision::Apply(actual)) => {
+                    assert_eq!(actual, next);
+                    break;
+                }
+                other => assert_eq!(other, Some(Decision::Waiting)),
+            }
+            tokio::time::sleep(Duration::from_millis(850)).await;
+        }
+    })
+    .await?;
+    assert!(start.elapsed() >= Duration::from_secs(3));
+    assert_eq!(
+        refresh.submit(Refresh {
+            operation: 3,
+            ..request
+        }),
+        Some(Decision::Waiting)
+    );
+    assert_eq!(refresh.defer(3), Some(Decision::Deferred));
+    assert!(refresh.tick().await.is_none());
     Ok(())
 }

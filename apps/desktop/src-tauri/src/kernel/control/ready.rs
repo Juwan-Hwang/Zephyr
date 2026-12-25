@@ -75,19 +75,31 @@ pub(crate) async fn selectors(
     secret: &str,
     active: impl Fn() -> bool + Send + Sync,
 ) -> Option<Bytes> {
-    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    read_primary(
+        peer,
+        port,
+        secret,
+        &ClashRequest::proxies(),
+        crate::core_manager::core::MAX_RESPONSE_SIZE,
+        Instant::now() + std::time::Duration::from_secs(2),
+        active,
+    )
+    .await
+}
+
+pub(crate) async fn read_primary(
+    peer: &crate::kernel::supervisor::PrimaryPeer,
+    port: u16,
+    secret: &str,
+    request: &ClashRequest,
+    limit: usize,
+    deadline: Instant,
+    active: impl Fn() -> bool + Send + Sync,
+) -> Option<Bytes> {
     timeout_at(deadline, async {
         let stream = peer.connect(port, deadline).await?;
         let current = || active() && peer.current();
-        let body = get(
-            stream,
-            secret,
-            &ClashRequest::proxies(),
-            StatusCode::OK,
-            crate::core_manager::core::MAX_RESPONSE_SIZE,
-            current,
-        )
-        .await?;
+        let body = get(stream, secret, request, StatusCode::OK, limit, current).await?;
         current().then_some(body)
     })
     .await
