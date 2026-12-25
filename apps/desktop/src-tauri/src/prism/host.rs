@@ -728,8 +728,10 @@ impl PrismHost for ZephyrPrismHost {
 
     fn read_running_config(&self) -> Result<String, String> {
         let paths = ensure_app_storage(&self.app)?;
-        std::fs::read_to_string(paths.core_dir.join("run_config.yaml"))
-            .map_err(|e| format!("Failed to read running config: {e}"))
+        let input = std::fs::read_to_string(paths.core_dir.join("run_config.yaml"))
+            .map_err(|e| format!("Failed to read running config: {e}"))?;
+        super::pipeline::record_script_input(&self.app, &input);
+        Ok(input)
     }
 
     fn apply_config(&self, config: &str) -> Result<ApplyStatus, String> {
@@ -845,7 +847,7 @@ impl PrismHost for ZephyrPrismHost {
                 // config on disk, exactly as the pipeline path does.
                 // Best-effort — if the file cannot be read or parsed,
                 // the path simply stays stripped, as today.
-                if let Ok(before_text) = self.read_running_config() {
+                if let Ok(before_text) = std::fs::read_to_string(&run_config_path) {
                     if let Ok(before) = serde_yaml::from_str::<serde_yaml::Value>(&before_text) {
                         restore_unchanged_provider_paths_yaml(&mut value, &modified, &before);
                     }
@@ -1052,7 +1054,10 @@ impl PrismHost for ZephyrPrismHost {
             let code = executor.reload_blocking(connected_stream);
             if code.is_some_and(crate::network_coordinator::is_http_success) {
                 let mut candidate = crate::speed_test::route_from_config(config_to_write);
-                super::pipeline::attach_rebuild_source(&mut candidate);
+                super::pipeline::attach_rebuild_source(
+                    &mut candidate,
+                    super::pipeline::profile_input(&self.app).as_ref(),
+                );
                 candidate.revision = Some(revision);
                 candidate.report = report;
                 candidate.set_projection(projection);

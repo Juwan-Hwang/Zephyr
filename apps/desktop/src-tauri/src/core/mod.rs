@@ -221,6 +221,16 @@ impl CoreData {
             None => None,
         }
     }
+    /// Take only a reference under the state lock. Compare the full input
+    /// outside it and check the same accepted generation before publication.
+    pub(crate) fn profile_input(&self) -> Option<std::sync::Arc<AcceptedText>> {
+        let applied = self.applied()?;
+        let profile = applied.text.profile.as_ref()?;
+        (!self.runtime_reload_unconfirmed()
+            && self.run_ref() == Some(applied.run)
+            && self.last_config_path() == Some(profile.name.as_str()))
+        .then(|| std::sync::Arc::clone(&applied.text))
+    }
     #[must_use]
     pub fn confirmed_runtime_config(&self) -> Option<&str> {
         self.applied.as_ref().map(|config| config.text.base())

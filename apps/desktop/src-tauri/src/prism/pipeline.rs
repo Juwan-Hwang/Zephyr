@@ -1,7 +1,7 @@
 //! Shared pipeline for executing scripts with config write-back and hot-reload.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use zephyr_kernel::control::RuntimeFacts;
@@ -14,7 +14,7 @@ use tauri::Manager as _;
 
 use crate::core_manager::core::secure_io::write_file_secure_atomic;
 use crate::core_manager::ensure_app_storage;
-use crate::kernel::state::ProfileSource;
+use crate::kernel::state::{AcceptedText, ProfileSource};
 use crate::prism::PrismState;
 use crate::CoreState;
 
@@ -282,7 +282,7 @@ fn send_hot_reload(
         zephyr_kernel::Canonical::Text(config.as_deref().unwrap_or_default()),
     )
     .map_err(ReloadError::not_applied)?;
-    attach_rebuild_source(&mut listener);
+    attach_rebuild_source(&mut listener, profile_input(app).as_ref());
     listener.revision = Some(revision);
     listener.report = report;
     let executor = crate::kernel::reload::ReloadExecutor::prepare(
@@ -678,7 +678,8 @@ pub(super) fn reload_prepared_locked(app: &AppHandle) -> Result<bool, ReloadErro
 #[derive(Default)]
 struct TrackedCandidate {
     content: Option<String>,
-    source: Option<std::sync::Arc<ProfileSource>>,
+    source: Option<Arc<ProfileSource>>,
+    inherited: Option<Arc<AcceptedText>>,
 }
 
 type RuntimeCandidate = std::rc::Rc<std::cell::RefCell<TrackedCandidate>>;
@@ -753,7 +754,7 @@ fn update_candidate(update: impl FnOnce(&mut TrackedCandidate)) {
     });
 }
 
-/// Only a clean rebuild establishes provenance. Its synchronous nested
+/// A clean rebuild establishes fresh provenance. Its synchronous nested
 /// writers share the same epoch until the final reload or rollback.
 pub(super) fn write_clean_runtime_candidate(
     path: &std::path::Path,
@@ -761,14 +762,41 @@ pub(super) fn write_clean_runtime_candidate(
     source: Option<ProfileSource>,
 ) -> Result<(), String> {
     write_runtime_candidate(path, content)?;
-    update_candidate(|candidate| candidate.source = source.map(std::sync::Arc::new));
+    update_candidate(|candidate| {
+        candidate.source = source.map(Arc::new);
+        candidate.inherited = None;
+    });
     Ok(())
 }
 
-pub(super) fn attach_rebuild_source(route: &mut crate::speed_test::DiagnosticRoute) {
+/// Only the bytes actually supplied to the script can establish the link.
+/// A later disk read used solely to sanitize output is not such evidence.
+fn track_script_input(input: &str, current: Option<Arc<AcceptedText>>) {
+    update_candidate(|candidate| {
+        if candidate.content.as_deref() == Some(input) {
+            return;
+        }
+        candidate.content = None;
+        candidate.inherited = current.filter(|text| text.base() == input);
+        candidate.source = candidate
+            .inherited
+            .as_ref()
+            .and_then(|text| text.profile.clone());
+    });
+}
+
+pub(super) fn attach_rebuild_source(
+    route: &mut crate::speed_test::DiagnosticRoute,
+    current: Option<&Arc<AcceptedText>>,
+) {
     if let Some(text) = &mut route.confirmed_config {
         update_candidate(|candidate| {
-            if candidate.content.as_deref() == Some(text.base()) {
+            if candidate.content.as_deref() == Some(text.base())
+                && candidate
+                    .inherited
+                    .as_ref()
+                    .is_none_or(|input| current.is_some_and(|now| Arc::ptr_eq(input, now)))
+            {
                 text.profile.clone_from(&candidate.source);
             }
         });
@@ -898,6 +926,7 @@ impl PreparedConfigRollback {
             update_candidate(|candidate| {
                 candidate.content = self.previous.take();
                 candidate.source = None;
+                candidate.inherited = None;
             });
         }
         drop(cleanup);
@@ -929,6 +958,18 @@ impl Drop for PreparedConfigRollback {
     }
 }
 
+pub(super) fn profile_input(app: &AppHandle) -> Option<Arc<AcceptedText>> {
+    let state = app.try_state::<CoreState>()?;
+    let core = state.0.lock().ok()?;
+    core.profile_input()
+}
+
+pub(super) fn record_script_input(app: &AppHandle, input: &str) {
+    if RUNTIME_WRITE_EPOCH.with(std::cell::Cell::get).is_some() {
+        track_script_input(input, profile_input(app));
+    }
+}
+
 /// Read the current running config from `run_config.yaml` and parse as JSON.
 fn read_running_config(state: &PrismState) -> Result<serde_json::Value, String> {
     let config_str = state.with_ext(|_ext| {
@@ -936,6 +977,7 @@ fn read_running_config(state: &PrismState) -> Result<serde_json::Value, String> 
         std::fs::read_to_string(paths.core_dir.join("run_config.yaml"))
             .map_err(|e| format!("Failed to read running config: {e}"))
     })?;
+    record_script_input(&state.app, &config_str);
     serde_yaml::from_str(&config_str)
         .map_err(|e| format!("Failed to parse running config as YAML: {e}"))
 }
@@ -1549,7 +1591,7 @@ mod tests {
         };
         let selected = |value: &str| {
             let mut route = crate::speed_test::route_from_config(value);
-            attach_rebuild_source(&mut route);
+            attach_rebuild_source(&mut route, None);
             route.confirmed_config.unwrap().profile
         };
         let first = "mode: rule";
@@ -1576,6 +1618,35 @@ mod tests {
         let _next = RuntimeWriteEpoch::enter();
         write_runtime_candidate(&path, second).unwrap();
         assert!(selected(second).is_none());
+    }
+
+    #[test]
+    fn script_inherits_only_exact_input_from_the_same_confirmed_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run_config.yaml");
+        let base = "mode: rule\r\n";
+        let mut accepted = AcceptedText::new(base);
+        accepted.profile = Some(Arc::new(ProfileSource {
+            name: "a.yaml".to_owned(),
+            original: "# original".to_owned(),
+        }));
+        let before = Arc::new(accepted.with_dns("overlay".to_owned(), None));
+        let newer = Arc::new(accepted);
+        for (input, current, expected) in [
+            (base, Some(&before), true),
+            ("mode: rule\n", Some(&before), false),
+            ("overlay", Some(&before), false),
+            (base, Some(&newer), false),
+            (base, None, false),
+        ] {
+            let _epoch = RuntimeWriteEpoch::enter();
+            track_script_input(input, Some(Arc::clone(&before)));
+            let output = "mode: global";
+            write_runtime_candidate(&path, output).unwrap();
+            let mut route = crate::speed_test::route_from_config(output);
+            attach_rebuild_source(&mut route, current);
+            assert_eq!(route.confirmed_config.unwrap().profile.is_some(), expected);
+        }
     }
 
     #[test]
