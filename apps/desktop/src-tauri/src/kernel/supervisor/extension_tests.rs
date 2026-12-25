@@ -380,8 +380,14 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     assert_eq!(&a[..2], &[198, 18]);
     verify_old_address(mixed, &receiver, a, false).await?;
     verify_old_address(mixed, &receiver, b, true).await?;
-    for generation in [8, 9] {
-        let overlap = make("primary", true, generation)?;
+    let other = make("other", true, 3)?;
+    let transient = make("primary", false, 5)?;
+    for overlap in [
+        Arc::clone(&other),
+        Arc::clone(&transient),
+        make("primary", true, 8)?,
+        make("primary", true, 9)?,
+    ] {
         let blocked = check(&overlap).err().ok_or("overlapping cache accepted")?;
         assert!(zephyr_kernel_install::CheckedConfig::cache_unavailable(
             &blocked
@@ -403,9 +409,13 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     assert!(exits.try_recv()?.report.requested);
     assert!(!original.exists());
     assert!(home.join(database).metadata()?.len() > 0);
-    let other = make("other", true, 3)?;
+    for overlap in [other, transient] {
+        let blocked = check(&overlap).err().ok_or("stale client address reused")?;
+        assert!(zephyr_kernel_install::CheckedConfig::cache_unavailable(
+            &blocked
+        ));
+    }
     let rollback = make("primary", true, 4)?;
-    let transient = make("primary", false, 5)?;
     let different_pool = make("primary", true, 6)?;
     let original_pool = make("primary", true, 7)?;
     let mut y_first = a;
@@ -414,9 +424,7 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     y_second[1] = 19;
     for (id, receipt, config, expected) in [
         (2, restart, second, [b, a]),
-        (3, check(&other)?, other, [a, b]),
         (4, check(&rollback)?, rollback, [b, a]),
-        (5, check(&transient)?, transient, [a, b]),
         (
             6,
             check(&different_pool)?,
@@ -439,7 +447,7 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
             expected,
             "generation {id}"
         );
-        if matches!(id, 2 | 7) {
+        if matches!(id, 2 | 4 | 7) {
             verify_old_address(mixed, &receiver, a, false).await?;
             verify_old_address(mixed, &receiver, b, true).await?;
         }

@@ -182,6 +182,8 @@ pub struct CheckedConfig {
     policy: CheckPolicy,
     native_probes: Vec<zephyr_kernel::control::ProxyEndpoint>,
     #[cfg(feature = "singbox")]
+    pool: Option<[u8; 5]>,
+    #[cfg(feature = "singbox")]
     database: Option<String>,
     #[cfg(feature = "singbox")]
     binding: Option<cache::Binding>,
@@ -267,6 +269,7 @@ impl CheckedConfig {
     #[must_use]
     pub fn checked_managed(&self, config: &zephyr_kernel::managed::AuditedConfig) -> bool {
         matches!(self.policy, CheckPolicy::Managed)
+            && self.pool == config.fake_ip_pool()
             && self.database.as_deref() == config.fake_ip_database()
             && config.build() == self.probed.evidence.features()
             && self.candidate.config.digest == <[u8; 32]>::from(Sha256::digest(config.bytes()))
@@ -380,7 +383,7 @@ impl CheckedConfig {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(feature = "singbox")]
-        let lease = if let Some(name) = self.database.as_deref() {
+        let lease = if let Some(pool) = self.pool {
             let root = self
                 .candidate
                 .directory
@@ -388,9 +391,15 @@ impl CheckedConfig {
                 .path()
                 .parent()
                 .ok_or_else(invalid)?;
-            let (binding, lease) = cache::Binding::attach(root, self.working_directory(), name)?;
-            self.binding = Some(binding);
-            lease
+            if let Some(name) = self.database.as_deref() {
+                let (binding, lease) =
+                    cache::Binding::attach(root, self.working_directory(), name)?;
+                self.binding = Some(binding);
+                lease
+            } else {
+                require_cache(cache::transient(root, pool))?;
+                RuntimeLease(None)
+            }
         } else {
             RuntimeLease(None)
         };
@@ -403,7 +412,7 @@ impl CheckedConfig {
     /// have created a database after this candidate passed its self-check.
     pub fn verify_cache_policy(&self) -> io::Result<()> {
         #[cfg(feature = "singbox")]
-        if let Some(name) = self.database.as_deref() {
+        if let Some(pool) = self.pool {
             let root = self
                 .candidate
                 .directory
@@ -411,7 +420,7 @@ impl CheckedConfig {
                 .path()
                 .parent()
                 .ok_or_else(invalid)?;
-            require_cache(cache::compatible(root, name))?;
+            require_cache(cache::compatible(root, pool, self.database.as_deref()))?;
         }
         Ok(())
     }
@@ -530,6 +539,7 @@ impl ProbedBuild {
                 .collect();
             Candidate::write(root, config.build().identity.kind, config.bytes(), &files)
         })?;
+        checked.pool = config.fake_ip_pool();
         checked.database = config.fake_ip_database().map(str::to_owned);
         checked.verify_cache_policy()?;
         #[cfg(windows)]
@@ -576,6 +586,8 @@ impl ProbedBuild {
             candidate,
             policy,
             native_probes: Vec::new(),
+            #[cfg(feature = "singbox")]
+            pool: None,
             #[cfg(feature = "singbox")]
             database: None,
             #[cfg(feature = "singbox")]

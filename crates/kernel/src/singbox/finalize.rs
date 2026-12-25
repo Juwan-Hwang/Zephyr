@@ -147,7 +147,10 @@ impl AuditedConfig {
         self.audit.fake_ip_database.as_deref()
     }
 
-    pub(crate) fn fake_ip_pool(&self) -> Option<[u8; 5]> {
+    /// Effective IPv4 allocator start (network byte order) and prefix length,
+    /// including an allocator with persistence explicitly disabled.
+    #[must_use]
+    pub fn fake_ip_pool(&self) -> Option<[u8; 5]> {
         self.audit.pool
     }
 

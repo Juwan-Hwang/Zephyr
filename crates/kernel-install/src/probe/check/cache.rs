@@ -47,30 +47,34 @@ impl Pool {
         }
         let mut bytes = [0; 5];
         hex::decode_to_slice(pool, &mut bytes).map_err(|_hex| invalid())?;
-        let [a, b, c, d, bits] = bytes;
+        Ok((hash, Self::from_bytes(bytes)?))
+    }
+
+    fn from_bytes([a, b, c, d, bits]: [u8; 5]) -> io::Result<Self> {
         if bits > 32 {
             return Err(invalid());
         }
-        Ok((
-            hash,
-            Self {
-                start: u32::from_be_bytes([a, b, c, d]),
-                bits,
-            },
-        ))
+        Ok(Self {
+            start: u32::from_be_bytes([a, b, c, d]),
+            bits,
+        })
     }
 
-    fn check(self, dir: &Path, hash: &str) -> io::Result<()> {
-        let prefix = format!("fakeip-{hash}-");
+    fn check(self, dir: &Path, reuse: Option<&str>) -> io::Result<()> {
         for item in std::fs::read_dir(dir)? {
             let leaf = item?.file_name();
             let name = leaf.to_str().ok_or_else(invalid)?;
-            if !name.starts_with(&prefix) || !name.ends_with(".db") {
+            let prior = if name.starts_with("fakeip-") && name.ends_with(".db") {
+                Self::parse(name)?.1
+            } else if let Some(pool) = name.strip_prefix("transient-") {
+                let mut bytes = [0; 5];
+                hex::decode_to_slice(pool, &mut bytes).map_err(|_hex| invalid())?;
+                Self::from_bytes(bytes)?
+            } else {
                 continue;
-            }
-            let (_, prior) = Self::parse(name)?;
+            };
             let common = (prior.start ^ self.start).leading_zeros();
-            if prior != self && common >= u32::from(prior.bits.min(self.bits)) {
+            if Some(name) != reuse && common >= u32::from(prior.bits.min(self.bits)) {
                 return Err(invalid());
             }
         }
@@ -78,16 +82,45 @@ impl Pool {
     }
 }
 
-/// Read names only. Preflight cannot create a cache directory or take over a
-/// live database. Repeat under the profile writer lease before attaching it.
-pub(super) fn compatible(home: &Path, name: &str) -> io::Result<()> {
-    let (hash, pool) = Pool::parse(name)?;
+/// Only the very same private database can retain the original assignments.
+/// Clients keep addresses across switches, independently of profile names.
+pub(super) fn compatible(home: &Path, bytes: [u8; 5], name: Option<&str>) -> io::Result<()> {
+    let pool = Pool::from_bytes(bytes)?;
+    if let Some(database) = name {
+        if Pool::parse(database)?.1 != pool {
+            return Err(invalid());
+        }
+    }
     let dir = home.join(".fake-ip");
     match dir.symlink_metadata() {
-        Ok(meta) if meta.is_dir() && !meta.is_symlink() => pool.check(&dir, hash),
+        Ok(meta) if meta.is_dir() && !meta.is_symlink() => pool.check(&dir, name),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         _ => Err(invalid()),
     }
+}
+
+// Serialize the scan and publication across profiles, not the process lifetime.
+fn allocating(dir: &Path) -> io::Result<RuntimeLease> {
+    let file = create_or_open(&dir.join("allocation.lock"))?;
+    file.try_lock()?;
+    Ok(RuntimeLease(Some(file)))
+}
+
+// A transient allocator cannot be recovered. Preserve only its range, never
+// domain data, and refuse any overlapping allocator on a later launch.
+pub(super) fn transient(home: &Path, bytes: [u8; 5]) -> io::Result<()> {
+    #[cfg(unix)]
+    let dir = &private_directory(home, ".fake-ip")?;
+    #[cfg(windows)]
+    let protected = crate::windows::PrivateDirectory::persistent(home, ".fake-ip")?;
+    #[cfg(windows)]
+    let dir = protected.path();
+    let _guard = allocating(dir)?;
+    Pool::from_bytes(bytes)?.check(dir, None)?;
+    crate::write_new_private_file(&dir.join(format!("transient-{}", hex::encode(bytes))), &[])?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 // Hold the inode across readiness and HUP. The exclusive writer lease is
@@ -114,7 +147,8 @@ impl Binding {
         // A concurrent fork can retain a copy of this file description
         // until exec. Unlock explicitly even on a rejected pool or mount.
         let lease = RuntimeLease(Some(lock));
-        range.check(dir, hash)?;
+        let _guard = allocating(dir)?;
+        range.check(dir, Some(name))?;
         let path = dir.join(name);
         let link = work.join(name);
         #[cfg(unix)]
@@ -155,6 +189,30 @@ impl Binding {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+    fn compatible(home: &Path, name: &str) -> io::Result<()> {
+        let (_, pool) = Pool::parse(name)?;
+        let [a, b, c, d] = pool.start.to_be_bytes();
+        super::compatible(home, [a, b, c, d, pool.bits], Some(name))
+    }
+
+    #[test]
+    fn transient_allocations_cannot_be_reassigned_even_after_exit() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let bytes = [198, 18, 0, 1, 16];
+        let name = format!("fakeip-{}-c612000110.db", "a".repeat(64));
+        super::compatible(home, bytes, None)?;
+        compatible(home, &name)?;
+        assert!(!home.join(".fake-ip").exists());
+        transient(home, bytes)?;
+        assert!(super::compatible(home, bytes, None).is_err());
+        assert!(transient(home, bytes).is_err());
+        assert!(compatible(home, &name).is_err());
+        assert!(Binding::attach(home, home, &name).is_err());
+        assert!(!home.join(".fake-ip").join(name).exists());
+        transient(home, [198, 19, 0, 1, 16])
+    }
 
     #[test]
     fn overlapping_allocators_are_blocked_before_and_after_retirement() -> io::Result<()> {
@@ -222,7 +280,11 @@ mod tests {
             Some(io::ErrorKind::WouldBlock)
         );
         let other = format!("fakeip-{}-c612000110.db", "b".repeat(64));
-        let (unrelated, _lock) = Binding::attach(home, next.path(), &other)?;
+        assert!(compatible(home, &other).is_err());
+        assert!(Binding::attach(home, next.path(), &other).is_err());
+        assert!(transient(home, [198, 18, 0, 1, 16]).is_err());
+        let disjoint = other.replace("c612", "c613");
+        let (unrelated, _lock) = Binding::attach(home, next.path(), let (unrelated, _lock) = Binding::attach(home, next.path(), &other)disjoint)?;
         assert_eq!(unrelated.database.metadata()?.len(), 0);
         drop(lease);
         let (reopened, _lease) = attach(next.path())?;
