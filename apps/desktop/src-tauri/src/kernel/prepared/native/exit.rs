@@ -12,6 +12,7 @@ use std::{path::Path, time::Duration};
 use tauri::Manager as _;
 use zephyr_kernel::recovery::Snapshot;
 
+#[derive(Clone)]
 struct NativeExit {
     report: ExitReport,
     stop_epoch: u64,
@@ -38,6 +39,12 @@ impl NativeExit {
     }
 
     async fn recover(self, app: &AppHandle) -> Result<&'static str, Failure> {
+        // Retain the original exit and stop epoch across the entire loop.
+        // Each attempt must re-prove ownership before obtaining a fresh ticket.
+        RetryRequest::reschedule(|| self.clone().attempt(app)).await
+    }
+
+    async fn attempt(self, app: &AppHandle) -> Result<&'static str, Failure> {
         let root = install::root(app).map_err(|_root| Failure::Frozen)?;
         let schedule_app = app.clone();
         let (pending, retry, path) = tokio::task::spawn_blocking(move || {
@@ -81,7 +88,13 @@ impl NativeExit {
                 NativeOwner::capture(&slot.0, previous.run.instance, &stopping, &allowed)
                     .map_err(|_owner| Failure::Stale)?;
             let mut store = Store::existing(&home)
-                .map_err(|_busy| Failure::Frozen)?
+                .map_err(|issue| {
+                    if issue.kind() == std::io::ErrorKind::WouldBlock {
+                        Failure::Stale
+                    } else {
+                        Failure::Frozen
+                    }
+                })?
                 .ok_or(Failure::Stale)?;
             let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
             let admission = lifecycle
@@ -109,10 +122,10 @@ fn writer(home: &Path) -> Result<Store, Failure> {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(_) => break,
+            Err(_) => return Err(Failure::Frozen),
         }
     }
-    Err(Failure::Frozen)
+    Err(Failure::Stale)
 }
 
 pub(crate) fn dispatch(app: &AppHandle, report: &ExitReport) {

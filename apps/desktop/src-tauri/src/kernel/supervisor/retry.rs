@@ -41,6 +41,22 @@ pub struct RetryRequest {
 }
 
 impl RetryRequest {
+    /// Never reuse the invalidated ticket. An exit can get two new chances
+    /// if a reservation was cancelled or the network changed before admission.
+    /// Neither a failed launch nor a user stop can enter this loop again.
+    pub(crate) async fn reschedule<T, F>(mut attempt: impl FnMut() -> F) -> Result<T, Failure>
+    where
+        F: std::future::Future<Output = Result<T, Failure>>,
+    {
+        for _ in 0..2 {
+            match attempt().await {
+                Err(Failure::Stale) => {}
+                outcome => return outcome,
+            }
+        }
+        attempt().await
+    }
+
     /// A clean application exit persists a stop. An interrupted session must
     /// prove retirement and use the same durable limits as a live retry.
     /// Never treat a second call in this session as an application restart.
@@ -95,6 +111,9 @@ impl RetryRequest {
         owner: ProcessOwner,
     ) -> Result<Self, Failure> {
         store.require_retired().map_err(|_io| Failure::Frozen)?;
+        if store.stop_requested().map_err(|_io| Failure::Frozen)? {
+            return Err(Failure::Stopped);
+        }
         let ticket = store
             .retry(KernelKind::SingBox, RetryRole::Primary, previous.run)
             .map_err(|_error| Failure::Frozen)?
@@ -458,6 +477,98 @@ mod tests {
             RetryRequest::startup(&writer, stopped),
             Err(Failure::Stale)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_reservation_reissues_only_the_original_exit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::cell::Cell;
+        let owner = ProcessOwner::primary(1);
+        let exit = ExitReport {
+            kind: KernelKind::SingBox,
+            owner,
+            code: None,
+            class: ExitClass::Unknown,
+            requested: false,
+            process: None,
+        };
+        let target = Snapshot {
+            id: [1; 16],
+            run: owner.run.durable()?,
+        };
+        let a = Change {
+            operation: owner.operation,
+            target,
+        };
+        let b = Change {
+            operation: 3,
+            target: Snapshot {
+                id: [2; 16],
+                run: ProcessOwner::primary(3).run.durable()?,
+            },
+        };
+        for action in ["cancel", "apply", "stop", "churn"] {
+            let home = tempfile::tempdir()?;
+            let mut store = Store::acquire(home.path())?;
+            let seal = |id| SealedSnapshot::seal(&[1; 32], id, vec![1]);
+            let reserved = store.reserve(&store.read()?, a, None, &[seal(target.id)?])?;
+            let applying = store.update(&reserved, |j| j.apply(a, None))?;
+            let observing = store.update(&applying, |j| j.verified(a))?;
+            let now = Instant::now();
+            let mut samples = Observation::new(a, now);
+            samples.sample(a, now + Duration::from_secs(10), true)?;
+            store.update(&observing, |j| j.promote(&samples))?;
+            drop(store);
+            let rounds = Cell::new(0);
+            let result = RetryRequest::reschedule(|| async {
+                rounds.set(rounds.get() + 1);
+                let mut writer = Store::acquire(home.path()).unwrap();
+                let retry = RetryRequest::schedule(&writer, &exit)?;
+                if rounds.get() == 1 || action == "churn" {
+                    let pending = writer
+                        .reserve(
+                            &writer.read().unwrap(),
+                            b,
+                            Some(target),
+                            &[seal(b.target.id).unwrap()],
+                        )
+                        .unwrap();
+                    if action == "apply" {
+                        writer
+                            .update(&pending, |j| j.apply(b, Some(target)))
+                            .unwrap();
+                    } else {
+                        writer.update(&pending, |j| j.cancel(b)).unwrap();
+                        writer.collect_snapshots().unwrap();
+                        if action == "stop" {
+                            Store::request_stop(home.path()).unwrap();
+                        }
+                    }
+                }
+                retry
+                    .prepare_with(writer, &|| true, |_, id| {
+                        assert_eq!(id, target.id);
+                        Ok(Material {
+                            binding: (),
+                            checked: (),
+                            sockets: BTreeSet::new(),
+                        })
+                    })
+                    .map(|plan| plan.previous())
+            })
+            .await;
+            if action == "cancel" {
+                assert_eq!(result, Ok(target));
+                assert_eq!(rounds.get(), 2);
+            } else if action == "stop" {
+                assert_eq!(result, Err(Failure::Stopped));
+                assert_eq!(rounds.get(), 2);
+            } else {
+                assert_eq!(result, Err(Failure::Stale));
+                assert_eq!(rounds.get(), 3);
+            }
+        }
         Ok(())
     }
 }
