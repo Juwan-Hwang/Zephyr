@@ -6,11 +6,13 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
-use zephyr_kernel::{dist::InstallPlan, extension::pinned_plan, KernelKind};
+use zephyr_kernel::{
+    dist::InstallPlan, extension::pinned_plan, manifest::Sha256Hex, KernelKind, KernelVersion,
+};
 
-fn lock_file(home: &Path, plan: &InstallPlan) -> io::Result<File> {
+fn lock_file(home: &Path, digest: &Sha256Hex) -> io::Result<File> {
     let locks = child_dir(home, ".leases")?;
-    let path = locks.join(plan.expected_sha256.as_str());
+    let path = locks.join(digest.as_str());
     let mut options = File::options();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -40,7 +42,7 @@ impl Drop for Lease {
 }
 
 pub(super) fn acquire(home: &Path, plan: &InstallPlan) -> io::Result<Lease> {
-    let file = lock_file(home, plan)?;
+    let file = lock_file(home, &plan.expected_sha256)?;
     file.try_lock_shared()?;
     Ok(Lease(file))
 }
@@ -74,7 +76,7 @@ impl RetiredBuild {
     }
 }
 
-fn sync_dir(path: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     #[cfg(not(unix))]
@@ -99,19 +101,127 @@ pub fn uninstall(root: &Path, kind: KernelKind) -> io::Result<RetiredBuild> {
 }
 
 pub(super) fn remove(root: &Path, plan: &InstallPlan) -> io::Result<RetiredBuild> {
-    let home = root.join(plan.kind.id());
+    retire(root, plan.kind, &slot(plan), &plan.expected_sha256, false)
+}
+
+/// The publishing rename records the tag and archive together. Its parent
+/// records the state, so there is no post-rename receipt write to interrupt.
+pub(super) fn slot(plan: &InstallPlan) -> String {
+    format!(
+        "v{}_{}",
+        plan.version.version,
+        plan.expected_sha256.as_str()
+    )
+}
+
+/// A local directory is evidence of a recoverable installation or interrupted
+/// retirement only. It cannot issue a `BuildReceipt` or authorize any execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateSlot {
+    kind: KernelKind,
+    tag: String,
+    digest: Sha256Hex,
+    retired: bool,
+}
+
+impl UpdateSlot {
+    fn parse(pin: &InstallPlan, name: &str, retired: bool) -> Option<Self> {
+        let (tag, sha) = name.split_once('_')?;
+        if tag.len() > 64 || sha.len() != 64 {
+            return None;
+        }
+        let version = KernelVersion::parse_token(tag).ok()?;
+        let digest = Sha256Hex::try_from(sha.to_owned()).ok()?;
+        if !version.version.pre.is_empty()
+            || !version.version.build.is_empty()
+            || tag != format!("v{}", version.version)
+            || sha != digest.as_str()
+            || digest == pin.expected_sha256
+        {
+            return None;
+        }
+        Some(Self {
+            kind: pin.kind,
+            tag: tag.to_owned(),
+            digest,
+            retired,
+        })
+    }
+
+    #[must_use]
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    #[must_use]
+    pub fn archive_sha256(&self) -> &str {
+        self.digest.as_str()
+    }
+
+    #[must_use]
+    pub const fn retired(&self) -> bool {
+        self.retired
+    }
+
+    pub fn uninstall(&self, root: &Path) -> io::Result<RetiredBuild> {
+        let name = format!("{}_{}", self.tag, self.digest.as_str());
+        retire(root, self.kind, &name, &self.digest, self.retired)
+    }
+}
+
+/// Scan only dedicated storage, including old tags after upstream advances.
+/// No network, file-content reads, process launches or display cache lookups.
+pub fn recover_updates(root: &Path, kind: KernelKind) -> io::Result<Vec<UpdateSlot>> {
+    let pin = pinned_plan(kind).map_err(io::Error::other)?;
+    let home = root.join(kind.id());
+    let mut found = Vec::new();
+    if !is_directory(&home)? {
+        return Ok(found);
+    }
+    for (directory, retired) in [("versions", false), (".retired", true)] {
+        let parent = home.join(directory);
+        if !is_directory(&parent)? {
+            continue;
+        }
+        for item in fs::read_dir(parent)? {
+            let entry = item?;
+            if entry.file_type()?.is_dir() {
+                if let Some(update) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| UpdateSlot::parse(&pin, name, retired))
+                {
+                    found.push(update);
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| {
+        (&a.tag, a.archive_sha256(), a.retired).cmp(&(&b.tag, b.archive_sha256(), b.retired))
+    });
+    Ok(found)
+}
+
+fn retire(
+    root: &Path,
+    kind: KernelKind,
+    name: &str,
+    digest: &Sha256Hex,
+    cleanup_only: bool,
+) -> io::Result<RetiredBuild> {
+    let home = root.join(kind.id());
     let versions = home.join("versions");
-    let target = versions.join(plan.expected_sha256.as_str());
+    let target = versions.join(name);
     for dir in [&home, &versions] {
         if !dir.symlink_metadata()?.is_dir() {
             return Err(invalid());
         }
     }
-    let file = lock_file(&home, plan)?;
+    let file = lock_file(&home, digest)?;
     file.try_lock()?;
     let exclusive = Lease(file);
-    let retired = child_dir(&home, ".retired")?.join(plan.expected_sha256.as_str());
-    if is_directory(&target)? {
+    let retired = child_dir(&home, ".retired")?.join(name);
+    if !cleanup_only && is_directory(&target)? {
         if is_directory(&retired)? {
             fs::remove_dir_all(&retired)?;
         }
@@ -129,6 +239,68 @@ mod tests {
     use super::*;
     use crate::{StagedBuild, VerifiedBuild};
     use std::error::Error;
+
+    #[test]
+    fn interrupted_publication_can_be_found_and_retired_offline() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let kind = KernelKind::SingBox;
+        let (mut plan, bytes) = crate::tests::fixture(b"library", false)?;
+        plan.version = KernelVersion::parse_token("v1.14.11")?;
+        let stage = || StagedBuild::extract(root.path(), plan.clone(), &bytes);
+        assert!(stage()?
+            .publish_with(|_| Err(io::Error::other("sync")))
+            .is_err());
+        let updates = recover_updates(root.path(), kind)?;
+        let [update] = updates.as_slice() else {
+            return Err("missing slot".into());
+        };
+        assert_eq!(update.tag(), "v1.14.11");
+        assert_eq!(update.archive_sha256(), plan.expected_sha256.as_str());
+        assert!(!update.retired());
+        let running = VerifiedBuild::open_plan(root.path(), plan.clone())?;
+        assert_eq!(
+            update.uninstall(root.path()).err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        drop(running);
+        let removed = update.uninstall(root.path())?;
+        assert!(removed
+            .cleanup_with(|_| Err(io::Error::other("sync")), |_| Ok(()))
+            .is_err());
+        let retry = recover_updates(root.path(), kind)?;
+        let [old] = retry.as_slice() else {
+            return Err("missing retirement".into());
+        };
+        assert!(old.retired());
+        let new_dir = stage()?.publish()?;
+        old.uninstall(root.path())?.cleanup()?;
+        assert!(new_dir.is_dir());
+        update.uninstall(root.path())?.cleanup()?;
+        assert!(recover_updates(root.path(), kind)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn update_discovery_never_authorizes_pin_or_arbitrary_names() -> Result<(), Box<dyn Error>> {
+        let pin = pinned_plan(KernelKind::SingBox)?;
+        assert!(UpdateSlot::parse(&pin, &slot(&pin), false).is_none());
+        for tag in [
+            "../v1.14.11",
+            "v1.14",
+            "1.14.11",
+            "v1.14.11+data",
+            "v1.14.11:bad",
+        ] {
+            assert!(UpdateSlot::parse(&pin, &format!("{tag}_{}", "b".repeat(64)), false).is_none());
+        }
+        assert!(UpdateSlot::parse(
+            &pin,
+            &format!("v1.14.11_{}", pin.expected_sha256.as_str()),
+            false
+        )
+        .is_none());
+        Ok(())
+    }
 
     #[test]
     fn malformed_store_and_lock_are_never_reinstallable() -> Result<(), Box<dyn Error>> {
@@ -163,7 +335,7 @@ mod tests {
         let lookup = || VerifiedBuild::lookup_plan(root.path(), plan.clone());
         assert!(matches!(lookup(), Ok(None)));
         let dir = StagedBuild::extract(root.path(), plan.clone(), &bytes)?.publish()?;
-        let lock = lock_file(&root.path().join(plan.kind.id()), &plan)?;
+        let lock = lock_file(&root.path().join(plan.kind.id()), &plan.expected_sha256)?;
         lock.try_lock()?;
         assert!(matches!(lookup(), Err(Failure::Busy)));
         lock.unlock()?;

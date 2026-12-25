@@ -3,7 +3,7 @@
 #![cfg_attr(windows, deny(unsafe_code))]
 
 mod lease;
-pub use lease::{uninstall, RetiredBuild};
+pub use lease::{recover_updates, uninstall, RetiredBuild, UpdateSlot};
 #[cfg(target_os = "linux")]
 mod linux;
 pub mod plans;
@@ -166,10 +166,14 @@ impl StagedBuild {
 
     /// Publish the complete build in an immutable, same-volume directory.
     fn publish(self) -> io::Result<PathBuf> {
+        self.publish_with(lease::sync_dir)
+    }
+
+    fn publish_with(self, sync: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
         self.verify()?;
         let versions = child_dir(&self.home, "versions")?;
         // A library-only replacement must not alias an earlier build.
-        let destination = versions.join(self.plan.expected_sha256.as_str());
+        let destination = versions.join(lease::slot(&self.plan));
         #[cfg(unix)]
         File::open(self.dir.path())?.sync_all()?;
         if !destination.try_exists()? {
@@ -178,8 +182,7 @@ impl StagedBuild {
             match fs::rename(self.dir.path(), &destination) {
                 Ok(()) => {
                     let _published = self.dir.keep();
-                    #[cfg(unix)]
-                    File::open(&versions)?.sync_all()?;
+                    sync(&versions)?;
                     return Ok(destination);
                 }
                 Err(error) if !destination.try_exists()? => return Err(error),
@@ -302,7 +305,8 @@ impl VerifiedBuild {
     fn lookup_plan(root: &Path, plan: InstallPlan) -> Result<Option<Self>, transfer::Failure> {
         use transfer::Failure;
         let mut dir = root.to_owned();
-        for component in [plan.kind.id(), "versions", plan.expected_sha256.as_str()] {
+        let slot = lease::slot(&plan);
+        for component in [plan.kind.id(), "versions", slot.as_str()] {
             dir.push(component);
             match dir.symlink_metadata() {
                 Ok(meta) if meta.is_dir() => {}
