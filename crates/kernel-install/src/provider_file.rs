@@ -1,5 +1,6 @@
 //! Read only a regular, single-link provider below a trusted kernel home.
-//! Never reopen the user-controlled relative path after verification.
+//! Each lookup walks from the trusted home and verifies every component.
+use sha2::{Digest as _, Sha256};
 use std::{
     fs::File,
     io::{self, Read as _},
@@ -97,6 +98,10 @@ pub fn read_provider_file(
         return Err(io::ErrorKind::Interrupted.into());
     }
     let mut file = open_below(home, relative)?;
+    read_snapshot(&mut file, limit, active)
+}
+
+fn read_snapshot(file: &mut File, limit: u64, active: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
     let before = file.metadata()?;
     if !before.is_file() || before.len() == 0 || before.len() > limit.min(LIMIT) {
         return Err(invalid());
@@ -170,10 +175,167 @@ pub fn read_provider_file(
     Ok(bytes)
 }
 
+/// Keep the descriptor alive across the lock wait so an inode or file index
+/// cannot be recycled for a different file. The path is always re-resolved
+/// beneath the approved home. No file names or digests are exposed to IPC.
+pub struct ProviderFile {
+    held: File,
+    relative: String,
+    digest: [u8; 32],
+    version: Version,
+}
+
+#[derive(PartialEq, Eq)]
+struct Version {
+    id: (u64, u64),
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    change: (i64, i64),
+}
+
+impl Version {
+    fn read(file: &File) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = file.metadata()?;
+        #[cfg(unix)]
+        if meta.nlink() != 1 || meta.ino() == 0 {
+            return Err(invalid());
+        }
+        Ok(Self {
+            #[cfg(unix)]
+            id: (meta.dev(), meta.ino()),
+            #[cfg(windows)]
+            id: crate::windows::verify_provider(file)?,
+            modified: meta.modified()?,
+            len: meta.len(),
+            #[cfg(unix)]
+            change: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+impl ProviderFile {
+    pub fn verify(
+        home: &Path,
+        relative: &str,
+        digest: [u8; 32],
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut held = open_below(home, relative)?;
+        let version = Version::read(&held)?;
+        let bytes = read_snapshot(&mut held, LIMIT, active)?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != digest || Version::read(&held)? != version {
+            return Err(invalid());
+        }
+        Ok(Self {
+            held,
+            relative: relative.to_owned(),
+            digest,
+            version,
+        })
+    }
+
+    /// Timestamp granularity varies across filesystems. Recheck the bounded
+    /// content too, so restoring mtime cannot hide an in-place edit.
+    pub fn revalidate(&self, home: &Path, active: &dyn Fn() -> bool) -> io::Result<()> {
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut current = open_below(home, &self.relative)?;
+        if Version::read(&current)? != self.version {
+            return Err(invalid());
+        }
+        let mut hash = Sha256::new();
+        let mut remaining = self.version.len;
+        let mut block = [0; 16384];
+        while remaining != 0 {
+            if !active() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = current.read(&mut block)?;
+            if n == 0 {
+                return Err(invalid());
+            }
+            remaining = remaining.checked_sub(n as u64).ok_or_else(invalid)?;
+            hash.update(block.get(..n).ok_or_else(invalid)?);
+        }
+        if <[u8; 32]>::from(hash.finalize()) != self.digest
+            || Version::read(&self.held)? != self.version
+            || Version::read(&open_below(home, &self.relative)?)? != self.version
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{cell::Cell, fs};
+
+    #[test]
+    fn verified_versions_recheck_cancellation_and_contents() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("input");
+        let bytes = vec![1; 32768];
+        fs::write(&path, &bytes)?;
+        let digest = Sha256::digest(&bytes).into();
+        let version = ProviderFile::verify(root.path(), "input", digest, &|| true)?;
+        version.revalidate(root.path(), &|| true)?;
+        let calls = Cell::new(0);
+        let stop = || {
+            calls.set(calls.get() + 1);
+            calls.get() < 3
+        };
+        assert_eq!(
+            version
+                .revalidate(root.path(), &stop)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
+        assert_eq!(calls.get(), 3);
+        calls.set(0);
+        assert_eq!(
+            ProviderFile::verify(root.path(), "input", digest, &stop)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
+        assert_eq!(calls.get(), 3);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admission_rejects_edits_removal_and_same_content_replacement() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("input");
+        for mutation in ["edit", "replace", "delete"] {
+            fs::write(&path, b"one")?;
+            let version =
+                ProviderFile::verify(root.path(), "input", Sha256::digest(b"one").into(), &|| {
+                    true
+                })?;
+            match mutation {
+                "edit" => fs::write(&path, b"two")?,
+                "replace" => {
+                    let next = root.path().join("next");
+                    fs::write(&next, b"one")?;
+                    fs::rename(&next, &path)?;
+                }
+                _ => fs::remove_file(&path)?,
+            }
+            assert!(version.revalidate(root.path(), &|| true).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn provider_reads_are_confined_bounded_and_cancellable() -> io::Result<()> {

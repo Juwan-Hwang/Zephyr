@@ -19,7 +19,7 @@ use std::{
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 use zephyr_core::config::FakeIpRanges;
 use zephyr_kernel::managed::{self, ProviderKey, ProviderPlan, ProviderSource, RuleKey};
-use zephyr_kernel_install::{read_provider_file, CheckedConfig, ProbedBuild};
+use zephyr_kernel_install::{read_provider_file, CheckedConfig, ProbedBuild, ProviderFile};
 
 const PROVIDER_BYTES: usize = 32 * 1024 * 1024;
 const RULE_BYTES: usize = 128 * 1024 * 1024;
@@ -297,26 +297,31 @@ impl Decision {
         &self,
         home: &std::path::Path,
         files: &BTreeSet<String>,
-    ) -> Result<(), Failure> {
+        active: &dyn Fn() -> bool,
+    ) -> Result<Vec<ProviderFile>, Failure> {
         let audit = match self {
             Self::CheckPassed(candidate) => candidate.audited(),
             Self::Retain(keep) => keep.audited(),
         };
-        let mut remaining = PROVIDER_BYTES;
+        let mut versions = Vec::new();
         for (key, (_, digest)) in audit.providers() {
             if let ProviderSource::File(path) = &key.source {
                 if !files.contains(path) {
                     return Err(Failure::Policy);
                 }
-                let content = read_provider_file(home, path, remaining as u64, &|| true)
-                    .map_err(|_e| Failure::File)?;
-                if <[u8; 32]>::from(Sha256::digest(&content)) != *digest {
-                    return Err(Failure::Invalid);
-                }
-                remaining = remaining.checked_sub(content.len()).ok_or(Failure::Limit)?;
+                let version = ProviderFile::verify(home, path, *digest, active).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        Failure::Cancelled
+                    } else if e.kind() == std::io::ErrorKind::InvalidInput {
+                        Failure::Invalid
+                    } else {
+                        Failure::File
+                    }
+                })?;
+                versions.push(version);
             }
         }
-        Ok(())
+        Ok(versions)
     }
 }
 
@@ -703,18 +708,39 @@ mod tests {
         same.rules.0.values_mut().next().ok_or("rule")?.stale = true;
         assert!(same.retention(Some(run), &observed).is_none());
         let unchanged = Decision::Retain(retained);
-        assert_eq!(unchanged.verify_files(&policy.home, &policy.files), Ok(()));
-        assert_eq!(
-            unchanged.verify_files(&policy.home, &BTreeSet::new()),
-            Err(Failure::Policy)
-        );
         let delivery = Decision::CheckPassed(Box::new(second));
-        assert_eq!(delivery.verify_files(&policy.home, &policy.files), Ok(()));
+        for decision in [&unchanged, &delivery] {
+            assert_eq!(
+                decision
+                    .verify_files(&policy.home, &BTreeSet::new(), &|| true)
+                    .err(),
+                Some(Failure::Policy)
+            );
+            assert_eq!(
+                decision
+                    .verify_files(&policy.home, &policy.files, &|| false)
+                    .err(),
+                Some(Failure::Cancelled)
+            );
+            let versions = decision
+                .verify_files(&policy.home, &policy.files, &|| true)
+                .map_err(|_e| "versions")?;
+            let version = versions.first().ok_or("file")?;
+            version.revalidate(&policy.home, &|| true)?;
+            #[cfg(unix)]
+            {
+                fs::write(&local, b"payload: [changed.invalid]\n")?;
+                assert!(version.revalidate(&policy.home, &|| true).is_err());
+                fs::write(&local, b"payload: [local.invalid]\n")?;
+            }
+        }
         fs::write(&local, b"payload: [changed.invalid]\n")?;
         for decision in [&unchanged, &delivery] {
             assert_eq!(
-                decision.verify_files(&policy.home, &policy.files),
-                Err(Failure::Invalid)
+                decision
+                    .verify_files(&policy.home, &policy.files, &|| true)
+                    .err(),
+                Some(Failure::Invalid)
             );
         }
         let edited = refresh().await.map_err(|e| format!("local change {e:?}"))?;

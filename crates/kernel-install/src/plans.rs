@@ -89,6 +89,34 @@ impl<T, D> Claim<T, D> {
         &self.candidate
     }
 
+    /// A long verification must stop on cancellation, replacement or expiry
+    /// even when the deferred cleanup task has not yet run.
+    pub fn check(&self) -> Result<(), PlanError> {
+        self.check_at(Instant::now())
+    }
+
+    fn check_at(&self, now: Instant) -> Result<(), PlanError> {
+        let operation = &self.guard.operation;
+        let plans = self
+            .guard
+            .plans
+            .0
+            .lock()
+            .map_err(|_e| PlanError::Unavailable)?;
+        let entry = plans
+            .get(&operation.target)
+            .filter(|entry| Arc::ptr_eq(&entry.owner, &operation.owner))
+            .ok_or(PlanError::Superseded)?;
+        let Stage::Claimed(deadline) = entry.stage else {
+            return Err(PlanError::Superseded);
+        };
+        drop(plans);
+        if now >= deadline {
+            return Err(PlanError::Expired);
+        }
+        Ok(())
+    }
+
     /// Call only after admission checks, immediately before the irreversible
     /// part of the handoff. Supersession and cancellation remain atomic here.
     pub fn admit(self) -> Result<T, PlanError> {
@@ -394,21 +422,23 @@ mod tests {
         assert_eq!(plans.preview(native, "late"), Err(PlanError::Superseded));
         work.publish(42)?;
         let old = plans.claim(TARGET, 3)?;
+        old.check()?;
         assert_eq!(*old.candidate(), 42);
         assert_eq!(plans.claim(TARGET, 3).err(), Some(PlanError::Busy));
         let fresh = plans.begin(TARGET, 4)?;
         plans.preview(fresh, "native")?;
+        assert_eq!(old.check(), Err(PlanError::Superseded));
         assert_eq!(old.admit(), Err(PlanError::Superseded));
         let (check, _) = plans.approve(TARGET, 4, 5)?;
         plans.publish(check, 63)?;
         let checked = plans.claim(TARGET, 5)?;
         assert!(plans.cancel(TARGET, 4)?);
+        assert_eq!(checked.check(), Err(PlanError::Superseded));
         assert_eq!(checked.admit(), Err(PlanError::Superseded));
         let end = plans.begin_work(TARGET, 6, 7)?.publish(1)?;
-        assert_eq!(
-            plans.claim(TARGET, 7)?.admit_at(end),
-            Err(PlanError::Expired)
-        );
+        let expiring = plans.claim(TARGET, 7)?;
+        assert_eq!(expiring.check_at(end), Err(PlanError::Expired));
+        assert_eq!(expiring.admit_at(end), Err(PlanError::Expired));
         plans.begin_work(TARGET, 8, 9)?.publish(2)?;
         drop(plans.claim(TARGET, 9)?);
         assert!(!plans.cancel(TARGET, 9)?);

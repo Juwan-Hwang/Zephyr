@@ -15,7 +15,7 @@ use uuid::Uuid;
 use zephyr_kernel::{KernelKind, NativeEffects, NativeIssue};
 use zephyr_kernel_install::{
     plans::{Claim, PlanError, Plans, Work, PLAN_TTL},
-    AttachmentError, CheckedConfig, NativeAttachment, NativeSource, VerifiedBuild,
+    AttachmentError, CheckedConfig, NativeAttachment, NativeSource, ProviderFile, VerifiedBuild,
 };
 
 const NATIVE: KernelKind = KernelKind::SingBox;
@@ -170,6 +170,7 @@ impl Ready {
 /// checks. Only the final lifecycle owner can consume it for delivery.
 pub struct Admission {
     claim: Claim<PreparedChange, NativeDraft>,
+    files: Vec<ProviderFile>,
     accepted_stale: bool,
 }
 
@@ -202,10 +203,12 @@ impl PreparedChange {
             .map_err(Issue::from)?;
         let change = claim.candidate();
         change.require(Base::read(app)?, current)?;
+        let mut files = Vec::new();
         let receipt = match &change.delivery {
             Delivery::Native { checked, .. } => Some(checked.as_ref()),
             Delivery::Managed { request, decision } => {
-                decision.verify_files(&request.home, &request.files)?;
+                files = decision
+                    .verify_files(&request.home, &request.files, &|| claim.check().is_ok())?;
                 match decision {
                     providers::Decision::CheckPassed(candidate) => {
                         Some(candidate.checked(accepted_stale)?)
@@ -214,11 +217,14 @@ impl PreparedChange {
                 }
             }
         };
+        claim.check().map_err(Issue::from)?;
         if let Some(checked) = receipt {
             checked.verify().map_err(|_e| Issue::Check)?;
         }
+        claim.check().map_err(Issue::from)?;
         Ok(Admission {
             claim,
+            files,
             accepted_stale,
         })
     }
@@ -235,7 +241,12 @@ impl Admission {
     ) -> Result<Delivery, managed::Error> {
         let change = self.claim.candidate();
         change.require(Base::read(app)?, current)?;
-        if let Delivery::Managed { decision, .. } = &change.delivery {
+        if let Delivery::Managed { request, decision } = &change.delivery {
+            for file in &self.files {
+                file.revalidate(&request.home, &|| self.claim.check().is_ok())
+                    .map_err(|_e| Issue::Stale)?;
+            }
+            change.base.require(Base::read(app)?)?;
             match decision {
                 providers::Decision::CheckPassed(candidate) => {
                     candidate.checked(self.accepted_stale)?;

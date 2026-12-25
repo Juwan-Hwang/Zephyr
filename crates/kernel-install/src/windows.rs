@@ -257,7 +257,7 @@ pub(super) fn protect(file: &File) -> io::Result<()> {
     policy.verify(file, false)
 }
 
-pub(super) fn verify_provider(file: &File) -> io::Result<()> {
+pub(super) fn verify_provider(file: &File) -> io::Result<(u64, u64)> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: The opened file remains live and the typed output is writable.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
@@ -266,7 +266,11 @@ pub(super) fn verify_provider(file: &File) -> io::Result<()> {
     {
         return Err(denied());
     }
-    Ok(())
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if index == 0 {
+        return Err(denied());
+    }
+    Ok((u64::from(info.dwVolumeSerialNumber), index))
 }
 
 pub(super) fn verify_file(file: &File) -> io::Result<()> {
