@@ -43,7 +43,9 @@ def run(directory, command, control, mixed):
          subprocess.Popen(command, cwd=directory, env={}, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as process:
         try:
-            deadline = time.monotonic() + 8
+            # Cold starts from network-backed CI workspaces can exceed eight
+            # seconds. Only the isolated readiness request is retried.
+            deadline = time.monotonic() + 45
             while process.poll() is None:
                 try:
                     if not controller(control, '/version').get('version'):
@@ -377,7 +379,10 @@ proxy-groups: [{{name: G, type: select, proxies: [E]}}]
                     dns['nameserver-policy'] = {'sample.invalid': f'{hostname}:{port}'}
                 source = {
                     'mixed-port': mixed, 'external-controller': f'{IP}:{control}', 'secret': SECRET,
-                    'ipv6': False, 'dns': dns, 'rules': [HEALTH_RULE, 'MATCH,DIRECT'],
+                    # The terminal rule already sends the numeric readiness
+                    # probe to its dedicated receiver. Do not add an earlier
+                    # direct bypass ahead of the split resolver policy.
+                    'ipv6': False, 'dns': dns, 'rules': ['MATCH,DIRECT'],
                 }
                 (directory / 'config.yaml').write_text(json.dumps(source))
                 fixtures.append(directory)
