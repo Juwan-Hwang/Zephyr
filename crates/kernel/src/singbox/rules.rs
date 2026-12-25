@@ -401,6 +401,7 @@ impl PendingRules {
             manifest,
         };
         bound.resolve_rule_sets();
+        bound.restrict_networks();
         Ok(bound)
     }
 }

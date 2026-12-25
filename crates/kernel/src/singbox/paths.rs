@@ -262,6 +262,9 @@ fn proxy(
     if matches!(real, "selector" | "urltest") {
         return Err(PathIssue::Proxy(i, ImpactCode::PathUnknown));
     }
+    if kind.eq_ignore_ascii_case("http") && real != "http" {
+        return Err(PathIssue::Proxy(i, ImpactCode::ProtectionLost));
+    }
     if kind.eq_ignore_ascii_case("socks5") {
         let udp = node.get("udp").map_or(Some(false), Yaml::as_bool);
         let network_matches = match udp {
@@ -796,6 +799,77 @@ mod tests {
                     candidate.audit_paths(&[]).err(),
                     Some(PathIssue::Proxy(0, ImpactCode::ProtectionLost))
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tcp_only_destinations_leave_udp_to_the_remaining_rules() -> Result<(), PathIssue> {
+        let source = SOURCE
+            .replace("[A, DIRECT]", "[A, B]")
+            .replace("name: B, type: socks5", "name: B, type: http")
+            .replace(
+                "'MATCH,G'",
+                "'DST-PORT,1234,G','DST-PORT,8080,B','NETWORK,UDP,A','MATCH,DIRECT'",
+            );
+        let mut candidate = bound(&source)?;
+        candidate.audit_paths(&[])?;
+        let routes = candidate
+            .audit_routes()
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert_eq!(routes.len(), 3);
+        let output = &mut candidate.managed.0.output;
+        assert_eq!(output.pointer("/route/final"), Some(&json!("DIRECT")));
+        for (at, target, port) in [(3, "G", 1234), (4, "B", 8080)] {
+            assert_eq!(
+                output.pointer(&format!("/route/rules/{at}")),
+                Some(&json!({"network":["tcp"],"outbound":target,"port":[port]}))
+            );
+        }
+        assert_eq!(
+            output.pointer("/route/rules/5"),
+            Some(&json!({
+                "type":"logical", "mode":"and", "outbound":"A",
+                "rules":[{"network":["tcp"]}, {"network":["udp"]}]
+            }))
+        );
+        output
+            .pointer_mut("/route/rules/3")
+            .and_then(Json::as_object_mut)
+            .ok_or(PathIssue::Graph)?
+            .remove("network");
+        assert_eq!(
+            candidate.audit_routes().err().map(|issue| issue.source),
+            Some(0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn changing_udp_capability_blocks_only_rules_that_depend_on_it() -> Result<(), PathIssue> {
+        let source = SOURCE.replace(
+            "proxy-groups: [",
+            "proxy-groups: [{type: select, name: H, proxies: [G]}, ",
+        );
+        for group in ["G", "H"] {
+            let text = source.replace(
+                "'MATCH,G'",
+                &format!("'DST-PORT,1234,DIRECT','DST-PORT,1235,{group}','MATCH,REJECT'"),
+            );
+            assert_eq!(
+                bound(&text)?.audit_routes().err(),
+                Some(crate::singbox::routes::RouteIssue {
+                    source: 1,
+                    code: ImpactCode::ProtectionLost,
+                })
+            );
+            for valid in [
+                text.replace("DST-PORT,1235", "NETWORK,TCP"),
+                text.replace("name: A,", "name: A, udp: true,"),
+                text.replace("[A, DIRECT]", "[A, B]"),
+            ] {
+                assert!(bound(&valid)?.audit_routes().is_ok());
             }
         }
         Ok(())
@@ -2218,7 +2292,7 @@ mod tests {
     fn ordered_routes_retain_source_ranges_and_fail_closed_on_policy_changes(
     ) -> Result<(), PathIssue> {
         use crate::singbox::routes::{RouteIssue, RouteSpan};
-        let source = SOURCE.replace("'MATCH,G'", "'DOMAIN,a.test,REJECT','DOMAIN-SUFFIX,b.test,REJECT','DOMAIN,a.test,REJECT','DOMAIN,c.test,G','IP-CIDR,192.0.2.0/24,G','NETWORK,UDP,REJECT-DROP','MATCH,DIRECT'");
+        let source = SOURCE.replace("name: A,", "name: A, udp: true,").replace("'MATCH,G'", "'DOMAIN,a.test,REJECT','DOMAIN-SUFFIX,b.test,REJECT','DOMAIN,a.test,REJECT','DOMAIN,c.test,G','IP-CIDR,192.0.2.0/24,G','NETWORK,UDP,REJECT-DROP','MATCH,DIRECT'");
         let routes = bound(&source)?
             .audit_routes()
             .map_err(|_issue| PathIssue::Graph)?;
@@ -2327,7 +2401,7 @@ mod tests {
 
     #[test]
     fn protection_requires_both_udp_filters_and_exact_port_order() -> Result<(), PathIssue> {
-        let source = SOURCE.replace("'MATCH,G'", "'AND,((NETWORK,UDP),(DST-PORT,3478)),G','AND,((DST-PORT,19302),(NETWORK,UDP)),G','DST-PORT,53,REJECT','DST-PORT,853,REJECT','GEOIP,LAN,DIRECT,no-resolve','MATCH,G'");
+        let source = SOURCE.replace("name: A,", "name: A, udp: true,").replace("'MATCH,G'", "'AND,((NETWORK,UDP),(DST-PORT,3478)),G','AND,((DST-PORT,19302),(NETWORK,UDP)),G','DST-PORT,53,REJECT','DST-PORT,853,REJECT','GEOIP,LAN,DIRECT,no-resolve','MATCH,G'");
         let mut candidate = bound(&source)?;
         let spans = candidate
             .audit_routes()

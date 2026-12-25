@@ -1,7 +1,9 @@
 //! Compare ordered source policy with the actual sing-box rule bodies. Keep
 //! only the adjacent source range for each merged output rule.
+mod network;
 use super::{fallback::mode_boundary, rules::BoundRules};
 use crate::ImpactCode;
+use network::Networks;
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 use std::{collections::BTreeSet, ops::Range};
@@ -191,6 +193,7 @@ impl<'a> Batch<'a> {
 }
 
 struct Cursor<'a> {
+    networks: Option<Networks<'a>>,
     rules: &'a [Value],
     index: usize,
     spans: Vec<RouteSpan>,
@@ -198,9 +201,15 @@ struct Cursor<'a> {
 
 impl Cursor<'_> {
     fn finish(&mut self, pending: Option<Batch<'_>>, end: usize) -> Result<(), RouteIssue> {
-        let Some(batch) = pending else {
+        let Some(mut batch) = pending else {
             return Ok(());
         };
+        if let Some(networks) = &self.networks {
+            networks.restrict(&mut batch.expected).ok_or(RouteIssue {
+                source: batch.start,
+                code: ImpactCode::ProtectionLost,
+            })?;
+        }
         let actual = self.rules.get(self.index);
         if actual != Some(&batch.expected) {
             let code = if matches!(batch.target, "REJECT" | "REJECT-DROP") {
@@ -242,7 +251,7 @@ impl BoundRules {
         if !self.destination_ip.values().any(|ip| *ip) {
             return;
         }
-        let Ok(Ordered::MissingResolve { target, .. }) = self.ordered() else {
+        let Ok(Ordered::MissingResolve { target, .. }) = self.ordered(None) else {
             return;
         };
         let Some(rules) = self
@@ -261,10 +270,30 @@ impl BoundRules {
         rules.insert(target, resolve);
     }
 
+    // Run after provider resolution. The final audit rebuilds each batch
+    // from the source and requires the same network intersection.
+    pub(super) fn restrict_networks(&mut self) {
+        let output = &mut self.managed.0.output;
+        let Ok(start) = mode_boundary(output) else {
+            return;
+        };
+        let Some(mut rules) = output.pointer_mut("/route/rules").map(Value::take) else {
+            return;
+        };
+        let networks = Networks::collect(output);
+        for rule in rules.as_array_mut().into_iter().flatten().skip(start) {
+            // Ambiguous targets are diagnosed by source index in audit_routes.
+            let _ = networks.restrict(rule);
+        }
+        if let Some(slot) = output.pointer_mut("/route/rules") {
+            *slot = rules;
+        }
+    }
+
     /// Compare the rules after the controller overrides. The caller must also
     /// audit listener-specific rules before the DNS interception boundary.
     pub fn audit_routes(&self) -> Result<Vec<RouteSpan>, RouteIssue> {
-        match self.ordered()? {
+        match self.ordered(Some(Networks::collect(&self.managed.0.output)))? {
             Ordered::Verified(spans) => Ok(spans),
             Ordered::MissingResolve { source, .. } => Err(RouteIssue {
                 source,
@@ -273,7 +302,7 @@ impl BoundRules {
         }
     }
 
-    fn ordered(&self) -> Result<Ordered, RouteIssue> {
+    fn ordered(&self, networks: Option<Networks<'_>>) -> Result<Ordered, RouteIssue> {
         let source = &self.managed.0.source;
         let output = &self.managed.0.output;
         let unknown = |source| RouteIssue {
@@ -295,6 +324,7 @@ impl BoundRules {
             .map(|(_, target)| target.trim())
             .ok_or_else(|| unknown(rules.len()))?;
         let mut cursor = Cursor {
+            networks,
             rules: output
                 .pointer("/route/rules")
                 .and_then(Value::as_array)
