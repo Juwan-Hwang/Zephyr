@@ -28,6 +28,7 @@ pub mod mihomo;
 pub mod platform;
 pub mod reload;
 pub mod render;
+pub mod singbox;
 pub mod version;
 
 pub use adapter::{Kernel, KernelAdapter};

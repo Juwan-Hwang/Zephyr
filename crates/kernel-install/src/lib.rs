@@ -1,6 +1,9 @@
 //! Offline verification and same-volume staging for desktop kernel extensions.
 #![forbid(unsafe_code)]
 
+mod probe;
+pub use probe::ProbedBuild;
+
 use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -50,13 +53,7 @@ impl StagedBuild {
         fs::create_dir_all(root)?;
         let home = child_dir(root, plan.kind.id())?;
         let staging = child_dir(&home, ".staging")?;
-        let mut builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            builder.permissions(fs::Permissions::from_mode(0o700));
-        }
-        let dir = builder.prefix("build-").tempdir_in(staging)?;
+        let dir = private_workspace(&staging, "build-")?;
         let mut files = Extraction {
             dir: dir.path(),
             members: BTreeMap::from([(
@@ -117,7 +114,7 @@ impl StagedBuild {
     }
 
     /// Publish the complete build in an immutable, same-volume directory.
-    pub fn publish(self) -> io::Result<PathBuf> {
+    fn publish(self) -> io::Result<PathBuf> {
         self.verify()?;
         let versions = child_dir(&self.home, "versions")?;
         // A library-only replacement must not alias an earlier build.
@@ -141,6 +138,16 @@ impl StagedBuild {
         verify_files(&destination, &self.plan)?;
         Ok(destination)
     }
+}
+
+fn private_workspace(parent: &Path, prefix: &str) -> io::Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.prefix(prefix).tempdir_in(parent)
 }
 
 fn child_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {

@@ -1,0 +1,179 @@
+//! Run only verified, locally pinned programs, with a private working directory.
+use crate::{invalid, StagedBuild, VerifiedBuild};
+use std::{
+    fs::{self, File},
+    io::{self, Read as _},
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use zephyr_kernel::{singbox::BuildFeatures, BuildIdentity};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_OUTPUT: u64 = 16 * 1024;
+
+/// The minimal check does not authorize starting a profile.
+pub struct ProbedBuild {
+    pub build: VerifiedBuild,
+    pub features: BuildFeatures,
+}
+
+impl StagedBuild {
+    /// Verify again before execution and after both isolated checks.
+    pub fn install(self) -> io::Result<ProbedBuild> {
+        self.verify()?;
+        let features = probe(&self.executable(), self.identity(), &self.home)?;
+        let plan = self.plan.clone();
+        let identity = self.identity.clone();
+        let dir = self.publish()?;
+        Ok(ProbedBuild {
+            build: VerifiedBuild {
+                dir,
+                plan,
+                identity,
+            },
+            features,
+        })
+    }
+}
+
+impl VerifiedBuild {
+    pub fn probe(self) -> io::Result<ProbedBuild> {
+        self.verify()?;
+        let home = self
+            .dir
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(invalid)?;
+        let features = probe(&self.executable(), self.identity(), home)?;
+        Ok(ProbedBuild {
+            build: self,
+            features,
+        })
+    }
+}
+
+fn probe(executable: &Path, identity: &BuildIdentity, home: &Path) -> io::Result<BuildFeatures> {
+    let absolute = executable.canonicalize()?;
+    let work = crate::private_workspace(home, ".probe-")?;
+    let output = work.path().join("version.txt");
+    let stdout = File::options().write(true).create_new(true).open(&output)?;
+    run(
+        &absolute,
+        work.path(),
+        &["version"],
+        stdout.into(),
+        PROBE_TIMEOUT,
+    )?;
+    let mut version = String::new();
+    File::open(output)?
+        .take(MAX_OUTPUT + 1)
+        .read_to_string(&mut version)?;
+    if version.len() as u64 > MAX_OUTPUT {
+        return Err(invalid());
+    }
+    let features =
+        BuildFeatures::parse(&version, identity, std::env::consts::ARCH).ok_or_else(invalid)?;
+    fs::write(work.path().join("minimal.json"), b"{}")?;
+    run(
+        &absolute,
+        work.path(),
+        &["check", "-c", "minimal.json"],
+        Stdio::null(),
+        PROBE_TIMEOUT,
+    )?;
+    Ok(features)
+}
+
+fn run(
+    executable: &Path,
+    cwd: &Path,
+    args: &[&str],
+    stdout: Stdio,
+    timeout: Duration,
+) -> io::Result<()> {
+    let mut command = Command::new(executable);
+    command
+        .current_dir(cwd)
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        if let Some(system) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system);
+        }
+    }
+    let mut child = command.spawn()?;
+    let started = Instant::now();
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err(invalid()),
+            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => break io::Error::new(io::ErrorKind::TimedOut, "kernel probe timed out"),
+            Err(error) => break error,
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+    use zephyr_kernel::{extension::pinned_plan, KernelKind};
+
+    #[cfg(unix)]
+    #[test]
+    fn reaps_stalled_probe_and_rejects_unsuccessful_exit() -> Result<(), Box<dyn Error>> {
+        let work = tempfile::tempdir()?;
+        let stalled = run(
+            Path::new("/bin/sleep"),
+            work.path(),
+            &["10"],
+            Stdio::null(),
+            Duration::from_millis(50),
+        );
+        assert_eq!(
+            stalled.err().map(|error| error.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        assert!(run(
+            Path::new("/bin/false"),
+            work.path(),
+            &[],
+            Stdio::null(),
+            PROBE_TIMEOUT
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official host archive"]
+    fn official_native_probe() -> Result<(), Box<dyn Error>> {
+        let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+        let plan = pinned_plan(KernelKind::SingBox)?;
+        let name = plan.url.path().rsplit('/').next().ok_or("no filename")?;
+        let bytes = fs::read(Path::new(&releases).join(name))?;
+        let root = tempfile::tempdir()?;
+        let installed = StagedBuild::pinned(root.path(), plan.kind, &bytes)?.install()?;
+        let reopened = VerifiedBuild::open(root.path(), plan.kind)?.probe()?;
+        assert_eq!(installed.features, reopened.features);
+        assert_eq!(installed.build.identity(), &installed.features.identity);
+        assert!(installed
+            .features
+            .advertised
+            .as_ref()
+            .is_some_and(|tags| tags.contains(&zephyr_kernel::singbox::Feature::ClashApi)));
+        Ok(())
+    }
+}

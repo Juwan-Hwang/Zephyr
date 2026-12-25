@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+import platform as host
 import re
 import stat
 import subprocess
@@ -107,6 +108,27 @@ def unpack(archive, asset, output):
             copy_binary(binary, output)
 
 
+def fetch_host_extension(directory):
+    """Fetch the pinned host archive for the installer integration test."""
+    system = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}[host.system()]
+    arch = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64",
+            "amd64": "x86_64"}[host.machine().lower()]
+    entry = tomllib.loads(MANIFEST.read_text(encoding="utf-8"))["sing-box"]
+    asset = entry["assets"][f"{system}-{arch}"]
+    tag = entry["version"]
+    name = asset["name"].format(ver=entry.get("asset_version", tag))
+    if (entry["bundled"] or entry["repo"] != "SagerNet/sing-box"
+            or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag)
+            or not re.fullmatch(r"sing-box-[a-zA-Z0-9._+-]+\.(zip|tar\.gz)", name)):
+        raise ValueError("unexpected extension release")
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as folder:
+        path = Path(folder) / name
+        download(release_url(entry["repo"], tag, name), path)
+        verify(path, asset["sha256"], asset["size"])
+        path.replace(directory / name)
+
+
 def bundle(platform, arch):
     manifest = tomllib.loads(MANIFEST.read_text(encoding="utf-8"))
     if manifest["schema"] != 1 or [key for key, entry in manifest.items()
@@ -145,6 +167,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("update").add_argument("tag")
+    commands.add_parser("fetch-host-extension").add_argument("directory", type=Path)
     build = commands.add_parser("bundle")
     build.add_argument("platform")
     build.add_argument("arch")
@@ -153,5 +176,7 @@ if __name__ == "__main__":
         content = updated_manifest(args.tag, json.load(sys.stdin))
         tomllib.loads(content)
         MANIFEST.write_text(content, encoding="utf-8", newline="\n")
+    elif args.command == "fetch-host-extension":
+        fetch_host_extension(args.directory)
     else:
         bundle(args.platform, args.arch)

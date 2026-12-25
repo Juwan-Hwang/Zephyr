@@ -63,6 +63,19 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'other kernel pins'):
                 pins.updated_manifest(tag, release)
 
+    def test_host_extension_verifies_before_replacing_archive(self):
+        asset = tomllib.loads(pins.MANIFEST.read_text())["sing-box"]["assets"]["linux-aarch64"]
+        path = self.root / asset["name"].format(ver="1.14.10")
+        path.write_bytes(b"previous")
+        with patch.object(pins.host, "system", return_value="Linux"), \
+                patch.object(pins.host, "machine", return_value="arm64"), \
+                patch.object(pins, "download", side_effect=lambda _, dest: dest.write_bytes(b"bad")) as fetch:
+            with self.assertRaisesRegex(ValueError, "size mismatch"):
+                pins.fetch_host_extension(self.root)
+            self.assertEqual(fetch.call_args.args[0],
+                             f"https://github.com/SagerNet/sing-box/releases/download/v1.14.10/{path.name}")
+        self.assertEqual(path.read_bytes(), b"previous")
+
     def test_reject_before_unpack(self):
         archive = self.root / 'artifact.gz'
         data = gzip.compress(b'kernel')

@@ -25,6 +25,27 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  kernels-check:
+    name: Verify the pinned sing-box extension
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test manifest tooling
+        run: python3 -m unittest discover -s scripts -p test_kernel_manifest.py
+      - name: Verify archive, installed files, executable identity and minimal config
+        env:
+          ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
+        run: |
+          python3 scripts/kernel_manifest.py fetch-host-extension "$ZEPHYR_RELEASE_DIR"
+          cargo test --locked -p zephyr-kernel-install -j 2 --lib -- --ignored --exact probe::tests::official_native_probe
+
   # ============================================================
   # 前端：i18n 检查 + ESLint + typecheck + vitest
   # ============================================================
