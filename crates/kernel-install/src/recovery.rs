@@ -1,11 +1,13 @@
 //! One writer per installation. Only bounded, typed metadata goes into the
 //! journal. Hold this lease through reconciliation, never while preparing a
 //! candidate. All methods are blocking and belong on the blocking pool.
+mod retry;
 use crate::{
     invalid,
     private::{create_or_open, identity, open_private},
     write_new_private_file,
 };
+pub use retry::{Limit, Retry, RetryRole};
 use sha2::{Digest as _, Sha256};
 use std::{
     fs::{self, File},
