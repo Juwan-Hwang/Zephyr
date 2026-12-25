@@ -248,6 +248,22 @@ impl<T, D> Plans<T, D> {
         })
     }
 
+    /// Move the draft to a blocking check while the awaiting caller alone
+    /// owns publication. Abandoning the caller cancels the approved check.
+    pub fn approve_work(
+        self: &Arc<Self>,
+        target: KernelKind,
+        id: u128,
+        plan_id: u128,
+    ) -> Result<(Work<T, D>, D), PlanError> {
+        let (operation, draft) = self.approve(target, id, plan_id)?;
+        let work = Work {
+            plans: Arc::clone(self),
+            operation: Arc::new(operation),
+        };
+        Ok((work, draft))
+    }
+
     pub fn approve(
         &self,
         target: KernelKind,
@@ -461,6 +477,48 @@ mod tests {
         assert!(!plans.cancel(TARGET, 4)?);
         plans.begin_preview(TARGET, 5)?.preview("fresh")?;
         assert_eq!(plans.approve(TARGET, 5, 6)?.1, "fresh");
+        Ok(())
+    }
+
+    #[test]
+    fn abandoned_approval_cannot_publish_from_queue_or_during_check() -> Result<(), PlanError> {
+        let plans = Arc::new(Plans::<Arc<()>, &str>::default());
+        for queued in [true, false] {
+            plans.begin_preview(TARGET, 1)?.preview("draft")?;
+            let (owner, draft) = plans.approve_work(TARGET, 1, 2)?;
+            assert_eq!(draft, "draft");
+            let active = owner.observer();
+            let (send, wait) = std::sync::mpsc::channel();
+            let (start, started) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || -> Result<_, PlanError> {
+                if queued {
+                    wait.recv().map_err(|_e| PlanError::Unavailable)?;
+                    assert!(!active());
+                    return Ok(None);
+                }
+                assert!(active());
+                let lease = Arc::new(());
+                start
+                    .send(Arc::downgrade(&lease))
+                    .map_err(|_e| PlanError::Unavailable)?;
+                wait.recv().map_err(|_e| PlanError::Unavailable)?;
+                assert!(!active());
+                Ok(Some(lease))
+            });
+            let held = if queued {
+                None
+            } else {
+                Some(started.recv().map_err(|_e| PlanError::Unavailable)?)
+            };
+            drop(owner);
+            assert!(plans.claim(TARGET, 2).is_err());
+            plans.begin_work(TARGET, 3, 4)?.publish(Arc::new(()))?;
+            send.send(()).map_err(|_e| PlanError::Unavailable)?;
+            drop(worker.join().map_err(|_e| PlanError::Unavailable)??);
+            assert!(held.is_none_or(|lease| lease.upgrade().is_none()));
+            assert!(plans.claim(TARGET, 2).is_err());
+            drop(plans.claim(TARGET, 4)?.admit()?);
+        }
         Ok(())
     }
 

@@ -363,42 +363,30 @@ fn choose(
     Ok((source, effects))
 }
 
-fn check(app: &AppHandle, id: u128) -> Result<Ready, Issue> {
-    let store = app.state::<Previews>();
-    let plan_id = Uuid::new_v4();
-    let (operation, draft) = store.plans.approve(NATIVE, id, plan_id.as_u128())?;
-    let prepare = || -> Result<Ready, Issue> {
-        draft.base.require(Base::read(app)?)?;
-        let directory = install::root(app).map_err(|_error| Issue::Unavailable)?;
-        let build = VerifiedBuild::lookup(&directory, NATIVE)
-            .map_err(|_error| Issue::Build)?
-            .ok_or(Issue::MissingBuild)?;
-        let active = || store.plans.active(&operation);
-        let checked = draft.source.check(build, &active).map_err(|error| {
-            if active() {
-                Issue::from(error)
-            } else {
-                Issue::Cancelled
-            }
-        })?;
-        draft.base.require(Base::read(app)?)?;
-        let summary = Ready::new(plan_id, checked.identity(), None);
-        let change = PreparedChange {
-            base: draft.base,
-            delivery: Delivery::Native {
-                source: draft.source,
-                checked: Box::new(checked),
-            },
-        };
-        let deadline = store.plans.publish(operation, change)?;
-        store.expire(NATIVE, plan_id.as_u128(), deadline);
-        Ok(summary)
-    };
-    let result = prepare();
-    if result.is_err() {
-        store.plans.cancel(NATIVE, id)?;
+fn check(
+    app: &AppHandle,
+    draft: NativeDraft,
+    active: &dyn Fn() -> bool,
+) -> Result<(NativeDraft, CheckedConfig), Issue> {
+    if !active() {
+        return Err(Issue::Cancelled);
     }
-    result
+    draft.base.require(Base::read(app)?)?;
+    let directory = install::root(app).map_err(|_error| Issue::Unavailable)?;
+    let build = VerifiedBuild::lookup(&directory, NATIVE)
+        .map_err(|_error| Issue::Build)?
+        .ok_or(Issue::MissingBuild)?;
+    if !active() {
+        return Err(Issue::Cancelled);
+    }
+    let checked = draft.source.check(build, active).map_err(|error| {
+        if active() {
+            Issue::from(error)
+        } else {
+            Issue::Cancelled
+        }
+    })?;
+    Ok((draft, checked))
 }
 
 async fn worker<T: Send + 'static>(
@@ -446,7 +434,25 @@ pub(crate) async fn preflight_native_kernel(
 ) -> Result<Ready, Issue> {
     let id = Uuid::parse_str(&operation_id).map_err(|_error| Issue::Stale)?;
     install::developer_access().map_err(|_error| Issue::Unavailable)?;
-    worker(move || check(&app, id.as_u128())).await
+    let store = app.state::<Previews>();
+    let plan_id = Uuid::new_v4();
+    let (operation, draft) = store
+        .plans
+        .approve_work(NATIVE, id.as_u128(), plan_id.as_u128())?;
+    let active = operation.observer();
+    let handle = app.clone();
+    let (draft, checked) = worker(move || check(&handle, draft, &active)).await?;
+    draft.base.require(Base::read(&app)?)?;
+    let summary = Ready::new(plan_id, checked.identity(), None);
+    let deadline = operation.publish(PreparedChange {
+        base: draft.base,
+        delivery: Delivery::Native {
+            source: draft.source,
+            checked: Box::new(checked),
+        },
+    })?;
+    store.expire(NATIVE, plan_id.as_u128(), deadline);
+    Ok(summary)
 }
 
 #[tauri::command]
