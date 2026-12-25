@@ -938,15 +938,32 @@ mod tests {
         core.set_last_custom_args(Some(vec!["-m".to_owned()]));
         assert!(!verified.current(&core));
         core.set_last_custom_args(Some(Vec::new()));
-        core.set_confirmed_runtime_config(Some(config.clone()));
-        assert!(!verified.current(&core));
-        assert!(seal().is_err());
-        assert!(select(&verified, "Local", until).await.is_err());
-        assert!(verified.observe(Mode::Rule, until).await.is_none());
-        core.take_process().ok_or_else(stale)?.terminate()?;
+        let previous_slot = std::sync::Mutex::new(core);
+        let mut retiring = crate::core_manager::core::session::NativeOwner::capture_bundled(
+            &previous_slot,
+            &verified,
+            standby.binding.snapshot,
+            &|| false,
+            &|_| Ok(()),
+        )?;
         let applied = store.update(&store.read()?, |j| {
             j.apply(change, Some(standby.binding.snapshot))
         })?;
+        let transition = applied.active().ok_or_else(stale)?;
+        let mut wrong = *transition;
+        wrong.displaced = None;
+        assert!(retiring.retire(&wrong).is_err());
+        assert!(verified.current(&*previous_slot.lock().map_err(|_lock| stale())?));
+        retiring.retire(transition)?;
+        assert!(retiring.snapshot().is_none());
+        assert!(previous_slot
+            .lock()
+            .map_err(|_lock| stale())?
+            .process()
+            .is_none());
+        assert!(seal().is_err());
+        assert!(select(&verified, "Local", until).await.is_err());
+        assert!(verified.observe(Mode::Rule, until).await.is_none());
         // Discard the standby and reopen the writer and launch from disk.
         // A different host, subscription or draft must block recovery.
         let snapshot = standby.binding.snapshot;

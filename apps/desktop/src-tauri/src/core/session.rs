@@ -373,6 +373,8 @@ pub(crate) struct SessionOwner<'a, R: ForegroundRun> {
     slot: &'a std::sync::Mutex<CoreData>,
     revision: u64,
     active: Option<(ProcessOwner, Snapshot)>,
+    #[cfg(target_os = "linux")]
+    bundled: Option<(&'a crate::kernel::supervisor::bundled::Verified, Snapshot)>,
     stopping: &'a dyn Fn() -> bool,
     allowed: &'a dyn Fn(&R::Binding) -> std::io::Result<()>,
     committed: Option<(ProcessOwner, Snapshot, R::Binding)>,
@@ -422,6 +424,39 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
             slot,
             revision,
             active,
+            #[cfg(target_os = "linux")]
+            bundled: None,
+            stopping,
+            allowed,
+            committed: None,
+            uncertain: false,
+        })
+    }
+
+    /// Ordinary primaries have no extension session. Only the verified
+    /// foreground process and the journal's exact displaced image may retire.
+    #[cfg(target_os = "linux")]
+    pub fn capture_bundled(
+        slot: &'a std::sync::Mutex<CoreData>,
+        previous: &'a crate::kernel::supervisor::bundled::Verified,
+        snapshot: Snapshot,
+        stopping: &'a dyn Fn() -> bool,
+        allowed: &'a dyn Fn(&R::Binding) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
+        let state = slot.lock().map_err(|_poison| changed())?;
+        if stopping()
+            || !previous.current(&state)
+            || state.run_ref().and_then(|run| run.durable().ok()) != Some(snapshot.run)
+        {
+            return Err(changed());
+        }
+        let revision = state.instance_revision();
+        drop(state);
+        Ok(Self {
+            slot,
+            revision,
+            active: None,
+            bundled: Some((previous, snapshot)),
             stopping,
             allowed,
             committed: None,
@@ -431,6 +466,10 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
 
     #[must_use]
     pub fn snapshot(&self) -> Option<Snapshot> {
+        #[cfg(target_os = "linux")]
+        if let Some((_, snapshot)) = self.bundled {
+            return Some(snapshot);
+        }
         self.active.map(|(_, snapshot)| snapshot)
     }
 
@@ -447,6 +486,8 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
             slot: self.slot,
             revision: self.revision,
             active: self.active,
+            #[cfg(target_os = "linux")]
+            bundled: self.bundled,
             stopping: self.stopping,
             allowed,
             committed: None,
@@ -549,6 +590,33 @@ impl<R: ForegroundRun> SessionHost<R::Binding, R> for SessionOwner<'_, R> {
             return Err(changed());
         }
         self.committed = None;
+        #[cfg(target_os = "linux")]
+        if let Some((previous, snapshot)) = self.bundled {
+            if transition.stage != Stage::Applying
+                || transition.displaced != Some(snapshot)
+                || transition.fallback != Some(snapshot)
+                || !previous.current(&state)
+            {
+                return Err(changed());
+            }
+            let revision = self.revision.checked_add(1).ok_or_else(changed)?;
+            let child = state.take_process().ok_or_else(changed)?;
+            let retired = std::mem::replace(
+                &mut *state,
+                CoreData {
+                    instance_revision: revision,
+                    ..CoreData::new()
+                },
+            );
+            drop(state);
+            drop(retired);
+            self.revision = revision;
+            self.uncertain = true;
+            child.terminate()?;
+            self.uncertain = false;
+            self.bundled = None;
+            return Ok(());
+        }
         let Some((owner, snapshot)) = self.active else {
             if state.process().is_some()
                 || state.started_at().is_some()
@@ -590,7 +658,7 @@ impl<R: ForegroundRun> SessionHost<R::Binding, R> for SessionOwner<'_, R> {
         let (owner, snapshot, binding) = live.identity();
         self.authorize(binding)?;
         let state = self.slot.lock().map_err(|_poison| changed())?;
-        if self.active.is_some()
+        if self.snapshot().is_some()
             || self.committed.is_some()
             || state.instance_revision() != self.revision
             || state.process().is_some()
