@@ -2,12 +2,12 @@
 //! inside a document can never cause a sibling file to be opened automatically.
 use crate::{check_native_privileges, CheckedConfig, VerifiedBuild};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read as _},
     path::{Path, PathBuf},
 };
-use zephyr_kernel::{NativeConfig, NativeIssue};
+use zephyr_kernel::{NativeConfig, NativeEffects, NativeIssue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentError {
@@ -26,19 +26,52 @@ pub struct NativeAttachment {
     files: BTreeMap<String, Vec<u8>>,
 }
 
-impl NativeAttachment {
-    pub fn read_selection(source: &Path, files: &[PathBuf]) -> Result<Self, AttachmentError> {
+/// Freeze the document before asking for any additional files. It must not
+/// be possible to switch the requested resources under an open dialog.
+pub struct NativeSource {
+    bytes: Vec<u8>,
+    effects: NativeEffects,
+    required: BTreeSet<String>,
+}
+
+impl NativeSource {
+    pub fn select(source: &Path) -> Result<Self, AttachmentError> {
         check_native_privileges().map_err(|_error| AttachmentError::Privilege)?;
-        Self::read(source, files)
+        Self::read(source)
     }
 
-    fn read(source: &Path, files: &[PathBuf]) -> Result<Self, AttachmentError> {
-        if files.len() > crate::probe::MAX_DEPENDENCIES {
-            return Err(AttachmentError::Selection);
-        }
+    fn read(source: &Path) -> Result<Self, AttachmentError> {
         let bytes = read_regular(source, 16 * 1024 * 1024)?;
         let view = NativeConfig::inspect(&bytes).map_err(AttachmentError::Document)?;
-        if files.len() != view.dependencies().len() {
+        let (effects, required) = view.into_selection();
+        if required.len() > crate::probe::MAX_DEPENDENCIES {
+            return Err(AttachmentError::Selection);
+        }
+        Ok(Self {
+            bytes,
+            effects,
+            required,
+        })
+    }
+
+    #[must_use]
+    pub fn dependency_count(&self) -> usize {
+        self.required.len()
+    }
+
+    pub fn attach(
+        self,
+        files: &[PathBuf],
+    ) -> Result<(NativeAttachment, NativeEffects), AttachmentError> {
+        check_native_privileges().map_err(|_error| AttachmentError::Privilege)?;
+        self.read_files(files)
+    }
+
+    fn read_files(
+        self,
+        files: &[PathBuf],
+    ) -> Result<(NativeAttachment, NativeEffects), AttachmentError> {
+        if files.len() != self.required.len() {
             return Err(AttachmentError::Selection);
         }
         let mut approved = BTreeMap::new();
@@ -46,7 +79,7 @@ impl NativeAttachment {
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .filter(|name| view.dependencies().contains(*name))
+                .filter(|name| self.required.contains(*name))
                 .ok_or(AttachmentError::Selection)?;
             if approved.insert(name, path).is_some() {
                 return Err(AttachmentError::Selection);
@@ -59,12 +92,17 @@ impl NativeAttachment {
             remaining -= content.len() as u64;
             snapshots.insert(name.to_owned(), content);
         }
-        Ok(Self {
-            source: bytes,
-            files: snapshots,
-        })
+        Ok((
+            NativeAttachment {
+                source: self.bytes,
+                files: snapshots,
+            },
+            self.effects,
+        ))
     }
+}
 
+impl NativeAttachment {
     pub fn inspect(&self) -> Result<NativeConfig<'_>, AttachmentError> {
         NativeConfig::inspect(&self.source).map_err(AttachmentError::Document)
     }
@@ -171,16 +209,24 @@ mod tests {
         std::fs::write(&path, source)?;
         std::fs::write(&asset, b"fixture")?;
         assert_eq!(
-            NativeAttachment::read(&path, &[]).err(),
+            NativeSource::read(&path)
+                .and_then(|draft| draft.read_files(&[]))
+                .err(),
             Some(AttachmentError::Selection)
         );
         assert_eq!(
-            NativeAttachment::read(&path, &[root.path().join("other.srs")]).err(),
+            NativeSource::read(&path)
+                .and_then(|draft| draft.read_files(&[root.path().join("other.srs")]))
+                .err(),
             Some(AttachmentError::Selection)
         );
-        let snapshot = NativeAttachment::read(&path, std::slice::from_ref(&asset))
-            .map_err(|_err| io::Error::other("selection"))?;
+        let draft = NativeSource::read(&path).map_err(|_err| io::Error::other("document"))?;
+        assert_eq!(draft.dependency_count(), 1);
         std::fs::write(&path, b"{}")?;
+        let (snapshot, effects) = draft
+            .read_files(std::slice::from_ref(&asset))
+            .map_err(|_err| io::Error::other("selection"))?;
+        assert_eq!(effects.local_rule_sets, 1);
         std::fs::write(&asset, b"replacement")?;
         assert_eq!(snapshot.source, source);
         assert_eq!(

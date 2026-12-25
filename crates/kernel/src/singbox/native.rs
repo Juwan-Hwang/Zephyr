@@ -116,6 +116,13 @@ impl<'a> NativeConfig<'a> {
     pub const fn dependencies(&self) -> &BTreeSet<String> {
         &self.dependencies
     }
+
+    /// Separate the public preview from private resource names without
+    /// retaining the inspection copy or re-reading the selected document.
+    #[must_use]
+    pub fn into_selection(self) -> (NativeEffects, BTreeSet<String>) {
+        (self.effects, self.dependencies)
+    }
 }
 
 fn inspect_controller(view: &Value) -> Result<Option<SocketAddr>, NativeIssue> {
