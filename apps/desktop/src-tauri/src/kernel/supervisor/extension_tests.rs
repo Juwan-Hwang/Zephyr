@@ -1218,7 +1218,7 @@ fn check_managed_restart(
             session.owner,
             session.snapshot,
             session.stop_request(),
-            session.recovery_access(),
+            session.sources(),
         );
         let child = Arc::clone(&slot.process().unwrap().0);
         drop(slot);
@@ -1249,7 +1249,7 @@ fn check_managed_restart(
             .saturating_duration_since(std::time::Instant::now()),
     );
     let Restart::Managed(plan, access) = request
-        .prepare_current(Store::acquire(root)?, root, key, policy, &|| true)
+        .prepare_current(Store::acquire(root)?, root, key, &policy, &|| true)
         .unwrap()
     else {
         panic!("lost managed retry policy");
@@ -1478,6 +1478,24 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let late_stop = check_managed_publication(&state, first_run, mixed, &bytes);
         assert!(NativeOwner::capture(&state, first_run.instance, &|| false, &|_| Ok(())).is_err());
         host.slot = ManagedSlot::capture(&state, first_run.instance, &|| false, &allowed)?;
+        assert!(host.slot.stable(&store.read()?)?.is_none());
+        let displaced = NativeOwner::capture_for(
+            &state,
+            first_run.instance,
+            &|| false,
+            &|_| Ok(()),
+            Some(base),
+        )?;
+        let mut wrong = base;
+        wrong.run.apply += 1;
+        assert!(NativeOwner::capture_for(
+            &state,
+            first_run.instance,
+            &|| false,
+            &|_| Ok(()),
+            Some(wrong)
+        )
+        .is_err());
         let runtime = tokio::runtime::Handle::current();
         assert_eq!(runtime.block_on(window.tick()), Some(Health::Pending));
         super::network::invalidate();
@@ -1488,6 +1506,8 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         assert!(since.elapsed() >= Duration::from_secs(10));
         window.promote(&mut store)?;
         let stable = store.read()?;
+        assert_eq!(displaced.stable(&stable)?.unwrap().snapshot, base);
+        assert_eq!(host.slot.stable(&stable)?.unwrap().snapshot, base);
         let child = ManagedChild(Arc::clone(&state.lock().unwrap().process().unwrap().0));
         runtime.block_on(temporary_direct(&child, &archived))?;
         drop(child);

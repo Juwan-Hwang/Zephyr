@@ -207,6 +207,9 @@ impl ManagedPlan {
         let mut host =
             SessionOwner::<ManagedRun>::capture(&state.0, base.instance, &stopping, &allowed)
                 .map_err(|_owner| Failure::Stale)?;
+        let fallback = host
+            .stable(&store.read().map_err(|_disk| Failure::Frozen)?)
+            .map_err(|_old| Failure::Stale)?;
         let (lifecycle, applying) = self
             .enter(
                 app,
@@ -223,9 +226,10 @@ impl ManagedPlan {
         startup::handoff(app);
         let change = applying.change();
         if let Ok(live) = applying.launch(&mut store, supervisor, &mut host) {
-            if let Some(window) = StabilityWindow::managed(&live)
-                .filter(|_| host.publish_with(live, access.clone()).is_ok())
-            {
+            if let Some(window) = StabilityWindow::managed(&live).filter(|_| {
+                host.publish_replacing(live, access.clone(), fallback)
+                    .is_ok()
+            }) {
                 drop(store);
                 drop(lifecycle);
                 observe::schedule(app.clone(), window, base.stop_epoch);

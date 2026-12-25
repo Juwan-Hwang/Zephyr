@@ -5,13 +5,16 @@ use super::{
     Lifecycle, NativeBinding, NativeOwner, Store, Supervisor,
 };
 use crate::{
-    core_manager::core::{core_process::user_stop_count, session::RecoveryAccess},
+    core_manager::core::{
+        core_process::user_stop_count,
+        session::{RecoverySource, RecoverySources},
+    },
     kernel::supervisor::{
         retry::{Restart, RetryRequest},
         ExitReport,
     },
 };
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 use tauri::Manager as _;
 use zephyr_kernel::recovery::Snapshot;
 
@@ -22,7 +25,7 @@ struct ExtensionExit {
 }
 
 impl ExtensionExit {
-    fn current(&self, app: &AppHandle) -> Result<(Snapshot, RecoveryAccess), Failure> {
+    fn current(&self, app: &AppHandle) -> Result<RecoverySources, Failure> {
         if user_stopped_since(self.stop_epoch) {
             return Err(Failure::Stopped);
         }
@@ -39,7 +42,7 @@ impl ExtensionExit {
         if !matches!(child.try_wait(), Ok(Some(status)) if status.code() == self.report.code) {
             return Err(Failure::Stale);
         }
-        let snapshot = (active.snapshot, active.recovery_access());
+        let snapshot = active.sources();
         drop(state);
         Ok(snapshot)
     }
@@ -67,10 +70,10 @@ impl ExtensionExit {
         }
         let check_app = app.clone();
         let (death, plan, home) = tokio::task::spawn_blocking(move || {
-            let (_, access) = pending.current(&check_app)?;
+            let sources = pending.current(&check_app)?;
             eligible(&check_app).map_err(|_permission| Failure::Frozen)?;
             let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
-            let plan = retry.prepare_current(writer(&path)?, &path, &key, access, &|| {
+            let plan = retry.prepare_current(writer(&path)?, &path, &key, &sources, &|| {
                 !user_stopped_since(pending.stop_epoch)
             })?;
             Ok::<_, Failure>((pending, plan, path))
@@ -82,7 +85,8 @@ impl ExtensionExit {
             .map_err(|_busy| Failure::Frozen)?;
         let handle = app.clone();
         tokio::task::spawn_blocking(move || {
-            let (previous, _) = death.current(&handle)?;
+            let sources = death.current(&handle)?;
+            let previous = sources.current.snapshot;
             if previous != plan.previous() {
                 return Err(Failure::Stale);
             }
@@ -102,7 +106,16 @@ impl ExtensionExit {
                 stop_epoch: death.stop_epoch,
                 revision: previous.run.instance,
             }
-            .launch(plan, &mut store)?;
+            .launch(
+                plan,
+                &mut store,
+                Some(previous),
+                if due.is_some() {
+                    sources.fallback
+                } else {
+                    None
+                },
+            )?;
             Ok(if due.is_some() {
                 "restarted"
             } else {
@@ -124,22 +137,35 @@ pub(super) struct Admission<'a> {
 }
 
 impl Admission<'_> {
-    pub(super) fn launch(&self, restart: Restart, store: &mut Store) -> Result<(), Failure> {
+    pub(super) fn launch(
+        &self,
+        restart: Restart,
+        store: &mut Store,
+        replacing: Option<Snapshot>,
+        fallback: Option<Arc<RecoverySource>>,
+    ) -> Result<(), Failure> {
         let slot = self.app.state::<CoreState>();
         let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
         let stopping = || user_stopped_since(self.stop_epoch);
         match restart {
             Restart::Native(plan) => {
                 let allowed = |binding: &NativeBinding| authorize(self.app, binding);
-                let mut host = NativeOwner::capture(&slot.0, self.revision, &stopping, &allowed)
-                    .map_err(|_owner| Failure::Stale)?;
+                let mut host = NativeOwner::capture_for(
+                    &slot.0,
+                    self.revision,
+                    &stopping,
+                    &allowed,
+                    replacing,
+                )
+                .map_err(|_owner| Failure::Stale)?;
                 let admission = self
                     .lifecycle
                     .with_config(|| Ok(plan.admit(store, supervisor, &mut host)))
                     .map_err(|_busy| Failure::Frozen)??;
                 let live = admission.launch(&mut host)?;
                 self.check_stop(store)?;
-                host.publish(live).map_err(|_evidence| Failure::Frozen)
+                host.publish_replacing(live, (), fallback)
+                    .map_err(|_evidence| Failure::Frozen)
             }
             #[cfg(target_os = "linux")]
             Restart::Managed(plan, access) => {
@@ -153,11 +179,12 @@ impl Admission<'_> {
                     eligible(self.app).map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
                     (access.authorize)(binding)
                 };
-                let mut host = SessionOwner::<ManagedRun>::capture(
+                let mut host = SessionOwner::<ManagedRun>::capture_for(
                     &slot.0,
                     self.revision,
                     &stopping,
                     &allowed,
+                    replacing,
                 )
                 .map_err(|_owner| Failure::Stale)?;
                 let admission = self
@@ -166,7 +193,7 @@ impl Admission<'_> {
                     .map_err(|_busy| Failure::Frozen)??;
                 let live = admission.launch_managed(&mut host)?;
                 self.check_stop(store)?;
-                host.publish_with(live, access.clone())
+                host.publish_replacing(live, access.clone(), fallback)
                     .map_err(|_evidence| Failure::Frozen)
             }
         }

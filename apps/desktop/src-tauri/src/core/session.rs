@@ -11,7 +11,11 @@ use crate::kernel::{
     providers::{recovery::Binding, Effective},
     supervisor::recovery::managed::ManagedRun,
 };
-use zephyr_kernel::{recovery::Snapshot, KernelKind};
+use std::sync::Arc;
+use zephyr_kernel::{
+    recovery::{Journal, Snapshot, Stage},
+    KernelKind,
+};
 
 /// Keep the host's revocable policy with the foreground generation. The
 /// callbacks must read current host state, never capture a positive decision.
@@ -32,6 +36,7 @@ pub struct ExtensionSession {
     pub owner: ProcessOwner,
     pub snapshot: Snapshot,
     pub mode: Mode,
+    fallback: Option<Arc<RecoverySource>>,
 }
 
 pub enum Mode {
@@ -51,6 +56,7 @@ pub enum Mode {
 
 /// Copy the policy and checked identity, without retaining the process, a
 /// build lease or the delivery bytes across a delay.
+#[derive(Clone)]
 pub(crate) enum RecoveryAccess {
     Native(NativeBinding),
     #[cfg(target_os = "linux")]
@@ -61,7 +67,42 @@ pub(crate) enum RecoveryAccess {
     },
 }
 
+/// One non-recursive reference to the last stable run. No process,
+/// secret, live configuration or earlier fallback travels with it.
+pub(crate) struct RecoverySource {
+    pub snapshot: Snapshot,
+    pub access: RecoveryAccess,
+}
+
+pub(crate) struct RecoverySources {
+    pub current: Arc<RecoverySource>,
+    pub fallback: Option<Arc<RecoverySource>>,
+}
+
+impl RecoverySources {
+    pub fn get(&self, expected: Snapshot) -> std::io::Result<Arc<RecoverySource>> {
+        if self.current.snapshot == expected {
+            return Ok(Arc::clone(&self.current));
+        }
+        self.fallback
+            .as_ref()
+            .filter(|old| old.snapshot == expected)
+            .map(Arc::clone)
+            .ok_or_else(changed)
+    }
+}
+
 impl ExtensionSession {
+    pub(crate) fn sources(&self) -> RecoverySources {
+        RecoverySources {
+            current: Arc::new(RecoverySource {
+                snapshot: self.snapshot,
+                access: self.recovery_access(),
+            }),
+            fallback: self.fallback.clone(),
+        }
+    }
+
     pub(crate) fn recovery_access(&self) -> RecoveryAccess {
         match &self.mode {
             Mode::Native { binding, .. } => RecoveryAccess::Native(binding.clone()),
@@ -110,6 +151,7 @@ impl ForegroundRun for NativeRun {
             extension: Some(ExtensionSession {
                 owner: self.owner,
                 snapshot: self.snapshot,
+                fallback: None,
                 mode: Mode::Native {
                     binding: self.binding,
                     evidence: self.evidence,
@@ -145,6 +187,7 @@ impl ForegroundRun for ManagedRun {
             extension: Some(ExtensionSession {
                 owner: self.owner,
                 snapshot: self.snapshot,
+                fallback: None,
                 mode: Mode::Managed {
                     binding: self.binding,
                     receipt: self.receipt,
@@ -251,7 +294,7 @@ impl ExtensionStop {
         state: &std::sync::Mutex<CoreData>,
     ) -> std::io::Result<()> {
         use std::io;
-        use zephyr_kernel::recovery::{Journal, Resume};
+        use zephyr_kernel::recovery::Resume;
         let stale = || io::Error::other("extension session changed");
         let journal = store.read()?;
         let active = journal.active().ok_or_else(stale)?;
@@ -304,12 +347,27 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
         stopping: &'a dyn Fn() -> bool,
         allowed: &'a dyn Fn(&R::Binding) -> std::io::Result<()>,
     ) -> std::io::Result<Self> {
+        Self::capture_for(slot, revision, stopping, allowed, None)
+    }
+
+    /// Only an exact journal displacement can authorize a cross-format
+    /// retirement. Ordinary capture remains restricted to the same mode.
+    pub fn capture_for(
+        slot: &'a std::sync::Mutex<CoreData>,
+        revision: u64,
+        stopping: &'a dyn Fn() -> bool,
+        allowed: &'a dyn Fn(&R::Binding) -> std::io::Result<()>,
+        replacing: Option<Snapshot>,
+    ) -> std::io::Result<Self> {
         let state = slot.lock().map_err(|_poison| changed())?;
         let active = state
             .extension_session()
-            .filter(|s| R::accepts(&s.mode))
+            .filter(|s| {
+                replacing.map_or_else(|| R::accepts(&s.mode), |expected| s.snapshot == expected)
+            })
             .map(|s| (s.owner, s.snapshot));
         if state.instance_revision() != revision
+            || replacing.is_some_and(|old| active.is_none_or(|(_, live)| live != old))
             || state.runtime_reload_unconfirmed()
             || state.process().is_some() != active.is_some()
             || state.started_at().is_some() != active.is_some()
@@ -334,9 +392,43 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
         self.active.map(|(_, snapshot)| snapshot)
     }
 
+    /// Keep A when an unproven B is displaced by C. A restored run
+    /// starts a fresh chain and must not inherit the failed target.
+    pub fn stable(&self, journal: &Journal) -> std::io::Result<Option<Arc<RecoverySource>>> {
+        let Some((owner, snapshot)) = self.active else {
+            return Ok(None);
+        };
+        let transition = journal.active().ok_or_else(changed)?;
+        if transition.current() != Some(snapshot) || transition.change.operation != owner.operation
+        {
+            return Err(changed());
+        }
+        let slot = self.slot.lock().map_err(|_poison| changed())?;
+        let session = slot
+            .extension_session()
+            .filter(|s| s.owner == owner && s.snapshot == snapshot)
+            .ok_or_else(changed)?;
+        let sources = session.sources();
+        drop(slot);
+        if transition.stage == Stage::Observing {
+            transition.fallback.map(|old| sources.get(old)).transpose()
+        } else {
+            Ok(Some(sources.current))
+        }
+    }
+
     /// Publish only the exact authorized result, after its durable transition.
     /// Drop a rejected handle outside the state mutex.
     pub fn publish_with(&mut self, live: R, access: R::Access) -> std::io::Result<()> {
+        self.publish_replacing(live, access, None)
+    }
+
+    pub fn publish_replacing(
+        &mut self,
+        live: R,
+        access: R::Access,
+        fallback: Option<Arc<RecoverySource>>,
+    ) -> std::io::Result<()> {
         let (live_owner, live_snapshot, live_binding) = live.identity();
         if self.uncertain
             || (self.stopping)()
@@ -358,6 +450,9 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
             return Err(changed());
         }
         let published = state.publish_extension(self.revision, live, access);
+        if published.is_ok() {
+            state.extension.as_mut().ok_or_else(changed)?.fallback = fallback;
+        }
         drop(state);
         published.map_err(|_retire| changed())?;
         self.committed = None;

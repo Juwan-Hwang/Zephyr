@@ -229,6 +229,9 @@ impl NativePlan {
         let mut store = Store::acquire(&home).map_err(|_error| Failure::Frozen)?;
         let mut host = NativeOwner::capture(&state.0, base.instance, &stopping, &allowed)
             .map_err(|_error| Failure::Stale)?;
+        let fallback = host
+            .stable(&store.read().map_err(|_disk| Failure::Frozen)?)
+            .map_err(|_old| Failure::Stale)?;
         let (_lifecycle, applying) = self
             .enter(app, &mut store, &home, &key)
             .map_err(HandoffError::Admission)?;
@@ -236,8 +239,8 @@ impl NativePlan {
         let change = applying.change();
         let attempted = applying.launch(&mut store, supervisor, &mut host);
         if let Ok(live) = attempted {
-            let window =
-                StabilityWindow::native(&live).filter(|_window| host.publish(live).is_ok());
+            let window = StabilityWindow::native(&live)
+                .filter(|_window| host.publish_replacing(live, (), fallback).is_ok());
             if let Some(verified) = window {
                 observe::schedule(app.clone(), verified, base.stop_epoch);
                 return Ok(HandoffResult::Observing);

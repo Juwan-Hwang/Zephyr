@@ -10,7 +10,7 @@ use super::{
 };
 #[cfg(target_os = "linux")]
 use crate::core_manager::core::session::ManagedAccess;
-use crate::core_manager::core::session::RecoveryAccess;
+use crate::core_manager::core::session::{RecoveryAccess, RecoverySources};
 #[cfg(target_os = "linux")]
 use crate::kernel::providers::recovery::{Binding, Delivery, Saved};
 use std::{collections::BTreeSet, net::SocketAddr, path::Path, time::Instant};
@@ -208,18 +208,22 @@ impl RetryRequest {
         store: Store,
         root: &Path,
         key: &[u8; 32],
-        policy: RecoveryAccess,
+        sources: &RecoverySources,
         active: &dyn Fn() -> bool,
     ) -> Result<Restart, Failure> {
-        let restarting = matches!(self.purpose, Purpose::Restart(_));
-        match policy {
+        if sources.current.snapshot != self.previous {
+            return Err(Failure::Stale);
+        }
+        let source = sources
+            .get(self.image().unwrap_or(self.previous))
+            .map_err(|_missing| Failure::Frozen)?;
+        match &source.access {
             RecoveryAccess::Native(expected) => {
                 let plan = self.prepare(store, root, key, active)?;
-                if restarting
-                    && plan
-                        .material
-                        .as_ref()
-                        .is_some_and(|m| m.binding != expected)
+                if plan
+                    .material
+                    .as_ref()
+                    .is_some_and(|m| &m.binding != expected)
                 {
                     return Err(Failure::Frozen);
                 }
@@ -235,19 +239,15 @@ impl RetryRequest {
                     store,
                     key,
                     |saved| {
-                        if restarting && saved != &binding {
+                        if saved != binding {
                             return Err(std::io::ErrorKind::InvalidData.into());
                         }
                         (access.authorize)(saved)?;
-                        if restarting {
-                            VerifiedBuild::reopen(root, &saved.build, Some(&receipt))
-                        } else {
-                            (access.resolve)(saved)
-                        }
+                        VerifiedBuild::reopen(root, &saved.build, Some(receipt))
                     },
                     active,
                 )?;
-                Ok(Restart::Managed(Box::new(plan), access))
+                Ok(Restart::Managed(Box::new(plan), access.clone()))
             }
         }
     }

@@ -168,7 +168,7 @@ fn reconcile(
         stop_epoch,
         revision: 0,
     }
-    .launch(plan, &mut writer)?;
+    .launch(plan, &mut writer, None, None)?;
     // Admission owns the lifecycle through publication, including the
     // blocking readiness proof. Release the writer before the start guard.
     drop(writer);
