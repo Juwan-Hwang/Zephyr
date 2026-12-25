@@ -985,6 +985,33 @@ impl
     }
 }
 
+fn assert_rotation(previous: &managed::AuditedConfig, current: &managed::AuditedConfig) {
+    assert!(previous.host().unwrap().secret != current.host().unwrap().secret);
+    assert!(previous.bytes() != current.bytes());
+    assert_eq!(previous.effective_output(), current.effective_output());
+    assert_eq!(previous.fake_ip_database(), current.fake_ip_database());
+    assert!(previous.fake_ip_database().is_some());
+}
+
+async fn temporary_direct(
+    child: &ManagedChild,
+    config: &managed::AuditedConfig,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let host = config.host().unwrap();
+    let mut stream = child
+        .connect_loopback(host.controller_port, deadline())
+        .await
+        .ok_or(std::io::ErrorKind::NotConnected)?;
+    let body = r#"{"mode":"direct"}"#;
+    let request = format!("PATCH /configs HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", host.secret, body.len());
+    stream.write_all(request.as_bytes()).await?;
+    let mut status = [0; 12];
+    timeout(Duration::from_secs(3), stream.read_exact(&mut status)).await??;
+    assert_eq!(&status, b"HTTP/1.1 204");
+    Ok(())
+}
+
 fn check_managed_publication(
     state: &std::sync::Mutex<crate::core_manager::CoreData>,
     first_run: RunRef,
@@ -1024,7 +1051,7 @@ fn check_managed_restart(
     exits: &mut tokio::sync::mpsc::UnboundedReceiver<super::PendingExit>,
     root: &Path,
     key: &[u8; 32],
-    bytes: &[u8],
+    previous: &managed::AuditedConfig,
     mixed: u16,
 ) -> std::io::Result<()> {
     use super::retry::RetryRequest;
@@ -1083,10 +1110,12 @@ fn check_managed_restart(
     assert_eq!(replacement.snapshot.id, snapshot.id);
     let run = replacement.owner.run;
     assert!(run.instance > owner.run.instance);
+    let current = Arc::clone(&replacement.audited);
+    assert_rotation(previous, &current);
     host.publish(replacement)?;
     assert!(RetryRequest::schedule(&writer, &exit).is_err());
     assert!(stop.execute(&mut writer, state).is_err());
-    check_managed_publication(state, run, mixed, bytes).execute(&mut writer, state)?;
+    check_managed_publication(state, run, mixed, current.bytes()).execute(&mut writer, state)?;
     writer.require_retired()?;
     assert_eq!(
         writer.read()?.resume(),
@@ -1116,13 +1145,15 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
     let proxy = TcpListener::bind("127.0.0.1:0")?;
     let port = controller.local_addr()?.port();
     let mixed = proxy.local_addr()?.port();
+    let resolver = UdpSocket::bind("127.0.0.1:0").await?;
+    let dns = resolver.local_addr()?.port();
     let file = root.path().join("domains.yaml");
     fs::write(&file, b"payload: [local.invalid]\n")?;
     let policy = Arc::new(providers::Policy::local_fixture(
         root.path().to_owned(),
         "domains.yaml".to_owned(),
     ));
-    let source = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies: []\nrule-providers:\n  local: {{type: file, behavior: domain, path: ./domains.yaml}}\nrules: ['RULE-SET,local,REJECT','MATCH,DIRECT']\n");
+    let source = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: abcdefghijklmnopqrstuvwxyz012345\nmode: rule\nprofile: {{store-fake-ip: true}}\ndns: {{enable: true, enhanced-mode: fake-ip, listen: 127.0.0.1:{dns}, nameserver: [127.0.0.1:5353]}}\nproxies: []\nrule-providers:\n  local: {{type: file, behavior: domain, path: ./domains.yaml}}\nrules: ['RULE-SET,local,REJECT','MATCH,DIRECT']\n");
     let input = Arc::new(providers::Input {
         source: source.clone().into(),
         controller_port: port,
@@ -1156,7 +1187,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
     };
     let old = candidate(ProcessOwner::primary(1), first)?;
     let next = candidate(ProcessOwner::primary(3), second)?;
-    drop((proxy, controller));
+    drop((proxy, controller, resolver));
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let (supervisor, mut exits) = Supervisor::channel();
         use crate::core_manager::{core::session::NativeOwner, CoreData};
@@ -1178,6 +1209,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let base = live.snapshot;
         let pid = live.child.identity();
         let first_run = live.owner.run;
+        let archived = Arc::clone(&live.audited);
         host.slot.publish(live)?;
         let late_stop = check_managed_publication(&state, first_run, mixed, &bytes);
         assert!(NativeOwner::capture(&state, first_run.instance, &|| false, &|_| Ok(())).is_err());
@@ -1192,6 +1224,9 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         assert!(since.elapsed() >= Duration::from_secs(10));
         window.promote(&mut store)?;
         let stable = store.read()?;
+        let child = ManagedChild(Arc::clone(&state.lock().unwrap().process().unwrap().0));
+        runtime.block_on(temporary_direct(&child, &archived))?;
+        drop(child);
         let applying_next = next
             .reserve(&mut store, &stable, Some(base), None)?
             .begin(&mut store, pid, false)?;
@@ -1221,7 +1256,8 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         )
         .map_err(|failure| std::io::Error::other(format!("restore {failure:?}")))?;
         assert_eq!(live_again.snapshot.id, base.id);
-        assert!(live_again.audited.bytes() == bytes);
+        assert_rotation(&archived, &live_again.audited);
+        let restored_config = Arc::clone(&live_again.audited);
         assert_eq!(host.commits, [1, 3, 4]);
         assert_eq!(store.read()?.resume(), Resume::Normal);
         assert!(live_again.current());
@@ -1238,7 +1274,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
             &mut exits,
             root.path(),
             &key,
-            &bytes,
+            &restored_config,
             mixed,
         )?;
         assert!(state.lock().unwrap().run_ref().is_none());

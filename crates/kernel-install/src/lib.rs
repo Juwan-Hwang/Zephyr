@@ -2,6 +2,8 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 #![cfg_attr(windows, deny(unsafe_code))]
 
+mod admission;
+pub use admission::AdmissionFiles;
 mod attachment;
 pub use attachment::{AttachmentError, NativeAttachment, NativeImage, NativeSource};
 mod lease;

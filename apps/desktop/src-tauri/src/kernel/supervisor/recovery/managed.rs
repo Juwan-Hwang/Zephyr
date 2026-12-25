@@ -108,39 +108,12 @@ impl Rollback<'_, '_> {
     pub fn managed(
         self,
         key: &[u8; 32],
-        resolve: impl Fn(&Binding) -> io::Result<VerifiedBuild>,
+        resolve: impl FnOnce(&Binding) -> io::Result<VerifiedBuild>,
         host: &mut impl SessionHost<Binding, ManagedRun>,
         crash_loop: bool,
     ) -> Result<ManagedRun, Failure> {
-        self.preflight_managed(key, &resolve, host)?;
         self.claim(host, crash_loop)?
             .execute_managed(key, resolve, host)
-    }
-
-    fn preflight_managed(
-        &self,
-        key: &[u8; 32],
-        resolve: &impl Fn(&Binding) -> io::Result<VerifiedBuild>,
-        host: &mut impl SessionHost<Binding, ManagedRun>,
-    ) -> Result<(), Failure> {
-        let snapshot = self
-            .expected
-            .active()
-            .and_then(|transition| transition.fallback)
-            .ok_or(Failure::Stale)?;
-        let saved =
-            Saved::open(self.store, key, snapshot.id).map_err(|_io| Failure::RecoveryFailed)?;
-        let binding = saved.binding().clone();
-        host.authorize(&binding)
-            .map_err(|_io| Failure::RecoveryFailed)?;
-        if host.stopping() {
-            return Err(Failure::Stopped);
-        }
-        let build = resolve(&binding).map_err(|_io| Failure::RecoveryFailed)?;
-        saved
-            .replay(build, &binding, &|| !host.stopping())
-            .map_err(|_io| Failure::RecoveryFailed)?;
-        Ok(())
     }
 }
 
@@ -148,7 +121,7 @@ impl super::ClaimedRollback<'_> {
     pub(in crate::kernel::supervisor) fn execute_managed(
         self,
         key: &[u8; 32],
-        resolve: impl Fn(&Binding) -> io::Result<VerifiedBuild>,
+        resolve: impl FnOnce(&Binding) -> io::Result<VerifiedBuild>,
         host: &mut impl SessionHost<Binding, ManagedRun>,
     ) -> Result<ManagedRun, Failure> {
         self.execute_with(host, |store, supervisor, owner, snapshot, lifecycle| {

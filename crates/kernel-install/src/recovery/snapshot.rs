@@ -136,6 +136,14 @@ impl Store {
         Ok(())
     }
 
+    /// Pin the exact encrypted file before authenticating and replaying it.
+    pub fn hold_snapshot(&self, id: [u8; 16]) -> io::Result<crate::AdmissionFiles> {
+        if self.uncertain || !self.read()?.snapshot_ids().contains(&id) {
+            return Err(invalid());
+        }
+        crate::AdmissionFiles::snapshot(&self.root, &filename(id))
+    }
+
     /// Orphaned files are never recovery candidates, even if authentic.
     pub fn read_snapshot(&self, key: &[u8; 32], id: [u8; 16]) -> io::Result<Vec<u8>> {
         if self.uncertain || !self.read()?.snapshot_ids().contains(&id) {

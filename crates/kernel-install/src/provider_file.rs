@@ -33,7 +33,7 @@ fn components(relative: &str) -> io::Result<Vec<&str>> {
 }
 
 #[cfg(unix)]
-fn open_below(home: &Path, relative: &str) -> io::Result<File> {
+pub(crate) fn open_below(home: &Path, relative: &str) -> io::Result<File> {
     use rustix::fs::{open, openat, Mode, OFlags};
     let components = components(relative)?;
     let (last, parents) = components.split_last().ok_or_else(invalid)?;
@@ -46,7 +46,7 @@ fn open_below(home: &Path, relative: &str) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn open_below(home: &Path, relative: &str) -> io::Result<File> {
+pub(crate) fn open_below(home: &Path, relative: &str) -> io::Result<File> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -186,7 +186,7 @@ pub struct ProviderFile {
 }
 
 #[derive(PartialEq, Eq)]
-struct Version {
+pub(crate) struct Version {
     id: (u64, u64),
     modified: std::time::SystemTime,
     len: u64,
@@ -195,7 +195,7 @@ struct Version {
 }
 
 impl Version {
-    fn read(file: &File) -> io::Result<Self> {
+    pub(crate) fn read(file: &File) -> io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
         let meta = file.metadata()?;

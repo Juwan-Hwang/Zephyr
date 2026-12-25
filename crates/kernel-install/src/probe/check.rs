@@ -420,6 +420,19 @@ impl CheckedConfig {
         }
     }
 
+    /// Capture every path before the full hash and privilege pass, then
+    /// confirm the same versions after waiting for lifecycle admission.
+    pub fn verify_for_admission(&self) -> io::Result<[crate::AdmissionFiles; 2]> {
+        let build = self.probed.build.hold_files()?;
+        let names = std::iter::once(self.candidate.filename)
+            .chain(self.candidate.dependencies.keys().map(String::as_str));
+        let candidate = crate::AdmissionFiles::directory(self.working_directory(), names)?;
+        self.verify()?;
+        build.confirm()?;
+        candidate.confirm()?;
+        Ok([build, candidate])
+    }
+
     /// Recheck before admission. Neither prior self-check nor a display label
     /// permits changed files, a changed build or a new Linux grant.
     pub fn verify(&self) -> io::Result<()> {

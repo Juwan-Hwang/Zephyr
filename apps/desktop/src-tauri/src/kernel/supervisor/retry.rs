@@ -323,7 +323,7 @@ impl AdmittedRetry<'_, Binding, Delivery> {
     pub fn launch_managed(
         self,
         key: &[u8; 32],
-        resolve: impl Fn(&Binding) -> std::io::Result<VerifiedBuild>,
+        resolve: impl FnOnce(&Binding) -> std::io::Result<VerifiedBuild>,
         host: &mut impl SessionHost<Binding, ManagedRun>,
     ) -> Result<ManagedRun, Failure> {
         self.launch_with(
