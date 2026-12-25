@@ -27,3 +27,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 
 [lints]
 workspace = true
+
+[[example]]
+name = "render_fixture"
+required-features = ["singbox"]
