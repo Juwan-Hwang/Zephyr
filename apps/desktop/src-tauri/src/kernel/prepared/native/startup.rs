@@ -17,7 +17,7 @@ use tokio::sync::watch;
 enum Status {
     Checking,
     Ordinary,
-    Native,
+    Extension,
     Stopped,
     Repair,
 }
@@ -82,15 +82,15 @@ pub(crate) fn require_ordinary(app: &AppHandle) -> Result<(), String> {
         .ok_or_else(|| BLOCKED.to_owned())
 }
 
-pub(super) fn can_enter(app: &AppHandle) -> bool {
+pub(in crate::kernel::prepared) fn can_enter(app: &AppHandle) -> bool {
     !matches!(
         *app.state::<Startup>().0.borrow(),
         Status::Checking | Status::Repair
     )
 }
 
-pub(super) fn handoff(app: &AppHandle) {
-    app.state::<Startup>().0.send_replace(Status::Native);
+pub(in crate::kernel::prepared) fn handoff(app: &AppHandle) {
+    app.state::<Startup>().0.send_replace(Status::Extension);
 }
 
 fn open(home: &Path) -> Result<Option<(Store, Journal)>, Failure> {
@@ -204,7 +204,7 @@ fn reconcile(
     // blocking readiness proof. Release the writer before the start guard.
     drop(writer);
     drop(lifecycle);
-    Ok(Status::Native)
+    Ok(Status::Extension)
 }
 
 #[cfg(test)]
@@ -227,7 +227,7 @@ mod tests {
         assert!(!settled(gate.0.subscribe(), false).await);
         gate.0.send_replace(Status::Stopped);
         assert!(task.await);
-        for state in [Status::Stopped, Status::Native, Status::Ordinary] {
+        for state in [Status::Stopped, Status::Extension, Status::Ordinary] {
             gate.0.send_replace(state);
             assert_eq!(
                 settled(gate.0.subscribe(), false).await,

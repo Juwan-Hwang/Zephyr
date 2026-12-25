@@ -4,6 +4,7 @@ use super::{managed, providers, Admission, AppHandle, Delivery, Issue};
 use crate::core_manager::core::{
     subscription::lock_mode_for_overlay, wait_for_start_lock, StartLockWait, CORE_START_LOCK,
 };
+use crate::kernel::supervisor::recovery::Failure;
 use std::sync::{Arc, Mutex, TryLockError};
 
 /// Drop the mode guard before the start guard. No entry point from a Prism
@@ -13,6 +14,25 @@ pub struct Lifecycle {
     _mode: tokio::sync::OwnedMutexGuard<()>,
     _start: tokio::sync::MutexGuard<'static, ()>,
     files: &'static Mutex<()>,
+}
+
+pub enum HandoffResult {
+    Observing,
+    RolledBack,
+}
+
+/// Admission has no effects on the live process. After the journal reaches
+/// Applying the worker must either publish the verified run or reconcile it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HandoffError {
+    Admission(managed::Error),
+    Transition(Failure),
+}
+
+impl From<Failure> for HandoffError {
+    fn from(failure: Failure) -> Self {
+        Self::Transition(failure)
+    }
 }
 
 pub struct Observation {
@@ -36,9 +56,8 @@ impl Lifecycle {
         })
     }
 
-    /// Sample the host under all three guards. The owner must record the
-    /// handoff or publish unchanged metadata before returning from begin.
-    pub fn admit<T>(
+    /// Publish only revalidated, unchanged metadata under all three guards.
+    pub fn retain<T>(
         &self,
         app: &AppHandle,
         admission: Admission,
@@ -80,6 +99,33 @@ fn try_publish<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_and_stop_epochs_invalidate_even_an_idle_plan() {
+        let base = super::super::Base {
+            instance: 17,
+            stop_epoch: 4,
+            network: 33,
+            run: None,
+        };
+        assert_eq!(base.require(base), Ok(()));
+        for changed in [
+            super::super::Base {
+                network: 34,
+                ..base
+            },
+            super::super::Base {
+                stop_epoch: 5,
+                ..base
+            },
+            super::super::Base {
+                instance: 18,
+                ..base
+            },
+        ] {
+            assert_eq!(base.require(changed), Err(Issue::Stale));
+        }
+    }
 
     #[test]
     fn competing_writer_cannot_enter_publication_or_wait_inside_prism() {

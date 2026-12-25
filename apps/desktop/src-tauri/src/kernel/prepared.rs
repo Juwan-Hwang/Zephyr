@@ -2,6 +2,8 @@
 //! commits an intent, writes a profile or changes a running session.
 pub mod admission;
 pub(crate) mod check;
+#[cfg(target_os = "linux")]
+pub mod handoff;
 pub mod managed;
 pub mod native;
 use super::{install, providers, state::RunRef};
@@ -71,6 +73,7 @@ impl From<PlanError> for Issue {
 struct Base {
     instance: u64,
     stop_epoch: u64,
+    network: u64,
     run: Option<RunRef>,
 }
 
@@ -89,6 +92,7 @@ impl Base {
         Ok(Self {
             instance: core.instance_revision(),
             stop_epoch,
+            network: super::supervisor::network::revision(),
             run: core.run_ref(),
         })
     }
@@ -179,7 +183,6 @@ impl Ready {
 pub struct Admission {
     claim: Claim<PreparedChange, NativeDraft>,
     files: Vec<ProviderFile>,
-    accepted_stale: bool,
 }
 
 impl PreparedChange {
@@ -236,11 +239,7 @@ impl PreparedChange {
             }
         }
         claim.check().map_err(Issue::from)?;
-        Ok(Admission {
-            claim,
-            files,
-            accepted_stale,
-        })
+        Ok(Admission { claim, files })
     }
 }
 
@@ -254,27 +253,22 @@ impl Admission {
         observed: Option<&providers::Running>,
     ) -> Result<Delivery, managed::Error> {
         let change = self.claim.candidate();
-        // Native plans require a separate local launch decision and a durable
-        // reservation. The managed callback cannot bypass either step.
-        if matches!(change.delivery, Delivery::Native { .. }) {
+        // This path can only publish metadata. Checked deliveries require
+        // a durable reservation before the right to admit is consumed.
+        let Delivery::Managed {
+            request,
+            decision: providers::Decision::Retain(keep),
+        } = &change.delivery
+        else {
             return Err(Issue::CheckOnly.into());
-        }
+        };
         change.require(Base::read(app)?, current)?;
-        if let Delivery::Managed { request, decision } = &change.delivery {
-            match decision {
-                providers::Decision::CheckPassed(candidate) => {
-                    candidate.checked(self.accepted_stale)?;
-                }
-                providers::Decision::Retain(keep) => {
-                    let running = observed
-                        .filter(|run| Some(run.run) == change.base.run)
-                        .ok_or(Issue::Stale)?;
-                    keep.revalidate(running)?;
-                }
-            }
-            self.claim.check().map_err(Issue::from)?;
-            ProviderFile::confirm_batch(&self.files, &request.home).map_err(|_e| Issue::Stale)?;
-        }
+        let running = observed
+            .filter(|run| Some(run.run) == change.base.run)
+            .ok_or(Issue::Stale)?;
+        keep.revalidate(running)?;
+        self.claim.check().map_err(Issue::from)?;
+        ProviderFile::confirm_batch(&self.files, &request.home).map_err(|_e| Issue::Stale)?;
         Ok(self.claim.admit().map_err(Issue::from)?.delivery)
     }
 }

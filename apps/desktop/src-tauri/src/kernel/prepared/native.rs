@@ -4,8 +4,9 @@ pub(crate) mod exit;
 mod observe;
 pub(crate) mod startup;
 use super::{
-    admission::Lifecycle, install, managed, AppHandle, Base, Delivery, Issue, NativeDraft,
-    PreparedChange, Previews, Uuid,
+    admission::{HandoffError, HandoffResult, Lifecycle},
+    install, managed, AppHandle, Base, Delivery, Issue, NativeDraft, PreparedChange, Previews,
+    Uuid,
 };
 use crate::{
     core_manager::{
@@ -37,7 +38,6 @@ pub struct NativePlan {
     base: Base,
     candidate: NativeCandidate,
     sockets: BTreeSet<(SocketAddr, NativeTransport)>,
-    network: u64,
 }
 
 fn notice(effects: &NativeEffects, replacing: bool) -> String {
@@ -56,7 +56,7 @@ fn notice(effects: &NativeEffects, replacing: bool) -> String {
     format!("Run the selected sing-box configuration unchanged?\n\n{interruption}\n\nLoopback listeners {count}\nPrivate controller {controller}\nLocal rule sets {sets}\n\nThe configuration can access the network. Zephyr will keep an encrypted recovery copy. No elevation, managed TUN or automatic system proxy changes. Only continue if you trust these files.")
 }
 
-fn eligible(app: &AppHandle) -> Result<(), Issue> {
+pub(super) fn eligible(app: &AppHandle) -> Result<(), Issue> {
     if tun_manager::is_tun_mode()
         || tun_manager::is_tun_toggling()
         || !crate::sys_proxy::ownership_absent(app)
@@ -79,7 +79,6 @@ impl NativePlan {
     pub fn prepare(app: &AppHandle, id: Uuid) -> Result<Self, managed::Error> {
         install::developer_access().map_err(|_disabled| Issue::Unavailable)?;
         eligible(app)?;
-        let network = crate::kernel::supervisor::network::revision();
         let admission = PreparedChange::verify(app, id, None, false)?;
         let (change, ticket) = admission.claim.split();
         let base = change.base;
@@ -125,7 +124,6 @@ impl NativePlan {
             ticket,
             base,
             candidate,
-            network,
             sockets,
         })
     }
@@ -167,7 +165,6 @@ impl NativePlan {
             ticket,
             base,
             candidate,
-            network,
             sockets,
         } = self;
         ticket.check().map_err(Issue::from)?;
@@ -191,9 +188,6 @@ impl NativePlan {
             }
             let applying = lifecycle.with_config(|| {
                 base.require(Base::read(app)?)?;
-                if network != crate::kernel::supervisor::network::revision() {
-                    return Err(Issue::Stale.into());
-                }
                 ticket.admit().map_err(Issue::from)?;
                 Ok(pending
                     .take()
@@ -212,29 +206,10 @@ impl NativePlan {
     }
 }
 
-pub enum NativeResult {
-    Observing,
-    RolledBack,
-}
-
-/// Admission has no effects on the live process. After the journal reaches
-/// Applying the worker must either publish the verified run or reconcile it.
-#[derive(Debug, PartialEq, Eq)]
-pub enum NativeError {
-    Admission(managed::Error),
-    Transition(Failure),
-}
-
-impl From<Failure> for NativeError {
-    fn from(failure: Failure) -> Self {
-        Self::Transition(failure)
-    }
-}
-
 impl NativePlan {
     /// Execute on one blocking worker. The authenticated image is the source
     /// of this local attachment. It owns no managed settings or proxy state.
-    pub fn run(self, app: &AppHandle) -> Result<NativeResult, NativeError> {
+    pub fn run(self, app: &AppHandle) -> Result<HandoffResult, HandoffError> {
         if !startup::can_enter(app) {
             return Err(Failure::Frozen.into());
         }
@@ -250,7 +225,7 @@ impl NativePlan {
             .map_err(|_error| Failure::Stale)?;
         let (_lifecycle, applying) = self
             .enter(app, &mut store)
-            .map_err(NativeError::Admission)?;
+            .map_err(HandoffError::Admission)?;
         startup::handoff(app);
         let change = applying.change();
         let attempted = applying.launch(&mut store, supervisor, &mut host);
@@ -259,7 +234,7 @@ impl NativePlan {
                 StabilityWindow::native(&live).filter(|_window| host.publish(live).is_ok());
             if let Some(verified) = window {
                 observe::schedule(app.clone(), verified, base.stop_epoch);
-                return Ok(NativeResult::Observing);
+                return Ok(HandoffResult::Observing);
             }
         }
         let journal = store.read().map_err(|_error| Failure::Frozen)?;
@@ -293,7 +268,7 @@ impl NativePlan {
         }
         .native(&home, &key, &mut host, false)?;
         host.publish(restored).map_err(|_error| Failure::Frozen)?;
-        Ok(NativeResult::RolledBack)
+        Ok(HandoffResult::RolledBack)
     }
 }
 

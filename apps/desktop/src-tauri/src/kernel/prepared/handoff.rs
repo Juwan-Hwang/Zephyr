@@ -1,0 +1,232 @@
+//! Checked managed restarts. The policy owner supplies fresh intent and
+//! authorization. No caller can promote a read-only preview into a restart.
+use super::{
+    admission::{HandoffError, HandoffResult, Lifecycle},
+    install,
+    managed::{Error, Request},
+    native::{eligible, startup},
+    providers::{recovery::Binding, Decision},
+    AppHandle, Base, CoreState, Delivery, Issue, NativeDraft, PreparedChange, ProviderFile, Uuid,
+};
+use crate::{
+    core_manager::core::{core_process::user_stopped_since, crypto, session::SessionOwner},
+    kernel::supervisor::{
+        observe::StabilityWindow,
+        recovery::{
+            managed::{ManagedApplying, ManagedCandidate, ManagedRun},
+            Failure, Rollback, SessionHost as _,
+        },
+        ProcessOwner, Supervisor,
+    },
+};
+use std::{io, sync::Arc};
+use tauri::Manager as _;
+use zephyr_kernel::recovery::{Journal, Resume, Snapshot};
+use zephyr_kernel_install::{plans::AdmissionTicket, recovery::Store, VerifiedBuild};
+
+pub struct ManagedPlan {
+    ticket: AdmissionTicket<PreparedChange, NativeDraft>,
+    base: Base,
+    request: Arc<Request>,
+    binding: Binding,
+    files: Vec<ProviderFile>,
+    accepted_stale: bool,
+    candidate: ManagedCandidate,
+}
+
+impl ManagedPlan {
+    /// On a blocking worker after consent. Bind the unmodified source and
+    /// the checked delivery without extending the plan's expiration.
+    pub fn prepare(
+        app: &AppHandle,
+        id: Uuid,
+        current: &Request,
+        original: &[u8],
+        accepted_stale: bool,
+    ) -> Result<Self, Error> {
+        install::developer_access().map_err(|_disabled| Issue::Unavailable)?;
+        eligible(app)?;
+        let admission = PreparedChange::verify(app, id, Some(current), accepted_stale)?;
+        let (change, ticket) = admission.claim.split();
+        let Delivery::Managed {
+            request,
+            decision: Decision::CheckPassed(checked),
+        } = change.delivery
+        else {
+            return Err(Issue::CheckOnly.into());
+        };
+        let base = change.base;
+        let instance = base
+            .instance
+            .checked_add(if base.run.is_some() { 2 } else { 1 })
+            .ok_or(Issue::Stale)?;
+        let owner = ProcessOwner {
+            operation: id.as_u64_pair().0,
+            ..ProcessOwner::primary(instance)
+        };
+        let binding = Binding {
+            profile: request.profile.clone(),
+            source_revision: request.source_revision,
+            selection_revision: request.selection_revision,
+            intent_revision: request.sequence,
+        };
+        let key = crypto::kernel_snapshot_key().ok_or(Issue::Recovery)?;
+        let candidate = ManagedCandidate::prepare(original, *checked, &key, owner, binding.clone())
+            .map_err(|_check| Issue::Check)?;
+        ticket.check().map_err(Issue::from)?;
+        Ok(Self {
+            ticket,
+            base,
+            request,
+            binding,
+            files: admission.files,
+            accepted_stale,
+            candidate,
+        })
+    }
+
+    fn enter(
+        self,
+        app: &AppHandle,
+        store: &mut Store,
+        previous: Option<Snapshot>,
+        authorize: &dyn Fn(&Binding) -> io::Result<()>,
+        read: impl FnOnce() -> Result<Arc<Request>, Issue>,
+    ) -> Result<(Lifecycle, ManagedApplying), Error> {
+        let Self {
+            ticket,
+            base,
+            request,
+            binding,
+            files,
+            accepted_stale,
+            candidate,
+        } = self;
+        ticket.check().map_err(Issue::from)?;
+        base.require(Base::read(app)?)?;
+        let journal = if previous.is_some() {
+            store.read()
+        } else {
+            store.reconcile_stop()
+        }
+        .map_err(|_disk| Issue::Recovery)?;
+        let mut reserved = Some(
+            candidate
+                .reserve(store, &journal, previous, None)
+                .map_err(|_disk| Issue::Recovery)?,
+        );
+        let result = (|| {
+            let lifecycle = tokio::runtime::Handle::current().block_on(Lifecycle::acquire(app))?;
+            authorize(&binding).map_err(|_denied| Issue::Privilege)?;
+            let applying = lifecycle.with_config(|| {
+                request.require(read()?.as_ref())?;
+                ProviderFile::confirm_batch(&files, &request.home).map_err(|_file| Issue::Stale)?;
+                let slot = app.state::<CoreState>();
+                let state = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
+                base.require(Base::capture(&state)?)?;
+                if state.extension_session().map(|session| session.snapshot) != previous {
+                    return Err(Issue::Stale.into());
+                }
+                let retiring = state
+                    .process()
+                    .and_then(crate::kernel::supervisor::ManagedChild::identity);
+                drop(state);
+                ticket.admit().map_err(Issue::from)?;
+                reserved
+                    .take()
+                    .ok_or(Issue::Stale)?
+                    .begin(store, retiring, accepted_stale)
+                    .map_err(|error| match error.kind() {
+                        io::ErrorKind::AddrInUse => Issue::Occupied,
+                        io::ErrorKind::InvalidData => Issue::Stale,
+                        _ => Issue::Recovery,
+                    })
+                    .map_err(Error::from)
+            })?;
+            Ok((lifecycle, applying))
+        })();
+        if let Some(unused) = reserved {
+            unused.cancel(store).map_err(|_disk| Issue::Recovery)?;
+        }
+        result
+    }
+
+    /// The read callback samples already prepared host state under the file
+    /// lock. Authorization runs outside that lock. A new source or intent
+    /// invalidates this operation even if the active process did not change.
+    pub fn run(
+        self,
+        app: &AppHandle,
+        read: impl FnOnce() -> Result<Arc<Request>, Issue>,
+        authorize: impl Fn(&Binding) -> io::Result<()>,
+        resolve: impl FnOnce(&Binding) -> io::Result<VerifiedBuild>,
+        observe: impl FnOnce(StabilityWindow, u64),
+    ) -> Result<HandoffResult, HandoffError> {
+        if !startup::can_enter(app) {
+            return Err(Failure::Frozen.into());
+        }
+        let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
+        let home = install::root(app).map_err(|_root| Failure::Frozen)?;
+        let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
+        let base = self.base;
+        let state = app.state::<CoreState>();
+        let stopping = || user_stopped_since(base.stop_epoch);
+        let allowed = |binding: &Binding| {
+            eligible(app).map_err(|_guard| io::ErrorKind::PermissionDenied)?;
+            authorize(binding)
+        };
+        let mut store = Store::acquire(&home).map_err(|_disk| Failure::Frozen)?;
+        let mut host =
+            SessionOwner::<ManagedRun>::capture(&state.0, base.instance, &stopping, &allowed)
+                .map_err(|_owner| Failure::Stale)?;
+        let (lifecycle, applying) = self
+            .enter(app, &mut store, host.snapshot(), &allowed, read)
+            .map_err(HandoffError::Admission)?;
+        startup::handoff(app);
+        let change = applying.change();
+        if let Ok(live) = applying.launch(&mut store, supervisor, &mut host) {
+            if let Some(window) =
+                StabilityWindow::managed(&live).filter(|_| host.publish(live).is_ok())
+            {
+                drop(store);
+                drop(lifecycle);
+                observe(window, base.stop_epoch);
+                return Ok(HandoffResult::Observing);
+            }
+        }
+        let journal = store.read().map_err(|_disk| Failure::Frozen)?;
+        let transition = journal
+            .active()
+            .filter(|t| t.change == change)
+            .ok_or(Failure::Frozen)?;
+        if host.stopping() || journal.resume() == Resume::Stopped {
+            if journal.resume() != Resume::Stopped {
+                store
+                    .update(&journal, Journal::stop)
+                    .map_err(|_disk| Failure::Frozen)?;
+            }
+            host.retire(transition).map_err(|_retire| Failure::Frozen)?;
+            return Err(Failure::Stopped.into());
+        }
+        let instance = change
+            .target
+            .run
+            .instance
+            .checked_add(1)
+            .ok_or(Failure::Frozen)?;
+        let restored = Rollback {
+            store: &mut store,
+            expected: &journal,
+            owner: ProcessOwner {
+                operation: change.operation,
+                ..ProcessOwner::primary(instance)
+            },
+            supervisor,
+        }
+        .managed(&key, resolve, &mut host, false)?;
+        host.publish(restored).map_err(|_proof| Failure::Frozen)?;
+        drop(store);
+        drop(lifecycle);
+        Ok(HandoffResult::RolledBack)
+    }
+}
