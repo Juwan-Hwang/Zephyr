@@ -20,7 +20,7 @@ use zephyr_kernel::{
 };
 use zephyr_kernel_install::{
     recovery::{Retry, RetryRole, Store},
-    CheckedConfig, NativeImage, VerifiedBuild,
+    AdmissionFiles, CheckedConfig, NativeImage, VerifiedBuild,
 };
 
 impl ExitReport {
@@ -202,10 +202,10 @@ impl RetryRequest {
         key: &[u8; 32],
         active: &dyn Fn() -> bool,
     ) -> Result<PreparedRetry, Failure> {
-        self.prepare_with(store, active, |writer, id| {
+        self.prepare_with(store, active, |writer, id, snapshot| {
             let image = NativeImage::open(&writer, key, id).map_err(|_error| Failure::Frozen)?;
             drop(writer);
-            native_material(image, root, active)
+            native_material(image, root, snapshot, active)
         })
     }
 
@@ -219,10 +219,10 @@ impl RetryRequest {
         resolve: impl FnOnce(&Binding) -> std::io::Result<VerifiedBuild>,
         active: &dyn Fn() -> bool,
     ) -> Result<PreparedRetry<Binding, Delivery>, Failure> {
-        self.prepare_with(store, active, |writer, id| {
+        self.prepare_with(store, active, |writer, id, snapshot| {
             let saved = Saved::open(&writer, key, id).map_err(|_io| Failure::Frozen)?;
             drop(writer);
-            managed_material(saved, resolve, active)
+            managed_material(saved, resolve, snapshot, active)
         })
     }
 
@@ -251,13 +251,16 @@ impl RetryRequest {
     ) -> Result<Restart, Failure> {
         use zephyr_kernel_install::recovery::ExtensionImage;
         let revision = self.require(&store, active)?;
+        let snapshot = store
+            .hold_snapshot(self.previous.id)
+            .map_err(|_io| Failure::Frozen)?;
         let image = ExtensionImage::open(&store, key, self.previous.id)
             .map_err(|_image| Failure::Frozen)?;
         drop(store);
         match image {
             ExtensionImage::Native(native) => {
                 let material = if self.ticket.is_some() {
-                    Some(Box::new(native_material(native, root, active)?))
+                    Some(Box::new(native_material(native, root, snapshot, active)?))
                 } else {
                     None
                 };
@@ -274,6 +277,7 @@ impl RetryRequest {
                     Some(Box::new(managed_material(
                         saved,
                         access.resolve.as_ref(),
+                        snapshot,
                         active,
                     )?))
                 } else {
@@ -295,11 +299,14 @@ impl RetryRequest {
         self,
         store: Store,
         active: &dyn Fn() -> bool,
-        read: impl FnOnce(Store, [u8; 16]) -> Result<Material<B, D>, Failure>,
+        read: impl FnOnce(Store, [u8; 16], AdmissionFiles) -> Result<Material<B, D>, Failure>,
     ) -> Result<PreparedRetry<B, D>, Failure> {
         let revision = self.require(&store, active)?;
         let material = if self.ticket.is_some() {
-            Some(Box::new(read(store, self.previous.id)?))
+            let snapshot = store
+                .hold_snapshot(self.previous.id)
+                .map_err(|_io| Failure::Frozen)?;
+            Some(Box::new(read(store, self.previous.id, snapshot)?))
         } else {
             None
         };
@@ -314,6 +321,7 @@ impl RetryRequest {
 fn native_material(
     image: NativeImage,
     root: &Path,
+    snapshot: AdmissionFiles,
     active: &dyn Fn() -> bool,
 ) -> Result<Material<NativeBinding, CheckedConfig>, Failure> {
     let binding: NativeBinding =
@@ -330,7 +338,11 @@ fn native_material(
         .map_err(|_error| Failure::Frozen)?
         .bindings()
         .clone();
+    let [build, delivery] = checked
+        .verify_for_admission()
+        .map_err(|_io| Failure::Frozen)?;
     Ok(Material {
+        files: [snapshot, build, delivery],
         checked,
         binding,
         sockets,
@@ -341,6 +353,7 @@ fn native_material(
 fn managed_material(
     saved: Saved,
     resolve: impl FnOnce(&Binding) -> std::io::Result<VerifiedBuild>,
+    snapshot: AdmissionFiles,
     active: &dyn Fn() -> bool,
 ) -> Result<Material<Binding, Delivery>, Failure> {
     let binding = saved.binding().clone();
@@ -349,7 +362,12 @@ fn managed_material(
         .replay(build, &binding, active)
         .map_err(|_io| Failure::Frozen)?;
     let sockets = checked.audited.loopback_bindings().ok_or(Failure::Frozen)?;
+    let [build, delivery] = checked
+        .checked
+        .verify_for_admission()
+        .map_err(|_io| Failure::Frozen)?;
     Ok(Material {
+        files: [snapshot, build, delivery],
         checked,
         binding,
         sockets,
@@ -357,6 +375,9 @@ fn managed_material(
 }
 
 struct Material<B, D> {
+    // Hold the encrypted input, installation and exact checked directory
+    // through the charge. A changed version requires fresh preparation.
+    files: [AdmissionFiles; 3],
     checked: D,
     binding: B,
     sockets: BTreeSet<(SocketAddr, NativeTransport)>,
@@ -401,6 +422,11 @@ impl<B, D> PreparedRetry<B, D> {
         }
         let action = match (ticket, self.material) {
             (Some(permit), Some(material)) => {
+                material
+                    .files
+                    .iter()
+                    .try_for_each(AdmissionFiles::confirm)
+                    .map_err(|_io| Failure::Stale)?;
                 host.authorize(&material.binding)
                     .map_err(|_error| Failure::Frozen)?;
                 check_listeners(&material.sockets, None).map_err(|_error| Failure::Frozen)?;
@@ -685,16 +711,8 @@ mod tests {
                         }
                     }
                 }
-                retry
-                    .prepare_with(writer, &|| true, |_, id| {
-                        assert_eq!(id, target.id);
-                        Ok(Material {
-                            binding: (),
-                            checked: (),
-                            sockets: BTreeSet::new(),
-                        })
-                    })
-                    .map(|plan| plan.previous())
+                retry.require(&writer, &|| true)?;
+                Ok(retry.previous)
             })
             .await;
             if action == "cancel" {

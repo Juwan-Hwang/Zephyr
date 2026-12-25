@@ -1127,6 +1127,7 @@ fn check_managed_cold_plan(
     root: &Path,
     key: &[u8; 32],
     exit: &super::ExitReport,
+    supervisor: &Supervisor,
 ) -> std::io::Result<()> {
     use super::retry::{Restart, RetryRequest};
     use crate::core_manager::core::session::ManagedAccess;
@@ -1174,8 +1175,26 @@ fn check_managed_cold_plan(
             &|| true,
         )
         .unwrap();
-    assert!(matches!(prepared, Restart::Managed(..)));
-    assert_eq!(Store::acquire(root)?.read()?, before);
+    let Restart::Managed(plan, _) = prepared else {
+        panic!("unexpected recovery protocol")
+    };
+    // Replacing even a byte-identical image during the admission wait
+    // invalidates the receipt. The denied attempt cannot consume a retry.
+    let image = root.join(".recovery").join(format!(
+        "snapshot.v1-{}",
+        uuid::Uuid::from_bytes(plan.previous().id).simple()
+    ));
+    let copy = root.join("replacement");
+    fs::copy(&image, &copy)?;
+    fs::rename(copy, image)?;
+    let slot = std::sync::Mutex::new(crate::core_manager::CoreData::new());
+    let mut host = ManagedSlot::capture(&slot, 0, &|| false, &|_| panic!("changed image"))?;
+    let mut writer = Store::acquire(root)?;
+    assert!(matches!(
+        plan.admit(&mut writer, supervisor, &mut host),
+        Err(super::recovery::Failure::Stale)
+    ));
+    assert_eq!(writer.read()?, before);
     Ok(())
 }
 
@@ -1221,7 +1240,7 @@ fn check_managed_restart(
         }
     });
     assert!(exit.abrupt_primary());
-    check_managed_cold_plan(root, key, &exit)?;
+    check_managed_cold_plan(root, key, &exit, supervisor)?;
     let request = RetryRequest::schedule(&Store::acquire(root)?, &exit).unwrap();
     std::thread::sleep(
         request
