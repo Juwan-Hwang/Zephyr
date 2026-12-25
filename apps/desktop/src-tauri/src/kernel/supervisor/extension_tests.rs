@@ -265,7 +265,7 @@ async fn verify_old_address(
     let mut client = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, mixed)).await?;
     client
         .write_all(
-            format!("CONNECT {target}:8080 HTTP/1.1\r\nHost: {target}:8080\r\n\r\n").as_bytes(),
+            format!("GET http://{target}:8080/ HTTP/1.1\r\nHost: {target}:8080\r\nConnection: close\r\n\r\n").as_bytes(),
         )
         .await?;
     if forwarded {
