@@ -70,8 +70,32 @@ def query(family, ip, port, kind):
         else:
             client.send(request)
             reply = client.recv(4096)
-    if (reply[:2] != header[:2] or reply[6:8] != b'\0\1'
-            or not reply[12:].startswith(QUESTIONS[kind]) or not reply.endswith(ANSWER[-4:])):
+    validate_answer(request, reply)
+
+
+def validate_answer(request, reply):
+    """Expect exactly one complete A record for the fixture question."""
+    if len(reply) < 12:
+        raise ValueError('short DNS header')
+    ident, flags, questions, answers, authority, extra = struct.unpack_from('!6H', reply)
+    if (ident != int.from_bytes(request[:2], 'big') or flags & 0xFA0F != 0x8000
+            or (questions, answers, authority, extra) != (1, 1, 0, 0)):
+        raise ValueError('wrong DNS header')
+    if reply[12:len(request)] != request[12:]:
+        raise ValueError('wrong DNS question')
+    offset = len(request)
+    # Only these two owner encodings are emitted by our loopback fixtures.
+    name = request[12:-4]
+    if reply.startswith(b'\xc0\x0c', offset):
+        offset += 2
+    elif reply.startswith(name, offset):
+        offset += len(name)
+    else:
+        raise ValueError('wrong DNS answer name')
+    if len(reply) != offset + 14:
+        raise ValueError('wrong DNS answer length')
+    kind, category, _, size, address = struct.unpack_from('!HHIH4s', reply, offset)
+    if (kind, category, size, address) != (1, 1, 4, socket.inet_aton('192.0.2.1')):
         raise ValueError('wrong DNS answer')
 
 
@@ -118,6 +142,24 @@ def running(executable, directory, ip, port):
 
 
 class DnsOracle(unittest.TestCase):
+    def test_answer_requires_a_successful_complete_matching_record(self):
+        for question in QUESTIONS.values():
+            request = bytes.fromhex('000101000001000000000000') + question
+            header = bytes.fromhex('000181800001000100000000')
+            good = header + question + ANSWER
+            validate_answer(request, good)
+            validate_answer(request, header + question + question[:-4] + ANSWER[2:])
+            invalid = [good[:9], good[:-1], good + b'x', header + question + ANSWER[-4:]]
+            # Wrong ID, QR, TC, SERVFAIL, counts, question, owner, type, class, size, IP.
+            for offset, mask in [(1, 1), (2, 0x80), (2, 2), (3, 2), (5, 1), (7, 1),
+                                 (13, 1), (-15, 1), (-13, 1), (-11, 1), (-5, 1), (-1, 1)]:
+                changed = bytearray(good)
+                changed[offset] ^= mask
+                invalid.append(bytes(changed))
+            for reply in invalid:
+                with self.assertRaises(ValueError):
+                    validate_answer(request, reply)
+
     def test_receiver_reports_only_observed_questions(self):
         with resolver(socket.AF_INET, '127.0.0.1') as (port, received):
             query(socket.AF_INET, '127.0.0.1', port, 'udp')
