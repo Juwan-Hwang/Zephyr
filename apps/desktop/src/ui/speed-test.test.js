@@ -13,16 +13,17 @@ const api = vi.hoisted(() => ({
     speedTestDownload: vi.fn(),
     speedTestCancel: vi.fn(),
     listen: vi.fn(),
+    expireProviderSnapshot: vi.fn(),
 }));
 const settings = vi.hoisted(() => ({ value: /** @type {any} */ ({}) }));
 
 vi.mock('../api.js', () => api);
-vi.mock('./cache.js', () => ({ getSettingsCached: vi.fn(async () => settings.value) }));
+vi.mock('./cache.js', () => ({ getSettingsCached: vi.fn(async () => settings.value), invalidateProxiesCache: vi.fn() }));
 vi.mock('./settings-helpers.js', () => ({ saveSettingsChecked: vi.fn(async () => {}) }));
 
 const st = await import('./speed-test.js');
 const { saveSettingsChecked } = await import('./settings-helpers.js');
-const { getSettingsCached } = await import('./cache.js');
+const { getSettingsCached, invalidateProxiesCache } = await import('./cache.js');
 
 beforeEach(() => {
     vi.clearAllMocks();
@@ -88,6 +89,24 @@ describe('startSpeedTest', () => {
         expect(st.speedOf('a')?.state).toBe('done');
         expect(st.speedOf('b')).toBeUndefined();
         expect(st.sortBySpeed(['b', 'a'])).toEqual(['a', 'b']);
+    });
+
+    it('retires a failed download when a provider replaces its node', async () => {
+        api.speedTestDownload.mockResolvedValueOnce({ bytes: 0, elapsedMs: 0, cancelled: false, peakBps: 0 });
+        await st.startSpeedTest(['a']);
+        expect(st.speedOf('a')?.state).toBe('failed');
+        st.reconcileSpeedResults({ a: { id: st.speedOf('a')?.nodeId } });
+        expect(st.speedOf('a')?.state).toBe('failed');
+        st.reconcileSpeedResults({ a: { id: 'replacement' } });
+        expect(st.speedOf('a')).toBeUndefined();
+    });
+
+    it('drops the cached node list when a result is published, so no older read retires it', async () => {
+        await st.startSpeedTest(['a']);
+        expect(st.speedOf('a')?.state).toBe('done');
+        expect(invalidateProxiesCache).toHaveBeenCalled();
+        // A provider request begun before the result is not joined by the next read either.
+        expect(api.expireProviderSnapshot).toHaveBeenCalled();
     });
 
     it('discards a measurement when the adapter changes during the download', async () => {
@@ -590,7 +609,7 @@ describe('startSpeedTest', () => {
     it('marks a node whose download fails', async () => {
         api.speedTestDownload.mockRejectedValueOnce(new Error('HTTP 403'));
         await st.startSpeedTest(['a']);
-        expect(st.speedOf('a')).toEqual({ state: 'failed' });
+        expect(st.speedOf('a')).toMatchObject({ state: 'failed' });
     });
 
     it('stop ends the run and clears nodes that never got their turn', async () => {

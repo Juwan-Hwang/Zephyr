@@ -19,6 +19,8 @@ vi.mock('../api.js', () => ({
     restartCore: vi.fn(),
     getProxies: vi.fn(),
     getProxiesMerged: vi.fn().mockImplementation((data) => Promise.resolve(data)),
+    freshProxyRecords: vi.fn((data) => data?.proxies || {}),
+    expireProviderSnapshot: vi.fn(),
     SPECIAL_PROXY_NAMES: Object.freeze(new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE'])),
     proxySwitchMark: vi.fn(() => 0),
     proxySwitchedSince: vi.fn(() => false),
@@ -89,6 +91,10 @@ vi.mock('./proxy-groups.js', async () => ({
     fetchProxyGroups: vi.fn(),
     isWritableGroupType: vi.fn(() => true),
 }));
+vi.mock('./unlock/runner.js', async (importOriginal) => {
+    const actual = /** @type {any} */ (await importOriginal());
+    return { ...actual, reconcileUnlockResults: vi.fn(actual.reconcileUnlockResults) };
+});
 vi.mock('./speed-test.js', () => ({
     onSpeedTestChange: vi.fn(() => () => {}), speedOf: vi.fn(() => null), reconcileSpeedResults: vi.fn(),
     isSpeedTestRunning: vi.fn(() => false), isSpeedTestBusy: vi.fn(() => false),
@@ -127,13 +133,16 @@ vi.mock('./known-selection.js', () => {
 // Import after mocks are set up
 import { switchProxy, invoke, getProxies, getConfig, proxySwitchedSince, providerGeneration, coreReplacements } from '../api.js';
 import { proxyLogger } from '../utils/logger.js';
-import { getConfigCached, getProxiesCached, getSettingsCached, invalidateConfigCacheOnly, invalidateCoreCaches, invalidateProxiesCache } from './cache.js';
+import { getConfigCached, getProxiesCached, getSettingsCached, invalidateConfigCacheOnly, invalidateCoreCaches, invalidateProxiesCache, proxiesCacheRevision } from './cache.js';
 import { Bus } from './events.js';
 import { fetchProxyGroups } from './proxy-groups.js';
 import { saveProxySelection } from './proxy-memory.js';
 import { appStore } from './state.js';
 import { knownSelectionRevision } from './known-selection.js';
-import { startProviderPoll, stopProviderPoll, handleFailoverAction, syncCoreConfig, renderProxies, updateSysProxyUI, initProxyControls } from './proxies.js';
+import { startProviderPoll, stopProviderPoll, handleFailoverAction, syncCoreConfig, renderProxies, updateSysProxyUI, initProxyControls, syncProxiesLive, stopProxiesLiveSync, startProxiesLiveSync } from './proxies.js';
+import { reconcileSpeedResults, sortBySpeed } from './speed-test.js';
+import { reconcileUnlockResults } from './unlock/runner.js';
+import { smartRank } from './prism.js';
 
 // Registered when the module loads, before any test clears the mocks.
 const onDiagnosticsInvalidated = vi.mocked(Bus.on).mock.calls.find(([name]) => name === 'diagnostics-invalidated')?.[1];
@@ -218,6 +227,28 @@ describe('proxy configuration readiness', () => {
                     else expect(showNotification).toHaveBeenCalledWith('speedTestGroupChanged', 'info');
                 } else expect(startSpeedTest).toHaveBeenCalledExactlyOnceWith(['Z', 'A'], { maxSecs: 5, file: null });
             }
+            // A background read finds new members while their redraw waits for
+            // the pointer: the download test takes them, not a node that left.
+            document.getElementById('proxy-search').value = '';
+            fetchProxyGroups.mockResolvedValue(resolved);
+            await renderProxies();
+            startSpeedTest.mockClear();
+            showConfirmModal.mockReset().mockResolvedValue(true);
+            const list = document.getElementById('proxies-list');
+            list.dispatchEvent(new Event('pointerenter'));
+            getProxiesCached.mockResolvedValue({ proxies: { ...data.proxies, Main: { ...data.proxies.Main, all: ['A', 'Y'] }, Y: { type: 'Shadowsocks', history: [{ delay: 30 }] } } });
+            await syncProxiesLive();
+            expect([...list.querySelectorAll(':scope > [data-name]')].map((el) => el.dataset.name)).toEqual(['Z', 'A']);
+            document.getElementById('speed-test-btn').click();
+            await vi.waitFor(() => expect(startSpeedTest).toHaveBeenCalledExactlyOnceWith(['A', 'Y'], { maxSecs: 5, file: null }));
+            // The members come back before the redraw: so does the test.
+            startSpeedTest.mockClear();
+            getProxiesCached.mockResolvedValue(data);
+            await syncProxiesLive();
+            await vi.waitFor(() => expect(document.getElementById('speed-test-btn').disabled).toBe(false));
+            document.getElementById('speed-test-btn').click();
+            await vi.waitFor(() => expect(startSpeedTest).toHaveBeenCalledExactlyOnceWith(['Z', 'A'], { maxSecs: 5, file: null }));
+            list.dispatchEvent(new Event('pointerleave'));
         } finally {
             finishSettings?.({ maxSecs: 5, file: null }); confirm?.(false); finishRead?.(data); await rendering;
             await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1321,5 +1352,642 @@ describe('diagnostics invalidation', () => {
         expect(invalidateProxiesCache).toHaveBeenCalled();
         expect(invalidateConfigCacheOnly).toHaveBeenCalled();
         expect(invalidateCoreCaches).not.toHaveBeenCalled();
+    });
+});
+
+describe('live sync with the core\'s background latency results', () => {
+    const node = (delay) => ({ type: 'Shadowsocks', history: delay === null ? [] : [{ delay }] });
+    let values;
+    let data;
+    let settings;
+
+    async function setup({ sortMode = 'default', hide = true } = {}) {
+        values = new Map([['uiGroupName', 'Main'], ['currentOutboundMode', 'rule'], ['currentSortMode', sortMode]]);
+        appStore.get.mockImplementation((key) => values.get(key));
+        appStore.set.mockImplementation((key, value) => values.set(key, value));
+        data = { proxies: {
+            Main: { type: 'Selector', all: ['A', 'B', 'C'], now: 'A' },
+            A: node(20), B: node(30), C: node(40),
+        } };
+        settings = { hide_timeout_nodes: hide };
+        getProxiesCached.mockReset().mockImplementation(async () => data);
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'rule' });
+        getSettingsCached.mockReset().mockImplementation(async () => settings);
+        fetchProxyGroups.mockReset().mockImplementation(async () => ({
+            uiGroupName: 'Main', mainGroup: 'Main', current: data.proxies.Main.now, proxies: [...data.proxies.Main.all], groups: [],
+        }));
+        providerGeneration.mockReturnValue(0);
+        document.body.innerHTML = '<section data-page="proxies"><span id="proxy-hidden-chip" class="hidden"></span><input id="proxy-search"><div id="proxies-list"></div></section>';
+        await renderProxies();
+        return document.getElementById('proxies-list');
+    }
+    const names = (list) => [...list.querySelectorAll(':scope > [data-name]')].map((el) => el.dataset.name);
+    const shownOrder = (list) => [...list.querySelectorAll(':scope > [data-name]')]
+        .sort((a, b) => Number(a.style.order) - Number(b.style.order)).map((el) => el.dataset.name);
+    const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 5)); };
+    /** Wait (real timers) for a background redraw to put cards back. */
+    const cardsBack = async (list) => {
+        for (let i = 0; i < 20 && names(list).length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+    };
+    /** The core's config read fails while a redraw is owed: the list shows the error state. */
+    const intoErrorState = async (list) => {
+        getConfigCached.mockRejectedValue(new Error('config down'));
+        data.proxies.C = node(0);
+        await syncProxiesLive();
+        expect(names(list)).toEqual([]);
+    };
+
+    afterEach(() => {
+        stopProxiesLiveSync();
+        stopProviderPoll();
+        vi.useRealTimers();
+        appStore.get.mockReset(); appStore.set.mockReset(); getProxiesCached.mockReset();
+        getConfigCached.mockReset(); getSettingsCached.mockReset(); fetchProxyGroups.mockReset();
+        document.body.innerHTML = '';
+    });
+
+    it('paints a changed delay and status dot in place, without redrawing the card', async () => {
+        const list = await setup({ hide: false });
+        const card = list.querySelector('[data-name="B"]').firstElementChild;
+        expect(card.querySelector('#latency-B').textContent).toBe('30ms');
+        data.proxies.B = node(650);
+        await syncProxiesLive();
+        const after = list.querySelector('[data-name="B"]').firstElementChild;
+        expect(after).toBe(card);
+        expect(after.querySelector('#latency-B').textContent).toBe('650ms');
+        expect(after.querySelector('.delay-dot').dataset.tier).toBe('bad');
+        expect(list.querySelector('[data-name="B"]').dataset.latency).toBe('650');
+    });
+
+    it('does not touch the cards while a latency test owns them', async () => {
+        const list = await setup({ hide: false });
+        values.set('isTestingLatency', true);
+        data.proxies.B = node(650);
+        await syncProxiesLive();
+        expect(list.querySelector('#latency-B').textContent).toBe('30ms');
+    });
+
+    it('hides a node that timed out in the background, keeps the current node and says how many are hidden', async () => {
+        const list = await setup();
+        data.proxies.A = node(0); // the current node stays even when it times out
+        data.proxies.B = node(0);
+        await syncProxiesLive();
+        expect(names(list)).toEqual(['A', 'C']);
+        const chip = document.getElementById('proxy-hidden-chip');
+        expect(chip.classList.contains('hidden')).toBe(false);
+        expect(chip.textContent).toContain('hiddenTimeoutNodes');
+
+        // It comes back, fading in, once the core measures it again.
+        data.proxies.B = node(35);
+        await syncProxiesLive();
+        expect(names(list)).toEqual(['A', 'B', 'C']);
+        expect(list.querySelector('[data-name="B"]').classList.contains('is-live-entering')).toBe(true);
+    });
+
+    it('waits until the pointer has left the list before cards disappear', async () => {
+        const list = await setup();
+        vi.useFakeTimers();
+        list.dispatchEvent(new Event('pointerenter'));
+        data.proxies.C = node(0);
+        await syncProxiesLive();
+        // Painted at once, still on screen.
+        expect(names(list)).toEqual(['A', 'B', 'C']);
+        expect(list.querySelector('#latency-C').textContent).toBe('Timeout');
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(names(list)).toEqual(['A', 'B', 'C']);
+        list.dispatchEvent(new Event('pointerleave'));
+        for (let i = 0; i < 10 && names(list).length === 3; i++) await vi.advanceTimersByTimeAsync(500);
+        expect(names(list)).toEqual(['A', 'B']);
+    });
+
+    it('moves cards to their new place in the latency sort only once the list is idle', async () => {
+        const list = await setup({ sortMode: 'latency', hide: false });
+        expect(shownOrder(list)).toEqual(['A', 'B', 'C']);
+        vi.useFakeTimers();
+        list.dispatchEvent(new Event('scroll'));
+        data.proxies.C = node(10);
+        await syncProxiesLive();
+        expect(list.querySelector('#latency-C').textContent).toBe('10ms');
+        expect(shownOrder(list)).toEqual(['A', 'B', 'C']);
+        await vi.advanceTimersByTimeAsync(3000);
+        // The selected node stays first.
+        expect(shownOrder(list)).toEqual(['A', 'C', 'B']);
+    });
+
+    it('brings back the only search match once it recovers, after the search came up empty', async () => {
+        const list = await setup();
+        const search = document.getElementById('proxy-search');
+        search.value = 'b';
+        await renderProxies();
+        expect(names(list)).toEqual(['B']);
+        data.proxies.B = node(0);
+        await syncProxiesLive();
+        expect(names(list)).toEqual([]);
+        data.proxies.B = node(35);
+        await syncProxiesLive();
+        expect(names(list)).toEqual(['B']);
+    });
+
+    it('updates the hidden count when a node outside the search times out', async () => {
+        const list = await setup();
+        document.querySelector('[data-page="proxies"]').insertAdjacentHTML('afterbegin', '<span id="proxy-search-count"></span>');
+        const search = document.getElementById('proxy-search');
+        search.value = 'b';
+        await renderProxies();
+        expect(document.getElementById('proxy-search-count').textContent).toBe('1/3');
+        data.proxies.C = node(0);
+        await syncProxiesLive();
+        expect(names(list)).toEqual(['B']);
+        expect(document.getElementById('proxy-search-count').textContent).toBe('1/2');
+        // The chip and its Show action come up, as for a redraw.
+        const chip = document.getElementById('proxy-hidden-chip');
+        expect(chip.classList.contains('hidden')).toBe(false);
+        // Keyboard focus on its button survives the next count change.
+        chip.querySelector('button').focus();
+        data.proxies.C = node(35);
+        data.proxies.D = node(0);
+        data.proxies.Main.all.push('D');
+        await syncProxiesLive();
+        expect(chip.textContent).toContain('hiddenTimeoutNodes');
+        expect(document.activeElement).toBe(chip.querySelector('button'));
+    });
+
+    it('re-sorts the smart order when the backend ranks move without any figure changing', async () => {
+        smartRank.mockReset().mockResolvedValue([
+            { name: 'A', rank: 1, score: 90 }, { name: 'B', rank: 2, score: 80 }, { name: 'C', rank: 3, score: 70 },
+        ]);
+        const list = await setup({ sortMode: 'smart', hide: false });
+        expect(shownOrder(list)).toEqual(['A', 'B', 'C']);
+        smartRank.mockResolvedValue([
+            { name: 'A', rank: 1, score: 90 }, { name: 'C', rank: 2, score: 85 }, { name: 'B', rank: 3, score: 60 },
+        ]);
+        await syncProxiesLive();
+        expect(shownOrder(list)).toEqual(['A', 'C', 'B']);
+        smartRank.mockReset();
+    });
+
+    it('gives way when the user comes back while a background redraw reads, and redraws once they are done', async () => {
+        const list = await setup();
+        const read = fetchProxyGroups.getMockImplementation();
+        let interrupt = true;
+        fetchProxyGroups.mockImplementation(async (...args) => {
+            if (interrupt) { interrupt = false; list.dispatchEvent(new Event('pointerenter')); }
+            return read(...args);
+        });
+        vi.useFakeTimers();
+        data.proxies.C = node(0);
+        const first = syncProxiesLive();
+        await vi.advanceTimersByTimeAsync(1000);
+        await first;
+        expect(names(list)).toEqual(['A', 'B', 'C']);
+        // No later tick: the interrupted redraw reads again by itself.
+        list.dispatchEvent(new Event('pointerleave'));
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(names(list)).toEqual(['A', 'B']);
+    });
+
+    it('keeps the node in use first after a latency-order rebuild', async () => {
+        const list = await setup({ sortMode: 'latency' });
+        data.proxies.A = node(100); data.proxies.B = node(20); data.proxies.C = node(50);
+        await renderProxies();
+        expect(shownOrder(list)[0]).toBe('A');
+        data.proxies.C = node(0);
+        await syncProxiesLive();
+        expect(names(list)).toEqual(expect.arrayContaining(['A', 'B']));
+        expect(shownOrder(list)).toEqual(['A', 'B']);
+    });
+
+    it('draws the list again when the core leaves direct mode', async () => {
+        const list = await setup();
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'direct' });
+        await renderProxies();
+        expect(names(list)).toEqual([]);
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'rule' });
+        await syncProxiesLive();
+        await cardsBack(list);
+        expect(names(list)).toEqual(['A', 'B', 'C']);
+    });
+
+    it('tries again when a recovery redraw fails on a passing error with the same reads', async () => {
+        const list = await setup();
+        await intoErrorState(list);
+        await syncProxiesLive(); await settle();
+        // The signature reads the config fine, the render's own read blips.
+        getConfigCached.mockReset().mockResolvedValueOnce({ mode: 'rule' })
+            .mockRejectedValueOnce(new Error('blip')).mockResolvedValue({ mode: 'rule' });
+        await syncProxiesLive(); await settle();
+        expect(names(list)).toEqual([]);
+        await syncProxiesLive();
+        await cardsBack(list);
+        expect(names(list)).toEqual(['A', 'B']);
+    });
+
+    it('recovers from a background redraw that could not read the core', async () => {
+        const list = await setup();
+        data.proxies.C = node(0);
+        getConfigCached.mockRejectedValueOnce(new Error('core down'));
+        await syncProxiesLive();
+        expect(names(list)).toEqual([]);
+        await syncProxiesLive();
+        await cardsBack(list);
+        expect(names(list)).toEqual(['A', 'B']);
+    });
+
+    /** Main also lists Auto, a group with no history of its own routed to B (30ms). */
+    async function withAutoGroup() {
+        const list = await setup({ hide: false });
+        data.proxies.Main.all.push('Auto');
+        data.proxies.Auto = { type: 'URLTest', all: ['B', 'D'], now: 'B', history: [] };
+        data.proxies.D = node(null);
+        fetchProxyGroups.mockImplementation(async () => ({
+            uiGroupName: 'Main', mainGroup: 'Main', current: 'A', proxies: [...data.proxies.Main.all], groups: [],
+        }));
+        await renderProxies();
+        expect(list.querySelector('[id="latency-Auto"]').textContent).toBe('30ms');
+        return list;
+    }
+
+    it('stops showing the previous node\'s figure when a group moves to a node never tested', async () => {
+        const list = await withAutoGroup();
+        data.proxies.Auto = { ...data.proxies.Auto, now: 'D' };
+        await syncProxiesLive();
+        const card = list.querySelector('[data-name="Auto"]');
+        expect(card.querySelector('.proxy-meta').textContent).toContain('D');
+        expect(card.querySelector('[id="latency-Auto"]').textContent).toBe('--');
+        expect(card.querySelector('.delay-dot').dataset.tier).toBe('none');
+    });
+
+    it('says "not tested" again when the core cleared the result a card showed', async () => {
+        const list = await setup({ hide: false });
+        expect(list.querySelector('#latency-B').textContent).toBe('30ms');
+        // A new read (the core's map is a fresh object each time).
+        data = { proxies: { ...data.proxies, B: node(null) } };
+        await syncProxiesLive();
+        const card = list.querySelector('[data-name="B"]');
+        expect(card.querySelector('#latency-B').textContent).toBe('--');
+        expect(card.querySelector('.delay-dot').dataset.tier).toBe('none');
+        expect(card.dataset.latency).not.toBe('30');
+    });
+
+    it('drops a figure measured here once a provider replaces the adapter', async () => {
+        const list = await setup({ hide: false });
+        data = { proxies: { ...data.proxies, C: { ...node(null), id: 'c1' } } };
+        await syncProxiesLive();
+        const shown = () => list.querySelector('#latency-C').textContent;
+        expect(shown()).toBe('--');
+        // A retest painted a figure the core's reads do not carry yet.
+        const measure = () => {
+            list.querySelector('#latency-C').textContent = '55ms';
+            list.querySelector('[data-name="C"]').dataset.latency = '55';
+        };
+        measure();
+        data = { proxies: { ...data.proxies, C: { ...node(null), id: 'c1' } } };
+        await syncProxiesLive();
+        expect(shown()).toBe('55ms');
+        data = { proxies: { ...data.proxies, C: { ...node(null), id: 'c2' } } };
+        await syncProxiesLive();
+        expect(shown()).toBe('--');
+        expect(list.querySelector('[data-name="C"]').dataset.latency).not.toBe('55');
+    });
+
+    it('says "not tested" on a group card when the node it still routes to loses its result', async () => {
+        const list = await withAutoGroup();
+        data = { proxies: { ...data.proxies, B: node(null) } };
+        await syncProxiesLive();
+        const card = list.querySelector('[data-name="Auto"]');
+        expect(card.querySelector('[id="latency-Auto"]').textContent).toBe('--');
+        expect(card.querySelector('.delay-dot').dataset.tier).toBe('none');
+    });
+
+    it('takes a fading card out of the Tab order while it leaves, and gives it back if it stays', async () => {
+        const list = await setup();
+        vi.useFakeTimers();
+        data.proxies.C = node(0);
+        const sync = syncProxiesLive();
+        await vi.advanceTimersByTimeAsync(0);
+        const leaving = list.querySelector('[data-name="C"]');
+        expect(leaving.classList.contains('is-live-leaving')).toBe(true);
+        expect(leaving.hasAttribute('inert')).toBe(true);
+        // The user comes back mid-fade: the card shows and responds again.
+        list.dispatchEvent(new Event('pointerenter'));
+        expect(leaving.hasAttribute('inert')).toBe(false);
+        await vi.advanceTimersByTimeAsync(1000);
+        await sync;
+        expect(names(list)).toEqual(['A', 'B', 'C']);
+    });
+
+    it('does not rebuild an error state on every read while the core reads the same', async () => {
+        const list = await setup();
+        await intoErrorState(list);
+        // The first retry draws it again (the read it came from is not known).
+        await syncProxiesLive(); await settle();
+        const shown = list.firstElementChild;
+        expect(shown).not.toBeNull();
+        await syncProxiesLive(); await settle();
+        await syncProxiesLive(); await settle();
+        expect(list.firstElementChild).toBe(shown);
+        // The core's groups changed: drawn again, and back once the core reads.
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'rule' });
+        data.proxies.Main.all.push('D');
+        data.proxies.D = node(50);
+        await syncProxiesLive();
+        await cardsBack(list);
+        expect(names(list)).toEqual(['A', 'B', 'D']);
+    });
+
+    it('leaves the error state once the core\'s config reads again, with the groups unchanged', async () => {
+        const list = await setup();
+        await intoErrorState(list);
+        await syncProxiesLive(); await settle();
+        await syncProxiesLive(); await settle();
+        expect(names(list)).toEqual([]);
+        // Only the config comes back: /proxies reads exactly as before.
+        getConfigCached.mockReset().mockResolvedValue({ mode: 'rule' });
+        await syncProxiesLive();
+        await cardsBack(list);
+        expect(names(list)).toEqual(['A', 'B']);
+    });
+
+    it('redraws a card whose node a provider replaced under the same name with another kind', async () => {
+        const list = await setup({ hide: false });
+        expect(list.querySelector('[data-name="B"] .proxy-meta').title).toBe('Shadowsocks');
+        data.proxies.B = { type: 'Vmess', history: [{ delay: 30 }] };
+        await syncProxiesLive();
+        expect(list.querySelector('[data-name="B"] .proxy-meta').title).toBe('Vmess');
+    });
+
+    it('sorts the smart order once the user leaves, when they came back while the ranks loaded', async () => {
+        smartRank.mockReset().mockResolvedValue([
+            { name: 'A', rank: 1, score: 90 }, { name: 'B', rank: 2, score: 80 }, { name: 'C', rank: 3, score: 70 },
+        ]);
+        const list = await setup({ sortMode: 'smart', hide: false });
+        const moved = [{ name: 'A', rank: 1, score: 90 }, { name: 'C', rank: 2, score: 85 }, { name: 'B', rank: 3, score: 60 }];
+        smartRank.mockImplementationOnce(async () => { list.dispatchEvent(new Event('pointerenter')); return moved; })
+            .mockResolvedValue(moved);
+        vi.useFakeTimers();
+        await syncProxiesLive();
+        expect(shownOrder(list)).toEqual(['A', 'B', 'C']);
+        list.dispatchEvent(new Event('pointerleave'));
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(shownOrder(list)).toEqual(['A', 'C', 'B']);
+        smartRank.mockReset();
+    });
+
+    it('drops background ranks asked for before a latency pass ended, and sorts from the new ones', async () => {
+        smartRank.mockReset().mockResolvedValue([
+            { name: 'A', rank: 1, score: 90 }, { name: 'B', rank: 2, score: 80 }, { name: 'C', rank: 3, score: 70 },
+        ]);
+        const list = await setup({ sortMode: 'smart', hide: false });
+        const stale = [{ name: 'A', rank: 1, score: 90 }, { name: 'C', rank: 2, score: 85 }, { name: 'B', rank: 3, score: 60 }];
+        // A full pass ends (dropping the cache) while these ranks load.
+        smartRank.mockImplementationOnce(async () => { proxiesCacheRevision.mockReturnValue(1); return stale; });
+        vi.useFakeTimers();
+        try {
+            await syncProxiesLive();
+            expect(shownOrder(list)).toEqual(['A', 'B', 'C']);
+            await vi.advanceTimersByTimeAsync(3000);
+            // Read again once idle: the ranks from the new figures apply.
+            expect(shownOrder(list)).toEqual(['A', 'B', 'C']);
+            expect(smartRank.mock.calls.length).toBeGreaterThan(2);
+        } finally {
+            proxiesCacheRevision.mockReturnValue(0);
+            smartRank.mockReset();
+        }
+    });
+
+    it('sorts again right after a periodic read whose ranks went stale', async () => {
+        smartRank.mockReset().mockResolvedValue([
+            { name: 'A', rank: 1, score: 90 }, { name: 'B', rank: 2, score: 80 }, { name: 'C', rank: 3, score: 70 },
+        ]);
+        const list = await setup({ sortMode: 'smart', hide: false });
+        const fresh = [{ name: 'A', rank: 1, score: 90 }, { name: 'C', rank: 2, score: 85 }, { name: 'B', rank: 3, score: 60 }];
+        vi.useFakeTimers();
+        try {
+            stopProxiesLiveSync();
+            startProxiesLiveSync();
+            // A pass ends while the periodic read waits for its ranks: the
+            // retry must not be dropped by that read, which is still running.
+            smartRank.mockImplementationOnce(async () => { proxiesCacheRevision.mockReturnValue(1); return fresh; })
+                .mockResolvedValue(fresh);
+            await vi.advanceTimersByTimeAsync(20_000);
+            // Well before the next tick.
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(shownOrder(list)).toEqual(['A', 'C', 'B']);
+        } finally {
+            stopProxiesLiveSync();
+            proxiesCacheRevision.mockReturnValue(0);
+            smartRank.mockReset();
+        }
+    });
+
+    it('clears the score badge of a node the backend no longer scores', async () => {
+        smartRank.mockReset().mockResolvedValue([
+            { name: 'A', rank: 1, score: 90 }, { name: 'B', rank: 2, score: 80 }, { name: 'C', rank: 3, score: 70 },
+        ]);
+        const list = await setup({ sortMode: 'smart', hide: false });
+        const badge = (name) => list.querySelector(`[data-name="${name}"] [data-score-badge]`);
+        await syncProxiesLive();
+        expect(badge('B').textContent).toBe('80');
+        // History cleared for everyone but A.
+        smartRank.mockResolvedValue([{ name: 'A', rank: 1, score: 90 }]);
+        await syncProxiesLive();
+        expect(badge('A').textContent).toBe('90');
+        expect(badge('B').textContent).toBe('');
+        expect(badge('C').textContent).toBe('');
+        smartRank.mockResolvedValue([]);
+        await syncProxiesLive();
+        expect(badge('A').textContent).toBe('');
+        smartRank.mockReset();
+    });
+
+    it('keeps a node a provider read left out through the background redraw, instead of showing loading', async () => {
+        const list = await setup();
+        await syncProxiesLive();
+        // The provider read fails this once (C has no record) while B times out.
+        data = { proxies: { ...data.proxies, B: node(0) } };
+        delete data.proxies.C;
+        await syncProxiesLive();
+        await cardsBack(list);
+        expect(names(list)).toEqual(['A', 'C']);
+        expect(list.querySelector('#latency-C').textContent).toBe('40ms');
+    });
+
+    it('does not let an older score reply repaint badges a newer one set', async () => {
+        document.documentElement.style.setProperty('--smart-enabled', '1');
+        smartRank.mockReset().mockResolvedValue([{ name: 'A', rank: 1, score: 90 }, { name: 'B', rank: 2, score: 80 }]);
+        const list = await setup({ sortMode: 'smart', hide: false });
+        const badge = (name) => list.querySelector(`[data-name="${name}"] [data-score-badge]`);
+        let late;
+        // The in-place render sorts first, then its backfill waits on a slow reply.
+        smartRank.mockResolvedValueOnce([{ name: 'A', rank: 1, score: 90 }, { name: 'B', rank: 2, score: 80 }])
+            .mockImplementationOnce(() => new Promise((resolve) => { late = resolve; }));
+        const rendering = renderProxies();
+        await settle();
+        smartRank.mockResolvedValue([{ name: 'A', rank: 1, score: 90 }, { name: 'B', rank: 2, score: 60 }]);
+        await syncProxiesLive();
+        expect(badge('B').textContent).toBe('60');
+        late([{ name: 'A', rank: 1, score: 90 }, { name: 'B', rank: 2, score: 80 }]);
+        await rendering;
+        await settle();
+        expect(badge('B').textContent).toBe('60');
+        smartRank.mockReset();
+        document.documentElement.style.removeProperty('--smart-enabled');
+    });
+
+    it('drops a background redraw whose history a retest made stale meanwhile', async () => {
+        const list = await setup();
+        const read = fetchProxyGroups.getMockImplementation();
+        let revision = 0;
+        proxiesCacheRevision.mockImplementation(() => revision);
+        let retest = true;
+        fetchProxyGroups.mockImplementation(async (...args) => {
+            const result = await read(...args);
+            // B's retest succeeds while the redraw reads: the cache is invalidated.
+            if (retest) { retest = false; revision += 1; }
+            return result;
+        });
+        data.proxies.C = node(0);
+        try {
+            await syncProxiesLive();
+            // The stale redraw did not take; the list is as it was.
+            expect(names(list)).toEqual(['A', 'B', 'C']);
+        } finally {
+            proxiesCacheRevision.mockImplementation(() => 0);
+        }
+    });
+
+    it('redraws on the next read when the core was replaced during a background redraw', async () => {
+        const list = await setup();
+        const read = fetchProxyGroups.getMockImplementation();
+        let core = 0;
+        coreReplacements.mockImplementation(() => core);
+        let replace = true;
+        fetchProxyGroups.mockImplementation(async (...args) => {
+            const result = await read(...args);
+            if (replace) { replace = false; core += 1; }
+            return result;
+        });
+        data.proxies.C = node(0);
+        try {
+            await syncProxiesLive();
+            expect(names(list)).toEqual(['A', 'B', 'C']);
+            // Nothing was drawn for it: the next read does not take it as applied.
+            await syncProxiesLive(); await settle();
+            expect(shownOrder(list)).toEqual(['A', 'B']);
+        } finally {
+            coreReplacements.mockImplementation(() => 0);
+        }
+    });
+
+    it('drops download and unlock results a background read finds on another adapter', async () => {
+        await setup({ hide: false });
+        reconcileSpeedResults.mockClear();
+        vi.mocked(reconcileUnlockResults).mockClear();
+        data.proxies.B = { ...node(30), id: 'replaced' };
+        await syncProxiesLive();
+        expect(reconcileSpeedResults).toHaveBeenCalledWith(expect.objectContaining({ B: data.proxies.B }));
+        // Its unlock results too, against the same read.
+        expect(reconcileUnlockResults).toHaveBeenCalledWith(expect.objectContaining({ B: data.proxies.B }), { cached: true });
+    });
+
+    it('retires no result with a record kept from the previous read', async () => {
+        await setup({ hide: false });
+        reconcileSpeedResults.mockClear();
+        vi.mocked(reconcileUnlockResults).mockClear();
+        // B's provider read failed this time: the card keeps its old record,
+        // which is no evidence against a result measured on a newer adapter.
+        data = { proxies: { ...data.proxies } };
+        delete data.proxies.B;
+        await syncProxiesLive();
+        expect(reconcileSpeedResults).toHaveBeenCalled();
+        expect(reconcileSpeedResults.mock.calls.at(-1)?.[0]).not.toHaveProperty('B');
+        expect(vi.mocked(reconcileUnlockResults).mock.calls.at(-1)?.[0]).not.toHaveProperty('B');
+    });
+
+    it('moves a node that lost its download result after the measured ones in the speed sort', async () => {
+        let rate = { A: 3, B: 2, C: 1 };
+        sortBySpeed.mockImplementation((list) => list.sort((x, y) => (rate[y] ?? -1) - (rate[x] ?? -1)));
+        try {
+            const list = await setup({ hide: false });
+            values.set('speedTestEnabled', true);
+            values.set('currentSortMode', 'speed');
+            await renderProxies();
+            expect(shownOrder(list)).toEqual(['A', 'B', 'C']);
+            // A was replaced under the same name: its result is gone.
+            rate = { B: 2, C: 1 };
+            await syncProxiesLive();
+            expect(shownOrder(list)).toEqual(['B', 'C', 'A']);
+        } finally {
+            sortBySpeed.mockReset();
+        }
+    });
+
+    it('puts unmeasured nodes back in the group order once a replaced node loses its result', async () => {
+        let rate = { C: 1 };
+        sortBySpeed.mockImplementation((list) => list.sort((x, y) => (rate[y] ?? -1) - (rate[x] ?? -1)));
+        try {
+            const list = await setup({ hide: false });
+            values.set('speedTestEnabled', true);
+            values.set('currentSortMode', 'speed');
+            await renderProxies();
+            expect(shownOrder(list)).toEqual(['C', 'A', 'B']);
+            rate = {};
+            await syncProxiesLive();
+            expect(shownOrder(list)).toEqual(['A', 'B', 'C']);
+        } finally {
+            sortBySpeed.mockReset();
+        }
+    });
+
+    it('moves focus to the search field when a background read hides the chip it was on', async () => {
+        const list = await setup();
+        data.proxies.B = node(0);
+        await syncProxiesLive();
+        await cardsBack(list);
+        const chipBtn = document.querySelector('#proxy-hidden-chip button');
+        expect(chipBtn).not.toBeNull();
+        chipBtn.focus();
+        data.proxies.B = node(30);
+        await syncProxiesLive();
+        await cardsBack(list);
+        await settle();
+        expect(document.getElementById('proxy-hidden-chip').classList.contains('hidden')).toBe(true);
+        expect(document.activeElement?.id).toBe('proxy-search');
+    });
+
+    it('updates score badges from the backend in a sort other than smart', async () => {
+        document.documentElement.style.setProperty('--smart-enabled', '1');
+        smartRank.mockReset().mockResolvedValue([{ name: 'A', rank: 1, score: 90 }, { name: 'B', rank: 2, score: 80 }]);
+        try {
+            const list = await setup({ hide: false });
+            await settle();
+            smartRank.mockResolvedValue([{ name: 'A', rank: 1, score: 90 }, { name: 'B', rank: 2, score: 55 }]);
+            await syncProxiesLive();
+            await settle();
+            expect(list.querySelector('[data-name="B"] [data-score-badge]').textContent).toBe('55');
+        } finally {
+            smartRank.mockReset();
+            document.documentElement.style.removeProperty('--smart-enabled');
+        }
+    });
+
+    it('does not stay held by a pointer that was on the list when the page was left', async () => {
+        const list = await setup();
+        list.dispatchEvent(new Event('pointerenter'));
+        stopProxiesLiveSync();
+        startProxiesLiveSync();
+        data.proxies.B = node(0);
+        await syncProxiesLive();
+        await cardsBack(list);
+        expect(names(list)).toEqual(['A', 'C']);
+    });
+
+    it('leaves the list alone when nothing changed', async () => {
+        const list = await setup();
+        const before = [...list.children];
+        const renders = fetchProxyGroups.mock.calls.length;
+        await syncProxiesLive();
+        expect([...list.children]).toEqual(before);
+        expect(fetchProxyGroups.mock.calls.length).toBe(renders);
     });
 });
