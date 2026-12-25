@@ -1,0 +1,224 @@
+//! Bind controller choices to a specific profile, provider and dial path.
+//! Only a completed audit can issue a receipt. Never log or serialize it.
+use super::{
+    paths::{PathIssue, Selection, SelectionOrigin},
+    post::Managed,
+};
+use crate::ImpactCode;
+use serde_json::Value;
+use serde_yaml::Value as Yaml;
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+type Identity = [u8; 32];
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedSelection {
+    group: String,
+    member: String,
+    origin: SelectionOrigin,
+    identity: Option<Identity>,
+}
+
+impl VerifiedSelection {
+    #[must_use]
+    pub fn pair(&self) -> Selection<'_> {
+        Selection {
+            group: &self.group,
+            member: &self.member,
+            origin: self.origin,
+        }
+    }
+}
+
+struct Node {
+    identity: Identity,
+    members: BTreeSet<String>,
+    next: Option<String>,
+    automatic: bool,
+}
+
+pub(super) struct Graph(BTreeMap<String, Node>);
+
+fn digest(value: &impl serde::Serialize) -> Result<Identity, PathIssue> {
+    let bytes = serde_json::to_vec(value).map_err(|_error| PathIssue::Graph)?;
+    Ok(Sha256::digest(bytes).into())
+}
+
+const fn lost(index: usize) -> PathIssue {
+    PathIssue::Selection(index, ImpactCode::SelectionLost)
+}
+
+impl Graph {
+    // Called after edge, alias and cycle validation. Keep only opaque digests
+    // of credentials and endpoint data, never a second subscription copy.
+    pub(super) fn new(managed: &Managed) -> Result<Self, PathIssue> {
+        let source = &managed.0.source;
+        let expansion = &managed.0.expansion;
+        let mut origins = BTreeMap::new();
+        for (section, nodes) in ["proxies", "proxy-groups"]
+            .into_iter()
+            .filter_map(|key| source.get(key)?.as_sequence().map(|list| (key, list)))
+        {
+            for (index, item) in nodes.iter().enumerate() {
+                let tag = item
+                    .get("name")
+                    .and_then(Yaml::as_str)
+                    .ok_or(PathIssue::Graph)?;
+                let provider = if section == "proxies" {
+                    expansion
+                        .origins
+                        .get(&index)
+                        .map(|id| expansion.sources.get(&id.provider).ok_or(PathIssue::Graph))
+                        .transpose()?
+                } else {
+                    None
+                };
+                origins.insert(
+                    tag,
+                    (
+                        section,
+                        item.get("type"),
+                        item.get("x-origin"),
+                        item.get("dialer-proxy"),
+                        provider,
+                    ),
+                );
+            }
+        }
+        let mut graph = BTreeMap::new();
+        for item in ["outbounds", "endpoints"]
+            .into_iter()
+            .filter_map(|key| managed.0.output.get(key)?.as_array())
+            .flatten()
+        {
+            let tag = item
+                .get("tag")
+                .and_then(Value::as_str)
+                .ok_or(PathIssue::Graph)?;
+            let kind = item
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or(PathIssue::Graph)?;
+            let selectable = kind == "selector";
+            let members = item
+                .get("outbounds")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|v| v.as_str().map(str::to_owned).ok_or(PathIssue::Graph))
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            let next = if selectable {
+                item.get("default").or_else(|| item.pointer("/outbounds/0"))
+            } else {
+                item.get("detour")
+            }
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+            // For selectors compare the chosen branch. A reorder of unrelated
+            // members has no effect. Protocol payloads and private transports
+            // are compared in full, including any explicit detour.
+            let identity = digest(&(
+                managed.profile_id(),
+                tag,
+                kind,
+                origins.get(tag),
+                (!selectable).then_some(item),
+            ))?;
+            graph.insert(
+                tag.to_owned(),
+                Node {
+                    identity,
+                    next,
+                    automatic: !selectable && !members.is_empty(),
+                    members,
+                },
+            );
+        }
+        Ok(Self(graph))
+    }
+
+    pub(super) fn record(
+        &self,
+        pairs: &[Selection<'_>],
+    ) -> Result<Vec<VerifiedSelection>, PathIssue> {
+        let mut choices = BTreeMap::new();
+        for (index, pair) in pairs.iter().enumerate() {
+            let node = self.0.get(pair.group).ok_or_else(|| lost(index))?;
+            if !node.members.contains(pair.member)
+                || (pair.requires_restore()
+                    && (node.automatic || choices.insert(pair.group, pair.member).is_some()))
+            {
+                return Err(lost(index));
+            }
+        }
+        let mut paths = BTreeMap::new();
+        pairs
+            .iter()
+            .enumerate()
+            .map(|(index, pair)| {
+                let identity = if pair.requires_restore() {
+                    Some(
+                        self.path(pair.group, &choices, &mut paths)
+                            .ok_or_else(|| lost(index))?,
+                    )
+                } else {
+                    None
+                };
+                Ok(VerifiedSelection {
+                    group: pair.group.to_owned(),
+                    member: pair.member.to_owned(),
+                    origin: pair.origin,
+                    identity,
+                })
+            })
+            .collect()
+    }
+
+    // Iterative, memoized traversal. A dynamic group has no proven stable
+    // next hop. Refuse to restore through one without fresh path evidence.
+    fn path<'a>(
+        &'a self,
+        root: &'a str,
+        choices: &BTreeMap<&str, &'a str>,
+        paths: &mut BTreeMap<&'a str, Identity>,
+    ) -> Option<Identity> {
+        let mut tag = root;
+        let mut stack = Vec::new();
+        let mut suffix = loop {
+            if let Some(known) = paths.get(tag) {
+                break *known;
+            }
+            let node = self.0.get(tag)?;
+            if node.automatic || stack.len() >= self.0.len() {
+                return None;
+            }
+            stack.push((tag, node.identity));
+            let Some(next) = choices.get(tag).copied().or(node.next.as_deref()) else {
+                break [0; 32];
+            };
+            tag = next;
+        };
+        for (name, identity) in stack.into_iter().rev() {
+            suffix = Sha256::new()
+                .chain_update(identity)
+                .chain_update(suffix)
+                .finalize()
+                .into();
+            paths.insert(name, suffix);
+        }
+        Some(suffix)
+    }
+
+    pub(super) fn verify(
+        &self,
+        pairs: &[Selection<'_>],
+        prior: &[VerifiedSelection],
+    ) -> Result<(), PathIssue> {
+        let current = self.record(pairs)?;
+        if let Some(index) = current.iter().zip(prior).position(|(a, b)| a != b) {
+            return Err(lost(index));
+        }
+        Ok(())
+    }
+}

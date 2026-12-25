@@ -28,7 +28,7 @@ pub struct Effective {
     approval: Option<[u8; 32]>,
     launch: Launch,
     remember: bool,
-    selections: Vec<(String, String, managed::SelectionOrigin)>,
+    selections: Vec<managed::VerifiedSelection>,
     providers: BTreeMap<ProviderKey, [u8; 32]>,
     rules: BTreeMap<RuleKey, String>,
 }
@@ -51,7 +51,7 @@ impl Effective {
             selections: input
                 .selections
                 .iter()
-                .filter(|(_, _, origin)| *origin != managed::SelectionOrigin::Automatic)
+                .filter(|choice| choice.pair().requires_restore())
                 .cloned()
                 .collect(),
             providers: audit

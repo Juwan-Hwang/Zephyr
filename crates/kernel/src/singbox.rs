@@ -39,6 +39,8 @@ pub mod render;
 pub mod routes;
 #[cfg(feature = "singbox")]
 pub mod rules;
+#[cfg(feature = "singbox")]
+pub(crate) mod selection;
 mod slots;
 #[cfg(feature = "singbox")]
 pub mod speed;

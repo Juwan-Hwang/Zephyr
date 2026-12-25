@@ -256,7 +256,7 @@ pub struct Input {
     /// Independent approval is specific to the exact snapshot.
     pub approved_native_revision: Option<[u8; 32]>,
     pub speed: Option<Speed>,
-    pub selections: Vec<(String, String, managed::SelectionOrigin)>,
+    pub selections: Vec<managed::VerifiedSelection>,
 }
 
 #[derive(PartialEq, Eq)]

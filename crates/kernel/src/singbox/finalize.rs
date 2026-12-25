@@ -7,6 +7,7 @@ use super::{
     providers::plan::ProviderManifest,
     routes::{RouteIssue, RouteSpan},
     rules::{BoundRules, RuleKey},
+    selection::{Graph, VerifiedSelection},
 };
 use crate::{
     render::{DiagKind, Severity},
@@ -42,11 +43,21 @@ struct Audit {
     manifest: BTreeMap<RuleKey, (Duration, String)>,
     report: RenderReport,
     paths: Paths,
+    graph: Graph,
     routes: Vec<RouteSpan>,
     listeners: Vec<Listener>,
 }
 
 impl AuditedConfig {
+    /// Record the complete set of controller choices from this generation.
+    /// Callers must bind the readback to the confirmed running instance.
+    pub fn record_selections(
+        &self,
+        choices: &[Selection<'_>],
+    ) -> Result<Vec<VerifiedSelection>, PathIssue> {
+        self.audit.graph.record(choices)
+    }
+
     /// Output component only. Compare build, permissions, profile, launch
     /// arguments, choices and dependency contents separately. Never use
     /// this value as evidence of a successful check of delivered bytes.
@@ -163,12 +174,15 @@ impl BoundRules {
 
     /// All checks run on the same frozen output. Count losses by source
     /// index, never by the number of diagnostics emitted for a node.
-    pub fn finish(mut self, selections: &[Selection<'_>]) -> Result<AuditedConfig, AuditIssue> {
-        let paths = self.audit_paths(selections).map_err(AuditIssue::Path)?;
+    pub fn finish(mut self, selections: &[VerifiedSelection]) -> Result<AuditedConfig, AuditIssue> {
+        let pairs: Vec<_> = selections.iter().map(VerifiedSelection::pair).collect();
+        let paths = self.audit_paths(&pairs).map_err(AuditIssue::Path)?;
         // Prove the translator preserved source defaults first. The only
         // permitted overrides are unique, audited selector/member pairs.
         // Apply them before the first connection, including on GLOBAL.
-        self.restore_defaults(&paths, selections)?;
+        self.restore_defaults(&paths, &pairs)?;
+        let graph = Graph::new(&self.managed).map_err(AuditIssue::Path)?;
+        graph.verify(&pairs, selections).map_err(AuditIssue::Path)?;
         let routes = self.audit_routes().map_err(AuditIssue::Route)?;
         let listeners = self.audit_listeners().map_err(AuditIssue::Listener)?;
         self.audit_dns().map_err(AuditIssue::Dns)?;
@@ -239,6 +253,7 @@ impl BoundRules {
                 manifest: self.manifest,
                 report,
                 paths,
+                graph,
                 routes,
                 listeners,
             }),

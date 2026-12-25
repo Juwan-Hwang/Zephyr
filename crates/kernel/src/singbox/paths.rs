@@ -496,7 +496,7 @@ fn global(
 impl BoundRules {
     /// Check every remembered and currently selected pair, including GLOBAL.
     /// Route checks must still prove that every missing node is unreferenced.
-    pub fn audit_paths(&self, selections: &[Selection<'_>]) -> Result<Paths, PathIssue> {
+    pub(super) fn audit_paths(&self, selections: &[Selection<'_>]) -> Result<Paths, PathIssue> {
         let source = &self.managed.0.source;
         let targets = index(&self.managed.0.output)?;
         let mut transports = BTreeMap::new();
@@ -625,7 +625,10 @@ mod tests {
     fn final_bytes_require_all_audits_and_only_count_each_loss_once() -> Result<(), PathIssue> {
         let source = SOURCE.replace("proxy-groups:", "  - {name: secret-node, type: unsupported, server: hidden.invalid, port: 77}\nproxy-groups:");
         let accepted = bound(&source)?
-            .finish(&[selected("A", SelectionOrigin::Manual)])
+            .finish(&recorded(
+                SOURCE,
+                &[selected("A", SelectionOrigin::Manual)],
+            )?)
             .map_err(|_issue| PathIssue::Graph)?;
         assert_eq!(accepted.profile_id(), "a");
         assert_eq!(accepted.paths().restore, vec![0]);
@@ -812,12 +815,61 @@ mod tests {
         Ok(())
     }
 
+    fn recorded(
+        source: &str,
+        pairs: &[Selection<'_>],
+    ) -> Result<Vec<crate::managed::VerifiedSelection>, PathIssue> {
+        bound(source)?
+            .finish(&[])
+            .map_err(|_issue| PathIssue::Graph)?
+            .record_selections(pairs)
+    }
+
     fn selected(member: &str, origin: SelectionOrigin) -> Selection<'_> {
         Selection {
             group: "G",
             member,
             origin,
         }
+    }
+
+    #[test]
+    fn restore_traces_nested_defaults_and_detours_and_checks_profile() -> Result<(), PathIssue> {
+        let source = SOURCE.replace(
+            "name: G, proxies: [A, DIRECT]",
+            "name: G, proxies: [H, DIRECT]}, {type: select, name: H, proxies: [A, DIRECT]",
+        );
+        let receipt = recorded(&source, &[selected("H", SelectionOrigin::Remembered)])?;
+        let lost = Some(crate::managed::AuditIssue::Path(PathIssue::Selection(
+            0,
+            ImpactCode::SelectionLost,
+        )));
+        for changed in [
+            source.replace("4321", "4322"),
+            source.replace("a.invalid", "another.invalid"),
+            source.replace(", dialer-proxy: B", ""),
+            source.replace("[A, DIRECT]", "[DIRECT, A]"),
+        ] {
+            assert_eq!(bound(&changed)?.finish(&receipt).err(), lost);
+        }
+        let mut other = bound(&source)?;
+        other.managed.1 = "b".to_owned();
+        assert_eq!(other.finish(&receipt).err(), lost);
+        let explicit = recorded(
+            &source,
+            &[
+                selected("H", SelectionOrigin::Manual),
+                Selection {
+                    group: "H",
+                    member: "A",
+                    origin: SelectionOrigin::Manual,
+                },
+            ],
+        )?;
+        assert!(bound(&source.replace("[A, DIRECT]", "[DIRECT, A]"))?
+            .finish(&explicit)
+            .is_ok());
+        Ok(())
     }
 
     #[test]
@@ -838,7 +890,7 @@ mod tests {
                         origin,
                     },
                 ];
-                let result = bound(&source)?.finish(&selections);
+                let result = bound(&source)?.finish(&recorded(SOURCE, &selections)?);
                 if origin == SelectionOrigin::Remembered && !remember {
                     assert_eq!(
                         result.err(),
@@ -1447,7 +1499,7 @@ mod tests {
             .finish(&[])
             .map_err(|_issue| PathIssue::Graph)?;
         let observed = bound(&source)?
-            .finish(&[choice(SelectionOrigin::Automatic)])
+            .finish(&recorded(&source, &[choice(SelectionOrigin::Automatic)])?)
             .map_err(|_issue| PathIssue::Graph)?;
         assert!(observed.paths().restore.is_empty());
         for origin in [SelectionOrigin::Remembered, SelectionOrigin::Manual] {

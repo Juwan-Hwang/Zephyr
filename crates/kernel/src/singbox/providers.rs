@@ -3,6 +3,7 @@
 pub mod plan;
 use super::render::TranslationIssue;
 use serde_yaml::{Mapping, Value};
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const INVALID: TranslationIssue = TranslationIssue::Provider;
@@ -20,6 +21,7 @@ pub(super) struct Expansion {
     pub own: usize,
     pub automatic: Vec<usize>,
     pub origins: BTreeMap<usize, ProviderNode>,
+    pub sources: BTreeMap<usize, [u8; 32]>,
 }
 
 impl super::render::Translation {
@@ -166,6 +168,7 @@ pub(super) fn expand(
     let mut expanded = BTreeMap::new();
     let mut batches = BTreeMap::new();
     let mut origins = BTreeMap::new();
+    let mut sources = BTreeMap::new();
     let mut proxies = match root.remove("proxies") {
         Some(Value::Sequence(items)) => items,
         None => Vec::new(),
@@ -190,6 +193,15 @@ pub(super) fn expand(
         {
             return Err(INVALID);
         }
+        let origin = serde_json::to_vec(&(
+            id,
+            definition.get("type"),
+            definition.get("url"),
+            definition.get("path"),
+            definition.get("proxy"),
+        ))
+        .map_err(|_error| INVALID)?;
+        sources.insert(provider, Sha256::digest(origin).into());
         let batch = match definition.get("type").and_then(Value::as_str) {
             Some("inline") => definition
                 .get("payload")
@@ -240,6 +252,7 @@ pub(super) fn expand(
     Ok(Expansion {
         own,
         origins,
+        sources,
         automatic,
     })
 }
@@ -254,6 +267,15 @@ mod tests {
     const BODY: &str = "proxies: [{name: Q, type: http, server: 127.0.0.1, port: 4567}]";
 
     fn candidate(text: &str, supplied: &[(&str, &str)]) -> Result<AuditedConfig, &'static str> {
+        pending(text, supplied)?
+            .finish(&[])
+            .map_err(|_issue| "audit")
+    }
+
+    fn pending(
+        text: &str,
+        supplied: &[(&str, &str)],
+    ) -> Result<crate::managed::BoundRules, &'static str> {
         let build = crate::singbox::render::tests::build("1.14.10").map_err(|_issue| "build")?;
         let providers = Providers {
             proxies: supplied
@@ -278,9 +300,54 @@ mod tests {
         )
         .map_err(|_issue| "translation")?
         .bind(BTreeMap::new())
-        .map_err(|_issue| "binding")?
-        .finish(&[])
-        .map_err(|_issue| "audit")
+        .map_err(|_issue| "binding")
+    }
+
+    #[test]
+    fn restore_requires_same_origin_and_endpoint_even_with_identical_source(
+    ) -> Result<(), &'static str> {
+        use crate::managed::{AuditIssue, Selection, SelectionOrigin};
+        use crate::{singbox::paths::PathIssue, ImpactCode};
+        let source = SOURCE.replace("use: [z,a]", "proxies: [B], use: [z,a]");
+        let first = "proxies: [{name: Q, type: http, server: 127.0.0.1, port: 4567}, {name: N, type: http, server: 127.0.0.1, port: 4568}]";
+        let reversed = "proxies: [{name: N, type: http, server: 127.0.0.1, port: 4568}, {name: Q, type: http, server: 127.0.0.1, port: 4567}]";
+        let old = candidate(&source, &[("a", first)])?;
+        for origin in [SelectionOrigin::Remembered, SelectionOrigin::Manual] {
+            let proof = old
+                .record_selections(&[Selection {
+                    group: "G",
+                    member: "Q",
+                    origin,
+                }])
+                .map_err(|_e| "proof")?;
+            for contents in [first, reversed, BODY] {
+                let current = pending(&source, &[("a", contents)])?
+                    .finish(&proof)
+                    .map_err(|_e| "reorder")?;
+                assert_eq!(current.paths().restore, vec![0]);
+            }
+            for (text, contents) in [
+                (source.clone(), BODY.replace("4567", "4577")),
+                (source.clone(), BODY.replace("type: http", "type: socks5")),
+                (
+                    source.clone(),
+                    "proxies: [{name: Q, type: direct}]".to_owned(),
+                ),
+                (
+                    source.replace("list.invalid", "different.invalid"),
+                    BODY.to_owned(),
+                ),
+            ] {
+                assert_eq!(
+                    pending(&text, &[("a", &contents)])?.finish(&proof).err(),
+                    Some(AuditIssue::Path(PathIssue::Selection(
+                        0,
+                        ImpactCode::SelectionLost
+                    )))
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

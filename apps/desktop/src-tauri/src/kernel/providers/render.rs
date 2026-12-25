@@ -131,20 +131,10 @@ impl KeyInputs {
         pending: managed::PendingRules,
         rules: &Batch<RuleKey>,
     ) -> Result<Render, Issue> {
-        let selections: Vec<_> = self
-            .input
-            .selections
-            .iter()
-            .map(|(group, member, origin)| managed::Selection {
-                group,
-                member,
-                origin: *origin,
-            })
-            .collect();
         let template = pending
             .bind(rules.contents())
             .map_err(Issue::Rule)?
-            .finish(&selections)
+            .finish(&self.input.selections)
             .map_err(Issue::Audit)?;
         let effective = Arc::new(Effective::new(
             &template,
