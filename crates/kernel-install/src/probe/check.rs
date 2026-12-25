@@ -1,5 +1,7 @@
 //! One isolated, byte-bound self-check. Keep the checked directory and build
 //! lease alive together so launch can use the same working directory.
+#[cfg(all(target_os = "linux", feature = "singbox"))]
+pub(super) mod signal;
 use super::{check_active, permissions, run, ProbedBuild, PROBE_TIMEOUT};
 use crate::{invalid, private_workspace};
 use sha2::{Digest as _, Sha256};

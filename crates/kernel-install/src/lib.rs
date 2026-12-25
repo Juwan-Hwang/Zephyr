@@ -20,6 +20,8 @@ mod windows;
 pub use probe::{
     check_native_privileges, version_output, CheckedConfig, ProbeEvidence, ProbedBuild,
 };
+#[cfg(all(target_os = "linux", feature = "singbox"))]
+pub use probe::{SignalWrite, StagedSignal};
 
 use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};

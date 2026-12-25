@@ -1,4 +1,6 @@
 //! Run only verified, locally pinned programs, with a private working directory.
+#[cfg(all(target_os = "linux", feature = "singbox"))]
+pub use check::signal::{SignalWrite, StagedSignal};
 mod check;
 pub use check::{check_native_privileges, CheckedConfig};
 pub(crate) use check::{MAX_DEPENDENCIES, MAX_TOTAL};
