@@ -9,7 +9,11 @@ mod linux;
 pub mod plans;
 mod probe;
 pub mod transfer;
-pub use probe::{version_output, CheckedConfig, ProbeEvidence, ProbedBuild};
+#[cfg(windows)]
+mod windows;
+pub use probe::{
+    check_native_privileges, version_output, CheckedConfig, ProbeEvidence, ProbedBuild,
+};
 
 use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};

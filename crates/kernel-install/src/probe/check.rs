@@ -183,12 +183,28 @@ impl CheckedConfig {
     }
 }
 
+fn require_ordinary(elevated: io::Result<bool>) -> io::Result<()> {
+    if elevated? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+/// Check before any native work, including the initial build probe. Repeat
+/// before staging and on every verification used for launch admission.
+pub fn check_native_privileges() -> io::Result<()> {
+    #[cfg(windows)]
+    let elevated = crate::windows::elevated();
+    #[cfg(unix)]
+    let elevated = Ok(rustix::process::geteuid().is_root());
+    #[cfg(not(any(unix, windows)))]
+    let elevated = Err(io::ErrorKind::Unsupported.into());
+    require_ordinary(elevated)
+}
+
 impl ProbedBuild {
     fn verify_native_build(&self) -> io::Result<()> {
-        #[cfg(unix)]
-        if rustix::process::geteuid().is_root() {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        check_native_privileges()?;
         let current = permissions(&self.build.dir, &self.build.plan)?;
         if self.build.identity() != &self.evidence.features.identity
             || current != self.evidence.permissions
@@ -221,6 +237,7 @@ impl ProbedBuild {
             .parent()
             .and_then(Path::parent)
             .ok_or_else(invalid)?;
+        self.verify_native_build()?;
         let candidate = Candidate::native(root, config, approved)?;
         check_active(active)?;
         self.verify_native_build()?;
@@ -248,6 +265,21 @@ mod tests {
     use super::*;
     use std::error::Error;
     use zephyr_kernel::{extension::pinned_plan, KernelKind};
+
+    #[test]
+    fn native_work_requires_positive_evidence_of_ordinary_privilege() {
+        for (query, expected) in [
+            (Ok(false), true),
+            (Ok(true), false),
+            (Err(io::ErrorKind::InvalidData.into()), false),
+            (Err(io::ErrorKind::PermissionDenied.into()), false),
+        ] {
+            let mut started = false;
+            let result = require_ordinary(query).map(|()| started = true);
+            assert_eq!(result.is_ok(), expected);
+            assert_eq!(started, expected);
+        }
+    }
 
     #[test]
     fn candidate_binds_the_exact_dependency_set_and_cleans_up() -> Result<(), Box<dyn Error>> {

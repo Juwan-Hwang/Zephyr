@@ -1,6 +1,6 @@
 //! Run only verified, locally pinned programs, with a private working directory.
 mod check;
-pub use check::CheckedConfig;
+pub use check::{check_native_privileges, CheckedConfig};
 
 use crate::{invalid, StagedBuild, VerifiedBuild};
 use std::{
