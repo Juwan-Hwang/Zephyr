@@ -255,6 +255,10 @@ pub fn translate(
                 return Err(TranslationIssue::InvalidOutput);
             }
             *default_mode = Json::String(mode.to_ascii_lowercase());
+            if !mode.eq_ignore_ascii_case("rule") {
+                super::fallback::declare_rule(&mut output)
+                    .ok_or(TranslationIssue::InvalidOutput)?;
+            }
         }
         Ok(output)
     };

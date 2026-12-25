@@ -501,15 +501,12 @@ pub(super) fn scope_resolvers(source: &Yaml, output: &mut Json) -> Result<(), Im
     }
     if split_policy(source) {
         let terminal = output.pointer("/route/final").and_then(Json::as_str) == Some("DIRECT");
-        let boundary = super::fallback::mode_boundary(output)?;
+        let start = super::fallback::mode_section(output)?.start;
         let rules = output
             .pointer_mut("/route/rules")
             .and_then(Json::as_array_mut)
             .ok_or(LOST)?;
-        rules.insert(
-            boundary - 2,
-            json!({"clash_mode":"direct","action":"resolve"}),
-        );
+        rules.insert(start, json!({"clash_mode":"direct","action":"resolve"}));
         let resolve = json!({"action":"resolve"});
         if terminal && !rules.contains(&resolve) {
             rules.push(resolve);
@@ -526,10 +523,8 @@ fn check_split_routes(output: &Json) -> Result<(), ImpactCode> {
         .pointer("/route/rules")
         .and_then(Json::as_array)
         .ok_or(LOST)?;
-    let boundary = super::fallback::mode_boundary(output)?;
-    if boundary.checked_sub(3).and_then(|i| rules.get(i))
-        != Some(&json!({"clash_mode":"direct","action":"resolve"}))
-    {
+    let start = super::fallback::mode_section(output)?.start;
+    if rules.get(start) != Some(&json!({"clash_mode":"direct","action":"resolve"})) {
         return Err(LOST);
     }
     let mut parents = BTreeMap::<&str, Vec<&str>>::new();

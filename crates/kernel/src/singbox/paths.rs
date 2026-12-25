@@ -1364,7 +1364,7 @@ mod tests {
                     "mode: {mode}\n{}",
                     SOURCE.replace("MATCH,G", &format!("MATCH,{target}"))
                 );
-                let candidate = bound(&source)?;
+                let mut candidate = bound(&source)?;
                 assert_eq!(
                     candidate
                         .managed
@@ -1374,6 +1374,22 @@ mod tests {
                     Some(&json!(mode))
                 );
                 assert_eq!(candidate.audit_fallback(), Ok(()));
+                assert!(candidate.audit_routes().is_ok());
+                assert!(candidate.audit_listeners().is_ok());
+                if mode != "rule" {
+                    let guard = candidate
+                        .managed
+                        .0
+                        .output
+                        .pointer_mut("/route/rules/4")
+                        .ok_or(PathIssue::Graph)?;
+                    assert_eq!(
+                        guard,
+                        &json!({"clash_mode":"rule","action":"reject","invert":true})
+                    );
+                    *guard = json!({"clash_mode":"rule","outbound":"DIRECT"});
+                    assert_eq!(candidate.audit_fallback(), Err(ImpactCode::ProtectionLost));
+                }
             }
         }
         for path in [

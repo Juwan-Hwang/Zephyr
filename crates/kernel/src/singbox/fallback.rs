@@ -72,9 +72,29 @@ impl BoundRules {
     }
 }
 
+// The controller discovers available modes from the rules and its default.
+// When starting outside Rule, explicitly identify the remaining policy as
+// Rule-only. Unexpected modes cannot fall through to a permissive MATCH.
+fn rule_guard() -> Value {
+    json!({"clash_mode":"rule","invert":true,"action":"reject"})
+}
+
+pub(super) fn declare_rule(output: &mut Value) -> Option<()> {
+    let rules = output.pointer_mut("/route/rules")?.as_array_mut()?;
+    let global = rules
+        .iter()
+        .position(|rule| rule.get("clash_mode").and_then(Value::as_str) == Some("global"))?;
+    rules.insert(global + 1, rule_guard());
+    Some(())
+}
+
+pub(super) fn mode_boundary(output: &Value) -> Result<usize, ImpactCode> {
+    Ok(mode_section(output)?.end)
+}
+
 // The policy section starts immediately after DNS interception and mode
 // dispatch. Refuse a shifted, duplicate or weakened controller override.
-pub(super) fn mode_boundary(output: &Value) -> Result<usize, ImpactCode> {
+pub(super) fn mode_section(output: &Value) -> Result<std::ops::Range<usize>, ImpactCode> {
     let lost = ImpactCode::ProtectionLost;
     let rules = output
         .pointer("/route/rules")
@@ -92,7 +112,6 @@ pub(super) fn mode_boundary(output: &Value) -> Result<usize, ImpactCode> {
     };
     let (end, global) = modes.next().ok_or(lost)?;
     if at + 1 != end
-        || modes.next().is_some()
         || start.checked_sub(1).and_then(|i| rules.get(i))
             != Some(&json!({"protocol":"dns", "action":"hijack-dns"}))
         || direct != &json!({"clash_mode":"direct", "outbound":"DIRECT"})
@@ -100,5 +119,16 @@ pub(super) fn mode_boundary(output: &Value) -> Result<usize, ImpactCode> {
     {
         return Err(lost);
     }
-    Ok(end + 1)
+    let boundary = match output
+        .pointer("/experimental/clash_api/default_mode")
+        .and_then(Value::as_str)
+    {
+        Some("rule") => end + 1,
+        Some("global" | "direct") if modes.next() == Some((end + 1, &rule_guard())) => end + 2,
+        _ => return Err(lost),
+    };
+    if modes.next().is_some() {
+        return Err(lost);
+    }
+    Ok(start..boundary)
 }

@@ -1,7 +1,7 @@
 //! Check the source sockets, credentials and policy bindings before accepting
 //! any of the rules that follow DNS interception. Never expose credentials in
 //! the returned facts or errors.
-use super::{fallback::mode_boundary, rules::BoundRules};
+use super::{fallback::mode_section, rules::BoundRules};
 use crate::ImpactCode;
 use serde_json::{json, Value as Json};
 use serde_yaml::Value as Yaml;
@@ -122,9 +122,8 @@ impl BoundRules {
         let source = &self.managed.0.source;
         let public = self.managed.0.public_tags();
         let output = &self.managed.0.output;
-        let end = mode_boundary(output)?
-            .checked_sub(3 + usize::from(super::dns::split_policy(source)))
-            .ok_or(LOST)?;
+        let modes = mode_section(output)?;
+        let end = modes.start.checked_sub(1).ok_or(LOST)?;
         let prefix = output
             .pointer("/route/rules")
             .and_then(Json::as_array)
