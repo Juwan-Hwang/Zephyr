@@ -1066,3 +1066,18 @@ override-git-commit = "5b1829956ef645f3c2f8236ba18bb198ca4c2468"
 path = "LICENSE-MIT"
 license = "MIT"
 checksum = "ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b"
+
+# saphyr-parser 0.4.1 ships both contributors' notices in a hidden directory.
+# Its LICENSE requires both notices to accompany redistribution.
+[saphyr-parser.clarify]
+license = "MIT OR Apache-2.0"
+
+[[saphyr-parser.clarify.files]]
+path = ".licenses/ChenYuheng-MIT"
+license = "MIT"
+checksum = "70480dc70c2fe1d9bbb64dab9a0abce266332905ffef9cabeae26dd027716ecb"
+
+[[saphyr-parser.clarify.files]]
+path = ".licenses/Ethiraric-MIT"
+license = "MIT"
+checksum = "90f4ea53f408858ba4886f57b8e3ceac876eefbb59c20f0844f0abbfa59e2749"
