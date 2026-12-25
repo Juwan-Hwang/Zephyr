@@ -6,10 +6,26 @@ use serde_json::{json, Value as Json};
 use serde_yaml::Value as Yaml;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
 };
 
 const LOST: ImpactCode = ImpactCode::ProtectionLost;
+
+pub(super) fn listener(source: &Yaml) -> Result<Option<SocketAddr>, ImpactCode> {
+    let Some(value) = source
+        .get("dns")
+        .filter(|node| node.get("enable").and_then(Yaml::as_bool) == Some(true))
+        .and_then(|node| node.get("listen"))
+    else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .filter(|s| s.ip().is_loopback() && s.port() != 0)
+        .map(Some)
+        .ok_or(LOST)
+}
 
 fn strings(input: Option<&Yaml>) -> Result<Vec<&str>, ImpactCode> {
     match input {
@@ -251,7 +267,6 @@ impl BoundRules {
             || !strings(dns.get("fallback"))?.is_empty()
             || !strings(dns.get("direct-nameserver"))?.is_empty()
             || dns.get("proxy-server-nameserver-policy").is_some()
-            || dns.get("listen").is_some()
             || source.get("hosts").is_some()
         {
             return Err(LOST);

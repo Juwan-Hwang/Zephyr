@@ -70,6 +70,27 @@ impl Translation {
             cache.insert("path".to_owned(), json!("cache.db"));
             cache.insert("cache_id".to_owned(), json!(host.profile_id));
         }
+        if let Some(address) =
+            super::dns::listener(&self.source).map_err(|_issue| HostIssue::Protection)?
+        {
+            let entries = self
+                .output
+                .as_object_mut()
+                .ok_or(HostIssue::InvalidOutput)?
+                .entry("inbounds")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or(HostIssue::Protection)?;
+            if entries
+                .iter()
+                .any(|item| item.get("tag").and_then(Json::as_str) == Some("dns-in"))
+            {
+                return Err(HostIssue::Protection);
+            }
+            // A direct inbound only receives local DNS. Its dedicated hijack
+            // rule runs before sniffing, listener overrides or mode dispatch.
+            entries.push(json!({"type":"direct","tag":"dns-in","listen":address.ip(),"listen_port":address.port()}));
+        }
         let route = self
             .output
             .get_mut("route")

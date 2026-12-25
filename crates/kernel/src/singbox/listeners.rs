@@ -19,6 +19,7 @@ pub enum Protocol {
     Socks,
     Redirect,
     TProxy,
+    Dns,
 }
 
 impl Protocol {
@@ -29,6 +30,7 @@ impl Protocol {
             Self::Socks => "socks",
             Self::Redirect => "redirect",
             Self::TProxy => "tproxy",
+            Self::Dns => "direct",
         }
     }
 }
@@ -133,7 +135,7 @@ impl BoundRules {
             .and_then(|s| s.parse::<SocketAddr>().ok())
             .ok_or(LOST)?;
         addresses.insert(controller);
-        let mut check = |protocol, tag: &str, listen, number, auth: &[Json]| {
+        let mut check = |protocol, tag: &str, listen: &str, number, auth: &[Json]| {
             let (node, fact) = socket(protocol, tag, listen, number, auth)?;
             if inbounds.next() != Some(&node)
                 || !tags.insert(tag.to_owned())
@@ -216,6 +218,15 @@ impl BoundRules {
                     expected.push(binding(tag, target.as_str().ok_or(LOST)?));
                 }
             }
+        }
+        if let Some(address) = super::dns::listener(source)? {
+            check(
+                Protocol::Dns,
+                "dns-in",
+                &address.ip().to_string(),
+                address.port(),
+                &[],
+            )?;
         }
         if inbounds.next().is_some() || expected != prefix {
             return Err(LOST);

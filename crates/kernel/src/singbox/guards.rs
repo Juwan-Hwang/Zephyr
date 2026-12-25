@@ -18,6 +18,9 @@ fn active(source: &Yaml) -> Result<Option<&Yaml>, ImpactCode> {
 
 pub(super) fn prefix(source: &Yaml) -> Result<Vec<Json>, ImpactCode> {
     let mut rules = Vec::new();
+    if super::dns::listener(source)?.is_some() {
+        rules.push(json!({"inbound":["dns-in"],"action":"hijack-dns"}));
+    }
     if let Some(tun) = active(source)? {
         let mut udp = false;
         let mut tcp = false;

@@ -449,6 +449,42 @@ mod tests {
     }
 
     #[test]
+    fn local_dns_socket_requires_a_dedicated_rule_and_unoccupied_loopback() -> Result<(), PathIssue>
+    {
+        use crate::singbox::listeners::Protocol;
+        let config = |listen: &str| {
+            format!("{SOURCE}dns: {{enable: true, listen: '{listen}', nameserver: ['127.0.0.1:15353']}}\n")
+        };
+        for address in ["127.0.0.1:1053", "[::1]:1053"] {
+            let mut candidate = bound(&config(address))?;
+            assert_eq!(candidate.audit_dns(), Ok(()));
+            let facts = candidate
+                .audit_listeners()
+                .map_err(|_issue| PathIssue::Graph)?;
+            let dns = facts.last().ok_or(PathIssue::Graph)?;
+            assert_eq!(dns.protocol, Protocol::Dns);
+            assert_eq!(dns.address.to_string(), address);
+            *candidate
+                .managed
+                .0
+                .output
+                .pointer_mut("/route/rules/0/action")
+                .ok_or(PathIssue::Graph)? = json!("route");
+            assert_eq!(candidate.audit_listeners(), Err(ImpactCode::ProtectionLost));
+        }
+        for invalid in ["0.0.0.0:1053", "[::]:1053", "127.0.0.1:0"] {
+            assert!(bound(&config(invalid)).is_err());
+        }
+        for busy in ["127.0.0.1:19090", "127.0.0.1:17890"] {
+            assert_eq!(
+                bound(&config(busy))?.audit_listeners(),
+                Err(ImpactCode::ProtectionLost)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lost_proxy_cannot_turn_into_a_group_with_implicit_direct() -> Result<(), PathIssue> {
         let lost = SOURCE.replace(
             "type: socks5, server: a.invalid",
