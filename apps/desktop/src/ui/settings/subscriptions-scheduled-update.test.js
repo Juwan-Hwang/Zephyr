@@ -35,7 +35,7 @@ vi.mock('../cache.js', () => ({
 }));
 import { invoke } from '../../api.js';
 import { Bus, Events } from '../events.js';
-import { initSubscriptionSettings } from './subscriptions.js';
+import { initSubscriptionSettings, refreshSubscriptionAges, formatNextUpdate } from './subscriptions.js';
 
 const profile = (/** @type {number} */ usedGb) => ({
     name: 'a.yaml',
@@ -230,6 +230,44 @@ describe('scheduled subscription update', () => {
         list.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 7, bubbles: true, pointerType: 'touch' }));
         expect(card.style.opacity).toBe('');
         ctl.destroy();
+    });
+
+    it('keeps the newest next-update time in Edit when two reads after updates answer out of order', async () => {
+        const interval = 3 * 86400;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const at = (/** @type {number} */ lastUpdated) => [{ ...profile(14), auto_update_interval: interval, last_updated: lastUpdated }];
+        configs = at(nowSec - 4 * 86400);
+        staleConfigs = configs;
+        const { list, ctl } = mount();
+        await ctl.renderConfigs(true);
+        /** @type {HTMLButtonElement} */ (list.querySelector('[data-config-name="a.yaml"] button[data-card-action="edit"]')).click();
+        await vi.waitFor(() => expect(document.getElementById('edit-subscription-modal')).not.toBeNull());
+        const line = () => document.getElementById('edit-next-update')?.textContent;
+        expect(line()).toBe(formatNextUpdate(nowSec - 4 * 86400, interval));
+        /** @type {Array<{ value: any[], resolve: (v: any) => void }>} */
+        const pending = [];
+        let value = configs;
+        vi.mocked(invoke).mockImplementation(async (cmd) => {
+            if (!String(cmd).includes('list_configs')) return answer(cmd);
+            const answerNow = value;
+            return new Promise((resolve) => { pending.push({ value: answerNow, resolve }); });
+        });
+        try {
+            // An update, then another: the second read's list is the newer one.
+            value = at(nowSec - 2 * 86400);
+            Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'a.yaml' });
+            value = at(nowSec);
+            Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'a.yaml' });
+            await settle();
+            // The newer answer lands first, the older one last.
+            for (const read of [...pending].reverse()) { read.resolve(read.value); await settle(); }
+            expect(line()).toBe(formatNextUpdate(nowSec, interval));
+        } finally {
+            vi.mocked(invoke).mockImplementation(async (cmd) => answer(cmd));
+            for (const read of pending) read.resolve(read.value);
+            /** @type {HTMLElement | null} */ (document.getElementById('edit-modal-cancel'))?.click();
+            ctl.destroy();
+        }
     });
 
     it('returns focus to the redrawn Edit button when Edit closes', async () => {
@@ -548,5 +586,43 @@ describe('scheduled subscription update', () => {
         Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'a.yaml' });
         await settle();
         expect(usage(list)).toBe('14');
+    });
+});
+
+describe('relative times on an open list', () => {
+    beforeEach(() => {
+        document.body.innerHTML = '';
+        vi.mocked(invoke).mockClear();
+    });
+
+    it('ages "updated ... ago" and "days left" in place, with no read or redraw', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            const now = Date.parse('2026-12-26T09:00:00Z');
+            vi.setSystemTime(now);
+            const sec = Math.floor(now / 1000);
+            configs = [{ ...profile(14), last_updated: sec, sub_info: `upload=0; download=${14 * GB}; total=${100 * GB}; expire=${sec + 2 * 86400 - 60}` }];
+            staleConfigs = configs;
+            const { list, ctl } = mount();
+            await ctl.renderConfigs(true);
+            const timeEl = /** @type {HTMLElement} */ (list.querySelector('[data-updated-at]'));
+            const expEl = /** @type {HTMLElement} */ (list.querySelector('[data-expire]'));
+            const card = list.firstElementChild;
+            const before = timeEl.textContent;
+            const daysBefore = expEl.textContent;
+            const reads = listReads();
+
+            vi.setSystemTime(now + 2 * 86400 * 1000);
+            refreshSubscriptionAges(list);
+
+            expect(timeEl.textContent).not.toBe(before);
+            expect(expEl.textContent).not.toBe(daysBefore);
+            expect(expEl.dataset.tone).toBe('danger');
+            expect(list.firstElementChild).toBe(card);
+            expect(listReads()).toBe(reads);
+            ctl.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
