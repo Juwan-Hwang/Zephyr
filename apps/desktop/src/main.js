@@ -76,7 +76,7 @@ import { autoApplyIfNeeded } from './ui/network-optim.js';
 import { initNavigation, switchPage, navigateTo } from './ui/navigation.js';
 import { initNavTooltips } from './ui/nav-tooltip.js';
 import { initSidebar } from './ui/sidebar.js';
-import { initProxyControls, syncCoreConfig, refreshProxies } from './ui/proxies.js';
+import { initProxyControls, syncCoreConfig, refreshProxies, stopProviderPoll, stopProxiesLiveSync } from './ui/proxies.js';
 import { initPlugins } from './ui/plugins.js';
 import { initModeSelector } from './ui/modes.js';
 import { initConsoleHome, activateConsole, deactivateConsole } from './ui/console-home.js';
@@ -641,7 +641,10 @@ async function initApp() {
     onLeaveLogs: () => { import('./ui/logs.js').then(m => m.destroyLogsPage()).catch(() => {}); },
     onLeaveProxies: () => {
         import('./ui/observed-group.js').then(m => m.stopObservedGroupWatcher()).catch(() => {});
-        import('./ui/proxies.js').then(m => { if (m.stopProviderPoll) m.stopProviderPoll(); }).catch(() => {});
+        // At once: a quick return to the page starts them again, and a stop
+        // landing after that start would leave the page without updates.
+        stopProviderPoll();
+        stopProxiesLiveSync();
     },
   };
   initNavigation(Object.fromEntries(Object.entries(navigationCallbacks).map(([key, callback]) =>
