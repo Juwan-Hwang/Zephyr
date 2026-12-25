@@ -744,24 +744,36 @@ pub struct Listener {
 }
 
 /// Group ownership survives a script replacing only the diagnostic listener.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct DiagnosticRoute {
     pub listener: Option<Listener>,
     pub group_owned: bool,
     // Captured with the route before dispatch, published only after acceptance.
-    pub(crate) confirmed_config: Option<String>,
+    pub(crate) confirmed_config: Option<crate::kernel::state::AcceptedText>,
     pub(crate) dns: crate::kernel::state::EffectiveDns,
     pub(crate) revision: Option<u64>,
     pub(crate) report: zephyr_kernel::RenderReport,
 }
 
+impl DiagnosticRoute {
+    pub(crate) fn set_projection(&mut self, projection: Option<String>) {
+        if let Some(text) = &mut self.confirmed_config {
+            text.projection = projection;
+        }
+    }
+}
+
 #[must_use]
 pub fn injected_route(yaml: &serde_yaml::Value) -> DiagnosticRoute {
+    route_with_base(yaml, serde_yaml::to_string(yaml).ok())
+}
+
+pub(crate) fn route_with_base(yaml: &serde_yaml::Value, base: Option<String>) -> DiagnosticRoute {
     let root = untagged_root(yaml);
     DiagnosticRoute {
         listener: injected_listener(root),
         group_owned: app_owned(root.get("proxy-groups"), SPEED_TEST_GROUP) == Some(true),
-        confirmed_config: serde_yaml::to_string(yaml).ok(),
+        confirmed_config: base.map(crate::kernel::state::AcceptedText::new),
         dns: crate::kernel::state::EffectiveDns {
             ranges: zephyr_core::config::FakeIpRanges::confirmed(root),
             overlay: false,
@@ -829,7 +841,7 @@ pub fn held_port(app: &tauri::AppHandle) -> Option<u16> {
 #[must_use]
 pub fn route_from_config(config: &str) -> DiagnosticRoute {
     serde_yaml::from_str(config)
-        .map(|yaml| injected_route(&yaml))
+        .map(|yaml| route_with_base(&yaml, Some(config.to_owned())))
         .unwrap_or_default()
 }
 

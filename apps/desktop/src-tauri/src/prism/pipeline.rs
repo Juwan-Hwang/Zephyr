@@ -290,6 +290,7 @@ fn send_hot_reload(
         &checked,
     )
     .map_err(ReloadError::not_applied)?;
+    listener.set_projection(checked.into_projection());
     let diagnostics = crate::speed_test::ReloadGuard::acquire();
     let requested_instance = {
         let state = app.state::<CoreState>();

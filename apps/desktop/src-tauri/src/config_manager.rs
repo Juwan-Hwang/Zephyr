@@ -1096,6 +1096,7 @@ pub async fn update_config(
         let mut candidate = crate::speed_test::injected_route(&current_yaml);
         candidate.revision = Some(reload_revision);
         candidate.report = report;
+        candidate.set_projection(checked.into_projection());
         let app_for_confirmation = app.clone();
         let confirmation_secret = secret.clone();
         let _ = tokio::task::spawn_blocking(move || {

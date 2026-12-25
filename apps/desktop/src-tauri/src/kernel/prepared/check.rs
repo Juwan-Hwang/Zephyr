@@ -164,7 +164,7 @@ impl From<managed::Error> for Blocked {
 
 struct Snapshot {
     profile: String,
-    source: Arc<str>,
+    text: Arc<crate::kernel::state::AcceptedText>,
     port: u16,
     secret: String,
     revision: u64,
@@ -174,9 +174,11 @@ impl Snapshot {
     fn capture(core: &CoreData, base: Base) -> Result<Self, Issue> {
         base.require(Base::capture(core)?)?;
         let run = base.run.ok_or(Issue::Unconfirmed)?;
-        // The retained document omits active DNS overlays. A check must
-        // describe the effective policy, so reject partial snapshots.
-        if core.dns_overlay_applied() || core.kernel() != KernelKind::Mihomo {
+        let applied = core.applied().ok_or(Issue::Unconfirmed)?;
+        if core.kernel() != KernelKind::Mihomo
+            || applied.run != run
+            || (core.dns_overlay_applied() && applied.text.dns_input.is_none())
+        {
             return Err(Issue::Unconfirmed);
         }
         Ok(Self {
@@ -185,7 +187,7 @@ impl Snapshot {
                 .filter(|v| !v.is_empty())
                 .ok_or(Issue::Selection)?
                 .to_owned(),
-            source: Arc::from(core.confirmed_runtime_config().ok_or(Issue::Unconfirmed)?),
+            text: Arc::clone(&applied.text),
             port: core
                 .last_port()
                 .filter(|p| *p != 0)
@@ -196,7 +198,10 @@ impl Snapshot {
     }
 
     fn request(self, home: PathBuf) -> Result<managed::Request, Issue> {
-        let yaml = serde_yaml::from_str(&self.source).map_err(|_error| Issue::Read)?;
+        // Work on the exact accepted input after releasing the state lock.
+        // A rendered projection may already have discarded target variants.
+        let source: Arc<str> = Arc::from(self.text.effective());
+        let yaml = serde_yaml::from_str(&source).map_err(|_error| Issue::Read)?;
         let speed = crate::speed_test::managed_speed_test(&yaml).map(|proof| providers::Speed {
             owner: proof.owner.to_owned(),
             username: proof.username.to_owned(),
@@ -207,10 +212,10 @@ impl Snapshot {
             intent: managed::Intent::Check,
             sequence: self.revision,
             selection_revision: None,
-            source_revision: Sha256::digest(self.source.as_bytes()).into(),
+            source_revision: Sha256::digest(source.as_bytes()).into(),
             profile: self.profile,
             input: Arc::new(providers::Input {
-                source: self.source,
+                source,
                 controller_port: self.port,
                 secret: self.secret,
                 speed,
@@ -416,6 +421,46 @@ mod tests {
         }
         let host = Blocked::from(managed::Error::from(providers::Failure::BodyLimit));
         assert_eq!(serde_json::to_value(host)?, json!("host_size_limit"));
+        Ok(())
+    }
+
+    #[test]
+    fn checks_use_the_effective_source_even_when_disabling_dns() -> Result<(), Issue> {
+        use crate::kernel::state::{AcceptedText, EffectiveDns};
+        let mut core = CoreData::new();
+        core.set_started_at(Some(std::time::Instant::now()));
+        core.set_last_port(Some(12345));
+        core.set_last_secret("private-token".to_owned());
+        core.set_last_config_path(Some("local".to_owned()));
+        let base = "# no overlay\r\nmode: rule\r\n";
+        let effective = "mode: rule\ndns: {enable: false}\nx-origin: custom\n";
+        let projected = "mode: rule\ndns: {enable: false}\n";
+        for overlay in [true, false] {
+            let mut accepted = AcceptedText::new(base.to_owned());
+            accepted.dns_input = Some(effective.to_owned());
+            accepted.projection = Some(projected.to_owned());
+            let dns = EffectiveDns {
+                overlay,
+                ..EffectiveDns::default()
+            };
+            core.record_applied(
+                Some(accepted),
+                None,
+                zephyr_kernel::RenderReport::default(),
+                dns,
+            );
+            let snapshot = Snapshot::capture(&core, Base::capture(&core)?)?;
+            assert_eq!(snapshot.text.base(), base);
+            assert_eq!(snapshot.text.delivered(), projected);
+            assert_eq!(core.confirmed_runtime_config(), Some(base));
+            core.mark_runtime_reload_unconfirmed();
+            assert!(core.applied().is_none());
+            let request = snapshot.request(PathBuf::from("home"))?;
+            assert_eq!(request.input.source.as_ref(), effective);
+            core.set_started_at(Some(
+                core.started_at().ok_or(Issue::Stale)? + std::time::Duration::from_secs(1),
+            ));
+        }
         Ok(())
     }
 

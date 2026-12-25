@@ -3355,6 +3355,7 @@ async fn start_core_locked(
         startup_config.as_bytes().to_vec(),
         startup_stop_epoch,
     );
+    let projected = matches!(startup_config, std::borrow::Cow::Owned(_));
     let config_to_write = match startup_config {
         std::borrow::Cow::Borrowed(_) => final_config,
         std::borrow::Cow::Owned(derived) => derived,
@@ -3372,7 +3373,7 @@ async fn start_core_locked(
     let preserve_rule_attribution = tun_active;
     #[cfg(not(target_os = "macos"))]
     let preserve_rule_attribution = false;
-    speed_test_listener.report = tokio::task::spawn_blocking({
+    let projection = tokio::task::spawn_blocking({
         let run_config_path_for_write = run_config_path.clone();
         move || {
             let _config = crate::prism::pipeline::RUN_CONFIG_LOCK
@@ -3390,11 +3391,13 @@ async fn start_core_locked(
                 crate::prism::host::invalidate_rule_insert_cache();
                 crate::prism::host::set_rule_annotations_confirmed(false);
             }
-            Ok::<_, String>(startup_report)
+            Ok::<_, String>(projected.then_some(config_to_write))
         }
     })
     .await
     .map_err(|e| format!("Run config write task failed: {e}"))??;
+    speed_test_listener.report = startup_report;
+    speed_test_listener.set_projection(projection);
 
     // Preflight: validate config with `mihomo -t` before spawning the process.
     // This catches syntax errors, missing proxy references, etc. early and prevents

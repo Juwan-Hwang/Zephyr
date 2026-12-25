@@ -33,12 +33,49 @@ impl RunRef {
     }
 }
 
+/// Keep only distinct stages. Ordinary identity delivery stores a single
+/// string. A DNS update can also rewrite selector order when disabling the
+/// overlay. Its actual input cannot be inferred from the enable flag.
+#[derive(Clone)]
+pub struct AcceptedText {
+    base: String,
+    pub(crate) dns_input: Option<String>,
+    pub(crate) projection: Option<String>,
+}
+
+impl AcceptedText {
+    pub(crate) const fn new(base: String) -> Self {
+        Self {
+            base,
+            dns_input: None,
+            projection: None,
+        }
+    }
+
+    #[must_use]
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    #[must_use]
+    pub fn effective(&self) -> &str {
+        self.dns_input.as_deref().unwrap_or(&self.base)
+    }
+
+    #[must_use]
+    pub fn delivered(&self) -> &str {
+        self.projection
+            .as_deref()
+            .unwrap_or_else(|| self.effective())
+    }
+}
+
 /// The accepted base is retained in memory for DNS overlay disable/reapply.
 /// It contains credentials. Never derive Debug or Serialize for this type.
 pub struct AppliedConfig {
     pub run: RunRef,
     pub report: RenderReport,
-    pub(crate) canonical: String,
+    pub text: std::sync::Arc<AcceptedText>,
     pub(crate) dns: EffectiveDns,
 }
 
@@ -55,6 +92,17 @@ mod tests {
     use crate::core_manager::CoreData;
     use std::time::{Duration, Instant};
     use zephyr_kernel::KernelKind;
+
+    #[test]
+    fn identity_uses_a_single_buffer_and_keeps_source_spelling() -> Result<(), &'static str> {
+        let original = "# keep comment\r\nmode: 'rule'\r\n";
+        let route = crate::speed_test::route_from_config(original);
+        let accepted = route.confirmed_config.ok_or("missing source")?;
+        assert_eq!(accepted.base(), original);
+        assert!(std::ptr::eq(accepted.base(), accepted.effective()));
+        assert!(std::ptr::eq(accepted.effective(), accepted.delivered()));
+        Ok(())
+    }
 
     #[test]
     fn unknown_state_requires_a_new_instance() -> Result<(), &'static str> {

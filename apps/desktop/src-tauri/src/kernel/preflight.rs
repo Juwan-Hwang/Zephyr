@@ -11,6 +11,12 @@ pub(crate) struct CheckedConfig<'a> {
 }
 
 impl CheckedConfig<'_> {
+    /// Transfer the exact projected payload to the confirmation record only
+    /// after the transport has taken its copy of the request.
+    pub(crate) fn into_projection(self) -> Option<String> {
+        self.rendered
+    }
+
     pub(super) fn source(&self) -> ReloadSource<'_> {
         self.rendered
             .as_deref()

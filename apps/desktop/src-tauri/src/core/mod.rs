@@ -1,4 +1,4 @@
-use crate::kernel::state::{AppliedConfig, RunRef};
+use crate::kernel::state::{AcceptedText, AppliedConfig, RunRef};
 use crate::kernel::supervisor::ManagedChild;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -223,9 +223,7 @@ impl CoreData {
     }
     #[must_use]
     pub fn confirmed_runtime_config(&self) -> Option<&str> {
-        self.applied
-            .as_ref()
-            .map(|config| config.canonical.as_str())
+        self.applied.as_ref().map(|config| config.text.base())
     }
     /// Some paths already number their candidates under the config lock.
     /// A late confirmation may not replace a newer approved delivery.
@@ -244,7 +242,7 @@ impl CoreData {
             zephyr_core::config::FakeIpRanges::confirmed(&value)
         });
         self.record_applied(
-            config,
+            config.map(AcceptedText::new),
             None,
             RenderReport::default(),
             crate::kernel::state::EffectiveDns {
@@ -255,7 +253,7 @@ impl CoreData {
     }
     pub(crate) fn record_applied(
         &mut self,
-        config: Option<String>,
+        config: Option<AcceptedText>,
         revision: Option<u64>,
         report: RenderReport,
         dns: crate::kernel::state::EffectiveDns,
@@ -266,12 +264,12 @@ impl CoreData {
         self.applied = if self.runtime_reload_unconfirmed {
             None
         } else {
-            config.map(|canonical| AppliedConfig {
+            config.map(|text| AppliedConfig {
                 run: RunRef::new(
                     self.instance_revision,
                     revision.unwrap_or_else(crate::config_manager::next_reload_revision),
                 ),
-                canonical,
+                text: std::sync::Arc::new(text),
                 dns,
                 report,
             })

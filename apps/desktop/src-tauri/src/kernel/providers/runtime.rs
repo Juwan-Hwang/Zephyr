@@ -159,7 +159,12 @@ mod tests {
             let mut route = crate::speed_test::route_from_config(yaml);
             route.dns.overlay = overlay;
             let previous = core.run_ref();
-            core.record_applied(Some(base.to_owned()), None, route.report, route.dns);
+            core.record_applied(
+                Some(crate::kernel::state::AcceptedText::new(base.to_owned())),
+                None,
+                route.report,
+                route.dns,
+            );
             assert_ne!(previous, core.run_ref());
             assert_eq!(core.confirmed_runtime_config(), Some(base));
             assert_eq!(core.dns_overlay_applied(), overlay);

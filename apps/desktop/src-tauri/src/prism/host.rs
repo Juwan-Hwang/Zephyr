@@ -947,7 +947,7 @@ impl PrismHost for ZephyrPrismHost {
                         &checked,
                     )?;
                     let stream = crate::kernel::reload::ReloadExecutor::connect_reload(*port)?;
-                    Ok::<_, String>((stream, executor, report))
+                    Ok::<_, String>((stream, executor, report, checked.into_projection()))
                 })
                 .transpose()?
         };
@@ -991,7 +991,7 @@ impl PrismHost for ZephyrPrismHost {
         }
         drop(compiled_sources);
 
-        let Some((connected_stream, executor, report)) = reload_stream else {
+        let Some((connected_stream, executor, report, projection)) = reload_stream else {
             set_current_apply_http_status(None);
             return Ok(ApplyStatus {
                 files_saved: true,
@@ -1054,6 +1054,7 @@ impl PrismHost for ZephyrPrismHost {
                 let mut candidate = crate::speed_test::route_from_config(config_to_write);
                 candidate.revision = Some(revision);
                 candidate.report = report;
+                candidate.set_projection(projection);
                 confirmation_accepted = crate::speed_test::confirm_listener(
                     &self.app,
                     candidate,
