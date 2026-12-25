@@ -134,6 +134,26 @@ fn matches_record(recorded: OwnedPid, exe: &Path, home: &Path) -> bool {
         && identity(recorded.pid) == expected
 }
 
+/// Only for a supervised child. Even a process with the same executable
+/// and working directory must match the exact command, including argv[0].
+pub(super) fn owns_launch(owner: OwnedPid, launch: &zephyr_kernel::LaunchSpec) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(home) = &launch.cwd else {
+        return false;
+    };
+    if !matches_record(owner, &launch.program, home) {
+        return false;
+    }
+    let Ok(argv) = std::fs::read(format!("/proc/{}/cmdline", owner.pid)) else {
+        return false;
+    };
+    let expected = std::iter::once(launch.program.as_os_str())
+        .chain(launch.args.iter().map(std::ffi::OsString::as_os_str));
+    argv.strip_suffix(&[0])
+        .is_some_and(|args| args.split(|&b| b == 0).eq(expected.map(OsStrExt::as_bytes)))
+        && identity(owner.pid) == Some(owner)
+}
+
 /// The owning app may have crashed while a kernel was still using its home.
 /// Do not write a new run config or remove its cache on the strength of a
 /// path match. A PID found this way cannot be stopped by the supervisor.

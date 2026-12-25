@@ -107,6 +107,24 @@ pub(crate) async fn read_primary(
     .flatten()
 }
 
+pub(crate) async fn reject_challenge(
+    peer: &crate::kernel::supervisor::PrimaryPeer,
+    port: u16,
+    deadline: Instant,
+) -> Option<()> {
+    let stream = peer.connect(port, deadline).await?;
+    get(
+        stream,
+        "invalid-challenge",
+        &ClashRequest::get_configs(),
+        StatusCode::UNAUTHORIZED,
+        4096,
+        || peer.current(),
+    )
+    .await?;
+    peer.current().then_some(())
+}
+
 // Neither exchange supplies a destination. Only accept the pinned build's
 // local protocol response after verifying the serving process.
 pub(crate) async fn handshake(mut stream: TcpStream, scheme: ProxyScheme) -> Option<()> {

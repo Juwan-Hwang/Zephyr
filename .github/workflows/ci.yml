@@ -26,7 +26,7 @@ env:
 
 jobs:
   kernels-check:
-    name: Verify the pinned sing-box extension
+    name: Verify pinned kernel builds and offline recovery
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -230,9 +230,13 @@ jobs:
         shell: bash
         run: |
           python3 scripts/kernel_manifest.py fetch-host-extension "$ZEPHYR_RELEASE_DIR"
+          python3 scripts/kernel_manifest.py fetch-host-mihomo "$ZEPHYR_RELEASE_DIR"
+          gzip -dc "$ZEPHYR_RELEASE_DIR"/mihomo-linux-*.gz > "$ZEPHYR_RELEASE_DIR/mihomo"
+          chmod 700 "$ZEPHYR_RELEASE_DIR/mihomo"
           cargo llvm-cov --workspace --locked --no-report --lib -j 2 -- \
             --ignored --exact --color never --test-threads=1 \
             kernel::providers::tests::official_managed_dependencies_are_pinned_before_check \
+            kernel::supervisor::bundled::tests::official_primary_requires_exact_accepted_generation \
             kernel::supervisor::extension_tests::official_native_recovery \
             kernel::supervisor::extension_tests::official_cold_recovery_stop_during_last_authorization \
             kernel::supervisor::extension_tests::official_managed_handoff_rechecks_snapshot_after_commit_failure \
@@ -241,7 +245,7 @@ jobs:
             kernel::supervisor::extension_tests::official_checked_child_retains_lease_until_exit \
             kernel::supervisor::extension_tests::official_fake_addresses_follow_profile_across_checked_restarts \
             | tee "$RUNNER_TEMP/desktop-kernel-check.log"
-          grep -F 'test result: ok. 8 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/desktop-kernel-check.log"
+          grep -F 'test result: ok. 9 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/desktop-kernel-check.log"
 
       - name: Run Rust tests (debug, with coverage)
         # cargo-llvm-cov runs the same test suite under coverage
