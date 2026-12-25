@@ -2999,6 +2999,7 @@ pub fn run() {
     builder = builder
         .manage(CoreState(Mutex::new(CoreData::new())))
         .manage(kernel::install::Installations::default())
+        .manage(kernel::prepared::Previews::default())
         .manage(TrayState::default())
         .manage(RateLimiter::new())
         .manage(ShortcutRegistry::default())
@@ -3587,6 +3588,9 @@ pub fn run() {
             kernel::install::install_kernel,
             kernel::install::cancel_kernel_install,
             kernel::install::uninstall_kernel,
+            kernel::prepared::preview_native_kernel,
+            kernel::prepared::preflight_native_kernel,
+            kernel::prepared::cancel_native_preflight,
             start_core,
             stop_core,
             list_configs,

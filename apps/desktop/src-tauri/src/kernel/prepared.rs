@@ -1,0 +1,347 @@
+//! Backend-owned preflight. Neither a selected file nor a successful check
+//! commits an intent, writes a profile or changes a running session.
+use super::{install, state::RunRef};
+use crate::core_manager::{CoreData, CoreState};
+use serde::Serialize;
+use std::{path::PathBuf, sync::Mutex, time::Instant};
+use tauri::{AppHandle, Manager as _};
+use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
+use uuid::Uuid;
+use zephyr_kernel::{KernelKind, NativeEffects, NativeIssue};
+use zephyr_kernel_install::{
+    plans::{PlanError, Plans, PLAN_TTL},
+    AttachmentError, CheckedConfig, NativeAttachment, NativeSource, VerifiedBuild,
+};
+
+const NATIVE: KernelKind = KernelKind::SingBox;
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Issue {
+    Cancelled,
+    Busy,
+    Unavailable,
+    Stale,
+    Privilege,
+    Selection,
+    Read,
+    Document(NativeIssue),
+    MissingBuild,
+    Build,
+    Probe,
+    Check,
+    Expired,
+    Unconfirmed,
+}
+
+impl From<AttachmentError> for Issue {
+    fn from(error: AttachmentError) -> Self {
+        match error {
+            AttachmentError::Privilege => Self::Privilege,
+            AttachmentError::Selection => Self::Selection,
+            AttachmentError::Read => Self::Read,
+            AttachmentError::Document(issue) => Self::Document(issue),
+            AttachmentError::Probe => Self::Probe,
+            AttachmentError::Check => Self::Check,
+        }
+    }
+}
+
+impl From<PlanError> for Issue {
+    fn from(error: PlanError) -> Self {
+        match error {
+            PlanError::Superseded => Self::Stale,
+            PlanError::Expired => Self::Expired,
+            PlanError::Busy => Self::Busy,
+            PlanError::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+// Include the stopped revision. Two idle states separated by a start and a
+// stop have different owners even though neither has an applied RunRef.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+struct Base {
+    instance: u64,
+    run: Option<RunRef>,
+}
+
+impl Base {
+    fn capture(core: &CoreData) -> Result<Self, Issue> {
+        if core.runtime_reload_unconfirmed()
+            || core.started_at().is_some() != core.run_ref().is_some()
+        {
+            return Err(Issue::Unconfirmed);
+        }
+        Ok(Self {
+            instance: core.instance_revision(),
+            run: core.run_ref(),
+        })
+    }
+
+    fn read(app: &AppHandle) -> Result<Self, Issue> {
+        let state = app.state::<CoreState>();
+        let core = state.0.lock().map_err(|_error| Issue::Unavailable)?;
+        let result = Self::capture(&core);
+        drop(core);
+        result
+    }
+
+    fn require(self, current: Self) -> Result<(), Issue> {
+        if self != current {
+            return Err(Issue::Stale);
+        }
+        Ok(())
+    }
+}
+
+struct NativeDraft {
+    source: NativeAttachment,
+    base: Base,
+}
+
+/// The native source revision is the exact byte snapshot. All names and
+/// routes map to themselves. `CheckedConfig` owns the matching file hashes,
+/// capabilities, authorization, installation lease and working directory.
+/// The only delivery allowed for this intent is an ordinary process start.
+struct PreparedChange {
+    draft: NativeDraft,
+    checked: CheckedConfig,
+}
+
+#[derive(Default)]
+pub(crate) struct Previews {
+    plans: Plans<PreparedChange, NativeDraft>,
+    picker: Mutex<()>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Preview {
+    operation_id: String,
+    effects: NativeEffects,
+    expires_in_seconds: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Ready {
+    plan_id: String,
+    kind: KernelKind,
+    version: String,
+    expires_in_seconds: u64,
+}
+
+impl PreparedChange {
+    fn summary(&self, id: Uuid, current: Base) -> Result<Ready, Issue> {
+        self.draft.base.require(current)?;
+        let identity = self.checked.identity();
+        Ok(Ready {
+            plan_id: id.to_string(),
+            kind: identity.kind,
+            version: identity.version.raw.clone(),
+            expires_in_seconds: PLAN_TTL.as_secs(),
+        })
+    }
+}
+
+fn expire(app: &AppHandle, id: u128, deadline: Instant) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep_until(deadline.into()).await;
+        // Dropping a candidate deletes private files and releases its lease.
+        let _result = tokio::task::spawn_blocking(move || {
+            handle
+                .state::<Previews>()
+                .plans
+                .expire(NATIVE, id, Instant::now())
+        })
+        .await;
+    });
+}
+
+fn pick(app: &AppHandle) -> Result<(NativeAttachment, NativeEffects), Issue> {
+    let document = app
+        .dialog()
+        .file()
+        .set_title(format!("{} · JSON / JSONC", NATIVE.id()))
+        .add_filter("JSON / JSONC", &["json", "jsonc"])
+        .blocking_pick_file()
+        .ok_or(Issue::Cancelled)?;
+    let selected = NativeSource::select(document.as_path().ok_or(Issue::Selection)?)?;
+    let count = selected.dependency_count();
+    let files = if count == 0 {
+        Vec::new()
+    } else {
+        app.dialog()
+            .file()
+            .set_title(format!("{} · Local rule sets ({count})", NATIVE.id()))
+            .add_filter("SRS / JSON", &["srs", "json"])
+            .blocking_pick_files()
+            .ok_or(Issue::Cancelled)?
+            .into_iter()
+            .map(|file| file.as_path().map(PathBuf::from).ok_or(Issue::Selection))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    selected.attach(&files).map_err(Into::into)
+}
+
+fn notice(effects: &NativeEffects) -> String {
+    let addresses = effects
+        .listeners
+        .iter()
+        .take(8)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let api = if effects.private_controller {
+        "yes"
+    } else {
+        "no"
+    };
+    format!("Allow a local {} check of the selected files? Only approve files you trust.
+
+Loopback listeners ({} total, up to 8 shown) {addresses}
+Private controller {api}
+Local rule sets {}
+
+The original configuration can access the network. No elevation, managed TUN or automatic system proxy changes. Checking does not activate it.", NATIVE.id(), effects.listeners.len(), effects.local_rule_sets)
+}
+
+fn preview(app: &AppHandle) -> Result<Preview, Issue> {
+    let store = app.state::<Previews>();
+    let picker = store.picker.try_lock().map_err(|_error| Issue::Busy)?;
+    let base = Base::read(app)?;
+    let (source, effects) = pick(app)?;
+    // A WebView command alone cannot authorize checking an arbitrary file.
+    let consent = app
+        .dialog()
+        .message(notice(&effects))
+        .title(format!("Zephyr · {}", NATIVE.id()))
+        .buttons(MessageDialogButtons::OkCancel)
+        .blocking_show();
+    if !consent {
+        return Err(Issue::Cancelled);
+    }
+    base.require(Base::read(app)?)?;
+    let id = Uuid::new_v4();
+    let operation = store.plans.begin(NATIVE, id.as_u128())?;
+    drop(picker);
+    let deadline = store
+        .plans
+        .preview(operation, NativeDraft { source, base })?;
+    expire(app, id.as_u128(), deadline);
+    Ok(Preview {
+        operation_id: id.to_string(),
+        effects,
+        expires_in_seconds: PLAN_TTL.as_secs(),
+    })
+}
+
+fn check(app: &AppHandle, id: u128) -> Result<Ready, Issue> {
+    let store = app.state::<Previews>();
+    let plan_id = Uuid::new_v4();
+    let (operation, draft) = store.plans.approve(NATIVE, id, plan_id.as_u128())?;
+    let prepare = || -> Result<Ready, Issue> {
+        draft.base.require(Base::read(app)?)?;
+        let directory = install::root(app).map_err(|_error| Issue::Unavailable)?;
+        let build = VerifiedBuild::lookup(&directory, NATIVE)
+            .map_err(|_error| Issue::Build)?
+            .ok_or(Issue::MissingBuild)?;
+        let active = || store.plans.active(&operation);
+        let checked = draft.source.check(build, &active).map_err(|error| {
+            if active() {
+                Issue::from(error)
+            } else {
+                Issue::Cancelled
+            }
+        })?;
+        let change = PreparedChange { draft, checked };
+        let summary = change.summary(plan_id, Base::read(app)?)?;
+        let deadline = store.plans.publish(operation, change)?;
+        expire(app, plan_id.as_u128(), deadline);
+        Ok(summary)
+    };
+    let result = prepare();
+    if result.is_err() {
+        store.plans.cancel(NATIVE, id)?;
+    }
+    result
+}
+
+async fn worker<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Issue> + Send + 'static,
+) -> Result<T, Issue> {
+    install::developer_access().map_err(|_error| Issue::Unavailable)?;
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_error| Issue::Unavailable)?
+}
+
+#[tauri::command]
+pub(crate) async fn preview_native_kernel(app: AppHandle) -> Result<Preview, Issue> {
+    worker(move || preview(&app)).await
+}
+
+#[tauri::command]
+pub(crate) async fn preflight_native_kernel(
+    app: AppHandle,
+    operation_id: String,
+) -> Result<Ready, Issue> {
+    let id = Uuid::parse_str(&operation_id).map_err(|_error| Issue::Stale)?;
+    worker(move || check(&app, id.as_u128())).await
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_native_preflight(app: AppHandle, id: String) -> Result<bool, Issue> {
+    let token = Uuid::parse_str(&id).map_err(|_error| Issue::Stale)?;
+    worker(move || {
+        Ok(app
+            .state::<Previews>()
+            .plans
+            .cancel(NATIVE, token.as_u128())?)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stops_reloads_and_unconfirmed_transitions_invalidate_preview() -> Result<(), Issue> {
+        let mut core = CoreData::new();
+        let stopped = Base::capture(&core)?;
+        core.set_started_at(Some(Instant::now()));
+        assert_eq!(Base::capture(&core), Err(Issue::Unconfirmed));
+        core.set_confirmed_runtime_config(Some(String::new()));
+        let prior = Base::capture(&core)?;
+        core.set_confirmed_runtime_config(Some(String::new()));
+        assert_eq!(prior.require(Base::capture(&core)?), Err(Issue::Stale));
+        core.mark_runtime_reload_unconfirmed();
+        assert_eq!(Base::capture(&core), Err(Issue::Unconfirmed));
+        core.set_started_at(None);
+        assert_eq!(stopped.require(Base::capture(&core)?), Err(Issue::Stale));
+        Ok(())
+    }
+
+    #[test]
+    fn user_notice_and_preview_omit_source_and_control_data(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = br#"{"experimental":{"clash_api":{"external_controller":"127.0.0.1:14567","secret":"private-token"}},"route":{"rule_set":[{"type":"local","path":"private-file.srs"}]}}"#;
+        let (effects, _) = zephyr_kernel::NativeConfig::inspect(bytes)
+            .map_err(|_error| "fixture")?
+            .into_selection();
+        let message = notice(&effects);
+        let payload = serde_json::to_string(&Preview {
+            operation_id: Uuid::new_v4().to_string(),
+            effects,
+            expires_in_seconds: PLAN_TTL.as_secs(),
+        })?;
+        for text in [message, payload] {
+            assert!(!text.contains("14567"));
+            assert!(!text.contains("private-"));
+        }
+        Ok(())
+    }
+}

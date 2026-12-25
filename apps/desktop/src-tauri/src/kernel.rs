@@ -9,6 +9,7 @@ pub mod control;
 pub(crate) mod install;
 pub(crate) mod launch;
 pub(crate) mod preflight;
+pub(crate) mod prepared;
 pub(crate) mod reload;
 pub mod state;
 pub mod supervisor;
