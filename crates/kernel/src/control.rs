@@ -129,6 +129,13 @@ impl ClashRequest {
             .with_body(serde_json::json!({ "name": member }))
     }
 
+    /// Release a manual pin on an automatic group. Plain selectors do not
+    /// support this operation.
+    #[must_use]
+    pub fn release_pin(group: &str) -> Self {
+        Self::new(HttpMethod::Delete, &["proxies", group])
+    }
+
     /// `GET /providers/proxies`: proxy providers and their members.
     #[must_use]
     pub fn proxy_providers() -> Self {

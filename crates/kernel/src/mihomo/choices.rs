@@ -1,5 +1,6 @@
 //! Selection evidence for a bundled rollback. The exact accepted configuration
 //! and local dependencies are verified separately. Names never go into logs.
+use crate::ClashRequest;
 use serde::{
     de::{self, MapAccess, Visitor},
     Deserialize, Deserializer, Serialize,
@@ -213,6 +214,69 @@ impl Choices {
         expected.is_empty().then_some(Self(nodes))
     }
 
+    /// Stable serialization for the host's topology digest. Preserve group member
+    /// order, provider and dialer identity but exclude the mutable pins.
+#[must_use]
+    pub fn topology(&self) -> impl Serialize + '_ {
+        self.0
+            .iter()
+            .map(|(name, node)| {
+                (
+                    name,
+                    &node.kind,
+                    &node.provider,
+                    &node.dialer,
+                    &node.members,
+                )
+            })
+            .collect::<Vec<_>>()
+    }
+
+    #[must_use]
+    pub fn selections(&self) -> BTreeMap<String, String> {
+        self.0
+            .iter()
+            .filter_map(|(name, node)| Some((name.clone(), node.selected.clone()?)))
+            .collect()
+    }
+
+    /// Use only for a private replacement after checking the same topology
+    /// and delivery. Validate every change before returning the first write.
+    /// The caller must re-read all groups even after a successful response.
+    #[must_use]
+    pub fn restore(&self, selections: &BTreeMap<String, String>) -> Option<Vec<ClashRequest>> {
+        let mut writes = Vec::new();
+        let mut found = 0;
+        for (name, node) in &self.0 {
+            let wanted = selections.get(name);
+            let automatic = matches!(node.kind.as_str(), "URLTest" | "Fallback");
+            if let Some(member) = wanted {
+                if (!automatic && node.kind != "Selector")
+                    || !node.members.as_ref()?.contains(member)
+                {
+                    return None;
+                }
+                found += 1;
+            } else if node.kind == "Selector" {
+                return None;
+            }
+            if node.selected.as_ref() == wanted {
+                continue;
+            }
+            // URL path segments must not collapse or normalize to another group.
+            if matches!(name.as_str(), "." | "..") || name.chars().any(char::is_control) {
+                return None;
+            }
+            let request = match wanted {
+                Some(member) => ClashRequest::select(name, member),
+                None if automatic => ClashRequest::release_pin(name),
+                None => return None,
+            };
+            writes.push(request);
+        }
+        (found == selections.len()).then_some(writes)
+    }
+
     #[must_use]
     pub fn selected(&self, group: &str) -> Option<&str> {
         self.0.get(group)?.selected.as_deref()
@@ -249,6 +313,45 @@ mod tests {
         assert_eq!(pinned.selected("G"), Some("ONE"));
         let rerouted = PROVIDERS.replace(r#""dialer-proxy":"TWO""#, r#""dialer-proxy":"DIRECT""#);
         assert!(read(PROXIES, &rerouted).ok_or("changed chain")? != expected);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_validates_the_entire_selection_before_any_write() -> Result<(), &'static str> {
+        let base = read(PROXIES, PROVIDERS).ok_or("base")?;
+        let pinned = read(
+            &PROXIES.replace(r#""fixed":"""#, r#""fixed":"ONE""#),
+            PROVIDERS,
+        )
+        .ok_or("pin")?;
+        let topology = |choices: &Choices| serde_json::to_vec(&choices.topology()).ok();
+        assert_eq!(topology(&base), topology(&pinned));
+        let rerouted = PROVIDERS.replace(r#""dialer-proxy":"TWO""#, r#""dialer-proxy":"DIRECT""#);
+        assert_ne!(
+            topology(&base),
+            topology(&read(PROXIES, &rerouted).ok_or("dialer")?)
+        );
+        let mut wanted = base.selections();
+        assert_eq!(base.restore(&wanted), Some(vec![]));
+        assert_eq!(
+            pinned.restore(&wanted),
+            Some(vec![ClashRequest::release_pin("G")])
+        );
+        assert_eq!(
+            base.restore(&pinned.selections()),
+            Some(vec![ClashRequest::select("G", "ONE")])
+        );
+        wanted.insert("GLOBAL".to_owned(), "DIRECT".to_owned());
+        assert_eq!(
+            base.restore(&wanted),
+            Some(vec![ClashRequest::select("GLOBAL", "DIRECT")])
+        );
+        for name in ["G", "ONE", "missing"] {
+            wanted.insert(name.to_owned(), "DIRECT".to_owned());
+            assert!(base.restore(&wanted).is_none());
+            wanted.remove(name);
+        }
+        assert!(base.restore(&BTreeMap::new()).is_none());
         Ok(())
     }
 
