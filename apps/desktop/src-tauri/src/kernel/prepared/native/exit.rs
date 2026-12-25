@@ -66,14 +66,14 @@ impl ExtensionExit {
             tokio::time::sleep_until(deadline.into()).await;
         }
         let check_app = app.clone();
-        let (death, plan, key, home) = tokio::task::spawn_blocking(move || {
+        let (death, plan, home) = tokio::task::spawn_blocking(move || {
             let (_, access) = pending.current(&check_app)?;
             eligible(&check_app).map_err(|_permission| Failure::Frozen)?;
             let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
             let plan = retry.prepare_current(writer(&path)?, &path, &key, access, &|| {
                 !user_stopped_since(pending.stop_epoch)
             })?;
-            Ok::<_, Failure>((pending, plan, key, path))
+            Ok::<_, Failure>((pending, plan, path))
         })
         .await
         .map_err(|_worker| Failure::Frozen)??;
@@ -99,8 +99,6 @@ impl ExtensionExit {
             Admission {
                 app: &handle,
                 lifecycle: &lifecycle,
-                home: &home,
-                key: &key,
                 stop_epoch: death.stop_epoch,
                 revision: previous.run.instance,
             }
@@ -121,8 +119,6 @@ impl ExtensionExit {
 pub(super) struct Admission<'a> {
     pub app: &'a AppHandle,
     pub lifecycle: &'a Lifecycle,
-    pub home: &'a Path,
-    pub key: &'a [u8; 32],
     pub stop_epoch: u64,
     pub revision: u64,
 }
@@ -141,7 +137,7 @@ impl Admission<'_> {
                     .lifecycle
                     .with_config(|| Ok(plan.admit(store, supervisor, &mut host)))
                     .map_err(|_busy| Failure::Frozen)??;
-                let live = admission.launch(self.home, self.key, &mut host)?;
+                let live = admission.launch(&mut host)?;
                 self.check_stop(store)?;
                 host.publish(live).map_err(|_evidence| Failure::Frozen)
             }
@@ -168,8 +164,7 @@ impl Admission<'_> {
                     .lifecycle
                     .with_config(|| Ok(plan.admit(store, supervisor, &mut host)))
                     .map_err(|_busy| Failure::Frozen)??;
-                let live =
-                    admission.launch_managed(self.key, access.resolve.as_ref(), &mut host)?;
+                let live = admission.launch_managed(&mut host)?;
                 self.check_stop(store)?;
                 host.publish_with(live, access.clone())
                     .map_err(|_evidence| Failure::Frozen)

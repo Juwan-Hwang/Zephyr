@@ -878,7 +878,7 @@ async fn official_native_recovery() -> TestResult {
             NativeOwner::capture(&state_lock, restored.run.instance, &|| false, &|_| Ok(()))?;
         assert_eq!(Some(plan.previous()), host.snapshot());
         let admission = plan.admit(&mut store, &supervisor, &mut host).unwrap();
-        let current = admission.launch(&path, &key, &mut host).unwrap();
+        let current = admission.launch(&mut host).unwrap();
         let replacement = current.owner;
         assert_eq!(current.snapshot.id, a.id);
         assert_eq!(current.evidence, evidence);
@@ -995,7 +995,7 @@ async fn official_cold_recovery_stop_during_last_authorization() -> TestResult {
         };
         let mut host = NativeOwner::capture(&slot, 0, &stopping, &authorize)?;
         let admitted = prepared.admit(&mut writer, &supervisor, &mut host).unwrap();
-        let live = admitted.launch(&home, &key, &mut host).unwrap();
+        let live = admitted.launch(&mut host).unwrap();
         let owner = live.owner;
         assert_eq!(owner.run.instance, 1);
         assert_ne!(live.snapshot.run.session, target.run.session);
@@ -1258,9 +1258,7 @@ fn check_managed_restart(
     assert_eq!(host.snapshot(), Some(plan.previous()));
     let mut writer = Store::acquire(root)?;
     let admission = plan.admit(&mut writer, supervisor, &mut host).unwrap();
-    let replacement = admission
-        .launch_managed(key, |_| panic!("unexpected fallback"), &mut host)
-        .unwrap();
+    let replacement = admission.launch_managed(&mut host).unwrap();
     assert_eq!(replacement.snapshot.id, snapshot.id);
     let run = replacement.owner.run;
     assert!(run.instance > owner.run.instance);

@@ -1,13 +1,11 @@
 //! Reconcile the previous session before admitting ordinary startup work.
 //! The GUI thread never waits for a process, self-check or retry deadline.
 use super::{
-    authorize, crypto, eligible, install, user_stopped_since, AppHandle, CoreState, Failure,
-    Journal, Lifecycle, NativeBinding, NativeOwner, ProcessOwner, Resume, Rollback, Store,
-    Supervisor,
+    crypto, eligible, install, user_stopped_since, AppHandle, Failure, Journal, Lifecycle, Resume,
+    Store,
 };
 use crate::{
-    core_manager::core::core_process::user_stop_count,
-    kernel::supervisor::retry::{Restart, RetryRequest},
+    core_manager::core::core_process::user_stop_count, kernel::supervisor::retry::RetryRequest,
 };
 use std::{path::Path, time::Duration};
 use tauri::Manager as _;
@@ -106,45 +104,6 @@ fn open(home: &Path) -> Result<Option<(Store, Journal)>, Failure> {
     Err(Failure::Frozen)
 }
 
-enum Plan {
-    Restart(Restart),
-    Restore(Box<Journal>, ProcessOwner, Protocol),
-}
-
-enum Protocol {
-    Native,
-    #[cfg(target_os = "linux")]
-    Managed(crate::core_manager::core::session::ManagedAccess),
-}
-
-#[cfg(target_os = "linux")]
-fn restore_protocol(
-    app: &AppHandle,
-    store: Store,
-    journal: &Journal,
-    key: &[u8; 32],
-    active: &dyn Fn() -> bool,
-) -> Result<Protocol, Failure> {
-    use crate::kernel::providers::recovery::Saved;
-    use zephyr_kernel_install::recovery::ExtensionImage;
-    // With no fallback the common claim records StartFailed without
-    // executing either protocol. Never open the failed target in its place.
-    let Some(old) = journal.active().ok_or(Failure::Frozen)?.fallback else {
-        return Ok(Protocol::Native);
-    };
-    let image = ExtensionImage::open(&store, key, old.id).map_err(|_image| Failure::Frozen)?;
-    drop(store);
-    match image {
-        ExtensionImage::Native(_) => Ok(Protocol::Native),
-        ExtensionImage::Managed(managed) => {
-            let saved = Saved::from_image(managed).map_err(|_image| Failure::Frozen)?;
-            super::super::cold::access(app, saved.binding(), active)
-                .map(Protocol::Managed)
-                .map_err(|_denied| Failure::Frozen)
-        }
-    }
-}
-
 fn reconcile(
     app: &AppHandle,
     stop_epoch: u64,
@@ -170,48 +129,31 @@ fn reconcile(
     install::developer_access().map_err(|_disabled| Failure::Frozen)?;
     eligible(app).map_err(|_permission| Failure::Frozen)?;
     let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
-    let plan = if journal.resume() == Resume::Normal {
-        let retry = RetryRequest::startup(&store, journal)?;
-        drop(store);
-        if let Some(due) = retry.due() {
-            std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
-        }
-        let lease = Store::existing(&home)
-            .map_err(|_io| Failure::Frozen)?
-            .ok_or(Failure::Stale)?;
-        let active = || !stopping();
-        #[cfg(target_os = "linux")]
-        let restart = retry.prepare_cold(
-            lease,
-            &home,
-            &key,
-            |binding| super::super::cold::access(app, binding, &active),
-            &active,
-        )?;
-        #[cfg(not(target_os = "linux"))]
-        let restart = Restart::Native(Box::new(retry.prepare(lease, &home, &key, &active)?));
-        Plan::Restart(restart)
+    let request = if journal.resume() == Resume::Normal {
+        RetryRequest::startup(&store, journal)?
     } else {
-        // The old process lease is free, so no observation can be continued.
-        // Never promote the failed target based on its persisted stage alone.
-        let change = journal.active().ok_or(Failure::Frozen)?.change;
-        let owner = ProcessOwner {
-            operation: change.operation,
-            ..ProcessOwner::primary(1)
-        };
-        if owner.run.durable().map_err(|_id| Failure::Frozen)?.session == change.target.run.session
-        {
-            return Err(Failure::Stale);
-        }
-        #[cfg(target_os = "linux")]
-        let protocol = restore_protocol(app, store, &journal, &key, &|| !stopping())?;
-        #[cfg(not(target_os = "linux"))]
-        let protocol = {
-            drop(store);
-            Protocol::Native
-        };
-        Plan::Restore(Box::new(journal), owner, protocol)
+        RetryRequest::interrupted(&store, journal)?
     };
+    drop(store);
+    if let Some(due) = request.due() {
+        std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+    }
+    let lease = Store::existing(&home)
+        .map_err(|_io| Failure::Frozen)?
+        .ok_or(Failure::Stale)?;
+    let active = || !stopping();
+    #[cfg(target_os = "linux")]
+    let plan = request.prepare_cold(
+        lease,
+        &home,
+        &key,
+        |binding| super::super::cold::access(app, binding, &active),
+        &active,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let plan = crate::kernel::supervisor::retry::Restart::Native(Box::new(
+        request.prepare(lease, &home, &key, &active)?,
+    ));
     let lifecycle = tokio::runtime::Handle::current()
         .block_on(Lifecycle::acquire(app))
         .map_err(|_lock| Failure::Frozen)?;
@@ -220,91 +162,18 @@ fn reconcile(
         .ok_or(Failure::Stale)?;
     writer.require_retired().map_err(|_io| Failure::Frozen)?;
     eligible(app).map_err(|_permission| Failure::Frozen)?;
-    plan.run(
-        &super::exit::Admission {
-            app,
-            lifecycle: &lifecycle,
-            home: &home,
-            key: &key,
-            stop_epoch,
-            revision: 0,
-        },
-        &mut writer,
-    )?;
+    super::exit::Admission {
+        app,
+        lifecycle: &lifecycle,
+        stop_epoch,
+        revision: 0,
+    }
+    .launch(plan, &mut writer)?;
     // Admission owns the lifecycle through publication, including the
     // blocking readiness proof. Release the writer before the start guard.
     drop(writer);
     drop(lifecycle);
     Ok(Status::Extension)
-}
-
-impl Plan {
-    fn run(
-        self,
-        admission: &super::exit::Admission<'_>,
-        writer: &mut Store,
-    ) -> Result<(), Failure> {
-        let app = admission.app;
-        let stopping = || user_stopped_since(admission.stop_epoch);
-        match self {
-            Self::Restart(prepared) => admission.launch(prepared, writer)?,
-            Self::Restore(expected, owner, protocol) => {
-                let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
-                let rollback = Rollback {
-                    store: writer,
-                    expected: &expected,
-                    owner,
-                    supervisor,
-                };
-                let slot = app.state::<CoreState>();
-                match protocol {
-                    Protocol::Native => {
-                        let allowed = |binding: &NativeBinding| authorize(app, binding);
-                        let mut host = NativeOwner::capture(&slot.0, 0, &stopping, &allowed)
-                            .map_err(|_owner| Failure::Stale)?;
-                        let claimed = admission
-                            .lifecycle
-                            .with_config(|| Ok(rollback.claim(&mut host, false)))
-                            .map_err(|_lock| Failure::Frozen)??;
-                        let live = claimed.execute(admission.home, admission.key, &mut host)?;
-                        admission.check_stop(writer)?;
-                        host.publish(live).map_err(|_evidence| Failure::Frozen)?;
-                    }
-                    #[cfg(target_os = "linux")]
-                    Protocol::Managed(access) => {
-                        use crate::{
-                            core_manager::core::session::SessionOwner,
-                            kernel::{
-                                providers::recovery::Binding,
-                                supervisor::recovery::managed::ManagedRun,
-                            },
-                        };
-                        let allowed = |binding: &Binding| {
-                            eligible(app).map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
-                            (access.authorize)(binding)
-                        };
-                        let mut host =
-                            SessionOwner::<ManagedRun>::capture(&slot.0, 0, &stopping, &allowed)
-                                .map_err(|_owner| Failure::Stale)?;
-                        let claimed = admission
-                            .lifecycle
-                            .with_config(|| Ok(rollback.claim(&mut host, false)))
-                            .map_err(|_lock| Failure::Frozen)??;
-                        let live = claimed.execute_managed(
-                            admission.key,
-                            access.resolve.as_ref(),
-                            &mut host,
-                        )?;
-                        admission.check_stop(writer)?;
-                        host.publish_with(live, access.clone())
-                            .map_err(|_evidence| Failure::Frozen)?;
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
 }
 
 #[cfg(test)]

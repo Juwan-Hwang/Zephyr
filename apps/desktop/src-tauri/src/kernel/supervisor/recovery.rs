@@ -457,7 +457,7 @@ impl ClaimedRollback<'_> {
         })
     }
 
-    fn execute_with<B, R, H: SessionHost<B, R>>(
+    pub(super) fn execute_with<B, R, H: SessionHost<B, R>>(
         self,
         host: &mut H,
         restore: impl FnOnce(
