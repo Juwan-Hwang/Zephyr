@@ -4,7 +4,7 @@ pub use check::signal::{SignalWrite, StagedSignal};
 mod check;
 #[cfg(feature = "singbox")]
 pub(crate) use check::CacheGuard;
-pub use check::{check_native_privileges, CheckedConfig, RuntimeLease};
+pub use check::{check_native_privileges, CheckedConfig, LaunchCheck, RuntimeLease};
 pub(crate) use check::{MAX_DEPENDENCIES, MAX_TOTAL};
 
 use crate::{invalid, StagedBuild, VerifiedBuild};

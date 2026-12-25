@@ -523,7 +523,7 @@ fn native_material(
     let binding: NativeBinding =
         serde_json::from_slice(image.context()).map_err(|_error| Failure::Frozen)?;
     let build = VerifiedBuild::open(root, KernelKind::SingBox).map_err(|_error| Failure::Frozen)?;
-    let (source, checked) = image
+    let (source, mut checked) = image
         .recheck(build, active)
         .map_err(|_error| Failure::Frozen)?;
     if checked.native_revision() != Some(binding.source_revision) {
@@ -534,11 +534,11 @@ fn native_material(
         .map_err(|_error| Failure::Frozen)?
         .bindings()
         .clone();
-    let [build, delivery] = checked
+    let launch = checked
         .verify_for_admission()
         .map_err(|_io| Failure::Frozen)?;
     Ok(Material {
-        files: [snapshot, build, delivery],
+        files: super::recovery::Admission { snapshot, launch },
         checked,
         binding,
         sockets,
@@ -554,16 +554,16 @@ fn managed_material(
 ) -> Result<Material<Binding, Delivery>, Failure> {
     let binding = saved.binding().clone();
     let build = resolve(&binding).map_err(|_io| Failure::Frozen)?;
-    let checked = saved
+    let mut checked = saved
         .replay(build, &binding, active)
         .map_err(|_io| Failure::Frozen)?;
     let sockets = checked.audited.loopback_bindings().ok_or(Failure::Frozen)?;
-    let [build, delivery] = checked
+    let launch = checked
         .checked
         .verify_for_admission()
         .map_err(|_io| Failure::Frozen)?;
     Ok(Material {
-        files: [snapshot, build, delivery],
+        files: super::recovery::Admission { snapshot, launch },
         checked,
         binding,
         sockets,
@@ -573,7 +573,7 @@ fn managed_material(
 struct Material<B, D> {
     // Hold the encrypted input, installation and exact checked directory
     // through the charge. A changed version requires fresh preparation.
-    files: [AdmissionFiles; 3],
+    files: super::recovery::Admission,
     checked: D,
     binding: B,
     sockets: BTreeSet<(SocketAddr, NativeTransport)>,
@@ -661,7 +661,7 @@ impl Standby {
         // During A -> B -> C, A may require ports neither B nor C uses.
         // Only the process actually leaving the foreground may own a conflict.
         check_listeners(sockets, retiring)?;
-        files.iter().try_for_each(AdmissionFiles::confirm)
+        files.confirm()
     }
 
     pub(crate) fn restore<R: ForegroundRun>(
@@ -746,11 +746,7 @@ impl<B, D> PreparedRetry<B, D> {
             return Err(Failure::Stopped);
         }
         if let Some(material) = &self.material {
-            material
-                .files
-                .iter()
-                .try_for_each(AdmissionFiles::confirm)
-                .map_err(|_io| Failure::Stale)?;
+            material.files.confirm().map_err(|_io| Failure::Stale)?;
             host.authorize(&material.binding)
                 .map_err(|_error| Failure::Frozen)?;
             check_listeners(&material.sockets, None).map_err(|_error| Failure::Frozen)?;
@@ -865,7 +861,7 @@ impl<B, D> AdmittedRetry<'_, B, D> {
             Action::Restore(claimed, material) => {
                 return claimed.execute_with(host, |_, supervisor, owner, snapshot, lifecycle| {
                     let ready = material.ok_or(std::io::ErrorKind::InvalidData)?;
-                    ready.files.iter().try_for_each(AdmissionFiles::confirm)?;
+                    ready.files.confirm()?;
                     check_listeners(&ready.sockets, None)?;
                     start(supervisor, *ready, owner, snapshot, lifecycle)
                 });

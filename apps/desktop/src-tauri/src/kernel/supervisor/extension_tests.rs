@@ -405,13 +405,11 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
         let files = restart.verify_for_admission()?;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o750))?;
         assert!(restart.verify_cache_policy().is_err());
-        assert!(files.iter().any(|file| file.confirm().is_err()));
+        assert!(files.confirm().is_err());
         verify_old_address(mixed, &receiver, a, false).await?;
         verify_old_address(mixed, &receiver, b, true).await?;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
-        for file in files {
-            file.confirm()?;
-        }
+        files.confirm()?;
     }
     assert!(!restart.working_directory().join(database).exists());
     assert_eq!(

@@ -388,7 +388,8 @@ impl Supervisor {
         #[cfg(target_os = "windows")]
         crate::core_manager::core::core_process::assign_core_to_job(&child);
         let managed = ManagedChild::from(child);
-        if let Some((registration, checked, writer)) = extension {
+        if let Some((registration, mut checked, writer)) = extension {
+            checked.release_launch_files();
             let mut process = lock(&managed.0);
             process.registration = Some(registration);
             process.checked = Some(Arc::new(checked));

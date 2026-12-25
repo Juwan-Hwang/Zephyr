@@ -66,7 +66,7 @@ impl super::Reservation<Binding, providers::Candidate> {
     ) -> io::Result<super::Ready<Binding, providers::Candidate>> {
         self.preflight_with(store, check, |candidate| {
             candidate
-                .checked(accepted_stale)
+                .checked_mut(accepted_stale)
                 .map_err(|_stale| io::ErrorKind::InvalidData.into())
         })
     }

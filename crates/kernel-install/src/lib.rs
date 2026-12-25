@@ -21,8 +21,8 @@ pub mod transfer;
 #[cfg(windows)]
 mod windows;
 pub use probe::{
-    check_native_privileges, version_output, CheckedConfig, ProbeEvidence, ProbedBuild,
-    RuntimeLease,
+    check_native_privileges, version_output, CheckedConfig, LaunchCheck, ProbeEvidence,
+    ProbedBuild, RuntimeLease,
 };
 #[cfg(all(target_os = "linux", feature = "singbox"))]
 pub use probe::{SignalWrite, StagedSignal};

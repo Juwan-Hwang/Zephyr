@@ -407,6 +407,15 @@ impl Candidate {
         self.providers.0.len()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn checked_mut(
+        &mut self,
+        accepted_stale: bool,
+    ) -> Result<&mut CheckedConfig, Failure> {
+        self.freshness.require(accepted_stale)?;
+        Ok(&mut self.checked)
+    }
+
     /// A stale candidate is gated by consent on the specific opaque plan.
     pub fn checked(&self, accepted_stale: bool) -> Result<&CheckedConfig, Failure> {
         self.freshness.require(accepted_stale)?;

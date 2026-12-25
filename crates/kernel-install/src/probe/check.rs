@@ -14,6 +14,7 @@ use std::{
     fs::{self, File},
     io::{self, Read as _},
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
 };
 use tempfile::TempDir;
 use zephyr_kernel::{BuildIdentity, KernelKind, NativeConfig};
@@ -100,7 +101,7 @@ impl Workspace {
 }
 
 struct Candidate {
-    directory: Workspace,
+    directory: Arc<Workspace>,
     config: BoundFile,
     filename: &'static str,
     dependencies: BTreeMap<String, BoundFile>,
@@ -128,7 +129,7 @@ impl Candidate {
         if approved.len() > MAX_DEPENDENCIES || config.is_empty() {
             return Err(invalid());
         }
-        let directory = Workspace::new(parent)?;
+        let directory = Arc::new(Workspace::new(parent)?);
         let mut remaining = MAX_TOTAL;
         let mut dependencies = BTreeMap::new();
         for (name, bytes) in approved {
@@ -191,8 +192,36 @@ pub struct CheckedConfig {
     database: Option<String>,
     #[cfg(feature = "singbox")]
     binding: Option<cache::Binding>,
+    // Sole owner of the launch pins. Release deny-delete handles before the
+    // database and TempDir on cancellation, spawn failure or abandonment.
+    launch: Option<Arc<LaunchPins>>,
     // Release any deny-delete database handle before TempDir cleanup.
     candidate: Candidate,
+}
+
+struct LaunchPins {
+    files: [crate::AdmissionFiles; 2],
+    // A concurrent short check must release deny-delete handles before the
+    // final directory guard, even if the candidate is cancelled mid-check.
+    _directory: Arc<Workspace>,
+}
+
+impl LaunchPins {
+    fn confirm(&self) -> io::Result<()> {
+        self.files
+            .iter()
+            .try_for_each(crate::AdmissionFiles::confirm)
+    }
+}
+
+/// A short check for the exact delivery. Cannot be used to start a process
+/// or to retain deny-delete handles after the owner abandons the candidate.
+pub struct LaunchCheck(Weak<LaunchPins>);
+
+impl LaunchCheck {
+    pub fn confirm(&self) -> io::Result<()> {
+        self.0.upgrade().ok_or_else(invalid)?.confirm()
+    }
 }
 
 /// Keep exclusive write authority with the supervised process. A pending
@@ -374,7 +403,13 @@ impl CheckedConfig {
     /// and shutdown. A pending signal has no launch authority.
     pub fn run_command(&mut self) -> io::Result<(std::process::Command, RuntimeLease)> {
         use std::process::Stdio;
+        if let Some(pins) = &self.launch {
+            pins.confirm()?;
+        }
         self.verify()?;
+        if let Some(pins) = &self.launch {
+            pins.confirm()?;
+        }
         let spec = self.identity().kind.extension_probe().ok_or_else(invalid)?;
         let mut command = super::isolated_command(
             &self.probed.build.executable().canonicalize()?,
@@ -434,7 +469,8 @@ impl CheckedConfig {
 
     /// Capture every path before the full hash and privilege pass, then
     /// confirm the same versions after waiting for lifecycle admission.
-    pub fn verify_for_admission(&self) -> io::Result<[crate::AdmissionFiles; 2]> {
+    pub fn verify_for_admission(&mut self) -> io::Result<LaunchCheck> {
+        self.launch = None;
         let build = self.probed.build.hold_files()?;
         let names = std::iter::once(self.candidate.filename)
             .chain(self.candidate.dependencies.keys().map(String::as_str));
@@ -446,7 +482,19 @@ impl CheckedConfig {
         self.verify()?;
         build.confirm()?;
         candidate.confirm()?;
-        Ok([build, candidate])
+        let launch = Arc::new(LaunchPins {
+            files: [build, candidate],
+            _directory: Arc::clone(&self.candidate.directory),
+        });
+        let check = LaunchCheck(Arc::downgrade(&launch));
+        self.launch = Some(launch);
+        Ok(check)
+    }
+
+    /// Called after spawn, while the supervisor still owns the receipt.
+    /// Subsequent commands must go through full verification again.
+    pub fn release_launch_files(&mut self) {
+        self.launch = None;
     }
 
     /// Recheck before admission. Neither prior self-check nor a display label
@@ -595,6 +643,7 @@ impl ProbedBuild {
         check_active(active)?;
         let checked = CheckedConfig {
             probed: self,
+            launch: None,
             candidate,
             policy,
             native_probes: Vec::new(),
@@ -942,12 +991,27 @@ mod tests {
         let mut reopened = Store::acquire(home.path())?;
         let image = crate::NativeImage::open(&reopened, &key, old.id)?;
         assert!(image.context() == b"old profile");
-        let (recovered, receipt) =
+        let (recovered, mut receipt) =
             image.recheck(VerifiedBuild::open(home.path(), kind)?, &|| true)?;
         assert!(recovered.inspect().map_err(|_issue| "reinspect")?.bytes() == original);
         assert!(fs::read(receipt.path())? == original);
         assert!(fs::read(receipt.working_directory().join("local.json"))? == dependency);
+        let attachment_path = receipt.working_directory().join("local.json");
+        let admission = receipt.verify_for_admission()?;
+        admission.confirm()?;
+        #[cfg(unix)]
+        {
+            // Identical bytes with a new identity after retirement must fail.
+            fs::remove_file(&attachment_path)?;
+            crate::write_new_private_file(&attachment_path, dependency)?;
+            receipt.verify()?;
+            assert!(receipt.primary_command().is_err());
+        }
+        #[cfg(windows)]
+        assert!(fs::remove_file(&attachment_path).is_err());
         drop(receipt);
+        assert!(admission.confirm().is_err());
+        assert!(!attachment_path.exists());
         let stopped = reopened.update(&reopened.read()?, zephyr_kernel::recovery::Journal::stop)?;
         reopened.update(&stopped, zephyr_kernel::recovery::Journal::start_after_stop)?;
         drop(reopened);

@@ -179,6 +179,18 @@ pub struct Reservation<B, D> {
     base: Option<Snapshot>,
 }
 
+pub(super) struct Admission {
+    pub(super) snapshot: AdmissionFiles,
+    pub(super) launch: zephyr_kernel_install::LaunchCheck,
+}
+
+impl Admission {
+    pub(super) fn confirm(&self) -> io::Result<()> {
+        self.snapshot.confirm()?;
+        self.launch.confirm()
+    }
+}
+
 impl<B, D> Reservation<B, D> {
     pub fn cancel(self, store: &mut Store) -> io::Result<()> {
         store.cancel_reserved(&self.expected, self.change)
@@ -188,12 +200,12 @@ impl<B, D> Reservation<B, D> {
     /// that admission will commit. In A → B → C the displaced B may still be
     /// unproven. Never substitute its image for the stable A.
     pub(crate) fn preflight_with(
-        self,
+        mut self,
         store: &mut Store,
         check: &FallbackCheck<'_>,
-        checked: impl FnOnce(&D) -> io::Result<&CheckedConfig>,
+        checked: impl FnOnce(&mut D) -> io::Result<&mut CheckedConfig>,
     ) -> io::Result<Ready<B, D>> {
-        let verify = || -> io::Result<(Vec<AdmissionFiles>, Option<Standby>)> {
+        let verify = || -> io::Result<(Admission, Option<Standby>)> {
             if store.stop_requested()? || store.read()? != self.expected {
                 return Err(io::ErrorKind::Interrupted.into());
             }
@@ -202,9 +214,12 @@ impl<B, D> Reservation<B, D> {
                 .apply(self.change, self.base)
                 .map_err(io::Error::other)?;
             let transition = next.active().ok_or(io::ErrorKind::InvalidData)?;
-            let mut files = Vec::from(checked(&self.checked)?.verify_for_admission()?);
+            let launch = checked(&mut self.checked)?.verify_for_admission()?;
             let target = self.change.target.id;
-            files.push(store.hold_snapshot(target)?);
+            let files = Admission {
+                snapshot: store.hold_snapshot(target)?,
+                launch,
+            };
             drop(store.read_snapshot(check.key, target)?);
             if check.source.map(|source| source.snapshot) != transition.fallback {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -233,9 +248,8 @@ impl<B, D> Reservation<B, D> {
 /// have finished, but replacement while waiting for admission is still fatal.
 pub struct Ready<B, D> {
     standby: Option<Standby>,
-    // Windows denies deletion while a file is pinned. Drop all pins before
-    // the pending receipt's TempDir, including on unwinding or abandonment.
-    files: Vec<AdmissionFiles>,
+    // The pending receipt owns its pins through spawn, even after Applying.
+    files: Admission,
     pending: Reservation<B, D>,
 }
 
@@ -250,16 +264,11 @@ impl<B, D> Ready<B, D> {
         store: &mut Store,
         retiring: Option<super::OwnedPid>,
     ) -> io::Result<Applying<B, D>> {
-        if let Err(error) = self
-            .files
-            .iter()
-            .try_for_each(AdmissionFiles::confirm)
-            .and_then(|()| {
-                self.standby
-                    .iter()
-                    .try_for_each(|old| old.confirm(retiring))
-            })
-        {
+        if let Err(error) = self.files.confirm().and_then(|()| {
+            self.standby
+                .iter()
+                .try_for_each(|old| old.confirm(retiring))
+        }) {
             self.cancel(store)?;
             return Err(error);
         }
