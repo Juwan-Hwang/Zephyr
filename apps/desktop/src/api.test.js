@@ -9,6 +9,7 @@ import {
     setCoreReachable,
     getProxies,
     getProxiesMerged,
+    freshProxyRecords,
     clearProviderCache,
     SPECIAL_PROXY_NAMES,
     switchProxy,
@@ -2019,6 +2020,24 @@ describe('getProxiesMerged', () => {
         // Should return data with the original proxies (no crash).
         expect(result.proxies['GLOBAL']).toBeDefined();
         expect(result.proxies['missing-node']).toBeUndefined();
+    });
+});
+
+describe('freshProxyRecords', () => {
+    beforeEach(() => clearProviderCache());
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('leaves out provider nodes a merge served from the cache', async () => {
+        const raw = () => ({ proxies: { GLOBAL: { name: 'GLOBAL', all: ['p'] } } });
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+            ok: true, json: async () => ({ providers: { p1: { proxies: [{ name: 'p', id: 'A' }] } } }),
+        }));
+        const fetched = await getProxiesMerged(raw());
+        expect(freshProxyRecords(fetched).p).toEqual({ name: 'p', id: 'A' });
+        const cached = await getProxiesMerged(raw());
+        expect(cached.proxies.p).toEqual({ name: 'p', id: 'A' });
+        expect(freshProxyRecords(cached)).not.toHaveProperty('p');
+        expect(freshProxyRecords(cached).GLOBAL).toBeDefined();
     });
 });
 

@@ -22,7 +22,7 @@ import {
     testProxy, getProxyRecord, getLatencyTestUrl, abortLatencyTests, speedTestPort, speedTestGeneration, speedTestReadyGeneration, selectSpeedTestNode, speedTestDownload, speedTestCancel, listen,
 } from '../api.js';
 import { isRealOutboundNode } from './proxy-groups.js';
-import { getSettingsCached } from './cache.js';
+import { getSettingsCached, invalidateProxiesCache } from './cache.js';
 import { saveSettingsChecked } from './settings-helpers.js';
 import { proxyLogger } from '../utils/logger.js';
 import { Bus, Events } from './events.js';
@@ -584,6 +584,9 @@ async function downloadEach(me, nodes, url, maxSecs, maxBytes, generation) {
             return;
         }
         results.set(n, out);
+        // A read cached before this result may still name the adapter it
+        // replaced: the next read is fresh, so it does not drop the result.
+        invalidateProxiesCache();
         me.activeNode = null;
         me.done++;
         emit(n);

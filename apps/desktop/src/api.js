@@ -691,24 +691,54 @@ function tryProviderCache(missingNames, mergedProxies, now, data) {
   const cached = _providerCache.proxies;
   // Merge cached provider nodes into mergedProxies (shared by both paths below)
   const mergeCached = () => {
+    const fromCache = new Set();
     for (const name of missingNames) {
-      if (cached[name]) mergedProxies[name] = cached[name];
+      if (cached[name]) {
+        mergedProxies[name] = cached[name];
+        fromCache.add(name);
+      }
     }
+    const merged = { ...data, proxies: mergedProxies };
+    if (fromCache.size) _cachedProviderNames.set(merged, fromCache);
+    return merged;
   };
   // If previous fetch failed, skip retry within full TTL but still merge
   // last-known-good nodes so UI doesn't lose provider data on transient errors.
-  if (_providerCache.failed && age < _PROVIDER_CACHE_TTL) {
-    mergeCached();
-    return { ...data, proxies: mergedProxies };
-  }
+  if (_providerCache.failed && age < _PROVIDER_CACHE_TTL) return mergeCached();
   if (age >= _PROVIDER_CACHE_TTL) return null;
   // Merge whatever cached nodes we have (even partial coverage).
   const hasAnyMissing = missingNames.some(n => !cached[n]);
   // If cache doesn't cover all missing names, only use it for a shorter TTL
   // so provider downloads converge faster.
   if (hasAnyMissing && age >= _PROVIDER_CACHE_PARTIAL_TTL) return null;
-  mergeCached();
-  return { ...data, proxies: mergedProxies };
+  return mergeCached();
+}
+
+/**
+ * Names a merged read took from the provider cache rather than a request,
+ * keyed by the object getProxiesMerged returned.
+ * @type {WeakMap<object, Set<string>>}
+ */
+const _cachedProviderNames = new WeakMap();
+
+/**
+ * The records of a getProxiesMerged result that this read itself fetched:
+ * provider nodes served from the cache (kept after a failed request, or up to
+ * five seconds old) are left out, since they may name an adapter the
+ * provider has since replaced, and are no evidence that a result taken on
+ * the replacement is stale.
+ * @param {any} data
+ * @returns {Record<string, any>}
+ */
+export function freshProxyRecords(data) {
+  const proxies = data?.proxies || {};
+  const fromCache = data && typeof data === 'object' ? _cachedProviderNames.get(data) : undefined;
+  if (!fromCache) return proxies;
+  const fresh = Object.create(null);
+  for (const [name, record] of Object.entries(proxies)) {
+    if (!fromCache.has(name)) fresh[name] = record;
+  }
+  return fresh;
 }
 
 /**
