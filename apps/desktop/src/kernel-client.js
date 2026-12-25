@@ -22,14 +22,24 @@ export function checkKernelUpdate(kind) {
     return invoke(COMMANDS.CHECK_KERNEL_UPDATE, { kind });
 }
 
-/** @param {string} kind */
-export function installKernel(kind) {
-    return invoke(COMMANDS.INSTALL_KERNEL, { kind });
+/**
+ * @param {string} kind
+ * @param {string} [latestTag]
+ */
+export function installKernel(kind, latestTag) {
+    return invoke(COMMANDS.INSTALL_KERNEL, latestTag === undefined ? { kind } : { kind, latestTag });
 }
 
-/** @param {string} kind */
-export function uninstallKernel(kind) {
-    return invoke(COMMANDS.UNINSTALL_KERNEL, { kind });
+/**
+ * @param {string} kind
+ * @param {string} [latestTag]
+ * @param {{archiveSha256: string, cleanupOnly: boolean}} [slot]
+ */
+export function uninstallKernel(kind, latestTag, slot) {
+    const target = latestTag === undefined ? { kind } : { kind, latestTag };
+    return invoke(COMMANDS.UNINSTALL_KERNEL, slot === undefined ? target : {
+        ...target, archiveSha256: slot.archiveSha256, cleanupOnly: slot.cleanupOnly,
+    });
 }
 
 /**

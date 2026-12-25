@@ -52,6 +52,26 @@ describe('direct Clash controller', () => {
         ]);
     });
 
+    it('keeps pin, discovered release and interrupted cleanup targets separate', async () => {
+        const invoke = vi.fn().mockResolvedValue(undefined);
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const bridge = await import('../kernel-client.js');
+        const kind = 'sing-box';
+        const latestTag = 'v1.14.11';
+        const archiveSha256 = 'f'.repeat(64);
+        await bridge.installKernel(kind, latestTag);
+        await bridge.uninstallKernel(kind, latestTag);
+        await bridge.uninstallKernel(kind);
+        await bridge.uninstallKernel(kind, latestTag, { archiveSha256, cleanupOnly: true });
+        expect(invoke.mock.calls).toEqual([
+            ['install_kernel', { kind, latestTag }],
+            ['uninstall_kernel', { kind, latestTag }],
+            ['uninstall_kernel', { kind }],
+            ['uninstall_kernel', { kind, latestTag, archiveSha256, cleanupOnly: true }],
+        ]);
+    });
+
     it('keeps both streams unwrapped and touches no frame fields', () => {
         expect(client.getConnections).toBe(api.getConnections);
         expect(client.connectTraffic).toBe(traffic.connectTraffic);
