@@ -2462,7 +2462,7 @@ async fn apply_runtime_dns_inner(
             port,
             &secret,
             zephyr_kernel::ReloadCause::DnsOverlay,
-            checked,
+            &checked,
         )
         .map_err(current_error)?
         .reload_sync(&client);

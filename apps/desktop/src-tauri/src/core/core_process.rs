@@ -3326,7 +3326,10 @@ async fn start_core_locked(
         startup_config.as_bytes().to_vec(),
         startup_stop_epoch,
     );
-    let startup_config = startup_config.into_owned();
+    let config_to_write = match startup_config {
+        std::borrow::Cow::Borrowed(_) => final_config,
+        std::borrow::Cow::Owned(derived) => derived,
+    };
     // Replace the file under the reload-and-reconcile lock, off the
     // Tokio worker like the guard acquisition above: detached reload
     // threads hold that lock from their target re-check through the
@@ -3353,7 +3356,7 @@ async fn start_core_locked(
             if user_stopped_since(startup_stop_epoch) {
                 return Err(CORE_STOPPED_BEFORE_START.to_owned());
             }
-            write_file_secure(&run_config_path_for_write, &startup_config)?;
+            write_file_secure(&run_config_path_for_write, &config_to_write)?;
             if !preserve_rule_attribution {
                 crate::prism::host::invalidate_rule_insert_cache();
                 crate::prism::host::set_rule_annotations_confirmed(false);

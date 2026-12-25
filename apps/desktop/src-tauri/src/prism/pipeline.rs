@@ -287,7 +287,7 @@ fn send_hot_reload(
         port,
         secret,
         zephyr_kernel::ReloadCause::Prism,
-        checked,
+        &checked,
     )
     .map_err(ReloadError::not_applied)?;
     let diagnostics = crate::speed_test::ReloadGuard::acquire();

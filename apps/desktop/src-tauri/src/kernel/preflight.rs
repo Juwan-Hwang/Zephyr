@@ -53,7 +53,7 @@ impl Preflight {
         let derived = bytes
             .map(String::from_utf8)
             .transpose()
-            .map_err(|_| "Kernel projection produced invalid UTF-8".to_owned())?;
+            .map_err(|_invalid_utf8| "Kernel projection produced invalid UTF-8".to_owned())?;
         if !report.diagnostics.is_empty() {
             // Never log node names or config contents.
             crate::emit_info!(

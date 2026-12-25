@@ -1068,7 +1068,7 @@ pub async fn update_config(
         actual_port,
         &secret,
         zephyr_kernel::ReloadCause::ConfigSave,
-        checked,
+        &checked,
     )?;
 
     let mut hot_reload_success = false;

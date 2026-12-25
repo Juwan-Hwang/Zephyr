@@ -58,7 +58,7 @@ impl Installations {
     }
 }
 
-fn developer_access() -> Result<(), &'static str> {
+const fn developer_access() -> Result<(), &'static str> {
     if cfg!(any(debug_assertions, feature = "devtools")) {
         Ok(())
     } else {
@@ -206,9 +206,12 @@ pub(crate) async fn uninstall_kernel(app: AppHandle, kind: KernelKind) -> Result
             state.present.insert(kind, false);
         }
         drop(state);
-        result.map_err(|error| match error.kind() {
-            std::io::ErrorKind::WouldBlock => "KERNEL_IN_USE",
-            _ => "KERNEL_REMOVE_FAILED",
+        result.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                "KERNEL_IN_USE"
+            } else {
+                "KERNEL_REMOVE_FAILED"
+            }
         })
     })
     .await

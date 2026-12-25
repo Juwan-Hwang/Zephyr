@@ -47,7 +47,7 @@ impl<'a> ReloadExecutor<'a> {
         port: u16,
         secret: &'a str,
         cause: ReloadCause,
-        config: CheckedConfig<'_>,
+        config: &CheckedConfig<'_>,
     ) -> Result<Self, String> {
         let kernel = Kernel::default();
         // ApiReplace is non-disruptive and runs immediately for every cause.
@@ -221,7 +221,7 @@ mod tests {
             let port = listener.local_addr()?.port();
             let source = ReloadSource::File(std::path::Path::new("core/run_config.yaml"));
             let (candidate, _) = Preflight::run(source, Canonical::Text("mode: rule"))?;
-            let request = ReloadExecutor::prepare(port, secret, ReloadCause::Prism, candidate)?;
+            let request = ReloadExecutor::prepare(port, secret, ReloadCause::Prism, &candidate)?;
             let stream = ReloadExecutor::connect_reload(port)?;
             let (mut peer, _) = listener.accept()?;
             peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;

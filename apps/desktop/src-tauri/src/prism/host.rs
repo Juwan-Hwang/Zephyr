@@ -944,7 +944,7 @@ impl PrismHost for ZephyrPrismHost {
                         *port,
                         secret,
                         zephyr_kernel::ReloadCause::Prism,
-                        checked,
+                        &checked,
                     )?;
                     let stream = crate::kernel::reload::ReloadExecutor::connect_reload(*port)?;
                     Ok::<_, String>((stream, executor, report))

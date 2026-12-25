@@ -4133,9 +4133,11 @@ mod tests {
     fn settings_v2_migration_pins_legacy_args_to_mihomo() {
         let directory = tempfile::tempdir().expect("temporary settings directory");
         let path = directory.path().join("settings.json");
-        let mut settings = Settings::default();
-        settings.schema_version = 1;
-        settings.custom_args = vec!["--log-level".to_owned(), "debug".to_owned()];
+        let settings = Settings {
+            schema_version: 1,
+            custom_args: vec!["--log-level".to_owned(), "debug".to_owned()],
+            ..Settings::default()
+        };
         let migrated = migrate_settings(settings, &path);
         assert_eq!(migrated.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(migrated.kernel, zephyr_kernel::KernelSelection::MIHOMO);
