@@ -1,0 +1,136 @@
+import { describe, it, expect } from 'vitest';
+import { lastDelayOf, filterTimedOut, filterBySearch, groupMembersKey, keepListedRecords, planLiveUpdate } from './proxies-live.js';
+
+const node = (/** @type {number[]} */ ...delays) => ({ type: 'Shadowsocks', history: delays.map((delay) => ({ delay })) });
+
+describe('lastDelayOf', () => {
+    it('reads the newest entry, null without history', () => {
+        expect(lastDelayOf(node(80, 0))).toBe(0);
+        expect(lastDelayOf(node(0, 80))).toBe(80);
+        expect(lastDelayOf({ history: [] })).toBeNull();
+        expect(lastDelayOf(undefined)).toBeNull();
+    });
+});
+
+describe('filterTimedOut', () => {
+    const map = { A: node(20), B: node(0), C: node(), D: node(999999), G: { type: 'URLTest', all: ['B'] } };
+
+    it('hides nodes whose last test timed out, keeps untested ones and groups without a result', () => {
+        expect(filterTimedOut(['A', 'B', 'C', 'D', 'G'], map, [])).toEqual({ shown: ['A', 'C', 'G'], hidden: 2 });
+    });
+
+    it('always keeps the current node', () => {
+        expect(filterTimedOut(['A', 'B', 'D'], map, ['B', null, undefined])).toEqual({ shown: ['A', 'B'], hidden: 1 });
+    });
+
+    it('keeps every node when all of them timed out', () => {
+        expect(filterTimedOut(['B', 'D'], map, [])).toEqual({ shown: ['B', 'D'], hidden: 0 });
+        expect(filterTimedOut([], map, [])).toEqual({ shown: [], hidden: 0 });
+    });
+});
+
+describe('filterBySearch', () => {
+    it('matches a lower-cased substring and keeps all for an empty query', () => {
+        expect(filterBySearch(['HK 01', 'JP 02', 'hk-iplc'], 'hk')).toEqual(['HK 01', 'hk-iplc']);
+        expect(filterBySearch(['HK 01'], '')).toEqual(['HK 01']);
+    });
+});
+
+describe('groupMembersKey', () => {
+    it('changes with the members a group lists, and is empty for a missing group', () => {
+        const data = { proxies: { Main: { all: ['A', 'B'] } } };
+        expect(groupMembersKey(data, 'Main')).not.toBe(groupMembersKey({ proxies: { Main: { all: ['A', 'B', 'C'] } } }, 'Main'));
+        expect(groupMembersKey(data, 'Main')).toBe(groupMembersKey({ proxies: { Main: { all: ['A', 'B'] } } }, 'Main'));
+        expect(groupMembersKey(data, 'Other')).toBe('');
+        expect(groupMembersKey(data, null)).toBe('');
+    });
+
+    it('changes when a member is replaced under the same name by another kind of node or a group', () => {
+        const ss = { proxies: { Main: { all: ['A'] }, A: { type: 'Shadowsocks' } } };
+        expect(groupMembersKey(ss, 'Main')).not.toBe(groupMembersKey({ proxies: { Main: { all: ['A'] }, A: { type: 'Vmess' } } }, 'Main'));
+        expect(groupMembersKey(ss, 'Main')).not.toBe(groupMembersKey({ proxies: { Main: { all: ['A'] }, A: { type: 'Shadowsocks', all: ['B'] } } }, 'Main'));
+        expect(groupMembersKey(ss, 'Main')).toBe(groupMembersKey({ proxies: { Main: { all: ['A'] }, A: { type: 'Shadowsocks', history: [{ delay: 5 }] } } }, 'Main'));
+    });
+});
+
+describe('planLiveUpdate', () => {
+    const base = (/** @type {Record<string, any>} */ proxies) => ({ proxies: { Main: { type: 'Selector', all: ['A', 'B', 'C'], now: 'A' }, ...proxies } });
+    const members = ['A', 'B', 'C'];
+    const membersKey = groupMembersKey(base({ A: node(20), B: node(30), C: node(40) }), 'Main');
+    const input = (/** @type {any} */ over) => ({
+        members, membersKey, group: 'Main', current: 'A', onScreen: ['A', 'B', 'C'],
+        data: base({ A: node(20), B: node(30), C: node(40) }), hideTimeouts: true, query: '', ...over,
+    });
+
+    it('needs no redraw when only the figures changed', () => {
+        const plan = planLiveUpdate(input({ data: base({ A: node(25), B: node(35), C: node(45) }) }));
+        expect(plan).toMatchObject({ structural: false, entering: [], leaving: [], hidden: 0, membersChanged: false, currentChanged: false });
+    });
+
+    it('sees a node that timed out in the background leave, and one that recovered come back', () => {
+        const plan = planLiveUpdate(input({ onScreen: ['A', 'B'], data: base({ A: node(20), B: node(0), C: node(0, 40) }) }));
+        expect(plan).toMatchObject({ structural: true, entering: ['C'], leaving: ['B'], hidden: 1 });
+    });
+
+    it('plans from the fresh members when a provider replaced a node', () => {
+        const data = { proxies: { Main: { type: 'Selector', all: ['A', 'C', 'D'], now: 'A' }, A: node(20), C: node(40), D: node(0) } };
+        const plan = planLiveUpdate(input({ data }));
+        expect(plan).toMatchObject({ membersChanged: true, structural: true, leaving: ['B'], entering: [], hidden: 1 });
+    });
+
+    it('lets a timed-out node go once the selection moved away from it', () => {
+        const data = base({ A: node(0), B: node(30), C: node(40) });
+        data.proxies.Main.now = 'B';
+        const plan = planLiveUpdate(input({ data }));
+        expect(plan).toMatchObject({ currentChanged: true, leaving: ['A'], hidden: 1 });
+    });
+
+    it('keeps the current node even when it timed out, and ignores timeouts while they are shown anyway', () => {
+        expect(planLiveUpdate(input({ data: base({ A: node(0), B: node(30), C: node(40) }) })).structural).toBe(false);
+        expect(planLiveUpdate(input({ hideTimeouts: false, data: base({ A: node(20), B: node(0), C: node(0) }) })).structural).toBe(false);
+    });
+
+    it('applies the search on top of the filter', () => {
+        const plan = planLiveUpdate(input({ query: 'b', onScreen: ['B'], data: base({ A: node(20), B: node(0), C: node(40) }) }));
+        expect(plan).toMatchObject({ structural: true, leaving: ['B'], entering: [] });
+    });
+
+    it('redraws for members added by a provider and for a selection made elsewhere', () => {
+        const added = { proxies: { ...base({ A: node(20), B: node(30), C: node(40) }).proxies, Main: { type: 'Selector', all: ['A', 'B', 'C', 'D'], now: 'A' } } };
+        expect(planLiveUpdate(input({ data: added })).membersChanged).toBe(true);
+        const moved = { proxies: { ...base({ A: node(20), B: node(30), C: node(40) }).proxies, Main: { type: 'Selector', all: members, now: 'C' } } };
+        expect(planLiveUpdate(input({ data: moved }))).toMatchObject({ currentChanged: true, structural: true });
+    });
+
+    it('gives the same key to the same target state, and another key once it moves', () => {
+        const a = planLiveUpdate(input({ data: base({ A: node(20), B: node(0), C: node(40) }) }));
+        const b = planLiveUpdate(input({ onScreen: ['A', 'C'], data: base({ A: node(21), B: node(0), C: node(41) }) }));
+        const c = planLiveUpdate(input({ data: base({ A: node(20), B: node(0), C: node(0) }) }));
+        expect(a.key).toBe(b.key);
+        expect(c.key).not.toBe(a.key);
+    });
+});
+
+describe('keepListedRecords', () => {
+    it('keeps the last records of members a read left out, and only of members still listed', () => {
+        const previous = { proxies: { G: { type: 'Selector', all: ['P1', 'P2'] }, P1: node(20), P2: node(30), Old: node(40) } };
+        const partial = { mode: 'rule', proxies: { G: { type: 'Selector', all: ['P1', 'P2'] }, P1: node(25) } };
+        const kept = keepListedRecords(partial, previous);
+        expect(kept.mode).toBe('rule');
+        expect(lastDelayOf(kept.proxies.P1)).toBe(25);
+        expect(lastDelayOf(kept.proxies.P2)).toBe(30);
+        expect(kept.proxies.Old).toBeUndefined();
+        // The read itself is not changed (it may be the shared cache's).
+        expect(partial.proxies.P2).toBeUndefined();
+        const complete = { proxies: { G: { type: 'Selector', all: ['P1'] }, P1: node(25) } };
+        expect(keepListedRecords(complete, previous)).toBe(complete);
+        expect(keepListedRecords(partial, undefined)).toBe(partial);
+    });
+
+    it('also keeps the members of a nested group it brought back', () => {
+        const previous = { proxies: { G: { type: 'Selector', all: ['Sub'] }, Sub: { type: 'Selector', all: ['Leaf'] }, Leaf: node(20) } };
+        const kept = keepListedRecords({ proxies: { G: { type: 'Selector', all: ['Sub'] } } }, previous);
+        expect(kept.proxies.Sub).toBe(previous.proxies.Sub);
+        expect(lastDelayOf(kept.proxies.Leaf)).toBe(20);
+    });
+});
