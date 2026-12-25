@@ -227,10 +227,9 @@ impl ManagedPlan {
         let change = applying.change();
         let standby = applying.take_standby();
         if let Ok(live) = applying.launch(&mut store, supervisor, &mut host) {
-            if let Some(window) = StabilityWindow::managed(&live).filter(|_| {
-                host.publish_replacing(live, access.clone(), fallback)
-                    .is_ok()
-            }) {
+            if let Some(window) = StabilityWindow::managed(&live)
+                .filter(|_| host.publish_replacing(live, access, fallback).is_ok())
+            {
                 drop(store);
                 drop(lifecycle);
                 observe::schedule(app.clone(), window, base.stop_epoch, standby);
