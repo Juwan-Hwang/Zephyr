@@ -440,8 +440,7 @@ impl Store {
             return Err(Failure::Cancelled.into());
         }
         policy.current()?;
-        if let Some(retained) = running.and_then(|old| snapshot.retention(policy.run(), old)) {
-            self.cache.remember(&snapshot.render);
+        if let Some(retained) = running.and_then(|old| snapshot.retain(self, policy.run(), old)) {
             return Ok(Decision::Retain(retained));
         }
         let render::Snapshot {
@@ -693,20 +692,56 @@ mod tests {
             repair_pending: false,
         };
         let mut same = refresh().await.map_err(|e| format!("warm {e:?}"))?;
-        let retained = same.retention(Some(run), &observed).ok_or("warm miss")?;
+        // Expire the old sample and fetch identical bytes once. Exercise the
+        // retention decision itself and verify the next offline read is fresh.
+        let rule = first.audited().manifest().keys().next().ok_or("rule key")?;
+        let key = Key::Rule(rule.clone());
+        let interval = Some(Duration::from_secs(3600));
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3601)).await;
+        let refreshed = store
+            .pool
+            .load(&key, policy.flight(), interval, move |_| async move {
+                Ok(body.as_bytes().to_vec())
+            })
+            .await
+            .map_err(|_e| "refresh")?;
+        let fetched = refreshed.sample.fetched;
+        same.rules.0.insert(rule.clone(), refreshed);
+        assert!(same.retain(&store, None, &observed).is_none());
+        let offline = |_| async { Err(Failure::Offline) };
+        assert!(
+            store
+                .pool
+                .load(&key, policy.flight(), interval, offline)
+                .await
+                .map_err(|_e| "old")?
+                .stale
+        );
+        let retained = same
+            .retain(&store, Some(run), &observed)
+            .ok_or("warm miss")?;
+        let hit = store
+            .pool
+            .load(&key, policy.flight(), interval, offline)
+            .await
+            .map_err(|_e| "hit")?;
+        assert!(!hit.stale);
+        assert_eq!(hit.sample.fetched, fetched);
+        tokio::time::resume();
         assert!(retained.revalidate(&observed).is_ok());
-        assert!(same.retention(None, &observed).is_none());
+        assert!(same.retain(&store, None, &observed).is_none());
         observed.run.apply += 1;
         assert!(retained.revalidate(&observed).is_err());
         observed.run = run;
         observed.healthy = false;
-        assert!(same.retention(Some(run), &observed).is_none());
+        assert!(same.retain(&store, Some(run), &observed).is_none());
         observed.healthy = true;
         observed.repair_pending = true;
         assert!(retained.revalidate(&observed).is_err());
         observed.repair_pending = false;
         same.rules.0.values_mut().next().ok_or("rule")?.stale = true;
-        assert!(same.retention(Some(run), &observed).is_none());
+        assert!(same.retain(&store, Some(run), &observed).is_none());
         let unchanged = Decision::Retain(retained);
         let delivery = Decision::CheckPassed(Box::new(second));
         for decision in [&unchanged, &delivery] {
@@ -744,14 +779,12 @@ mod tests {
             );
         }
         let edited = refresh().await.map_err(|e| format!("local change {e:?}"))?;
-        assert!(edited.retention(Some(run), &observed).is_none());
+        assert!(edited.retain(&store, Some(run), &observed).is_none());
         assert_ne!(
             edited.render.template.effective_output(),
             first.audited().effective_output()
         );
         fs::write(&local, b"payload: [local.invalid]\n")?;
-        let rule = first.audited().manifest().keys().next().ok_or("rule key")?;
-        let key = Key::Rule(rule.clone());
         let replacement = store
             .pool
             .load(&key, policy.flight(), Some(Duration::ZERO), |_| async {
@@ -761,7 +794,7 @@ mod tests {
             .map_err(|_e| "refresh")?;
         store.pool.remember(&key, &replacement.sample);
         let changed = refresh().await.map_err(|e| format!("rule change {e:?}"))?;
-        assert!(changed.retention(Some(run), &observed).is_none());
+        assert!(changed.retain(&store, Some(run), &observed).is_none());
         assert_ne!(
             changed.render.template.effective_output(),
             first.audited().effective_output()

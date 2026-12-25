@@ -3,7 +3,7 @@
 use super::{
     managed,
     render::{Render, Snapshot},
-    Failure, Freshness, Input, ProviderKey, RuleKey,
+    Failure, Freshness, Input, Key, ProviderKey, RuleKey, Store,
 };
 use crate::kernel::state::RunRef;
 use std::{collections::BTreeMap, ffi::OsString, sync::Arc};
@@ -95,8 +95,9 @@ pub struct Retention {
 }
 
 impl Snapshot {
-    pub(super) fn retention(
+    pub(super) fn retain(
         &self,
+        store: &Store,
         current: Option<RunRef>,
         observed: &Running,
     ) -> Option<Retention> {
@@ -105,6 +106,12 @@ impl Snapshot {
         }
         let freshness = Freshness::capture(self.providers.0.values().chain(self.rules.0.values()));
         freshness.require(false).ok()?;
+        // The observed receipt covers the exact scoped keys and contents of
+        // both batches. Preserve the new fetch times, subject to the same
+        // sequence checks as a newly validated delivery.
+        self.providers.promote(store, Key::Provider);
+        self.rules.promote(store, Key::Rule);
+        store.cache.remember(&self.render);
         Some(Retention {
             freshness,
             run: observed.run,
