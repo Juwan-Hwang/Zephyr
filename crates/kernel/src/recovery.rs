@@ -451,6 +451,17 @@ impl Journal {
         Ok(next)
     }
 
+    /// The owner proved that the stable process has exited, but could not
+    /// verify its replacement. Retain the images for explicit repair without
+    /// treating a failed launch as another retryable process exit.
+    pub fn restart_failed(&self, previous: Snapshot) -> Result<Self, Error> {
+        let active = self.active.ok_or(Error::Stale)?;
+        if self.resume() != Resume::Normal || active.current() != Some(previous) {
+            return Err(Error::Stale);
+        }
+        self.advance(active.change, active.stage, Stage::RecoveryFailed)
+    }
+
     /// A failed start, missing proof or wrong snapshot must never publish a
     /// successful rollback. The recovery run is distinct from the retired one.
     pub fn finish_restore(

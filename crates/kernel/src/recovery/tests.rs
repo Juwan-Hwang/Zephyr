@@ -146,6 +146,12 @@ fn stable_target_retains_previous_good_for_one_crash_loop_recovery() -> Test {
         Health::Stable
     );
     let stable = observing.promote(&samples)?;
+    assert_eq!(observing.restart_failed(b.target), Err(Error::Stale));
+    assert_eq!(stable.stop()?.restart_failed(b.target), Err(Error::Stale));
+    let failed = stable.restart_failed(b.target)?;
+    restart(&failed, Resume::Repair)?;
+    assert_eq!(failed.snapshot_ids(), stable.snapshot_ids());
+    assert_eq!(failed.restart_failed(b.target), Err(Error::Stale));
     restart(&stable, Resume::Normal)?;
     let replacement = Snapshot { run, ..b.target };
     let new_owner = stable.restarted(b.target, replacement)?;
@@ -292,6 +298,8 @@ fn interrupted_restore_rebinds_once_per_session_and_cannot_rearm_rollback() -> T
         Err(Error::Stale)
     );
     let rebound = done.restarted(a, verified)?;
+    assert_eq!(rebound.restart_failed(a), Err(Error::Stale));
+    restart(&rebound.restart_failed(verified)?, Resume::Repair)?;
     assert_eq!(
         rebound.active().and_then(Transition::current),
         Some(verified)
