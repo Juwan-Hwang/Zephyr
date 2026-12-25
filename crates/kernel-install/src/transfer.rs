@@ -81,6 +81,13 @@ impl Transfers {
         true
     }
 
+    /// Drop stale completion evidence when the corresponding files are retired.
+    pub fn forget(&mut self, kind: KernelKind) {
+        if self.progress(kind).is_some_and(|state| !state.pending()) {
+            self.0.remove(&kind);
+        }
+    }
+
     #[must_use]
     pub fn progress(&self, kind: KernelKind) -> Option<&Progress> {
         self.0.get(&kind).map(|job| &job.progress)

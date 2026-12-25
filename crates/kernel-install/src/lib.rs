@@ -1,6 +1,8 @@
 //! Offline verification and same-volume staging for desktop kernel extensions.
 #![forbid(unsafe_code)]
 
+mod lease;
+pub use lease::uninstall;
 #[cfg(target_os = "linux")]
 mod linux;
 mod probe;
@@ -189,6 +191,7 @@ fn pinned_identity(plan: &InstallPlan) -> io::Result<BuildIdentity> {
 /// A published extension matched against this application's embedded pins.
 /// No persisted local record or mtime can establish executable integrity.
 pub struct VerifiedBuild {
+    _lease: File,
     dir: PathBuf,
     plan: InstallPlan,
     identity: BuildIdentity,
@@ -208,9 +211,11 @@ impl VerifiedBuild {
                 return Err(invalid());
             }
         }
+        let guard = lease::acquire(&root.join(plan.kind.id()), &plan)?;
         let identity = pinned_identity(&plan)?;
         verify_files(&dir, &plan)?;
         Ok(Self {
+            _lease: guard,
             dir,
             plan,
             identity,

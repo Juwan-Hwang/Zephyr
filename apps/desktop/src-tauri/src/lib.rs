@@ -3585,6 +3585,7 @@ pub fn run() {
             kernel::install::list_kernels,
             kernel::install::install_kernel,
             kernel::install::cancel_kernel_install,
+            kernel::install::uninstall_kernel,
             start_core,
             stop_core,
             list_configs,

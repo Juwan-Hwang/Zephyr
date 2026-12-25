@@ -3,7 +3,7 @@
 use crate::{core_manager::resolve_app_paths, updater, SettingsState};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -21,6 +21,7 @@ use zephyr_kernel_install::{
 #[derive(Default)]
 struct State {
     jobs: Transfers,
+    removing: BTreeSet<KernelKind>,
     interrupt: BTreeMap<KernelKind, Arc<Notify>>,
     present: BTreeMap<KernelKind, bool>,
 }
@@ -152,6 +153,9 @@ pub(crate) fn install_kernel(app: AppHandle, kind: KernelKind) -> Result<String,
     let store = app.state::<Installations>().inner().clone();
     let started = {
         let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+        if state.removing.contains(&kind) {
+            return Err("KERNEL_STORE_BUSY");
+        }
         state.jobs.subscribe(kind, ticket.as_u128()).map(|worker| {
             let interrupt = Arc::new(Notify::new());
             state.interrupt.insert(kind, Arc::clone(&interrupt));
@@ -177,6 +181,38 @@ pub(crate) fn cancel_kernel_install(
     developer_access()?;
     let id = uuid::Uuid::parse_str(ticket).map_err(|_parse| "KERNEL_INVALID_TICKET")?;
     store.cancel(kind, id.as_u128())
+}
+
+#[tauri::command]
+pub(crate) async fn uninstall_kernel(app: AppHandle, kind: KernelKind) -> Result<(), &'static str> {
+    developer_access()?;
+    pinned_plan(kind).map_err(|_error| "KERNEL_NO_EXTENSION")?;
+    let directory = root(&app)?;
+    let store = app.state::<Installations>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        {
+            let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+            if state.jobs.progress(kind).is_some_and(Progress::pending)
+                || !state.removing.insert(kind)
+            {
+                return Err("KERNEL_STORE_BUSY");
+            }
+        }
+        let result = zephyr_kernel_install::uninstall(&directory, kind);
+        let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+        state.removing.remove(&kind);
+        if result.is_ok() {
+            state.jobs.forget(kind);
+            state.present.insert(kind, false);
+        }
+        drop(state);
+        result.map_err(|error| match error.kind() {
+            std::io::ErrorKind::WouldBlock => "KERNEL_IN_USE",
+            _ => "KERNEL_REMOVE_FAILED",
+        })
+    })
+    .await
+    .map_err(|_join| "KERNEL_STORE_UNAVAILABLE")?
 }
 
 async fn prepare(

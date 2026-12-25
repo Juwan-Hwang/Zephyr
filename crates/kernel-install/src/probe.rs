@@ -33,11 +33,13 @@ impl StagedBuild {
         if !admit() {
             return Err(io::ErrorKind::Interrupted.into());
         }
+        let guard = crate::lease::acquire(&self.home, &self.plan)?;
         let plan = self.plan.clone();
         let identity = self.identity.clone();
         let dir = self.publish()?;
         Ok(ProbedBuild {
             build: VerifiedBuild {
+                _lease: guard,
                 dir,
                 plan,
                 identity,

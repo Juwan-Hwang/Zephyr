@@ -5,7 +5,7 @@ use zephyr_kernel::extension::pinned_plan_for;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-fn fixture(library: &[u8], duplicate: bool) -> TestResult<(InstallPlan, Vec<u8>)> {
+pub(super) fn fixture(library: &[u8], duplicate: bool) -> TestResult<(InstallPlan, Vec<u8>)> {
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     for (member, data) in [
         ("pkg/core", &b"test kernel"[..]),

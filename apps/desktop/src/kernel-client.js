@@ -22,6 +22,11 @@ export function installKernel(kind) {
     return invoke(COMMANDS.INSTALL_KERNEL, { kind });
 }
 
+/** @param {string} kind */
+export function uninstallKernel(kind) {
+    return invoke(COMMANDS.UNINSTALL_KERNEL, { kind });
+}
+
 /**
  * @param {string} kind
  * @param {string} ticket
