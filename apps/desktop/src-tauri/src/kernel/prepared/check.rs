@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn check_accepts_only_a_target_and_reports_indices_without_payloads(
     ) -> Result<(), serde_json::Error> {
-        let check = json!({"action": "check", "kind": "sing-box"});
+        let check = json!({"action": "check", "kind": super::super::NATIVE.id()});
         assert!(serde_json::from_value::<Intent>(check.clone()).is_ok());
         for key in [
             "profile",
@@ -206,10 +206,10 @@ mod tests {
             }
             assert!(serde_json::from_value::<Intent>(bad).is_err());
         }
-        assert!(
-            serde_json::from_value::<Intent>(json!({"action":"activate","kind":"sing-box"}))
-                .is_err()
-        );
+        assert!(serde_json::from_value::<Intent>(
+            json!({"action":"activate","kind":super::super::NATIVE.id()})
+        )
+        .is_err());
         let issue = TranslationIssue::AmbiguousMember(7);
         let blocked = Blocked::from(managed::Error::Prepare(providers::Issue::Prepare(
             PrepareIssue::Translate(issue),
