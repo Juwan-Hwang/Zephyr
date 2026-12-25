@@ -1276,6 +1276,112 @@ fn check_managed_restart(
     Ok(())
 }
 
+// Simulate power loss after the durable restore claim. A different session
+// must authenticate the stable image, even with an unusable target, then
+// consume the prepared check without resolving the build again under lock.
+fn resume_managed_claim(
+    root: &Path,
+    key: &[u8; 32],
+    old: zephyr_kernel_install::recovery::SealedSnapshot,
+    archived: &managed::AuditedConfig,
+    supervisor: &Supervisor,
+) -> std::io::Result<()> {
+    use super::retry::{Restart, RetryRequest};
+    use crate::core_manager::{core::session::ManagedAccess, CoreData};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zephyr_kernel::recovery::{Change, Journal, Resume, Snapshot, Stage};
+    use zephyr_kernel_install::{
+        recovery::{SealedSnapshot, Store},
+        VerifiedBuild,
+    };
+    let mut previous = ProcessOwner::primary(1)
+        .run
+        .durable()
+        .map_err(std::io::Error::other)?;
+    previous.session[0] ^= 1;
+    let base = Snapshot {
+        id: [81; 16],
+        run: previous,
+    };
+    let target = Snapshot {
+        id: [82; 16],
+        run: zephyr_kernel::recovery::Run {
+            instance: 3,
+            ..previous
+        },
+    };
+    let change = Change {
+        operation: 82,
+        target,
+    };
+    let mut store = Store::acquire(root)?;
+    let empty = store.update(&store.read()?, Journal::start_after_stop)?;
+    let invalid = SealedSnapshot::seal(key, target.id, vec![0])?;
+    let pending = store.reserve(&empty, change, Some(base), &[old, invalid])?;
+    let applying = store.update(&pending, |j| j.apply(change, Some(base)))?;
+    let retired = zephyr_kernel::recovery::Run {
+        instance: 4,
+        ..previous
+    };
+    store.update(&applying, |j| j.restore(change, retired, false))?;
+    drop(store);
+
+    let (reader, journal) = Store::startup(root)?.unwrap();
+    assert_eq!(journal.resume(), Resume::VerifyRestore(retired));
+    let request = RetryRequest::interrupted(&reader, journal.clone()).unwrap();
+    assert!(request.due().is_none());
+    let count = Arc::new(AtomicUsize::new(0));
+    let resolves = Arc::clone(&count);
+    let home = root.to_owned();
+    let Restart::Managed(plan, access) = request
+        .prepare_cold(
+            reader,
+            root,
+            key,
+            |binding| {
+                drop(Store::acquire(root)?);
+                assert_eq!(binding.profile, "test");
+                Ok(ManagedAccess {
+                    authorize: Arc::new(|_| Ok(())),
+                    resolve: Arc::new(move |saved| {
+                        assert_eq!(resolves.fetch_add(1, Ordering::SeqCst), 0);
+                        drop(Store::acquire(&home)?);
+                        VerifiedBuild::reopen(&home, &saved.build, None)
+                    }),
+                })
+            },
+            &|| true,
+        )
+        .unwrap()
+    else {
+        panic!("the stable image determines the recovery protocol")
+    };
+    let mut writer = Store::acquire(root)?;
+    assert_eq!(writer.read()?, journal);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let slot = std::sync::Mutex::new(CoreData::new());
+    let mut host = ManagedSlot::capture(&slot, 0, &|| false, access.authorize.as_ref())?;
+    let admitted = plan.admit(&mut writer, supervisor, &mut host).unwrap();
+    let restored = admitted.launch_managed(&mut host).unwrap();
+    assert_eq!(restored.snapshot.id, base.id);
+    assert_ne!(restored.snapshot.run.session, retired.session);
+    assert_eq!(
+        writer.read()?.active().unwrap().stage,
+        Stage::Restored(restored.snapshot.run)
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_rotation(archived, &restored.audited);
+    host.publish_with(restored, access.clone())?;
+    let stop = slot
+        .lock()
+        .unwrap()
+        .extension_session()
+        .unwrap()
+        .stop_request();
+    stop.execute(&mut writer, &slot)?;
+    writer.require_retired()
+}
+
 #[tokio::test]
 #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
 async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> TestResult {
@@ -1332,6 +1438,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
     let candidate = |owner, checked| {
         ManagedCandidate::prepare(source.as_bytes(), checked, &key, owner, binding.clone())
     };
+    let backup = first.seal(source.as_bytes(), &binding, &key, [81; 16])?;
     let old = candidate(ProcessOwner::primary(1), first)?;
     let next = candidate(ProcessOwner::primary(3), second)?;
     drop((proxy, controller, resolver));
@@ -1437,6 +1544,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
             &restored_config,
             mixed,
         )?;
+        resume_managed_claim(root.path(), &key, backup, &archived, &supervisor)?;
         assert!(state.lock().unwrap().run_ref().is_none());
         Ok(())
     })
