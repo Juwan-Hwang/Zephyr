@@ -33,9 +33,9 @@ pub enum DownloadError {
     /// Direct response returned a 4xx client error: a deterministic origin answer
     /// that must not be retried through the proxy.
     HttpStatus(u16, String),
-    /// A failure decided by the response, not the route: a body over
-    /// `MAX_RESPONSE_SIZE` or a redirect chain over the hop limit. The proxy tier
-    /// would get the same response and fail the same way, so it is not tried.
+    /// The decoded body exceeded its byte budget. Do not retry via another route.
+    SizeLimit(usize),
+    /// Other final response failures, including an excessive redirect chain.
     RouteIndependent(String),
     Transport(String),
 }
@@ -43,6 +43,7 @@ pub enum DownloadError {
 impl std::fmt::Display for DownloadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::SizeLimit(limit) => write!(f, "Response exceeded size limit of {limit} bytes"),
             Self::Ssrf(msg)
             | Self::LocalDnsSsrf(msg)
             | Self::HttpStatus(_, msg)
@@ -739,7 +740,8 @@ pub async fn fetch_url_content(
             // final origin answer. Retrying through the proxy would only repeat it.
             Err(direct_err)
         }
-        Err(DownloadError::RouteIndependent(direct_err)) => {
+        Err(err @ (DownloadError::RouteIndependent(_) | DownloadError::SizeLimit(_))) => {
+            let direct_err = err.to_string();
             crate::emit_warn!(
                 Subscription,
                 SUB_DIRECT_DOWNLOAD_FAILED,
@@ -771,11 +773,7 @@ pub async fn fetch_url_content(
             {
                 return match e {
                     DownloadError::Ssrf(msg) | DownloadError::LocalDnsSsrf(msg) => Err(msg),
-                    DownloadError::Transport(msg)
-                    | DownloadError::HttpStatus(_, msg)
-                    | DownloadError::RouteIndependent(msg) => {
-                        Err(format!("Direct: {direct_err}; Proxy: skipped, {msg}"))
-                    }
+                    msg => Err(format!("Direct: {direct_err}; Proxy: skipped, {msg}")),
                 };
             }
 
@@ -809,6 +807,7 @@ pub async fn fetch_url_content(
 /// of errors and leave fallback decisions to the preparation owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DependencyError {
+    SizeLimit,
     Policy,
     Response,
     Transport,
@@ -819,6 +818,7 @@ impl From<DownloadError> for DependencyError {
     fn from(error: DownloadError) -> Self {
         match error {
             DownloadError::Ssrf(_) | DownloadError::LocalDnsSsrf(_) => Self::Policy,
+            DownloadError::SizeLimit(_) => Self::SizeLimit,
             DownloadError::RouteIndependent(_) => Self::Response,
             DownloadError::HttpStatus(status, _) if !is_route_dependent_status(status) => {
                 Self::Response
@@ -1296,9 +1296,7 @@ async fn fetch_body(
     // the check correctly triggers an error instead of passing.
     if let Some(len) = response.content_length() {
         if usize::try_from(len).unwrap_or(usize::MAX) > limit {
-            return Err(DownloadError::RouteIndependent(format!(
-                "Response body exceeds maximum size of {limit} bytes"
-            )));
+            return Err(DownloadError::SizeLimit(limit));
         }
     }
 
@@ -1324,9 +1322,7 @@ async fn fetch_body(
         let chunk = chunk_result
             .map_err(|e| DownloadError::Transport(format!("Failed to read chunk: {e}")))?;
         if chunk.len() > limit.saturating_sub(bytes.len()) {
-            return Err(DownloadError::RouteIndependent(format!(
-                "Response exceeded size limit of {limit} bytes"
-            )));
+            return Err(DownloadError::SizeLimit(limit));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -1433,7 +1429,7 @@ mod tests {
             let (socket, result) =
                 tokio::time::timeout_at(deadline, async { tokio::join!(send, download) }).await?;
             drop(socket?);
-            assert_eq!(result, Err(DependencyError::Response));
+            assert_eq!(result, Err(DependencyError::SizeLimit));
         }
         Ok(())
     }

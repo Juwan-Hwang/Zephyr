@@ -26,6 +26,7 @@ pub enum Failure {
     Offline,
     Busy,
     Limit,
+    BodyLimit,
     File,
     Cancelled,
     StaleRun,
@@ -150,7 +151,7 @@ impl<K: Ord + Clone + Send + Sync> Pool<K> {
         let future = async move {
             let bytes = fetch(slots.acquire_owned().await.map_err(|_e| Failure::Busy)?).await?;
             if bytes.len() as u64 > max_bytes {
-                return Err(Failure::Limit);
+                return Err(Failure::BodyLimit);
             }
             if bytes.is_empty() {
                 return Err(Failure::Invalid);
@@ -307,7 +308,7 @@ mod tests {
             return Err(Failure::Busy);
         };
         send.send(vec![1, 2]).map_err(|_e| Failure::Cancelled)?;
-        assert!(matches!(strict.await, Err(Failure::Limit)));
+        assert!(matches!(strict.await, Err(Failure::BodyLimit)));
         pool.remember(&1, &loaded.sample);
         let offline = |_| async { Err(Failure::Offline) };
         for freshness in [interval, Some(Duration::ZERO)] {
@@ -470,6 +471,7 @@ mod tests {
         for error in [
             Failure::Policy,
             Failure::Invalid,
+            Failure::BodyLimit,
             Failure::File,
             Failure::StaleRun,
         ] {

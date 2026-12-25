@@ -4015,9 +4015,7 @@ async fn download_sub_inner_raw(
                         is_ssrf_error = true;
                         append_error(&mut last_error, &msg);
                     }
-                    super::fetch_util::DownloadError::Transport(msg)
-                    | super::fetch_util::DownloadError::HttpStatus(_, msg)
-                    | super::fetch_util::DownloadError::RouteIndependent(msg) => {
+                    msg => {
                         proxy_destination_unverified = true;
                         append_error(&mut last_error, &format!("Proxy: skipped, {msg}"));
                     }

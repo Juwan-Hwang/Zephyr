@@ -156,6 +156,7 @@ impl Policy {
         self.current()?;
         result.map_err(|error| match error {
             DependencyError::Policy => Failure::Policy,
+            DependencyError::SizeLimit => Failure::BodyLimit,
             DependencyError::Response => Failure::Invalid,
             DependencyError::Transport | DependencyError::Deadline => Failure::Offline,
         })

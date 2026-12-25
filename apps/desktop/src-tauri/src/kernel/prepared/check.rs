@@ -49,6 +49,7 @@ impl From<managed::Error> for Blocked {
                 Problem::Worker => Self::State(Issue::Unavailable),
                 Problem::Fetch(failure) => match failure {
                     Failure::Policy => Self::MissingPermission,
+                    Failure::BodyLimit => Self::ProviderSizeLimit,
                     Failure::Busy => Self::State(Issue::Busy),
                     Failure::Cancelled => Self::State(Issue::Cancelled),
                     Failure::StaleRun => Self::State(Issue::Stale),
