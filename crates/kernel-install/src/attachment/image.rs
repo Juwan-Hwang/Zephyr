@@ -61,7 +61,7 @@ impl NativeImage {
         Self::decode(&store.read_snapshot(key, id)?)
     }
 
-    fn decode(bytes: &[u8]) -> io::Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> io::Result<Self> {
         let mut input = bytes.strip_prefix(MAGIC).ok_or_else(invalid)?;
         let build = take(&mut input, CONTEXT)?.to_vec();
         let context = take(&mut input, CONTEXT)?.to_vec();
@@ -126,6 +126,11 @@ mod tests {
         };
         let encode = |a: &NativeAttachment| a.encode(b"pinned", b"context");
         let mut bytes = encode(&attachment)?;
+        #[cfg(feature = "singbox")]
+        assert!(matches!(
+            crate::recovery::ExtensionImage::decode(&bytes)?,
+            crate::recovery::ExtensionImage::Native(_)
+        ));
         let image = NativeImage::decode(&bytes)?;
         assert_eq!(image.context(), b"context");
         assert!(image.attachment.source == attachment.source);

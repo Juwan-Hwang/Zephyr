@@ -781,6 +781,34 @@ mod tests {
     }
 
     #[test]
+    fn local_launch_checks_every_required_socket_by_transport() -> Result<(), PathIssue> {
+        use crate::NativeTransport::{Tcp, Udp};
+        use std::{collections::BTreeSet, net::SocketAddr};
+        let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let source = format!("{SOURCE}dns: {{enable: true, listen: '[::1]:1053', nameserver: ['127.0.0.1:15353']}}\n");
+        let dns = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 1053));
+        let audit = bound(&source)?
+            .finish(&[])
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert_eq!(
+            audit.loopback_bindings(),
+            Some(BTreeSet::from([
+                (local(17890), Tcp),
+                (local(19090), Tcp),
+                (dns, Tcp),
+                (dns, Udp)
+            ]))
+        );
+        let lan = format!("{SOURCE}allow-lan: true\n");
+        assert!(bound(&lan)?
+            .finish(&[])
+            .map_err(|_issue| PathIssue::Graph)?
+            .loopback_bindings()
+            .is_none());
+        Ok(())
+    }
+
+    #[test]
     fn desktop_probe_inputs_only_follow_audited_global_listeners() -> Result<(), PathIssue> {
         use crate::control::{Fact, Mode, ProxyEndpoint, RuntimeFacts};
         for (input, endpoint) in [

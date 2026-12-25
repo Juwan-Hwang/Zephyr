@@ -198,6 +198,29 @@ pub struct ManagedImage {
     rules: Assets,
 }
 
+/// The authenticated image determines the recovery protocol. Never use the
+/// new profile's format to guess how to restore the displaced process.
+pub enum ExtensionImage {
+    Native(crate::NativeImage),
+    Managed(ManagedImage),
+}
+
+impl ExtensionImage {
+    pub fn open(store: &Store, key: &[u8; 32], id: [u8; 16]) -> io::Result<Self> {
+        crate::check_native_privileges()?;
+        Self::decode(&store.read_snapshot(key, id)?)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.starts_with(MAGIC) {
+            ManagedImage::decode(bytes).map(Self::Managed)
+        } else {
+            // The native decoder requires its own complete version header.
+            crate::NativeImage::decode(bytes).map(Self::Native)
+        }
+    }
+}
+
 impl ManagedImage {
     pub fn open(store: &Store, key: &[u8; 32], id: [u8; 16]) -> io::Result<Self> {
         Self::decode(&store.read_snapshot(key, id)?)
@@ -370,9 +393,15 @@ mod tests {
         assert!(read_assets(&mut encoded.as_slice(), 5, 0).is_err());
         data.extend_from_slice(&encoded);
         data.extend_from_slice(&encoded);
-        assert!(ManagedImage::decode(&data).is_ok());
+        assert!(matches!(
+            ExtensionImage::decode(&data)?,
+            ExtensionImage::Managed(_)
+        ));
+        let mut unknown = data.clone();
+        *unknown.first_mut().ok_or_else(invalid)? = 0;
+        assert!(ExtensionImage::decode(&unknown).is_err());
         for end in 0..data.len() {
-            assert!(ManagedImage::decode(data.get(..end).ok_or_else(invalid)?).is_err());
+            assert!(ExtensionImage::decode(data.get(..end).ok_or_else(invalid)?).is_err());
         }
         data.push(0);
         assert!(ManagedImage::decode(&data).is_err());

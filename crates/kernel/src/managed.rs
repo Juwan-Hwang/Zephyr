@@ -1,7 +1,7 @@
 //! Desktop entry point for offline preparation. No bytes leave the adapter
 //! until dependencies, policy and the build-specific checks are complete.
 use crate::{singbox::render::translate, BuildFeatures, KernelKind};
-use std::sync::Arc;
+use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
 
 pub use crate::singbox::{
     paths::{PathIssue, Selection, SelectionOrigin},
@@ -14,6 +14,40 @@ pub use crate::singbox::{
     AuditIssue, AuditedConfig, FetchPolicy, ModePolicy, NativeTrust, ProviderFormat, ProviderKey,
     ProviderManifest, ProviderNode, ProviderPlan, ProviderRef, ProviderSource, RuleBehavior,
 };
+
+impl AuditedConfig {
+    /// Startup sockets for an ordinary local launch. A LAN listener,
+    /// transparent proxy or device needs separate platform authorization.
+    /// The controller is also a required socket, even with no proxy ports.
+    #[must_use]
+    pub fn loopback_bindings(&self) -> Option<BTreeSet<(SocketAddr, crate::NativeTransport)>> {
+        use crate::{
+            control::Fact,
+            singbox::listeners::Protocol,
+            NativeTransport::{Tcp, Udp},
+        };
+        if self.expected_facts().tun_enabled != Fact::Expected(false) {
+            return None;
+        }
+        let controller = SocketAddr::from(([127, 0, 0, 1], self.host()?.controller_port));
+        let mut required = BTreeSet::from([(controller, Tcp)]);
+        for listener in self.listeners() {
+            if !listener.address.ip().is_loopback() {
+                return None;
+            }
+            required.insert((listener.address, Tcp));
+            match listener.protocol {
+                Protocol::Dns => {
+                    required.insert((listener.address, Udp));
+                }
+                // SOCKS allocates each UDP association on demand.
+                Protocol::Mixed | Protocol::Http | Protocol::Socks => (),
+                Protocol::Redirect | Protocol::TProxy => return None,
+            }
+        }
+        Some(required)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrepareIssue {

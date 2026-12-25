@@ -5,7 +5,7 @@ pub(crate) mod codec;
 #[cfg(feature = "singbox")]
 mod managed;
 #[cfg(feature = "singbox")]
-pub use managed::{ManagedImage, ManagedSource};
+pub use managed::{ExtensionImage, ManagedImage, ManagedSource};
 mod primary;
 pub(crate) use primary::primary_input;
 mod retry;
