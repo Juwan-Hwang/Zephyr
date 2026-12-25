@@ -4,7 +4,7 @@ use super::{rules::BoundRules, slots::validate_edges};
 use crate::ImpactCode;
 use serde_json::Value as Json;
 use serde_yaml::Value as Yaml;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Location {
@@ -130,7 +130,7 @@ fn proxy(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Option<Location>,
     Ok(Some(location))
 }
 
-fn group(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Location, PathIssue> {
+fn group(source: &Yaml, node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Location, PathIssue> {
     let issue = |code| PathIssue::Group(i, code);
     let name = node
         .get("name")
@@ -150,8 +150,6 @@ fn group(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Location, PathIss
             "filter",
             "exclude-filter",
             "exclude-type",
-            "include-all",
-            "include-all-proxies",
             "include-all-providers",
             "dialer-proxy",
         ]
@@ -160,7 +158,36 @@ fn group(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Location, PathIss
     {
         return Err(issue(ImpactCode::PathUnknown));
     }
-    let expected = list(node, "proxies")?;
+    let flag = |key: &str| {
+        node.get(key).map_or(Ok(false), |v| {
+            v.as_bool().ok_or_else(|| issue(ImpactCode::PathUnknown))
+        })
+    };
+    let all = flag("include-all")?;
+    let proxies = flag("include-all-proxies")?;
+    if all
+        && source
+            .get("proxy-providers")
+            .is_some_and(|v| !v.as_mapping().is_some_and(serde_yaml::Mapping::is_empty))
+    {
+        return Err(issue(ImpactCode::PathUnknown));
+    }
+    let mut expected = list(node, "proxies")?
+        .iter()
+        .map(|v| v.as_str().ok_or(PathIssue::Graph))
+        .collect::<Result<Vec<_>, _>>()?;
+    if all || proxies {
+        let mut seen: BTreeSet<_> = expected.iter().copied().collect();
+        for entry in list(source, "proxies")? {
+            let tag = entry
+                .get("name")
+                .and_then(Yaml::as_str)
+                .ok_or(PathIssue::Graph)?;
+            if seen.insert(tag) {
+                expected.push(tag);
+            }
+        }
+    }
     let members = actual
         .get("outbounds")
         .and_then(Json::as_array)
@@ -170,16 +197,17 @@ fn group(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Location, PathIss
     }
     if !expected
         .iter()
-        .map(Yaml::as_str)
+        .copied()
+        .map(Some)
         .eq(members.iter().map(Json::as_str))
     {
         let reason = if members.first().and_then(Json::as_str) == Some("DIRECT")
-            && expected.first().and_then(Yaml::as_str) != Some("DIRECT")
+            && expected.first().copied() != Some("DIRECT")
         {
             ImpactCode::ImplicitDirect
         } else if expected
             .iter()
-            .any(|entry| matches!(entry.as_str(), Some("REJECT" | "REJECT-DROP")))
+            .any(|entry| matches!(*entry, "REJECT" | "REJECT-DROP"))
         {
             ImpactCode::RejectionWeakened
         } else {
@@ -187,10 +215,10 @@ fn group(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Location, PathIss
         };
         return Err(issue(reason));
     }
-    let first = expected.first().and_then(Yaml::as_str);
-    if actual.get("default").is_some_and(|v| v.as_str() != first)
-        || node.get("default").is_some_and(|v| v.as_str() != first)
-    {
+    let first = expected.first().copied();
+    let selected = node.get("default-selected").map_or(first, Yaml::as_str);
+    let effective = actual.get("default").map_or(first, Json::as_str);
+    if effective != selected || node.get("default").is_some_and(|v| v.as_str() != selected) {
         return Err(issue(ImpactCode::SelectionLost));
     }
     Ok(location)
@@ -210,7 +238,7 @@ impl BoundRules {
         let groups = list(source, "proxy-groups")?
             .iter()
             .enumerate()
-            .map(|(i, node)| group(node, i, &targets))
+            .map(|(i, node)| group(source, node, i, &targets))
             .collect::<Result<_, _>>()?;
         for (i, (name, selected)) in selections.iter().enumerate() {
             let valid = targets
@@ -272,6 +300,40 @@ mod tests {
             rules.audit_paths(&[("G", "B")]).err(),
             Some(PathIssue::Selection(0))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_member_and_implicit_local_members_survive_in_source_order() -> Result<(), PathIssue> {
+        for field in ["include-all", "include-all-proxies"] {
+            let source = SOURCE.replace(
+                "proxies: [A, DIRECT]",
+                &format!("{field}: true, proxies: [DIRECT, A], default-selected: B"),
+            );
+            let mut candidate = bound(&source)?;
+            candidate.audit_paths(&[("G", "B")])?;
+            assert_eq!(
+                candidate.managed.0.output.pointer("/outbounds/0/default"),
+                Some(&json!("B"))
+            );
+            *candidate
+                .managed
+                .0
+                .output
+                .pointer_mut("/outbounds/0/default")
+                .ok_or(PathIssue::Graph)? = json!("DIRECT");
+            assert_eq!(
+                candidate.audit_paths(&[]).err(),
+                Some(PathIssue::Group(0, ImpactCode::SelectionLost))
+            );
+            let missing = source.replace("default-selected: B", "default-selected: missing");
+            assert!(bound(&missing).is_err());
+            let lost = source.replace(
+                "type: socks5, server: b.invalid",
+                "type: unknown, server: b.invalid",
+            );
+            assert!(bound(&lost).is_err());
+        }
         Ok(())
     }
 

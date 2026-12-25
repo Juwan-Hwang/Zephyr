@@ -18,6 +18,7 @@ pub struct Host<'a> {
 pub enum HostIssue {
     Controller,
     Mode,
+    Selection(usize),
     Cache,
     Logging,
     Process,
@@ -47,6 +48,7 @@ impl Managed {
 impl Translation {
     pub fn apply_host(mut self, host: &Host<'_>) -> Result<Managed, HostIssue> {
         verify_controller(&mut self, host)?;
+        apply_selections(&mut self)?;
         let log = match setting(&self.source, "log-level", "info").ok_or(HostIssue::Logging)? {
             "silent" => json!({"disabled":true}),
             "warning" | "warn" => json!({"timestamp":true,"level":"warn"}),
@@ -88,6 +90,71 @@ impl Translation {
         }
         Ok(Managed(self, host.profile_id.to_owned()))
     }
+}
+
+// A DNS overlay can pin a live selection using mihomo's default-selected.
+// submorph emits the first member as default. Only replay a pin onto a
+// selector that actually contains that member. The independent graph audit
+// still verifies the entire source membership, order and resulting default.
+fn apply_selections(translation: &mut Translation) -> Result<(), HostIssue> {
+    let mut pins = std::collections::BTreeMap::new();
+    if let Some(groups) = translation.source.get("proxy-groups") {
+        for (i, group) in groups
+            .as_sequence()
+            .ok_or(HostIssue::InvalidOutput)?
+            .iter()
+            .enumerate()
+        {
+            let Some(value) = group.get("default-selected") else {
+                continue;
+            };
+            let selected = value
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or(HostIssue::Selection(i))?;
+            let name = group
+                .get("name")
+                .and_then(Yaml::as_str)
+                .ok_or(HostIssue::Selection(i))?;
+            if group.get("type").and_then(Yaml::as_str) != Some("select")
+                || pins.insert(name, (i, selected)).is_some()
+            {
+                return Err(HostIssue::Selection(i));
+            }
+        }
+    }
+    if pins.is_empty() {
+        return Ok(());
+    }
+    for node in translation
+        .output
+        .get_mut("outbounds")
+        .and_then(Json::as_array_mut)
+        .ok_or(HostIssue::InvalidOutput)?
+    {
+        let Some((i, selected)) = node
+            .get("tag")
+            .and_then(Json::as_str)
+            .and_then(|tag| pins.remove(tag))
+        else {
+            continue;
+        };
+        if node.get("type").and_then(Json::as_str) != Some("selector")
+            || !node
+                .get("outbounds")
+                .and_then(Json::as_array)
+                .is_some_and(|members| members.iter().any(|v| v.as_str() == Some(selected)))
+        {
+            return Err(HostIssue::Selection(i));
+        }
+        node.as_object_mut()
+            .ok_or(HostIssue::Selection(i))?
+            .insert("default".to_owned(), json!(selected));
+    }
+    if let Some((i, _)) = pins.values().next() {
+        return Err(HostIssue::Selection(*i));
+    }
+    Ok(())
 }
 
 fn setting<'a>(source: &'a Yaml, key: &str, default: &'a str) -> Option<&'a str> {
