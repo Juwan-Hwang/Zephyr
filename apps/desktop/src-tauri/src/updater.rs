@@ -2394,6 +2394,7 @@ mod tests {
         .await;
         // The stop path requires this guard and cannot run on failure.
         assert!(admitted.is_err());
+        drop(admitted);
         assert!(!candidate.exists());
         assert!(lock.try_lock().is_ok());
     }
