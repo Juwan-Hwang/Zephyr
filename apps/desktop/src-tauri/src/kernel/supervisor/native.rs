@@ -149,3 +149,84 @@ impl NativeWindow {
         Ok(())
     }
 }
+
+/// Bind without sending data. This check grants no right to use a controller.
+/// Only a live, verified old owner can excuse a conflict. Recheck after start
+/// via the candidate receipt since releasing a temporary bind opens a race.
+pub fn check_listeners(
+    requested: &std::collections::BTreeSet<(std::net::SocketAddr, zephyr_kernel::NativeTransport)>,
+    retiring: Option<super::OwnedPid>,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use std::net::UdpSocket;
+    use tokio::net::TcpSocket;
+    use zephyr_kernel::NativeTransport;
+    let mut conflicts = std::collections::BTreeSet::new();
+    for &(address, transport) in requested {
+        if !address.ip().is_loopback() || address.port() == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let result = match transport {
+            NativeTransport::Tcp => {
+                // A temporary listener could accept a user connection and drop it.
+                let socket = if address.is_ipv4() {
+                    TcpSocket::new_v4()?
+                } else {
+                    TcpSocket::new_v6()?
+                };
+                #[cfg(unix)]
+                socket.set_reuseaddr(true)?;
+                socket.bind(address)
+            }
+            NativeTransport::Udp => UdpSocket::bind(address).map(drop),
+        };
+        if let Err(error) = result {
+            if error.kind() != ErrorKind::AddrInUse {
+                return Err(error);
+            }
+            conflicts.insert((address, transport));
+        }
+    }
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if retiring.is_some_and(|pid| super::linux::owns_listeners(pid, &conflicts)) {
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = retiring;
+    Err(ErrorKind::AddrInUse.into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, UdpSocket};
+    use zephyr_kernel::NativeTransport;
+
+    #[test]
+    fn native_bind_conflicts_require_the_live_owner_for_each_transport() -> std::io::Result<()> {
+        let owner = super::super::linux::identity(std::process::id())
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        for ip in ["127.0.0.1", "::1"] {
+            let tcp = TcpListener::bind((ip, 0))?;
+            let address = tcp.local_addr()?;
+            let udp = UdpSocket::bind(address)?;
+            let binds = std::collections::BTreeSet::from([
+                (address, NativeTransport::Tcp),
+                (address, NativeTransport::Udp),
+            ]);
+            assert!(check_listeners(&binds, None).is_err());
+            let mut stale = owner;
+            stale.started_at += 1;
+            assert!(check_listeners(&binds, Some(stale)).is_err());
+            check_listeners(&binds, Some(owner))?;
+            drop(tcp);
+            assert!(check_listeners(&binds, None).is_err());
+            drop(udp);
+            check_listeners(&binds, None)?;
+        }
+        Ok(())
+    }
+}

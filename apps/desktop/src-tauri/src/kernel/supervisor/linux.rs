@@ -176,6 +176,86 @@ pub(super) fn pidfd(pid: u32) -> Option<OwnedFd> {
     Some(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
+/// A bind conflict may be handed off only if the exact listening sockets
+/// belong to the child we are about to retire. Never connect to the port or
+/// infer ownership from the address in the previous configuration.
+pub(super) fn owns_listeners(
+    process: OwnedPid,
+    conflicts: &std::collections::BTreeSet<(std::net::SocketAddr, zephyr_kernel::NativeTransport)>,
+) -> bool {
+    use std::collections::BTreeSet;
+    use std::fmt::Write as _;
+    use zephyr_kernel::NativeTransport;
+    if identity(process.pid) != Some(process) {
+        return false;
+    }
+    let Ok(descriptors) = std::fs::read_dir(format!("/proc/{}/fd", process.pid)) else {
+        return false;
+    };
+    let sockets: BTreeSet<_> = descriptors
+        .flatten()
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .collect();
+    for (transport, v6, name) in [
+        (NativeTransport::Tcp, false, "tcp"),
+        (NativeTransport::Tcp, true, "tcp6"),
+        (NativeTransport::Udp, false, "udp"),
+        (NativeTransport::Udp, true, "udp6"),
+    ] {
+        let mut expected = BTreeSet::new();
+        for (address, protocol) in conflicts {
+            if address.is_ipv6() != v6 || *protocol != transport {
+                continue;
+            }
+            let mut key = String::new();
+            match address.ip() {
+                std::net::IpAddr::V4(ip) => {
+                    let _ = write!(key, "{:08X}", u32::from_ne_bytes(ip.octets()));
+                }
+                std::net::IpAddr::V6(ip) => {
+                    for word in ip.octets().as_chunks::<4>().0 {
+                        let _ = write!(key, "{:08X}", u32::from_ne_bytes(*word));
+                    }
+                }
+            }
+            let _ = write!(key, ":{:04X}", address.port());
+            expected.insert(key);
+        }
+        if expected.is_empty() {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(format!("/proc/self/net/{name}")) else {
+            return false;
+        };
+        let mut found = BTreeSet::new();
+        for entry in BufReader::new(file).lines().skip(1) {
+            let Ok(line) = entry else { return false };
+            let mut fields = line.split_ascii_whitespace().skip(1);
+            let Some(local) = fields.next() else {
+                return false;
+            };
+            if !expected.contains(local) {
+                continue;
+            }
+            let state = fields.nth(1);
+            if transport == NativeTransport::Tcp && state != Some("0A") {
+                continue;
+            }
+            let Some(inode) = fields.nth(5) else {
+                return false;
+            };
+            if !sockets.contains(Path::new(&format!("socket:[{inode}]"))) {
+                return false;
+            }
+            found.insert(local.to_owned());
+        }
+        if expected != found {
+            return false;
+        }
+    }
+    identity(process.pid) == Some(process)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
