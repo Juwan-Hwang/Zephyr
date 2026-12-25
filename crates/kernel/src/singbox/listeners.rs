@@ -2,7 +2,7 @@
 //! any of the rules that follow DNS interception. Never expose credentials in
 //! the returned facts or errors.
 use super::{fallback::mode_section, rules::BoundRules};
-use crate::ImpactCode;
+use crate::{control::ProxyEndpoint, ImpactCode};
 use serde_json::{json, Value as Json};
 use serde_yaml::Value as Yaml;
 use std::{
@@ -142,10 +142,20 @@ fn overlaps(left: SocketAddr, right: SocketAddr) -> bool {
         || (b.is_unspecified() && (b.is_ipv6() || a.is_ipv4()))
 }
 
+pub(super) struct AuditedListeners {
+    pub sockets: Vec<Listener>,
+    pub endpoint: Option<ProxyEndpoint>,
+    pub tun: bool,
+}
+
 impl BoundRules {
     /// Include the exact prefix before the mode rules. Extra
     /// inbounds, discarded access controls and unclaimed overrides all block.
     pub fn audit_listeners(&self) -> Result<Vec<Listener>, ImpactCode> {
+        Ok(self.checked_listeners()?.sockets)
+    }
+
+    pub(super) fn checked_listeners(&self) -> Result<AuditedListeners, ImpactCode> {
         let source = &self.managed.0.source;
         let public = self.managed.0.public_tags();
         let output = &self.managed.0.output;
@@ -191,7 +201,7 @@ impl BoundRules {
             }
             addresses.insert(fact.address);
             result.push(fact);
-            Ok(())
+            Ok(fact.address)
         };
         let allow_lan = source
             .get("allow-lan")
@@ -223,6 +233,10 @@ impl BoundRules {
             "127.0.0.1"
         };
         let auth = users(source, None)?;
+        // Only the global proxy settings can supply the desktop endpoint.
+        // A custom listener can reuse a conventional tag and force another
+        // route. The desktop connects to IPv4 localhost without credentials.
+        let mut endpoint = None;
         for (key, protocol, tag) in [
             ("mixed-port", Protocol::Mixed, "mixed-in"),
             ("port", Protocol::Http, "http-in"),
@@ -231,7 +245,21 @@ impl BoundRules {
             ("tproxy-port", Protocol::TProxy, "tproxy-in"),
         ] {
             if let Some(value) = source.get(key).filter(|v| v.as_u64() != Some(0)) {
-                check(protocol, tag, listen, port(value)?, &auth)?;
+                let address = check(protocol, tag, listen, port(value)?, &auth)?;
+                let ip = address.ip().to_canonical();
+                if endpoint.is_none()
+                    && auth.is_empty()
+                    && (ip.is_unspecified() || ip == std::net::Ipv4Addr::LOCALHOST)
+                {
+                    // A wildcard (especially ::) still needs a real handshake.
+                    endpoint = match protocol {
+                        Protocol::Mixed | Protocol::Http => {
+                            Some(ProxyEndpoint::http(address.port()))
+                        }
+                        Protocol::Socks => Some(ProxyEndpoint::socks5h(address.port())),
+                        Protocol::Redirect | Protocol::TProxy | Protocol::Dns => None,
+                    };
+                }
             }
         }
         if let Some(items) = source.get("listeners") {
@@ -285,6 +313,10 @@ impl BoundRules {
             return Err(LOST);
         }
         verify_bindings(bindings, &overrides)?;
-        Ok(result)
+        Ok(AuditedListeners {
+            sockets: result,
+            endpoint,
+            tun,
+        })
     }
 }

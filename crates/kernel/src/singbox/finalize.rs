@@ -10,6 +10,7 @@ use super::{
     selection::{Graph, VerifiedSelection},
 };
 use crate::{
+    control::{Fact, Mode, RuntimeFacts},
     render::{DiagKind, Severity},
     BuildFeatures, Impact, ImpactCode, RenderReport, SourceRef,
 };
@@ -36,6 +37,7 @@ pub struct AuditedConfig {
 struct Audit {
     build: BuildFeatures,
     modes: super::fallback::ModePolicy,
+    expected: RuntimeFacts,
     remember: bool,
     profile_id: String,
     files: BTreeMap<String, Arc<[u8]>>,
@@ -49,6 +51,13 @@ struct Audit {
 }
 
 impl AuditedConfig {
+    /// Probe inputs only. Neither a successful check nor a controller
+    /// secret rotation confirms any of these values at runtime.
+    #[must_use]
+    pub fn expected_facts(&self) -> RuntimeFacts {
+        self.audit.expected
+    }
+
     /// Compare an authenticated, same-run source readback to the audited
     /// defaults without creating any authority to restore selections.
     #[must_use]
@@ -191,7 +200,7 @@ impl BoundRules {
         let graph = Graph::new(&self.managed).map_err(AuditIssue::Path)?;
         graph.verify(&pairs, selections).map_err(AuditIssue::Path)?;
         let routes = self.audit_routes().map_err(AuditIssue::Route)?;
-        let listeners = self.audit_listeners().map_err(AuditIssue::Listener)?;
+        let listeners = self.checked_listeners().map_err(AuditIssue::Listener)?;
         self.audit_dns().map_err(AuditIssue::Dns)?;
         let translation = self.managed.0;
         let mut report = translation.report;
@@ -246,14 +255,21 @@ impl BoundRules {
             .get("secret")
             .and_then(serde_yaml::Value::as_str)
             .ok_or(AuditIssue::Translation)?;
+        let modes =
+            super::fallback::ModePolicy::read(&translation.output).map_err(AuditIssue::Dns)?;
+        let expected = RuntimeFacts {
+            mode: Fact::Expected(Mode::parse(modes.initial()).ok_or(AuditIssue::Translation)?),
+            endpoint: Fact::Expected(listeners.endpoint),
+            tun_enabled: Fact::Expected(listeners.tun),
+        };
         Ok(AuditedConfig {
             delivery: delivery::Delivery::encode(&translation.output, secret)?,
             audit: Arc::new(Audit {
                 build: translation.build,
                 remember: super::post::remember(&translation.source)
                     .map_err(|_issue| AuditIssue::Translation)?,
-                modes: super::fallback::ModePolicy::read(&translation.output)
-                    .map_err(AuditIssue::Dns)?,
+                modes,
+                expected,
                 profile_id: self.managed.1,
                 files: self.files,
                 providers: translation.providers,
@@ -262,7 +278,7 @@ impl BoundRules {
                 paths,
                 graph,
                 routes,
-                listeners,
+                listeners: listeners.sockets,
             }),
         })
     }

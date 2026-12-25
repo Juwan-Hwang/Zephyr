@@ -634,6 +634,33 @@ mod tests {
     }
 
     #[test]
+    fn desktop_probe_inputs_only_follow_audited_global_listeners() -> Result<(), PathIssue> {
+        use crate::control::{Fact, Mode, ProxyEndpoint, RuntimeFacts};
+        for (input, endpoint) in [
+            ("mixed-port: 17890\nport: 8000\nsocks-port: 7891", Some(ProxyEndpoint::http(17890))),
+            ("port: 8000\nsocks-port: 7891", Some(ProxyEndpoint::http(8000))),
+            ("socks-port: 7891", Some(ProxyEndpoint::socks5h(7891))),
+            ("mixed-port: 17890\nallow-lan: true", Some(ProxyEndpoint::http(17890))),
+            ("mixed-port: 17890\nallow-lan: true\nbind-address: '::1'", None),
+            ("mixed-port: 17890\nauthentication: ['private:password']", None),
+            ("listeners: [{type: mixed, listen: '127.0.0.1', name: mixed-in, port: 7891, proxy: DIRECT}]", None),
+        ] {
+            let text = SOURCE.replace("mixed-port: 17890", input);
+            let audited = bound(&text)?.finish(&[]).map_err(|_issue| PathIssue::Graph)?;
+            let facts = RuntimeFacts {
+                mode: Fact::Expected(Mode::Rule),
+                endpoint: Fact::Expected(endpoint),
+                tun_enabled: Fact::Expected(false),
+            };
+            assert_eq!(audited.expected_facts(), facts);
+            assert_eq!(facts.endpoint.confirmed(), None);
+            let rotated = audited.rotate_controller("1234567890abcdef1234567890abcdef").map_err(|_issue| PathIssue::Graph)?;
+            assert_eq!(rotated.expected_facts(), facts);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn final_bytes_require_all_audits_and_only_count_each_loss_once() -> Result<(), PathIssue> {
         let source = SOURCE.replace("proxy-groups:", "  - {name: secret-node, type: unsupported, server: hidden.invalid, port: 77}\nproxy-groups:");
         let accepted = bound(&source)?
