@@ -7,15 +7,15 @@ repo = "MetaCubeX/mihomo"
 bundled = true
 
 [mihomo.assets]
-windows-x86_64 = { name = "mihomo-windows-amd64-compatible-{ver}.zip", sha256 = "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a", size = 22436776, member = "mihomo-windows-amd64-compatible.exe" }
-windows-x86_64-v3 = { name = "mihomo-windows-amd64-v3-{ver}.zip", sha256 = "a19205467081988a79f82b07f0f12f39ee646f9f56b9e3c985d5f5ba674ff961", size = 22403189, member = "mihomo-windows-amd64-v3.exe" }
-windows-aarch64 = { name = "mihomo-windows-arm64-{ver}.zip", sha256 = "1c97ca17a867bad9a5052cb3a3e2773c7ae6da814acb662c6047549ed7c243d2", size = 20084978, member = "mihomo-windows-arm64.exe" }
-macos-x86_64 = { name = "mihomo-darwin-amd64-compatible-{ver}.gz", sha256 = "59d6ff6d2e9d38ea5716e430edb400c3492eafb4e9e3eda6b3d933dd5f6f6147", size = 22234904 }
-macos-x86_64-v3 = { name = "mihomo-darwin-amd64-v3-{ver}.gz", sha256 = "c46c4ed715873fc3a31c06179a60fd98c1e2ecf42e724f71b06914df04e1ef8d", size = 22200325 }
-macos-aarch64 = { name = "mihomo-darwin-arm64-{ver}.gz", sha256 = "82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7", size = 20665854 }
-linux-x86_64 = { name = "mihomo-linux-amd64-compatible-{ver}.gz", sha256 = "798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f", size = 22782316 }
-linux-x86_64-v3 = { name = "mihomo-linux-amd64-v3-{ver}.gz", sha256 = "5739d1a88def969f1d693361298005750a05285b83c480d24aead4180a5b57dd", size = 22748604 }
-linux-aarch64 = { name = "mihomo-linux-arm64-{ver}.gz", sha256 = "c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94", size = 20698645 }
+windows-x86_64 = { name = "mihomo-windows-amd64-compatible-{ver}.zip", sha256 = "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a", size = 22436776, member = "mihomo-windows-amd64-compatible.exe", files = { "zephyr-mihomo.exe" = "c9fd94ddd922bbf0151d046f3b3db4f4be02da9f8bfc32cf288acde0cd507f27" } }
+windows-x86_64-v3 = { name = "mihomo-windows-amd64-v3-{ver}.zip", sha256 = "a19205467081988a79f82b07f0f12f39ee646f9f56b9e3c985d5f5ba674ff961", size = 22403189, member = "mihomo-windows-amd64-v3.exe", files = { "zephyr-mihomo.exe" = "0d406bcc913958c8d8e43ac418c58d7519b938d1503b6f965770a2bb9ea002b2" } }
+windows-aarch64 = { name = "mihomo-windows-arm64-{ver}.zip", sha256 = "1c97ca17a867bad9a5052cb3a3e2773c7ae6da814acb662c6047549ed7c243d2", size = 20084978, member = "mihomo-windows-arm64.exe", files = { "zephyr-mihomo.exe" = "3e673a3fe151bc27648a04a48067512fc51cf2995703869d4d0ce4045b9a4d16" } }
+macos-x86_64 = { name = "mihomo-darwin-amd64-compatible-{ver}.gz", sha256 = "59d6ff6d2e9d38ea5716e430edb400c3492eafb4e9e3eda6b3d933dd5f6f6147", size = 22234904, files = { "zephyr-mihomo" = "fd30b232d11f0e3c7e5ac049bbf26bf84d9aeecca5de528eb739a84e2ddb18ed" } }
+macos-x86_64-v3 = { name = "mihomo-darwin-amd64-v3-{ver}.gz", sha256 = "c46c4ed715873fc3a31c06179a60fd98c1e2ecf42e724f71b06914df04e1ef8d", size = 22200325, files = { "zephyr-mihomo" = "6670614c953363a7588b00334ca6506b27accea6fba4ebc36c57fe9472143af2" } }
+macos-aarch64 = { name = "mihomo-darwin-arm64-{ver}.gz", sha256 = "82964a173f0c8741e22cf361dd9b78da1e8840c02ec0a1af6b5aa849a684aed7", size = 20665854, files = { "zephyr-mihomo" = "059cdc6ea7b10b4fdbf61be6541160a833a095f53ba1618aec3363a8c37c0f05" } }
+linux-x86_64 = { name = "mihomo-linux-amd64-compatible-{ver}.gz", sha256 = "798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f", size = 22782316, files = { "zephyr-mihomo" = "ca4825ba317d5c3bdc0822e64216c0f103fa58e4d80e1b2ee38f4e6f073526d4" } }
+linux-x86_64-v3 = { name = "mihomo-linux-amd64-v3-{ver}.gz", sha256 = "5739d1a88def969f1d693361298005750a05285b83c480d24aead4180a5b57dd", size = 22748604, files = { "zephyr-mihomo" = "0d43570dd20379b86fd970d9d432c8fc142f4f887420d268702a138c25b43e1f" } }
+linux-aarch64 = { name = "mihomo-linux-arm64-{ver}.gz", sha256 = "c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94", size = 20698645, files = { "zephyr-mihomo" = "482a2c247334e892356598d956d492067d100cc7cc874145b0e0c96e4529db13" } }
 
 [mihomo.geodata]
 source = "MetaCubeX/meta-rules-dat"

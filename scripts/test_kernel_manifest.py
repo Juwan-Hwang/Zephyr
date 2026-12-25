@@ -33,12 +33,26 @@ class ManifestTests(unittest.TestCase):
         entry = tomllib.loads(content)['mihomo']
         tag = entry['version']
         release = release_for(entry, tag)
-        self.assertEqual(pins.updated_manifest(tag, release), content)
+        digests = {a["sha256"]: next(iter(a["files"].values())) for a in entry["assets"].values()}
+        with patch.object(pins, "binary_digest", side_effect=lambda a, _: digests[a["digest"][7:]]):
+            self.assertEqual(pins.updated_manifest(tag, release), content)
         release['assets'][0]['digest'] = None
         with self.assertRaises(ValueError):
             pins.updated_manifest(tag, release)
 
-    def test_mihomo_refresh_preserves_extension_pins(self):
+    def test_executable_pin_requires_verified_archive(self):
+        payload = b"executable"
+        data = gzip.compress(payload)
+        asset = dict(name="program.gz", size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest(),
+                     browser_download_url="unused")
+        with patch.object(pins, "download", side_effect=lambda _, dest: dest.write_bytes(data)):
+            self.assertEqual(pins.binary_digest(asset, None), hashlib.sha256(payload).hexdigest())
+            asset["digest"] = "sha256:" + "0" * 64
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                pins.binary_digest(asset, None)
+
+    @patch.object(pins, "binary_digest", return_value="1" * 64)
+    def test_mihomo_refresh_preserves_extension_pins(self, _digest):
         content = pins.MANIFEST.read_text(encoding='utf-8')
         original = tomllib.loads(content)
         tag = 'v99.10.1'

@@ -45,7 +45,7 @@ pub struct InstallPlan {
     pub extra: Vec<String>,
     /// Native libraries and other files required by this exact build.
     pub companions: Vec<String>,
-    /// Pinned installed files for on-demand extensions, keyed by local basename.
+    /// Pinned installed files, keyed by local basename.
     pub files: std::collections::BTreeMap<String, Sha256Hex>,
     pub install_name: &'static str,
 }

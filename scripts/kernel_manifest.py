@@ -23,6 +23,17 @@ MIHOMO_START = "# BEGIN GENERATED MIHOMO PINS\n"
 MIHOMO_END = "# END GENERATED MIHOMO PINS\n"
 
 
+def binary_digest(asset, member):
+    # Compute the offline execution pin only after checking the entire archive.
+    with tempfile.TemporaryDirectory() as folder:
+        archive = Path(folder) / asset["name"]
+        output = Path(folder) / "program"
+        download(asset["browser_download_url"], archive)
+        unpack(archive, dict(sha256=asset["digest"][7:], size=asset["size"], member=member), output)
+        with output.open("rb") as binary:
+            return hashlib.file_digest(binary, "sha256").hexdigest()
+
+
 def updated_manifest(tag, release):
     if (not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or release["tag_name"] != tag
             or release["draft"] or release["prerelease"]):
@@ -42,9 +53,12 @@ def updated_manifest(tag, release):
             if (type(size) is not int or size <= 0 or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
                     or asset["browser_download_url"] != release_url(REPO, tag, name)):
                 raise ValueError(f"invalid release metadata for {name}")
-            member = f', member = "{stem}.exe"' if ext == "zip" else ""
+            filename = f"{stem}.exe" if ext == "zip" else None
+            member = f', member = "{filename}"' if filename else ""
+            program = "zephyr-mihomo.exe" if filename else "zephyr-mihomo"
+            pin = binary_digest(asset, filename)
             lines.append(f'{system}-{arch} = {{ name = "{template}", sha256 = "{digest[7:]}", '
-                         f'size = {size}{member} }}')
+                         f'size = {size}{member}, files = {{ "{program}" = "{pin}" }} }}')
     lines.extend(["", "[mihomo.geodata]", 'source = "MetaCubeX/meta-rules-dat"',
                   'files = ["geoip.dat", "geosite.dat", "Country.mmdb"]'])
     existing = MANIFEST.read_text(encoding="utf-8")
@@ -155,6 +169,7 @@ def bundle(platform, arch):
         download(release_url(kernel["repo"], tag, name), archive)
         program = "zephyr-mihomo.exe" if system == "windows" else "zephyr-mihomo"
         unpack(archive, asset, stage / program)
+        verify(stage / program, asset["files"][program])
         geo = kernel["geodata"]
         for filename in geo["files"]:
             if filename not in ("geoip.dat", "geosite.dat", "Country.mmdb"):

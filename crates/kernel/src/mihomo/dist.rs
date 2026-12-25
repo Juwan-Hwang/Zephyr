@@ -125,6 +125,26 @@ const fn supports_v3() -> bool {
 }
 
 impl Mihomo {
+    /// The full desktop bundle uses the baseline build even on v3 CPUs.
+    /// A pinned upgrade may have replaced it with the optimized build.
+    pub fn installed_plan(digest: &str) -> Result<InstallPlan, DistError> {
+        let (os, arch) = current_platform_tags().map_err(|_error| DistError::MissingAsset)?;
+        for v3 in [false, true] {
+            if v3 && !supports_v3() {
+                break;
+            }
+            let candidate = plan(Channel::Pinned, os, arch, v3)?;
+            if candidate
+                .files
+                .get(candidate.install_name)
+                .is_some_and(|pin| pin.as_str() == digest)
+            {
+                return Ok(candidate);
+            }
+        }
+        Err(DistError::MissingAsset)
+    }
+
     pub fn plan_install(channel: Channel<'_>) -> Result<InstallPlan, DistError> {
         let (os, arch) = current_platform_tags().map_err(|_error| DistError::MissingAsset)?;
         plan(channel, os, arch, supports_v3())
@@ -132,7 +152,7 @@ impl Mihomo {
 }
 
 fn plan(channel: Channel<'_>, os: &str, arch: &str, v3: bool) -> Result<InstallPlan, DistError> {
-    let (tag, name, sha, size, member) = match channel {
+    let (tag, name, sha, size, member, files) = match channel {
         Channel::Pinned => {
             let entry = Manifest::embedded()?
                 .kernels
@@ -164,6 +184,7 @@ fn plan(channel: Channel<'_>, os: &str, arch: &str, v3: bool) -> Result<InstallP
                 Some(asset.sha256.clone()),
                 asset.size,
                 asset.member.clone(),
+                asset.files.clone(),
             )
         }
         Channel::Latest(release) => {
@@ -174,7 +195,14 @@ fn plan(channel: Channel<'_>, os: &str, arch: &str, v3: bool) -> Result<InstallP
                 .name
                 .strip_suffix(&format!("-{tag}.zip"))
                 .map(|stem| format!("{stem}.exe"));
-            (tag, asset.name.clone(), sha, asset.size, member)
+            (
+                tag,
+                asset.name.clone(),
+                sha,
+                asset.size,
+                member,
+                std::collections::BTreeMap::new(),
+            )
         }
     };
     if !validate_version_format(tag) {
@@ -194,6 +222,11 @@ fn plan(channel: Channel<'_>, os: &str, arch: &str, v3: bool) -> Result<InstallP
         "darwin" => (Platform::MacOs, ArchiveKind::Gz),
         _ => (Platform::Linux, ArchiveKind::Gz),
     };
+    let install_name = DESCRIPTOR.primary_binary_name(platform);
+    if matches!(channel, Channel::Pinned) && (files.len() != 1 || !files.contains_key(install_name))
+    {
+        return Err(ManifestError.into());
+    }
     Ok(InstallPlan {
         kind: KernelKind::Mihomo,
         version: KernelVersion::parse_token(tag).map_err(|_error| DistError::InvalidRelease)?,
@@ -205,8 +238,8 @@ fn plan(channel: Channel<'_>, os: &str, arch: &str, v3: bool) -> Result<InstallP
         member,
         extra: Vec::new(),
         companions: Vec::new(),
-        files: std::collections::BTreeMap::new(),
-        install_name: DESCRIPTOR.primary_binary_name(platform),
+        files,
+        install_name,
     })
 }
 
@@ -275,6 +308,11 @@ mod tests {
                 assert_eq!(asset.contains("-v3-"), v3);
                 assert_eq!(p.member.is_some(), os == "windows");
                 assert!(p.size > 0);
+                assert_eq!(p.files.len(), 1);
+                assert!(p
+                    .files
+                    .get(p.install_name)
+                    .is_some_and(|pin| pin != &p.expected_sha256));
             }
         }
         Ok(())
@@ -293,6 +331,7 @@ mod tests {
         let p = Mihomo::plan_install(Channel::Latest(&release)).map_err(|e| e.to_string())?;
         assert_eq!(p.expected_sha256.as_str(), "a".repeat(64));
         assert_eq!(p.size, 42);
+        assert!(p.files.is_empty());
         release.tag_name = "v1.19.36".into();
         assert_eq!(
             Mihomo::plan_install(Channel::Latest(&release)),
