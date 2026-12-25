@@ -22,14 +22,18 @@ use zephyr_kernel_install::{
 };
 
 type Presence = Result<bool, Failure>;
+// None identifies the bundled manifest pin. A tag never shares storage
+// evidence, a repair action or a byte count with that pin.
+type Channel = (KernelKind, Option<String>);
 
 #[derive(Default)]
 struct State {
     jobs: Transfers,
     removing: BTreeSet<KernelKind>,
     interrupt: BTreeMap<KernelKind, Arc<Notify>>,
-    present: BTreeMap<KernelKind, Presence>,
-    lookup: BTreeMap<KernelKind, Arc<OnceCell<Presence>>>,
+    present: BTreeMap<Channel, Presence>,
+    lookup: BTreeMap<Channel, Arc<OnceCell<Presence>>>,
+    update_bytes: BTreeMap<KernelKind, u64>,
     latest: BTreeMap<KernelKind, ReleaseHint>,
     // An absent entry denotes the pinned channel. A concurrent request for a
     // different build must never receive the current worker's completion.
@@ -41,10 +45,33 @@ struct State {
 struct UpdateInstall {
     receipt: BuildReceipt,
     retired: bool,
-    verified: bool,
+    last_present: bool,
 }
 
 impl State {
+    fn target(&self, kind: KernelKind) -> Channel {
+        (kind, self.update_target.get(&kind).cloned())
+    }
+
+    fn invalidate(&mut self, kind: KernelKind) {
+        let key = self.target(kind);
+        self.lookup.remove(&key);
+        self.present.remove(&key);
+    }
+
+    fn download_total(&self, kind: KernelKind, pin: Option<u64>) -> Option<u64> {
+        if self.update_target.contains_key(&kind) {
+            self.update_bytes.get(&kind).copied()
+        } else {
+            pin
+        }
+    }
+
+    fn storage_issue(&self, key: &Channel, pin: &str) -> Option<InstallIssue> {
+        let failure = self.present.get(key)?.as_ref().err()?;
+        Some(InstallIssue::new(*failure, key.1.as_deref(), pin))
+    }
+
     fn check_request(&self, kind: KernelKind, tag: Option<&str>) -> Result<(), &'static str> {
         if self.removing.contains(&kind)
             || (self.jobs.progress(kind).is_some_and(Progress::pending)
@@ -52,11 +79,11 @@ impl State {
         {
             return Err("KERNEL_STORE_BUSY");
         }
-        if let Some(tag) = tag {
+        if let Some(observed) = tag {
             let hint = self
                 .latest
                 .get(&kind)
-                .filter(|latest| latest.tag == tag && latest.newer_than_pin)
+                .filter(|latest| latest.tag == observed && latest.newer_than_pin)
                 .ok_or("KERNEL_CHECK_SUPERSEDED")?;
             if hint.compatibility != Compatibility::Supported {
                 return Err("KERNEL_RENDERER_UNSUPPORTED");
@@ -80,18 +107,15 @@ impl Installations {
     /// Never hold the store mutex over the disk read or while waiting for it.
     async fn inspect(
         &self,
-        kind: KernelKind,
+        key: Channel,
         read: impl FnOnce() -> Presence + Send + 'static,
     ) -> Result<(), &'static str> {
         let cell = {
             let mut state = self.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
-            if matches!(
-                state.present.get(&kind),
-                Some(Ok(_) | Err(Failure::Corrupt))
-            ) {
+            if matches!(state.present.get(&key), Some(Ok(_) | Err(Failure::Corrupt))) {
                 return Ok(());
             }
-            Arc::clone(state.lookup.entry(kind).or_default())
+            Arc::clone(state.lookup.entry(key.clone()).or_default())
         };
         let result = *cell
             .get_or_init(|| async move {
@@ -103,11 +127,24 @@ impl Installations {
         let mut state = self.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
         if state
             .lookup
-            .get(&kind)
+            .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, &cell))
         {
-            state.lookup.remove(&kind);
-            state.present.insert(kind, result);
+            state.lookup.remove(&key);
+            if let Some(entry) = key.1.as_ref().and_then(|tag| {
+                state
+                    .updates
+                    .get_mut(&key.0)
+                    .and_then(|entries| entries.get_mut(tag))
+            }) {
+                // A busy lease or an inaccessible store does not prove removal.
+                if let Ok(present) = result {
+                    entry.last_present = present;
+                } else if result == Err(Failure::Corrupt) {
+                    entry.last_present = false;
+                }
+            }
+            state.present.insert(key, result);
             drop(state);
         }
         Ok(())
@@ -115,6 +152,16 @@ impl Installations {
 
     fn active(&self, worker: Worker) -> bool {
         self.0.lock().is_ok_and(|state| state.jobs.active(worker))
+    }
+
+    fn update_total(&self, worker: Worker, bytes: u64) -> Result<(), Failure> {
+        let mut state = self.0.lock().map_err(|_poison| Failure::Store)?;
+        if !state.jobs.active(worker) || !state.update_target.contains_key(&worker.kind) {
+            return Err(Failure::Cancelled);
+        }
+        state.update_bytes.insert(worker.kind, bytes);
+        drop(state);
+        Ok(())
     }
 
     fn after_inspection(
@@ -150,7 +197,7 @@ impl Installations {
                 UpdateInstall {
                     receipt: probed.build.receipt(),
                     retired: false,
-                    verified: true,
+                    last_present: true,
                 },
             );
         }
@@ -168,15 +215,11 @@ impl Installations {
         let accepted = state.jobs.advance(worker, progress);
         if accepted && finished {
             state.interrupt.remove(&worker.kind);
-            if state.update_target.contains_key(&worker.kind) {
-                return true;
-            }
-            state.lookup.remove(&worker.kind);
+            // A failed probe or post-rename sync says nothing about presence.
+            state.invalidate(worker.kind);
             if installed {
-                state.present.insert(worker.kind, Ok(true));
-            } else {
-                // A failed probe or post-rename sync says nothing about presence.
-                state.present.remove(&worker.kind);
+                let key = state.target(worker.kind);
+                state.present.insert(key, Ok(true));
             }
         }
         accepted
@@ -188,6 +231,8 @@ impl Installations {
             return Ok(false);
         }
         if state.jobs.progress(kind) == Some(&Progress::Cancelled) {
+            // Keep the receipt, but make the next listing check its files.
+            state.invalidate(kind);
             if let Some(interrupt) = state.interrupt.remove(&kind) {
                 interrupt.notify_one();
             }
@@ -212,6 +257,26 @@ fn root(app: &AppHandle) -> Result<PathBuf, &'static str> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct InstallIssue {
+    version: String,
+    latest_tag: Option<String>,
+    failure: &'static str,
+    repair: Option<&'static str>,
+}
+
+impl InstallIssue {
+    fn new(failure: Failure, tag: Option<&str>, pin: &str) -> Self {
+        Self {
+            version: tag.unwrap_or(pin).to_owned(),
+            latest_tag: tag.map(str::to_owned),
+            failure: failure.code(),
+            repair: (failure == Failure::Corrupt).then_some("uninstall-and-reinstall"),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Listing {
     kind: KernelKind,
     bundled: bool,
@@ -220,11 +285,12 @@ pub(crate) struct Listing {
     latest: Option<ReleaseHint>,
     requested_update: Option<String>,
     installed_updates: Vec<String>,
+    pinned_download_bytes: Option<u64>,
     download_bytes: Option<u64>,
     installed: Option<bool>,
     progress: &'static str,
-    failure: Option<&'static str>,
-    repair: Option<&'static str>,
+    transfer_issue: Option<InstallIssue>,
+    storage_issues: Vec<InstallIssue>,
     received_bytes: Option<u64>,
     features: Option<BuildFeatures>,
 }
@@ -243,8 +309,27 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
         // Never spawn, download or examine any profile just to populate a list.
         if plan.is_some() {
             let directory = root(&app)?;
+            let updates: Vec<_> = store
+                .0
+                .lock()
+                .map_err(|_poison| "KERNEL_STORE_BUSY")?
+                .updates
+                .get(&kind)
+                .into_iter()
+                .flatten()
+                .filter(|(_, entry)| !entry.retired)
+                .map(|(tag, entry)| (tag.clone(), entry.receipt.clone()))
+                .collect();
+            for (tag, receipt) in updates {
+                let folder = directory.clone();
+                store
+                    .inspect((kind, Some(tag)), move || {
+                        receipt.lookup(&folder).map(|build| build.is_some())
+                    })
+                    .await?;
+            }
             store
-                .inspect(kind, move || {
+                .inspect((kind, None), move || {
                     VerifiedBuild::lookup(&directory, kind).map(|build| build.is_some())
                 })
                 .await?;
@@ -262,22 +347,40 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             Some(Progress::Failed(_)) => ("failed", None, None),
             Some(Progress::Cancelled) => ("cancelled", None, None),
         };
-        let presence = state.present.get(&kind).copied();
-        let installed = presence.and_then(Result::ok);
-        let failure = match state.jobs.progress(kind) {
-            Some(Progress::Failed(reason)) => Some(*reason),
-            _ => presence.and_then(Result::err),
-        };
+        let installed = state
+            .present
+            .get(&(kind, None))
+            .copied()
+            .and_then(Result::ok);
         let latest = state.latest.get(&kind).cloned();
         let requested_update = state.update_target.get(&kind).cloned();
-        let installed_updates = state
-            .updates
-            .get(&kind)
+        let transfer_issue = match state.jobs.progress(kind) {
+            Some(Progress::Failed(reason)) => Some(InstallIssue::new(
+                *reason,
+                requested_update.as_deref(),
+                &entry.version,
+            )),
+            _ => None,
+        };
+        let mut storage_issues: Vec<_> = state
+            .storage_issue(&(kind, None), &entry.version)
             .into_iter()
-            .flatten()
-            .filter(|(_, update)| !update.retired && update.verified)
-            .map(|(tag, _)| tag.clone())
             .collect();
+        let mut installed_updates = Vec::new();
+        for (tag, update) in state.updates.get(&kind).into_iter().flatten() {
+            if update.retired {
+                continue;
+            }
+            let key = (kind, Some(tag.clone()));
+            if update.last_present {
+                installed_updates.push(tag.clone());
+            }
+            if let Some(issue) = state.storage_issue(&key, &entry.version) {
+                storage_issues.push(issue);
+            }
+        }
+        let pinned_download_bytes = plan.map(|asset| asset.size);
+        let download_bytes = state.download_total(kind, pinned_download_bytes);
         drop(state);
         result.push(Listing {
             kind,
@@ -287,12 +390,13 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             latest,
             requested_update,
             installed_updates,
-            download_bytes: plan.map(|asset| asset.size),
+            pinned_download_bytes,
+            download_bytes,
             installed,
             progress,
             received_bytes,
-            failure: failure.map(Failure::code),
-            repair: (failure == Some(Failure::Corrupt)).then_some("uninstall-and-reinstall"),
+            transfer_issue,
+            storage_issues,
             features,
         });
     }
@@ -350,17 +454,15 @@ pub(crate) fn install_kernel(
         state.jobs.subscribe(kind, ticket.as_u128()).map(|worker| {
             let interrupt = Arc::new(Notify::new());
             state.interrupt.insert(kind, Arc::clone(&interrupt));
+            state.update_bytes.remove(&kind);
             let receipt = if let Some(tag) = &latest_tag {
                 state.update_target.insert(kind, tag.clone());
                 state
                     .updates
-                    .get_mut(&kind)
-                    .and_then(|updates| updates.get_mut(tag))
+                    .get(&kind)
+                    .and_then(|updates| updates.get(tag))
                     .filter(|entry| !entry.retired)
-                    .map(|entry| {
-                        entry.verified = false;
-                        entry.receipt.clone()
-                    })
+                    .map(|entry| entry.receipt.clone())
             } else {
                 state.update_target.remove(&kind);
                 None
@@ -438,9 +540,13 @@ pub(crate) async fn uninstall_kernel(
         {
             let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
             if retired.is_ok() {
+                let key = (kind, latest_tag.clone());
+                state.lookup.remove(&key);
+                state.present.insert(key, Ok(false));
                 if state.update_target.get(&kind) == latest_tag.as_ref() {
                     state.jobs.forget(kind);
                     state.update_target.remove(&kind);
+                    state.update_bytes.remove(&kind);
                 }
                 if let Some(tag) = &latest_tag {
                     if let Some(entry) = state
@@ -450,9 +556,6 @@ pub(crate) async fn uninstall_kernel(
                     {
                         entry.retired = true;
                     }
-                } else {
-                    state.lookup.remove(&kind);
-                    state.present.insert(kind, Ok(false));
                 }
             }
         }
@@ -482,7 +585,7 @@ async fn prepare(
     app: &AppHandle,
     store: &Installations,
     worker: Worker,
-    plan: &InstallPlan,
+    pinned: &InstallPlan,
     directory: PathBuf,
     interrupt: &Notify,
     request: Request,
@@ -501,7 +604,7 @@ async fn prepare(
             return Err(Failure::Cancelled);
         }
         let local_build = match receipt {
-            Some(receipt) => receipt.lookup(&local)?,
+            Some(installed) => installed.lookup(&local)?,
             None if update => None,
             None => VerifiedBuild::lookup(&local, kind)?,
         };
@@ -521,18 +624,21 @@ async fn prepare(
     if let Some(features) = store.after_inspection(worker, existing)? {
         return Ok(features);
     }
-    let latest = if let Some(tag) = tag {
+    let latest = if let Some(observed) = tag {
         Some(tokio::select! {
             biased;
             () = interrupt.notified() => return Err(Failure::Cancelled),
-            result = updater::extension_update(app, kind, &tag) => result?,
+            result = updater::extension_update(app, kind, &observed) => result?,
         })
     } else {
         None
     };
     let plan = latest
         .as_ref()
-        .map_or(plan, zephyr_kernel::extension::LatestPlan::artifact);
+        .map_or(pinned, zephyr_kernel::extension::LatestPlan::artifact);
+    if latest.is_some() {
+        store.update_total(worker, plan.size)?;
+    }
     let mirror = app
         .state::<SettingsState>()
         .0
@@ -630,6 +736,91 @@ fn download_url(plan: &InstallPlan, mirror: Option<&str>) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn cancelled_recheck_preserves_channels_and_rejects_old_size() -> Result<(), &'static str>
+    {
+        let kind = KernelKind::SingBox;
+        let store = Installations::default();
+        let key = (kind, Some("v1.14.11".to_owned()));
+        let worker = {
+            let mut state = store.0.lock().map_err(|_poison| "busy")?;
+            state.update_target.insert(kind, "v1.14.11".into());
+            state.present.insert((kind, None), Err(Failure::Corrupt));
+            state.present.insert(key.clone(), Ok(true));
+            assert_eq!(state.download_total(kind, Some(10)), None);
+            state.jobs.subscribe(kind, 1).ok_or("worker")?
+        };
+        assert_eq!(store.update_total(worker, 42), Ok(()));
+        assert!(store.cancel(kind, 1)?);
+        let (notify, received) = tokio::sync::oneshot::channel();
+        store
+            .inspect(key.clone(), move || {
+                let _ = notify.send(true);
+                Ok(true)
+            })
+            .await?;
+        assert_eq!(received.await.ok(), Some(true));
+        assert_eq!(store.update_total(worker, 1), Err(Failure::Cancelled));
+        let state = store.0.lock().map_err(|_poison| "busy")?;
+        assert_eq!(state.download_total(kind, Some(10)), Some(42));
+        assert_eq!(state.present.get(&key), Some(&Ok(true)));
+        assert!(state.storage_issue(&key, "v1.14.10").is_none());
+        let issue = state
+            .storage_issue(&(kind, None), "v1.14.10")
+            .ok_or("pin")?;
+        drop(state);
+        assert_eq!(issue.version, "v1.14.10");
+        assert!(issue.latest_tag.is_none());
+        assert_eq!(issue.repair, Some("uninstall-and-reinstall"));
+        Ok(())
+    }
+
+    #[test]
+    fn repairs_target_only_the_corrupt_channel() {
+        let kind = KernelKind::SingBox;
+        let pin = (kind, None);
+        let latest = (kind, Some("v1.14.11".to_owned()));
+        for (pin_bad, latest_bad) in [(true, false), (false, true), (true, true)] {
+            let mut state = State::default();
+            for (key, bad) in [(&pin, pin_bad), (&latest, latest_bad)] {
+                state.present.insert(
+                    key.clone(),
+                    if bad { Err(Failure::Corrupt) } else { Ok(true) },
+                );
+            }
+            for (key, bad) in [(&pin, pin_bad), (&latest, latest_bad)] {
+                let reported = state.storage_issue(key, "v1.14.10");
+                assert_eq!(reported.is_some(), bad);
+                if let Some(issue) = reported {
+                    assert_eq!(issue.latest_tag, key.1);
+                    assert_eq!(issue.version, key.1.as_deref().unwrap_or("v1.14.10"));
+                    assert_eq!(issue.repair, Some("uninstall-and-reinstall"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn superseded_total_cannot_change_a_smaller_download() -> Result<(), &'static str> {
+        let kind = KernelKind::SingBox;
+        let store = Installations::default();
+        let start = |tag: &str, ticket| {
+            let mut state = store.0.lock().map_err(|_poison| "busy")?;
+            state.update_target.insert(kind, tag.into());
+            state.update_bytes.remove(&kind);
+            state.jobs.subscribe(kind, ticket).ok_or("worker")
+        };
+        let first = start("v1.14.11", 1)?;
+        assert_eq!(store.update_total(first, 52), Ok(()));
+        assert!(store.cancel(kind, 1)?);
+        let next = start("v1.14.12", 2)?;
+        assert_eq!(store.update_total(next, 5), Ok(()));
+        assert_eq!(store.update_total(first, 52), Err(Failure::Cancelled));
+        let state = store.0.lock().map_err(|_poison| "busy")?;
+        assert_eq!(state.download_total(kind, Some(10)), Some(5));
+        Ok(())
+    }
+
     #[test]
     fn tickets_share_only_the_same_compatible_discovered_build() -> Result<(), &'static str> {
         let mut state = State::default();
@@ -678,7 +869,7 @@ mod tests {
             let (started, ready) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
             let first_count = Arc::clone(&count);
-            let first = store.inspect(kind, move || {
+            let first = store.inspect((kind, None), move || {
                 first_count.fetch_add(1, Ordering::Relaxed);
                 let _ = started.send(());
                 wait.recv_timeout(std::time::Duration::from_secs(5))
@@ -688,7 +879,7 @@ mod tests {
             let second_count = Arc::clone(&count);
             let second = async {
                 ready.await.map_err(|_closed| "missing reader")?;
-                let read = store.inspect(kind, move || {
+                let read = store.inspect((kind, None), move || {
                     second_count.fetch_add(1, Ordering::Relaxed);
                     Ok(true)
                 });
@@ -700,8 +891,8 @@ mod tests {
                 }
                 if retire {
                     let mut state = store.0.lock().map_err(|_poison| "busy")?;
-                    state.lookup.remove(&kind);
-                    state.present.insert(kind, Ok(false));
+                    state.lookup.remove(&(kind, None));
+                    state.present.insert((kind, None), Ok(false));
                 }
                 release.send(()).map_err(|_closed| "reader gone")?;
                 read.await
@@ -709,7 +900,12 @@ mod tests {
             tokio::try_join!(first, second)?;
             assert_eq!(count.load(Ordering::Relaxed), 1);
             assert_eq!(
-                store.0.lock().map_err(|_poison| "busy")?.present.get(&kind),
+                store
+                    .0
+                    .lock()
+                    .map_err(|_poison| "busy")?
+                    .present
+                    .get(&(kind, None)),
                 Some(&Ok(!retire))
             );
         }
