@@ -29,6 +29,7 @@ pub enum TranslationIssue {
     GroupExpansionLimit(usize),
     AmbiguousMember(usize),
     RepeatedAutomaticMember(usize),
+    GroupUdpPolicy(usize),
     AmbiguousName,
     Native(OutboundIssue),
     InvalidOutput,

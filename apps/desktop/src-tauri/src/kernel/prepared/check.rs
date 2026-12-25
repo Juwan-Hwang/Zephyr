@@ -27,6 +27,7 @@ pub(crate) enum Blocked {
     Translation,
     GroupExpansionLimit(usize),
     RepeatedAutomaticMember(usize),
+    GroupUdpPolicy(usize),
     AmbiguousMember(usize),
     ProviderSizeLimit(ProviderRef),
     HostSizeLimit,
@@ -67,6 +68,7 @@ impl From<managed::Error> for Blocked {
                 Problem::Source(issue) | Problem::Prepare(PrepareIssue::Translate(issue)) => {
                     match issue {
                         TranslationIssue::GroupExpansionLimit(i) => Self::GroupExpansionLimit(i),
+                        TranslationIssue::GroupUdpPolicy(i) => Self::GroupUdpPolicy(i),
                         TranslationIssue::RepeatedAutomaticMember(i) => {
                             Self::RepeatedAutomaticMember(i)
                         }
@@ -292,6 +294,10 @@ mod tests {
             json!({"action":"activate","kind":super::super::NATIVE.id()})
         )
         .is_err());
+        let udp = Blocked::from(managed::Error::Prepare(providers::Issue::Source(
+            TranslationIssue::GroupUdpPolicy(1),
+        )));
+        assert_eq!(serde_json::to_value(udp)?, json!({"group_udp_policy": 1}));
         let issue = TranslationIssue::AmbiguousMember(7);
         let blocked = Blocked::from(managed::Error::Prepare(providers::Issue::Prepare(
             PrepareIssue::Translate(issue),

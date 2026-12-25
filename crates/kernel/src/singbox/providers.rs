@@ -115,8 +115,22 @@ pub(super) fn normalize_fields(source: &mut Value) -> Result<(), TranslationIssu
         }
     }
     if let Some(groups) = source.get_mut("proxy-groups") {
-        for group in groups.as_sequence_mut().ok_or(INVALID)? {
+        for (index, group) in groups
+            .as_sequence_mut()
+            .ok_or(INVALID)?
+            .iter_mut()
+            .enumerate()
+        {
             normalize(group)?;
+            // UDP eligibility can skip the matching rule and continue to a
+            // later rejection. A selector with the same members cannot prove
+            // that behavior, nor can a blanket reject emulate fallthrough.
+            if group
+                .get("disable-udp")
+                .is_some_and(|v| v.as_bool() != Some(false))
+            {
+                return Err(TranslationIssue::GroupUdpPolicy(index));
+            }
         }
     }
     Ok(())
@@ -499,6 +513,32 @@ mod tests {
         .map_err(|_issue| "translation")?
         .bind(BTreeMap::new())
         .map_err(|_issue| "binding")
+    }
+
+    #[test]
+    fn disabled_group_udp_blocks_before_fetch_or_delivery() -> Result<(), &'static str> {
+        let text = SOURCE
+            .replace(
+                "{name: G,",
+                "{name: H, type: select, proxies: [E]}, {name: G,",
+            )
+            .replace("'MATCH,G'", "'DST-PORT,4567,G', 'MATCH,REJECT'");
+        let with = |field: &str| text.replace("name: G,", &format!("name: G, {field},"));
+        for field in [
+            "disable-udp: true",
+            "Disable-UDP: true",
+            "<<: {disable-udp: true}",
+            "disable-udp: 'false'",
+        ] {
+            let source = with(field);
+            assert_eq!(
+                super::plan::ProviderPlan::collect(&source, "p", [0; 32]).err(),
+                Some(TranslationIssue::GroupUdpPolicy(1))
+            );
+            assert_eq!(pending(&source, &[("a", BODY)]).err(), Some("translation"));
+        }
+        candidate(&with("disable-udp: false"), &[("a", BODY)])?;
+        Ok(())
     }
 
     #[test]
