@@ -321,7 +321,7 @@ pub fn translate(
         Ok(output)
     };
     // Avoid copying an entire subscription for the ordinary managed case.
-    let output = if source
+    let mut output = if source
         .get("proxies")
         .and_then(Yaml::as_sequence)
         .is_some_and(|nodes| {
@@ -336,6 +336,7 @@ pub fn translate(
         let mut convert = convert;
         convert(&source)?
     };
+    super::paths::bind_socks_network(&source, &mut output);
     check_features(&output, build)?;
     if !expansion.unused.is_empty() {
         report.diagnostics.push(KernelDiagnostic {

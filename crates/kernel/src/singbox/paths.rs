@@ -189,6 +189,51 @@ fn equivalent_direct(source: &Yaml, node: &Yaml, actual: &Json, targets: &Index<
         .all(|key| actual.get(*key).is_none())
 }
 
+// Apply the source SOCKS5 default after variant replay. A target patch can
+// cause the converter to reparse the node and discard temporary IR defaults.
+// An explicit or malformed value is checked independently in proxy().
+pub(super) fn bind_socks_network(source: &Yaml, output: &mut Json) {
+    let mut tcp = BTreeSet::new();
+    for node in source
+        .get("proxies")
+        .and_then(Yaml::as_sequence)
+        .into_iter()
+        .flatten()
+    {
+        let Some(form) = crate::canonical::target_form(node, crate::KernelKind::SingBox.id())
+        else {
+            continue;
+        };
+        if form
+            .get("type")
+            .and_then(Yaml::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("socks5"))
+            && form.get("udp").is_none()
+        {
+            if let Some(name) = node.get("name").and_then(Yaml::as_str) {
+                tcp.insert(name);
+            }
+        }
+    }
+    for item in output
+        .get_mut("outbounds")
+        .and_then(Json::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if item
+            .get("tag")
+            .and_then(Json::as_str)
+            .is_some_and(|tag| tcp.contains(tag))
+            && item.get("type").and_then(Json::as_str) == Some("socks")
+        {
+            if let Some(fields) = item.as_object_mut() {
+                fields.entry("network").or_insert_with(|| Json::from("tcp"));
+            }
+        }
+    }
+}
+
 fn proxy(
     source: &Yaml,
     node: &Yaml,
@@ -216,6 +261,20 @@ fn proxy(
     }
     if matches!(real, "selector" | "urltest") {
         return Err(PathIssue::Proxy(i, ImpactCode::PathUnknown));
+    }
+    if kind.eq_ignore_ascii_case("socks5") {
+        let udp = node.get("udp").map_or(Some(false), Yaml::as_bool);
+        let network_matches = match udp {
+            Some(true) => actual.get("network").is_none(),
+            Some(false) => actual.get("network").and_then(Json::as_str) == Some("tcp"),
+            None => false,
+        };
+        if real != "socks"
+            || actual.get("version").and_then(Json::as_str) != Some("5")
+            || !network_matches
+        {
+            return Err(PathIssue::Proxy(i, ImpactCode::ProtectionLost));
+        }
     }
     let remote = if matches!(kind, "ss" | "shadowsocks")
         && node.get("plugin").and_then(Yaml::as_str) == Some("shadow-tls")
@@ -705,6 +764,40 @@ mod tests {
             external.finish(&[]).err(),
             Some(crate::managed::AuditIssue::UnboundResource)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn socks_udp_is_opt_in_and_checked_after_rendering() -> Result<(), PathIssue> {
+        for (setting, enabled) in [("", false), ("UDP: false,", false), ("udp: true,", true)] {
+            for hop in ["A", "G"] {
+                let text = SOURCE
+                    .replace("name: A,", &format!("name: A, {setting}"))
+                    .replace(
+                        "'MATCH,G'",
+                        &format!("'DST-PORT,1234,{hop}', 'MATCH,REJECT'"),
+                    );
+                let mut candidate = bound(&text)?;
+                candidate.audit_paths(&[])?;
+                let node = candidate
+                    .managed
+                    .0
+                    .output
+                    .pointer_mut("/outbounds/2")
+                    .and_then(Json::as_object_mut)
+                    .ok_or(PathIssue::Graph)?;
+                if enabled {
+                    assert!(!node.contains_key("network"));
+                    node.insert("network".to_owned(), json!("tcp"));
+                } else {
+                    assert_eq!(node.remove("network"), Some(json!("tcp")));
+                }
+                assert_eq!(
+                    candidate.audit_paths(&[]).err(),
+                    Some(PathIssue::Proxy(0, ImpactCode::ProtectionLost))
+                );
+            }
+        }
         Ok(())
     }
 
