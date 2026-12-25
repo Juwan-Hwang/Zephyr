@@ -23,6 +23,7 @@ async fn get(
     request: &ClashRequest,
     status: StatusCode,
     limit: usize,
+    current: impl Fn() -> bool + Send + Sync,
 ) -> Option<Bytes> {
     let host = stream.peer_addr().ok()?;
     let mut bearer = header::HeaderValue::from_str(&format!("Bearer {secret}")).ok()?;
@@ -39,6 +40,9 @@ async fn get(
         .await
         .ok()?;
     let read = async {
+        if !current() {
+            return None;
+        }
         let response = sender.send_request(message).await.ok()?;
         if response.status() != status {
             return None;
@@ -61,6 +65,34 @@ async fn get(
             read.await
         }
     }
+}
+
+/// Preview is optional. Do not fall back to a port-only request if this
+/// endpoint, operation or primary generation can no longer be verified.
+pub(crate) async fn selectors(
+    peer: &crate::kernel::supervisor::PrimaryPeer,
+    port: u16,
+    secret: &str,
+    active: impl Fn() -> bool + Send + Sync,
+) -> Option<Bytes> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    timeout_at(deadline, async {
+        let stream = peer.connect(port, deadline).await?;
+        let current = || active() && peer.current();
+        let body = get(
+            stream,
+            secret,
+            &ClashRequest::proxies(),
+            StatusCode::OK,
+            crate::core_manager::core::MAX_RESPONSE_SIZE,
+            current,
+        )
+        .await?;
+        current().then_some(body)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 // Neither exchange supplies a destination. Only accept the pinned build's
@@ -115,6 +147,7 @@ pub async fn initial(
             &request,
             StatusCode::OK,
             64 * 1024,
+            || true,
         )
         .await?;
         get(
@@ -123,6 +156,7 @@ pub async fn initial(
             &request,
             StatusCode::UNAUTHORIZED,
             4096,
+            || true,
         )
         .await?;
         let configs = serde_json::from_slice(&settings).ok()?;
@@ -147,6 +181,7 @@ pub async fn initial(
             &ClashRequest::proxies(),
             StatusCode::OK,
             crate::core_manager::core::MAX_RESPONSE_SIZE,
+            || true,
         )
         .await?;
         (config.confirms_initial_groups(&groups) && Instant::now() < deadline).then_some(facts)
@@ -191,11 +226,31 @@ mod tests {
                 peer.write_all(format!("HTTP/1.1 {status}\r\nLocation: /redirect\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{{\r\n1\r\n}}\r\n0\r\n\r\n").as_bytes()).await
             };
             let request = ClashRequest::get_configs();
-            let (sent, body) =
-                tokio::join!(server, get(client, "sample", &request, expected, limit));
+            let (sent, body) = tokio::join!(
+                server,
+                get(client, "sample", &request, expected, limit, || true)
+            );
             sent?;
             assert_eq!(body.as_deref(), success.then_some(b"{}".as_slice()));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_retired_preview_cannot_send_even_on_an_open_connection() -> io::Result<()> {
+        let (client, mut peer) = pair().await?;
+        let response = get(
+            client,
+            "sample",
+            &ClashRequest::proxies(),
+            StatusCode::OK,
+            64,
+            || false,
+        )
+        .await;
+        assert!(response.is_none());
+        let mut bytes = Vec::new();
+        assert_eq!(peer.read_to_end(&mut bytes).await?, 0);
         Ok(())
     }
 

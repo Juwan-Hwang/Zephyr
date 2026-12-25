@@ -232,9 +232,17 @@ impl Operation {
             }
             // Observe after lengthy preparation, without modifying the checked
             // candidate or treating source names as restoration credentials.
-            let live =
-                super::check::read_selectors(input.input.controller_port, &input.input.secret)
-                    .await;
+            #[cfg(target_os = "linux")]
+            let live = super::check::read_selectors(
+                &self.app,
+                self.base,
+                &still_current,
+                input.input.controller_port,
+                &input.input.secret,
+            )
+            .await;
+            #[cfg(not(target_os = "linux"))]
+            let live: Option<Vec<u8>> = None;
             self.base.require(Base::read(&self.app)?)?;
             let (returned, compared) = tokio::task::spawn_blocking(move || {
                 let audit = match &decision {

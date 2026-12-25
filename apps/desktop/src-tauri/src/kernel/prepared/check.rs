@@ -155,36 +155,37 @@ impl Snapshot {
     }
 }
 
-// Always use a fresh authenticated loopback connection. Controller errors
-// and malformed or oversized observations leave the preview unchecked.
-pub(super) async fn read_selectors(port: u16, secret: &str) -> Option<Vec<u8>> {
-    use crate::kernel::control::ClashApi;
-    use std::time::Duration;
-    if secret.is_empty() || port == 0 {
-        return None;
-    }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
-    let mut response = ClashApi::new(port, secret)
-        .request(&client, &zephyr_kernel::ClashRequest::proxies())
-        .send()
-        .await
-        .ok()?;
-    if response.status() != reqwest::StatusCode::OK {
-        return None;
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if body.len().checked_add(chunk.len())? > crate::core_manager::core::MAX_RESPONSE_SIZE {
+// Platforms without accepted-socket ownership evidence leave the field
+// unchecked. Never send credentials to a replacement listener on that port.
+#[cfg(target_os = "linux")]
+pub(super) async fn read_selectors(
+    app: &AppHandle,
+    base: Base,
+    active: &(impl Fn() -> bool + Send + Sync),
+    port: u16,
+    secret: &str,
+) -> Option<hyper::body::Bytes> {
+    let peer = {
+        let state = app.state::<CoreState>();
+        let core = state.0.try_lock().ok()?;
+        if secret.is_empty()
+            || core.last_port() != Some(port)
+            || core.last_secret() != secret
+            || Base::capture(&core).ok()? != base
+        {
             return None;
         }
-        body.extend_from_slice(&chunk);
-    }
-    Some(body)
+        core.process()?.primary_peer(base.run?)
+    };
+    crate::kernel::control::ready::selectors(&peer, port, secret, || {
+        active()
+            && app.state::<CoreState>().0.try_lock().is_ok_and(|core| {
+                Base::capture(&core).ok() == Some(base)
+                    && core.last_port() == Some(port)
+                    && core.last_secret() == secret
+            })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -224,34 +225,6 @@ pub(crate) async fn preflight_kernel(
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[tokio::test]
-    async fn controller_readback_is_authenticated_and_never_follows_redirects(
-    ) -> Result<(), std::io::Error> {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        for status in ["200 OK", "302 Found", "401 Unauthorized"] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let port = listener.local_addr()?.port();
-            let peer = async {
-                let (mut stream, _) = listener.accept().await?;
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(stream.read_u8().await?);
-                }
-                let headers = String::from_utf8_lossy(&request).to_ascii_lowercase();
-                assert!(headers.starts_with("get /proxies http/"));
-                assert!(headers.contains("\r\nauthorization: bearer private\r\n"));
-                stream.write_all(format!("HTTP/1.1 {status}\r\nLocation: /second\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes()).await
-            };
-            let (sent, read) = tokio::join!(peer, read_selectors(port, "private"));
-            sent?;
-            assert_eq!(
-                read.as_deref(),
-                (status == "200 OK").then_some(b"{}".as_slice())
-            );
-        }
-        Ok(())
-    }
 
     #[test]
     fn desktop_preflight_arguments_use_the_real_channel_parser() -> Result<(), serde_json::Error> {

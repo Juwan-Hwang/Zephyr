@@ -17,6 +17,12 @@ pub(super) struct Delivery {
     pending: Option<Arc<Attempt>>,
 }
 
+impl Delivery {
+    pub(super) const fn frozen(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
 struct Attempt {
     target: ProcessOwner,
     pair: Arc<PendingSignal>,

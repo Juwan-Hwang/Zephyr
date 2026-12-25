@@ -179,6 +179,11 @@ async fn official_checked_child_retains_lease_until_exit() -> TestResult {
         .await
         .ok_or("initial observation")?;
     assert!(matches!(facts.endpoint, Fact::Observed(Some(value)) if value.port == mixed));
+    let peer = child.primary_peer(owner.run);
+    let groups = crate::kernel::control::ready::selectors(&peer, port, host.secret, || true)
+        .await
+        .ok_or("live group read")?;
+    assert!(second.confirms_initial_groups(&groups));
     assert!(file.is_file());
     assert_eq!(
         zephyr_kernel_install::uninstall(root.path(), kind)
@@ -193,6 +198,7 @@ async fn official_checked_child_retains_lease_until_exit() -> TestResult {
     };
     check_dns(listen, &servers, 0).await?;
     reload(&child, owner, change(1), &second, &file).await?;
+    assert!(!peer.current());
     check_dns(listen, &servers, 1).await?;
     reload(&child, change(1), change(2), &third, &file).await?;
     check_dns(listen, &servers, 2).await?;

@@ -183,7 +183,52 @@ impl From<Child> for ManagedChild {
     }
 }
 
+/// Read-only weak reference to one primary generation. Never extend a child
+/// lifetime across a controller request, or use a discovered PID as authority.
+#[cfg(target_os = "linux")]
+pub(crate) struct PrimaryPeer {
+    process: Weak<Mutex<Process>>,
+    run: RunRef,
+}
+
+#[cfg(target_os = "linux")]
+impl PrimaryPeer {
+    pub(crate) fn current(&self) -> bool {
+        self.process.upgrade().is_some_and(|handle| {
+            handle.try_lock().is_ok_and(|mut process| {
+                !process.requested
+                    && !process.delivery.frozen()
+                    && process.registration.as_ref().is_some_and(|r| {
+                        r.owner.role == ProcessRole::Primary && r.owner.run == self.run
+                    })
+                    && matches!(process.try_wait(), Ok(None))
+            })
+        })
+    }
+
+    pub(crate) async fn connect(
+        &self,
+        port: u16,
+        deadline: tokio::time::Instant,
+    ) -> Option<tokio::net::TcpStream> {
+        if !self.current() {
+            return None;
+        }
+        ManagedChild(self.process.upgrade()?)
+            .connect_loopback(port, deadline)
+            .await
+    }
+}
+
 impl ManagedChild {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn primary_peer(&self, run: RunRef) -> PrimaryPeer {
+        PrimaryPeer {
+            process: Arc::downgrade(&self.0),
+            run,
+        }
+    }
+
     /// Open a fresh connection without sending application data until the
     /// accepted endpoint belongs to this exact child. Never wait on the
     /// process mutex across I/O, or extend the caller's readiness budget.
@@ -525,6 +570,25 @@ mod tests {
         let mut child = command.spawn().unwrap();
         let input = child.stdin.take().unwrap();
         (child.into(), input)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn primary_read_permission_expires_on_apply_and_exit() {
+        let (supervisor, _rx) = Supervisor::channel();
+        let (child, _input) = waiting_child();
+        let owner = ProcessOwner::primary(8);
+        let peer = child.primary_peer(owner.run);
+        assert!(!peer.current());
+        supervisor.register(&child, owner, Kernel::default(), None);
+        assert!(peer.current());
+        let next = RunRef::new(8, 2);
+        child.update_run(next);
+        assert!(!peer.current());
+        let live = child.primary_peer(next);
+        assert!(live.current());
+        child.terminate().unwrap();
+        assert!(!live.current());
     }
 
     #[tokio::test]
