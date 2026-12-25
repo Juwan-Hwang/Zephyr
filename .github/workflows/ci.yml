@@ -46,6 +46,9 @@ jobs:
         shell: bash
         run: |
           python3 scripts/kernel_manifest.py fetch-host-extension "$ZEPHYR_RELEASE_DIR"
+          python3 scripts/kernel_manifest.py fetch-host-mihomo "$ZEPHYR_RELEASE_DIR"
+          cargo build --locked -p zephyr-kernel-install --features singbox -j 2 --example render_fixture
+          export ZEPHYR_RENDER_FIXTURE="$PWD/target/debug/examples/render_fixture"
           cargo test --locked -p zephyr-kernel-install --features zephyr-kernel-install/singbox -j 2 --lib -- \
             --ignored --exact --color never \
             probe::tests::official_native_probe \
@@ -59,6 +62,7 @@ jobs:
           # The DNS fixture verifies both extracted file digests before execution.
           python3 -B -m unittest discover -v -s bench/kernel 2>&1 | tee "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_dns_inbound .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_same_source .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_independent_aaaa_and_dials .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_root_dot_and_rejection .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
 
