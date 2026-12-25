@@ -19,7 +19,7 @@ vi.mock('../api.js', () => api);
 vi.mock('./proxy-groups.js', () => ({ fetchProxyGroups: vi.fn() }));
 vi.mock('./notifications.js', () => ({ showNotification: vi.fn() }));
 vi.mock('../i18n.js', () => ({ translations: { en: {} }, currentLang: 'en' }));
-vi.mock('./cache.js', () => ({ invalidateSettingsCache: vi.fn() }));
+vi.mock('./cache.js', () => ({ invalidateSettingsCache: vi.fn(), invalidateProxiesCache: vi.fn(), invalidateConfigCacheOnly: vi.fn() }));
 vi.mock('./events.js', () => ({ Bus: { emit: vi.fn(), on: vi.fn() }, Events: { MODE_CHANGED: 'mode-changed' } }));
 vi.mock('../utils/logger.js', () => ({ modesLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 const store = new Map();
@@ -49,6 +49,22 @@ describe('carrying the node over on a mode switch', () => {
             .mockResolvedValueOnce({ current: 'node-a.example.com', uiGroupName: 'Proxy', proxies: ['node-a.example.com', 'node-b.example.com'] });
     });
 
+    it('drops group reads begun before a switch the backend reports as failed and redraws the list', async () => {
+        const cache = await import('./cache.js');
+        const proxies = await import('./proxies.js');
+        proxies.refreshProxies.mockClear();
+        api.invoke.mockImplementation(async (cmd) => {
+            if (cmd === 'get_settings') return { last_config: 'a.yaml' };
+            if (cmd === 'switch_mode') throw new Error('settings write failed');
+            return null;
+        });
+        await expect(applyMode('global', { silent: true })).rejects.toThrow('settings write failed');
+        expect(cache.invalidateProxiesCache).toHaveBeenCalled();
+        expect(cache.invalidateConfigCacheOnly).toHaveBeenCalled();
+        expect(proxies.syncCoreConfig).toHaveBeenCalled();
+        expect(proxies.refreshProxies).toHaveBeenCalled();
+    });
+
     it.each([null, 'DIRECT', 'REJECT'])('opens GLOBAL when %s does not need carrying', async (current) => {
         appStore.set('uiGroupName', 'Proxy');
         groups.fetchProxyGroups.mockReset();
@@ -63,6 +79,21 @@ describe('carrying the node over on a mode switch', () => {
         await expect(applyMode('rule', { silent: true })).resolves.toBe('ok');
         expect(api.switchProxy).toHaveBeenCalledWith('Proxy', 'node-b.example.com');
         expect(knownSelection('a.yaml', 'Proxy')).toEqual({ profile: 'a.yaml', group: 'Proxy', node: 'node-b.example.com' });
+    });
+
+    it('drops the cached node list once the node is carried, before redrawing it', async () => {
+        const cache = await import('./cache.js');
+        const proxies = await import('./proxies.js');
+        cache.invalidateProxiesCache.mockClear();
+        proxies.refreshProxies.mockClear();
+        api.switchProxy.mockImplementation(async () => {
+            expect(cache.invalidateProxiesCache).not.toHaveBeenCalled();
+            return true;
+        });
+        await expect(applyMode('rule', { silent: true })).resolves.toBe('ok');
+        expect(cache.invalidateProxiesCache).toHaveBeenCalled();
+        await vi.waitFor(() => expect(proxies.refreshProxies).toHaveBeenCalled());
+        expect(cache.invalidateProxiesCache.mock.invocationCallOrder.at(-1)).toBeLessThan(proxies.refreshProxies.mock.invocationCallOrder[0]);
     });
 
     it('saves the carried node, so a restart restores it', async () => {

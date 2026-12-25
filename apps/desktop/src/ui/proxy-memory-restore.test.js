@@ -42,7 +42,7 @@ const store = { set: vi.fn(), get: vi.fn(() => null) };
 vi.mock('../api.js', () => api);
 vi.mock('@zephyr/shared', () => ({ COMMANDS: { GET_SETTINGS: 'get_settings', UPDATE_PROXY_SELECTION: 'update_proxy_selection' } }));
 vi.mock('./proxy-groups.js', () => groups);
-vi.mock('./cache.js', () => ({ invalidateSettingsCache: vi.fn() }));
+vi.mock('./cache.js', () => ({ invalidateSettingsCache: vi.fn(), invalidateProxiesCache: vi.fn() }));
 vi.mock('../utils/logger.js', () => ({ proxyMemoryLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 vi.mock('./state.js', () => ({ appStore: store }));
 
