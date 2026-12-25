@@ -46,6 +46,14 @@ impl Selection<'_> {
     }
 }
 
+/// An additional reference to a selector member, before deduplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepeatedMember {
+    pub group: usize,
+    pub expanded: usize,
+    pub retained: usize,
+}
+
 /// Indices in each vector refer to the corresponding source sequence. Missing
 /// nodes still need to be checked against routes, DNS and listener policies.
 pub struct Paths {
@@ -55,6 +63,7 @@ pub struct Paths {
     pub transports: BTreeMap<usize, Location>,
     pub providers: BTreeMap<usize, super::ProviderNode>,
     pub groups: Vec<Location>,
+    pub repeated: Vec<RepeatedMember>,
     /// Indices into the supplied selections. Read back these exact choices
     /// before accepting the new run. Automatic observations are never writes.
     pub restore: Vec<usize>,
@@ -581,6 +590,7 @@ impl BoundRules {
             proxies,
             transports,
             providers: self.managed.0.expansion.origins.clone(),
+            repeated: self.managed.0.expansion.repeated.clone(),
             groups,
             restore,
         })

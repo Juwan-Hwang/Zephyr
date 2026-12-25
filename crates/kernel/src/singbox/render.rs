@@ -27,6 +27,8 @@ pub enum TranslationIssue {
     Provider,
     ProviderSizeLimit,
     GroupExpansionLimit(usize),
+    AmbiguousMember(usize),
+    RepeatedAutomaticMember(usize),
     AmbiguousName,
     Native(OutboundIssue),
     InvalidOutput,
@@ -92,6 +94,24 @@ fn check_names(source: &Yaml) -> Result<(), TranslationIssue> {
                     .filter(|s| !s.trim().is_empty())
                     .ok_or(TranslationIssue::InvalidSource)?;
                 if (section == "proxies" && name == "GLOBAL") || !names.insert(name) {
+                    if section == "proxies" {
+                        let group = source
+                            .get("proxy-groups")
+                            .and_then(Yaml::as_sequence)
+                            .and_then(|groups| {
+                                groups.iter().position(|group| {
+                                    group
+                                        .get("proxies")
+                                        .and_then(Yaml::as_sequence)
+                                        .is_some_and(|members| {
+                                            members.iter().any(|v| v.as_str() == Some(name))
+                                        })
+                                })
+                            });
+                        if let Some(index) = group {
+                            return Err(TranslationIssue::AmbiguousMember(index));
+                        }
+                    }
                     return Err(TranslationIssue::AmbiguousName);
                 }
             }
@@ -206,8 +226,9 @@ pub fn translate(
         (document(text)?, ProviderManifest::new())
     };
     super::rules::snapshot::expand(&mut source, providers.rules)?;
-    let expansion = super::providers::expand(&mut source, providers.proxies)?;
+    let mut expansion = super::providers::expand(&mut source, providers.proxies)?;
     check_names(&source)?;
+    expansion.normalize_members(&mut source)?;
     let mut report = RenderReport::default();
     let mut speed_warnings = None;
     let mut unsupported = BTreeSet::new();

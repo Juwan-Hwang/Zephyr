@@ -1,7 +1,7 @@
 //! Expand a bounded provider snapshot before conversion. Keep the source
 //! coordinates of each member so later comparisons never depend on its name.
 pub mod plan;
-use super::render::TranslationIssue;
+use super::{paths::RepeatedMember, render::TranslationIssue};
 use serde_yaml::{Mapping, Value};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,9 +19,71 @@ pub struct ProviderNode {
 
 pub(super) struct Expansion {
     pub own: usize,
+    pub repeated: Vec<RepeatedMember>,
     pub automatic: Vec<usize>,
     pub origins: BTreeMap<usize, ProviderNode>,
     pub sources: BTreeMap<usize, [u8; 32]>,
+}
+
+impl Expansion {
+    // Called only after checking the entire source namespace. Two distinct
+    // nodes with the same tag must never be conflated here.
+    pub(super) fn normalize_members(&mut self, source: &mut Value) -> Result<(), TranslationIssue> {
+        let Some(groups) = source.get_mut("proxy-groups") else {
+            return Ok(());
+        };
+        for (group, node) in groups
+            .as_sequence_mut()
+            .ok_or(INVALID)?
+            .iter_mut()
+            .enumerate()
+        {
+            if host_group(node)? {
+                continue;
+            }
+            let manual = node.get("type").and_then(Value::as_str) == Some("select");
+            let Some(proxies) = node.get_mut("proxies") else {
+                continue;
+            };
+            let members = proxies.as_sequence_mut().ok_or(INVALID)?;
+            let mut seen = BTreeMap::new();
+            let start = self.repeated.len();
+            for (expanded, item) in members.iter().enumerate() {
+                let tag = item.as_str().ok_or(INVALID)?;
+                if let Some(&retained) = seen.get(tag) {
+                    if !manual {
+                        return Err(TranslationIssue::RepeatedAutomaticMember(group));
+                    }
+                    self.repeated.push(RepeatedMember {
+                        group,
+                        expanded,
+                        retained,
+                    });
+                } else {
+                    seen.insert(tag, seen.len());
+                }
+            }
+            if start != self.repeated.len() {
+                let mut duplicates = self
+                    .repeated
+                    .iter()
+                    .skip(start)
+                    .map(|v| v.expanded)
+                    .peekable();
+                let mut index = 0;
+                members.retain(|_| {
+                    let keep = duplicates.next_if_eq(&index).is_none();
+                    index += 1;
+                    keep
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn host_group(group: &Value) -> Result<bool, TranslationIssue> {
+    Ok(name(group)? == "ZEPHYR-SPEED-TEST" && group.get("x-zephyr-owner").is_some())
 }
 
 impl super::render::Translation {
@@ -124,7 +186,7 @@ fn expand_group(
     budget: &mut Budget,
 ) -> Result<(), TranslationIssue> {
     // Leave the host group intact for its separate owner/credential check.
-    if name(group)? == "ZEPHYR-SPEED-TEST" && group.get("x-zephyr-owner").is_some() {
+    if host_group(group)? {
         return Ok(());
     }
     let fields = group.as_mapping_mut().ok_or(INVALID)?;
@@ -288,6 +350,7 @@ pub(super) fn expand(
     automatic.extend(batches.into_values().flatten());
     Ok(Expansion {
         own,
+        repeated: Vec::new(),
         origins,
         sources,
         automatic,
@@ -452,6 +515,82 @@ mod tests {
                     provider: 1,
                     member: 0
                 })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selectors_keep_first_occurrence_and_record_expanded_positions() -> Result<(), &'static str> {
+        for (spec, expected, repeated) in [
+            (
+                "proxies: [E], include-all: true",
+                json!(["E", "B", "Q", "P"]),
+                vec![(2, 0)],
+            ),
+            (
+                "use: [z,z,a,z,a]",
+                json!(["P", "Q"]),
+                vec![(1, 0), (3, 0), (4, 1)],
+            ),
+            (
+                "proxies: [E,E,B,B], default-selected: B",
+                json!(["E", "B"]),
+                vec![(1, 0), (3, 1)],
+            ),
+        ] {
+            let source = SOURCE.replace("use: [z,a]", spec);
+            let config = candidate(&source, &[("a", BODY)])?;
+            let output: serde_json::Value =
+                serde_json::from_slice(config.bytes()).map_err(|_e| "output")?;
+            assert_eq!(output.pointer("/outbounds/0/outbounds"), Some(&expected));
+            if spec.contains("default-selected") {
+                assert_eq!(output.pointer("/outbounds/0/default"), Some(&json!("B")));
+            }
+            assert_eq!(
+                config.paths().repeated,
+                repeated
+                    .into_iter()
+                    .map(|(expanded, retained)| RepeatedMember {
+                        group: 0,
+                        expanded,
+                        retained
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_or_weighted_repetitions_block_before_conversion() -> Result<(), TranslationIssue> {
+        let build = crate::singbox::render::tests::build("1.14.10")?;
+        for (spec, body, issue) in [
+            (
+                "type: load-balance, use: [z,a,z]",
+                BODY.to_owned(),
+                TranslationIssue::RepeatedAutomaticMember(0),
+            ),
+            (
+                "type: select, use: [z,a]",
+                BODY.replace("name: Q", "name: P"),
+                TranslationIssue::AmbiguousMember(0),
+            ),
+        ] {
+            let providers = Providers {
+                proxies: vec![("a".to_owned(), body.into_bytes())],
+                ..Providers::default()
+            };
+            let source = SOURCE.replace("type: select, use: [z,a]", spec);
+            assert_eq!(
+                crate::singbox::render::translate(
+                    &source,
+                    &build,
+                    providers,
+                    NativeTrust::Unconfirmed
+                )
+                .err(),
+                Some(issue)
             );
         }
         Ok(())
