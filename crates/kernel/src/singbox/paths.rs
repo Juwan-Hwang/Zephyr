@@ -1414,6 +1414,24 @@ mod tests {
     }
 
     #[test]
+    fn localhost_proxy_never_inherits_the_upstream_node_resolver() -> Result<(), PathIssue> {
+        for extra in ["", "dns: {enable: true, nameserver: ['127.0.0.1:1153']}\n",
+            "ipv6: false\ndns: {enable: true, nameserver: ['127.0.0.1:1153'], proxy-server-nameserver: ['127.0.0.1:1253']}\n"] {
+            let text = format!("{SOURCE}{extra}").replace("b.invalid", "localhost");
+            let mut candidate = bound(&text)?;
+            assert_eq!(candidate.audit_dns(), Ok(()));
+            let resolver = candidate.managed.0.output.pointer_mut("/outbounds/3/domain_resolver").ok_or(PathIssue::Graph)?;
+            assert_eq!(*resolver, json!({"server":"local-hosts","strategy":"ipv4_only"}));
+            *resolver = json!({"server":"dns-0","strategy":"ipv4_only"});
+            assert_eq!(candidate.audit_dns(), Err(ImpactCode::ProtectionLost));
+            for alias in ["LOCALHOST", "localhost.", "LocalHost."] {
+                assert!(bound(&text.replace("localhost", alias)).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn incoming_aaaa_requires_both_dns_and_global_ipv6_on_either_listener_family(
     ) -> Result<(), PathIssue> {
         for address in ["127.0.0.1:1053", "[::1]:1053"] {

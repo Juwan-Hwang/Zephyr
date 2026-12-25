@@ -28,6 +28,7 @@ pub(super) fn supply_local_address(source: &Yaml, output: &mut Json) -> Result<(
     if source.get("hosts").is_some() {
         return Err(LOST);
     }
+    bind_local_nodes(source, output)?;
     output
         .pointer_mut("/dns/servers")
         .and_then(Json::as_array_mut)
@@ -428,6 +429,64 @@ fn domain_node(node: &Json) -> bool {
         .is_some_and(|s| s.parse::<IpAddr>().is_err())
 }
 
+// Proxy servers are not client destinations. The pinned source core treats
+// the exact node address specially, but a rooted spelling can go upstream
+// and a case variant can fail to connect. Never fold those paths together.
+fn local_node(node: &Json) -> Result<bool, ImpactCode> {
+    if node.get("detour").is_some() {
+        return Ok(false);
+    }
+    let address = node
+        .get("server")
+        .or_else(|| node.pointer("/peers/0/address"));
+    match address.and_then(Json::as_str) {
+        Some("localhost") => Ok(true),
+        Some(name) if name.trim_end_matches('.').eq_ignore_ascii_case("localhost") => Err(LOST),
+        _ => Ok(false),
+    }
+}
+
+fn local_dial() -> Json {
+    json!({"server":"local-hosts","strategy":"ipv4_only"})
+}
+
+fn bind_local_nodes(source: &Yaml, output: &mut Json) -> Result<(), ImpactCode> {
+    let native = native_tags(source);
+    for section in ["outbounds", "endpoints"] {
+        for node in output
+            .get_mut(section)
+            .and_then(Json::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if local_node(node)? {
+                if native.contains(node.get("tag").and_then(Json::as_str).ok_or(LOST)?)
+                    || node
+                        .pointer("/domain_resolver/strategy")
+                        .is_some_and(|v| v == "ipv6_only")
+                {
+                    return Err(LOST);
+                }
+                node.as_object_mut()
+                    .ok_or(LOST)?
+                    .insert("domain_resolver".to_owned(), local_dial());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn native_tags(source: &Yaml) -> BTreeSet<&str> {
+    source
+        .get("proxies")
+        .and_then(Yaml::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter(|v| v.get("type").and_then(Yaml::as_str) == Some(crate::canonical::NATIVE_TYPE))
+        .filter_map(|v| v.get("name")?.as_str())
+        .collect()
+}
+
 fn resolver_tag(node: &Json) -> Option<&str> {
     let value = node.get("domain_resolver")?;
     value.as_str().or_else(|| value.get("server")?.as_str())
@@ -552,14 +611,7 @@ pub(super) fn scope_resolvers(source: &Yaml, output: &mut Json) -> Result<(), Im
     let proxy = default.as_str().ok_or(LOST)?.to_owned();
     *default = dial(source, &main);
     let dedicated = !strings(dns.get("proxy-server-nameserver"))?.is_empty();
-    let native: BTreeSet<_> = source
-        .get("proxies")
-        .and_then(Yaml::as_sequence)
-        .into_iter()
-        .flatten()
-        .filter(|v| v.get("type").and_then(Yaml::as_str) == Some(crate::canonical::NATIVE_TYPE))
-        .filter_map(|v| v.get("name")?.as_str())
-        .collect();
+    let native = native_tags(source);
     for key in ["outbounds", "endpoints"] {
         for node in output
             .get_mut(key)
@@ -710,12 +762,16 @@ impl BoundRules {
         if source.get("ipv6").is_some_and(|v| !v.is_bool()) {
             return Err(LOST);
         }
-        if v4_only(source) {
-            for item in ["outbounds", "endpoints"]
-                .into_iter()
-                .filter_map(|k| output.get(k)?.as_array())
-                .flatten()
-            {
+        for item in ["outbounds", "endpoints"]
+            .into_iter()
+            .filter_map(|k| output.get(k)?.as_array())
+            .flatten()
+        {
+            if local_node(item)? {
+                if item.get("domain_resolver") != Some(&local_dial()) {
+                    return Err(LOST);
+                }
+            } else if v4_only(source) {
                 if let Some(entry) = item.get("domain_resolver") {
                     if entry != &dial(source, resolver_tag(item).ok_or(LOST)?) {
                         return Err(LOST);
@@ -788,7 +844,7 @@ impl BoundRules {
             {
                 return Err(LOST);
             }
-            if domain_node(node) && node.get("detour").is_none() {
+            if domain_node(node) && node.get("detour").is_none() && !local_node(node)? {
                 let expected_tag = proxy.as_deref().unwrap_or(&main);
                 if resolver_tag(node).unwrap_or(&main) != expected_tag
                     || (proxy.is_none() && split_policy(source))
