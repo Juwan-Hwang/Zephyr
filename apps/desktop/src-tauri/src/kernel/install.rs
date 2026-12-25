@@ -417,8 +417,7 @@ async fn prepare(
         if !jobs.active(worker) {
             return Err(Failure::Cancelled);
         }
-        let candidate =
-            StagedBuild::pinned(&directory, kind, &bytes).map_err(|_error| Failure::Integrity)?;
+        let candidate = StagedBuild::stage(&directory, kind, &bytes)?;
         drop(bytes);
         let mut publishing = false;
         let installed = candidate

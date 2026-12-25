@@ -58,6 +58,12 @@ impl StagedBuild {
         Self::extract(root, plan, bytes)
     }
 
+    /// Only integrity errors from the archive reader and file verification
+    /// implicate the downloaded build. Preserve local filesystem failures.
+    pub fn stage(root: &Path, kind: KernelKind, bytes: &[u8]) -> Result<Self, transfer::Failure> {
+        Self::pinned(root, kind, bytes).map_err(stage_failure)
+    }
+
     fn extract(root: &Path, plan: InstallPlan, bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() as u64 != plan.size
             || hex::encode(Sha256::digest(bytes)) != plan.expected_sha256.as_str()
@@ -154,6 +160,17 @@ impl StagedBuild {
     }
 }
 
+fn stage_failure(error: io::Error) -> transfer::Failure {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    ) {
+        transfer::Failure::Integrity
+    } else {
+        transfer::Failure::Store
+    }
+}
+
 fn private_workspace(parent: &Path, prefix: &str) -> io::Result<TempDir> {
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
@@ -172,7 +189,7 @@ fn child_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
         Err(error) => return Err(error),
     }
     if !path.symlink_metadata()?.is_dir() {
-        return Err(invalid());
+        return Err(io::ErrorKind::NotADirectory.into());
     }
     Ok(path)
 }
@@ -414,7 +431,14 @@ impl Extraction<'_> {
         let mut output = options
             .create_new(true)
             .write(true)
-            .open(self.dir.join(name))?;
+            .open(self.dir.join(name))
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    invalid()
+                } else {
+                    error
+                }
+            })?;
         let mut buffer = [0; 16384];
         let mut written = 0;
         loop {

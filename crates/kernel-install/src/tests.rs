@@ -78,6 +78,26 @@ fn publishes_complete_sets_and_preserves_previous_library() -> TestResult {
 }
 
 #[test]
+fn wrong_digest_and_unwritable_staging_have_distinct_repair_paths() -> TestResult {
+    use transfer::Failure;
+    let root = tempfile::tempdir()?;
+    let (plan, mut bytes) = fixture(b"first", false)?;
+    let home = root.path().join(plan.kind.id());
+    fs::create_dir(&home)?;
+    fs::write(home.join(".staging"), b"occupied")?;
+    let classify = |input: &[u8]| {
+        StagedBuild::extract(root.path(), plan.clone(), input)
+            .err()
+            .map(stage_failure)
+    };
+    assert_eq!(classify(&bytes), Some(Failure::Store));
+    *bytes.first_mut().ok_or("empty archive")? ^= 1;
+    assert_eq!(classify(&bytes), Some(Failure::Integrity));
+    assert!(!home.join("versions").exists());
+    Ok(())
+}
+
+#[test]
 fn rejects_unpinned_incomplete_or_duplicate_files_without_leaving_candidates() -> TestResult {
     let root = tempfile::tempdir()?;
     let (plan, mut bytes) = fixture(b"first", false)?;
