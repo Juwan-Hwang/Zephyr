@@ -49,7 +49,11 @@ impl<'a> NativeConfig<'a> {
             network_access: true,
             ..NativeEffects::default()
         };
-        inspect_controller(&view, &mut effects)?;
+        let mut bindings = BTreeSet::new();
+        if let Some(controller) = inspect_controller(&view)? {
+            effects.private_controller = true;
+            bindings.insert((controller, Transport::Tcp));
+        }
         if let Some(inbounds) = view.get("inbounds") {
             for (index, inbound) in inbounds
                 .as_array()
@@ -58,6 +62,12 @@ impl<'a> NativeConfig<'a> {
                 .enumerate()
             {
                 let address = listener(inbound).ok_or(NativeIssue::Listener(index))?;
+                let networks = transports(inbound).ok_or(NativeIssue::Listener(index))?;
+                for network in networks {
+                    if !bindings.insert((address, *network)) {
+                        return Err(NativeIssue::Listener(index));
+                    }
+                }
                 effects.listeners.push(address);
             }
         }
@@ -85,6 +95,7 @@ impl<'a> NativeConfig<'a> {
             }
         }
         effects.local_rule_sets = dependencies.len();
+        remove_inert_options(&mut view);
         inspect_resources(&view, None)?;
         Ok(Self {
             bytes,
@@ -107,7 +118,7 @@ impl<'a> NativeConfig<'a> {
     }
 }
 
-fn inspect_controller(view: &Value, effects: &mut NativeEffects) -> Result<(), NativeIssue> {
+fn inspect_controller(view: &Value) -> Result<Option<SocketAddr>, NativeIssue> {
     if let Some(api) = view.pointer("/experimental/clash_api") {
         let controller = api
             .get("external_controller")
@@ -121,9 +132,68 @@ fn inspect_controller(view: &Value, effects: &mut NativeEffects) -> Result<(), N
         {
             return Err(NativeIssue::Controller);
         }
-        effects.private_controller = true;
+        return Ok(controller);
     }
-    Ok(())
+    Ok(None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Transport {
+    Tcp,
+    Udp,
+}
+
+fn transports(value: &Value) -> Option<&'static [Transport]> {
+    // SOCKS UDP associations allocate a separate socket on demand. Only
+    // direct binds a UDP socket at the configured port on startup.
+    if value.get("type")?.as_str()? != "direct" {
+        return Some(&[Transport::Tcp]);
+    }
+    let Some(network) = value.get("network") else {
+        return Some(&[Transport::Tcp, Transport::Udp]);
+    };
+    let items = network
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(network), Vec::as_slice);
+    let mut tcp = false;
+    let mut udp = false;
+    for item in items {
+        match item.as_str()? {
+            "tcp" => tcp = true,
+            "udp" => udp = true,
+            _ => return None,
+        }
+    }
+    match (tcp, udp) {
+        (true, false) => Some(&[Transport::Tcp]),
+        (false, true) => Some(&[Transport::Udp]),
+        _ => Some(&[Transport::Tcp, Transport::Udp]),
+    }
+}
+
+fn remove_inert_options(view: &mut Value) {
+    if let Some(root) = view.as_object_mut() {
+        for key in ["services", "endpoints"] {
+            if root
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                root.remove(key);
+            }
+        }
+    }
+    if let Some(experimental) = view.get_mut("experimental").and_then(Value::as_object_mut) {
+        if experimental
+            .get("cache_file")
+            .and_then(Value::as_object)
+            .is_some_and(|cache| {
+                cache.len() == 1 && cache.get("enabled").and_then(Value::as_bool) == Some(false)
+            })
+        {
+            experimental.remove("cache_file");
+        }
+    }
 }
 
 fn listener(value: &Value) -> Option<SocketAddr> {
@@ -225,6 +295,62 @@ mod tests {
         let empty = NativeConfig::inspect(b"{}").map_err(|_error| "no controller")?;
         assert!(!empty.effects().private_controller);
         assert!(empty.effects().listeners.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_inbound_index_is_reported_without_exposing_controller() {
+        let http = r#"{"type":"http","listen":"127.0.0.1","listen_port":8080}"#;
+        let socks = r#"{"type":"socks","listen":"127.0.0.1","listen_port":8080}"#;
+        let udp = r#"{"type":"direct","listen":"127.0.0.1","listen_port":8080,"network":"udp"}"#;
+        let both = r#"{"type":"direct","listen":"127.0.0.1","listen_port":8080}"#;
+        for (left, right) in [(http, socks), (udp, udp), (udp, both), (both, http)] {
+            let doc = format!(r#"{{"inbounds":[{left},{right}]}}"#);
+            assert_eq!(
+                NativeConfig::inspect(doc.as_bytes()).err(),
+                Some(NativeIssue::Listener(1))
+            );
+        }
+        let controller =
+            r#""experimental":{"clash_api":{"external_controller":"127.0.0.1:8080","secret":"x"}}"#;
+        let conflict = format!(r#"{{{controller},"inbounds":[{http}]}}"#);
+        assert_eq!(
+            NativeConfig::inspect(conflict.as_bytes()).err(),
+            Some(NativeIssue::Listener(0))
+        );
+        for doc in [
+            format!(r#"{{{controller},"inbounds":[{udp}]}}"#),
+            format!(r#"{{"inbounds":[{http},{udp}]}}"#),
+        ] {
+            assert!(NativeConfig::inspect(doc.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn only_exact_inert_options_are_allowed_and_original_bytes_stay_intact(
+    ) -> Result<(), NativeIssue> {
+        for doc in [
+            r#"{"services": []}"#,
+            r#"{"endpoints": []}"#,
+            r#"{"experimental":{"cache_file":{"enabled":false}}}"#,
+        ] {
+            assert_eq!(
+                NativeConfig::inspect(doc.as_bytes())?.bytes(),
+                doc.as_bytes()
+            );
+        }
+        for doc in [
+            r#"{"services": {}}"#,
+            r#"{"services": [{}]}"#,
+            r#"{"endpoints":[{}]}"#,
+            r#"{"outbounds":[{"services":[]}]}"#,
+            r#"{"cache_file":{"enabled":false}}"#,
+            r#"{"experimental":{"cache_file":{"enabled":true}}}"#,
+            r#"{"experimental":{"cache_file":{"enabled":false,"path":"other"}}}"#,
+            r#"{"experimental":{"cache_file":{"enabled":"false"}}}"#,
+        ] {
+            assert!(NativeConfig::inspect(doc.as_bytes()).is_err());
+        }
         Ok(())
     }
 
