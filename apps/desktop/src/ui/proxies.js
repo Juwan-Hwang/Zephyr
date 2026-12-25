@@ -32,6 +32,8 @@ import { postRestartRecovery, restartedProfile, withPageBusy } from './lifecycle
 import { activeProfile, currentProfile, runningProfileSwitches } from './active-profile.js';
 import { readRunningProfile } from './running-profile.js';
 import { startObservedGroupWatcher, stopObservedGroupWatcher, resetObservedGroup } from './observed-group.js';
+import { createLiveSync, createIdleGate } from './live-sync.js';
+import { filterTimedOut, filterBySearch, groupMembersKey, keepListedRecords, lastDelayOf as historyLastDelay, planLiveUpdate } from './proxies-live.js';
 import { renderTunStatus } from './tun-status.js';
 import { syncTunMirrors } from './tun.js';
 import { holdWidth, holdWidthSoon, releaseWidth } from './reserve-width.js';
@@ -357,12 +359,24 @@ function unlockCandidates() {
     const proxies = /** @type {Record<string, any>} */ (st.data?.proxies || {});
     // The whole group, as the speed test takes it: not only the nodes the
     // search box or the timeout filter leaves on screen.
-    const nodes = (/** @type {string[]} */ (st.all || st.proxies || []))
+    // A background read keeps st.data current while its redraw waits for the
+    // user: the group's members come from that read too, so a provider update
+    // is offered before the cards catch up.
+    const freshMembers = proxies[st.mainGroup]?.all;
+    // An emptied group counts as moved too: its old members are not offered.
+    const membersMoved = Array.isArray(freshMembers)
+        && groupMembersKey(st.data, st.mainGroup) !== st.membersKey;
+    const members = membersMoved ? [...new Set(/** @type {string[]} */ (freshMembers))] : (st.all || st.proxies || []);
+    const nodes = (/** @type {string[]} */ (members))
         // No latency prerequisite: the check selects the node by JSON and
         // reads its record through the collection, so any real name works.
         .filter((name) => isUnlockLeaf(name, proxies[name]))
         .map((name) => ({ name, type: String(proxies[name].type) }));
-    const current = resolveLeafNode(st.current || '', proxies) || st.current || '';
+    // The node in use as the background read saw it (the core moved it while
+    // the redraw waits), unless the user switched since: their click updates
+    // st.current, which the read then no longer describes.
+    const selected = st.liveNow && st.liveNow.over === st.current ? st.liveNow.name : st.current;
+    const current = resolveLeafNode(selected || '', proxies) || selected || '';
     // A nested group (Proxy -> Auto -> US) carries traffic through a leaf
     // that is not a direct member: offer it too, so the node in use can be
     // compared (the diagnostic group includes every leaf).
@@ -407,7 +421,19 @@ function applyLatencySortToDom(finalPass = false) {
     const cards = Array.from(container.children);
     if (cards.length === 0) return;
 
-    cards.sort((a, b) => {
+    sortCardsByLatency(cards, finalPass).forEach((card, idx) => {
+        (/** @type {HTMLElement} */ (card)).style.order = String(idx);
+    });
+}
+
+/**
+ * The order applyLatencySortToDom gives the cards (a sorted copy).
+ * @param {Element[]} cards
+ * @param {boolean} finalPass
+ * @returns {Element[]}
+ */
+function sortCardsByLatency(cards, finalPass) {
+    return [...cards].sort((a, b) => {
         const baseA = parseInt((/** @type {HTMLElement} */ (a)).dataset.baseOrder || '0', 10);
         const baseB = parseInt((/** @type {HTMLElement} */ (b)).dataset.baseOrder || '0', 10);
 
@@ -434,10 +460,42 @@ function applyLatencySortToDom(finalPass = false) {
         if (latA !== latB) return latA - latB;
         return baseA - baseB;
     });
+}
 
-    cards.forEach((card, idx) => {
-        (/** @type {HTMLElement} */ (card)).style.order = String(idx);
+/**
+ * Whether the latency sort on screen no longer matches the cards' figures
+ * (a background re-read changed them): the cards would move on the next sort.
+ * @param {HTMLElement} container
+ * @returns {boolean}
+ */
+function latencyOrderStale(container) {
+    if (appStore.get('currentSortMode') !== 'latency') return false;
+    const cards = Array.from(container.children);
+    const byShown = [...cards].sort((a, b) => (Number.parseInt((/** @type {HTMLElement} */ (a)).style.order || '0', 10) - Number.parseInt((/** @type {HTMLElement} */ (b)).style.order || '0', 10)));
+    const wanted = sortCardsByLatency(cards, true);
+    return wanted.some((card, idx) => card !== byShown[idx]);
+}
+
+/**
+ * Whether the speed sort the render drew no longer matches the download
+ * results (one was dropped since): the cards would move on the next render.
+ * @param {any} snap
+ * @returns {boolean}
+ */
+function speedOrderStale(snap) {
+    if (!Array.isArray(snap?.proxies)) return false;
+    // From the group's own order, as a render sorts: nodes left unmeasured
+    // keep that order, not the one the speed sort gave them.
+    const shown = new Set(snap.proxies);
+    const seen = new Set();
+    const fromGroup = (Array.isArray(snap.all) ? snap.all : []).filter((/** @type {string} */ name) => {
+        if (!shown.has(name) || seen.has(name)) return false;
+        seen.add(name);
+        return true;
     });
+    const wanted = fromGroup.length === snap.proxies.length ? fromGroup : [...snap.proxies];
+    sortBySpeed(wanted);
+    return wanted.some((/** @type {string} */ name, /** @type {number} */ idx) => name !== snap.proxies[idx]);
 }
 
 /** Debounced version of applyLatencySortToDom for frequent updates during testing. */
@@ -495,6 +553,9 @@ async function updateSmartScore(nodeName, latencyMs, success, revision) {
     try {
         if (revision !== _diagnosticConfigRevision) return;
         const score = await smartScore(nodeName, latencyMs, success);
+        // The backend holds this sample now: a rank read asked for before it
+        // must not paint its older scores over this badge.
+        ++_scoreReplySeq;
         if (revision !== _diagnosticConfigRevision) return;
         const rounded = Math.round(score);
         if (rounded === 0) return; // No meaningful score yet
@@ -515,6 +576,50 @@ async function updateSmartScore(nodeName, latencyMs, success, revision) {
     }
 }
 
+/**
+ * Show the backend's scores on the cards' badges.
+ * @param {HTMLElement} container
+ * @param {Array<{ name: string, score: number }>} rankings
+ */
+function paintScoreBadges(container, rankings) {
+    const scoreMap = new Map(rankings.map((r) => [r.name, Math.round(r.score)]));
+    container.querySelectorAll('[data-name]').forEach((wrapper) => {
+        if (!(wrapper instanceof HTMLElement)) return;
+        const score = scoreMap.get(wrapper.dataset.name || '');
+        const badge = wrapper.querySelector('[data-score-badge]');
+        if (!badge) return;
+        // A node the backend no longer scores (history cleared, or no
+        // meaningful score yet) shows no badge, not the score it once had.
+        if (score === undefined || score === 0) {
+            if (badge.textContent !== '') badge.textContent = '';
+            badge.classList.remove('score-medium', 'score-low');
+            return;
+        }
+        // Smart-mode background reads call this every idle read: only a
+        // changed score or tier touches the badge.
+        const text = String(score);
+        if (badge.textContent !== text) badge.textContent = text;
+        badge.classList.toggle('score-medium', score >= 40 && score < 70);
+        badge.classList.toggle('score-low', score < 40);
+    });
+}
+
+/** The newest score read asked for, by a backfill or a smart sort: an older
+ * reply does not repaint the badges a newer one set (or cleared). */
+let _scoreReplySeq = 0;
+
+/**
+ * Read the backend's scores and show them on the badges, unless a newer score
+ * read was asked for meanwhile or `current()` says the cards changed.
+ * @param {HTMLElement} container
+ * @param {() => boolean} current
+ */
+async function paintFreshScores(container, current) {
+    const scoreSeq = ++_scoreReplySeq;
+    const rankings = await smartRank();
+    if (current() && scoreSeq === _scoreReplySeq && Array.isArray(rankings)) paintScoreBadges(container, rankings);
+}
+
 /** Backfill smart score badges from backend after render.
  * @param {HTMLElement} container
  */
@@ -532,42 +637,52 @@ async function backfillSmartScores(container) {
             try { smartEnabled = await syncSmartFromEngine(); } catch { /* not enabled */ }
         }
         if (!smartEnabled || !current()) return;
-
-        const rankings = await smartRank();
-        if (!current() || !Array.isArray(rankings) || rankings.length === 0) return;
-        const scoreMap = new Map(rankings.map((r) => [r.name, Math.round(r.score)]));
-        container.querySelectorAll('[data-name]').forEach((wrapper) => {
-            if (!(wrapper instanceof HTMLElement)) return;
-            const name = wrapper.dataset.name;
-            const score = scoreMap.get(name || '');
-            if (score === undefined || score === 0) return;
-            const badge = wrapper.querySelector('[data-score-badge]');
-            if (!badge) return;
-            badge.textContent = String(score);
-            badge.classList.remove('score-medium', 'score-low');
-            if (score >= 70) { /* default green */ }
-            else if (score >= 40) badge.classList.add('score-medium');
-            else badge.classList.add('score-low');
-        });
+        await paintFreshScores(container, current);
     } catch {
         // Silently ignore — scores are non-critical
     }
 }
 
-/** Sort DOM cards by smart score (descending), using backend rank data. */
-export async function applySmartSortToDom() {
-    if (appStore.get('currentSortMode') !== 'smart') return;
+/** The newest smart sort asked for (older rank replies are dropped). */
+let _smartSortSeq = 0;
+
+/**
+ * Sort DOM cards by smart score (descending), using backend rank data.
+ * @param {() => boolean} [canApply] checked again once the ranks are in, before
+ *   any card moves (a background sort gives way to the user meanwhile)
+ * @returns {Promise<boolean>} whether the cards were sorted
+ */
+export async function applySmartSortToDom(canApply) {
+    if (appStore.get('currentSortMode') !== 'smart') return false;
     const container = document.getElementById('proxies-list');
-    if (!container) return;
+    if (!container) return false;
     const cards = Array.from(container.children);
     const renderAtStart = _renderGeneration;
-    if (cards.length === 0) return;
+    if (cards.length === 0) return false;
+    // Rank replies may not come back in order: only the newest sort applies.
+    const sortSeq = ++_smartSortSeq;
+    const scoreSeq = ++_scoreReplySeq;
+    const ownsBadges = () => scoreSeq === _scoreReplySeq;
 
     try {
         const rankings = await smartRank();
         if (appStore.get('currentSortMode') !== 'smart' || renderAtStart !== _renderGeneration
-            || document.getElementById('proxies-list') !== container) return;
-        if (!rankings || rankings.length === 0) return;
+            || document.getElementById('proxies-list') !== container || sortSeq !== _smartSortSeq) return false;
+        if (canApply && !canApply()) {
+            // A background sort that gave way to the user: sort once they
+            // leave the list, not only on the next periodic read (unless the
+            // page is gone: its next visit renders afresh).
+            // A read still running (this may be its own sort) would drop
+            // one asked for now: queue it after that read.
+            queueLiveRetryAfterSync(container);
+            return false;
+        }
+        if (!Array.isArray(rankings) || rankings.length === 0) {
+            // Nothing scored: the group's own order, and no stale badges.
+            cards.forEach((card) => { (/** @type {HTMLElement} */ (card)).style.order = (/** @type {HTMLElement} */ (card)).dataset.baseOrder || '0'; });
+            if (Array.isArray(rankings) && ownsBadges()) paintScoreBadges(container, rankings);
+            return true;
+        }
 
         // Build name -> rank map from backend results
         const rankMap = new Map();
@@ -595,8 +710,15 @@ export async function applySmartSortToDom() {
         cards.forEach((card, idx) => {
             (/** @type {HTMLElement} */ (card)).style.order = String(idx);
         });
+        // The badges show the scores this order comes from. A newer score
+        // read already painted its own: keep this order and sort again from
+        // those scores once the list is idle, not a periodic read later.
+        if (ownsBadges()) paintScoreBadges(container, rankings);
+        else queueLiveRetryAfterSync(container);
+        return true;
     } catch {
         // Fallback: if smartRank fails, keep current order
+        return false;
     }
 }
 
@@ -2327,6 +2449,9 @@ async function retestSingleNode(name, latVal, btn) {
         if (!isLatestNodeTest(name, gen)) return;
         applyNodeLatency(name, delay);
         recordShownResult(name, delay);
+        // A background read holding older history must not paint over this
+        // figure while the smart sort below waits.
+        invalidateProxiesCache();
         // Mid-test re-renders replay the run's results; keep this newer figure there.
         if (appStore.get('isTestingLatency') || _testRunResults.has(name)) _testRunResults.set(name, delay);
         // Feed the smart score like a full test does, so the badge and smart order follow.
@@ -2731,8 +2856,15 @@ function setProxyHeaderMeta(meta) {
     if (!chip) return;
     const flashing = Date.now() < _hiddenChipUntil;
     const showChip = !!meta && meta.hideEnabled && (_showHiddenTimeouts || (flashing && meta.hidden > 0));
+    // A background count change rebuilds the chip: keyboard focus on its
+    // button moves to the new one rather than to <body>; one that hides it
+    // moves focus to the search field.
+    const hadFocus = chip.contains(document.activeElement);
     chip.classList.toggle('hidden', !showChip);
-    if (!showChip || !meta) return;
+    if (!showChip || !meta) {
+        if (hadFocus) document.getElementById('proxy-search')?.focus({ preventScroll: true });
+        return;
+    }
     chip.replaceChildren();
     const label = document.createElement('span');
     label.textContent = _showHiddenTimeouts ? '' : tFmt('hiddenTimeoutNodes', { count: String(meta.hidden) });
@@ -2744,6 +2876,7 @@ function setProxyHeaderMeta(meta) {
         renderProxies().catch(() => {});
     });
     if (label.textContent) chip.append(label, '·', btn); else chip.append(btn);
+    if (hadFocus) btn.focus({ preventScroll: true });
 }
 
 /** Circle with exclamation mark: the core could not be reached. */
@@ -3587,7 +3720,7 @@ export { stopProviderPoll, startProviderPoll };
  * @param {string|null} current
  * @returns {Promise<boolean>} true if in-place update was performed
  */
-async function updateProxiesInPlace(container, proxies, data, current) {
+async function updateProxiesInPlace(container, proxies, data, current, canApply = () => true) {
     const existingWrappers = Array.from(container.children);
     const existingNames = new Set(existingWrappers.map(w => (/** @type {HTMLElement} */ (w)).dataset.name));
     const newNames = new Set(proxies);
@@ -3611,6 +3744,10 @@ async function updateProxiesInPlace(container, proxies, data, current) {
     const wrapperMap = new Map();
     existingWrappers.forEach(w => { wrapperMap.set((/** @type {HTMLElement} */ (w)).dataset.name, w); });
 
+    // Smart order comes from the rankings: the cards keep the order they show
+    // until those are in, so a background sort that gives way to the user
+    // meanwhile leaves them where they were rather than in group order.
+    const smartOrder = appStore.get('currentSortMode') === 'smart';
     proxies.forEach((/** @type {string} */ name, /** @type {number} */ index) => {
         const wrapper = /** @type {HTMLElement} */ (wrapperMap.get(name));
         if (!wrapper) return;
@@ -3619,7 +3756,7 @@ async function updateProxiesInPlace(container, proxies, data, current) {
 
         (/** @type {HTMLElement} */ (wrapper)).dataset.index = String(index);
         (/** @type {HTMLElement} */ (wrapper)).dataset.baseOrder = `${index}`;
-        (/** @type {HTMLElement} */ (wrapper)).style.order = String(index);
+        if (!smartOrder) (/** @type {HTMLElement} */ (wrapper)).style.order = String(index);
         (/** @type {HTMLElement} */ (wrapper)).dataset.selected = isSelected ? '1' : '0';
         (/** @type {HTMLElement} */ (wrapper)).setAttribute('aria-selected', isSelected ? 'true' : 'false');
         const lastDelay = (proxy.history && proxy.history.length > 0) ? proxy.history[proxy.history.length - 1].delay : null;
@@ -3671,8 +3808,19 @@ async function updateProxiesInPlace(container, proxies, data, current) {
         }
     });
 
-    if (appStore.get('currentSortMode') === 'smart') {
-        await applySmartSortToDom();
+    if (smartOrder) {
+        // A background redraw's guard holds while the rankings load too.
+        const renderAtSort = _renderGeneration;
+        const sorting = applySmartSortToDom(canApply);
+        const sortSeq = _smartSortSeq;
+        const sorted = await sorting;
+        // The rankings could not be read: the group's order, unless the user
+        // came back (the cards stay put and sort once they leave), or a newer
+        // render, sort or sort mode owns the order now.
+        if (!sorted && renderAtSort === _renderGeneration && sortSeq === _smartSortSeq
+            && appStore.get('currentSortMode') === 'smart' && (!canApply || canApply())) {
+            wrapperMap.forEach((w) => { w.style.order = w.dataset.baseOrder || '0'; });
+        }
     } else {
         applyLatencySortToDom(true);
     }
@@ -3895,7 +4043,7 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
         // --- Click handler: switch proxy ---
         card.onclick = async () => {
             const providersAtClick = providerGeneration();
-            const cardCurrent = () => card.isConnected && container.dataset.proxyRender === String(_renderGeneration)
+            const cardCurrent = () => card.isConnected && cardsOnScreenCurrent(container)
                 && providersAtClick === providerGeneration() && container.dataset.proxyGroup === mainGroup
                 && !!_virtState.get(container)?.proxies?.includes(name);
             if (!cardCurrent()) return;
@@ -3972,6 +4120,10 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
                         // Only while the snapshot still lists the node: a
                         // refresh that dropped it keeps the core's choice.
                         if (snap && sameGroup && (snap.all || snap.proxies || []).includes(name)) snap.current = name;
+                        // The user's confirmed choice outranks what a background
+                        // read saw before it, also when they picked the node the
+                        // cards already showed (st.current did not change).
+                        if (snap && sameGroup) snap.liveNow = null;
                     }
 
                     // Save the selection for the profile it was clicked under.
@@ -4085,7 +4237,7 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
  * @returns {Promise<void>}
  */
 export function refreshProxies() {
-    return renderProxies().catch((err) => {
+    return renderProxies().then(() => {}, (err) => {
         proxyLogger.warn('renderProxies failed', err);
     });
 }
@@ -4094,7 +4246,7 @@ export function refreshProxies() {
  * Render the proxy node list. Supports in-place updates when the list
  * hasn't changed (for smooth latency re-testing) and full re-renders.
  */
-/** @type {Promise<void>|null} */
+/** @type {Promise<unknown>|null} */
 let _latestProxyRender = null;
 
 async function waitForProxyRender() {
@@ -4106,9 +4258,29 @@ async function waitForProxyRender() {
     }
 }
 
-export function renderProxies() {
-    const rendered = renderProxiesNow();
+/**
+ * @param {{ canApply?: () => boolean }} [options] canApply: a background
+ *   redraw's check, made again after each wait before any card changes
+ * @returns {Promise<'deferred'|'failed'|'empty'|void>} 'deferred': canApply
+ *   said no and nothing changed; 'failed': the core could not be read (error
+ *   state); 'empty': no group or node to show yet (an empty state)
+ */
+export function renderProxies(options = {}) {
+    const rendered = renderProxiesNow(options);
     _latestProxyRender = rendered;
+    // A list left in an error or empty state (or a render that threw) is
+    // drawn again by the background reads once the user is idle: a provider
+    // that fills in or a core that comes back is followed without a click.
+    const generation = _renderGeneration;
+    const owe = () => {
+        if (generation !== _renderGeneration) return;
+        _liveRedrawOwed = generation;
+        _liveOwedDeferred = false;
+        // A render the user or the app started: the read its state came
+        // from is not known, so the first background retry draws it again.
+        if (!options.canApply) _liveOwedRead = '';
+    };
+    rendered.then((outcome) => { if (outcome === 'failed' || outcome === 'empty') owe(); }, owe);
     return rendered;
 }
 
@@ -4145,7 +4317,8 @@ function snapshotCurrent(container, group, read, mark) {
     return held && held.mainGroup === group && typeof held.current === 'string' ? held.current : read;
 }
 
-async function renderProxiesNow() {
+/** @param {{ canApply?: () => boolean }} options */
+async function renderProxiesNow({ canApply } = {}) {
     const coreAtRender = coreReplacements();
     const container = document.getElementById('proxies-list');
     if (!container) { clearSpeedTestCandidates(); return; }
@@ -4157,8 +4330,31 @@ async function renderProxiesNow() {
     // A switch that lands while this render reads keeps its node in the
     // snapshot below (the click records it there).
     const switchMarkAtRender = proxySwitchMark();
+    // What the cards on screen hold before this render: a background redraw
+    // that gives way to the user leaves them as they were, still the current
+    // list (their clicks work) with the speed test still ready for them.
+    const cardsOwnedAtStart = container.dataset.proxyRender === String(_renderGen - 1);
+    // While a background redraw reads, those cards stay the user's: a click
+    // on one goes through (and the redraw then gives way to it).
+    if (canApply && cardsOwnedAtStart) _liveHeldCards = _renderGen;
+    const snapAtStart = _virtState.get(container);
+    const searchOwnedAtStart = snapAtStart?.searchEmpty !== undefined && snapAtStart.renderGen === _renderGen - 1;
+    const candidatesAtStart = _speedTestCandidates;
+    const yieldToUser = () => {
+        if (cardsOwnedAtStart) container.dataset.proxyRender = String(_renderGen);
+        if (searchOwnedAtStart && _virtState.get(container) === snapAtStart) snapAtStart.renderGen = _renderGen;
+        if ((cardsOwnedAtStart || searchOwnedAtStart) && candidatesAtStart?.core === coreAtRender) {
+            _checkingSpeedGroup = null;
+            _speedTestCandidates = candidatesAtStart;
+            paintSpeedTest();
+        }
+        return /** @type {const} */ ('deferred');
+    };
     // Membership may change while providers load, even within the same group.
-    clearSpeedTestCandidates(true);
+    // A background redraw over the user's cards keeps their speed test ready
+    // until it commits (it may still give way to them).
+    const holdCandidates = !!canApply && cardsOwnedAtStart;
+    if (!holdCandidates) clearSpeedTestCandidates(true);
     // Results landing after this point are newer than the history this render fetches.
     const resultMark = _shownResultSeq;
 
@@ -4167,6 +4363,7 @@ async function renderProxiesNow() {
         const proxiesPage = document.querySelector('[data-page="proxies"]');
         if (proxiesPage && !proxiesPage.classList.contains('hidden')) {
             startObservedGroupWatcher();
+            startProxiesLiveSync();
         }
     }
 
@@ -4181,6 +4378,8 @@ async function renderProxiesNow() {
     // A failing core API must reach the error state below, not leave "Loading nodes…" up forever.
     /** @type {any} */
     let data = null;
+    /** The proxies this render's read returned, before any kept record: only they retire results. @type {Record<string, any>} */
+    let observed = {};
     /** @type {any} */
     let config = null;
     let configurationPending = false;
@@ -4188,7 +4387,13 @@ async function renderProxiesNow() {
         getProxiesCached().then(getProxiesMerged), getConfigCached(),
     ]);
     if (proxyRead.status === 'fulfilled' && configRead.status === 'fulfilled') {
-        data = proxyRead.value;
+        // A background redraw over the user's cards keeps the records a
+        // provider read that failed this once left out, as the background
+        // read that asked for it did: the list stays usable rather than
+        // turning into "loading". A first render has no previous records.
+        data = canApply && cardsOwnedAtStart && snapAtStart?.data
+            ? keepListedRecords(proxyRead.value, snapAtStart.data) : proxyRead.value;
+        observed = proxyRead.value?.proxies || {};
         config = configRead.value;
     } else {
         configurationPending = proxyRead.status === 'rejected' && proxyRead.reason?.name === 'ProxyConfigurationPending';
@@ -4198,6 +4403,8 @@ async function renderProxiesNow() {
 
     // Guard: if a newer render started while fetching, abort — the newer render takes precedence.
     if (_renderGen !== _renderGeneration || coreAtRender !== coreReplacements()) return;
+    // A background redraw gives way to the user who came back meanwhile.
+    if (canApply && !canApply()) return yieldToUser();
 
     // Clear loading timeout — data fetch completed (success or failure)
     clearLoadingTimeout();
@@ -4254,6 +4461,7 @@ async function renderProxiesNow() {
     container.classList.remove('opacity-50');
 
     if (!data || !data.proxies) {
+        if (holdCandidates) clearSpeedTestCandidates(true);
         setProxyToolsHidden(true);
         retireListMarkers(container);
         suppressGroupExplanationBar();
@@ -4266,12 +4474,13 @@ async function renderProxiesNow() {
             actionLabel: t.restartCore || 'Restart Core',
             onAction: (b) => handleCoreRestart(b, 'error state'),
         }));
-        return;
+        return 'failed';
     }
 
     const isDirect = config?.mode?.toLowerCase() === 'direct';
     setProxyToolsHidden(isDirect);
     if (isDirect) {
+        if (holdCandidates) clearSpeedTestCandidates(true);
         retireListMarkers(container);
         suppressGroupExplanationBar();
         setProxyHeaderMeta(null);
@@ -4284,19 +4493,31 @@ async function renderProxiesNow() {
             actionLabel: t.switchToRuleMode || 'Rule',
             onAction: () => /** @type {HTMLElement|null} */ (document.querySelector('[data-mode="rule"]'))?.click(),
         }));
-        return;
+        // An empty state: the background reads draw the list again once the
+        // core leaves direct mode (a mode switch that failed half-way).
+        return 'empty';
     }
 
     // Use the user's explicit group selection or fall back to the resolver
     const preferredGroupName = appStore.get('uiGroupName') || null;
 
-    const proxyGroupsResult = await fetchProxyGroupsShared({
-        existingData: data,
-        existingConfig: config,
-        preferredGroupName,
-    });
+    // Settings name the active profile (the explanation bar's dismissals
+    // belong to it) and whether timeouts are hidden. Read with the groups, so
+    // nothing below waits: a background redraw decides here, before the group
+    // selector, the search or the speed test change, whether it goes ahead.
+    const [proxyGroupsResult, settings] = await Promise.all([
+        fetchProxyGroupsShared({
+            existingData: data,
+            existingConfig: config,
+            preferredGroupName,
+        }),
+        getSettingsCached(),
+    ]);
     // Guard: if a newer render started while fetching, abort.
     if (_renderGen !== _renderGeneration || coreAtRender !== coreReplacements()) return;
+    if (canApply && !canApply()) return yieldToUser();
+    // The redraw goes ahead from here: the old cards' speed test ends.
+    if (holdCandidates) clearSpeedTestCandidates(true);
     // Re-read after await: user may have switched language during fetch.
     t = /** @type {any} */ (translations)[currentLang] || {};
     if (!proxyGroupsResult) {
@@ -4306,7 +4527,7 @@ async function renderProxiesNow() {
         setProxyHeaderMeta(null);
         container.replaceChildren();
         container.appendChild(buildNoNodesState(t.noGroupsFound || 'No switchable proxy groups found'));
-        return;
+        return 'empty';
     }
 
     // Sync resolver state to appStore
@@ -4351,7 +4572,7 @@ async function renderProxiesNow() {
         setProxyHeaderMeta(null);
         container.replaceChildren();
         container.appendChild(buildNoNodesState(t.noGroupsFound || 'No switchable proxy groups found'));
-        return;
+        return 'empty';
     }
 
     let proxies = [...proxyGroupsResult.proxies]; // Mutable copy
@@ -4383,7 +4604,7 @@ async function renderProxiesNow() {
         suppressGroupExplanationBar();
         container.replaceChildren();
         container.appendChild(buildNoNodesState(t.noNodesYet || 'No nodes yet'));
-        return;
+        return 'empty';
     }
 
     // Provider nodes are now merged by getProxiesMerged() at the top of this
@@ -4410,7 +4631,7 @@ async function renderProxiesNow() {
         // with the undefined sentinel and cause a false exhaustion match.
         if (_providerPollExhaustedGroup !== undefined && _providerPollExhaustedGroup === uiGroupName) {
             renderProviderPollExhausted(container, t);
-            return;
+            return 'empty';
         }
         renderProxiesLoading(container, t.loadingNodes);
         // Gate poll startup on the Proxies page being active and the document
@@ -4443,15 +4664,16 @@ async function renderProxiesNow() {
     stopProviderPoll();
     if (showMembersAfterPoll && uiGroupName) _providerPollExhaustedGroup = uiGroupName;
 
-    // Render the group explanation bar (observed/effective vs ui group mismatch indicator)
-    // Membership is already resolved. Publish it before the settings read so
-    // a confirmation cannot compare itself with an older provider snapshot.
+    // Membership is resolved: publish it (nothing below waits before the cards
+    // are drawn, so a confirmation cannot compare itself with an older snapshot).
     _checkingSpeedGroup = null;
-    reconcileSpeedResults(data?.proxies || {});
+    // A record kept from an earlier read is not evidence of the node's
+    // adapter now: only what this read returned retires a result.
+    reconcileSpeedResults(observed);
     // The collection may come from the cache, older than a check that just
     // confirmed its node: a node it shows another adapter for is read again
     // before anything is dropped.
-    reconcileUnlockResults(data?.proxies || {}, { cached: true });
+    reconcileUnlockResults(observed, { cached: true });
     /** Every member of the group, before the timeout filter and the search. */
     const groupNames = [...new Set(/** @type {string[]} */ (proxies))];
     _speedTestCandidates = {
@@ -4459,12 +4681,7 @@ async function renderProxiesNow() {
         names: [...new Set(proxies)].filter((name) => data?.proxies?.[name]?.type && isRealOutboundNode(name, data.proxies[name]) && canProbeProxyName(name)),
         core: coreAtRender,
     };
-    // Settings name the active profile (the explanation bar's dismissals belong to it)
-    // and whether timeouts are hidden.
-    const settings = await getSettingsCached();
-    // Guard: if a newer render started while fetching, abort.
-    if (_renderGen !== _renderGeneration || coreAtRender !== coreReplacements()) return;
-    // A switch that landed while this render waited for settings is newer
+    // A switch that landed while this render read the groups is newer
     // than the read above: resolve once and use it for the snapshot and both
     // render paths, so a card and its option never disagree.
     const resolvedCurrent = snapshotCurrent(container, uiGroupName, current, switchMarkAtRender);
@@ -4480,26 +4697,12 @@ async function renderProxiesNow() {
     paintSpeedTest();
     let hiddenTimeoutCount = 0;
     if (settings?.hide_timeout_nodes && !_showHiddenTimeouts) {
-        const preFilterCount = proxies.length;
-        proxies = proxies.filter((/** @type {string} */ name) => {
-            // Always keep the currently active node, even if it's timed out:
-            // the one the snapshot and the cards show (a switch that landed
-            // during this render) as well as the one read.
-            if (name === current || name === resolvedCurrent) return true;
-            const proxy = (/** @type {any} */ (data)).proxies[name];
-            const own = proxy?.history?.length ? proxy.history[proxy.history.length - 1].delay : null;
-            // Keep proxy if not tested yet. A nested group without its own result stays
-            // selectable even when its current route timed out: it reaches its other routes.
-            if (own == null) return true;
-            return !isInvalidDelay(own);
-        });
-        // Safety valve: if hide_timeout_nodes filtered out EVERY node, keep the
-        // original unfiltered list so the user can still see and interact with
-        // nodes (rather than facing a confusing blank page).
-        if (proxies.length === 0 && preFilterCount > 0) {
-            proxies = [...proxyGroupsResult.proxies];
-        }
-        hiddenTimeoutCount = preFilterCount - proxies.length;
+        // Always keep the currently active node, even if it's timed out: the
+        // one the snapshot and the cards show (a switch that landed during
+        // this render) as well as the one read. Nodes never tested stay, and
+        // when every node timed out all of them stay (see filterTimedOut).
+        // The background re-read (syncProxiesLive) decides with the same code.
+        ({ shown: proxies, hidden: hiddenTimeoutCount } = filterTimedOut(proxies, data.proxies, [current, resolvedCurrent]));
     }
 
     const searchValue = (/** @type {HTMLInputElement|null} */ (document.getElementById('proxy-search'))?.value || '');
@@ -4507,7 +4710,7 @@ async function renderProxiesNow() {
     document.getElementById('proxy-search-clear')?.classList.toggle('hidden', searchValue === '');
     const query = searchValue.trim().toLowerCase();
     const beforeSearch = proxies.length;
-    if (query) proxies = proxies.filter((/** @type {string} */ name) => name.toLowerCase().includes(query));
+    proxies = filterBySearch(proxies, query);
     setProxyHeaderMeta({
         total: groupTotal,
         matched: query ? proxies.length : null,
@@ -4527,7 +4730,7 @@ async function renderProxiesNow() {
         // unlock check takes the whole group, not what the search shows).
         // `searchEmpty` vouches for the group in place of the list's marker,
         // which only a rendered list carries (the empty state holds no cards).
-        _virtState.set(container, { proxies, all: groupNames, data, current: resolvedCurrent, isTestingLatency: appStore.get('isTestingLatency'), mainGroup: uiGroupName, searchEmpty: uiGroupName || '', revision: _diagnosticConfigRevision });
+        _virtState.set(container, { proxies, all: groupNames, membersKey: groupMembersKey(data, uiGroupName), data, current: resolvedCurrent, isTestingLatency: appStore.get('isTestingLatency'), mainGroup: uiGroupName, searchEmpty: uiGroupName || '', revision: _diagnosticConfigRevision, renderGen: _renderGen });
         const restoreSearchFocus = container.contains(document.activeElement);
         container.replaceChildren();
         container.appendChild(buildProxiesEmptyState({ icon: SEARCH_ICON, title: t.noSearchMatches || 'No matching nodes' }));
@@ -4545,11 +4748,11 @@ async function renderProxiesNow() {
     }
 
     // Store virtual data for lazy card creation
-    _virtState.set(container, { proxies, all: groupNames, data, current: resolvedCurrent, isTestingLatency: appStore.get('isTestingLatency'), mainGroup: uiGroupName });
+    _virtState.set(container, { proxies, all: groupNames, membersKey: groupMembersKey(data, uiGroupName), data, current: resolvedCurrent, isTestingLatency: appStore.get('isTestingLatency'), mainGroup: uiGroupName });
 
     // --- In-place update path ---
     const updatedInPlace = container.dataset.proxyGroup === uiGroupName
-        && !container.querySelector('[aria-disabled="true"]') && await updateProxiesInPlace(container, proxies, data, resolvedCurrent);
+        && !container.querySelector('[aria-disabled="true"]') && await updateProxiesInPlace(container, proxies, data, resolvedCurrent, canApply);
     if (_renderGen !== _renderGeneration || coreAtRender !== coreReplacements()) return;
     if (updatedInPlace) {
         // Guard: if a newer render started while updating, abort.
@@ -4587,8 +4790,11 @@ async function renderProxiesNow() {
         for (const [name, delay] of _testRunResults) applyNodeLatency(name, delay);
         replayResultsSince(resultMark);
         applyLatencySortToDom(false);
-    } else if (replayResultsSince(resultMark) && appStore.get('currentSortMode') === 'latency') {
-        applyLatencySortToDom(false);
+    } else {
+        // The rebuilt order puts the node in use first too, as every other
+        // latency sort does (a background read would otherwise move it back).
+        const replayed = replayResultsSince(resultMark);
+        if (appStore.get('currentSortMode') === 'latency') applyLatencySortToDom(!replayed);
     }
 
     // Sync _activeCard with the actual current node
@@ -4615,8 +4821,9 @@ async function renderProxiesNow() {
     if (_renderGen !== _renderGeneration) return;
 
     // Apply smart sort on initial render if mode is 'smart' (e.g. restored from localStorage)
+    // (a background redraw that gave way to the user sorts on a later read).
     if (appStore.get('currentSortMode') === 'smart') {
-        await applySmartSortToDom();
+        await applySmartSortToDom(canApply);
     }
 }
 
@@ -4736,6 +4943,7 @@ document.addEventListener('visibilitychange', () => {
         const proxiesPage = document.querySelector('[data-page="proxies"]');
         if (proxiesPage && !proxiesPage.classList.contains('hidden')) {
             startObservedGroupWatcher();
+            startProxiesLiveSync();
             // Re-render to restart provider polling if the group is still
             // loading — stopProviderPoll() cleared the timer and exhaustion
             // state on hide, so renderProxies() will start a fresh poll.
@@ -4743,6 +4951,622 @@ document.addEventListener('visibilitychange', () => {
         }
     }
 });
+
+// --- Live sync: follow the core's background latency results ---
+//
+// mihomo measures on its own (url-test / fallback / load-balance groups,
+// proxy-provider health checks) and so do the scheduled tests: the history
+// the cards and the "hide timed-out nodes" filter read changes without any
+// event here. While the page and the window are visible, /proxies is read
+// again every LIVE_SYNC_MS (through the shared cache, so it is the same
+// read every other view gets). Figures and colours are painted in place at
+// once; cards that appear, disappear or move wait until the user is not
+// working with the list (see createIdleGate) and then change with a short
+// fade, the hidden-nodes chip saying how many are hidden now.
+
+/** Gap between background reads. The core's own checks run every few minutes at most. */
+const LIVE_SYNC_MS = 20_000;
+/** How long the list must be left alone (pointer, scroll, typing) before cards move. */
+const LIVE_QUIET_MS = 2500;
+/** The fade of cards a background read hides; matches .proxy-wrapper.is-live-leaving. */
+const LIVE_FADE_MS = 180;
+/** How long a card a background read brought back keeps its entrance class. */
+const LIVE_ENTER_MS = 400;
+
+/** @type {import('./live-sync.js').IdleGate | null} */
+let _liveGate = null;
+/**
+ * The redraw last completed for a background read, and the render it made:
+ * the same target state is not redrawn twice, but only while that render's
+ * cards are still the ones on screen (any other render starts afresh).
+ */
+let _liveApplied = { key: '', generation: -1 };
+/**
+ * A background redraw that did not settle (it gave way to the user, or the
+ * core could not be read): the render it started, so later reads retry it
+ * while no other render has replaced it.
+ */
+let _liveRedrawOwed = -1;
+/**
+ * A background redraw still reading over cards a finished render drew: its
+ * render, so those cards keep working (their clicks) until it commits.
+ */
+let _liveHeldCards = -1;
+/** The owed redraw gave way to the user (else: an empty or error state). */
+let _liveOwedDeferred = false;
+/**
+ * The read an empty or error state was last drawn again after: a later read
+ * that is the same would draw the same state, so it is not redrawn (no
+ * rebuild every read of "No nodes yet", which would also drop its focus).
+ */
+let _liveOwedRead = '';
+/** How the last background render ended ('failed' also for one that threw). @type {'drawn'|'deferred'|'failed'|'empty'} */
+let _liveLastOutcome = 'drawn';
+
+/**
+ * Whether the cards on screen belong to the newest render, or to the one
+ * before it while a background redraw that has not committed holds them.
+ * @param {HTMLElement} container
+ */
+function cardsOnScreenCurrent(container) {
+    const mark = container.dataset.proxyRender;
+    return mark === String(_renderGeneration)
+        || (_liveHeldCards === _renderGeneration && mark === String(_renderGeneration - 1));
+}
+/** @type {(() => void) | null} */
+let _liveCancelDeferred = null;
+
+function proxiesPageShown() {
+    if (document.hidden) return false;
+    const page = document.querySelector('[data-page="proxies"]');
+    return !!page && !page.classList.contains('hidden');
+}
+
+/**
+ * Something owns the cards right now: a latency test (its spinners and
+ * figures), a single-node re-test, a download test, a node switch, a mode /
+ * TUN / profile change, the provider poller or a configuration wait. A
+ * background read then neither paints nor moves anything.
+ * @param {HTMLElement} container
+ */
+function liveSyncBlocked(container) {
+    return !!activeLatencyPass || !!appStore.get('isTestingLatency') || _retestsInFlight.size > 0
+        || isSpeedTestBusy() || !!appStore.get('isNetworkUpdating')
+        || proxySwitchedSince(proxySwitchMark())
+        || _providerPollTimer !== null || _providerPollInFlight
+        || container.hasAttribute('aria-busy') || !!container.querySelector('[aria-disabled="true"], [data-pending="1"], .proxy-card.pointer-events-none');
+}
+
+/** Cards may paint but not move: a menu over the list is open or a scheduled test pass is running. */
+function liveSyncHeld() {
+    return !!_sortMenu || !!(_groupMenuElement && !_groupMenuElement.classList.contains('hidden'))
+        || _autoTest._running;
+}
+
+/** @param {HTMLElement} container */
+function liveIdleGate(container) {
+    if (_liveGate?.target === container) return _liveGate;
+    _liveGate?.dispose();
+    _liveGate = createIdleGate(container, {
+        quietMs: LIVE_QUIET_MS,
+        isBusy: () => liveSyncHeld() || liveSyncBlocked(container),
+        watch: [document.getElementById('proxy-search')],
+    });
+    return _liveGate;
+}
+
+/**
+ * Paint each card's delay, status dot and group target from a fresh read,
+ * where it differs from what the card shows. Order and membership stay.
+ * @param {HTMLElement} container
+ * @param {any} data merged /proxies read
+ * @param {any} [previous] the read the cards showed before this one
+ * @returns {number} cards changed
+ */
+function paintLiveLatency(container, data, previous) {
+    let changed = 0;
+    container.querySelectorAll(':scope > [data-name]').forEach((el) => {
+        if (paintLiveCard(/** @type {HTMLElement} */ (el), data, previous)) changed += 1;
+    });
+    return changed;
+}
+
+/**
+ * paintLiveLatency for one card.
+ * @param {HTMLElement} wrapper
+ * @param {any} data merged /proxies read
+ * @param {any} [previous] the read the cards showed before this one
+ * @returns {boolean} whether the card changed
+ */
+function paintLiveCard(wrapper, data, previous) {
+    const name = wrapper.dataset.name || '';
+    const proxy = data?.proxies?.[name];
+    if (!proxy || wrapper.dataset.pending === '1') return false;
+    const card = /** @type {HTMLElement|null} */ (wrapper.firstElementChild);
+    // A card mid-switch shows the switch's spinner until it settles.
+    if (!card || card.classList.contains('pointer-events-none')) return false;
+    const lastDelay = historyLastDelay(proxy);
+    const groupNow = isProxyGroup(proxy) ? resolveGroupNow(data, name) : null;
+    const shownDelay = lastDelay ?? groupNow?.delay ?? null;
+    const routeChanged = paintLiveRoute(card, proxy, groupNow);
+    if (shownDelay !== null) {
+        const sortDelay = groupSortDelay(data, name, proxy, lastDelay);
+        return paintLiveFigure(wrapper, card, shownDelay, sortDelay) || routeChanged;
+    }
+    // The group moved to a node never tested, or the core cleared the result
+    // the card showed: that figure is gone, so the card says "not tested" as
+    // a render would. Otherwise a card never tested keeps what it shows (a
+    // figure measured in this session).
+    const before = previous?.proxies?.[name];
+    const cleared = (historyLastDelay(before)
+        ?? (isProxyGroup(before) ? resolveGroupNow(previous, name).delay : null)) !== null;
+    if (!routeChanged && !cleared) return false;
+    paintLiveUntested(wrapper, card);
+    return true;
+}
+
+/**
+ * A group's "→ node" follows the node it routes to now.
+ * @param {HTMLElement} card @param {any} proxy @param {{ node: string|null, delay: number|null } | null} groupNow
+ * @returns {boolean} whether the route changed
+ */
+function paintLiveRoute(card, proxy, groupNow) {
+    const meta = /** @type {HTMLElement|null} */ (card.querySelector('.proxy-meta'));
+    if (!groupNow || meta?.dataset.groupNow !== '1') return false;
+    const label = proxyMetaLabel(proxy, groupNow);
+    if (meta.dataset.label === label) return false;
+    meta.textContent = label;
+    meta.dataset.label = label;
+    return true;
+}
+
+/** @param {HTMLElement} wrapper @param {HTMLElement} card */
+function paintLiveUntested(wrapper, card) {
+    wrapper.dataset.latency = String(DELAY_INFINITE);
+    wrapper.dataset.estimate = wrapper.dataset.latency;
+    card.dataset.latency = String(DELAY_INFINITE);
+    card.dataset.estimate = card.dataset.latency;
+    const latVal = card.querySelector('[id^="latency-"]');
+    if (latVal) {
+        latVal.textContent = '--';
+        latVal.className = `text-xs tabular-nums font-semibold ${getDelayColorClass(null)}`;
+    }
+    setCardDelayTier(card, null);
+}
+
+/**
+ * Paint a measured figure, its colour and status dot, and the sort value.
+ * @param {HTMLElement} wrapper @param {HTMLElement} card
+ * @param {number} shownDelay @param {number|null} sortDelay
+ * @returns {boolean} whether anything changed
+ */
+function paintLiveFigure(wrapper, card, shownDelay, sortDelay) {
+    let changed = false;
+    const sortValue = String(isInvalidDelay(sortDelay) ? DELAY_INFINITE : sortDelay);
+    if (wrapper.dataset.latency !== sortValue) {
+        wrapper.dataset.latency = sortValue;
+        wrapper.dataset.estimate = sortValue;
+        changed = true;
+    }
+    const invalid = isInvalidDelay(shownDelay);
+    const value = invalid ? DELAY_INFINITE : shownDelay;
+    card.dataset.latency = String(value);
+    card.dataset.estimate = String(value);
+    const latVal = card.querySelector('[id^="latency-"]');
+    const text = invalid ? (/** @type {any} */ (translations)[currentLang]?.timeout || 'Timeout') : `${shownDelay}ms`;
+    // The classes the render gives the figure, so the two never toggle each other.
+    const cls = `text-xs tabular-nums font-semibold ${getDelayColorClass(invalid ? 0 : shownDelay)}`;
+    if (latVal && (latVal.textContent !== text || latVal.className !== cls)) {
+        latVal.textContent = text;
+        latVal.className = cls;
+        changed = true;
+    }
+    const dot = card.querySelector('.delay-dot');
+    if (dot instanceof HTMLElement && dot.dataset.tier !== getDelayTier(value)) {
+        setCardDelayTier(card, value);
+        changed = true;
+    }
+    return changed;
+}
+
+/** @param {HTMLElement} container @returns {string[]} */
+function cardNamesOnScreen(container) {
+    return Array.from(container.querySelectorAll(':scope > [data-name]'), (el) => /** @type {HTMLElement} */ (el).dataset.name || '');
+}
+
+function prefersReducedMotion() {
+    try { return window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch { return false; }
+}
+
+/**
+ * Whether a background change may still touch the list: the page is on
+ * screen, nothing owns the cards and the user has not come back to the list
+ * (checked again after every wait, so a fade or a rank request never ends
+ * with cards moving under the pointer or on a page that was left).
+ * @param {HTMLElement} container
+ */
+function liveMayApply(container) {
+    return container.isConnected && proxiesPageShown()
+        && !liveSyncBlocked(container) && liveIdleGate(container).isIdle();
+}
+
+/**
+ * The ordinary render for a background change: it gives way to the user
+ * after each wait, and one that did not settle is owed (retried later).
+ * @param {HTMLElement} container
+ * @returns {Promise<boolean>} whether the render settled
+ */
+async function renderForLive(container) {
+    // A retest (or anything else) that invalidates the proxies cache while
+    // this render reads makes its history stale: it gives way and is retried.
+    // So does a provider read cleared meanwhile (diagnostics): its records
+    // would predate the clear.
+    const cacheRevision = proxiesCacheRevision();
+    const providersAtRender = providerGeneration();
+    const rendering = renderProxies({ canApply: () => cacheRevision === proxiesCacheRevision()
+        && providersAtRender === providerGeneration() && liveMayApply(container) });
+    const generation = _renderGeneration;
+    /** @type {Awaited<ReturnType<typeof renderProxies>>} */
+    let outcome;
+    _liveLastOutcome = 'failed';
+    try {
+        outcome = await rendering;
+    } catch (error) {
+        // renderProxies marked it owed: a later idle read draws it again.
+        proxyLogger.debug('background redraw failed', error);
+        return false;
+    }
+    _liveLastOutcome = outcome === 'deferred' || outcome === 'failed' || outcome === 'empty' ? outcome : 'drawn';
+    if (outcome === 'deferred' || outcome === 'failed' || outcome === 'empty') {
+        if (generation === _renderGeneration) {
+            _liveRedrawOwed = generation;
+            _liveOwedDeferred = outcome === 'deferred';
+        }
+        return false;
+    }
+    // A newer render took over: this one drew nothing of its own to record.
+    if (generation !== _renderGeneration) return false;
+    if (_liveRedrawOwed !== -1 && _liveRedrawOwed !== _renderGeneration) _liveRedrawOwed = -1;
+    // The list is back: a later failure starts its own recovery from scratch.
+    _liveOwedRead = '';
+    return true;
+}
+
+/**
+ * What the list should show for a read, against the render's snapshot.
+ * @param {HTMLElement} container
+ * @param {any} snap
+ * @param {any} data
+ * @param {boolean} hideTimeouts
+ */
+function planForRead(container, snap, data, hideTimeouts) {
+    const query = (/** @type {HTMLInputElement|null} */ (document.getElementById('proxy-search'))?.value || '').trim().toLowerCase();
+    return planLiveUpdate({
+        members: snap.all || snap.proxies || [],
+        membersKey: snap.membersKey,
+        group: snap.mainGroup,
+        current: typeof snap.current === 'string' ? snap.current : null,
+        onScreen: cardNamesOnScreen(container),
+        data,
+        hideTimeouts,
+        query,
+    });
+}
+
+/**
+ * Redraw the list for a background read: cards leaving fade out first, the
+ * redraw is the ordinary render (its guards, the current node kept), and
+ * cards it brings back fade in. The chip says how many are hidden now.
+ * @param {HTMLElement} container
+ * @param {ReturnType<typeof planLiveUpdate>} plan
+ * @param {boolean} hideEnabled
+ * @param {boolean} hideTimeouts
+ * @returns {Promise<boolean>} whether the redraw took place (false: retry on a later read)
+ */
+async function applyLiveRedraw(container, plan, hideEnabled, hideTimeouts) {
+    const generation = _renderGeneration;
+    const animate = !prefersReducedMotion();
+    // The user coming back while the redraw still reads (a slow settings or
+    // groups request) gets the fading cards back at once, not when it ends.
+    const unfade = () => container.querySelectorAll(':scope > .is-live-leaving').forEach((el) => {
+        el.classList.remove('is-live-leaving');
+        el.removeAttribute('inert');
+    });
+    const returns = /** @type {const} */ (['pointerenter', 'pointerdown', 'focusin', 'wheel', 'keydown']);
+    returns.forEach((type) => container.addEventListener(type, unfade));
+    try {
+        if (animate && plan.leaving.length > 0) {
+            const leaving = new Set(plan.leaving);
+            container.querySelectorAll(':scope > [data-name]').forEach((el) => {
+                // The card holding keyboard focus is not faded out from under it.
+                if (!leaving.has(/** @type {HTMLElement} */ (el).dataset.name || '') || el.contains(document.activeElement)) return;
+                // Out of the Tab order and the accessibility tree too, not only the pointer's way.
+                el.classList.add('is-live-leaving');
+                el.setAttribute('inert', '');
+            });
+            await new Promise((resolve) => setTimeout(resolve, LIVE_FADE_MS));
+            // Another render, a test or the user took over while the cards faded.
+            if (generation !== _renderGeneration || !liveMayApply(container)) return false;
+        }
+        if (hideEnabled && plan.hidden > 0 && plan.hidden !== (_lastHeaderMeta?.hidden ?? 0)) flashHiddenChip();
+        const before = new Set(cardNamesOnScreen(container));
+        if (!(await renderForLive(container))) return false;
+        // The render drew the history it read itself, which may be newer than
+        // this read. Only when its own cards still differ from what its read
+        // asks for (it keeps a node the plan cannot see) is that state marked
+        // done, so it is not redrawn every read; any other state stays open.
+        const drawn = _virtState.get(container);
+        const settled = drawn?.data ? planForRead(container, drawn, drawn.data, hideTimeouts) : null;
+        _liveApplied = settled?.structural ? { key: settled.key, generation: _renderGeneration } : { key: '', generation: -1 };
+        if (!animate || before.size === 0) return true;
+        /** @type {HTMLElement[]} */
+        const entered = [];
+        container.querySelectorAll(':scope > [data-name]').forEach((el) => {
+            if (!before.has(/** @type {HTMLElement} */ (el).dataset.name || '')) {
+                el.classList.add('is-live-entering');
+                entered.push(/** @type {HTMLElement} */ (el));
+            }
+        });
+        if (entered.length > 0) setTimeout(() => entered.forEach((el) => el.classList.remove('is-live-entering')), LIVE_ENTER_MS);
+        return true;
+    } finally {
+        // A render that kept a card after all (in place), was cancelled or
+        // failed: the cards that were fading show and respond again.
+        returns.forEach((type) => container.removeEventListener(type, unfade));
+        unfade();
+    }
+}
+
+/**
+ * Nodes outside the search timed out or came back: the cards stay, the
+ * counts (the hidden chip, the search's "x/y") follow.
+ * @param {number} hidden
+ */
+function followHiddenCount(hidden) {
+    if (!_lastHeaderMeta || hidden === _lastHeaderMeta.hidden) return;
+    // The chip shows (with its Show action) as it does for a redraw.
+    if (hidden > 0) flashHiddenChip();
+    const searchedFrom = _lastHeaderMeta.searchedFrom + (_lastHeaderMeta.hidden - hidden);
+    setProxyHeaderMeta({ ..._lastHeaderMeta, hidden, searchedFrom });
+}
+
+/**
+ * Whether the snapshot is one a finished render drew for the group on
+ * screen: the cards' list, or a search that matched nothing (no cards, so
+ * its own render mark vouches for it).
+ * @param {HTMLElement} container
+ * @param {any} snap
+ */
+function liveSnapshotSettled(container, snap) {
+    if (!snap || typeof snap.membersKey !== 'string') return false;
+    if (snap.searchEmpty !== undefined) {
+        return snap.searchEmpty === (snap.mainGroup || '') && snap.renderGen === _renderGeneration
+            && snap.revision === _diagnosticConfigRevision;
+    }
+    return container.dataset.proxyRender === String(_renderGeneration)
+        && container.dataset.proxyGroup === snap.mainGroup;
+}
+
+/**
+ * Run `next` once the list is idle (it is idle now: right away), replacing
+ * any run already waiting.
+ * @param {HTMLElement} container
+ * @param {() => Promise<unknown>} next
+ */
+function whenListIdle(container, next) {
+    const gate = liveIdleGate(container);
+    _liveCancelDeferred?.();
+    _liveCancelDeferred = null;
+    if (gate.isIdle()) { void next().catch(() => {}); return; }
+    _liveCancelDeferred = gate.whenIdle(() => { _liveCancelDeferred = null; void next().catch(() => {}); });
+}
+
+/**
+ * What a /proxies read would draw (each entry's name, kind and members), or
+ * why it failed: two reads alike draw the same empty or error state.
+ * @returns {Promise<string>}
+ */
+async function liveReadSignature() {
+    // The render needs the core's config and the settings too: one of them
+    // coming back (or the mode changing) is a change even when /proxies is not.
+    const [proxyRead, configRead, settingsRead] = await Promise.allSettled([
+        getProxiesCached().then(getProxiesMerged), getConfigCached(), getSettingsCached(),
+    ]);
+    const others = `\u0001config:${configRead.status === 'fulfilled' ? String(configRead.value?.mode ?? '') : 'failed'}`
+        + `\u0001settings:${settingsRead.status === 'fulfilled' ? 'ok' : 'failed'}`;
+    if (proxyRead.status === 'rejected') return `failed:${proxyRead.reason?.name ?? ''}${others}`;
+    const proxies = /** @type {Record<string, any>} */ (proxyRead.value?.proxies || {});
+    return Object.entries(proxies)
+        .map(([name, p]) => `${name}\u0002${p?.type ?? ''}\u0002${p?.hidden ? 'hidden' : ''}\u0002${Array.isArray(p?.all) ? p.all.join('\u0003') : ''}`)
+        .sort((a, b) => a.localeCompare(b))
+        .join('\u0000') + others;
+}
+
+/**
+ * Draw again a background redraw that did not settle: one that gave way to
+ * the user at once, an empty or error state only when the core's read
+ * changed since it was last drawn.
+ * @param {HTMLElement} container
+ */
+async function retryOwedRedraw(container) {
+    const generation = _renderGeneration;
+    if (_liveRedrawOwed !== generation || !liveMayApply(container)) return;
+    if (!_liveOwedDeferred) {
+        const read = await liveReadSignature();
+        if (_liveRedrawOwed !== generation || generation !== _renderGeneration || !liveMayApply(container)) return;
+        if (read === _liveOwedRead) return;
+        _liveOwedRead = read;
+        if (await renderForLive(container)) return;
+        // Every read behind the signature worked, yet the render failed (one
+        // of its own reads hit a passing error): that signature did not get
+        // its redraw, so the next idle read tries again even if it is the same.
+        if (_liveLastOutcome === 'failed' && signatureAllRead(read)) _liveOwedRead = '';
+        return;
+    }
+    await renderForLive(container);
+}
+
+/** Whether a liveReadSignature came from reads that all succeeded. @param {string} read */
+function signatureAllRead(read) {
+    return !read.startsWith('failed:') && !read.includes('\u0001config:failed') && read.includes('\u0001settings:ok');
+}
+
+/**
+ * One background read of the Proxies page. Exported for tests.
+ * @returns {Promise<void>}
+ */
+export async function syncProxiesLive() {
+    const container = document.getElementById('proxies-list');
+    if (!container || !proxiesPageShown() || liveSyncBlocked(container)) return;
+    const snap = _virtState.get(container);
+    // Only the list a finished render drew (not a render still running or
+    // another group's list) is compared.
+    if (!liveSnapshotSettled(container, snap)) {
+        // A background redraw left it unsettled: retry it, not over the user.
+        if (_liveRedrawOwed === _renderGeneration) whenListIdle(container, () => retryOwedRedraw(container));
+        return;
+    }
+    const generation = _renderGeneration;
+    const core = coreReplacements();
+    const providers = providerGeneration();
+    const cacheRevision = proxiesCacheRevision();
+    const switchMark = proxySwitchMark();
+    const [fresh, settings] = await Promise.all([getProxiesCached().then(getProxiesMerged), getSettingsCached()]);
+    // A provider read that failed this time leaves its nodes without records:
+    // the cards keep the details they had (unlock checks, Compare) until a
+    // read brings them back. Members a group dropped are not kept.
+    const data = keepListedRecords(fresh, snap.data);
+    // Anything that redraws or replaces the list meanwhile wins over this read.
+    if (generation !== _renderGeneration || core !== coreReplacements() || providers !== providerGeneration()
+        || cacheRevision !== proxiesCacheRevision() || _virtState.get(container) !== snap || !container.isConnected
+        || !data?.proxies || !proxiesPageShown() || liveSyncBlocked(container)
+        // A switch that started (and maybe landed) while it read: the read
+        // may predate it, and the switch invalidates the cache only after.
+        || proxySwitchedSince(switchMark)) return;
+
+    paintLiveLatency(container, data, snap.data);
+    // A node a provider replaced under the same name (another adapter) loses
+    // the download speed measured on the server it had, as a render drops it.
+    // Only records this read returned count: one kept from the previous read
+    // (its provider read failed) may be the adapter a confirmed result replaced.
+    reconcileSpeedResults(fresh?.proxies || {});
+    // Its unlock results too, so its unlock action checks the new server.
+    reconcileUnlockResults(fresh?.proxies || {}, { cached: true });
+    // The cards now show this read: the Compare action and lazily built cards
+    // resolve the node in use from it (membership and order stay the render's).
+    snap.data = data;
+    // A node the read dropped while its redraw waits: its keyboard unlock
+    // action goes away now rather than doing nothing when pressed.
+    paintFocusedUnlockAction();
+    // The node in use, for Compare: the read's own, unless a switch may land
+    // after it (the snapshot's node, which the click records, stays then).
+    // The snapshot's `current` itself stays the render's, for planning.
+    const readNow = data.proxies[snap.mainGroup]?.now;
+    // A read with no node in use (an emptied group) says so too: Compare
+    // then offers no node the group no longer has.
+    snap.liveNow = { name: typeof readNow === 'string' ? readNow : '', over: snap.current };
+
+    const hideEnabled = !!settings?.hide_timeout_nodes;
+    const hideTimeouts = hideEnabled && !_showHiddenTimeouts;
+    const plan = planForRead(container, snap, data, hideTimeouts);
+    if (!plan.structural && hideTimeouts) followHiddenCount(plan.hidden);
+    const sortMode = sortModeInUse();
+    // The latency sort is checked against the figures just painted. The
+    // smart order follows backend scores, which move without any figure
+    // changing (another sample with the same delay, or time since the last
+    // test): it is asked for on every idle read (writing the same order moves
+    // nothing), and a busy list reads again once it is idle.
+    // A redraw made for this very state did not take (the render keeps a
+    // node the plan cannot see, or a member has no record to draw): do not
+    // redraw it again every read, but keep the cards it drew in order.
+    const redraw = plan.structural
+        && !(plan.key === _liveApplied.key && _liveApplied.generation === _renderGeneration);
+    // The speed sort: a node that lost its download result (another server
+    // under the same name) goes after the measured ones.
+    const reorder = !redraw && (sortMode === 'latency' ? latencyOrderStale(container)
+        : sortMode === 'speed' ? speedOrderStale(snap) : sortMode === 'smart');
+    // Smart scores move in any sort: the badges follow them in place (the
+    // smart sort paints them itself).
+    if (!redraw && sortMode !== 'smart') void refreshLiveScores(container);
+    if (!redraw && !reorder) return;
+
+    const gate = liveIdleGate(container);
+    if (!gate.isIdle()) {
+        // Read again once the user is done: the state may have moved on.
+        whenListIdle(container, liveSyncNow);
+        return;
+    }
+    if (redraw) {
+        // The user came back (or a test began) part-way: once they are done,
+        // read again rather than wait for the next tick.
+        if (!(await applyLiveRedraw(container, plan, hideEnabled, hideTimeouts))) queueLiveRetryAfterSync(container);
+    } else if (sortMode === 'smart') {
+        // Ranks asked for before a latency test ended its pass would undo the
+        // order the new figures give: the sort gives way and reads again.
+        const cacheRevision = proxiesCacheRevision();
+        await applySmartSortToDom(() => cacheRevision === proxiesCacheRevision() && liveMayApply(container));
+    } else if (sortMode === 'speed') {
+        // The speed order is the render's own (no CSS order to move).
+        if (!(await renderForLive(container))) queueLiveRetryAfterSync(container);
+    } else {
+        applyLatencySortToDom(true);
+    }
+}
+
+/**
+ * The score badges anew from the backend, when Smart is on (painting text
+ * moves no card, so it does not wait for the user).
+ * @param {HTMLElement} container
+ */
+async function refreshLiveScores(container) {
+    if (document.documentElement.style.getPropertyValue('--smart-enabled') !== '1') return;
+    const revision = _renderGeneration;
+    try {
+        await paintFreshScores(container, () => container.isConnected && revision === _renderGeneration);
+    } catch { /* scores are non-critical */ }
+}
+
+const _proxiesLiveSync = createLiveSync({
+    intervalMs: LIVE_SYNC_MS,
+    isActive: proxiesPageShown,
+    run: syncProxiesLive,
+    onError: (error) => proxyLogger.debug('background proxies read failed', error),
+});
+
+/**
+ * Read again once the list is idle, after the read running now has ended
+ * (a read asked for while one runs would be dropped).
+ * @param {HTMLElement} container
+ */
+function queueLiveRetryAfterSync(container) {
+    setTimeout(() => {
+        if (container.isConnected && proxiesPageShown()) whenListIdle(container, liveSyncNow);
+    }, 0);
+}
+
+/** A deferred read goes through the sync, so it never overlaps a periodic one. */
+function liveSyncNow() {
+    return _proxiesLiveSync.syncNow();
+}
+
+/** Start following background results (the page is on screen). */
+export function startProxiesLiveSync() {
+    _proxiesLiveSync.start();
+    // Watch the list from now on, so use that began before a read is seen.
+    const container = document.getElementById('proxies-list');
+    if (container) liveIdleGate(container);
+}
+
+/** Stop following them (the page was left); a deferred redraw is dropped. */
+export function stopProxiesLiveSync() {
+    _proxiesLiveSync.stop();
+    _liveCancelDeferred?.();
+    _liveCancelDeferred = null;
+    // The page may be hidden with the pointer on the list (no pointerleave
+    // then): the next visit watches it afresh rather than seeing it held.
+    _liveGate?.dispose();
+    _liveGate = null;
+}
 
 // Also reset on config/core changes
 Bus.on(Events.CONFIG_UPDATED, () => { resetObservedGroup(); });

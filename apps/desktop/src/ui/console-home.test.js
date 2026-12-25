@@ -19,6 +19,8 @@ vi.mock('../api.js', () => ({
     switchProxy: vi.fn().mockResolvedValue(true),
     switchProxyResult: vi.fn().mockResolvedValue({ ok: true, reason: null }),
     isLatestSwitch: vi.fn(() => true),
+    proxySwitchMark: vi.fn(() => 0),
+    proxySwitchedSince: vi.fn(() => false),
     getConfig: vi.fn().mockResolvedValue({ mode: 'rule' }),
     closeAllConnections: vi.fn().mockResolvedValue(true),
 }));
@@ -39,6 +41,8 @@ vi.mock('./cache.js', () => ({
     invalidateConfigsCache: vi.fn(),
     getSettingsCached: vi.fn().mockResolvedValue({}),
     getConfigsCached: vi.fn().mockResolvedValue({ configs: [] }),
+    getProxiesCached: vi.fn().mockResolvedValue({ proxies: {} }),
+    proxiesCacheRevision: vi.fn().mockReturnValue(0),
 }));
 
 vi.mock('./run-config-cache.js', () => ({
@@ -914,5 +918,386 @@ describe('subscription card: scheduled update', () => {
             vi.mocked(api.invoke).mockImplementation((cmd) => Promise.resolve(cmd === 'list_configs' ? [] : {}));
             document.body.innerHTML = '';
         }
+    });
+});
+
+describe('Console follows the core\'s background results', () => {
+    const map = () => ({
+        Main: { type: 'Selector', now: 'Auto', all: ['Auto', 'JP 01'] },
+        Auto: { type: 'URLTest', now: 'HK 01', all: ['HK 01', 'JP 01'] },
+        'HK 01': { name: 'HK 01', type: 'Vmess', history: [{ delay: 50 }] },
+        'JP 01': { name: 'JP 01', type: 'Vmess', history: [{ delay: 80 }] },
+        'US 01': { name: 'US 01', type: 'Vmess', history: [{ delay: 90 }] },
+    });
+
+    it('changes the node signature with what the card shows, and only with that', async () => {
+        const { consoleNodeSignature } = await import('./console-home.js');
+        const base = consoleNodeSignature(map(), 'Main');
+        expect(base).not.toBe('');
+        const moved = map(); moved.Auto.now = 'JP 01';
+        expect(consoleNodeSignature(moved, 'Main')).not.toBe(base);
+        const slower = map(); slower['HK 01'].history.push({ delay: 0 });
+        expect(consoleNodeSignature(slower, 'Main')).not.toBe(base);
+        const unrelated = map(); unrelated['US 01'].history.push({ delay: 300 });
+        expect(consoleNodeSignature(unrelated, 'Main')).toBe(base);
+        // A newer check that repeats the figure is still a newer result.
+        const again = map(); again['HK 01'].history = [{ delay: 50, time: '2026-12-25T13:00:00Z' }];
+        const later = map(); later['HK 01'].history = [{ delay: 50, time: '2026-12-25T13:05:00Z' }];
+        expect(consoleNodeSignature(later, 'Main')).not.toBe(consoleNodeSignature(again, 'Main'));
+        // Another member's figure alone shows: a new time on the same figure is no change.
+        const memberAgain = map(); memberAgain['JP 01'].history = [{ delay: 80, time: 'Fri 2026-12-25 9:00 PM CST (UTC+08:00)' }];
+        const memberLater = map(); memberLater['JP 01'].history = [{ delay: 80, time: 'Fri 2026-12-25 9:05 PM CST (UTC+08:00)' }];
+        expect(consoleNodeSignature(memberLater, 'Main')).toBe(consoleNodeSignature(memberAgain, 'Main'));
+        // Another nested selector listing the same nodes is another target
+        // for the faster-node buttons.
+        const twin = map();
+        twin.Main = { type: 'Selector', now: 'S1', all: ['S1', 'S2'] };
+        twin.S1 = { type: 'Selector', now: 'HK 01', all: ['HK 01', 'JP 01'] };
+        twin.S2 = { type: 'Selector', now: 'HK 01', all: ['HK 01', 'JP 01'] };
+        const moved2 = structuredClone(twin); moved2.Main.now = 'S2';
+        expect(consoleNodeSignature(moved2, 'Main')).not.toBe(consoleNodeSignature(twin, 'Main'));
+        // A node added to the outer group of a nested selector is a new
+        // picker and Compare entry, though the leaf and Auto stay the same.
+        const added = map(); added.Main.all.push('US 01');
+        expect(consoleNodeSignature(added, 'Main')).not.toBe(base);
+        // A member replaced under the same name by another kind of node, a
+        // member that was missing and is now listed, or a nested group that
+        // routes to another leaf (its address shows in the picker).
+        const replaced = map(); replaced['JP 01'].type = 'Trojan';
+        expect(consoleNodeSignature(replaced, 'Main')).not.toBe(base);
+        // The node in use replaced under the same name, kind and figures by
+        // another adapter: another server, exit address and unlock results.
+        const swapped = map(); swapped['HK 01'].id = 'adapter-2';
+        expect(consoleNodeSignature(swapped, 'Main')).not.toBe(base);
+        const partial = map(); delete partial['JP 01'];
+        expect(consoleNodeSignature(map(), 'Main')).not.toBe(consoleNodeSignature(partial, 'Main'));
+        const nested = map();
+        nested.Main = { type: 'Selector', now: 'JP 01', all: ['JP 01', 'Auto'] };
+        nested.Auto = { type: 'URLTest', all: ['HK 01', 'US 01'], now: 'HK 01', history: [] };
+        const nestedMoved = structuredClone(nested); nestedMoved.Auto.now = 'US 01';
+        expect(consoleNodeSignature(nestedMoved, 'Main')).not.toBe(consoleNodeSignature(nested, 'Main'));
+        // The group turns into an automatic one, or is hidden: the card can
+        // no longer switch it.
+        const automatic = map(); automatic.Main.type = 'URLTest';
+        expect(consoleNodeSignature(automatic, 'Main')).not.toBe(base);
+        const hidden = map(); hidden.Main.hidden = true;
+        expect(consoleNodeSignature(hidden, 'Main')).not.toBe(base);
+        // A nested selector's outer group lists a node of its own: its delay
+        // shows in the picker and Compare too.
+        const outer = map();
+        outer.Main = { type: 'Selector', now: 'Inner', all: ['Inner', 'US 01'] };
+        outer.Inner = { type: 'Selector', now: 'HK 01', all: ['HK 01', 'JP 01'] };
+        const outerSlower = structuredClone(outer); outerSlower['US 01'].history = [{ delay: 400 }];
+        expect(consoleNodeSignature(outerSlower, 'Main')).not.toBe(consoleNodeSignature(outer, 'Main'));
+        expect(consoleNodeSignature(map(), 'Missing')).toBe('');
+        expect(consoleNodeSignature(undefined, 'Main')).toBe('');
+    });
+
+    /**
+     * Console open on a core whose /proxies read is `ctx.data` (null: the
+     * core gives nothing), with fake timers, for `body`.
+     * @param {{ initial?: any, groupsFor?: (ctx: any) => any, sync?: (ctx: any) => void | Promise<void>, prepare?: (ctx: any) => Promise<void> }} setup
+     * @param {(ctx: any) => Promise<void>} body
+     */
+    async function withLiveConsole({ initial = { proxies: map() }, groupsFor, sync, prepare }, body) {
+        document.body.innerHTML = '<div data-page="console"></div><div data-page="home" class="hidden"></div>';
+        vi.resetModules();
+        const groups = await import('./proxy-groups.js');
+        const proxies = await import('./proxies.js');
+        const state = await import('./state.js');
+        const cache = await import('./cache.js');
+        /** @type {any} */
+        const ctx = { data: initial, group: 'Main', state, leaf: () => document.getElementById('dz-node-name')?.dataset.leaf };
+        const mainGroups = (/** @type {any} */ c) => (c.data ? {
+            uiGroupName: 'Main', mainGroup: 'Main', current: 'Auto', proxies: ['Auto', 'JP 01'], data: c.data,
+        } : null);
+        ctx.read = vi.spyOn(groups, 'fetchProxyGroups').mockImplementation(async () => (groupsFor || mainGroups)(ctx));
+        const syncSpy = vi.spyOn(proxies, 'syncCoreConfig').mockImplementation(async () => { await sync?.(ctx); });
+        vi.mocked(cache.getProxiesCached).mockImplementation(async () => ctx.data || { proxies: {} });
+        state.appStore.set({ uiGroupName: 'Main', currentOutboundMode: 'rule', isNetworkUpdating: false });
+        await prepare?.(ctx);
+        const fresh = await import('./console-home.js');
+        vi.useFakeTimers();
+        try {
+            ctx.console = fresh;
+            fresh.activateConsole();
+            await body(ctx);
+        } finally {
+            fresh.deactivateConsole();
+            state.appStore.set({ isTestingLatency: false });
+            ctx.read.mockRestore(); syncSpy.mockRestore();
+            vi.mocked(cache.getProxiesCached).mockReset().mockResolvedValue({ proxies: {} });
+            vi.clearAllTimers(); vi.useRealTimers();
+            document.body.innerHTML = '';
+        }
+    }
+    const autoOnJapan = () => ({ proxies: { ...map(), Auto: { type: 'URLTest', now: 'JP 01', all: ['HK 01', 'JP 01'] } } });
+
+    it('reads the node card again when an Auto group moved to another node in the background', async () => {
+        await withLiveConsole({}, async (ctx) => {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(ctx.leaf()).toBe('HK 01');
+            const reads = ctx.read.mock.calls.length;
+            // Nothing changed: the background read leaves the card alone.
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ctx.read.mock.calls.length).toBe(reads);
+            // A health check stamps a new time on another member's same figure:
+            // the card shows nothing new.
+            ctx.data = { proxies: map() };
+            ctx.data.proxies['JP 01'].history = [{ delay: 80, time: 'Sat 2026-12-26 2:00 AM CST (UTC+08:00)' }];
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ctx.read.mock.calls.length).toBe(reads);
+            // The core's url-test moved Auto to JP 01 on its own.
+            ctx.data = autoOnJapan();
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ctx.read.mock.calls.length).toBeGreaterThan(reads);
+            expect(ctx.leaf()).toBe('JP 01');
+            // The shown group is gone from the core: the card is read again too.
+            const before = ctx.read.mock.calls.length;
+            const { Main: _gone, ...rest } = map();
+            ctx.data = { proxies: rest };
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ctx.read.mock.calls.length).toBeGreaterThan(before);
+        });
+    });
+    it('paints nothing from a background read a switch made elsewhere may predate', async () => {
+        const api = await import('../api.js');
+        await withLiveConsole({ sync: (ctx) => { if (ctx.failover) vi.mocked(api.proxySwitchedSince).mockReturnValue(true); } }, async (ctx) => {
+            await vi.advanceTimersByTimeAsync(0);
+            // A scheduled failover is switching while the refresh reads.
+            ctx.failover = true;
+            ctx.data = autoOnJapan();
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ctx.leaf()).toBe('HK 01');
+            ctx.failover = false;
+            vi.mocked(api.proxySwitchedSince).mockReturnValue(false);
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ctx.leaf()).toBe('JP 01');
+        });
+    });
+    it('measures a same-named replacement again instead of keeping the old server\'s test', async () => {
+        const untested = (/** @type {string} */ id) => {
+            const proxies = map(); proxies['HK 01'] = { name: 'HK 01', type: 'Vmess', id, history: [] };
+            return { proxies };
+        };
+        vi.mocked(testProxy).mockClear();
+        vi.mocked(getLatencyTestSignal).mockReturnValue(new AbortController().signal);
+        /** @type {(value: number) => void} */
+        let finish = () => {};
+        vi.mocked(testProxy).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+        await withLiveConsole({ initial: untested('a1') }, async (ctx) => {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(ctx.leaf()).toBe('HK 01');
+            const probes = vi.mocked(testProxy).mock.calls.filter(([name]) => name === 'HK 01').length;
+            expect(probes).toBeGreaterThan(0);
+            // A provider swaps the server under the same name, still untested,
+            // while the old server's test runs; it ends before the card reads.
+            ctx.data = untested('a2');
+            await vi.advanceTimersByTimeAsync(1_000);
+            finish(40);
+            await vi.advanceTimersByTimeAsync(35_000);
+            expect(vi.mocked(testProxy).mock.calls.filter(([name]) => name === 'HK 01').length).toBeGreaterThan(probes);
+        });
+    });
+    it('looks the exit address up again for a same-named replacement', async () => {
+        const record = (/** @type {string} */ id) => {
+            const proxies = map(); proxies['HK 01'] = { ...proxies['HK 01'], id };
+            return { proxies };
+        };
+        /** @type {any} */
+        let forget;
+        const prepare = async () => { forget = vi.spyOn(await import('./exit-ip.js'), 'invalidateExitIpNode'); };
+        await withLiveConsole({ initial: record('a1'), prepare }, async (ctx) => {
+            try {
+                await vi.advanceTimersByTimeAsync(0);
+                expect(forget).not.toHaveBeenCalled();
+                ctx.data = record('a2');
+                await vi.advanceTimersByTimeAsync(30_000);
+                expect(forget).toHaveBeenCalledWith('HK 01');
+            } finally {
+                forget.mockRestore();
+            }
+        });
+    });
+    it('reads the card again when a latency test ends during a background read', async () => {
+        /** @type {any} */
+        let revision;
+        const groupsFor = (/** @type {any} */ c) => {
+            if (c.testEnds) { c.testEnds = false; vi.mocked(revision).mockReturnValue(1); }
+            return { uiGroupName: 'Main', mainGroup: 'Main', current: 'Auto', proxies: ['Auto', 'JP 01'], data: c.data };
+        };
+        const prepare = async () => { revision = (await import('./cache.js')).proxiesCacheRevision; };
+        await withLiveConsole({ groupsFor, prepare }, async (ctx) => {
+            await vi.advanceTimersByTimeAsync(0);
+            const reads = ctx.read.mock.calls.length;
+            // The read in flight predates the test's figures: it paints nothing
+            // and reads again once idle rather than a tick later.
+            ctx.testEnds = true;
+            ctx.data = autoOnJapan();
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ctx.read.mock.calls.length).toBe(reads + 1);
+            expect(ctx.leaf()).toBe('HK 01');
+            await vi.advanceTimersByTimeAsync(5_000);
+            expect(ctx.read.mock.calls.length).toBe(reads + 2);
+            expect(ctx.leaf()).toBe('JP 01');
+        });
+        vi.mocked(revision).mockReturnValue(0);
+    });
+    it('does not stay held by a pointer that was on the card when Console was left', async () => {
+        await withLiveConsole({}, async (ctx) => {
+            await vi.advanceTimersByTimeAsync(0);
+            document.querySelector('.dz-node-wrap')?.dispatchEvent(new Event('pointerenter'));
+            ctx.console.deactivateConsole();
+            ctx.console.activateConsole();
+            await vi.advanceTimersByTimeAsync(0);
+            ctx.data = autoOnJapan();
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ctx.leaf()).toBe('JP 01');
+        });
+    });
+    it('keeps the exit address line while its details are open, through a background refresh', async () => {
+        /** @type {any} */
+        let lookup;
+        /** @type {any} */
+        let open;
+        const prepare = async () => {
+            lookup = vi.spyOn(await import('./exit-ip.js'), 'exitIpFor').mockResolvedValue(/** @type {any} */ ({ ip: '203.0.113.7' }));
+            open = vi.spyOn(await import('./node-details.js'), 'nodeDetailsOpenIn').mockReturnValue(false);
+        };
+        await withLiveConsole({ prepare }, async (ctx) => {
+            try {
+                await vi.advanceTimersByTimeAsync(0);
+                const line = () => document.querySelector('#dz-node-ip .home-ip-btn');
+                expect(line()).not.toBeNull();
+                // A newer health check of the node shown: the card is drawn
+                // again, and its address lookup is slow.
+                /** @type {(v: any) => void} */
+                let answer = () => {};
+                lookup.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+                ctx.data = { proxies: map() };
+                ctx.data.proxies['HK 01'].history = [{ delay: 50, time: 'Sat 2026-12-26 4:50 AM CST (UTC+08:00)' }];
+                await vi.advanceTimersByTimeAsync(30_000);
+                // The user opens the details meanwhile; the lookup then fails.
+                open.mockReturnValue(true);
+                answer(null);
+                await vi.advanceTimersByTimeAsync(0);
+                expect(line()).not.toBeNull();
+                // Once they are done the line is looked up again.
+                open.mockReturnValue(false);
+                lookup.mockResolvedValue(null);
+                await vi.advanceTimersByTimeAsync(2_500);
+                expect(line()).toBeNull();
+            } finally {
+                lookup.mockRestore(); open.mockRestore();
+            }
+        });
+    });
+    it('holds a moved node\'s address line while the picker opened during its lookup', async () => {
+        /** @type {any} */
+        let lookup;
+        const prepare = async () => {
+            lookup = vi.spyOn(await import('./exit-ip.js'), 'exitIpFor').mockResolvedValue(null);
+        };
+        await withLiveConsole({ prepare }, async (ctx) => {
+            try {
+                await vi.advanceTimersByTimeAsync(0);
+                const line = () => document.querySelector('#dz-node-ip .home-ip-btn');
+                /** @type {(v: any) => void} */
+                let answer = () => {};
+                lookup.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+                // Auto moved to JP 01 in the background; its lookup is slow.
+                ctx.data = autoOnJapan();
+                await vi.advanceTimersByTimeAsync(30_000);
+                expect(ctx.leaf()).toBe('JP 01');
+                // The user opens the picker meanwhile; the address then arrives.
+                const picker = document.getElementById('dz-node-picker');
+                picker?.classList.remove('dz-hidden');
+                answer({ ip: '203.0.113.9' });
+                await vi.advanceTimersByTimeAsync(0);
+                expect(line()).toBeNull();
+                // Once it is closed the line is drawn.
+                picker?.classList.add('dz-hidden');
+                lookup.mockResolvedValue({ ip: '203.0.113.9' });
+                await vi.advanceTimersByTimeAsync(2_500);
+                expect(line()).not.toBeNull();
+            } finally {
+                lookup.mockRestore();
+            }
+        });
+    });
+    it('waits for a full latency test begun elsewhere before reading the card again', async () => {
+        await withLiveConsole({}, async (ctx) => {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(ctx.leaf()).toBe('HK 01');
+            const reads = ctx.read.mock.calls.length;
+            // A full test started on Proxies is still running: its half-way
+            // figures do not redraw the card.
+            ctx.state.appStore.set({ isTestingLatency: true });
+            ctx.data = autoOnJapan();
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ctx.read.mock.calls.length).toBe(reads);
+            expect(ctx.leaf()).toBe('HK 01');
+            ctx.state.appStore.set({ isTestingLatency: false });
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ctx.leaf()).toBe('JP 01');
+        });
+    });
+    it('draws an open picker anew when a background read finds its group gone', async () => {
+        let openDuringRead = false;
+        await withLiveConsole({
+            groupsFor: (ctx) => ({
+                uiGroupName: ctx.group, mainGroup: ctx.group, current: ctx.data.proxies[ctx.group]?.now,
+                proxies: ctx.data.proxies[ctx.group]?.all || [], data: ctx.data,
+            }),
+            // Like the real one, the sync drops a selected group the core no longer has.
+            sync: (ctx) => {
+                // The user opens the picker while the background refresh reads.
+                if (openDuringRead) document.getElementById('dz-node-picker')?.classList.remove('dz-hidden');
+                const selected = ctx.state.appStore.get('uiGroupName');
+                if (selected && !ctx.data.proxies[selected]) ctx.state.appStore.set('uiGroupName', null);
+            },
+        }, async (ctx) => {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(ctx.leaf()).toBe('HK 01');
+            // The core's config drops Main for Other; the background refresh
+            // that follows finds the picker opened during its read.
+            openDuringRead = true;
+            const { Main: _gone, ...rest } = map();
+            ctx.data = { proxies: { ...rest, Other: { type: 'Selector', now: 'US 01', all: ['US 01', 'JP 01'] } } };
+            ctx.group = 'Other';
+            await vi.advanceTimersByTimeAsync(30_000);
+            // The open picker lists Other's nodes, usable, not Main's disabled rows.
+            const rows = Array.from(document.querySelectorAll('#dz-picker-list [data-node]'));
+            expect(rows.map((row) => /** @type {HTMLElement} */ (row).dataset.node)).toEqual(['US 01', 'JP 01']);
+            expect(rows.some((row) => row.getAttribute('aria-disabled') === 'true')).toBe(false);
+        });
+    });
+    it('reads the card again once the core comes back after the opening refresh gave up', async () => {
+        await withLiveConsole({ initial: null }, async (ctx) => {
+            // The opening refresh and its retries all find nothing.
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(ctx.leaf()).toBeFalsy();
+            ctx.data = { proxies: map() };
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(ctx.leaf()).toBe('HK 01');
+            // Painted: from now on only a change reads it again.
+            const reads = ctx.read.mock.calls.length;
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(ctx.read.mock.calls.length).toBe(reads);
+        });
+    });
+    it('reads the card again after a while when a failure outside the groups clears, the groups unchanged', async () => {
+        let coreDown = true;
+        await withLiveConsole({
+            sync: () => { if (coreDown) throw new Error('config read failed'); },
+        }, async (ctx) => {
+            // The opening refresh, its retries and the first recovery try all fail.
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(ctx.leaf()).toBeFalsy();
+            coreDown = false;
+            // The groups read the same as before: tried again after a while.
+            await vi.advanceTimersByTimeAsync(150_000);
+            expect(ctx.leaf()).toBe('HK 01');
+        });
     });
 });
