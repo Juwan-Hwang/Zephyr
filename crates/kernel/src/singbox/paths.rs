@@ -294,7 +294,7 @@ fn check_automatic_groups(source: &Yaml, targets: &Index<'_>) -> Result<(), Path
 
 // The controller inserts GLOBAL when the source has no explicit group of
 // that name. Its ordered choices and default are also effective policy.
-fn global(source: &Yaml, targets: &Index<'_>) -> Result<(), PathIssue> {
+fn global(source: &Yaml, targets: &Index<'_>, speed: bool) -> Result<(), PathIssue> {
     let mut names = vec!["DIRECT", "REJECT"];
     for entry in list(source, "proxies")? {
         let tag = entry
@@ -317,7 +317,7 @@ fn global(source: &Yaml, targets: &Index<'_>) -> Result<(), PathIssue> {
     // An explicit source group already accounts for GLOBAL. Only the
     // implicit version introduces both GLOBAL and the block outbound.
     let expected = if explicit {
-        names.len() - 1
+        names.len() - usize::from(!speed)
     } else {
         names.len() + 1
     };
@@ -330,13 +330,14 @@ fn global(source: &Yaml, targets: &Index<'_>) -> Result<(), PathIssue> {
     if node.get("type").and_then(Json::as_str) != Some("selector") {
         return Err(PathIssue::Global(ImpactCode::PathUnknown));
     }
-    if explicit {
-        return Ok(());
-    }
-    if targets.get("REJECT").map(|(_, v)| *v)
-        != Some(&serde_json::json!({"type":"block","tag":"REJECT"}))
+    if (!explicit || speed)
+        && targets.get("REJECT").map(|(_, v)| *v)
+            != Some(&serde_json::json!({"type":"block","tag":"REJECT"}))
     {
         return Err(PathIssue::Global(ImpactCode::RejectionWeakened));
+    }
+    if explicit {
+        return Ok(());
     }
     let members = node
         .get("outbounds")
@@ -373,9 +374,26 @@ impl BoundRules {
         let groups = list(source, "proxy-groups")?
             .iter()
             .enumerate()
-            .map(|(i, node)| group(source, node, i, &targets))
+            .map(|(i, node)| {
+                if self.managed.2 != Some(i) {
+                    return group(source, node, i, &targets);
+                }
+                let tag = node
+                    .get("name")
+                    .and_then(Yaml::as_str)
+                    .ok_or(PathIssue::Graph)?;
+                let &(location, actual) = targets.get(tag).ok_or(PathIssue::Graph)?;
+                let issue = PathIssue::Group(i, ImpactCode::ProtectionLost);
+                if actual
+                    != &super::speed::selector(source, &self.managed.0.output)
+                        .map_err(|_error| issue)?
+                {
+                    return Err(issue);
+                }
+                Ok(location)
+            })
             .collect::<Result<_, _>>()?;
-        global(source, &targets)?;
+        global(source, &targets, self.managed.2.is_some())?;
         check_automatic_groups(source, &targets)?;
         let mut restore = Vec::new();
         let mut pending = BTreeSet::new();

@@ -1,0 +1,224 @@
+//! An authenticated speed-test listener is a host capability. Neither a tag
+//! nor a marker supplied by a subscription establishes ownership.
+use super::post::{HostIssue, Managed};
+use serde_json::{json, Value};
+use serde_yaml::Value as Yaml;
+use std::collections::BTreeMap;
+
+const GROUP: &str = "ZEPHYR-SPEED-TEST";
+const LISTENER: &str = "zephyr-speed-test";
+const INVALID: HostIssue = HostIssue::Protection;
+
+pub struct SpeedTest<'a> {
+    pub owner: &'a str,
+    pub username: &'a str,
+    pub password: &'a str,
+    pub port: u16,
+}
+
+fn owned(source: &Yaml, proof: &SpeedTest<'_>) -> Result<usize, HostIssue> {
+    if proof.owner.is_empty()
+        || proof.username.is_empty()
+        || proof.password.is_empty()
+        || proof.port == 0
+    {
+        return Err(INVALID);
+    }
+    let mut index = None;
+    let mut listener = false;
+    for (key, name, expected) in [
+        (
+            "proxy-groups",
+            GROUP,
+            json!({"name":GROUP,"type":"select","hidden":true,"include-all":true,
+            "exclude-type":"Direct|Compatible|Pass","proxies":["REJECT"],"x-zephyr-owner":proof.owner}),
+        ),
+        (
+            "listeners",
+            LISTENER,
+            json!({"name":LISTENER,"type":"mixed","listen":"127.0.0.1","port":proof.port,
+            "proxy":GROUP,"udp":false,"users":[{"username":proof.username,"password":proof.password}]}),
+        ),
+    ] {
+        let items = source.get(key).and_then(Yaml::as_sequence).ok_or(INVALID)?;
+        for (i, item) in items.iter().enumerate() {
+            if item.get("name").and_then(Yaml::as_str) != Some(name) {
+                continue;
+            }
+            if serde_json::to_value(item).map_err(|_error| INVALID)? != expected {
+                return Err(INVALID);
+            }
+            if name == GROUP {
+                if index.replace(i).is_some() {
+                    return Err(INVALID);
+                }
+            } else if std::mem::replace(&mut listener, true) {
+                return Err(INVALID);
+            }
+        }
+    }
+    if !listener {
+        return Err(INVALID);
+    }
+    index.ok_or(INVALID)
+}
+
+// Recompute from the immutable profile and final target types on every
+// preparation. Do not carry a previous member list across provider refresh.
+pub(super) fn selector(source: &Yaml, output: &Value) -> Result<Value, HostIssue> {
+    if source
+        .get("proxy-providers")
+        .is_some_and(|v| !v.as_mapping().is_some_and(serde_yaml::Mapping::is_empty))
+    {
+        return Err(HostIssue::SpeedTestProviders);
+    }
+    let types: BTreeMap<_, _> = ["outbounds", "endpoints"]
+        .into_iter()
+        .filter_map(|k| output.get(k)?.as_array())
+        .flatten()
+        .filter_map(|v| Some((v.get("tag")?.as_str()?, v.get("type")?.as_str()?)))
+        .collect();
+    let mut members = vec!["REJECT"];
+    for node in source
+        .get("proxies")
+        .and_then(Yaml::as_sequence)
+        .into_iter()
+        .flatten()
+    {
+        let name = node.get("name").and_then(Yaml::as_str).ok_or(INVALID)?;
+        let kind = node.get("type").and_then(Yaml::as_str).ok_or(INVALID)?;
+        if matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "direct" | "compatible" | "pass" | "reject"
+        ) {
+            continue;
+        }
+        match types.get(name).copied() {
+            None | Some("direct" | "block" | "selector" | "urltest" | "dns") => {}
+            Some(_) => members.push(name),
+        }
+    }
+    Ok(json!({"type":"selector","tag":GROUP,"default":"REJECT","outbounds":members}))
+}
+
+impl Managed {
+    pub fn with_speed_test(mut self, proof: &SpeedTest<'_>) -> Result<Self, HostIssue> {
+        let index = owned(&self.0.source, proof)?;
+        let expected = selector(&self.0.source, &self.0.output)?;
+        let outbounds = self
+            .0
+            .output
+            .get_mut("outbounds")
+            .and_then(Value::as_array_mut)
+            .ok_or(INVALID)?;
+        let group = outbounds
+            .iter_mut()
+            .find(|item| item.get("tag").and_then(Value::as_str) == Some(GROUP))
+            .ok_or(INVALID)?;
+        *group = expected;
+        if !outbounds
+            .iter()
+            .any(|item| item.get("tag").and_then(Value::as_str) == Some("REJECT"))
+        {
+            outbounds.push(json!({"tag":"REJECT","type":"block"}));
+        }
+        self.2 = Some(index);
+        Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::singbox::{
+        post::Host,
+        render::{tests::build, translate, Providers},
+        NativeTrust,
+    };
+
+    const CONFIG: &str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies: [{name: E, type: http, server: 127.0.0.1, port: 11080}]\nproxy-groups: [{name: ZEPHYR-SPEED-TEST, type: select, include-all: true, exclude-type: 'Direct|Compatible|Pass', proxies: [REJECT], hidden: true, x-zephyr-owner: owned}]\nlisteners: [{name: zephyr-speed-test, type: mixed, listen: 127.0.0.1, port: 12345, proxy: ZEPHYR-SPEED-TEST, udp: false, users: [{username: user, password: private}]}]\nrules: ['MATCH,DIRECT']\n";
+    const PROOF: SpeedTest<'static> = SpeedTest {
+        owner: "owned",
+        username: "user",
+        password: "private",
+        port: 12345,
+    };
+    fn managed(source: &str) -> Result<Managed, HostIssue> {
+        let features = build("1.14.10").map_err(|_error| INVALID)?;
+        translate(
+            source,
+            &features,
+            Providers::default(),
+            NativeTrust::Unconfirmed,
+        )
+        .map_err(|_error| INVALID)?
+        .apply_host(&Host {
+            profile_id: "local",
+            controller_port: 19090,
+            secret: "abcdefghijklmnopqrstuvwxyz012345",
+        })
+    }
+
+    #[test]
+    fn host_proof_binds_both_objects_and_refresh_rebuilds_the_members() -> Result<(), HostIssue> {
+        for (field, value) in [
+            ("owned", "forged"),
+            ("private", "wrong"),
+            ("udp: false", "udp: true"),
+            ("Direct|Compatible|Pass", "Direct"),
+        ] {
+            assert_eq!(
+                managed(&CONFIG.replace(field, value))?
+                    .with_speed_test(&PROOF)
+                    .err(),
+                Some(INVALID)
+            );
+        }
+        for (source, members) in [
+            (CONFIG.to_owned(), json!(["REJECT", "E"])),
+            (
+                CONFIG.replace("name: E,", "name: NEW,"),
+                json!(["REJECT", "NEW"]),
+            ),
+            (
+                CONFIG.replace("{name: E, type: http, server: 127.0.0.1, port: 11080}", ""),
+                json!(["REJECT"]),
+            ),
+        ] {
+            let approved = managed(&source)?.with_speed_test(&PROOF)?;
+            assert_eq!(
+                approved.0.output.pointer("/outbounds/0/outbounds"),
+                Some(&members)
+            );
+            assert_eq!(
+                approved.0.output.pointer("/outbounds/0/default"),
+                Some(&json!("REJECT"))
+            );
+            let mut bound = approved
+                .collect_rules([1; 32])
+                .and_then(|pending| pending.bind(BTreeMap::new()))
+                .map_err(|_error| INVALID)?;
+            assert!(bound.audit_paths(&[]).is_ok());
+            assert!(bound.audit_listeners().is_ok());
+            *bound
+                .managed
+                .0
+                .output
+                .pointer_mut("/outbounds/0/outbounds/0")
+                .ok_or(INVALID)? = json!("DIRECT");
+            assert!(bound.audit_paths(&[]).is_err());
+        }
+        let mut pending = managed(CONFIG)?;
+        pending
+            .0
+            .source
+            .as_mapping_mut()
+            .ok_or(INVALID)?
+            .insert(Yaml::from("proxy-providers"), Yaml::from("pending"));
+        assert_eq!(
+            pending.with_speed_test(&PROOF).err(),
+            Some(HostIssue::SpeedTestProviders)
+        );
+        Ok(())
+    }
+}

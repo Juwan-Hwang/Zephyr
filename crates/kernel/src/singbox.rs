@@ -23,6 +23,8 @@ pub mod routes;
 #[cfg(feature = "singbox")]
 pub mod rules;
 mod slots;
+#[cfg(feature = "singbox")]
+pub mod speed;
 pub use native::{NativeConfig, NativeEffects, NativeIssue};
 pub use outbound::{NativeOutbound, NativeTrust, OutboundIssue};
 pub use slots::translate_with_native;

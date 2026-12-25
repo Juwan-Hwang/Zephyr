@@ -23,6 +23,7 @@ pub enum HostIssue {
     /// Disable store-fake-ip or explicitly opt in to store-selected. The
     /// target cannot persist fake addresses without persisting selections.
     SelectionCacheConflict,
+    SpeedTestProviders,
     Logging,
     Protection,
     Process,
@@ -30,7 +31,11 @@ pub enum HostIssue {
 }
 
 /// Still needs dependency binding and a comparison against the original policy.
-pub struct Managed(pub(super) Translation, pub(super) String);
+pub struct Managed(
+    pub(super) Translation,
+    pub(super) String,
+    pub(super) Option<usize>,
+);
 
 impl Managed {
     #[must_use]
@@ -118,7 +123,7 @@ impl Translation {
             }),
             _ => return Err(HostIssue::Process),
         }
-        Ok(Managed(self, host.profile_id.to_owned()))
+        Ok(Managed(self, host.profile_id.to_owned(), None))
     }
 }
 
