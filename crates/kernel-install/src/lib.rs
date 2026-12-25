@@ -21,7 +21,8 @@ use std::{
 use tempfile::TempDir;
 use zephyr_kernel::{
     dist::{ArchiveKind, InstallPlan},
-    extension::pinned_plan,
+    extension::{pinned_plan, LatestPlan},
+    manifest::Sha256Hex,
     BuildIdentity, KernelKind, Platform,
 };
 
@@ -65,7 +66,22 @@ impl StagedBuild {
         Self::pinned(root, kind, bytes).map_err(stage_failure)
     }
 
+    /// Latest carries only an upstream archive digest. Derive the member pins
+    /// directly from its authenticated bytes before the first disk verification.
+    pub fn latest(root: &Path, plan: &LatestPlan, bytes: &[u8]) -> Result<Self, transfer::Failure> {
+        Self::extract_archive(root, plan.artifact().clone(), bytes, true).map_err(stage_failure)
+    }
+
     fn extract(root: &Path, plan: InstallPlan, bytes: &[u8]) -> io::Result<Self> {
+        Self::extract_archive(root, plan, bytes, false)
+    }
+
+    fn extract_archive(
+        root: &Path,
+        mut plan: InstallPlan,
+        bytes: &[u8],
+        derive_hashes: bool,
+    ) -> io::Result<Self> {
         if bytes.len() as u64 != plan.size
             || hex::encode(Sha256::digest(bytes)) != plan.expected_sha256.as_str()
         {
@@ -83,6 +99,7 @@ impl StagedBuild {
             )]),
             remaining: MAX_UNPACKED,
             written: 0,
+            hashes: derive_hashes.then(BTreeMap::new),
         };
         for path in &plan.companions {
             // The manifest validates every component. Libraries must be adjacent
@@ -99,6 +116,12 @@ impl StagedBuild {
         }
         if files.written != files.members.len() {
             return Err(invalid());
+        }
+        if let Some(hashes) = files.hashes {
+            if hashes.len() != files.written {
+                return Err(invalid());
+            }
+            plan.files = hashes;
         }
         let identity = pinned_identity(&plan)?;
         #[cfg(unix)]
@@ -207,7 +230,28 @@ fn pinned_identity(plan: &InstallPlan) -> io::Result<BuildIdentity> {
     .ok_or_else(invalid)
 }
 
-/// A published extension matched against this application's embedded pins.
+/// Pinned or upstream-derived file pins. Only a verified build can issue a
+/// receipt. It has no public constructor or deserializer and holds no lease.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildReceipt(InstallPlan);
+
+impl BuildReceipt {
+    /// Reacquire a lease and recheck every installed file before use.
+    pub fn lookup(&self, root: &Path) -> Result<Option<VerifiedBuild>, transfer::Failure> {
+        VerifiedBuild::lookup_plan(root, self.0.clone())
+    }
+
+    pub fn uninstall(&self, root: &Path) -> io::Result<RetiredBuild> {
+        lease::remove(root, &self.0)
+    }
+
+    #[must_use]
+    pub fn archive_sha256(&self) -> &str {
+        self.0.expected_sha256.as_str()
+    }
+}
+
+/// A published extension matched against trusted file pins.
 /// No persisted local record or mtime can establish executable integrity.
 pub struct VerifiedBuild {
     _lease: lease::Lease,
@@ -217,6 +261,11 @@ pub struct VerifiedBuild {
 }
 
 impl VerifiedBuild {
+    #[must_use]
+    pub fn receipt(&self) -> BuildReceipt {
+        BuildReceipt(self.plan.clone())
+    }
+
     pub fn open(root: &Path, kind: KernelKind) -> io::Result<Self> {
         let plan = pinned_plan(kind).map_err(io::Error::other)?;
         Self::open_plan(root, plan)
@@ -370,6 +419,7 @@ struct Extraction<'a> {
     members: BTreeMap<&'a str, &'a str>,
     remaining: u64,
     written: usize,
+    hashes: Option<BTreeMap<String, Sha256Hex>>,
 }
 
 impl Extraction<'_> {
@@ -442,6 +492,7 @@ impl Extraction<'_> {
             })?;
         let mut buffer = [0; 16384];
         let mut written = 0;
+        let mut hash = self.hashes.as_ref().map(|_| Sha256::new());
         loop {
             let n = input.read(&mut buffer)?;
             if n == 0 {
@@ -452,10 +503,20 @@ impl Extraction<'_> {
                 return Err(invalid());
             }
             let chunk = buffer.get(..n).ok_or_else(invalid)?;
+            if let Some(digest) = &mut hash {
+                digest.update(chunk);
+            }
             output.write_all(chunk)?;
         }
         if written != size {
             return Err(invalid());
+        }
+        if let (Some(digest), Some(hashes)) = (hash, &mut self.hashes) {
+            let pin =
+                Sha256Hex::try_from(hex::encode(digest.finalize())).map_err(|_hex| invalid())?;
+            if hashes.insert(name.to_owned(), pin).is_some() {
+                return Err(invalid());
+            }
         }
         output.sync_all()?;
         self.written += 1;

@@ -98,7 +98,7 @@ pub fn uninstall(root: &Path, kind: KernelKind) -> io::Result<RetiredBuild> {
     remove(root, &plan)
 }
 
-fn remove(root: &Path, plan: &InstallPlan) -> io::Result<RetiredBuild> {
+pub(super) fn remove(root: &Path, plan: &InstallPlan) -> io::Result<RetiredBuild> {
     let home = root.join(plan.kind.id());
     let versions = home.join("versions");
     let target = versions.join(plan.expected_sha256.as_str());

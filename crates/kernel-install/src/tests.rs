@@ -200,3 +200,42 @@ fn archive_hash_cannot_override_a_conflicting_file_pin() -> TestResult {
     assert!(StagedBuild::extract(root.path(), plan, &bytes).is_err());
     Ok(())
 }
+
+#[test]
+fn latest_member_pins_come_from_verified_bytes_and_follow_the_lease() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (mut plan, bytes) = fixture(b"first", false)?;
+    let expected = std::mem::take(&mut plan.files);
+    let stage =
+        |archive: &[u8]| StagedBuild::extract_archive(root.path(), plan.clone(), archive, true);
+    let mut flipped = bytes.clone();
+    *flipped.last_mut().ok_or("empty fixture")? ^= 1;
+    assert!(stage(&flipped).is_err());
+    assert!(StagedBuild::extract(root.path(), plan.clone(), &bytes).is_err());
+    let candidate = stage(&bytes)?;
+    assert_eq!(candidate.plan.files, expected);
+    fs::write(candidate.dir.path().join("lib.so"), b"after")?;
+    assert!(candidate.publish().is_err());
+    let candidate = stage(&bytes)?;
+    let checked = candidate.plan.clone();
+    let dir = candidate.publish()?;
+    let receipt = VerifiedBuild::open_plan(root.path(), checked)?.receipt();
+    assert_eq!(receipt.archive_sha256(), plan.expected_sha256.as_str());
+    let running = receipt
+        .lookup(root.path())
+        .map_err(transfer::Failure::code)?
+        .ok_or("missing build")?;
+    assert_eq!(
+        receipt.uninstall(root.path()).err().map(|err| err.kind()),
+        Some(io::ErrorKind::WouldBlock)
+    );
+    drop(running);
+    fs::write(dir.join("lib.so"), b"after")?;
+    assert!(matches!(
+        receipt.lookup(root.path()),
+        Err(transfer::Failure::Corrupt)
+    ));
+    receipt.uninstall(root.path())?.cleanup()?;
+    assert!(matches!(receipt.lookup(root.path()), Ok(None)));
+    Ok(())
+}
