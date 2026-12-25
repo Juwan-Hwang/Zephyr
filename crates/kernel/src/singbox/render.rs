@@ -1,5 +1,6 @@
 //! One offline conversion. Keep the result private until host policy, resources
 //! and the routes from the canonical snapshot have all been checked.
+use super::providers::plan::{ProviderManifest, Snapshot};
 use super::{translate_with_native, NativeTrust, OutboundIssue};
 use crate::{
     render::{DiagKind, KernelDiagnostic, Severity},
@@ -7,11 +8,13 @@ use crate::{
 };
 use serde_json::Value as Json;
 use serde_yaml::Value as Yaml;
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 use submorph::{ConvertOptions, SingBoxVersion};
 
 #[derive(Default)]
 pub struct Providers {
+    pub(super) snapshot: Option<Box<Snapshot>>,
     pub(super) rules: Vec<(String, String)>,
     pub(super) proxies: Vec<(String, Vec<u8>)>,
 }
@@ -41,6 +44,7 @@ pub struct Translation {
     pub(super) report: RenderReport,
     pub(super) speed_warnings: Option<super::speed::MemberWarnings>,
     pub(super) unsupported: BTreeSet<usize>,
+    pub(super) providers: ProviderManifest,
     pub(super) expansion: super::providers::Expansion,
 }
 
@@ -167,6 +171,21 @@ fn parse_source(
     Ok((config, diagnostics))
 }
 
+pub(super) fn document(text: &str) -> Result<Yaml, TranslationIssue> {
+    if text.len() > submorph::ParseOptions::default().max_bytes {
+        return Err(TranslationIssue::InvalidSource);
+    }
+    let mut source: Yaml =
+        serde_yaml::from_str(text).map_err(|_error| TranslationIssue::InvalidSource)?;
+    source
+        .apply_merge()
+        .map_err(|_error| TranslationIssue::InvalidSource)?;
+    if !source.is_mapping() {
+        return Err(TranslationIssue::InvalidSource);
+    }
+    Ok(source)
+}
+
 /// Caller supplies the observed features of the leased build. All parsing and
 /// conversion happens on a disposable copy, without fetching any resources.
 pub fn translate(
@@ -176,14 +195,14 @@ pub fn translate(
     trust: NativeTrust,
 ) -> Result<Translation, TranslationIssue> {
     let opts = options(build)?;
-    let mut source: Yaml =
-        serde_yaml::from_str(text).map_err(|_error| TranslationIssue::InvalidSource)?;
-    source
-        .apply_merge()
-        .map_err(|_error| TranslationIssue::InvalidSource)?;
-    if !source.is_mapping() {
-        return Err(TranslationIssue::InvalidSource);
-    }
+    let (mut source, manifest) = if let Some(snapshot) = providers.snapshot {
+        if snapshot.revision != <[u8; 32]>::from(Sha256::digest(text.as_bytes())) {
+            return Err(TranslationIssue::Provider);
+        }
+        (snapshot.source, snapshot.manifest)
+    } else {
+        (document(text)?, ProviderManifest::new())
+    };
     super::rules::snapshot::expand(&mut source, providers.rules)?;
     let expansion = super::providers::expand(&mut source, providers.proxies)?;
     check_names(&source)?;
@@ -286,6 +305,7 @@ pub fn translate(
         speed_warnings,
         unsupported,
         expansion,
+        providers: manifest,
     })
 }
 

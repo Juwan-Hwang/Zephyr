@@ -25,7 +25,12 @@ pub mod post;
 #[cfg(feature = "singbox")]
 mod providers;
 #[cfg(feature = "singbox")]
-pub use providers::ProviderNode;
+pub use providers::{
+    plan::{
+        ProviderFormat, ProviderKey, ProviderManifest, ProviderPlan, ProviderSource, RuleBehavior,
+    },
+    ProviderNode,
+};
 #[cfg(feature = "singbox")]
 pub mod render;
 #[cfg(feature = "singbox")]

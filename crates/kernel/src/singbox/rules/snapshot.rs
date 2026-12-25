@@ -3,7 +3,7 @@
 use super::Origin;
 use crate::singbox::render::TranslationIssue;
 use serde_yaml::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const INVALID: TranslationIssue = TranslationIssue::Provider;
 const MAX_LINES: usize = 250_000;
@@ -42,6 +42,13 @@ fn lines(input: &str, format: &str, remaining: &mut usize) -> Result<Vec<Value>,
     Ok(entries)
 }
 
+pub(in crate::singbox) fn referenced(source: &Value) -> Result<BTreeSet<String>, TranslationIssue> {
+    Ok(Origin::collect(source)
+        .map_err(|_issue| INVALID)?
+        .into_keys()
+        .collect())
+}
+
 pub(in crate::singbox) fn expand(
     source: &mut Value,
     bodies: Vec<(String, String)>,
@@ -77,10 +84,7 @@ pub(in crate::singbox) fn expand(
     {
         return Ok(());
     }
-    let used = Origin::collect(source)
-        .map_err(|_issue| INVALID)?
-        .into_keys()
-        .collect::<std::collections::BTreeSet<_>>();
+    let used = referenced(source)?;
     let definitions = source
         .get_mut("rule-providers")
         .and_then(Value::as_mapping_mut)

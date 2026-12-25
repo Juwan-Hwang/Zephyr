@@ -3,6 +3,7 @@ use super::{
     listeners::Listener,
     native::{inspect_resources, Section},
     paths::{PathIssue, Paths, Selection},
+    providers::plan::ProviderManifest,
     routes::{RouteIssue, RouteSpan},
     rules::{BoundRules, RuleKey},
 };
@@ -32,6 +33,7 @@ pub struct AuditedConfig {
     profile_id: String,
     bytes: Vec<u8>,
     files: BTreeMap<String, Arc<[u8]>>,
+    providers: ProviderManifest,
     manifest: BTreeMap<RuleKey, (Duration, String)>,
     report: RenderReport,
     paths: Paths,
@@ -68,6 +70,11 @@ impl AuditedConfig {
     #[must_use]
     pub const fn files(&self) -> &BTreeMap<String, Arc<[u8]>> {
         &self.files
+    }
+
+    #[must_use]
+    pub const fn providers(&self) -> &ProviderManifest {
+        &self.providers
     }
 
     #[must_use]
@@ -203,6 +210,7 @@ impl BoundRules {
             profile_id: self.managed.1,
             bytes,
             files: self.files,
+            providers: translation.providers,
             manifest: self.manifest,
             report,
             paths,

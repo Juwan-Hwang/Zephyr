@@ -1,5 +1,6 @@
 //! Expand a bounded provider snapshot before conversion. Keep the source
 //! coordinates of each member so later comparisons never depend on its name.
+pub mod plan;
 use super::render::TranslationIssue;
 use serde_yaml::{Mapping, Value};
 use std::collections::{BTreeMap, BTreeSet};

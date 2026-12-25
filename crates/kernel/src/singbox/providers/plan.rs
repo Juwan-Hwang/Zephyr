@@ -1,0 +1,389 @@
+//! Plan the inputs before conversion. An HTTP cache path in a subscription
+//! never grants file access. The desktop checks file containment and network
+//! policy again while reading each scoped request.
+use super::{INVALID, MAX_BYTES};
+use crate::singbox::{
+    render::{Providers, TranslationIssue},
+    rules::snapshot,
+};
+use serde_yaml::Value;
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RuleBehavior {
+    Domain,
+    IpCidr,
+    Classical,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProviderFormat {
+    Proxies,
+    Yaml(RuleBehavior),
+    Text(RuleBehavior),
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProviderSource {
+    Http(String),
+    File(String),
+}
+
+/// May contain credentials. Not serializable or printable.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProviderKey {
+    pub profile_id: String,
+    pub scope: [u8; 32],
+    pub source: ProviderSource,
+    pub format: ProviderFormat,
+    pub detour: Option<String>,
+}
+
+pub type ProviderManifest = BTreeMap<ProviderKey, (Duration, [u8; 32])>;
+
+pub struct ProviderPlan {
+    source: Value,
+    revision: [u8; 32],
+    requests: BTreeMap<ProviderKey, Duration>,
+    names: Vec<(String, ProviderKey)>,
+}
+
+pub(in crate::singbox) struct Snapshot {
+    pub source: Value,
+    pub revision: [u8; 32],
+    pub manifest: ProviderManifest,
+}
+
+fn file_path(raw: &str) -> Result<String, TranslationIssue> {
+    let path = raw.strip_prefix("./").unwrap_or(raw);
+    if path.len() > 4096
+        || path.split('/').any(|part| {
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || part.ends_with([' ', '.'])
+                || part.contains([':', '\\'])
+                || part.chars().any(char::is_control)
+        })
+    {
+        return Err(INVALID);
+    }
+    Ok(path.to_owned())
+}
+
+fn input(node: &Value) -> Result<ProviderSource, TranslationIssue> {
+    if node.get("payload").is_some()
+        || node.get("header").is_some()
+        || node.get("headers").is_some()
+    {
+        return Err(INVALID);
+    }
+    match node.get("type").and_then(Value::as_str) {
+        Some("file") if node.get("url").is_none() && node.get("proxy").is_none() => {
+            Ok(ProviderSource::File(file_path(
+                node.get("path").and_then(Value::as_str).ok_or(INVALID)?,
+            )?))
+        }
+        Some("http") => {
+            let raw = node
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|v| {
+                    v.len() <= 8192
+                        && !v
+                            .chars()
+                            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+                })
+                .ok_or(INVALID)?;
+            let url = url::Url::parse(raw).map_err(|_error| INVALID)?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.has_host()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err(INVALID);
+            }
+            Ok(ProviderSource::Http(raw.to_owned()))
+        }
+        _ => Err(INVALID),
+    }
+}
+
+fn format(node: &Value, proxies: bool) -> Result<Option<ProviderFormat>, TranslationIssue> {
+    if node.get("type").and_then(Value::as_str) == Some("inline") {
+        return Ok(None);
+    }
+    if proxies {
+        return Ok(Some(ProviderFormat::Proxies));
+    }
+    let syntax = node
+        .get("format")
+        .map_or(Some("yaml"), Value::as_str)
+        .ok_or(INVALID)?;
+    if matches!(syntax, "srs" | "sing-box-json" | "mrs") {
+        // The final rule-set pass checks the generated URLs and formats.
+        return Ok(None);
+    }
+    let behavior = match node
+        .get("behavior")
+        .map_or(Some("classical"), Value::as_str)
+    {
+        Some("domain") => RuleBehavior::Domain,
+        Some("ipcidr") => RuleBehavior::IpCidr,
+        Some("classical") => RuleBehavior::Classical,
+        _ => return Err(INVALID),
+    };
+    match syntax {
+        "yaml" => Ok(Some(ProviderFormat::Yaml(behavior))),
+        "text" => Ok(Some(ProviderFormat::Text(behavior))),
+        _ => Err(INVALID),
+    }
+}
+
+impl ProviderPlan {
+    pub fn collect(
+        text: &str,
+        profile_id: &str,
+        scope: [u8; 32],
+    ) -> Result<Self, TranslationIssue> {
+        if profile_id.trim().is_empty()
+            || profile_id.len() > 256
+            || profile_id.chars().any(char::is_control)
+        {
+            return Err(INVALID);
+        }
+        let source = crate::singbox::render::document(text)?;
+        let referenced = snapshot::referenced(&source)?;
+        let mut public = BTreeSet::from(["DIRECT", "GLOBAL"]);
+        for kind in ["proxies", "proxy-groups"] {
+            public.extend(
+                source
+                    .get(kind)
+                    .and_then(Value::as_sequence)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|node| node.get("name")?.as_str()),
+            );
+        }
+        let mut requests = BTreeMap::<ProviderKey, Duration>::new();
+        let mut names = Vec::new();
+        for (key, proxies) in [("proxy-providers", true), ("rule-providers", false)] {
+            let Some(value) = source.get(key) else {
+                continue;
+            };
+            for (id, node) in value
+                .as_mapping()
+                .filter(|m| m.len() <= 256)
+                .ok_or(INVALID)?
+            {
+                let tag = id.as_str().filter(|v| !v.is_empty()).ok_or(INVALID)?;
+                if !proxies && !referenced.contains(tag) {
+                    continue;
+                }
+                let Some(format) = format(node, proxies)? else {
+                    continue;
+                };
+                let detour = node
+                    .get("proxy")
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|s| public.contains(s))
+                            .map(str::to_owned)
+                            .ok_or(INVALID)
+                    })
+                    .transpose()?;
+                let request = ProviderKey {
+                    profile_id: profile_id.to_owned(),
+                    scope,
+                    source: input(node)?,
+                    format,
+                    detour,
+                };
+                let seconds = node
+                    .get("interval")
+                    .map_or(Some(86400), Value::as_u64)
+                    .filter(|n| *n > 0 && u32::try_from(*n).is_ok())
+                    .ok_or(INVALID)?;
+                let interval = Duration::from_secs(seconds);
+                requests
+                    .entry(request.clone())
+                    .and_modify(|prior| *prior = (*prior).min(interval))
+                    .or_insert(interval);
+                names.push((tag.to_owned(), request));
+            }
+        }
+        Ok(Self {
+            source,
+            revision: Sha256::digest(text.as_bytes()).into(),
+            requests,
+            names,
+        })
+    }
+
+    #[must_use]
+    pub const fn requests(&self) -> &BTreeMap<ProviderKey, Duration> {
+        &self.requests
+    }
+
+    pub fn bind(
+        self,
+        contents: BTreeMap<ProviderKey, Arc<[u8]>>,
+    ) -> Result<Providers, TranslationIssue> {
+        if !self.requests.keys().eq(contents.keys()) {
+            return Err(INVALID);
+        }
+        let mut manifest = ProviderManifest::new();
+        let mut remaining = MAX_BYTES;
+        let mut providers = Providers::default();
+        for (name, key) in self.names {
+            let bytes = contents
+                .get(&key)
+                .filter(|v| !v.is_empty())
+                .ok_or(INVALID)?;
+            // Count expanded aliases against the budget before allocating.
+            remaining = remaining.checked_sub(bytes.len()).ok_or(INVALID)?;
+            let interval = *self.requests.get(&key).ok_or(INVALID)?;
+            let format = key.format;
+            manifest
+                .entry(key)
+                .or_insert_with(|| (interval, Sha256::digest(bytes).into()));
+            match format {
+                ProviderFormat::Proxies => providers.proxies.push((name, bytes.to_vec())),
+                ProviderFormat::Yaml(_) | ProviderFormat::Text(_) => providers.rules.push((
+                    name,
+                    std::str::from_utf8(bytes).map_err(|_e| INVALID)?.to_owned(),
+                )),
+            }
+        }
+        providers.snapshot = Some(Box::new(Snapshot {
+            source: self.source,
+            revision: self.revision,
+            manifest,
+        }));
+        Ok(providers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managed::{prepare, Host, NativeTrust};
+    const SOURCE: &str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxy-providers:\n  pool: {type: file, path: ./local/nodes.yaml}\nproxy-groups: [{name: G, type: select, use: [pool]}]\nrule-providers:\n  one: {type: http, behavior: domain, url: 'https://lists.invalid/?hidden', interval: 60}\n  two: {type: http, behavior: domain, url: 'https://lists.invalid/?hidden', interval: 30}\n  unused: {type: http, url: 'https://unused.invalid/'}\nrules: ['RULE-SET,one,REJECT', 'RULE-SET,two,REJECT', 'MATCH,G']\n";
+    const NODES: &[u8] = b"proxies: [{name: A, type: http, server: 127.0.0.1, port: 11080}]";
+    const RULES: &[u8] = b"payload: [foo.invalid]";
+
+    fn bodies(plan: &ProviderPlan) -> BTreeMap<ProviderKey, Arc<[u8]>> {
+        plan.requests()
+            .keys()
+            .map(|key| {
+                (
+                    key.clone(),
+                    Arc::from(if key.format == ProviderFormat::Proxies {
+                        NODES
+                    } else {
+                        RULES
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn coalesced_aliases_keep_both_bindings_and_the_shorter_refresh() -> Result<(), &'static str> {
+        let build = crate::singbox::render::tests::build("1.14.10").map_err(|_e| "build")?;
+        for (profile, scope, suffix, expected) in [
+            ("p", 1, "", true),
+            ("p", 1, "\n", false),
+            ("q", 1, "", false),
+            ("p", 2, "", false),
+        ] {
+            let plan = ProviderPlan::collect(SOURCE, "p", [1; 32]).map_err(|_e| "plan")?;
+            assert_eq!(plan.requests().len(), 2);
+            let data = bodies(&plan);
+            let providers = plan.bind(data).map_err(|_e| "bind")?;
+            let host = Host {
+                profile_id: profile,
+                controller_port: 19090,
+                secret: "abcdefghijklmnopqrstuvwxyz012345",
+            };
+            let prepared = prepare(
+                &format!("{SOURCE}{suffix}"),
+                &build,
+                providers,
+                NativeTrust::Unconfirmed,
+                &host,
+                None,
+                [scope; 32],
+            );
+            assert_eq!(prepared.is_ok(), expected);
+            if let Ok(pending) = prepared {
+                let audited = pending
+                    .bind(BTreeMap::new())
+                    .map_err(|_e| "rules")?
+                    .finish(&[])
+                    .map_err(|_e| "finish")?;
+                assert_eq!(audited.providers().len(), 2);
+                for (key, (refresh, hash)) in audited.providers() {
+                    let content = match &key.source {
+                        ProviderSource::File(path) => {
+                            assert_eq!(path, "local/nodes.yaml");
+                            NODES
+                        }
+                        ProviderSource::Http(_) => {
+                            assert_eq!(refresh.as_secs(), 30);
+                            RULES
+                        }
+                    };
+                    assert_eq!(*hash, <[u8; 32]>::from(Sha256::digest(content)));
+                }
+                assert!(!String::from_utf8_lossy(audited.bytes()).contains("hidden"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_identity_separates_policy_format_and_private_files() -> Result<(), TranslationIssue> {
+        let collect = |text: &str| ProviderPlan::collect(text, "p", [1; 32]);
+        for path in [
+            "../a",
+            "/etc",
+            "C:/path",
+            "a\\b",
+            "a/../b",
+            "file:stream",
+            "dir/",
+            "a//b",
+        ] {
+            assert!(collect(&SOURCE.replace("./local/nodes.yaml", path)).is_err());
+        }
+        for invalid in ["header: {}", "proxy: unknown", "payload: []", "interval: 0"] {
+            assert!(collect(&SOURCE.replace("interval: 60", invalid)).is_err());
+        }
+        for field in [
+            "behavior: domain, format: text",
+            "behavior: domain, proxy: DIRECT",
+            "behavior: classical",
+        ] {
+            let source = SOURCE.replace(
+                "behavior: domain, url: 'https://lists.invalid/?hidden', interval: 60",
+                &format!("{field}, url: 'https://lists.invalid/?hidden', interval: 60"),
+            );
+            let plan = collect(&source)?;
+            assert_eq!(plan.requests().len(), 3);
+        }
+        let plan = collect(SOURCE)?;
+        let mut wrong = bodies(&plan);
+        let (mut key, body) = wrong.pop_first().ok_or(INVALID)?;
+        key.scope = [2; 32];
+        wrong.insert(key, body);
+        assert!(plan.bind(wrong).is_err());
+        Ok(())
+    }
+}
