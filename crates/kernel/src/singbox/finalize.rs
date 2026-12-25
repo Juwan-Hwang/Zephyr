@@ -41,6 +41,7 @@ struct Audit {
     controller_port: u16,
     remember: bool,
     profile_id: String,
+    fake_ip_database: Option<String>,
     files: BTreeMap<String, Arc<[u8]>>,
     providers: ProviderManifest,
     manifest: BTreeMap<RuleKey, (FetchPolicy, String)>,
@@ -127,6 +128,13 @@ impl AuditedConfig {
     #[must_use]
     pub fn profile_id(&self) -> &str {
         &self.audit.profile_id
+    }
+
+    /// A host-generated basename, never a path from the subscription. Only
+    /// launch may attach this database to an externally checked workspace.
+    #[must_use]
+    pub fn fake_ip_database(&self) -> Option<&str> {
+        self.audit.fake_ip_database.as_deref()
     }
 
     #[must_use]
@@ -274,6 +282,14 @@ impl BoundRules {
             .get("secret")
             .and_then(serde_yaml::Value::as_str)
             .ok_or(AuditIssue::Translation)?;
+        let fake_ip_database = super::post::fake_ip_database(&translation.source, &self.managed.1)
+            .map_err(|_issue| AuditIssue::Translation)?;
+        let expected_cache = fake_ip_database
+            .as_deref()
+            .map(|name| super::post::cache_settings(name, secret));
+        if translation.output.pointer("/experimental/cache_file") != expected_cache.as_ref() {
+            return Err(AuditIssue::UnboundResource);
+        }
         let modes =
             super::fallback::ModePolicy::read(&translation.output).map_err(AuditIssue::Dns)?;
         let expected = RuntimeFacts {
@@ -291,6 +307,7 @@ impl BoundRules {
                 expected,
                 controller_port: listeners.controller_port,
                 profile_id: self.managed.1,
+                fake_ip_database,
                 files: self.files,
                 providers: translation.providers,
                 manifest: self.manifest,

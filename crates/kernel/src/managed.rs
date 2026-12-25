@@ -68,6 +68,7 @@ impl PendingSignal {
             || host.controller_port != candidate.host()?.controller_port
             || host.secret == fresh_secret
             || previous.effective_output() == candidate.effective_output()
+            || previous.fake_ip_database() != candidate.fake_ip_database()
             || previous.files() != candidate.files()
         {
             return None;

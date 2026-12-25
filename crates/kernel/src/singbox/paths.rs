@@ -1039,6 +1039,47 @@ mod tests {
     }
 
     #[test]
+    fn database_is_owned_by_the_profile_and_cannot_appear_or_disappear_on_hup(
+    ) -> Result<(), PathIssue> {
+        use crate::managed::{AuditIssue, PendingSignal};
+        use std::sync::Arc;
+        let source = format!("{SOURCE}dns: {{enable: true, enhanced-mode: fake-ip, nameserver: ['127.0.0.1:1153']}}\n");
+        let audit = |text: &str| {
+            bound(text)?
+                .finish(&[])
+                .map(Arc::new)
+                .map_err(|_issue| PathIssue::Graph)
+        };
+        let persistent = audit(&source)?;
+        let transient = audit(&format!("{source}profile: {{store-fake-ip: false}}\n"))?;
+        let secret = "1234567890abcdef1234567890abcdef";
+        assert!(persistent.fake_ip_database().is_some());
+        assert!(transient.fake_ip_database().is_none());
+        assert!(PendingSignal::prepare(Arc::clone(&persistent), &transient, secret).is_none());
+        assert!(PendingSignal::prepare(transient, &persistent, secret).is_none());
+        let next = audit(&source.replace("MATCH,G", "MATCH,REJECT"))?;
+        let pair = PendingSignal::prepare(persistent, &next, secret).ok_or(PathIssue::Graph)?;
+        assert_eq!(
+            pair.previous().fake_ip_database(),
+            pair.next().fake_ip_database()
+        );
+        for key in ["path", "enabled", "store_fakeip", "cache_id"] {
+            let mut modified = bound(&source)?;
+            *modified
+                .managed
+                .0
+                .output
+                .pointer_mut(&format!("/experimental/cache_file/{key}"))
+                .ok_or(PathIssue::Graph)? = json!("other");
+            assert_eq!(
+                modified.finish(&[]).err(),
+                Some(AuditIssue::UnboundResource)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shadow_tls_binds_one_private_transport_and_checks_its_dialer() -> Result<(), PathIssue> {
         let text = SOURCE.replace("type: socks5, server: a.invalid, port: 1234, udp: true, dialer-proxy: B",
             "type: ss, server: a.invalid, port: 1234, cipher: aes-128-gcm, password: sample, plugin: shadow-tls, plugin-opts: {host: example.invalid, password: inner, version: 3}");

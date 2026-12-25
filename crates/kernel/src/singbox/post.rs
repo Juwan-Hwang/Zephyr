@@ -157,29 +157,43 @@ pub(super) fn valid_secret(secret: &str) -> bool {
     secret.len() == 32 && secret.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
-fn apply_cache(translation: &mut Translation, host: &Host<'_>) -> Result<(), HostIssue> {
-    remember(&translation.source)?;
-    let persist = translation
-        .source
+pub(super) fn fake_ip_database(
+    source: &Yaml,
+    profile_id: &str,
+) -> Result<Option<String>, HostIssue> {
+    let persist = source
         .get("profile")
         .and_then(|v| v.get("store-fake-ip"))
         .map_or(Ok(true), |v| v.as_bool().ok_or(HostIssue::Cache))?;
     let fake_ip = persist
-        && translation.source.get("dns").is_some_and(|dns| {
+        && source.get("dns").is_some_and(|dns| {
             dns.get("enable").and_then(Yaml::as_bool) == Some(true)
                 && dns.get("enhanced-mode").and_then(Yaml::as_str) == Some("fake-ip")
         });
+    Ok(fake_ip.then(|| {
+        let profile = hex::encode(Sha256::digest(profile_id.as_bytes()));
+        format!("fakeip-{profile}.db")
+    }))
+}
+
+pub(super) fn cache_settings(filename: &str, secret: &str) -> Json {
+    json!({"enabled":true,"store_fakeip":true,"path":filename,"cache_id":cache_id(secret)})
+}
+
+fn apply_cache(translation: &mut Translation, host: &Host<'_>) -> Result<(), HostIssue> {
+    remember(&translation.source)?;
+    let database = fake_ip_database(&translation.source, host.profile_id)?;
     let experimental = translation
         .output
         .get_mut("experimental")
         .and_then(Json::as_object_mut)
         .ok_or(HostIssue::Cache)?;
     experimental.remove("cache_file");
-    if fake_ip {
-        let profile = hex::encode(Sha256::digest(host.profile_id.as_bytes()));
-        experimental.insert("cache_file".to_owned(),json!({
-            "enabled":true,"store_fakeip":true,"path":format!("fakeip-{profile}.db"),"cache_id":cache_id(host.secret)
-        }));
+    if let Some(filename) = database {
+        experimental.insert(
+            "cache_file".to_owned(),
+            cache_settings(&filename, host.secret),
+        );
     }
     Ok(())
 }
