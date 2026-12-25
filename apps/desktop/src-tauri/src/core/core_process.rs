@@ -4588,17 +4588,44 @@ pub async fn get_core_uptime(app: AppHandle) -> Result<Option<u64>, String> {
 
 #[tauri::command]
 pub async fn get_core_version(app: AppHandle) -> Result<String, String> {
-    let exe_path = get_core_exe_path(&app)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    ensure_executable(&exe_path)?;
-    get_core_version_with_io(&RealProcessIo, &exe_path)
+    read_core_version(app, true).await
+}
+
+/// Update decisions must query the executable even if a display label exists.
+pub(crate) async fn read_core_version(app: AppHandle, display: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = ensure_app_storage(&app)?;
+        let exe_path = find_core_exe(&paths.core_dir)?;
+        let probe = || {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            ensure_executable(&exe_path)?;
+            get_core_version_with_io(&RealProcessIo, &exe_path)
+        };
+        if !display {
+            return probe();
+        }
+        crate::kernel::version_cache::display_or_probe(
+            &paths.app_data_dir.join("kernels"),
+            zephyr_kernel::KernelKind::Mihomo,
+            &exe_path,
+            probe,
+        )
+    })
+    .await
+    .map_err(|_join| "Kernel version task failed".to_owned())?
 }
 
 pub(crate) fn get_core_version_with_io<I: ProcessIo>(
     io: &I,
     exe_path: &Path,
 ) -> Result<String, String> {
-    let output = io.run_command_output(exe_path, "-v")?;
+    let [arg] = zephyr_kernel::mihomo::DESCRIPTOR.version_args else {
+        return Err("Missing kernel version argument".to_owned());
+    };
+    let output = io.run_command_output(exe_path, arg)?;
+    if !output.status.success() {
+        return Err("Kernel version probe failed".to_owned());
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(parse_version_output(&stdout))
 }

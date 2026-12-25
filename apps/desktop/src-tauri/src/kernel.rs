@@ -12,3 +12,4 @@ pub(crate) mod preflight;
 pub(crate) mod reload;
 pub mod state;
 pub mod supervisor;
+pub(crate) mod version_cache;

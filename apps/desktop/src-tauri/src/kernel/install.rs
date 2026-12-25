@@ -180,7 +180,7 @@ pub(crate) async fn check_kernel_update(
     state.discovery.remove(&kind);
     let latest = hint.ok_or("KERNEL_RELEASE_UNAVAILABLE")?;
     state.latest.insert(kind, latest.clone());
-drop(state);
+    drop(state);
     Ok(latest)
 }
 
@@ -272,7 +272,11 @@ async fn prepare(
     let kind = worker.kind;
     let local = directory.clone();
     let existing = tauri::async_runtime::spawn_blocking(move || {
-        VerifiedBuild::open(&local, kind).and_then(VerifiedBuild::probe)
+        VerifiedBuild::open(&local, kind)
+            .and_then(VerifiedBuild::probe)
+            .inspect(|probed| {
+                super::version_cache::record(&local, &probed.build);
+            })
     })
     .await
     .ok()?;
@@ -325,6 +329,7 @@ async fn prepare(
         let installed = candidate
             .install_if(|| jobs.advance(worker, Progress::Publishing))
             .ok()?;
+        super::version_cache::record(&directory, &installed.build);
         Some(installed.features)
     })
     .await

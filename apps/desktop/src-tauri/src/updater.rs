@@ -2019,7 +2019,7 @@ fn version_is_newer(remote: &str, local: &str) -> bool {
 /// unreadable, or the release lookup failed.
 async fn core_update_available(app: &tauri::AppHandle) -> Option<bool> {
     let latest = fetch_latest_release(Some(app)).await.ok()?;
-    let current = crate::core_manager::core::core_process::get_core_version(app.clone())
+    let current = crate::core_manager::core::core_process::read_core_version(app.clone(), false)
         .await
         .ok()?;
     Some(version_is_newer(&latest.tag_name, &current))
