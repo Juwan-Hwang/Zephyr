@@ -20,6 +20,7 @@ pub(crate) mod linux;
 pub mod macos_root;
 pub mod native;
 pub(crate) mod network;
+pub mod observe;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod receipt;
 pub mod recovery;

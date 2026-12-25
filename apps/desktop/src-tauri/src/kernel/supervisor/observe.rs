@@ -1,0 +1,194 @@
+//! Stability belongs to a single checked process and delivery. A timer
+//! cannot keep a child, its controller credentials or its build lease alive.
+use super::{native::NativeObservation, ManagedChild, ProcessOwner};
+use std::{sync::Arc, time::Duration};
+use tokio::time::{sleep, Instant};
+use zephyr_kernel::recovery::{Change, Health, Observation, Snapshot};
+
+enum Evidence {
+    Native(NativeObservation),
+    #[cfg(target_os = "linux")]
+    Managed {
+        config: std::sync::Weak<zephyr_kernel::managed::AuditedConfig>,
+        facts: zephyr_kernel::control::RuntimeFacts,
+    },
+}
+
+impl Evidence {
+    fn current(&self, child: &ManagedChild, owner: ProcessOwner) -> bool {
+        match self {
+            Self::Native(_) => child.native_current(owner),
+            #[cfg(target_os = "linux")]
+            Self::Managed { config, .. } => config
+                .upgrade()
+                .is_some_and(|audit| child.managed_current(owner, &audit)),
+        }
+    }
+
+    async fn healthy(&self, child: &ManagedChild, owner: ProcessOwner, deadline: Instant) -> bool {
+        match self {
+            Self::Native(expected) => {
+                child.confirm_native(owner, deadline).await == Some(*expected)
+            }
+            #[cfg(target_os = "linux")]
+            Self::Managed { config, facts } => {
+                let Some(audit) = config.upgrade() else {
+                    return false;
+                };
+                child.managed_current(owner, &audit)
+                    && child.sample(&audit, None, deadline).await == Some(*facts)
+            }
+        }
+    }
+}
+
+/// The observation timer must not prolong a retired process or its build lease.
+/// Sleep and network changes invalidate the entire local observation.
+pub struct StabilityWindow {
+    process: std::sync::Weak<std::sync::Mutex<super::Process>>,
+    owner: ProcessOwner,
+    evidence: Evidence,
+    change: Change,
+    window: Observation,
+    network: tokio::sync::watch::Receiver<u64>,
+    last_check: std::time::SystemTime,
+}
+
+impl StabilityWindow {
+    #[must_use]
+    pub fn native(live: &super::recovery::NativeRun) -> Option<Self> {
+        Self::begin(
+            &live.child,
+            live.owner,
+            live.snapshot,
+            Evidence::Native(live.evidence),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn managed(live: &super::recovery::managed::ManagedRun) -> Option<Self> {
+        Self::begin(
+            &live.child,
+            live.owner,
+            live.snapshot,
+            Evidence::Managed {
+                config: Arc::downgrade(&live.audited),
+                facts: live.facts,
+            },
+        )
+    }
+
+    fn begin(
+        child: &ManagedChild,
+        owner: ProcessOwner,
+        target: Snapshot,
+        evidence: Evidence,
+    ) -> Option<Self> {
+        let change = Change {
+            operation: owner.operation,
+            target,
+        };
+        if owner.run.durable().ok()? != target.run || !evidence.current(child, owner) {
+            return None;
+        }
+        Some(Self {
+            process: Arc::downgrade(&child.0),
+            owner,
+            evidence,
+            change,
+            window: Observation::new(change, std::time::Instant::now()),
+            network: super::network::observe(),
+            last_check: std::time::SystemTime::now(),
+        })
+    }
+
+    #[must_use]
+    pub const fn change(&self) -> Change {
+        self.change
+    }
+
+    /// A sleep may elapse on the wall clock while monotonic time is paused.
+    /// A delayed callback or clock correction cannot establish stable health.
+    fn interrupted(&self) -> bool {
+        self.network.has_changed().unwrap_or(true)
+            || !self
+                .last_check
+                .elapsed()
+                .is_ok_and(|gap| gap <= Duration::from_secs(5))
+    }
+
+    pub(crate) fn restart_observation(&mut self) {
+        drop(self.network.borrow_and_update());
+        self.window = Observation::new(self.change, std::time::Instant::now());
+        self.last_check = std::time::SystemTime::now();
+    }
+
+    #[must_use]
+    pub(crate) fn evidence_current(&self) -> bool {
+        !self.interrupted()
+    }
+
+    /// At most one probe in flight. A network notification drops the old
+    /// future. Never add a timeout across sleep to the local failure count.
+    pub async fn tick(&mut self) -> Option<Health> {
+        let child = ManagedChild(self.process.upgrade()?);
+        if self.interrupted() {
+            self.restart_observation();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = tokio::select! {
+            biased;
+            changed = self.network.changed() => {
+                changed.ok()?;
+                self.restart_observation();
+                return Some(Health::Pending);
+            }
+            healthy = self.evidence.healthy(&child, self.owner, deadline) => healthy,
+        };
+        if !self.evidence.current(&child, self.owner) {
+            // An exited process still owns recovery. A live child that
+            // advanced to another delivery belongs to its new observer.
+            return child.try_wait().ok()?.map(|_| Health::Restore);
+        }
+        if self.interrupted() {
+            self.restart_observation();
+            return Some(Health::Pending);
+        }
+        self.last_check = std::time::SystemTime::now();
+        self.window
+            .sample(self.change, std::time::Instant::now(), status)
+            .ok()
+    }
+
+    /// No lifecycle guard or strong process reference survives the timer.
+    pub async fn wait(&mut self) -> Option<Health> {
+        loop {
+            sleep(Duration::from_millis(750)).await;
+            match self.tick().await? {
+                Health::Pending => (),
+                decision @ (Health::Stable | Health::Restore) => return Some(decision),
+            }
+        }
+    }
+
+    /// On the blocking pool under lifecycle ownership, after rechecking the
+    /// network revision. A newer handoff or stop takes precedence on disk.
+    pub fn promote(
+        &self,
+        store: &mut zephyr_kernel_install::recovery::Store,
+    ) -> std::io::Result<()> {
+        let current = store.read()?;
+        if store.stop_requested()?
+            || !self.evidence_current()
+            || !self
+                .process
+                .upgrade()
+                .is_some_and(|process| self.evidence.current(&ManagedChild(process), self.owner))
+        {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        store.update(&current, |j| j.promote(&self.window))?;
+        Ok(())
+    }
+}

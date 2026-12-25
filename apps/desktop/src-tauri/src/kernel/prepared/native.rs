@@ -13,7 +13,8 @@ use crate::{
         CoreState,
     },
     kernel::supervisor::{
-        native::{check_listeners, NativeWindow},
+        native::check_listeners,
+        observe::StabilityWindow,
         recovery::{
             Failure, NativeApplying, NativeBinding, NativeCandidate, Rollback, SessionHost as _,
         },
@@ -254,7 +255,8 @@ impl NativePlan {
         let change = applying.change();
         let attempted = applying.launch(&mut store, supervisor, &mut host);
         if let Ok(live) = attempted {
-            let window = NativeWindow::begin(&live).filter(|_window| host.publish(live).is_ok());
+            let window =
+                StabilityWindow::native(&live).filter(|_window| host.publish(live).is_ok());
             if let Some(verified) = window {
                 observe::schedule(app.clone(), verified, base.stop_epoch);
                 return Ok(NativeResult::Observing);

@@ -633,8 +633,8 @@ async fn official_native_recovery() -> TestResult {
             assert!(applying.retire(&unrelated).is_err());
             let trial = delivery.launch(&mut store, &supervisor, &mut applying)?;
             assert_eq!(trial.evidence, NativeObservation::ProcessOnly);
-            let window = super::native::NativeWindow::begin(&trial).unwrap();
-            let late = super::native::NativeWindow::begin(&trial).unwrap();
+            let window = super::observe::StabilityWindow::native(&trial).unwrap();
+            let late = super::observe::StabilityWindow::native(&trial).unwrap();
             applying.publish(trial)?;
             assert_eq!(slot.lock().unwrap().run_ref(), Some(next.run));
             Ok::<_, io::Error>((slot, store, supervisor, window, late))
@@ -970,13 +970,44 @@ impl
     }
 }
 
+fn check_managed_publication(
+    state: &std::sync::Mutex<crate::core_manager::CoreData>,
+    first_run: RunRef,
+    mixed: u16,
+    bytes: &[u8],
+) -> crate::core_manager::core::session::ExtensionStop {
+    use crate::core_manager::core::session::Mode;
+    let mut active = state.lock().unwrap();
+    assert_eq!(active.run_ref(), Some(first_run));
+    assert!(active.native_session().is_none());
+    assert!(active.take_process().is_none());
+    active.set_last_secret("stale".to_owned());
+    active.set_last_port(Some(1));
+    active.set_started_at(None);
+    active.mark_runtime_reload_unconfirmed();
+    active.set_last_proxy_endpoint(None);
+    assert!(active.last_secret().is_empty());
+    assert!(active.last_port().is_none());
+    assert_eq!(active.last_proxy_endpoint().unwrap().port, mixed);
+    assert_eq!(active.run_ref(), Some(first_run));
+    let session = active.extension_session().unwrap();
+    let stop = session.stop_request();
+    let Mode::Managed { audited, .. } = &session.mode else {
+        panic!("lost managed state")
+    };
+    let config = Arc::clone(audited);
+    drop(active);
+    assert!(config.bytes() == bytes);
+    stop
+}
+
 #[tokio::test]
 #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
 async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> TestResult {
     use super::recovery::{managed::ManagedCandidate, Rollback};
     use crate::kernel::providers::{self, recovery::Binding};
     use sha2::{Digest as _, Sha256};
-    use zephyr_kernel::recovery::{Journal, Observation, Resume};
+    use zephyr_kernel::recovery::{Health, Journal, Resume};
     use zephyr_kernel_install::{recovery::Store, VerifiedBuild};
     let root = tempfile::tempdir()?;
     let kind = KernelKind::SingBox;
@@ -1034,10 +1065,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
     drop((proxy, controller));
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let (supervisor, _exits) = Supervisor::channel();
-        use crate::core_manager::{
-            core::session::{Mode, NativeOwner},
-            CoreData,
-        };
+        use crate::core_manager::{core::session::NativeOwner, CoreData};
         let state = std::sync::Mutex::new(CoreData::new());
         let allowed = |binding: &Binding| {
             assert_eq!(binding.profile, "test");
@@ -1051,50 +1079,25 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let applying = old
             .reserve(&mut store, &Journal::default(), None, None)?
             .begin(&mut store, None, false)?;
-        let mut window = Observation::new(applying.change(), std::time::Instant::now());
         let live = applying.launch(&mut store, &supervisor, &mut host)?;
+        let mut window = super::observe::StabilityWindow::managed(&live).unwrap();
         let base = live.snapshot;
         let pid = live.child.identity();
         let first_run = live.owner.run;
         host.slot.publish(live)?;
-        let late_stop = {
-            let mut active = state.lock().unwrap();
-            assert_eq!(active.run_ref(), Some(first_run));
-            assert!(active.native_session().is_none());
-            assert!(active.take_process().is_none());
-            active.set_last_secret("stale".to_owned());
-            active.set_last_port(Some(1));
-            active.set_started_at(None);
-            active.mark_runtime_reload_unconfirmed();
-            active.set_last_proxy_endpoint(None);
-            assert!(active.last_secret().is_empty());
-            assert!(active.last_port().is_none());
-            assert_eq!(active.last_proxy_endpoint().unwrap().port, mixed);
-            assert_eq!(active.run_ref(), Some(first_run));
-            let session = active.extension_session().unwrap();
-            let stop = session.stop_request();
-            let Mode::Managed { audited, .. } = &session.mode else {
-                panic!("lost managed state")
-            };
-            let config = Arc::clone(audited);
-            drop(active);
-            assert!(config.bytes() == bytes);
-            stop
-        };
+        let late_stop = check_managed_publication(&state, first_run, mixed, &bytes);
         assert!(NativeOwner::capture(&state, first_run.instance, &|| false, &|_| Ok(())).is_err());
         host.slot = ManagedSlot::capture(&state, first_run.instance, &|| false, &allowed)?;
-        window
-            .sample(
-                store
-                    .read()?
-                    .active()
-                    .ok_or(std::io::ErrorKind::InvalidData)?
-                    .change,
-                std::time::Instant::now() + Duration::from_secs(11),
-                true,
-            )
-            .map_err(std::io::Error::other)?;
-        let stable = store.update(&store.read()?, |j| j.promote(&window))?;
+        let runtime = tokio::runtime::Handle::current();
+        assert_eq!(runtime.block_on(window.tick()), Some(Health::Pending));
+        super::network::invalidate();
+        assert!(!window.evidence_current());
+        assert!(window.promote(&mut store).is_err());
+        let since = std::time::Instant::now();
+        assert_eq!(runtime.block_on(window.wait()), Some(Health::Stable));
+        assert!(since.elapsed() >= Duration::from_secs(10));
+        window.promote(&mut store)?;
+        let stable = store.read()?;
         let applying_next = next
             .reserve(&mut store, &stable, Some(base), None)?
             .begin(&mut store, pid, false)?;
@@ -1131,6 +1134,8 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let restored = live_again.owner.run;
         host.slot.publish(live_again)?;
         assert!(late_stop.execute(&mut store, &state).is_err());
+        assert!(window.promote(&mut store).is_err());
+        assert_eq!(runtime.block_on(window.tick()), None);
         let stop = {
             let active = state.lock().unwrap();
             assert_eq!(active.run_ref(), Some(restored));

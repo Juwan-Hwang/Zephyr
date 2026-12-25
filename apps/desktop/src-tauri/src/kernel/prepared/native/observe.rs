@@ -2,7 +2,7 @@
 //! may supersede this entire task, including a queued blocking callback.
 use super::{
     authorize, crypto, install, managed, user_stopped_since, AppHandle, CoreState, Failure, Issue,
-    Lifecycle, NativeOwner, NativeWindow, ProcessOwner, Resume, Rollback, Store, Supervisor,
+    Lifecycle, NativeOwner, ProcessOwner, Resume, Rollback, StabilityWindow, Store, Supervisor,
 };
 use crate::kernel::state::RunRef;
 use std::time::Duration;
@@ -28,7 +28,7 @@ fn notify(app: &AppHandle, change: Change, status: &'static str) {
     }
 }
 
-pub(super) fn schedule(app: AppHandle, mut window: NativeWindow, stop_epoch: u64) {
+pub(super) fn schedule(app: AppHandle, mut window: StabilityWindow, stop_epoch: u64) {
     tauri::async_runtime::spawn(async move {
         let change = window.change();
         'observe: loop {
@@ -87,7 +87,7 @@ pub(super) fn schedule(app: AppHandle, mut window: NativeWindow, stop_epoch: u64
 fn finish(
     app: &AppHandle,
     lifecycle: &Lifecycle,
-    window: &NativeWindow,
+    window: &StabilityWindow,
     stop_epoch: u64,
     decision: Health,
 ) -> Result<Action, Failure> {

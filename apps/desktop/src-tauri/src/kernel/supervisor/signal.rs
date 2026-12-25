@@ -167,7 +167,7 @@ impl ManagedChild {
         .await
     }
 
-    async fn sample(
+    pub(super) async fn sample(
         &self,
         next: &AuditedConfig,
         previous: Option<&AuditedConfig>,
