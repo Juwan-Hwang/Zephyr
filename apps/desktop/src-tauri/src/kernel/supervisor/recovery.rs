@@ -221,7 +221,16 @@ pub struct Rollback<'a> {
     pub supervisor: &'a Supervisor,
 }
 
-impl Rollback<'_> {
+/// The writer remains exclusively borrowed from the durable claim until
+/// completion. No synchronous configuration lock is needed for the launch.
+#[must_use]
+pub(crate) struct ClaimedRollback<'a> {
+    rollback: Rollback<'a>,
+    claimed: Journal,
+    crash_loop: bool,
+}
+
+impl<'a> Rollback<'a> {
     /// Call from the blocking pool under outer lifecycle ownership. The host
     /// must revalidate intent and protection before requesting crash recovery.
     pub fn native(
@@ -231,12 +240,19 @@ impl Rollback<'_> {
         host: &mut impl NativeHost,
         crash_loop: bool,
     ) -> Result<NativeRun, Failure> {
-        let Self {
-            store,
-            expected,
-            owner,
-            supervisor,
-        } = self;
+        self.claim(host, crash_loop)?.execute(root, key, host)
+    }
+
+    /// For a live observation this only checks the exact generation and
+    /// writes the transition. Cold resume also proves prior retirement.
+    pub(crate) fn claim(
+        self,
+        host: &mut impl NativeHost,
+        crash_loop: bool,
+    ) -> Result<ClaimedRollback<'a>, Failure> {
+        let expected = self.expected;
+        let owner = self.owner;
+        let store = &mut *self.store;
         let transition = expected.active().ok_or(Failure::Stale)?;
         let change = transition.change;
         let run = owner.run.durable().map_err(|_session| Failure::Stale)?;
@@ -272,6 +288,35 @@ impl Rollback<'_> {
         let claimed = store
             .update(expected, |_| Ok(next))
             .map_err(|_io| Failure::Frozen)?;
+        Ok(ClaimedRollback {
+            rollback: self,
+            claimed,
+            crash_loop,
+        })
+    }
+}
+
+impl ClaimedRollback<'_> {
+    pub(crate) fn execute(
+        self,
+        root: &Path,
+        key: &[u8; 32],
+        host: &mut impl NativeHost,
+    ) -> Result<NativeRun, Failure> {
+        let Self {
+            rollback,
+            claimed,
+            crash_loop,
+        } = self;
+        let Rollback {
+            store,
+            expected,
+            owner,
+            supervisor,
+        } = rollback;
+        let transition = expected.active().ok_or(Failure::Frozen)?;
+        let change = transition.change;
+        let run = owner.run.durable().map_err(|_session| Failure::Frozen)?;
         let retired =
             matches!(transition.stage, Stage::Restoring(_)) || host.retire(transition).is_ok();
         let Some(previous) = transition.fallback else {

@@ -1,5 +1,6 @@
 //! Only a locally reviewed plan may enter the native launch path. A picker
 //! approval permits a check, never a launch or a system proxy takeover.
+mod observe;
 use super::{
     admission::Lifecycle, install, managed, AppHandle, Base, Delivery, Issue, NativeDraft,
     PreparedChange, Previews, Uuid,
@@ -58,6 +59,13 @@ fn eligible(app: &AppHandle) -> Result<(), Issue> {
         return Err(Issue::Unconfirmed);
     }
     zephyr_kernel_install::check_native_privileges().map_err(|_error| Issue::Privilege)
+}
+
+fn authorize(app: &AppHandle, binding: &NativeBinding) -> std::io::Result<()> {
+    if Uuid::parse_str(&binding.profile).is_err() || eligible(app).is_err() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }
 
 impl NativePlan {
@@ -195,7 +203,7 @@ impl NativePlan {
 }
 
 pub enum NativeResult {
-    Observing(NativeWindow),
+    Observing,
     RolledBack,
 }
 
@@ -223,12 +231,7 @@ impl NativePlan {
         let base = self.base;
         let state = app.state::<CoreState>();
         let stopping = || user_stopped_since(base.stop_epoch);
-        let allowed = |binding: &NativeBinding| {
-            if Uuid::parse_str(&binding.profile).is_err() || eligible(app).is_err() {
-                return Err(std::io::ErrorKind::PermissionDenied.into());
-            }
-            Ok(())
-        };
+        let allowed = |binding: &NativeBinding| authorize(app, binding);
         let mut store = Store::acquire(&home).map_err(|_error| Failure::Frozen)?;
         let mut host = NativeOwner::capture(&state.0, base.instance, &stopping, &allowed)
             .map_err(|_error| Failure::Stale)?;
@@ -240,7 +243,8 @@ impl NativePlan {
         if let Ok(live) = attempted {
             let window = NativeWindow::begin(&live).filter(|_window| host.publish(live).is_ok());
             if let Some(verified) = window {
-                return Ok(NativeResult::Observing(verified));
+                observe::schedule(app.clone(), verified, base.stop_epoch);
+                return Ok(NativeResult::Observing);
             }
         }
         let journal = store.read().map_err(|_error| Failure::Frozen)?;
