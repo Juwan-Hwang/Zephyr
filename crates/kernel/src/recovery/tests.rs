@@ -190,3 +190,33 @@ fn every_referenced_generation_and_snapshot_is_reserved_even_after_restart() -> 
     restart(&restored, Resume::Normal)?;
     Ok(())
 }
+
+#[test]
+fn retention_follows_the_durable_record_even_during_stop_and_restoration() -> Test {
+    let a = change(1).target;
+    let b = change(2);
+    let c = change(3);
+    let ab = BTreeSet::from([a.id, b.target.id]);
+    let abc = BTreeSet::from([a.id, b.target.id, c.target.id]);
+    let first = Journal::default().prepare(b, Some(a))?;
+    assert_eq!(first.snapshot_ids(), ab);
+    assert!(first.cancel(b)?.snapshot_ids().is_empty());
+    let second = first.apply(b, Some(a))?.verified(b)?;
+    let reserved = second.prepare(c, Some(b.target))?;
+    assert_eq!(reserved.snapshot_ids(), abc);
+    assert_eq!(reserved.cancel(c)?.snapshot_ids(), ab);
+    let applying = reserved.apply(c, Some(b.target))?;
+    let run = change(4).target.run;
+    let restoring = applying.restore(c, run, false)?;
+    let restored = Snapshot { run, ..a };
+    let done = restoring.finish_restore(c, run, Some(restored))?;
+    for record in [&applying, &restoring, &done] {
+        let stopped = record.stop()?;
+        assert_eq!(stopped.snapshot_ids(), abc);
+        assert!(stopped.start_after_stop()?.snapshot_ids().is_empty());
+    }
+    let d = change(5);
+    let fourth = done.prepare(d, Some(restored))?.apply(d, Some(restored))?;
+    assert_eq!(fourth.snapshot_ids(), BTreeSet::from([a.id, d.target.id]));
+    Ok(())
+}

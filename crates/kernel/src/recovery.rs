@@ -2,6 +2,7 @@
 //! private store. No paths, profile text or control credentials belong here.
 //! Persist each returned state before performing the corresponding side effect.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -208,6 +209,24 @@ impl Journal {
     #[must_use]
     pub const fn active(&self) -> Option<&Transition> {
         self.active.as_ref()
+    }
+
+    /// A restored process has a fresh run, but uses the original material.
+    /// Keep every reference through stop until the host finishes retirement.
+    /// The first reservation may hold the only reference to an ordinary run.
+    #[must_use]
+    pub fn snapshot_ids(&self) -> BTreeSet<[u8; 16]> {
+        let mut ids = BTreeSet::new();
+        if let Some(pending) = self.prepared {
+            ids.insert(pending.change.target.id);
+            ids.extend(pending.base.map(|snapshot| snapshot.id));
+        }
+        if let Some(active) = self.active {
+            ids.insert(active.change.target.id);
+            ids.extend(active.displaced.map(|snapshot| snapshot.id));
+            ids.extend(active.fallback.map(|snapshot| snapshot.id));
+        }
+        ids
     }
 
     #[must_use]
