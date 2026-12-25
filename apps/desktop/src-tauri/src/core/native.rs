@@ -66,3 +66,60 @@ impl CoreData {
         Some(child)
     }
 }
+
+/// Captured under the state lock. No lock is held across file I/O or wait.
+pub struct NativeStop {
+    owner: ProcessOwner,
+    snapshot: Snapshot,
+}
+
+impl NativeSession {
+    #[must_use]
+    pub const fn stop_request(&self) -> NativeStop {
+        NativeStop {
+            owner: self.owner,
+            snapshot: self.snapshot,
+        }
+    }
+}
+
+impl NativeStop {
+    /// Hold the installation writer until the child has actually exited. A
+    /// stale UI request may neither stop nor mark a replacement as stopped.
+    pub fn execute(
+        self,
+        store: &mut zephyr_kernel_install::recovery::Store,
+        state: &std::sync::Mutex<CoreData>,
+    ) -> std::io::Result<()> {
+        use std::io;
+        use zephyr_kernel::recovery::{Journal, Resume, Stage};
+        let stale = || io::Error::other("native session changed");
+        let journal = store.read()?;
+        let active = journal.active().ok_or_else(stale)?;
+        let current = match active.stage {
+            Stage::Observing | Stage::Stable => active.change.target,
+            Stage::Restored(run) => Snapshot {
+                run,
+                ..active.fallback.ok_or_else(stale)?
+            },
+            Stage::Applying | Stage::Restoring(_) | Stage::RecoveryFailed | Stage::StartFailed => {
+                return Err(stale())
+            }
+        };
+        if active.change.operation != self.owner.operation || current != self.snapshot {
+            return Err(stale());
+        }
+        let lock = || state.lock().map_err(|_poison| stale());
+        if !lock()?
+            .native_session()
+            .is_some_and(|session| session.owner == self.owner && session.snapshot == self.snapshot)
+        {
+            return Err(stale());
+        }
+        if journal.resume() != Resume::Stopped {
+            store.update(&journal, Journal::stop)?;
+        }
+        let child = lock()?.retire_native(self.owner).ok_or_else(stale)?;
+        child.terminate()
+    }
+}

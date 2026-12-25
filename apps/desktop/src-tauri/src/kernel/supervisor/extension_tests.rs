@@ -628,7 +628,7 @@ async fn official_native_recovery() -> TestResult {
             done.active().unwrap().stage,
             zephyr_kernel::recovery::Stage::Restored(run)
         );
-        reopened.update(&done, zephyr_kernel::recovery::Journal::stop)?;
+
         Ok::<_, io::Error>(live)
     })
     .await??;
@@ -658,13 +658,20 @@ async fn official_native_recovery() -> TestResult {
     assert!(state.confirmed_runtime_config().is_none());
     assert!(!state.accepts_revision(Some(999)));
     assert!(state.retire_native(next).is_none());
-    state
-        .retire_native(restored)
-        .ok_or("missing native process")?
-        .terminate()?;
-    assert!(state.run_ref().is_none());
-    assert!(state.native_session().is_none());
-    assert!(state.instance_revision() > restored.run.instance);
+    let stop = state.native_session().unwrap().stop_request();
+    let late = state.native_session().unwrap().stop_request();
+    let state_lock = std::sync::Mutex::new(state);
+    let mut stopping = Store::acquire(root.path())?;
+    assert_eq!(stopping.read()?.resume(), Resume::Normal);
+    stop.execute(&mut stopping, &state_lock)?;
+    let stopped = stopping.read()?;
+    assert_eq!(stopped.resume(), Resume::Stopped);
+    assert!(late.execute(&mut stopping, &state_lock).is_err());
+    assert_eq!(stopping.read()?, stopped);
+    let idle = state_lock.into_inner().unwrap();
+    assert!(idle.run_ref().is_none());
+    assert!(idle.native_session().is_none());
+    assert!(idle.instance_revision() > restored.run.instance);
     for expected in [owner, next, restored] {
         let exit = exits.try_recv()?.report;
         assert!(exit.requested);

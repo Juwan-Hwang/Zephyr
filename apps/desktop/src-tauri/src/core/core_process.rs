@@ -4424,6 +4424,24 @@ pub(super) fn terminate_child_process(child: ManagedChild) -> Result<(), String>
 /// Internal: stop the core process (no rate limiter reset).
 pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String> {
     let _diagnostics = crate::speed_test::ReloadGuard::acquire();
+    let native = {
+        let lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+        lock.native_session()
+            .map(super::native::NativeSession::stop_request)
+    };
+    if let Some(request) = native {
+        let root = resolve_app_paths(app)?.app_data_dir.join("kernels");
+        let mut store = zephyr_kernel_install::recovery::Store::existing(&root)
+            .map_err(|_io| "Native recovery is busy or unavailable")?
+            .ok_or("Missing native recovery record")?;
+        request
+            .execute(&mut store, &state.0)
+            .map_err(|_io| "Native stop requires reconciliation")?;
+        drop(store);
+        let handle = app.clone();
+        std::thread::spawn(move || crate::tray::refresh_tray_icon(&handle));
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     let root_kill_err = {
         let mut err = None;
@@ -4467,6 +4485,9 @@ pub fn stop_core_inner(app: &AppHandle, state: &CoreState) -> Result<(), String>
             .0
             .lock()
             .map_err(|e| format!("Failed to lock state: {e}"))?;
+        if lock.native_session().is_some() {
+            return Err("Kernel session changed during stop".to_owned());
+        }
         let child = lock.take_process();
         if !still_running_root {
             clear_stopped_core_state(&mut lock);
