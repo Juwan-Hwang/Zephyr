@@ -1,6 +1,7 @@
 //! Scoped, read-only preparation. The source and the rendered config never
 //! grant access to a local path, private URL or temporary global mode.
 mod pool;
+mod runtime;
 use crate::core_manager::core::fetch_util::{fetch_dependency, DependencyError, DependencyRoute};
 use futures_util::{stream, StreamExt as _};
 pub use pool::Failure;
@@ -27,14 +28,14 @@ pub struct Policy {
     files: BTreeSet<String>,
     private: BTreeSet<String>,
     ranges: FakeIpRanges,
+    runtime: Option<runtime::Runtime>,
     scope: [u8; 32],
 }
 
 impl Policy {
     /// Bind the effective network policy and independently granted resources
     /// with explicit field boundaries. Never use a tag or URL as a filename.
-    #[must_use]
-    pub fn new(
+    fn new(
         profile: String,
         home: PathBuf,
         files: BTreeSet<String>,
@@ -64,6 +65,7 @@ impl Policy {
             files,
             private,
             ranges,
+            runtime: None,
             scope: hash.finalize().into(),
         }
     }
@@ -109,17 +111,31 @@ impl Policy {
             Key::Rule(k) => &k.url,
         };
         let approved_private_url = self.private.get(url).map(String::as_str);
-        let result = fetch_dependency(
+        self.current()?;
+        let fallback = self.runtime.as_ref().filter(|runtime| {
+            runtime.running() && key.implicit_route() && approved_private_url.is_none()
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let direct_deadline =
+            fallback.map_or(deadline, |_| Instant::now() + Duration::from_secs(15));
+        let direct = fetch_dependency(
             None,
             url,
             DependencyRoute::Direct {
                 approved_private_url,
             },
-            Instant::now() + Duration::from_secs(30),
+            direct_deadline,
             &self.ranges,
         )
         .await;
+        let result = match (direct, fallback) {
+            (Err(DependencyError::Transport | DependencyError::Deadline), Some(runtime)) => {
+                runtime.retry(url, &self.ranges, deadline).await?
+            }
+            (other, _) => other,
+        };
         drop(permit);
+        self.current()?;
         result.map_err(|error| match error {
             DependencyError::Policy => Failure::Policy,
             DependencyError::Response => Failure::Invalid,
@@ -135,6 +151,13 @@ enum Key {
 }
 
 impl Key {
+    const fn implicit_route(&self) -> bool {
+        match self {
+            Self::Provider(k) => k.detour.is_none(),
+            Self::Rule(k) => k.detour.is_none(),
+        }
+    }
+
     fn file(&self) -> Option<&str> {
         match self {
             Self::Provider(ProviderKey {
@@ -305,6 +328,7 @@ impl Store {
         build: ProbedBuild,
         active: Active,
     ) -> Result<Candidate, Issue> {
+        policy.current()?;
         let prepare = self.prepare(&policy, &input, build, &active);
         let cancelled = async {
             while active() {
@@ -401,6 +425,7 @@ impl Store {
         if !active() {
             return Err(Failure::Cancelled.into());
         }
+        policy.current()?;
         let mut expired = Vec::new();
         providers.checked(self, Key::Provider, &mut expired);
         rules.checked(self, Key::Rule, &mut expired);

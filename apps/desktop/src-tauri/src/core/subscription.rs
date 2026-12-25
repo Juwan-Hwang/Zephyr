@@ -606,6 +606,21 @@ pub(crate) async fn check_mihomo_dns_is_private(
 static GLOBAL_MODE_LOCK: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
 
+// Only the subscription fallback needs to yield to active normal downloads.
+// Neither user intent nor lifecycle operations wait for network I/O.
+static NORMAL_DOWNLOADS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+pub(crate) async fn reserve_normal_download(
+    app: &AppHandle,
+) -> Result<tokio::sync::RwLockReadGuard<'static, ()>, String> {
+    let mode = lock_mode_for_overlay(app).await?;
+    let lease = NORMAL_DOWNLOADS
+        .try_read()
+        .map_err(|_e| "Proxy route is changing".to_owned())?;
+    drop(mode);
+    Ok(lease)
+}
+
 /// Keep a full runtime overlay ordered with user and temporary mode changes.
 pub(crate) async fn lock_mode_for_overlay(
     app: &AppHandle,
@@ -2192,6 +2207,14 @@ async fn try_global_mode_tier(
         .map_err(|_timeout| {
             DownloadStreamError::Transport("Global-mode: Skipped due to lock contention".to_owned())
         })?;
+
+    // Both admissions hold GLOBAL_MODE_LOCK. No new reader can enter
+    // between this check and publication of GLOBAL_FALLBACK_ACTIVE.
+    if NORMAL_DOWNLOADS.try_write().is_err() {
+        return Err(DownloadStreamError::Transport(
+            "Global-mode: A normal proxy download is in progress".to_owned(),
+        ));
+    }
 
     // The active fake-IP ranges come from the caller's single verified read of the
     // running configuration. Re-reading here would silently fall back to the

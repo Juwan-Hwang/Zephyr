@@ -722,7 +722,7 @@ pub fn endpoint_from_core_configs(
 /// The proxy listener the core on `port` runs now, asked within 3 s:
 /// `Some(None)` when it answers with no listener, `None` when it does not
 /// answer.
-async fn core_reported_endpoint(
+pub(crate) async fn core_reported_endpoint(
     port: u16,
     secret: &str,
 ) -> Option<Option<crate::core_manager::core::ProxyEndpoint>> {
@@ -830,6 +830,7 @@ pub const fn reload_error_message(may_still_land: bool) -> &'static str {
 /// after `timeout` (connecting after at most 3 seconds of it).
 pub fn reload_client(timeout: std::time::Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(timeout.min(std::time::Duration::from_secs(3)))
         .timeout(timeout)
