@@ -580,6 +580,8 @@ mod tests {
         let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
         let archive = fs::read(PathBuf::from(releases).join(name))?;
         let build = StagedBuild::pinned(home.path(), kind, &archive)?.install()?;
+        let other = home.path().join("other.yaml");
+        fs::write(&other, b"payload: [other.invalid]\n")?;
         let local = home.path().join("local.yaml");
         fs::write(&local, b"payload: [local.invalid]\n")?;
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -587,7 +589,7 @@ mod tests {
         let policy = Arc::new(Policy::new(
             "test".to_owned(),
             home.path().to_owned(),
-            BTreeSet::from(["local.yaml".to_owned()]),
+            BTreeSet::from(["local.yaml".to_owned(), "other.yaml".to_owned()]),
             BTreeSet::from([format!("http://{addr}/list")]),
             FakeIpRanges::default(),
         ));
@@ -635,7 +637,7 @@ mod tests {
         let checked = first.checked(false).map_err(|_e| "stale")?;
         checked.verify()?;
         assert!(fs::read(checked.path())? == first.audited().bytes());
-        assert_eq!(first.provider_count(), 1);
+        assert_eq!(first.provider_count(), 2);
         assert!(first.stale_ages().is_empty());
         let (path, bytes) = first
             .audited()
@@ -760,13 +762,46 @@ mod tests {
             let versions = decision
                 .verify_files(&policy.home, &policy.files, &|| true)
                 .map_err(|_e| "versions")?;
-            let version = versions.first().ok_or("file")?;
-            version.revalidate(&policy.home, &|| true)?;
+            assert_eq!(versions.len(), 2);
+            ProviderFile::confirm_batch(&versions, &policy.home)?;
             #[cfg(unix)]
-            {
-                fs::write(&local, b"payload: [changed.invalid]\n")?;
-                assert!(version.revalidate(&policy.home, &|| true).is_err());
-                fs::write(&local, b"payload: [local.invalid]\n")?;
+            for (reverse, victim) in [(false, &local), (true, &other)] {
+                let original = fs::read(victim)?;
+                for mutation in ["edit", "rename", "remove"] {
+                    let mut files = decision
+                        .verify_files(&policy.home, &policy.files, &|| true)
+                        .map_err(|_e| "versions")?;
+                    if reverse {
+                        files.reverse();
+                    }
+                    let [a, b] = files.as_slice() else {
+                        return Err("file count".into());
+                    };
+                    a.revalidate(&policy.home, &|| true)?;
+                    let changed = std::cell::Cell::new(false);
+                    let mutate = || -> std::io::Result<()> {
+                        match mutation {
+                            "edit" => fs::write(victim, b"payload: [newer.invalid]\n"),
+                            "rename" => {
+                                let replacement = policy.home.join("next.yaml");
+                                fs::write(&replacement, &original)?;
+                                fs::rename(replacement, victim)
+                            }
+                            _ => fs::remove_file(victim),
+                        }
+                    };
+                    let calls = std::cell::Cell::new(0);
+                    b.revalidate(&policy.home, &|| {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == 2 {
+                            changed.set(mutate().is_ok());
+                        }
+                        true
+                    })?;
+                    assert!(changed.get());
+                    assert!(ProviderFile::confirm_batch(&files, &policy.home).is_err());
+                    fs::write(victim, &original)?;
+                }
             }
         }
         fs::write(&local, b"payload: [changed.invalid]\n")?;

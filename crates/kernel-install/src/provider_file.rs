@@ -264,13 +264,26 @@ impl ProviderFile {
             remaining = remaining.checked_sub(n as u64).ok_or_else(invalid)?;
             hash.update(block.get(..n).ok_or_else(invalid)?);
         }
-        if <[u8; 32]>::from(hash.finalize()) != self.digest
-            || Version::read(&self.held)? != self.version
-            || Version::read(&open_below(home, &self.relative)?)? != self.version
-        {
+        if <[u8; 32]>::from(hash.finalize()) != self.digest {
+            return Err(invalid());
+        }
+        self.confirm(home)
+    }
+
+    fn confirm(&self, home: &Path) -> io::Result<()> {
+        let current = open_below(home, &self.relative)?;
+        if Version::read(&current)? != self.version || Version::read(&self.held)? != self.version {
             return Err(invalid());
         }
         Ok(())
+    }
+
+    /// Final metadata fence after *all* slow checks and the lifecycle lock wait.
+    /// The snapshot boundary is the start of this pass. Every observed path
+    /// must still designate its original, held version. Subsequent writes are
+    /// for the next refresh. Delivery uses only the frozen, checked bytes.
+    pub fn confirm_batch(files: &[Self], home: &Path) -> io::Result<()> {
+        files.iter().try_for_each(|file| file.confirm(home))
     }
 }
 

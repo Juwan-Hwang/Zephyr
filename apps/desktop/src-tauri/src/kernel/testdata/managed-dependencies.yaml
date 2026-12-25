@@ -4,5 +4,6 @@ secret: abcdefghijklmnopqrstuvwxyz012345
 proxies: []
 rule-providers:
   local: {type: file, behavior: domain, path: ./local.yaml}
+  other: {type: file, behavior: domain, path: ./other.yaml}
   remote: {type: http, behavior: domain, format: sing-box-json, url: 'http://127.0.0.1:PORT/list', interval: 3600}
-rules: ['RULE-SET,local,REJECT', 'RULE-SET,remote,REJECT', 'MATCH,DIRECT']
+rules: ['RULE-SET,local,REJECT', 'RULE-SET,other,REJECT', 'RULE-SET,remote,REJECT', 'MATCH,DIRECT']

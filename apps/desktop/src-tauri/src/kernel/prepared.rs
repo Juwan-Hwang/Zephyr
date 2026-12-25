@@ -218,6 +218,12 @@ impl PreparedChange {
         if let Some(checked) = receipt {
             checked.verify().map_err(|_e| Issue::Check)?;
         }
+        if let Delivery::Managed { request, .. } = &change.delivery {
+            for file in &files {
+                file.revalidate(&request.home, &|| claim.check().is_ok())
+                    .map_err(|_e| Issue::Stale)?;
+            }
+        }
         claim.check().map_err(Issue::from)?;
         Ok(Admission {
             claim,
@@ -239,11 +245,6 @@ impl Admission {
         let change = self.claim.candidate();
         change.require(Base::read(app)?, current)?;
         if let Delivery::Managed { request, decision } = &change.delivery {
-            for file in &self.files {
-                file.revalidate(&request.home, &|| self.claim.check().is_ok())
-                    .map_err(|_e| Issue::Stale)?;
-            }
-            change.base.require(Base::read(app)?)?;
             match decision {
                 providers::Decision::CheckPassed(candidate) => {
                     candidate.checked(self.accepted_stale)?;
@@ -255,6 +256,8 @@ impl Admission {
                     keep.revalidate(running)?;
                 }
             }
+            self.claim.check().map_err(Issue::from)?;
+            ProviderFile::confirm_batch(&self.files, &request.home).map_err(|_e| Issue::Stale)?;
         }
         Ok(self.claim.admit().map_err(Issue::from)?.delivery)
     }
