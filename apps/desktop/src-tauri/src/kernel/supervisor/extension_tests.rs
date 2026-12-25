@@ -1,5 +1,7 @@
 //! Exercise the production readiness sampler against a verified subprocess.
+use super::retry::FallbackCheck;
 use super::{signal::Dispatch, ManagedChild, ProcessOwner, ProcessRole, RunRef, Supervisor};
+use crate::core_manager::core::session::{RecoveryAccess, RecoverySource};
 use crate::kernel::control::ready::{initial, Start};
 use std::{collections::BTreeMap, fs, net::TcpListener, path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -526,6 +528,7 @@ async fn reject_damaged_handoffs(
     first: &ManagedChild,
     source: &zephyr_kernel_install::NativeAttachment,
     binding: &super::recovery::NativeBinding,
+    prior: &super::recovery::NativeBinding,
 ) -> TestResult {
     use super::recovery::NativeCandidate;
     use zephyr_kernel::recovery::Resume;
@@ -556,7 +559,19 @@ async fn reject_damaged_handoffs(
         if damage && missing {
             fs::remove_file(&config)?;
         }
-        let verified = reserved.preflight(store, key, root, |_| Ok(()));
+        let previous = RecoverySource {
+            snapshot: base.unwrap(),
+            access: RecoveryAccess::Native(prior.clone()),
+        };
+        let verified = reserved.preflight(
+            store,
+            &FallbackCheck {
+                root,
+                key,
+                source: Some(&previous),
+                authorize: &|_| Ok(()),
+            },
+        );
         if missing {
             assert!(verified.is_err());
             fs::rename(&hidden, &old)?;
@@ -685,7 +700,16 @@ async fn official_native_recovery() -> TestResult {
     let mut samples = zephyr_kernel::recovery::Observation::new(initial, since);
     samples.sample(initial, since + Duration::from_secs(10), true)?;
     store.update(&watching, |j| j.promote(&samples))?;
-    reject_damaged_handoffs(root.path(), &mut store, &key, &first, &second, &binding).await?;
+    reject_damaged_handoffs(
+        root.path(),
+        &mut store,
+        &key,
+        &first,
+        &second,
+        &binding,
+        &prior,
+    )
+    .await?;
     drop(second);
     let stable = store.read()?;
     let reservation = candidate.reserve(&mut store, &stable, Some(a), None)?;
@@ -694,10 +718,21 @@ async fn official_native_recovery() -> TestResult {
         Some(evidence)
     );
     let delivery = reservation
-        .preflight(&mut store, &key, root.path(), |older| {
-            assert!(older == &prior);
-            Ok(())
-        })?
+        .preflight(
+            &mut store,
+            &FallbackCheck {
+                root: root.path(),
+                key: &key,
+                source: Some(&RecoverySource {
+                    snapshot: a,
+                    access: RecoveryAccess::Native(prior.clone()),
+                }),
+                authorize: &|older| {
+                    assert!(older == &prior);
+                    Ok(())
+                },
+            },
+        )?
         .begin(&mut store)?;
     let change = delivery.change();
     assert_eq!(store.read()?.resume(), Resume::RollBack);
@@ -1457,7 +1492,16 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let mut store = Store::acquire(root.path())?;
         let applying = old
             .reserve(&mut store, &Journal::default(), None, None)?
-            .preflight(&mut store, &key, false, allowed, |_| panic!("no fallback"))?
+            .preflight(
+                &mut store,
+                &FallbackCheck {
+                    root: root.path(),
+                    key: &key,
+                    source: None,
+                    authorize: &|_| panic!("no fallback"),
+                },
+                false,
+            )?
             .begin(&mut store, None, false)?;
         let live = applying.launch(&mut store, &supervisor, &mut host)?;
         let mut window = super::observe::StabilityWindow::managed(&live).unwrap();
@@ -1465,16 +1509,11 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let pid = live.child.identity();
         let first_run = live.owner.run;
         let archived = Arc::clone(&live.audited);
-        let retry_root = root.path().to_owned();
         let access = crate::core_manager::core::session::ManagedAccess {
-            authorize: Arc::new(move |saved| {
-                // Offline preparation releases the writer before this recheck.
-                drop(Store::acquire(&retry_root)?);
-                allowed(saved)
-            }),
+            authorize: Arc::new(allowed),
             resolve: Arc::new(|_| panic!("live retry must use its own receipt")),
         };
-        host.slot.publish_with(live, access.clone())?;
+        host.slot.publish_with(live, access)?;
         let late_stop = check_managed_publication(&state, first_run, mixed, &bytes);
         assert!(NativeOwner::capture(&state, first_run.instance, &|| false, &|_| Ok(())).is_err());
         host.slot = ManagedSlot::capture(&state, first_run.instance, &|| false, &allowed)?;
@@ -1511,12 +1550,22 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let child = ManagedChild(Arc::clone(&state.lock().unwrap().process().unwrap().0));
         runtime.block_on(temporary_direct(&child, &archived))?;
         drop(child);
-        let applying_next = next
+        let old_policy = host.slot.stable(&stable)?;
+        let mut applying_next = next
             .reserve(&mut store, &stable, Some(base), None)?
-            .preflight(&mut store, &key, false, allowed, |_| {
-                VerifiedBuild::open(root.path(), kind)
-            })?
+            .preflight(
+                &mut store,
+                &FallbackCheck {
+                    root: root.path(),
+                    key: &key,
+                    source: old_policy.as_deref(),
+                    authorize: &|_| panic!("wrong protocol"),
+                },
+                false,
+            )?
             .begin(&mut store, pid, false)?;
+        let standby = applying_next.take_standby();
+        assert!(standby.is_some());
         let operation = applying_next.change().operation;
         let failed = applying_next.launch(&mut store, &supervisor, &mut host);
         assert_eq!(
@@ -1526,7 +1575,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         fs::remove_file(file)?;
         let journal = store.read()?;
         assert_eq!(journal.resume(), Resume::RollBack);
-        let live_again = Rollback {
+        let claim = Rollback {
             store: &mut store,
             expected: &journal,
             supervisor: &supervisor,
@@ -1535,21 +1584,37 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
                 ..ProcessOwner::primary(4)
             },
         }
-        .managed(
-            &key,
-            |_| VerifiedBuild::open(root.path(), kind),
-            &mut host,
-            false,
+        .claim(&mut host, false)
+        .map_err(|failure| std::io::Error::other(format!("claim {failure:?}")))?;
+        assert_eq!(host.commits, [1, 3]);
+        // Start with a native slot just as a failed native target would.
+        // The stable receipt alone determines the protocol to publish.
+        let native = host
+            .slot
+            .transfer::<super::recovery::NativeRun>(&|_| panic!("wrong protocol"));
+        super::retry::Standby::restore(
+            standby,
+            claim,
+            native,
+            &|_| panic!("wrong protocol"),
+            &|| Ok(()),
         )
         .map_err(|failure| std::io::Error::other(format!("restore {failure:?}")))?;
-        assert_eq!(live_again.snapshot.id, base.id);
-        assert_rotation(&archived, &live_again.audited);
-        let restored_config = Arc::clone(&live_again.audited);
-        assert_eq!(host.commits, [1, 3, 4]);
+        let (restored, restored_config) = {
+            let slot = state.lock().unwrap();
+            let session = slot.extension_session().unwrap();
+            assert_eq!(session.snapshot.id, base.id);
+            assert_eq!(session.owner.run.instance, 4);
+            let crate::core_manager::core::session::Mode::Managed { audited, .. } = &session.mode
+            else {
+                panic!("expected managed fallback");
+            };
+            let published = (session.owner.run, Arc::clone(audited));
+            drop(slot);
+            published
+        };
+        assert_rotation(&archived, &restored_config);
         assert_eq!(store.read()?.resume(), Resume::Normal);
-        assert!(live_again.current());
-        let restored = live_again.owner.run;
-        host.slot.publish_with(live_again, access)?;
         assert!(late_stop.execute(&mut store, &state).is_err());
         assert!(window.promote(&mut store).is_err());
         assert_eq!(runtime.block_on(window.tick()), None);

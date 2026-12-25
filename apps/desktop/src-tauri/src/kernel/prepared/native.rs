@@ -19,6 +19,7 @@ use crate::{
         recovery::{
             Failure, NativeApplying, NativeBinding, NativeCandidate, Rollback, SessionHost as _,
         },
+        retry::{FallbackCheck, Standby},
         ProcessOwner, Supervisor,
     },
 };
@@ -66,7 +67,7 @@ pub(super) fn eligible(app: &AppHandle) -> Result<(), Issue> {
     zephyr_kernel_install::check_native_privileges().map_err(|_error| Issue::Privilege)
 }
 
-fn authorize(app: &AppHandle, binding: &NativeBinding) -> std::io::Result<()> {
+pub(super) fn authorize(app: &AppHandle, binding: &NativeBinding) -> std::io::Result<()> {
     if Uuid::parse_str(&binding.profile).is_err() || eligible(app).is_err() {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
@@ -130,7 +131,7 @@ impl NativePlan {
     }
 
     /// The active process must either own a durable snapshot or be stopped.
-    /// The first managed-to-native handoff needs a separate managed base image.
+    /// Ordinary primaries still require their own verified base image.
     fn current(
         app: &AppHandle,
         base: Base,
@@ -139,7 +140,7 @@ impl NativePlan {
         let slot = app.state::<CoreState>();
         let state = slot.0.lock().map_err(|_poison| Issue::Unavailable)?;
         base.require(Base::capture(&state)?)?;
-        let active = state.native_session();
+        let active = state.extension_session();
         if active.is_some() != base.run.is_some() || state.process().is_some() != active.is_some() {
             return Err(Issue::Unconfirmed);
         }
@@ -161,8 +162,7 @@ impl NativePlan {
         self,
         app: &AppHandle,
         store: &mut Store,
-        root: &std::path::Path,
-        key: &[u8; 32],
+        check: &FallbackCheck<'_>,
     ) -> Result<(Lifecycle, NativeApplying), managed::Error> {
         let Self {
             ticket,
@@ -181,9 +181,7 @@ impl NativePlan {
         let mut pending = Some(
             candidate
                 .reserve(store, &journal, previous, None)
-                .and_then(|pending| {
-                    pending.preflight(store, key, root, |binding| authorize(app, binding))
-                })
+                .and_then(|pending| pending.preflight(store, check))
                 .map_err(|_error| Issue::Recovery)?,
         );
         let result = (|| {
@@ -227,22 +225,38 @@ impl NativePlan {
         let stopping = || user_stopped_since(base.stop_epoch);
         let allowed = |binding: &NativeBinding| authorize(app, binding);
         let mut store = Store::acquire(&home).map_err(|_error| Failure::Frozen)?;
-        let mut host = NativeOwner::capture(&state.0, base.instance, &stopping, &allowed)
-            .map_err(|_error| Failure::Stale)?;
+        let journal_before = store.read().map_err(|_disk| Failure::Frozen)?;
+        let replacing = journal_before
+            .active()
+            .and_then(zephyr_kernel::recovery::Transition::current)
+            .filter(|_| base.run.is_some());
+        let mut host =
+            NativeOwner::capture_for(&state.0, base.instance, &stopping, &allowed, replacing)
+                .map_err(|_error| Failure::Stale)?;
         let fallback = host
-            .stable(&store.read().map_err(|_disk| Failure::Frozen)?)
+            .stable(&journal_before)
             .map_err(|_old| Failure::Stale)?;
-        let (_lifecycle, applying) = self
-            .enter(app, &mut store, &home, &key)
+        let (_lifecycle, mut applying) = self
+            .enter(
+                app,
+                &mut store,
+                &FallbackCheck {
+                    root: &home,
+                    key: &key,
+                    source: fallback.as_deref(),
+                    authorize: &allowed,
+                },
+            )
             .map_err(HandoffError::Admission)?;
         startup::handoff(app);
         let change = applying.change();
+        let standby = applying.take_standby();
         let attempted = applying.launch(&mut store, supervisor, &mut host);
         if let Ok(live) = attempted {
             let window = StabilityWindow::native(&live)
                 .filter(|_window| host.publish_replacing(live, (), fallback).is_ok());
             if let Some(verified) = window {
-                observe::schedule(app.clone(), verified, base.stop_epoch);
+                observe::schedule(app.clone(), verified, base.stop_epoch, standby);
                 return Ok(HandoffResult::Observing);
             }
         }
@@ -266,7 +280,7 @@ impl NativePlan {
             .instance
             .checked_add(1)
             .ok_or(Failure::Frozen)?;
-        let restored = Rollback {
+        let claim = Rollback {
             store: &mut store,
             expected: &journal,
             owner: ProcessOwner {
@@ -275,10 +289,25 @@ impl NativePlan {
             },
             supervisor,
         }
-        .native(&home, &key, &mut host, false)?;
-        host.publish(restored).map_err(|_error| Failure::Frozen)?;
+        .claim(&mut host, false)?;
+        restore(app, standby, claim, host)?;
         Ok(HandoffResult::RolledBack)
     }
+}
+
+pub(super) fn restore<R: crate::core_manager::core::session::ForegroundRun>(
+    app: &AppHandle,
+    standby: Option<Standby>,
+    claim: crate::kernel::supervisor::recovery::ClaimedRollback<'_>,
+    host: crate::core_manager::core::session::SessionOwner<'_, R>,
+) -> Result<(), Failure> {
+    Standby::restore(
+        standby,
+        claim,
+        host,
+        &|binding| authorize(app, binding),
+        &|| eligible(app).map_err(|_guard| std::io::ErrorKind::PermissionDenied.into()),
+    )
 }
 
 #[cfg(test)]

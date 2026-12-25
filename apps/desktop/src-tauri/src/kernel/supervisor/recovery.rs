@@ -4,7 +4,9 @@
 #[cfg(target_os = "linux")]
 pub mod managed;
 use super::{
-    native::NativeObservation, ManagedChild, ProcessOwner, ProcessRole, RunRef, Supervisor,
+    native::NativeObservation,
+    retry::{FallbackCheck, Standby},
+    ManagedChild, ProcessOwner, ProcessRole, RunRef, Supervisor,
 };
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, time::Duration};
@@ -184,14 +186,13 @@ impl<B, D> Reservation<B, D> {
     /// Determine the actual stable fallback using exactly the same transition
     /// that admission will commit. In A → B → C the displaced B may still be
     /// unproven. Never substitute its image for the stable A.
-    fn preflight_with(
+    pub(crate) fn preflight_with(
         self,
         store: &mut Store,
-        key: &[u8; 32],
+        check: &FallbackCheck<'_>,
         checked: impl FnOnce(&D) -> io::Result<&CheckedConfig>,
-        fallback: impl FnOnce(&Store, Snapshot) -> io::Result<AdmissionFiles>,
     ) -> io::Result<Ready<B, D>> {
-        let verify = || -> io::Result<Vec<AdmissionFiles>> {
+        let verify = || -> io::Result<(Vec<AdmissionFiles>, Option<Standby>)> {
             if store.stop_requested()? || store.read()? != self.expected {
                 return Err(io::ErrorKind::Interrupted.into());
             }
@@ -203,15 +204,19 @@ impl<B, D> Reservation<B, D> {
             let mut files = Vec::from(checked(&self.checked)?.verify_for_admission()?);
             let target = self.change.target.id;
             files.push(store.hold_snapshot(target)?);
-            drop(store.read_snapshot(key, target)?);
-            if let Some(old) = transition.fallback {
-                files.push(store.hold_snapshot(old.id)?);
-                files.push(fallback(store, old)?);
+            drop(store.read_snapshot(check.key, target)?);
+            if check.source.map(|source| source.snapshot) != transition.fallback {
+                return Err(io::ErrorKind::InvalidData.into());
             }
-            Ok(files)
+            let standby = transition
+                .fallback
+                .map(|old| check.prepare(store, old))
+                .transpose()?;
+            Ok((files, standby))
         };
         match verify() {
-            Ok(files) => Ok(Ready {
+            Ok((files, standby)) => Ok(Ready {
+                standby,
                 pending: self,
                 files,
             }),
@@ -226,6 +231,7 @@ impl<B, D> Reservation<B, D> {
 /// Only this state can cross into Applying. All hashing and offline checks
 /// have finished, but replacement while waiting for admission is still fatal.
 pub struct Ready<B, D> {
+    standby: Option<Standby>,
     pending: Reservation<B, D>,
     files: Vec<AdmissionFiles>,
 }
@@ -236,7 +242,12 @@ impl<B, D> Ready<B, D> {
     }
 
     fn apply(self, store: &mut Store) -> io::Result<Applying<B, D>> {
-        if let Err(error) = self.files.iter().try_for_each(AdmissionFiles::confirm) {
+        if let Err(error) = self
+            .files
+            .iter()
+            .try_for_each(AdmissionFiles::confirm)
+            .and_then(|()| self.standby.iter().try_for_each(Standby::confirm))
+        {
             self.cancel(store)?;
             return Err(error);
         }
@@ -249,6 +260,7 @@ impl<B, D> Ready<B, D> {
             j.apply(candidate.change, candidate.base)
         })?;
         Ok(Applying {
+            standby: self.standby,
             expected,
             candidate,
         })
@@ -256,31 +268,12 @@ impl<B, D> Ready<B, D> {
 }
 
 impl Reservation<NativeBinding, CheckedConfig> {
-    pub fn preflight(
+    pub(crate) fn preflight(
         self,
         store: &mut Store,
-        key: &[u8; 32],
-        root: &Path,
-        authorize: impl FnOnce(&NativeBinding) -> io::Result<()>,
+        check: &FallbackCheck<'_>,
     ) -> io::Result<Ready<NativeBinding, CheckedConfig>> {
-        self.preflight_with(
-            store,
-            key,
-            |receipt| Ok(receipt),
-            |writer, old| {
-                let image = NativeImage::open(writer, key, old.id)?;
-                let binding: NativeBinding = serde_json::from_slice(image.context())?;
-                authorize(&binding)?;
-                let build = VerifiedBuild::open(root, KernelKind::SingBox)?;
-                let files = build.hold_files()?;
-                let (_, checked) =
-                    image.recheck(build, &|| matches!(writer.stop_requested(), Ok(false)))?;
-                if checked.native_revision() != Some(binding.source_revision) {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                Ok(files)
-            },
-        )
+        self.preflight_with(store, check, |receipt| Ok(receipt))
     }
 }
 
@@ -291,11 +284,16 @@ impl Ready<NativeBinding, CheckedConfig> {
 }
 
 pub struct Applying<B, D> {
+    standby: Option<Standby>,
     expected: Journal,
     candidate: Reservation<B, D>,
 }
 
 impl<B, D> Applying<B, D> {
+    pub(crate) const fn take_standby(&mut self) -> Option<Standby> {
+        self.standby.take()
+    }
+
     #[must_use]
     pub const fn change(&self) -> Change {
         self.candidate.change
@@ -444,6 +442,10 @@ impl<'a> Rollback<'a, '_> {
 }
 
 impl ClaimedRollback<'_> {
+    pub(super) const fn fallback(&self) -> Option<Snapshot> {
+        self.transition.fallback
+    }
+
     pub(crate) fn execute(
         self,
         root: &Path,

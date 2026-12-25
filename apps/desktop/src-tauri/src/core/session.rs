@@ -341,6 +341,7 @@ pub(crate) struct SessionOwner<'a, R: ForegroundRun> {
 impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
     /// The stop callback only samples the atomic stop epoch. It must be safe
     /// to call under the foreground slot lock and cannot perform file I/O.
+    #[cfg(test)]
     pub fn capture(
         slot: &'a std::sync::Mutex<CoreData>,
         revision: u64,
@@ -390,6 +391,26 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
     #[must_use]
     pub fn snapshot(&self) -> Option<Snapshot> {
         self.active.map(|(_, snapshot)| snapshot)
+    }
+
+    /// After an unsuccessful launch, move slot ownership (including any
+    /// retirement uncertainty) to the protocol of the verified fallback.
+    pub(crate) fn transfer<'b, T: ForegroundRun>(
+        self,
+        allowed: &'b dyn Fn(&T::Binding) -> std::io::Result<()>,
+    ) -> SessionOwner<'b, T>
+    where
+        'a: 'b,
+    {
+        SessionOwner {
+            slot: self.slot,
+            revision: self.revision,
+            active: self.active,
+            stopping: self.stopping,
+            allowed,
+            committed: None,
+            uncertain: self.uncertain,
+        }
     }
 
     /// Keep A when an unproven B is displaced by C. A restored run

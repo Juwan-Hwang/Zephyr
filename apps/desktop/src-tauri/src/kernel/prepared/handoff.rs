@@ -4,7 +4,7 @@ use super::{
     admission::{HandoffError, HandoffResult, Lifecycle},
     install,
     managed::{Error, Request},
-    native::{eligible, observe, startup},
+    native::{self, eligible, observe, startup},
     providers::{recovery::Binding, Decision},
     AppHandle, Base, CoreState, Delivery, Issue, NativeDraft, PreparedChange, ProviderFile, Uuid,
 };
@@ -20,20 +20,14 @@ use crate::{
             managed::{ManagedApplying, ManagedCandidate, ManagedRun},
             Failure, Rollback, SessionHost as _,
         },
+        retry::FallbackCheck,
         ProcessOwner, Supervisor,
     },
 };
 use std::{io, sync::Arc};
 use tauri::Manager as _;
 use zephyr_kernel::recovery::{Journal, Resume, Snapshot};
-use zephyr_kernel_install::{plans::AdmissionTicket, recovery::Store, VerifiedBuild};
-
-#[derive(Clone, Copy)]
-struct Authority<'a> {
-    key: &'a [u8; 32],
-    resolve: &'a dyn Fn(&Binding) -> io::Result<VerifiedBuild>,
-    authorize: &'a dyn Fn(&Binding) -> io::Result<()>,
-}
+use zephyr_kernel_install::{plans::AdmissionTicket, recovery::Store};
 
 pub struct ManagedPlan {
     ticket: AdmissionTicket<PreparedChange, NativeDraft>,
@@ -104,14 +98,10 @@ impl ManagedPlan {
         app: &AppHandle,
         store: &mut Store,
         previous: Option<Snapshot>,
-        authority: Authority<'_>,
+        check: &FallbackCheck<'_>,
+        authorize: &dyn Fn(&Binding) -> io::Result<()>,
         read: impl FnOnce() -> Result<Arc<Request>, Issue>,
     ) -> Result<(Lifecycle, ManagedApplying), Error> {
-        let Authority {
-            key,
-            resolve,
-            authorize,
-        } = authority;
         let Self {
             ticket,
             base,
@@ -132,9 +122,7 @@ impl ManagedPlan {
         let mut reserved = Some(
             candidate
                 .reserve(store, &journal, previous, None)
-                .and_then(|pending| {
-                    pending.preflight(store, key, accepted_stale, authorize, resolve)
-                })
+                .and_then(|pending| pending.preflight(store, check, accepted_stale))
                 .map_err(|_disk| Issue::Recovery)?,
         );
         let result = (|| {
@@ -204,27 +192,40 @@ impl ManagedPlan {
             authorize(binding)
         };
         let mut store = Store::acquire(&home).map_err(|_disk| Failure::Frozen)?;
-        let mut host =
-            SessionOwner::<ManagedRun>::capture(&state.0, base.instance, &stopping, &allowed)
-                .map_err(|_owner| Failure::Stale)?;
+        let journal_before = store.read().map_err(|_disk| Failure::Frozen)?;
+        let replacing = journal_before
+            .active()
+            .and_then(zephyr_kernel::recovery::Transition::current)
+            .filter(|_| base.run.is_some());
+        let mut host = SessionOwner::<ManagedRun>::capture_for(
+            &state.0,
+            base.instance,
+            &stopping,
+            &allowed,
+            replacing,
+        )
+        .map_err(|_owner| Failure::Stale)?;
         let fallback = host
-            .stable(&store.read().map_err(|_disk| Failure::Frozen)?)
+            .stable(&journal_before)
             .map_err(|_old| Failure::Stale)?;
-        let (lifecycle, applying) = self
+        let (lifecycle, mut applying) = self
             .enter(
                 app,
                 &mut store,
                 host.snapshot(),
-                Authority {
+                &FallbackCheck {
                     key: &key,
-                    resolve: access.resolve.as_ref(),
-                    authorize: &allowed,
+                    root: &home,
+                    source: fallback.as_deref(),
+                    authorize: &|old| native::authorize(app, old),
                 },
+                &allowed,
                 read,
             )
             .map_err(HandoffError::Admission)?;
         startup::handoff(app);
         let change = applying.change();
+        let standby = applying.take_standby();
         if let Ok(live) = applying.launch(&mut store, supervisor, &mut host) {
             if let Some(window) = StabilityWindow::managed(&live).filter(|_| {
                 host.publish_replacing(live, access.clone(), fallback)
@@ -232,7 +233,7 @@ impl ManagedPlan {
             }) {
                 drop(store);
                 drop(lifecycle);
-                observe::schedule(app.clone(), window, base.stop_epoch);
+                observe::schedule(app.clone(), window, base.stop_epoch, standby);
                 return Ok(HandoffResult::Observing);
             }
         }
@@ -256,7 +257,7 @@ impl ManagedPlan {
             .instance
             .checked_add(1)
             .ok_or(Failure::Frozen)?;
-        let restored = Rollback {
+        let claim = Rollback {
             store: &mut store,
             expected: &journal,
             owner: ProcessOwner {
@@ -265,9 +266,8 @@ impl ManagedPlan {
             },
             supervisor,
         }
-        .managed(&key, access.resolve.as_ref(), &mut host, false)?;
-        host.publish_with(restored, access)
-            .map_err(|_proof| Failure::Frozen)?;
+        .claim(&mut host, false)?;
+        native::restore(app, standby, claim, host)?;
         drop(store);
         drop(lifecycle);
         Ok(HandoffResult::RolledBack)

@@ -10,7 +10,9 @@ use super::{
 };
 #[cfg(target_os = "linux")]
 use crate::core_manager::core::session::ManagedAccess;
-use crate::core_manager::core::session::{RecoveryAccess, RecoverySources};
+use crate::core_manager::core::session::{
+    ForegroundRun, RecoveryAccess, RecoverySource, RecoverySources, SessionOwner,
+};
 #[cfg(target_os = "linux")]
 use crate::kernel::providers::recovery::{Binding, Delivery, Saved};
 use std::{collections::BTreeSet, net::SocketAddr, path::Path, time::Instant};
@@ -434,6 +436,129 @@ struct Material<B, D> {
     sockets: BTreeSet<(SocketAddr, NativeTransport)>,
 }
 
+/// Valid only for one stable image. The checked directory is independent
+/// of the displaced process. No translation or probing during rollback.
+pub(crate) struct Standby {
+    snapshot: Snapshot,
+    delivery: StandbyDelivery,
+}
+
+enum StandbyDelivery {
+    Native(Box<Material<NativeBinding, CheckedConfig>>),
+    #[cfg(target_os = "linux")]
+    Managed(Box<Material<Binding, Delivery>>, ManagedAccess),
+}
+
+pub(crate) struct FallbackCheck<'a> {
+    pub root: &'a Path,
+    pub key: &'a [u8; 32],
+    pub source: Option<&'a RecoverySource>,
+    pub authorize: &'a dyn Fn(&NativeBinding) -> std::io::Result<()>,
+}
+
+impl FallbackCheck<'_> {
+    pub(super) fn prepare(&self, store: &Store, old: Snapshot) -> std::io::Result<Standby> {
+        use std::io::ErrorKind;
+        let policy = self
+            .source
+            .filter(|s| s.snapshot == old)
+            .ok_or(ErrorKind::InvalidData)?;
+        let file = store.hold_snapshot(old.id)?;
+        let active = || matches!(store.stop_requested(), Ok(false));
+        let delivery = match &policy.access {
+            RecoveryAccess::Native(expected) => {
+                (self.authorize)(expected)?;
+                let image = NativeImage::open(store, self.key, old.id)?;
+                let material = native_material(image, self.root, file, &active)
+                    .map_err(|_check| ErrorKind::InvalidData)?;
+                if &material.binding != expected {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                StandbyDelivery::Native(Box::new(material))
+            }
+            #[cfg(target_os = "linux")]
+            RecoveryAccess::Managed {
+                binding,
+                access,
+                receipt,
+            } => {
+                let saved = Saved::open(store, self.key, old.id)?;
+                if saved.binding() != binding {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                (access.authorize)(binding)?;
+                let material = managed_material(
+                    saved,
+                    |b| VerifiedBuild::reopen(self.root, &b.build, Some(receipt)),
+                    file,
+                    &active,
+                )
+                .map_err(|_check| ErrorKind::InvalidData)?;
+                StandbyDelivery::Managed(Box::new(material), access.clone())
+            }
+        };
+        Ok(Standby {
+            snapshot: old,
+            delivery,
+        })
+    }
+}
+
+impl Standby {
+    pub(super) fn confirm(&self) -> std::io::Result<()> {
+        let files = match &self.delivery {
+            StandbyDelivery::Native(plan) => &plan.files,
+            #[cfg(target_os = "linux")]
+            StandbyDelivery::Managed(plan, access) => {
+                (access.authorize)(&plan.binding)?;
+                plan.checked.checked.verify_cache_policy()?;
+                &plan.files
+            }
+        };
+        files.iter().try_for_each(AdmissionFiles::confirm)
+    }
+
+    pub(crate) fn restore<R: ForegroundRun>(
+        prepared: Option<Self>,
+        claim: ClaimedRollback<'_>,
+        slot: SessionOwner<'_, R>,
+        native: &dyn Fn(&NativeBinding) -> std::io::Result<()>,
+        check: &dyn Fn() -> std::io::Result<()>,
+    ) -> Result<(), Failure> {
+        if prepared.as_ref().map(|p| p.snapshot) != claim.fallback() {
+            return Err(Failure::Frozen);
+        }
+        match prepared.map(|p| p.delivery) {
+            #[cfg(target_os = "linux")]
+            Some(StandbyDelivery::Managed(plan, access)) => {
+                let allowed = |binding: &Binding| {
+                    check()?;
+                    (access.authorize)(binding)
+                };
+                let mut host = slot.transfer::<ManagedRun>(&allowed);
+                let live = AdmittedRetry(Action::Restore(Box::new(claim), Some(plan)))
+                    .launch_managed(&mut host)?;
+                host.publish_with(live, access.clone())
+                    .map_err(|_commit| Failure::Frozen)
+            }
+            delivery => {
+                #[cfg(not(target_os = "linux"))]
+                let _ = check;
+                let material = match delivery {
+                    Some(StandbyDelivery::Native(plan)) => Some(plan),
+                    None => None,
+                    #[cfg(target_os = "linux")]
+                    Some(StandbyDelivery::Managed(..)) => return Err(Failure::Frozen),
+                };
+                let mut host = slot.transfer::<NativeRun>(native);
+                let live =
+                    AdmittedRetry(Action::Restore(Box::new(claim), material)).launch(&mut host)?;
+                host.publish(live).map_err(|_commit| Failure::Frozen)
+            }
+        }
+    }
+}
+
 pub struct PreparedRetry<B = NativeBinding, D = CheckedConfig> {
     request: RetryRequest,
     revision: u64,
@@ -594,6 +719,8 @@ impl<B, D> AdmittedRetry<'_, B, D> {
             Action::Restore(claimed, material) => {
                 return claimed.execute_with(host, |_, supervisor, owner, snapshot, lifecycle| {
                     let ready = material.ok_or(std::io::ErrorKind::InvalidData)?;
+                    ready.files.iter().try_for_each(AdmissionFiles::confirm)?;
+                    check_listeners(&ready.sockets, None)?;
                     start(supervisor, *ready, owner, snapshot, lifecycle)
                 });
             }

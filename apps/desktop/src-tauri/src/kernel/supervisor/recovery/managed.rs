@@ -58,34 +58,17 @@ impl ManagedCandidate {
 }
 
 impl super::Reservation<Binding, providers::Candidate> {
-    pub fn preflight(
+    pub(crate) fn preflight(
         self,
         store: &mut Store,
-        key: &[u8; 32],
+        check: &super::FallbackCheck<'_>,
         accepted_stale: bool,
-        authorize: impl FnOnce(&Binding) -> io::Result<()>,
-        resolve: impl FnOnce(&Binding) -> io::Result<VerifiedBuild>,
     ) -> io::Result<super::Ready<Binding, providers::Candidate>> {
-        self.preflight_with(
-            store,
-            key,
-            |candidate| {
-                candidate
-                    .checked(accepted_stale)
-                    .map_err(|_stale| io::ErrorKind::InvalidData.into())
-            },
-            |writer, old| {
-                let saved = Saved::open(writer, key, old.id)?;
-                let binding = saved.binding().clone();
-                authorize(&binding)?;
-                let build = resolve(&binding)?;
-                let files = build.hold_files()?;
-                saved.replay(build, &binding, &|| {
-                    matches!(writer.stop_requested(), Ok(false))
-                })?;
-                Ok(files)
-            },
-        )
+        self.preflight_with(store, check, |candidate| {
+            candidate
+                .checked(accepted_stale)
+                .map_err(|_stale| io::ErrorKind::InvalidData.into())
+        })
     }
 }
 
