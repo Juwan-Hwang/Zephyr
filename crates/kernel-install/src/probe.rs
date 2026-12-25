@@ -5,7 +5,6 @@ use std::{
     io::{self, Read as _},
     path::Path,
     process::{Child, Command, Output, Stdio},
-    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -223,6 +222,42 @@ fn bounded_output(
     result
 }
 
+#[cfg(unix)]
+fn collect(child: &mut Child, timeout: Duration, active: &dyn Fn() -> bool) -> io::Result<Output> {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    let started = Instant::now();
+    let pipe = child.stdout.take().ok_or_else(invalid)?;
+    fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
+    let mut reader = pipe.take(MAX_OUTPUT + 1);
+    let mut stdout = Vec::new();
+    loop {
+        check_active(active)?;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match reader.read_to_end(&mut stdout) {
+            Ok(_) if reader.limit() == 0 => return Err(invalid()),
+            Ok(_) => {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(Output {
+                        status,
+                        stdout,
+                        stderr: Vec::new(),
+                    });
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+#[cfg(not(unix))]
+use std::sync::mpsc;
+
+#[cfg(not(unix))]
 fn collect(child: &mut Child, timeout: Duration, active: &dyn Fn() -> bool) -> io::Result<Output> {
     let started = Instant::now();
     let pipe = child.stdout.take().ok_or_else(invalid)?;
