@@ -205,26 +205,7 @@ impl RetryRequest {
         self.prepare_with(store, active, |writer, id| {
             let image = NativeImage::open(&writer, key, id).map_err(|_error| Failure::Frozen)?;
             drop(writer);
-            let binding: NativeBinding =
-                serde_json::from_slice(image.context()).map_err(|_error| Failure::Frozen)?;
-            let build =
-                VerifiedBuild::open(root, KernelKind::SingBox).map_err(|_error| Failure::Frozen)?;
-            let (source, checked) = image
-                .recheck(build, active)
-                .map_err(|_error| Failure::Frozen)?;
-            if checked.native_revision() != Some(binding.source_revision) {
-                return Err(Failure::Frozen);
-            }
-            let sockets = source
-                .inspect()
-                .map_err(|_error| Failure::Frozen)?
-                .bindings()
-                .clone();
-            Ok(Material {
-                checked,
-                binding,
-                sockets,
-            })
+            native_material(image, root, active)
         })
     }
 
@@ -241,18 +222,73 @@ impl RetryRequest {
         self.prepare_with(store, active, |writer, id| {
             let saved = Saved::open(&writer, key, id).map_err(|_io| Failure::Frozen)?;
             drop(writer);
-            let binding = saved.binding().clone();
-            let build = resolve(&binding).map_err(|_io| Failure::Frozen)?;
-            let checked = saved
-                .replay(build, &binding, active)
-                .map_err(|_io| Failure::Frozen)?;
-            let sockets = checked.audited.loopback_bindings().ok_or(Failure::Frozen)?;
-            Ok(Material {
-                checked,
-                binding,
-                sockets,
-            })
+            managed_material(saved, resolve, active)
         })
+    }
+
+    fn require(&self, store: &Store, active: &dyn Fn() -> bool) -> Result<u64, Failure> {
+        let revision = network::revision();
+        if store.read().map_err(|_error| Failure::Frozen)? != self.expected
+            || store.stop_requested().map_err(|_io| Failure::Frozen)?
+            || !active()
+        {
+            return Err(Failure::Stale);
+        }
+        Ok(revision)
+    }
+
+    /// A resumed app has neither the previous foreground slot nor a trusted
+    /// installation receipt. Decode the authenticated image once, then let
+    /// the host establish fresh authority before any managed probe runs.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_cold(
+        self,
+        store: Store,
+        root: &Path,
+        key: &[u8; 32],
+        authorize: impl FnOnce(&Binding) -> std::io::Result<ManagedAccess>,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Restart, Failure> {
+        use zephyr_kernel_install::recovery::ExtensionImage;
+        let revision = self.require(&store, active)?;
+        let image = ExtensionImage::open(&store, key, self.previous.id)
+            .map_err(|_image| Failure::Frozen)?;
+        drop(store);
+        match image {
+            ExtensionImage::Native(native) => {
+                let material = if self.ticket.is_some() {
+                    Some(Box::new(native_material(native, root, active)?))
+                } else {
+                    None
+                };
+                Ok(Restart::Native(Box::new(PreparedRetry {
+                    request: self,
+                    revision,
+                    material,
+                })))
+            }
+            ExtensionImage::Managed(managed) => {
+                let saved = Saved::from_image(managed).map_err(|_image| Failure::Frozen)?;
+                let access = authorize(saved.binding()).map_err(|_permission| Failure::Frozen)?;
+                let material = if self.ticket.is_some() {
+                    Some(Box::new(managed_material(
+                        saved,
+                        access.resolve.as_ref(),
+                        active,
+                    )?))
+                } else {
+                    None
+                };
+                Ok(Restart::Managed(
+                    Box::new(PreparedRetry {
+                        request: self,
+                        revision,
+                        material,
+                    }),
+                    access,
+                ))
+            }
+        }
     }
 
     fn prepare_with<B, D>(
@@ -261,13 +297,7 @@ impl RetryRequest {
         active: &dyn Fn() -> bool,
         read: impl FnOnce(Store, [u8; 16]) -> Result<Material<B, D>, Failure>,
     ) -> Result<PreparedRetry<B, D>, Failure> {
-        let revision = network::revision();
-        if store.read().map_err(|_error| Failure::Frozen)? != self.expected
-            || store.stop_requested().map_err(|_io| Failure::Frozen)?
-            || !active()
-        {
-            return Err(Failure::Stale);
-        }
+        let revision = self.require(&store, active)?;
         let material = if self.ticket.is_some() {
             Some(Box::new(read(store, self.previous.id)?))
         } else {
@@ -279,6 +309,51 @@ impl RetryRequest {
             material,
         })
     }
+}
+
+fn native_material(
+    image: NativeImage,
+    root: &Path,
+    active: &dyn Fn() -> bool,
+) -> Result<Material<NativeBinding, CheckedConfig>, Failure> {
+    let binding: NativeBinding =
+        serde_json::from_slice(image.context()).map_err(|_error| Failure::Frozen)?;
+    let build = VerifiedBuild::open(root, KernelKind::SingBox).map_err(|_error| Failure::Frozen)?;
+    let (source, checked) = image
+        .recheck(build, active)
+        .map_err(|_error| Failure::Frozen)?;
+    if checked.native_revision() != Some(binding.source_revision) {
+        return Err(Failure::Frozen);
+    }
+    let sockets = source
+        .inspect()
+        .map_err(|_error| Failure::Frozen)?
+        .bindings()
+        .clone();
+    Ok(Material {
+        checked,
+        binding,
+        sockets,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn managed_material(
+    saved: Saved,
+    resolve: impl FnOnce(&Binding) -> std::io::Result<VerifiedBuild>,
+    active: &dyn Fn() -> bool,
+) -> Result<Material<Binding, Delivery>, Failure> {
+    let binding = saved.binding().clone();
+    let build = resolve(&binding).map_err(|_io| Failure::Frozen)?;
+    let checked = saved
+        .replay(build, &binding, active)
+        .map_err(|_io| Failure::Frozen)?;
+    let sockets = checked.audited.loopback_bindings().ok_or(Failure::Frozen)?;
+    Ok(Material {
+        checked,
+        binding,
+        sockets,
+    })
 }
 
 struct Material<B, D> {

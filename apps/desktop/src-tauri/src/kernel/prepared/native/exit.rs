@@ -177,7 +177,7 @@ impl Admission<'_> {
         }
     }
 
-    fn check_stop(&self, store: &Store) -> Result<(), Failure> {
+    pub(super) fn check_stop(&self, store: &Store) -> Result<(), Failure> {
         if store.stop_requested().map_err(|_io| Failure::Frozen)?
             || user_stopped_since(self.stop_epoch)
         {

@@ -1121,6 +1121,64 @@ fn check_managed_publication(
     stop
 }
 
+// Exercise the cold decoder without borrowing the dead session's policy.
+// The application-session fence is covered by the separate cold startup test.
+fn check_managed_cold_plan(
+    root: &Path,
+    key: &[u8; 32],
+    exit: &super::ExitReport,
+) -> std::io::Result<()> {
+    use super::retry::{Restart, RetryRequest};
+    use crate::core_manager::core::session::ManagedAccess;
+    use zephyr_kernel_install::{recovery::Store, VerifiedBuild};
+    let before = Store::acquire(root)?.read()?;
+    let request = || {
+        let writer = Store::acquire(root).unwrap();
+        RetryRequest::schedule(&writer, exit).unwrap()
+    };
+    let denied = request().prepare_cold(
+        Store::acquire(root)?,
+        root,
+        key,
+        |binding| {
+            drop(Store::acquire(root)?);
+            assert_eq!(binding.profile, "test");
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        },
+        &|| true,
+    );
+    assert!(matches!(denied, Err(super::recovery::Failure::Frozen)));
+    let wrong_key = request().prepare_cold(
+        Store::acquire(root)?,
+        root,
+        &[0; 32],
+        |_| panic!("unauthenticated policy lookup"),
+        &|| true,
+    );
+    assert!(matches!(wrong_key, Err(super::recovery::Failure::Frozen)));
+    let home = root.to_owned();
+    let prepared = request()
+        .prepare_cold(
+            Store::acquire(root)?,
+            root,
+            key,
+            |binding| {
+                assert_eq!(binding.profile, "test");
+                Ok(ManagedAccess {
+                    authorize: Arc::new(|_| Ok(())),
+                    resolve: Arc::new(move |saved| {
+                        VerifiedBuild::reopen(&home, &saved.build, None)
+                    }),
+                })
+            },
+            &|| true,
+        )
+        .unwrap();
+    assert!(matches!(prepared, Restart::Managed(..)));
+    assert_eq!(Store::acquire(root)?.read()?, before);
+    Ok(())
+}
+
 /// The original provider file is gone. Restart the very same authenticated
 /// recovery image, then reject its late exit and its stale stop request.
 fn check_managed_restart(
@@ -1163,6 +1221,7 @@ fn check_managed_restart(
         }
     });
     assert!(exit.abrupt_primary());
+    check_managed_cold_plan(root, key, &exit)?;
     let request = RetryRequest::schedule(&Store::acquire(root)?, &exit).unwrap();
     std::thread::sleep(
         request

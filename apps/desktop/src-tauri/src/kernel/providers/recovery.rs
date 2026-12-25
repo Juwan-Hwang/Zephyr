@@ -15,6 +15,8 @@ pub struct Binding {
     pub profile: String,
     pub build: Box<zephyr_kernel::BuildIdentity>,
     pub scope: [u8; 32],
+    /// Only the desktop can bind a replay to durable host preferences.
+    pub host_revision: Option<[u8; 32]>,
     pub source_revision: [u8; 32],
     pub selection_revision: Option<[u8; 32]>,
     pub intent_revision: u64,
@@ -103,6 +105,7 @@ impl Candidate {
             profile: self.audited.profile_id().to_owned(),
             build: Box::new(self.checked.identity().clone()),
             scope: self.scope,
+            host_revision: None,
             source_revision,
             selection_revision,
             intent_revision,
@@ -169,7 +172,10 @@ pub struct Saved {
 
 impl Saved {
     pub fn open(store: &Store, key: &[u8; 32], id: [u8; 16]) -> io::Result<Self> {
-        let image = ManagedImage::open(store, key, id)?;
+        Self::from_image(ManagedImage::open(store, key, id)?)
+    }
+
+    pub fn from_image(image: ManagedImage) -> io::Result<Self> {
         let context: Context =
             serde_json::from_slice(image.context()).map_err(|_encoding| invalid())?;
         context.binding.verify(image.profile(), image.original())?;

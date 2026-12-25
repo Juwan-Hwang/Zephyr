@@ -3,6 +3,8 @@
 pub mod admission;
 pub(crate) mod check;
 #[cfg(target_os = "linux")]
+mod cold;
+#[cfg(target_os = "linux")]
 pub mod handoff;
 pub mod managed;
 pub mod native;

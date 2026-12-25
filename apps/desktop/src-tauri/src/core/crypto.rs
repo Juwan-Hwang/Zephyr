@@ -421,6 +421,11 @@ pub fn is_encrypted_content(content: &str) -> bool {
 /// Read a profile file, automatically decrypting if encrypted.
 pub fn read_profile_file(path: &Path) -> Result<String, String> {
     let content = fs::read_to_string(path).map_err(|e| format!("Failed to read config: {e}"))?;
+    decode_profile(content)
+}
+
+/// Decode the bytes from a confined, version-checked file handle.
+pub(crate) fn decode_profile(content: String) -> Result<String, String> {
     if is_encrypted_content(&content) {
         deobfuscate_string(&content)
     } else {

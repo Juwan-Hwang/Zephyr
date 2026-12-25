@@ -28,6 +28,7 @@ use tauri::Manager as _;
 use zephyr_kernel::recovery::{Journal, Resume, Snapshot};
 use zephyr_kernel_install::{plans::AdmissionTicket, recovery::Store, VerifiedBuild};
 
+#[derive(Clone, Copy)]
 struct Authority<'a> {
     key: &'a [u8; 32],
     resolve: &'a dyn Fn(&Binding) -> io::Result<VerifiedBuild>,
@@ -74,11 +75,12 @@ impl ManagedPlan {
             operation: id.as_u64_pair().0,
             ..ProcessOwner::primary(instance)
         };
-        let binding = checked.binding(
+        let mut binding = checked.binding(
             request.source_revision,
             request.selection_revision,
             request.sequence,
         );
+        binding.host_revision = super::cold::revision(app, &request);
         if binding.profile != request.profile {
             return Err(Issue::Stale.into());
         }
