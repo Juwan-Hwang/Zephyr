@@ -410,6 +410,12 @@ impl Supervisor {
         Ok(managed)
     }
 
+    pub(crate) fn installed() -> std::io::Result<&'static Self> {
+        SUPERVISOR
+            .get()
+            .ok_or_else(|| std::io::Error::other("kernel supervisor not installed"))
+    }
+
     /// Start only an externally checked extension, never a pending reload.
     /// Run on the blocking pool: launch revalidates the build and attachments.
     /// This establishes process ownership, not readiness or active status.
@@ -417,10 +423,7 @@ impl Supervisor {
         checked: CheckedConfig,
         owner: ProcessOwner,
     ) -> std::io::Result<ManagedChild> {
-        let supervisor = SUPERVISOR
-            .get()
-            .ok_or_else(|| std::io::Error::other("kernel supervisor not installed"))?;
-        supervisor.monitored(checked, owner)
+        Self::installed()?.monitored(checked, owner)
     }
 
     fn monitored(

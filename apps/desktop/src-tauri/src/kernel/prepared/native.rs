@@ -6,19 +6,22 @@ use super::{
 };
 use crate::{
     core_manager::{
-        core::{crypto, tun_manager},
+        core::{core_process::user_stopped_since, crypto, native::NativeOwner, tun_manager},
         CoreState,
     },
     kernel::supervisor::{
-        native::check_listeners,
-        recovery::{NativeApplying, NativeBinding, NativeCandidate},
-        ProcessOwner,
+        native::{check_listeners, NativeWindow},
+        recovery::{Failure, NativeApplying, NativeBinding, NativeCandidate, NativeHost, Rollback},
+        ProcessOwner, Supervisor,
     },
 };
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
 use tauri::Manager as _;
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
-use zephyr_kernel::{recovery::Snapshot, NativeEffects, NativeTransport};
+use zephyr_kernel::{
+    recovery::{Journal, Resume, Snapshot},
+    NativeEffects, NativeTransport,
+};
 use zephyr_kernel_install::{plans::AdmissionTicket, recovery::Store};
 
 type Ticket = AdmissionTicket<PreparedChange, NativeDraft>;
@@ -139,7 +142,7 @@ impl NativePlan {
 
     /// On a blocking worker. Never hold the file lock during large writes,
     /// dialogs or verification. A rejected admission leaves the old run live.
-    pub fn enter(
+    fn enter(
         self,
         app: &AppHandle,
         store: &mut Store,
@@ -152,7 +155,14 @@ impl NativePlan {
         } = self;
         ticket.check().map_err(Issue::from)?;
         let previous = Self::current(app, base, &sockets)?;
-        let journal = store.read().map_err(|_error| Issue::Recovery)?;
+        let mut journal = store.read().map_err(|_error| Issue::Recovery)?;
+        if journal.resume() == Resume::Stopped && previous.is_none() {
+            // Only after the explicit run dialog and proof of an empty slot.
+            ticket.check().map_err(Issue::from)?;
+            journal = store
+                .update(&journal, Journal::start_after_stop)
+                .map_err(|_error| Issue::Recovery)?;
+        }
         let mut pending = Some(
             candidate
                 .reserve(store, &journal, previous, None)
@@ -181,5 +191,109 @@ impl NativePlan {
                 .map_err(|_error| Issue::Recovery)?;
         }
         result
+    }
+}
+
+pub enum NativeResult {
+    Observing(NativeWindow),
+    RolledBack,
+}
+
+/// Admission has no effects on the live process. After the journal reaches
+/// Applying the worker must either publish the verified run or reconcile it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NativeError {
+    Admission(managed::Error),
+    Transition(Failure),
+}
+
+impl From<Failure> for NativeError {
+    fn from(failure: Failure) -> Self {
+        Self::Transition(failure)
+    }
+}
+
+impl NativePlan {
+    /// Execute on one blocking worker. The authenticated image is the source
+    /// of this local attachment. It owns no managed settings or proxy state.
+    pub fn run(self, app: &AppHandle) -> Result<NativeResult, NativeError> {
+        let supervisor = Supervisor::installed().map_err(|_error| Failure::Frozen)?;
+        let home = install::root(app).map_err(|_error| Failure::Frozen)?;
+        let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
+        let base = self.base;
+        let state = app.state::<CoreState>();
+        let stopping = || user_stopped_since(base.stop_epoch);
+        let allowed = |binding: &NativeBinding| {
+            if Uuid::parse_str(&binding.profile).is_err() || eligible(app).is_err() {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        };
+        let mut store = Store::acquire(&home).map_err(|_error| Failure::Frozen)?;
+        let mut host = NativeOwner::capture(&state.0, base.instance, &stopping, &allowed)
+            .map_err(|_error| Failure::Stale)?;
+        let (_lifecycle, applying) = self
+            .enter(app, &mut store)
+            .map_err(NativeError::Admission)?;
+        let change = applying.change();
+        let attempted = applying.launch(&mut store, supervisor, &mut host);
+        if let Ok(live) = attempted {
+            let window = NativeWindow::begin(&live).filter(|_window| host.publish(live).is_ok());
+            if let Some(verified) = window {
+                return Ok(NativeResult::Observing(verified));
+            }
+        }
+        let journal = store.read().map_err(|_error| Failure::Frozen)?;
+        let transition = journal
+            .active()
+            .filter(|active| active.change == change)
+            .ok_or(Failure::Frozen)?;
+        if host.stopping() || journal.resume() == Resume::Stopped {
+            if journal.resume() != Resume::Stopped {
+                store
+                    .update(&journal, Journal::stop)
+                    .map_err(|_error| Failure::Frozen)?;
+            }
+            host.retire(transition).map_err(|_error| Failure::Frozen)?;
+            return Err(Failure::Stopped.into());
+        }
+        let instance = change
+            .target
+            .run
+            .instance
+            .checked_add(1)
+            .ok_or(Failure::Frozen)?;
+        let restored = Rollback {
+            store: &mut store,
+            expected: &journal,
+            owner: ProcessOwner {
+                operation: change.operation,
+                ..ProcessOwner::primary(instance)
+            },
+            supervisor,
+        }
+        .native(&home, &key, &mut host, false)?;
+        host.publish(restored).map_err(|_error| Failure::Frozen)?;
+        Ok(NativeResult::RolledBack)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_notice_distinguishes_first_start_from_replacement() {
+        let effects = NativeEffects {
+            private_controller: true,
+            network_access: true,
+            ..NativeEffects::default()
+        };
+        let first = notice(&effects, false);
+        assert!(first.contains("no running process"));
+        assert!(first.contains("Private controller yes"));
+        let switch = notice(&effects, true);
+        assert!(switch.contains("interrupt"));
+        assert!(!switch.contains("no running process"));
     }
 }
