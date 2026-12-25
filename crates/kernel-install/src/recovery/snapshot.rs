@@ -158,16 +158,43 @@ impl Store {
 
     /// Account for unreferenced files left behind by interrupted writes.
     /// File count and a per-file ceiling bound aggregate storage together.
-    pub(super) fn require_capacity(&self, fresh: &[SealedSnapshot]) -> io::Result<()> {
-        let mut remaining = MAX_IMAGES.checked_sub(fresh.len()).ok_or_else(invalid)?;
+    fn image_count(&self) -> io::Result<usize> {
+        let mut count = 0;
         for item in fs::read_dir(&self.root)? {
             let entry = item?;
             if snapshot_id(&entry.file_name()).is_some() {
-                remaining = remaining.checked_sub(1).ok_or(io::ErrorKind::StorageFull)?;
+                count += 1;
                 if entry.metadata()?.len() > MAX_BYTES + OVERHEAD {
                     return Err(invalid());
                 }
             }
+        }
+        Ok(count)
+    }
+
+    /// Only the blocking reservation worker runs this pass, before admission.
+    /// Bound the number of batches by the original backlog. Each collection
+    /// reads the latest protected references under the same writer lease.
+    pub(super) fn require_capacity(
+        &mut self,
+        expected: &Journal,
+        fresh: &[SealedSnapshot],
+    ) -> io::Result<()> {
+        let limit = MAX_IMAGES.checked_sub(fresh.len()).ok_or_else(invalid)?;
+        let count = self.image_count()?;
+        if count <= limit {
+            return Ok(());
+        }
+        for _ in 0..count.div_ceil(MAX_IMAGES) {
+            if self.collect_snapshots()? < MAX_IMAGES {
+                break;
+            }
+        }
+        if self.read()? != *expected {
+            return Err(invalid());
+        }
+        if self.image_count()? > limit {
+            return Err(io::ErrorKind::StorageFull.into());
         }
         Ok(())
     }
@@ -322,6 +349,36 @@ mod tests {
         assert_eq!(directory_id(&open_root(&root.path().canonicalize()?)?)?, id);
         assert_eq!(directory_id(&open_root(&child.join(".."))?)?, id);
         assert_ne!(directory_id(&open_root(other.path())?)?, id);
+        Ok(())
+    }
+
+    #[test]
+    fn backlog_is_collected_in_one_session_without_losing_either_generation() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut store = Store::acquire(home.path())?;
+        let (a, b, c) = (snapshot(1), snapshot(2), snapshot(3));
+        let change = Change {
+            operation: 2,
+            target: b,
+        };
+        let ready = store.reserve(&store.read()?, change, Some(a), &[sealed(a)?, sealed(b)?])?;
+        let applying = store.apply_reserved(&ready, change, Some(a))?;
+        let watching = store.update(&applying, |j| j.verified(change))?;
+        for n in 10..28 {
+            write_new_private_file(&store.root.join(filename([n; 16])), b"orphan")?;
+        }
+        assert_eq!(store.image_count()?, 20);
+        let next = Change {
+            operation: 3,
+            target: c,
+        };
+        let reserved = store.reserve(&watching, next, Some(b), &[sealed(c)?])?;
+        assert_eq!(store.image_count()?, 3);
+        for image in [a, b, c] {
+            assert_eq!(store.read_snapshot(&KEY, image.id)?, DATA);
+        }
+        store.cancel_reserved(&reserved, next)?;
+        assert_eq!(store.read()?.active(), watching.active());
         Ok(())
     }
 

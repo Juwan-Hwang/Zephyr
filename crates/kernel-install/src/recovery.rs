@@ -318,7 +318,7 @@ impl Store {
         let data = serde_json::to_vec(&(&next, references)).map_err(|_encoding| invalid())?;
         if !fresh.is_empty() {
             self.reap_retired()?;
-            self.require_capacity(fresh)?;
+            self.require_capacity(expected, fresh)?;
         }
         self.publish_snapshots(expected, &next, fresh)?;
         self.replace_at(RECORD, &data, temporary)?;
