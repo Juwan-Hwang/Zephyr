@@ -19,6 +19,7 @@ pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos_root;
 pub mod native;
+pub(crate) mod network;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod receipt;
 pub mod recovery;

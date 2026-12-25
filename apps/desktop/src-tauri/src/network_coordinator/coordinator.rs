@@ -800,6 +800,7 @@ async fn handle_stable_network_check(
     };
 
     if observed_changed {
+        crate::kernel::supervisor::network::invalidate();
         if let Ok(mut m) = shared.metrics.lock() {
             m.state_transitions += 1;
         }

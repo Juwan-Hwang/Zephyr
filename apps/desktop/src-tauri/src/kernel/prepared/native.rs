@@ -31,6 +31,7 @@ pub struct NativePlan {
     base: Base,
     candidate: NativeCandidate,
     sockets: BTreeSet<(SocketAddr, NativeTransport)>,
+    network: u64,
 }
 
 fn notice(effects: &NativeEffects, replacing: bool) -> String {
@@ -65,6 +66,7 @@ impl NativePlan {
     pub fn prepare(app: &AppHandle, id: Uuid) -> Result<Self, managed::Error> {
         install::developer_access().map_err(|_disabled| Issue::Unavailable)?;
         eligible(app)?;
+        let network = crate::kernel::supervisor::network::revision();
         let admission = PreparedChange::verify(app, id, None, false)?;
         let (change, ticket) = admission.claim.split();
         let base = change.base;
@@ -110,6 +112,7 @@ impl NativePlan {
             ticket,
             base,
             candidate,
+            network,
             sockets,
         })
     }
@@ -151,6 +154,7 @@ impl NativePlan {
             ticket,
             base,
             candidate,
+            network,
             sockets,
         } = self;
         ticket.check().map_err(Issue::from)?;
@@ -169,6 +173,9 @@ impl NativePlan {
             }
             let applying = lifecycle.with_config(|| {
                 base.require(Base::read(app)?)?;
+                if network != crate::kernel::supervisor::network::revision() {
+                    return Err(Issue::Stale.into());
+                }
                 ticket.admit().map_err(Issue::from)?;
                 Ok(pending
                     .take()

@@ -617,6 +617,21 @@ async fn official_native_recovery() -> TestResult {
     );
     assert!(window.promote(&mut writer).is_err());
     assert_eq!(writer.read()?, watching);
+    // Drop a probe while it is still waiting for process-only evidence. The
+    // full ten seconds must be observed on the new network, including after
+    // a successful probe that happened just before a wake.
+    let (decision, reset_at) = tokio::join!(window.wait(), async {
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        super::network::invalidate();
+        Instant::now()
+    });
+    assert_eq!(decision, Some(zephyr_kernel::recovery::Health::Stable));
+    assert!(reset_at.elapsed() >= Duration::from_secs(10));
+    assert!(window.evidence_current());
+    super::network::invalidate();
+    assert!(!window.evidence_current());
+    assert!(window.promote(&mut writer).is_err());
+    assert_eq!(writer.read()?, watching);
     let retired = published.lock().unwrap().retire_native(next).unwrap();
     super::lock(&retired.0).stop(true)?;
     assert_eq!(

@@ -3,6 +3,7 @@
 use super::{ManagedChild, ProcessOwner, ProcessRole};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout_at, Instant};
+use zephyr_kernel::recovery::{Health, Observation};
 use zephyr_kernel_install::CheckedConfig;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,7 +85,9 @@ pub struct NativeWindow {
     owner: ProcessOwner,
     evidence: NativeObservation,
     change: zephyr_kernel::recovery::Change,
-    window: zephyr_kernel::recovery::Observation,
+    window: Observation,
+    network: tokio::sync::watch::Receiver<u64>,
+    last_check: std::time::SystemTime,
 }
 
 impl NativeWindow {
@@ -104,7 +107,9 @@ impl NativeWindow {
             owner: live.owner,
             evidence: live.evidence,
             change,
-            window: zephyr_kernel::recovery::Observation::new(change, std::time::Instant::now()),
+            window: Observation::new(change, std::time::Instant::now()),
+            network: super::network::observe(),
+            last_check: std::time::SystemTime::now(),
         })
     }
 
@@ -113,15 +118,52 @@ impl NativeWindow {
         self.change
     }
 
-    /// At most one probe in flight. Never substitute an external reachability
-    /// result or weaker process-only evidence for a previously verified peer.
-    pub async fn tick(&mut self) -> Option<zephyr_kernel::recovery::Health> {
+    /// A sleep may elapse on the wall clock while monotonic time is paused.
+    /// A delayed callback or clock correction cannot establish stable health.
+    fn interrupted(&self) -> bool {
+        self.network.has_changed().unwrap_or(true)
+            || !self
+                .last_check
+                .elapsed()
+                .is_ok_and(|gap| gap <= Duration::from_secs(5))
+    }
+
+    pub(crate) fn restart_observation(&mut self) {
+        drop(self.network.borrow_and_update());
+        self.window = Observation::new(self.change, std::time::Instant::now());
+        self.last_check = std::time::SystemTime::now();
+    }
+
+    #[must_use]
+    pub(crate) fn evidence_current(&self) -> bool {
+        !self.interrupted()
+    }
+
+    /// At most one probe in flight. A network notification drops the old
+    /// future. Never add a timeout across sleep to the local failure count.
+    pub async fn tick(&mut self) -> Option<Health> {
         let child = ManagedChild(self.process.upgrade()?);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let status = child.confirm_native(self.owner, deadline).await;
-        if child.try_wait().ok()?.is_some() {
-            return Some(zephyr_kernel::recovery::Health::Restore);
+        if self.interrupted() {
+            self.restart_observation();
         }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = tokio::select! {
+            biased;
+            changed = self.network.changed() => {
+                changed.ok()?;
+                self.restart_observation();
+                return Some(Health::Pending);
+            }
+            observed = child.confirm_native(self.owner, deadline) => observed,
+        };
+        if child.try_wait().ok()?.is_some() {
+            return Some(Health::Restore);
+        }
+        if self.interrupted() {
+            self.restart_observation();
+            return Some(Health::Pending);
+        }
+        self.last_check = std::time::SystemTime::now();
         self.window
             .sample(
                 self.change,
@@ -131,17 +173,29 @@ impl NativeWindow {
             .ok()
     }
 
+    /// No lifecycle guard or strong process reference survives the timer.
+    pub async fn wait(&mut self) -> Option<Health> {
+        loop {
+            sleep(Duration::from_millis(750)).await;
+            match self.tick().await? {
+                Health::Pending => (),
+                decision @ (Health::Stable | Health::Restore) => return Some(decision),
+            }
+        }
+    }
+
     /// On the blocking pool under lifecycle ownership, after rechecking the
     /// network revision. A newer handoff or stop takes precedence on disk.
     pub fn promote(
-        self,
+        &self,
         store: &mut zephyr_kernel_install::recovery::Store,
     ) -> std::io::Result<()> {
         let current = store.read()?;
-        if !self
-            .process
-            .upgrade()
-            .is_some_and(|process| ManagedChild(process).native_current(self.owner))
+        if !self.evidence_current()
+            || !self
+                .process
+                .upgrade()
+                .is_some_and(|process| ManagedChild(process).native_current(self.owner))
         {
             return Err(std::io::ErrorKind::Interrupted.into());
         }

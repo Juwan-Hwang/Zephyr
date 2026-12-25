@@ -3892,6 +3892,7 @@ pub fn run() {
                 }
             }
             tauri::RunEvent::Resumed => {
+                crate::kernel::supervisor::network::invalidate();
                 // System woke up from sleep. The mihomo core's TCP connections
                 // are likely stale or dead. Spawn an async task to:
                 // 1. Probe the core API (health check).
