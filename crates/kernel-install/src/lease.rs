@@ -69,6 +69,26 @@ mod tests {
     use std::error::Error;
 
     #[test]
+    fn only_absent_directories_allow_a_new_download() -> Result<(), Box<dyn Error>> {
+        use crate::transfer::Failure;
+        let root = tempfile::tempdir()?;
+        let (plan, bytes) = crate::tests::fixture(b"first", false)?;
+        let lookup = || VerifiedBuild::lookup_plan(root.path(), plan.clone());
+        assert!(matches!(lookup(), Ok(None)));
+        let dir = StagedBuild::extract(root.path(), plan.clone(), &bytes)?.publish()?;
+        let lock = lock_file(&root.path().join(plan.kind.id()), &plan)?;
+        lock.try_lock()?;
+        assert!(matches!(lookup(), Err(Failure::Busy)));
+        lock.unlock()?;
+        assert!(matches!(lookup(), Ok(Some(_))));
+        fs::remove_file(dir.join("lib.so"))?;
+        assert!(matches!(lookup(), Err(Failure::Corrupt)));
+        fs::write(dir.join("unexpected"), b"wrong")?;
+        assert!(matches!(lookup(), Err(Failure::Corrupt)));
+        Ok(())
+    }
+
+    #[test]
     fn primary_and_rollback_each_protect_the_whole_build() -> Result<(), Box<dyn Error>> {
         let root = tempfile::tempdir()?;
         let (plan, bytes) = crate::tests::fixture(b"first", false)?;

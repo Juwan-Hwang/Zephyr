@@ -18,7 +18,7 @@ use zephyr_kernel::{
     KernelKind, KernelVersion,
 };
 use zephyr_kernel_install::{
-    transfer::{Progress, Transfers, Worker},
+    transfer::{Failure, Progress, Transfers, Worker},
     StagedBuild, VerifiedBuild,
 };
 
@@ -27,7 +27,8 @@ struct State {
     jobs: Transfers,
     removing: BTreeSet<KernelKind>,
     interrupt: BTreeMap<KernelKind, Arc<Notify>>,
-    present: BTreeMap<KernelKind, bool>,
+    present: BTreeMap<KernelKind, Result<bool, Failure>>,
+    lookup: BTreeMap<KernelKind, uuid::Uuid>,
     latest: BTreeMap<KernelKind, ReleaseHint>,
     discovery: BTreeMap<KernelKind, uuid::Uuid>,
 }
@@ -40,6 +41,18 @@ impl Installations {
         self.0.lock().is_ok_and(|state| state.jobs.active(worker))
     }
 
+    fn after_inspection(
+        &self,
+        worker: Worker,
+        local: Result<Option<BuildFeatures>, Failure>,
+    ) -> Result<Option<BuildFeatures>, Failure> {
+        let existing = local?;
+        if existing.is_none() && !self.advance(worker, Progress::Downloading(0)) {
+            return Err(Failure::Cancelled);
+        }
+        Ok(existing)
+    }
+
     fn advance(&self, worker: Worker, progress: Progress) -> bool {
         let Ok(mut state) = self.0.lock() else {
             return false;
@@ -49,7 +62,13 @@ impl Installations {
         let accepted = state.jobs.advance(worker, progress);
         if accepted && finished {
             state.interrupt.remove(&worker.kind);
-            state.present.insert(worker.kind, installed);
+            state.lookup.remove(&worker.kind);
+            if installed {
+                state.present.insert(worker.kind, Ok(true));
+            } else {
+                // A failed probe or post-rename sync says nothing about presence.
+                state.present.remove(&worker.kind);
+            }
         }
         accepted
     }
@@ -93,6 +112,8 @@ pub(crate) struct Listing {
     download_bytes: Option<u64>,
     installed: Option<bool>,
     progress: &'static str,
+    failure: Option<&'static str>,
+    repair: Option<&'static str>,
     received_bytes: Option<u64>,
     features: Option<BuildFeatures>,
 }
@@ -109,27 +130,31 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             .map_err(|_error| "KERNEL_INVALID_MANIFEST")?;
         // First access after restart rechecks the files off the UI thread.
         // Never spawn, download or examine any profile just to populate a list.
-        let needs_lookup = plan.is_some()
-            && !store
-                .0
-                .lock()
-                .map_err(|_poison| "KERNEL_STORE_BUSY")?
-                .present
-                .contains_key(&kind);
+        let request = uuid::Uuid::new_v4();
+        let needs_lookup = {
+            let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+            let needed = plan.is_some()
+                && !matches!(
+                    state.present.get(&kind),
+                    Some(Ok(_) | Err(Failure::Corrupt))
+                );
+            if needed {
+                state.lookup.insert(kind, request);
+            }
+            needed
+        };
         if needs_lookup {
             let directory = root(&app)?;
             let found = tauri::async_runtime::spawn_blocking(move || {
-                VerifiedBuild::open(&directory, kind).is_ok()
+                VerifiedBuild::lookup(&directory, kind).map(|build| build.is_some())
             })
             .await
             .map_err(|_join| "KERNEL_STORE_UNAVAILABLE")?;
-            store
-                .0
-                .lock()
-                .map_err(|_poison| "KERNEL_STORE_BUSY")?
-                .present
-                .entry(kind)
-                .or_insert(found);
+            let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
+            if state.lookup.get(&kind) == Some(&request) {
+                state.lookup.remove(&kind);
+                state.present.insert(kind, found);
+            }
         }
         let state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
         let (progress, received_bytes, features) = match state.jobs.progress(kind) {
@@ -139,10 +164,17 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             Some(Progress::Verifying) => ("verifying", None, None),
             Some(Progress::Publishing) => ("publishing", None, None),
             Some(Progress::Installed(features)) => ("installed", None, Some(features.clone())),
-            Some(Progress::Failed) => ("failed", None, None),
+            Some(Progress::Failed(_)) => ("failed", None, None),
             Some(Progress::Cancelled) => ("cancelled", None, None),
         };
-        let installed = state.present.get(&kind).copied();
+        let presence = state.present.get(&kind).copied();
+        let installed = presence.and_then(Result::ok);
+        let failure = presence
+            .and_then(Result::err)
+            .or_else(|| match state.jobs.progress(kind) {
+                Some(Progress::Failed(reason)) => Some(*reason),
+                _ => None,
+            });
         let latest = state.latest.get(&kind).cloned();
         drop(state);
         result.push(Listing {
@@ -155,6 +187,8 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             installed,
             progress,
             received_bytes,
+            failure: failure.map(Failure::code),
+            repair: (failure == Some(Failure::Corrupt)).then_some("uninstall-and-reinstall"),
             features,
         });
     }
@@ -212,7 +246,10 @@ pub(crate) fn install_kernel(app: AppHandle, kind: KernelKind) -> Result<String,
     if let Some((worker, interrupt)) = started {
         tauri::async_runtime::spawn(async move {
             let result = prepare(&app, &store, worker, &plan, directory, &interrupt).await;
-            store.advance(worker, result.map_or(Progress::Failed, Progress::Installed));
+            store.advance(
+                worker,
+                result.map_or_else(Progress::Failed, Progress::Installed),
+            );
         });
     }
     Ok(ticket.to_string())
@@ -250,7 +287,8 @@ pub(crate) async fn uninstall_kernel(app: AppHandle, kind: KernelKind) -> Result
         state.removing.remove(&kind);
         if result.is_ok() {
             state.jobs.forget(kind);
-            state.present.insert(kind, false);
+            state.lookup.remove(&kind);
+            state.present.insert(kind, Ok(false));
         }
         drop(state);
         result.map_err(|error| {
@@ -272,82 +310,100 @@ async fn prepare(
     plan: &InstallPlan,
     directory: PathBuf,
     interrupt: &Notify,
-) -> Option<BuildFeatures> {
+) -> Result<BuildFeatures, Failure> {
     let kind = worker.kind;
     let local = directory.clone();
     let local_jobs = store.clone();
     let existing = tauri::async_runtime::spawn_blocking(move || {
         if !local_jobs.active(worker) {
-            return Err(std::io::ErrorKind::Interrupted.into());
+            return Err(Failure::Cancelled);
         }
-        let checked = VerifiedBuild::open(&local, kind)?;
-        let probed = checked.probe_if(&|| local_jobs.active(worker))?;
+        let Some(checked) = VerifiedBuild::lookup(&local, kind)? else {
+            return Ok(None);
+        };
+        let probed = checked
+            .probe_if(&|| local_jobs.active(worker))
+            .map_err(|_error| Failure::Probe)?;
         if !local_jobs.advance(worker, Progress::Publishing) {
-            return Err(std::io::ErrorKind::Interrupted.into());
+            return Err(Failure::Cancelled);
         }
         super::version_cache::record(&local, &probed.build);
-        Ok::<_, std::io::Error>(probed)
+        Ok(Some(probed.features))
     })
     .await
-    .ok()?;
-    if let Ok(probed) = existing {
-        return Some(probed.features);
-    }
-    if !store.advance(worker, Progress::Downloading(0)) {
-        return None;
+    .map_err(|_join| Failure::Store)?;
+    if let Some(features) = store.after_inspection(worker, existing)? {
+        return Ok(features);
     }
     let mirror = app
         .state::<SettingsState>()
         .0
         .lock()
-        .ok()?
+        .map_err(|_poison| Failure::Store)?
         .kernel_mirror
         .clone();
-    let url = download_url(plan, mirror.as_deref())?;
+    let url = download_url(plan, mirror.as_deref()).ok_or(Failure::Download)?;
     let folder = directory.clone();
     let temporary = tauri::async_runtime::spawn_blocking(move || {
         zephyr_kernel_install::download_workspace(&folder, kind)
     })
     .await
-    .ok()?
-    .ok()?;
+    .map_err(|_join| Failure::Store)?
+    .map_err(|_error| Failure::Store)?;
     let path = temporary.path().join("archive");
-    let transfer = updater::download_extension(app, &url, &path, plan.size, |bytes| {
+    let max_size = plan.size;
+    let transfer = updater::download_extension(app, &url, &path, max_size, |bytes| {
         store.advance(worker, Progress::Downloading(bytes));
     });
     tokio::select! {
         biased;
-        () = interrupt.notified() => return None,
-        result = transfer => result.ok()?,
+        () = interrupt.notified() => return Err(Failure::Cancelled),
+        result = transfer => result.map_err(|_error| Failure::Download)?,
     }
     if !store.advance(worker, Progress::Verifying) {
-        return None;
+        return Err(Failure::Cancelled);
     }
     let jobs = store.clone();
     tauri::async_runtime::spawn_blocking(move || {
         use std::io::Read as _;
-        jobs.active(worker).then_some(())?;
-        let max_size = pinned_plan(kind).ok()?.size;
+        if !jobs.active(worker) {
+            return Err(Failure::Cancelled);
+        }
         let mut bytes = Vec::new();
         std::fs::File::open(path)
-            .ok()?
+            .map_err(|_error| Failure::Store)?
             .take(max_size + 1)
             .read_to_end(&mut bytes)
-            .ok()?;
+            .map_err(|_error| Failure::Store)?;
         drop(temporary);
-        jobs.active(worker).then_some(())?;
-        let candidate = StagedBuild::pinned(&directory, kind, &bytes).ok()?;
+        if !jobs.active(worker) {
+            return Err(Failure::Cancelled);
+        }
+        let candidate =
+            StagedBuild::pinned(&directory, kind, &bytes).map_err(|_error| Failure::Integrity)?;
         drop(bytes);
+        let mut publishing = false;
         let installed = candidate
             .install_if(&|| jobs.active(worker), || {
-                jobs.advance(worker, Progress::Publishing)
+                publishing = jobs.advance(worker, Progress::Publishing);
+                publishing
             })
-            .ok()?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    Failure::Busy
+                } else if error.kind() == std::io::ErrorKind::Interrupted {
+                    Failure::Cancelled
+                } else if publishing {
+                    Failure::Store
+                } else {
+                    Failure::Probe
+                }
+            })?;
         super::version_cache::record(&directory, &installed.build);
-        Some(installed.features)
+        Ok(installed.features)
     })
     .await
-    .ok()?
+    .map_err(|_join| Failure::Store)?
 }
 
 fn download_url(plan: &InstallPlan, mirror: Option<&str>) -> Option<String> {
@@ -374,6 +430,47 @@ fn download_url(plan: &InstallPlan, mirror: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspection_errors_never_admit_a_download() -> Result<(), &'static str> {
+        let store = Installations::default();
+        let kind = KernelKind::SingBox;
+        let worker = store
+            .0
+            .lock()
+            .map_err(|_poison| "busy")?
+            .jobs
+            .subscribe(kind, 1)
+            .ok_or("worker")?;
+        for failure in [
+            Failure::Corrupt,
+            Failure::Busy,
+            Failure::Probe,
+            Failure::Store,
+        ] {
+            assert_eq!(store.after_inspection(worker, Err(failure)), Err(failure));
+            assert_eq!(
+                store
+                    .0
+                    .lock()
+                    .map_err(|_poison| "busy")?
+                    .jobs
+                    .progress(kind),
+                Some(&Progress::Inspecting)
+            );
+        }
+        assert_eq!(store.after_inspection(worker, Ok(None)), Ok(None));
+        assert_eq!(
+            store
+                .0
+                .lock()
+                .map_err(|_poison| "busy")?
+                .jobs
+                .progress(kind),
+            Some(&Progress::Downloading(0))
+        );
+        Ok(())
+    }
 
     #[test]
     fn mirror_is_a_transport_prefix_only() -> Result<(), Box<dyn std::error::Error>> {

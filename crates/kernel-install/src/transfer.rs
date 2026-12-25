@@ -10,6 +10,33 @@ pub struct Worker {
     generation: u128,
 }
 
+/// Stable, non-sensitive failure categories shared with the installer UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Busy,
+    Corrupt,
+    Store,
+    Download,
+    Integrity,
+    Probe,
+    Cancelled,
+}
+
+impl Failure {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Busy => "KERNEL_IN_USE",
+            Self::Corrupt => "KERNEL_REINSTALL_REQUIRED",
+            Self::Store => "KERNEL_STORE_UNAVAILABLE",
+            Self::Download => "KERNEL_DOWNLOAD_FAILED",
+            Self::Integrity => "KERNEL_INTEGRITY_FAILED",
+            Self::Probe => "KERNEL_PROBE_FAILED",
+            Self::Cancelled => "KERNEL_CANCELLED",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Progress {
     Inspecting,
@@ -17,7 +44,7 @@ pub enum Progress {
     Verifying,
     Publishing,
     Installed(BuildFeatures),
-    Failed,
+    Failed(Failure),
     Cancelled,
 }
 
@@ -112,7 +139,7 @@ impl Transfers {
             return false;
         }
         let valid = match (&job.progress, &next) {
-            (_, Progress::Failed)
+            (_, Progress::Failed(_))
             | (Progress::Inspecting | Progress::Downloading(_), Progress::Downloading(_))
             | (Progress::Downloading(_), Progress::Verifying)
             | (Progress::Inspecting | Progress::Verifying, Progress::Publishing) => true,
@@ -165,14 +192,14 @@ mod tests {
         assert!(tasks.cancel(KIND, 2));
         assert!(!tasks.advance(first, Progress::Publishing));
         let retry = tasks.subscribe(KIND, 3).ok_or("retry")?;
-        assert!(!tasks.advance(first, Progress::Failed));
+        assert!(!tasks.advance(first, Progress::Failed(Failure::Store)));
         assert!(!tasks.advance(first, Progress::Publishing));
         assert!(tasks.advance(retry, Progress::Downloading(1)));
         assert!(!tasks.advance(retry, Progress::Publishing));
         assert!(tasks.advance(retry, Progress::Verifying));
         assert!(tasks.advance(retry, Progress::Publishing));
         assert!(!tasks.cancel(KIND, 3));
-        assert!(tasks.advance(retry, Progress::Failed));
+        assert!(tasks.advance(retry, Progress::Failed(Failure::Store)));
         assert!(!tasks.advance(retry, Progress::Downloading(0)));
         Ok(())
     }
