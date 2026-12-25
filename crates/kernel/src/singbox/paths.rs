@@ -323,6 +323,43 @@ mod tests {
     }
 
     #[test]
+    fn controller_mode_does_not_replace_the_rule_mode_terminal_policy() -> Result<(), PathIssue> {
+        for mode in ["rule", "global", "direct"] {
+            for target in ["G", "DIRECT", "REJECT", "REJECT-DROP"] {
+                let source = format!(
+                    "mode: {mode}\n{}",
+                    SOURCE.replace("MATCH,G", &format!("MATCH,{target}"))
+                );
+                let candidate = bound(&source)?;
+                assert_eq!(
+                    candidate
+                        .managed
+                        .0
+                        .output
+                        .pointer("/experimental/clash_api/default_mode"),
+                    Some(&json!(mode))
+                );
+                assert_eq!(candidate.audit_fallback(), Ok(()));
+            }
+        }
+        for path in [
+            "/route/rules/1/action",
+            "/route/rules/2/outbound",
+            "/route/rules/3/clash_mode",
+        ] {
+            let mut candidate = bound(SOURCE)?;
+            *candidate
+                .managed
+                .0
+                .output
+                .pointer_mut(path)
+                .ok_or(PathIssue::Graph)? = json!("changed");
+            assert_eq!(candidate.audit_fallback(), Err(ImpactCode::ProtectionLost));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn terminal_route_must_preserve_explicit_direct_and_reject_actions() -> Result<(), PathIssue> {
         for target in ["DIRECT", "G", "REJECT", "REJECT-DROP"] {
             let mut rules = bound(&SOURCE.replace("MATCH,G", &format!("MATCH,{target}")))?;

@@ -6,11 +6,12 @@ use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 
 impl BoundRules {
-    /// Only covers the terminal action. Earlier rules must also be checked in
-    /// order, including the special direct/global mode rules and DNS hijack.
+    /// Verify the terminal policy even if the initial controller mode bypasses it.
+    /// Earlier rules and listener-specific overrides still need an ordered audit.
     pub fn audit_fallback(&self) -> Result<(), ImpactCode> {
         let source = &self.managed.0.source;
         let output = &self.managed.0.output;
+        mode_boundary(output)?;
         let rules = source
             .get("rules")
             .and_then(Yaml::as_sequence)
@@ -37,11 +38,12 @@ impl BoundRules {
             } else {
                 json!({"action":"reject"})
             };
-            if output
-                .pointer("/route/rules")
-                .and_then(Value::as_array)
-                .and_then(|items| items.last())
-                != Some(&expected)
+            if output.pointer("/route/final").is_some()
+                || output
+                    .pointer("/route/rules")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.last())
+                    != Some(&expected)
             {
                 return Err(ImpactCode::RejectionWeakened);
             }
@@ -68,4 +70,30 @@ impl BoundRules {
         }
         Ok(())
     }
+}
+
+// The policy section starts immediately after DNS interception and mode
+// dispatch. Refuse a shifted, duplicate or weakened controller override.
+pub(super) fn mode_boundary(output: &Value) -> Result<usize, ImpactCode> {
+    let lost = ImpactCode::ProtectionLost;
+    let rules = output
+        .pointer("/route/rules")
+        .and_then(Value::as_array)
+        .ok_or(lost)?;
+    let mut modes = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.get("clash_mode").is_some());
+    let (start, direct) = modes.next().ok_or(lost)?;
+    let (end, global) = modes.next().ok_or(lost)?;
+    if start + 1 != end
+        || modes.next().is_some()
+        || start.checked_sub(1).and_then(|i| rules.get(i))
+            != Some(&json!({"protocol":"dns", "action":"hijack-dns"}))
+        || direct != &json!({"clash_mode":"direct", "outbound":"DIRECT"})
+        || global != &json!({"clash_mode":"global", "outbound":"GLOBAL"})
+    {
+        return Err(lost);
+    }
+    Ok(end + 1)
 }

@@ -192,11 +192,30 @@ pub fn translate(
             serde_yaml::to_string(working).map_err(|_error| TranslationIssue::InvalidSource)?;
         let (mut config, mut findings) = parse_source(working, &yaml, &opts.parse)?;
         submorph::apply_provider_contents(&mut config, &opts, &mut findings);
+        // submorph also writes the initial mode into route.final. With a
+        // controller that terminal action survives a later switch to Rule.
+        // Render Rule once and let the controller select the initial mode.
+        let initial_mode = if config.general.external_controller.is_some() {
+            config.general.mode.take()
+        } else {
+            None
+        };
         let target = submorph::target_by_id(KernelKind::SingBox.id())
             .ok_or(TranslationIssue::UnsupportedBuild)?;
         let result = submorph::convert_config(&config, findings, target.as_ref(), &opts);
         report.diagnostics = result.diagnostics.items.iter().map(diagnostic).collect();
-        serde_json::from_str(&result.output).map_err(|_error| TranslationIssue::InvalidOutput)
+        let mut output: Json = serde_json::from_str(&result.output)
+            .map_err(|_error| TranslationIssue::InvalidOutput)?;
+        if let Some(mode) = initial_mode {
+            let default_mode = output
+                .pointer_mut("/experimental/clash_api/default_mode")
+                .ok_or(TranslationIssue::InvalidOutput)?;
+            if default_mode.as_str() != Some("rule") {
+                return Err(TranslationIssue::InvalidOutput);
+            }
+            *default_mode = Json::String(mode.to_ascii_lowercase());
+        }
+        Ok(output)
     };
     // Avoid copying an entire subscription for the ordinary managed case.
     let output = if source
