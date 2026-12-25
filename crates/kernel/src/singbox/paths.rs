@@ -50,6 +50,9 @@ impl Selection<'_> {
 /// nodes still need to be checked against routes, DNS and listener policies.
 pub struct Paths {
     pub proxies: Vec<Option<Location>>,
+    /// Private transport outbounds by original proxy index. These are never
+    /// independent destinations or selectable group members.
+    pub transports: BTreeMap<usize, Location>,
     pub groups: Vec<Location>,
     /// Indices into the supplied selections. Read back these exact choices
     /// before accepting the new run. Automatic observations are never writes.
@@ -97,7 +100,53 @@ fn list<'a>(source: &'a Yaml, key: &str) -> Result<&'a [Yaml], PathIssue> {
     }
 }
 
-fn proxy(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Option<Location>, PathIssue> {
+// Check both parts of a Shadowsocks + ShadowTLS connection before looking
+// for the remote endpoint and any original dialer on the transport.
+fn shadow_tls<'a>(
+    node: &Yaml,
+    name: &str,
+    outer: &Json,
+    targets: &Index<'a>,
+) -> Option<(Location, &'a Json)> {
+    let tag = format!("{name}/shadowtls");
+    let &(location, inner) = targets.get(tag.as_str())?;
+    let opts = node.get("plugin-opts")?.as_mapping()?;
+    let version = opts.get("version").map_or(Some(2), Yaml::as_u64)?;
+    let fingerprint = node
+        .get("client-fingerprint")
+        .map_or(Some("chrome"), Yaml::as_str)?;
+    let password = opts.get("password");
+    if !matches!(location, Location::Outbound(_))
+        || outer.get("type")? != "shadowsocks"
+        || outer.get("detour")?.as_str()? != tag
+        || outer.get("server").is_some()
+        || outer.get("server_port").is_some()
+        || outer.get("method")? != node.get("cipher")?.as_str()?
+        || outer.get("password")? != node.get("password")?.as_str()?
+        || inner.get("type")? != "shadowtls"
+        || inner.get("version")?.as_u64()? != version
+        || password.is_some_and(|v| !v.is_string())
+        || inner.get("password").and_then(Json::as_str) != password.and_then(Yaml::as_str)
+        || inner.get("tls")?
+            != &serde_json::json!({
+                "enabled": true, "server_name": opts.get("host")?.as_str()?,
+                "utls": { "enabled": true, "fingerprint": fingerprint }
+            })
+        || ["interface-name", "routing-mark", "ip-version"]
+            .iter()
+            .any(|key| node.get(*key).is_some())
+    {
+        return None;
+    }
+    Some((location, inner))
+}
+
+fn proxy(
+    node: &Yaml,
+    i: usize,
+    targets: &Index<'_>,
+    transports: &mut BTreeMap<usize, Location>,
+) -> Result<Option<Location>, PathIssue> {
     let name = node
         .get("name")
         .and_then(Yaml::as_str)
@@ -119,6 +168,17 @@ fn proxy(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Option<Location>,
     if matches!(real, "selector" | "urltest") {
         return Err(PathIssue::Proxy(i, ImpactCode::PathUnknown));
     }
+    let remote = if matches!(kind, "ss" | "shadowsocks")
+        && node.get("plugin").and_then(Yaml::as_str) == Some("shadow-tls")
+    {
+        let (transport, inner) = shadow_tls(node, name, actual, targets)
+            .filter(|_| matches!(location, Location::Outbound(_)))
+            .ok_or(PathIssue::Proxy(i, ImpactCode::ProtectionLost))?;
+        transports.insert(i, transport);
+        inner
+    } else {
+        actual
+    };
     let native = kind == crate::canonical::NATIVE_TYPE;
     let expected = if native {
         node.get("outbound").and_then(|o| o.get("detour"))
@@ -129,7 +189,7 @@ fn proxy(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Option<Location>,
         .map(|v| v.as_str().ok_or(PathIssue::Graph))
         .transpose()?
         .filter(|s| !s.is_empty());
-    if detour != actual.get("detour").and_then(Json::as_str) {
+    if detour != remote.get("detour").and_then(Json::as_str) {
         return Err(PathIssue::Proxy(i, ImpactCode::DialerLost));
     }
     if !native {
@@ -137,7 +197,7 @@ fn proxy(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Option<Location>,
             let destination = if real == "wireguard" {
                 actual.pointer("/peers/0/address")
             } else {
-                actual.get("server")
+                remote.get("server")
             };
             if server.as_str().is_none() || server.as_str() != destination.and_then(Json::as_str) {
                 return Err(PathIssue::Proxy(i, ImpactCode::PathUnknown));
@@ -147,7 +207,7 @@ fn proxy(node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Option<Location>,
             let destination = if real == "wireguard" {
                 actual.pointer("/peers/0/port")
             } else {
-                actual.get("server_port")
+                remote.get("server_port")
             };
             let number = port.as_u64().or_else(|| port.as_str()?.parse::<u64>().ok());
             if number.is_none() || number != destination.and_then(Json::as_u64) {
@@ -294,7 +354,12 @@ fn check_automatic_groups(source: &Yaml, targets: &Index<'_>) -> Result<(), Path
 
 // The controller inserts GLOBAL when the source has no explicit group of
 // that name. Its ordered choices and default are also effective policy.
-fn global(source: &Yaml, targets: &Index<'_>, speed: bool) -> Result<(), PathIssue> {
+fn global(
+    source: &Yaml,
+    targets: &Index<'_>,
+    speed: bool,
+    transports: usize,
+) -> Result<(), PathIssue> {
     let mut names = vec!["DIRECT", "REJECT"];
     for entry in list(source, "proxies")? {
         let tag = entry
@@ -321,7 +386,7 @@ fn global(source: &Yaml, targets: &Index<'_>, speed: bool) -> Result<(), PathIss
     } else {
         names.len() + 1
     };
-    if expected != targets.len() {
+    if expected + transports != targets.len() {
         return Err(PathIssue::Graph);
     }
     let (_, node) = targets
@@ -366,10 +431,11 @@ impl BoundRules {
     pub fn audit_paths(&self, selections: &[Selection<'_>]) -> Result<Paths, PathIssue> {
         let source = &self.managed.0.source;
         let targets = index(&self.managed.0.output)?;
+        let mut transports = BTreeMap::new();
         let proxies = list(source, "proxies")?
             .iter()
             .enumerate()
-            .map(|(i, node)| proxy(node, i, &targets))
+            .map(|(i, node)| proxy(node, i, &targets, &mut transports))
             .collect::<Result<_, _>>()?;
         let groups = list(source, "proxy-groups")?
             .iter()
@@ -393,7 +459,7 @@ impl BoundRules {
                 Ok(location)
             })
             .collect::<Result<_, _>>()?;
-        global(source, &targets, self.managed.2.is_some())?;
+        global(source, &targets, self.managed.2.is_some(), transports.len())?;
         check_automatic_groups(source, &targets)?;
         let mut restore = Vec::new();
         let mut pending = BTreeSet::new();
@@ -420,6 +486,7 @@ impl BoundRules {
         }
         Ok(Paths {
             proxies,
+            transports,
             groups,
             restore,
         })
@@ -439,7 +506,8 @@ mod tests {
     const SOURCE: &str = "mixed-port: 17890\nexternal-controller: 127.0.0.1:19090\nsecret: abcdefghijklmnopqrstuvwxyz012345\nproxies:\n  - {name: A, type: socks5, server: a.invalid, port: 1234, dialer-proxy: B}\n  - {name: B, type: socks5, server: b.invalid, port: 4321}\nproxy-groups: [{type: select, name: G, proxies: [A, DIRECT]}]\nrules: ['MATCH,G']\n";
 
     fn bound(text: &str) -> Result<BoundRules, PathIssue> {
-        let build_info = build("1.14.10").map_err(|_error| PathIssue::Graph)?;
+        let mut build_info = build("1.14.10").map_err(|_error| PathIssue::Graph)?;
+        build_info.advertised = Some(vec![crate::Feature::ClashApi, crate::Feature::Utls]);
         translate(
             text,
             &build_info,
@@ -457,6 +525,62 @@ mod tests {
         .map_err(|_error| PathIssue::Graph)?
         .bind(BTreeMap::new())
         .map_err(|_error| PathIssue::Graph)
+    }
+
+    #[test]
+    fn shadow_tls_binds_one_private_transport_and_checks_its_dialer() -> Result<(), PathIssue> {
+        let text = SOURCE.replace("type: socks5, server: a.invalid, port: 1234, dialer-proxy: B",
+            "type: ss, server: a.invalid, port: 1234, cipher: aes-128-gcm, password: sample, plugin: shadow-tls, plugin-opts: {host: example.invalid, password: inner, version: 3}");
+        let paths = bound(&text)?.audit_paths(&[])?;
+        let Some(Location::Outbound(inner)) = paths.transports.get(&0) else {
+            return Err(PathIssue::Graph);
+        };
+        assert_eq!(paths.transports.len(), 1);
+        for (field, value) in [
+            ("type", json!("http")),
+            ("server", json!("wrong.invalid")),
+            ("server_port", json!(1235)),
+            ("tls/enabled", json!(false)),
+            ("version", json!(2)),
+            ("password", json!("other")),
+        ] {
+            let mut candidate = bound(&text)?;
+            *candidate
+                .managed
+                .0
+                .output
+                .pointer_mut(&format!("/outbounds/{inner}/{field}"))
+                .ok_or(PathIssue::Graph)? = value;
+            assert!(candidate.audit_paths(&[]).is_err());
+        }
+        let mut missing = bound(&text)?;
+        missing
+            .managed
+            .0
+            .output
+            .get_mut("outbounds")
+            .and_then(Json::as_array_mut)
+            .ok_or(PathIssue::Graph)?
+            .remove(*inner);
+        assert!(missing.audit_paths(&[]).is_err());
+        let conflict = text.replace("name: B", "name: A/shadowtls");
+        assert!(bound(&conflict).and_then(|c| c.audit_paths(&[])).is_err());
+        let chained = text.replace("type: ss,", "type: ss, dialer-proxy: B,");
+        let mut candidate = bound(&chained)?;
+        assert_eq!(
+            candidate.audit_paths(&[]).err(),
+            Some(PathIssue::Proxy(0, ImpactCode::DialerLost))
+        );
+        candidate
+            .managed
+            .0
+            .output
+            .pointer_mut(&format!("/outbounds/{inner}"))
+            .and_then(Json::as_object_mut)
+            .ok_or(PathIssue::Graph)?
+            .insert("detour".to_owned(), json!("B"));
+        candidate.audit_paths(&[])?;
+        Ok(())
     }
 
     fn selected(member: &str, origin: SelectionOrigin) -> Selection<'_> {
