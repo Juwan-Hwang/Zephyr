@@ -225,6 +225,46 @@ fn group(source: &Yaml, node: &Yaml, i: usize, targets: &Index<'_>) -> Result<Lo
     Ok(location)
 }
 
+// A latency race can choose a reachable direct path while the preferred
+// proxy is still healthy. Follow only membership edges: a proxy's dialer
+// governs its connection to the proxy server, not the final destination.
+fn check_automatic_groups(source: &Yaml, targets: &Index<'_>) -> Result<(), PathIssue> {
+    let mut pending = Vec::new();
+    for (i, group) in list(source, "proxy-groups")?.iter().enumerate() {
+        if matches!(
+            group.get("type").and_then(Yaml::as_str),
+            Some("fallback" | "load-balance" | "smart")
+        ) {
+            let name = group
+                .get("name")
+                .and_then(Yaml::as_str)
+                .ok_or(PathIssue::Graph)?;
+            pending.push((i, name));
+        }
+    }
+    let mut visited = BTreeSet::new();
+    while let Some((origin, name)) = pending.pop() {
+        if !visited.insert(name) {
+            continue;
+        }
+        let (_, node) = targets.get(name).ok_or(PathIssue::Graph)?;
+        match node.get("type").and_then(Json::as_str) {
+            Some("direct") => return Err(PathIssue::Group(origin, ImpactCode::ImplicitDirect)),
+            Some("selector" | "urltest") => {
+                for member in node
+                    .get("outbounds")
+                    .and_then(Json::as_array)
+                    .ok_or(PathIssue::Graph)?
+                {
+                    pending.push((origin, member.as_str().ok_or(PathIssue::Graph)?));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // The controller inserts GLOBAL when the source has no explicit group of
 // that name. Its ordered choices and default are also effective policy.
 fn global(source: &Yaml, targets: &Index<'_>) -> Result<(), PathIssue> {
@@ -300,6 +340,7 @@ impl BoundRules {
             .map(|(i, node)| group(source, node, i, &targets))
             .collect::<Result<_, _>>()?;
         global(source, &targets)?;
+        check_automatic_groups(source, &targets)?;
         for (i, (name, selected)) in selections.iter().enumerate() {
             let valid = targets
                 .get(name)
@@ -541,6 +582,32 @@ mod tests {
                 Err(ImpactCode::ProtectionLost)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn latency_races_must_not_promote_a_direct_backup() -> Result<(), PathIssue> {
+        for kind in ["fallback", "load-balance"] {
+            let source = SOURCE.replace("type: select", &format!("type: {kind}"));
+            let nested = source.replace(
+                "A, DIRECT]}",
+                "A, D]}, {name: D, type: select, proxies: [B, DIRECT]}",
+            );
+            for text in [&source, &nested] {
+                assert_eq!(
+                    bound(text)?.audit_paths(&[]).err(),
+                    Some(PathIssue::Group(0, ImpactCode::ImplicitDirect))
+                );
+            }
+            let proxied = bound(&source.replace("A, DIRECT", "A, B"))?;
+            proxied.audit_paths(&[])?;
+            assert!(proxied
+                .report()
+                .diagnostics
+                .iter()
+                .any(|item| item.kind == crate::render::DiagKind::Approximated));
+        }
+        bound(&SOURCE.replace("type: select", "type: url-test"))?.audit_paths(&[])?;
         Ok(())
     }
 
