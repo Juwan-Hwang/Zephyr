@@ -104,7 +104,7 @@ impl Binding {
     pub(super) fn attach(home: &Path, work: &Path, name: &str) -> io::Result<(Self, RuntimeLease)> {
         let (hash, range) = Pool::parse(name)?;
         #[cfg(unix)]
-        let dir = private_directory(home, ".fake-ip")?;
+        let dir = &private_directory(home, ".fake-ip")?;
         #[cfg(windows)]
         let protected = crate::windows::PrivateDirectory::persistent(home, ".fake-ip")?;
         #[cfg(windows)]
@@ -114,7 +114,7 @@ impl Binding {
         // A concurrent fork can retain a copy of this file description
         // until exec. Unlock explicitly even on a rejected pool or mount.
         let lease = RuntimeLease(Some(lock));
-        range.check(&dir, hash)?;
+        range.check(dir, hash)?;
         let path = dir.join(name);
         let link = work.join(name);
         #[cfg(unix)]
