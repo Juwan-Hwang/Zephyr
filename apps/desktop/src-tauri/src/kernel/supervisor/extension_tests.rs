@@ -1233,6 +1233,36 @@ fn check_managed_cold_plan(
     Ok(())
 }
 
+fn crash_primary(
+    state: &std::sync::Mutex<crate::core_manager::CoreData>,
+    exits: &mut tokio::sync::mpsc::UnboundedReceiver<super::PendingExit>,
+    owner: ProcessOwner,
+) -> std::io::Result<super::ExitReport> {
+    {
+        let slot = state.lock().unwrap();
+        assert_eq!(slot.extension_session().unwrap().owner, owner);
+        let child = Arc::clone(&slot.process().unwrap().0);
+        drop(slot);
+        super::lock(&child).child.kill()?;
+    }
+    let exit = tokio::runtime::Handle::current().block_on(async {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            let report = tokio::time::timeout_at(limit, exits.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .report;
+            if report.owner == owner {
+                break report;
+            }
+            assert!(report.requested);
+        }
+    });
+    assert!(exit.abrupt_primary());
+    Ok(exit)
+}
+
 /// The original provider file is gone. Restart the very same authenticated
 /// recovery image, then reject its late exit and its stale stop request.
 fn check_managed_restart(
@@ -1255,26 +1285,10 @@ fn check_managed_restart(
             session.stop_request(),
             session.sources(),
         );
-        let child = Arc::clone(&slot.process().unwrap().0);
         drop(slot);
-        super::lock(&child).child.kill()?;
         target
     };
-    let exit = tokio::runtime::Handle::current().block_on(async {
-        let limit = Instant::now() + Duration::from_secs(5);
-        loop {
-            let report = tokio::time::timeout_at(limit, exits.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .report;
-            if report.owner == owner {
-                break report;
-            }
-            assert!(report.requested);
-        }
-    });
-    assert!(exit.abrupt_primary());
+    let exit = crash_primary(state, exits, owner)?;
     check_managed_cold_plan(root, key, &exit, supervisor)?;
     let request = RetryRequest::schedule(&Store::acquire(root)?, &exit).unwrap();
     std::thread::sleep(
@@ -1521,14 +1535,19 @@ fn native_direct(
     )?)
 }
 
-#[tokio::test]
-#[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
-async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> TestResult {
-    use super::recovery::{managed::ManagedCandidate, Rollback};
-    use crate::kernel::providers::{self, recovery::Binding};
-    use sha2::{Digest as _, Sha256};
-    use zephyr_kernel::recovery::{Health, Journal, Resume};
-    use zephyr_kernel_install::{recovery::Store, VerifiedBuild};
+struct HandoffFixture<const N: usize> {
+    root: tempfile::TempDir,
+    source: String,
+    mixed: u16,
+    protected: tokio::net::TcpListener,
+    control: tokio::net::TcpListener,
+    candidates: [crate::kernel::providers::Candidate; N],
+}
+
+async fn handoff_fixture<const N: usize>() -> Result<HandoffFixture<N>, Box<dyn std::error::Error>>
+{
+    use crate::kernel::providers;
+    use zephyr_kernel_install::VerifiedBuild;
     let root = tempfile::tempdir()?;
     let kind = KernelKind::SingBox;
     let plan = pinned_plan(kind)?;
@@ -1536,8 +1555,6 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
     let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
     let archive = fs::read(Path::new(&releases).join(filename))?;
     let build = StagedBuild::pinned(root.path(), kind, &archive)?.install()?;
-    let other = VerifiedBuild::open(root.path(), kind)?
-        .probe_reusing(&|| true, Some(build.evidence.clone()))?;
     let controller = TcpListener::bind("127.0.0.1:0")?;
     let proxy = TcpListener::bind("127.0.0.1:0")?;
     let port = controller.local_addr()?.port();
@@ -1572,8 +1589,43 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
             Arc::new(|| true),
         )
     };
-    let first = prepare(build).await.map_err(|_error| "first delivery")?;
-    let second = prepare(other).await.map_err(|_error| "second delivery")?;
+    let evidence = build.evidence.clone();
+    let mut candidates = vec![prepare(build).await.map_err(|_error| "first delivery")?];
+    for _ in 1..N {
+        let other = VerifiedBuild::open(root.path(), kind)?
+            .probe_reusing(&|| true, Some(evidence.clone()))?;
+        candidates.push(prepare(other).await.map_err(|_error| "next delivery")?);
+    }
+    drop((proxy, controller, resolver));
+    Ok(HandoffFixture {
+        root,
+        source,
+        mixed,
+        protected,
+        control,
+        candidates: candidates
+            .try_into()
+            .map_err(|_count| "number of candidates")?,
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
+async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> TestResult {
+    use super::recovery::{managed::ManagedCandidate, Rollback};
+    use crate::kernel::providers::recovery::Binding;
+    use sha2::{Digest as _, Sha256};
+    use zephyr_kernel::recovery::{Health, Journal, Resume};
+    use zephyr_kernel_install::recovery::Store;
+    let HandoffFixture {
+        root,
+        source,
+        mixed,
+        protected,
+        control,
+        candidates: [first, second],
+    } = handoff_fixture().await?;
+    let file = root.path().join("domains.yaml");
     let bytes = first.audited().bytes().to_vec();
     let key = [4; 32];
     let binding = first.binding(Sha256::digest(source.as_bytes()).into(), None, 1);
@@ -1584,7 +1636,6 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
     let old = candidate(ProcessOwner::primary(1), first)?;
     let middle = native_direct(root.path(), mixed, &key, ProcessOwner::primary(3))?;
     let next = candidate(ProcessOwner::primary(5), second)?;
-    drop((proxy, controller, resolver));
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let (supervisor, mut exits) = Supervisor::channel();
         use crate::core_manager::{core::session::NativeOwner, CoreData};
@@ -1762,6 +1813,156 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         resume_managed_claim(root.path(), &key, backup, &archived, &supervisor)?;
         assert!(state.lock().unwrap().run_ref().is_none());
         Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
+async fn official_observing_managed_exit_restores_native() -> TestResult {
+    use super::{
+        observe::StabilityWindow,
+        recovery::{managed::ManagedCandidate, NativeBinding, Rollback},
+        retry::{RetryRequest, Standby},
+    };
+    use crate::core_manager::{
+        core::session::{ManagedAccess, NativeOwner},
+        CoreData,
+    };
+    use sha2::{Digest as _, Sha256};
+    use zephyr_kernel::recovery::{Health, Journal, Stage};
+    use zephyr_kernel_install::recovery::Store;
+    let HandoffFixture {
+        root,
+        source,
+        mixed,
+        protected,
+        control,
+        candidates: [checked],
+    } = handoff_fixture().await?;
+    let key = [6; 32];
+    let old = native_direct(root.path(), mixed, &key, ProcessOwner::primary(1))?;
+    let owner = ProcessOwner::primary(3);
+    let binding = checked.binding(
+        Sha256::digest(source.as_bytes()).into(),
+        None,
+        owner.operation,
+    );
+    let target = ManagedCandidate::prepare(source.as_bytes(), checked, &key, owner, binding)?;
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let runtime = tokio::runtime::Handle::current();
+        let (supervisor, mut exits) = Supervisor::channel();
+        let state = std::sync::Mutex::new(CoreData::new());
+        let mut store = Store::acquire(root.path())?;
+        let mut native = NativeOwner::capture(&state, 0, &|| false, &|_| Ok(()))?;
+        let applying = old
+            .reserve(&mut store, &Journal::default(), None, None)?
+            .preflight(
+                &mut store,
+                &FallbackCheck {
+                    root: root.path(),
+                    key: &key,
+                    source: None,
+                    authorize: &|_| panic!("no fallback"),
+                },
+            )?
+            .begin(&mut store)?;
+        let first = applying.launch(&mut store, &supervisor, &mut native)?;
+        let base = first.snapshot;
+        let saved = first.binding.clone();
+        let pid = first.child.identity();
+        let mut stable = StabilityWindow::native(&first).unwrap();
+        native.publish(first)?;
+        verify_stability(&mut store, &mut stable)?;
+        runtime.block_on(check_destination(mixed, &protected, true))?;
+
+        let mut host = ManagedSlot::capture_for(
+            &state,
+            base.run.instance,
+            &|| false,
+            &|_| Ok(()),
+            Some(base),
+        )?;
+        let journal = store.read()?;
+        let fallback = host.stable(&journal)?;
+        let authorize = |binding: &NativeBinding| {
+            assert!(*binding == saved);
+            Ok(())
+        };
+        let mut applying = target
+            .reserve(&mut store, &journal, Some(base), None)?
+            .preflight(
+                &mut store,
+                &FallbackCheck {
+                    root: root.path(),
+                    key: &key,
+                    source: fallback.as_deref(),
+                    authorize: &authorize,
+                },
+                false,
+            )?
+            .begin(&mut store, pid, false)?;
+        let standby = applying.take_standby();
+        let live = applying.launch(&mut store, &supervisor, &mut host)?;
+        let trial = live.snapshot;
+        let mut window = StabilityWindow::managed(&live).unwrap();
+        host.publish_replacing(
+            live,
+            ManagedAccess {
+                authorize: Arc::new(|_| panic!("wrong protocol")),
+                resolve: Arc::new(|_| panic!("wrong protocol")),
+            },
+            fallback,
+        )?;
+        runtime.block_on(check_destination(mixed, &control, true))?;
+        runtime.block_on(check_destination(mixed, &protected, false))?;
+        let exit = crash_primary(&state, &mut exits, owner)?;
+        assert!(RetryRequest::schedule(&store, &exit).is_err());
+        assert_eq!(runtime.block_on(window.tick()), Some(Health::Restore));
+
+        let expected = store.read()?;
+        let mut observing = NativeOwner::capture_for(
+            &state,
+            owner.run.instance,
+            &|| false,
+            &authorize,
+            Some(trial),
+        )?;
+        let claim = Rollback {
+            store: &mut store,
+            expected: &expected,
+            owner: ProcessOwner {
+                operation: owner.operation,
+                ..ProcessOwner::primary(5)
+            },
+            supervisor: &supervisor,
+        }
+        .claim(&mut observing, false)
+        .unwrap();
+        Standby::restore(standby, claim, observing, &authorize, &|| {
+            panic!("wrong protocol")
+        })
+        .unwrap();
+        let (restored, stop) = {
+            let slot = state.lock().unwrap();
+            let session = slot.native_session().unwrap();
+            assert_eq!(session.snapshot.id, base.id);
+            assert_eq!(session.owner.run.instance, 5);
+            assert!(session.sources().fallback.is_none());
+            let current = (session.snapshot.run, session.stop_request());
+            drop(slot);
+            current
+        };
+        assert_eq!(
+            store.read()?.active().unwrap().stage,
+            Stage::Restored(restored)
+        );
+        assert!(RetryRequest::schedule(&store, &exit).is_err());
+        assert!(window.promote(&mut store).is_err());
+        runtime.block_on(check_destination(mixed, &protected, true))?;
+        stop.execute(&mut store, &state)?;
+        store.require_retired()
     })
     .await??;
     Ok(())
