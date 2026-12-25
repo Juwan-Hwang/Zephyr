@@ -23,6 +23,52 @@ pub struct Preparation {
     owner: Arc<()>,
 }
 
+/// Owned by the async preparation, never by a blocking child. Dropping a
+/// cancelled future invalidates its children even if the user never sent a
+/// cancellation command. An already published plan survives guard cleanup.
+pub struct Work<T, D = ()> {
+    plans: Arc<Plans<T, D>>,
+    operation: Arc<Preparation>,
+}
+
+impl<T, D> Work<T, D> {
+    /// A probe or file reader may hold this callback after the async caller
+    /// disappears. Neither the worker nor the table is kept alive by it.
+    pub fn observer(&self) -> impl Fn() -> bool + Send + Sync + 'static
+    where
+        T: Send + 'static,
+        D: Send + 'static,
+    {
+        let plans = Arc::downgrade(&self.plans);
+        let operation = Arc::downgrade(&self.operation);
+        move || match (plans.upgrade(), operation.upgrade()) {
+            (Some(store), Some(ticket)) => store.active(&ticket),
+            _ => false,
+        }
+    }
+
+    pub fn publish(self, candidate: T) -> Result<Instant, PlanError> {
+        self.plans
+            .finish(&self.operation, Instant::now(), |deadline| {
+                Stage::Ready(deadline, candidate)
+            })
+    }
+}
+
+impl<T, D> Drop for Work<T, D> {
+    fn drop(&mut self) {
+        if let Ok(mut plans) = self.plans.0.lock() {
+            let target = self.operation.target;
+            if plans.get(&target).is_some_and(|entry| {
+                matches!(entry.stage, Stage::Working)
+                    && Arc::ptr_eq(&entry.owner, &self.operation.owner)
+            }) {
+                plans.remove(&target);
+            }
+        }
+    }
+}
+
 enum Stage<T, D> {
     Working,
     AwaitingApproval(Instant, D),
@@ -48,9 +94,36 @@ impl<T, D> Plans<T, D> {
     /// Replace the old intent before starting work. In particular, never hold
     /// the map lock during a filesystem cleanup, a download or a self-check.
     pub fn begin(&self, target: KernelKind, id: u128) -> Result<Preparation, PlanError> {
+        self.insert(target, id, id)
+    }
+
+    /// A managed operation has a public cancellation ticket from the start.
+    /// Its private plan ID becomes available to the caller only on success.
+    pub fn begin_work(
+        self: &Arc<Self>,
+        target: KernelKind,
+        operation_id: u128,
+        plan_id: u128,
+    ) -> Result<Work<T, D>, PlanError> {
+        if operation_id == plan_id {
+            return Err(PlanError::Superseded);
+        }
+        let operation = Arc::new(self.insert(target, operation_id, plan_id)?);
+        Ok(Work {
+            plans: Arc::clone(self),
+            operation,
+        })
+    }
+
+    fn insert(
+        &self,
+        target: KernelKind,
+        operation_id: u128,
+        id: u128,
+    ) -> Result<Preparation, PlanError> {
         let owner = Arc::new(());
         let entry = Entry {
-            operation_id: id,
+            operation_id,
             id,
             owner: Arc::clone(&owner),
             stage: Stage::Working,
@@ -76,7 +149,7 @@ impl<T, D> Plans<T, D> {
     /// A draft cannot be taken for delivery. Only its owner can resume it,
     /// and a second approval cannot replace an already running check.
     pub fn preview(&self, operation: Preparation, draft: D) -> Result<Instant, PlanError> {
-        self.finish(operation, Instant::now(), |deadline| {
+        self.finish(&operation, Instant::now(), |deadline| {
             Stage::AwaitingApproval(deadline, draft)
         })
     }
@@ -139,12 +212,14 @@ impl<T, D> Plans<T, D> {
         candidate: T,
         now: Instant,
     ) -> Result<Instant, PlanError> {
-        self.finish(operation, now, |deadline| Stage::Ready(deadline, candidate))
+        self.finish(&operation, now, |deadline| {
+            Stage::Ready(deadline, candidate)
+        })
     }
 
     fn finish(
         &self,
-        operation: Preparation,
+        operation: &Preparation,
         now: Instant,
         make: impl FnOnce(Instant) -> Stage<T, D>,
     ) -> Result<Instant, PlanError> {
@@ -233,6 +308,34 @@ impl<T, D> Plans<T, D> {
 mod tests {
     use super::*;
     const TARGET: KernelKind = KernelKind::SingBox;
+
+    #[test]
+    fn dropped_future_cancels_only_its_own_workers_and_never_publishes_by_ticket(
+    ) -> Result<(), PlanError> {
+        let plans = Arc::new(Plans::<u32>::default());
+        let abandoned = plans.begin_work(TARGET, 1, 2)?;
+        let interrupted = abandoned.observer();
+        assert!(interrupted());
+        drop(abandoned);
+        assert!(!interrupted());
+        assert!(!plans.cancel(TARGET, 1)?);
+        let old = plans.begin_work(TARGET, 3, 4)?;
+        let stale = old.observer();
+        let new = plans.begin_work(TARGET, 5, 6)?;
+        let active = new.observer();
+        assert!(!stale());
+        assert_eq!(old.publish(1), Err(PlanError::Superseded));
+        assert!(active());
+        assert!(plans.begin_work(TARGET, 5, 5).is_err());
+        new.publish(2)?;
+        assert!(!active());
+        assert_eq!(plans.take(TARGET, 5), Err(PlanError::Superseded));
+        assert_eq!(plans.take(TARGET, 6)?, 2);
+        let cancelled = plans.begin_work(TARGET, 7, 8)?;
+        assert!(plans.cancel(TARGET, 7)?);
+        assert_eq!(cancelled.publish(3), Err(PlanError::Superseded));
+        Ok(())
+    }
 
     #[test]
     fn supersession_cancellation_and_one_shot_admission() -> Result<(), PlanError> {
