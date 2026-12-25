@@ -330,7 +330,8 @@ fn topology(choices: &Choices) -> io::Result<[u8; 32]> {
 
 /// Private intent from the sealed image. Never expose this object to the
 /// webview or treat archived settings as fresh runtime observations.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Binding {
     pub snapshot: Snapshot,
     pub host: [u8; 32],
@@ -345,6 +346,24 @@ pub struct Binding {
 }
 
 impl Binding {
+    fn decode(context: &[u8], snapshot: Snapshot, host: [u8; 32]) -> io::Result<Self> {
+        let (version, binding): (&str, Self) =
+            serde_json::from_slice(context).map_err(|_json| stale())?;
+        if version != "zephyr/bundled-host/v2"
+            || binding.snapshot != snapshot
+            || binding.host != host
+            || binding.port == 0
+            || binding.proxy.port == 0
+            || binding.proxy.port == binding.port
+            || binding.secret.is_empty()
+            || binding.secret.chars().any(char::is_control)
+            || binding.encode()? != context
+        {
+            return Err(stale());
+        }
+        Ok(binding)
+    }
+
     fn encode(&self) -> io::Result<Vec<u8>> {
         serde_json::to_vec(&("zephyr/bundled-host/v2", self)).map_err(|_json| stale())
     }
@@ -410,6 +429,80 @@ pub struct Standby {
     text: Arc<AcceptedText>,
     binding: Binding,
     network: u64,
+}
+
+/// Current desktop inputs for an interrupted handoff. None of these
+/// authorities may be reconstructed from paths or settings in the image.
+pub struct RecoveryIntent<'a> {
+    pub root: &'a Path,
+    pub launch: Arc<BundledLaunch>,
+    pub profile: Arc<ProfileSource>,
+    pub host: [u8; 32],
+    pub snapshot: Snapshot,
+}
+
+impl RecoveryIntent<'_> {
+    /// Run on a blocking worker with no lifecycle lock. Require both the
+    /// journal's exact fallback and a fresh self-check of its actual bytes.
+    pub fn reopen(
+        self,
+        store: &Store,
+        key: &[u8; 32],
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Standby> {
+        let network = network::revision();
+        if !active()
+            || store.stop_requested()?
+            || store
+                .read()?
+                .active()
+                .and_then(|transition| transition.fallback)
+                != Some(self.snapshot)
+        {
+            return Err(stale());
+        }
+        let files = store.hold_snapshot(self.snapshot.id)?;
+        let image = BundledImage::open(store, key, self.snapshot.id)?;
+        let context = image.context(&self.launch, &self.profile.name)?;
+        let binding = Binding::decode(context, self.snapshot, self.host)?;
+        let replay = image.replay(&self.launch, &self.profile.name, context)?;
+        let source = replay.source;
+        if source.original != self.profile.original.as_bytes() || !active() {
+            return Err(stale());
+        }
+        let check = BundledCheck::prepare(
+            self.root,
+            self.launch,
+            &source,
+            &binding.dependencies,
+            active,
+        )?;
+        check.confirm_copies(&replay.copies)?;
+        let mut text = AcceptedText::new(source.base);
+        text.profile = Some(self.profile);
+        if binding.overlay || source.effective != source.base {
+            text.dns_input = Some(source.effective.to_owned());
+        }
+        if source.delivered != source.effective.as_bytes() {
+            text.projection = Some(
+                std::str::from_utf8(source.delivered)
+                    .map_err(|_utf8| stale())?
+                    .to_owned(),
+            );
+        }
+        let standby = Standby {
+            delivery: check.bind(active)?,
+            files,
+            text: Arc::new(text),
+            binding,
+            network,
+        };
+        standby.confirm()?;
+        if !active() || store.stop_requested()? {
+            return Err(stale());
+        }
+        Ok(standby)
+    }
 }
 
 pub struct Restored {
@@ -852,13 +945,49 @@ mod tests {
         let applied = store.update(&store.read()?, |j| {
             j.apply(change, Some(standby.binding.snapshot))
         })?;
+        // Discard the standby and reopen the writer and launch from disk.
+        // A different host, subscription or draft must block recovery.
+        let snapshot = standby.binding.snapshot;
+        drop(standby);
+        drop(store);
+        let mut reopened = Store::acquire(staging.path())?;
+        let current_launch = Arc::new(BundledLaunch::verify(home, &exe, &[], &|| true)?);
+        let reopen = |host, profile| {
+            RecoveryIntent {
+                root: staging.path(),
+                launch: Arc::clone(&current_launch),
+                profile,
+                host,
+                snapshot,
+            }
+            .reopen(&reopened, &[2; 32], &|| true)
+        };
+        let source = || Arc::clone(&capture.profile);
+        assert!(reopen([9; 32], source()).is_err());
+        assert!(reopen(
+            [1; 32],
+            Arc::new(ProfileSource {
+                name: capture.profile.name.clone(),
+                original: "changed".to_owned(),
+            })
+        )
+        .is_err());
+        fs::write(&launch.paths().rendered, "new draft")?;
+        assert!(reopen([1; 32], source()).is_err());
+        assert_eq!(fs::read_to_string(&launch.paths().rendered)?, "new draft");
+        fs::remove_file(&launch.paths().rendered)?;
+        fs::write(&local, b"payload:\n  - 'allowed.invalid'\n")?;
+        assert!(reopen([1; 32], source()).is_err());
+        fs::write(&local, rules)?;
+        let standby = reopen([1; 32], source())?;
+        assert_eq!(standby.text.delivered(), config);
         let restored = tokio::task::spawn_blocking(move || {
             let owner = ProcessOwner {
                 operation: change.operation,
                 ..ProcessOwner::primary(target.run.instance + 1)
             };
             let rollback = Rollback {
-                store: &mut store,
+                store: &mut reopened,
                 expected: &applied,
                 owner,
                 supervisor: &supervisor,
@@ -868,9 +997,9 @@ mod tests {
                 .bundled(standby, &mut host, false)
                 .map_err(|_failure| stale())?;
             assert!(host.retired && host.committed);
-            assert!(store.require_retired().is_err());
+            assert!(reopened.require_retired().is_err());
             assert_eq!(
-                store
+                reopened
                     .read()?
                     .active()
                     .and_then(zephyr_kernel::recovery::Transition::current),

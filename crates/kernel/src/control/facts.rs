@@ -8,7 +8,7 @@ use serde_json::Value;
 /// An enum rather than a string so the HTTP-only decisions (the system proxy
 /// action) cannot be broken by a typo or a drifting literal: a `!= "http"`
 /// comparison against a misspelled value would silently accept SOCKS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyScheme {
     /// `mixed-port` / `port`: an HTTP (or mixed) listener.
@@ -43,7 +43,8 @@ impl ProxyScheme {
 /// such an endpoint as `http://` produces a proxy setting that cannot connect —
 /// the copy-env variables and the system proxy would both point HTTP traffic at
 /// a SOCKS listener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProxyEndpoint {
     /// The configured listener port.
     pub port: u16,
@@ -85,7 +86,7 @@ impl ProxyEndpoint {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Rule,

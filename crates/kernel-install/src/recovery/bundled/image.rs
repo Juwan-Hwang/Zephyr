@@ -130,6 +130,21 @@ impl BundledImage {
         Ok(Self(bytes))
     }
 
+    /// Read only the authenticated intent after independently resolving the
+    /// local launch and profile. This alone does not authorize replay.
+    pub fn context(&self, launch: &BundledLaunch, profile: &str) -> io::Result<&[u8]> {
+        launch.confirm()?;
+        self.bound_context(&launch.evidence()?, profile)
+    }
+
+    fn bound_context(&self, command: &[u8], profile: &str) -> io::Result<&[u8]> {
+        let mut input = self.0.strip_prefix(MAGIC).ok_or_else(invalid)?;
+        if take(&mut input, CONTEXT)? != command || text(take(&mut input, CONTEXT)?)? != profile {
+            return Err(invalid());
+        }
+        take(&mut input, CONTEXT)
+    }
+
     /// Return the reproducible delivery for a fresh native self-check. No
     /// settings, credentials or process registration are published here.
     pub fn replay(
@@ -211,6 +226,12 @@ mod tests {
                 .map(drop)
         };
         decode(&image)?;
+        assert_eq!(
+            image.bound_context(command, source.profile)?,
+            source.context
+        );
+        assert!(image.bound_context(b"other", source.profile).is_err());
+        assert!(image.bound_context(command, "b.yaml").is_err());
         assert!(image
             .decode(b"other", source.profile, source.context)
             .is_err());
