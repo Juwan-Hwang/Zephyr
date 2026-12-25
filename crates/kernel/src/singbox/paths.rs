@@ -19,7 +19,31 @@ pub enum PathIssue {
     Global(ImpactCode),
     Proxy(usize, ImpactCode),
     Group(usize, ImpactCode),
-    Selection(usize),
+    Selection(usize, ImpactCode),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SelectionOrigin {
+    Manual,
+    Remembered,
+    Automatic,
+}
+
+// Names are profile data. Never expose the pair in diagnostic output.
+pub struct Selection<'a> {
+    pub group: &'a str,
+    pub member: &'a str,
+    pub origin: SelectionOrigin,
+}
+
+impl Selection<'_> {
+    #[must_use]
+    pub const fn requires_restore(&self) -> bool {
+        matches!(
+            self.origin,
+            SelectionOrigin::Manual | SelectionOrigin::Remembered
+        )
+    }
 }
 
 /// Indices in each vector refer to the corresponding source sequence. Missing
@@ -27,6 +51,9 @@ pub enum PathIssue {
 pub struct Paths {
     pub proxies: Vec<Option<Location>>,
     pub groups: Vec<Location>,
+    /// Indices into the supplied selections. Read back these exact choices
+    /// before accepting the new run. Automatic observations are never writes.
+    pub restore: Vec<usize>,
 }
 
 type Index<'a> = BTreeMap<&'a str, (Location, &'a Json)>;
@@ -326,7 +353,7 @@ fn global(source: &Yaml, targets: &Index<'_>) -> Result<(), PathIssue> {
 impl BoundRules {
     /// Check every remembered and currently selected pair, including GLOBAL.
     /// Route checks must still prove that every missing node is unreferenced.
-    pub fn audit_paths(&self, selections: &[(&str, &str)]) -> Result<Paths, PathIssue> {
+    pub fn audit_paths(&self, selections: &[Selection<'_>]) -> Result<Paths, PathIssue> {
         let source = &self.managed.0.source;
         let targets = index(&self.managed.0.output)?;
         let proxies = list(source, "proxies")?
@@ -341,17 +368,34 @@ impl BoundRules {
             .collect::<Result<_, _>>()?;
         global(source, &targets)?;
         check_automatic_groups(source, &targets)?;
-        for (i, (name, selected)) in selections.iter().enumerate() {
-            let valid = targets
-                .get(name)
-                .and_then(|(_, v)| v.get("outbounds"))
+        let mut restore = Vec::new();
+        let mut pending = BTreeSet::new();
+        for (i, selection) in selections.iter().enumerate() {
+            let lost = PathIssue::Selection(i, ImpactCode::SelectionLost);
+            let (_, node) = targets.get(selection.group).ok_or(lost)?;
+            let mut matches = node
+                .get("outbounds")
                 .and_then(Json::as_array)
-                .is_some_and(|items| items.iter().any(|v| v.as_str() == Some(*selected)));
-            if !valid {
-                return Err(PathIssue::Selection(i));
+                .ok_or(lost)?
+                .iter()
+                .filter(|v| v.as_str() == Some(selection.member));
+            if matches.next().is_none() || matches.next().is_some() {
+                return Err(lost);
+            }
+            if selection.requires_restore() {
+                if node.get("type").and_then(Json::as_str) != Some("selector")
+                    || !pending.insert(selection.group)
+                {
+                    return Err(lost);
+                }
+                restore.push(i);
             }
         }
-        Ok(Paths { proxies, groups })
+        Ok(Paths {
+            proxies,
+            groups,
+            restore,
+        })
     }
 }
 
@@ -388,18 +432,65 @@ mod tests {
         .map_err(|_error| PathIssue::Graph)
     }
 
+    fn selected(member: &str, origin: SelectionOrigin) -> Selection<'_> {
+        Selection {
+            group: "G",
+            member,
+            origin,
+        }
+    }
+
+    #[test]
+    fn automatic_observations_are_not_restorable_manual_choices() -> Result<(), PathIssue> {
+        let rules = bound(&SOURCE.replace("type: select", "type: url-test"))?;
+        let observation = selected("A", SelectionOrigin::Automatic);
+        assert!(rules.audit_paths(&[observation])?.restore.is_empty());
+        for origin in [SelectionOrigin::Manual, SelectionOrigin::Remembered] {
+            assert_eq!(
+                rules.audit_paths(&[selected("A", origin)]).err(),
+                Some(PathIssue::Selection(0, ImpactCode::SelectionLost))
+            );
+            assert_eq!(
+                bound(SOURCE)?
+                    .audit_paths(&[selected("A", origin)])?
+                    .restore,
+                vec![0]
+            );
+        }
+        assert_eq!(
+            bound(SOURCE)?
+                .audit_paths(&[
+                    selected("A", SelectionOrigin::Manual),
+                    selected("DIRECT", SelectionOrigin::Remembered)
+                ])
+                .err(),
+            Some(PathIssue::Selection(1, ImpactCode::SelectionLost))
+        );
+        Ok(())
+    }
+
     #[test]
     fn maps_actual_tags_and_checks_both_selected_and_remembered_paths() -> Result<(), PathIssue> {
         let rules = bound(SOURCE)?;
-        let paths = rules.audit_paths(&[("G", "A"), ("G", "DIRECT")])?;
+        let paths = rules.audit_paths(&[
+            selected("A", SelectionOrigin::Manual),
+            Selection {
+                group: "GLOBAL",
+                member: "DIRECT",
+                origin: SelectionOrigin::Remembered,
+            },
+        ])?;
+        assert_eq!(paths.restore, vec![0, 1]);
         assert_eq!(paths.groups, vec![Location::Outbound(0)]);
         assert_eq!(
             paths.proxies,
             vec![Some(Location::Outbound(2)), Some(Location::Outbound(3))]
         );
         assert_eq!(
-            rules.audit_paths(&[("G", "B")]).err(),
-            Some(PathIssue::Selection(0))
+            rules
+                .audit_paths(&[selected("B", SelectionOrigin::Manual)])
+                .err(),
+            Some(PathIssue::Selection(0, ImpactCode::SelectionLost))
         );
         Ok(())
     }
@@ -412,7 +503,7 @@ mod tests {
                 &format!("{field}: true, proxies: [DIRECT, A], default-selected: B"),
             );
             let mut candidate = bound(&source)?;
-            candidate.audit_paths(&[("G", "B")])?;
+            candidate.audit_paths(&[selected("B", SelectionOrigin::Manual)])?;
             assert_eq!(
                 candidate.managed.0.output.pointer("/outbounds/0/default"),
                 Some(&json!("B"))
