@@ -228,8 +228,9 @@ jobs:
           cargo llvm-cov --workspace --locked --no-report --lib -j 2 -- \
             --ignored --exact --color never \
             kernel::providers::tests::official_managed_dependencies_are_pinned_before_check \
+            kernel::supervisor::extension_tests::official_checked_child_retains_lease_until_exit \
             | tee "$RUNNER_TEMP/desktop-kernel-check.log"
-          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/desktop-kernel-check.log"
+          grep -F 'test result: ok. 2 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/desktop-kernel-check.log"
 
       - name: Run Rust tests (debug, with coverage)
         # cargo-llvm-cov runs the same test suite under coverage

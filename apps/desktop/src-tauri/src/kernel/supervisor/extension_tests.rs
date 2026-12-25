@@ -1,15 +1,124 @@
 //! Exercise the production readiness sampler against a verified subprocess.
-use super::{ProcessOwner, Supervisor};
+use super::{signal::Dispatch, ManagedChild, ProcessOwner, ProcessRole, RunRef, Supervisor};
 use crate::kernel::control::ready::{initial, Start};
-use std::{collections::BTreeMap, fs, net::TcpListener, path::Path, time::Duration};
-use tokio::time::Instant;
+use std::{collections::BTreeMap, fs, net::TcpListener, path::Path, sync::Arc, time::Duration};
+use tokio::{
+    net::UdpSocket,
+    time::{timeout, Instant},
+};
 use zephyr_kernel::{control::Fact, extension::pinned_plan, managed, KernelKind};
 use zephyr_kernel_install::StagedBuild;
 
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(45)
+}
+
+// Each generation has the same controller, proxy listener and proxy group.
+// Only its DNS upstream changes. Prove the packet reaches the right receiver.
+async fn check_dns(listen: u16, servers: &[UdpSocket; 3], index: usize) -> TestResult {
+    let client = UdpSocket::bind("127.0.0.1:0").await?;
+    client
+        .connect((std::net::Ipv4Addr::LOCALHOST, listen))
+        .await?;
+    let mut query =
+        b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x07invalid\x00\x00\x01\x00\x01"
+            .to_vec();
+    query[13] = b'a' + u8::try_from(index)?;
+    client.send(&query).await?;
+    let mut packet = [0; 2048];
+    let (size, peer) = timeout(
+        Duration::from_secs(5),
+        servers[index].recv_from(&mut packet),
+    )
+    .await??;
+    assert!(size >= query.len());
+    assert_eq!(&packet[12..query.len()], &query[12..]);
+    let mut answer = query.clone();
+    answer[..2].copy_from_slice(&packet[..2]);
+    answer[2..4].copy_from_slice(&[0x81, 0x80]);
+    answer[7] = 1;
+    answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 42]);
+    servers[index].send_to(&answer, peer).await?;
+    let count = timeout(Duration::from_secs(5), client.recv(&mut packet)).await??;
+    assert_eq!(&packet[..2], &query[..2]);
+    assert!(packet[..count].ends_with(&[127, 0, 0, 42]));
+    for (i, server) in servers.iter().enumerate() {
+        if i != index {
+            assert_eq!(
+                server.try_recv(&mut packet).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn reload(
+    child: &ManagedChild,
+    owner: ProcessOwner,
+    next: ProcessOwner,
+    template: &managed::AuditedConfig,
+    file: &Path,
+) -> TestResult {
+    for wrong in [
+        ProcessOwner {
+            role: ProcessRole::Helper,
+            ..owner
+        },
+        ProcessOwner {
+            operation: owner.operation + 3,
+            ..owner
+        },
+        ProcessOwner::primary(999),
+    ] {
+        assert!(child
+            .prepare_signal(wrong, next, template, &|| true)
+            .is_err());
+    }
+    let plan = child.prepare_signal(owner, next, template, &|| true)?;
+    let pair = plan.candidate();
+    assert!(fs::read(file)? == pair.previous().bytes());
+    assert!(initial(
+        child,
+        pair.next(),
+        Start::Signal {
+            previous: pair.previous()
+        },
+        deadline()
+    )
+    .await
+    .is_none());
+    let expected = Arc::clone(pair.next());
+    assert_eq!(child.dispatch_signal(plan)?, Dispatch::AwaitingEvidence);
+    assert!(child.reconcile_signal(next, Instant::now()).await.is_none());
+    assert!(child.reconcile_signal(owner, deadline()).await.is_none());
+    assert!(child
+        .prepare_signal(owner, next, template, &|| true)
+        .is_err());
+    assert!(fs::read(file)? == expected.bytes());
+    let late = child
+        .reconcile_signal(next, deadline())
+        .await
+        .ok_or("missing new generation")?;
+    let proof = child
+        .reconcile_signal(next, deadline())
+        .await
+        .ok_or("lost new generation")?;
+    let (confirmed, facts) = child.commit_signal(proof).ok_or("stale commit")?;
+    assert!(Arc::ptr_eq(&expected, &confirmed));
+    assert!(matches!(facts.endpoint, Fact::Observed(Some(_))));
+    assert!(child.commit_signal(late).is_none());
+    assert!(child
+        .prepare_signal(owner, next, template, &|| true)
+        .is_err());
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned host archive"]
-async fn official_checked_child_retains_lease_until_exit() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn official_checked_child_retains_lease_until_exit() -> TestResult {
     let root = tempfile::tempdir()?;
     let kind = KernelKind::SingBox;
     let plan = pinned_plan(kind)?;
@@ -27,37 +136,48 @@ async fn official_checked_child_retains_lease_until_exit() -> Result<(), Box<dyn
         secret: "abcdefghijklmnopqrstuvwxyz012345",
     };
     let source = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: {}\nproxies: []\nproxy-groups: [{{name: G, type: select, proxies: [DIRECT]}}]\nrules: ['MATCH,G']\n", host.secret);
-    let config = managed::prepare(
-        &source,
-        probed.evidence.features(),
-        managed::Providers::default(),
-        managed::NativeTrust::Unconfirmed,
-        &host,
-        None,
-        [1; 32],
-    )
-    .map_err(|_issue| "translation")?
-    .bind(BTreeMap::new())
-    .map_err(|_issue| "binding")?
-    .finish(&[])
-    .map_err(|_issue| "audit")?;
+    let dns = TcpListener::bind("127.0.0.1:0")?;
+    let listener = UdpSocket::bind(dns.local_addr()?).await?;
+    let listen = dns.local_addr()?.port();
+    let servers = [
+        UdpSocket::bind("127.0.0.1:0").await?,
+        UdpSocket::bind("127.0.0.1:0").await?,
+        UdpSocket::bind("127.0.0.1:0").await?,
+    ];
+    let make = |server: &UdpSocket| -> Result<_, Box<dyn std::error::Error>> {
+        let text = format!(
+            "{source}dns: {{enable: true, listen: '127.0.0.1:{listen}', nameserver: ['{}']}}\n",
+            server.local_addr()?
+        );
+        Ok(managed::prepare(
+            &text,
+            probed.evidence.features(),
+            managed::Providers::default(),
+            managed::NativeTrust::Unconfirmed,
+            &host,
+            None,
+            [1; 32],
+        )
+        .map_err(|_issue| "translation")?
+        .bind(BTreeMap::new())
+        .map_err(|_issue| "binding")?
+        .finish(&[])
+        .map_err(|_issue| "audit")?)
+    };
+    let config = Arc::new(make(&servers[0])?);
+    let second = make(&servers[1])?;
+    let third = make(&servers[2])?;
     let checked = probed.check_managed(&config, &|| true)?;
     let file = checked.path();
     let (supervisor, mut exits) = Supervisor::channel();
     let owner = ProcessOwner::primary(17);
-    drop((controller, proxy));
+    drop((controller, proxy, dns, listener));
     let child = supervisor.start_checked(checked, owner)?;
     let identity = child.identity().ok_or("missing process identity")?;
-    let deadline = Instant::now() + Duration::from_secs(45);
-    let facts = loop {
-        if let Some(sample) = initial(&child, &config, Start::Spawn, deadline).await {
-            break sample;
-        }
-        if child.try_wait()?.is_some() || Instant::now() >= deadline {
-            return Err("owned controller did not become ready".into());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let facts = child
+        .confirm_managed(owner, config, deadline())
+        .await
+        .ok_or("initial observation")?;
     assert!(matches!(facts.endpoint, Fact::Observed(Some(value)) if value.port == mixed));
     assert!(file.is_file());
     assert_eq!(
@@ -66,11 +186,22 @@ async fn official_checked_child_retains_lease_until_exit() -> Result<(), Box<dyn
             .map(|error| error.kind()),
         Some(std::io::ErrorKind::WouldBlock)
     );
+    let change = |apply| ProcessOwner {
+        run: RunRef::new(17, apply),
+        operation: 100 + apply,
+        ..owner
+    };
+    check_dns(listen, &servers, 0).await?;
+    reload(&child, owner, change(1), &second, &file).await?;
+    check_dns(listen, &servers, 1).await?;
+    reload(&child, change(1), change(2), &third, &file).await?;
+    check_dns(listen, &servers, 2).await?;
+    assert_eq!(child.identity(), Some(identity));
     child.terminate()?;
     let exit = exits.try_recv()?.report;
     assert!(exit.requested);
     assert_eq!(exit.kind, kind);
-    assert_eq!(exit.owner.run, owner.run);
+    assert_eq!(exit.owner, change(2));
     assert_eq!(exit.process, Some(identity));
     assert!(!file.exists());
     assert!(exits.try_recv().is_err());

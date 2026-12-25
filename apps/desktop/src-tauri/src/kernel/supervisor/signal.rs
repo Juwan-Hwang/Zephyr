@@ -31,6 +31,14 @@ pub struct SignalPlan {
     staged: StagedSignal,
 }
 
+impl SignalPlan {
+    /// Exact bytes and dependencies for the private recovery snapshot.
+    #[must_use]
+    pub fn candidate(&self) -> &PendingSignal {
+        self.staged.candidate()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
 pub enum Dispatch {
