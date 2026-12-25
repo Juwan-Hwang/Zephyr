@@ -41,6 +41,11 @@ impl<'a> Networks<'a> {
                 }
                 Some("http") => Support::Tcp,
                 Some("direct" | "block") => Support::Both,
+                Some("shadowsocks") => match node.get("network") {
+                    Some(network) if network == "tcp" => Support::Tcp,
+                    None => Support::Both,
+                    _ => Support::Unknown,
+                },
                 Some("socks") => match node.get("network") {
                     Some(network) if network == "tcp" => Support::Tcp,
                     None if node.get("version").and_then(Value::as_str) == Some("5") => {

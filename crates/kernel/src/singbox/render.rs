@@ -336,7 +336,7 @@ pub fn translate(
         let mut convert = convert;
         convert(&source)?
     };
-    super::paths::bind_socks_network(&source, &mut output);
+    super::paths::bind_datagram_network(&source, &mut output);
     super::paths::bind_test_intervals(&mut output);
     check_features(&output, build)?;
     if !expansion.unused.is_empty() {

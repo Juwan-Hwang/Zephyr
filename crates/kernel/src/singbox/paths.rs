@@ -189,11 +189,23 @@ fn equivalent_direct(source: &Yaml, node: &Yaml, actual: &Json, targets: &Index<
         .all(|key| actual.get(*key).is_none())
 }
 
-// Apply the source SOCKS5 default after variant replay. A target patch can
+// Source protocols whose default differs from the target. Keep the target
+// type with the name so no patch can turn another protocol into this one.
+const fn opt_in_datagrams(kind: &str) -> Option<&'static str> {
+    if kind.eq_ignore_ascii_case("socks5") {
+        Some("socks")
+    } else if kind.eq_ignore_ascii_case("ss") || kind.eq_ignore_ascii_case("shadowsocks") {
+        Some("shadowsocks")
+    } else {
+        None
+    }
+}
+
+// Apply the source UDP default after variant replay. A target patch can
 // cause the converter to reparse the node and discard temporary IR defaults.
 // An explicit or malformed value is checked independently in proxy().
-pub(super) fn bind_socks_network(source: &Yaml, output: &mut Json) {
-    let mut tcp = BTreeSet::new();
+pub(super) fn bind_datagram_network(source: &Yaml, output: &mut Json) {
+    let mut tcp = BTreeMap::new();
     for node in source
         .get("proxies")
         .and_then(Yaml::as_sequence)
@@ -204,14 +216,14 @@ pub(super) fn bind_socks_network(source: &Yaml, output: &mut Json) {
         else {
             continue;
         };
-        if form
-            .get("type")
-            .and_then(Yaml::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("socks5"))
-            && form.get("udp").is_none()
-        {
-            if let Some(name) = node.get("name").and_then(Yaml::as_str) {
-                tcp.insert(name);
+        if form.get("udp").is_none() {
+            if let (Some(name), Some(protocol)) = (
+                node.get("name").and_then(Yaml::as_str),
+                form.get("type")
+                    .and_then(Yaml::as_str)
+                    .and_then(opt_in_datagrams),
+            ) {
+                tcp.insert(name, protocol);
             }
         }
     }
@@ -224,8 +236,8 @@ pub(super) fn bind_socks_network(source: &Yaml, output: &mut Json) {
         if item
             .get("tag")
             .and_then(Json::as_str)
-            .is_some_and(|tag| tcp.contains(tag))
-            && item.get("type").and_then(Json::as_str) == Some("socks")
+            .and_then(|tag| tcp.get(tag))
+            .is_some_and(|kind| item.get("type").and_then(Json::as_str) == Some(*kind))
         {
             if let Some(fields) = item.as_object_mut() {
                 fields.entry("network").or_insert_with(|| Json::from("tcp"));
@@ -265,15 +277,15 @@ fn proxy(
     if kind.eq_ignore_ascii_case("http") && real != "http" {
         return Err(PathIssue::Proxy(i, ImpactCode::ProtectionLost));
     }
-    if kind.eq_ignore_ascii_case("socks5") {
+    if let Some(protocol) = opt_in_datagrams(kind) {
         let udp = node.get("udp").map_or(Some(false), Yaml::as_bool);
         let network_matches = match udp {
             Some(true) => actual.get("network").is_none(),
             Some(false) => actual.get("network").and_then(Json::as_str) == Some("tcp"),
             None => false,
         };
-        if real != "socks"
-            || actual.get("version").and_then(Json::as_str) != Some("5")
+        if real != protocol
+            || (real == "socks" && actual.get("version").and_then(Json::as_str) != Some("5"))
             || !network_matches
         {
             return Err(PathIssue::Proxy(i, ImpactCode::ProtectionLost));
@@ -840,6 +852,42 @@ mod tests {
                 }
                 assert_eq!(
                     candidate.audit_paths(&[]).err(),
+                    Some(PathIssue::Proxy(0, ImpactCode::ProtectionLost))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shadowsocks_datagrams_require_source_permission_even_through_a_selector(
+    ) -> Result<(), PathIssue> {
+        for (setting, enabled) in [("", false), ("udp: false,", false), ("udp: true,", true)] {
+            for target in ["A", "G"] {
+                let text = SOURCE.replace("[A, DIRECT]", "[A]")
+                    .replace("type: socks5, server: a.invalid", &format!("type: ss, cipher: aes-128-gcm, password: sample, {setting} server: a.invalid"))
+                    .replace(", dialer-proxy: B", "")
+                    .replace("'MATCH,G'", &format!("'DST-PORT,1234,{target}', 'MATCH,REJECT'"));
+                let mut rules = bound(&text)?;
+                rules.audit_paths(&[])?;
+                rules.audit_routes().map_err(|_error| PathIssue::Graph)?;
+                let output = &mut rules.managed.0.output;
+                assert_eq!(
+                    output.pointer("/route/rules/3/network"),
+                    (!enabled).then(|| json!(["tcp"])).as_ref()
+                );
+                let node = output
+                    .pointer_mut("/outbounds/2")
+                    .and_then(Json::as_object_mut)
+                    .ok_or(PathIssue::Graph)?;
+                if enabled {
+                    assert!(!node.contains_key("network"));
+                    node.insert("network".to_owned(), json!("tcp"));
+                } else {
+                    assert_eq!(node.remove("network"), Some(json!("tcp")));
+                }
+                assert_eq!(
+                    rules.audit_paths(&[]).err(),
                     Some(PathIssue::Proxy(0, ImpactCode::ProtectionLost))
                 );
             }
