@@ -14,12 +14,14 @@ pub enum NativeObservation {
 
 impl ManagedChild {
     pub(crate) fn native_current(&self, owner: ProcessOwner) -> bool {
-        self.native_receipt(owner)
+        self.0
+            .lock()
+            .ok()
+            .and_then(|mut process| Self::receipt(&mut process, owner))
             .is_some_and(|receipt| receipt.native_probes().is_some())
     }
 
-    fn native_receipt(&self, owner: ProcessOwner) -> Option<Arc<CheckedConfig>> {
-        let mut process = self.0.try_lock().ok()?;
+    fn receipt(process: &mut super::Process, owner: ProcessOwner) -> Option<Arc<CheckedConfig>> {
         if owner.role != ProcessRole::Primary
             || process.requested
             || process.registration.as_ref()?.owner != owner
@@ -27,9 +29,20 @@ impl ManagedChild {
         {
             return None;
         }
-        let checked = Arc::clone(process.checked.as_ref()?);
-        drop(process);
-        Some(checked)
+        process.checked.clone()
+    }
+
+    // Opening the monitor's pidfd can race the first readiness sample. Wait
+    // only for transient contention, within the caller's overall deadline.
+    async fn native_receipt(&self, owner: ProcessOwner) -> Option<Arc<CheckedConfig>> {
+        loop {
+            match self.0.try_lock() {
+                Ok(mut process) => return Self::receipt(&mut process, owner),
+                Err(std::sync::TryLockError::Poisoned(_)) => return None,
+                Err(std::sync::TryLockError::WouldBlock) => (),
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Never use a caller-supplied port or send credentials. Only probe the
@@ -41,13 +54,13 @@ impl ManagedChild {
         deadline: Instant,
     ) -> Option<NativeObservation> {
         timeout_at(deadline, async {
-            let receipt = self.native_receipt(owner)?;
+            let receipt = self.native_receipt(owner).await?;
             let probes = receipt.native_probes()?;
-            let current = || {
-                Instant::now() < deadline
-                    && self
-                        .native_receipt(owner)
-                        .is_some_and(|live| Arc::ptr_eq(&live, &receipt))
+            let current = || async {
+                self.native_receipt(owner)
+                    .await
+                    .is_some_and(|live| Arc::ptr_eq(&live, &receipt))
+                    && Instant::now() < deadline
             };
             #[cfg(not(target_os = "linux"))]
             let _ = probes;
@@ -55,7 +68,7 @@ impl ManagedChild {
             if !probes.is_empty() {
                 for probe in probes {
                     loop {
-                        if !current() {
+                        if !current().await {
                             return None;
                         }
                         if let Some(stream) = self.connect_loopback(probe.port, deadline).await {
@@ -65,12 +78,14 @@ impl ManagedChild {
                         sleep(Duration::from_millis(25)).await;
                     }
                 }
-                return current().then_some(NativeObservation::LocalHandshakes(probes.len()));
+                return current()
+                    .await
+                    .then_some(NativeObservation::LocalHandshakes(probes.len()));
             }
             // No verified peer transport on this platform, or no safe local
             // protocol handshake. Catch immediate exits, then keep observing.
             sleep(Duration::from_millis(250)).await;
-            current().then_some(NativeObservation::ProcessOnly)
+            current().await.then_some(NativeObservation::ProcessOnly)
         })
         .await
         .ok()

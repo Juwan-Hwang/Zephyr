@@ -567,6 +567,27 @@ async fn official_native_recovery() -> TestResult {
         first.confirm_native(owner, deadline()).await,
         Some(evidence)
     );
+    // A monitor holding the process lock must neither cause a false exit
+    // nor allow the handshake to overrun its deadline.
+    let process = Arc::clone(&first.0);
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (unlock, release) = std::sync::mpsc::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        let guard = super::lock(&process);
+        locked.send(()).unwrap();
+        release.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(guard);
+    });
+    ready.await?;
+    let short = Instant::now() + Duration::from_millis(25);
+    assert!(first.confirm_native(owner, short).await.is_none());
+    assert!(Instant::now() >= short);
+    let (observed, ()) = tokio::join!(first.confirm_native(owner, deadline()), async {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        unlock.send(()).unwrap();
+    });
+    holder.await?;
+    assert_eq!(observed, Some(evidence));
     let reservation =
         candidate.reserve(&mut store, &Journal::default(), Some(a), Some(previous))?;
     assert_eq!(
