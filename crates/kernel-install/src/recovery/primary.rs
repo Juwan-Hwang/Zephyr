@@ -27,7 +27,7 @@ pub(super) fn initialize(root: &Path) -> io::Result<()> {
 
 pub(crate) fn primary_input(home: &Path) -> io::Result<File> {
     #[cfg(unix)]
-    let root = let root = crate::private::private_directorycrate::private::private_directory(home, DIRECTORY)?;
+    let root = &crate::private::private_directory(home, DIRECTORY)?;
     #[cfg(windows)]
     let directory = crate::windows::PrivateDirectory::persistent(home, DIRECTORY)?;
     #[cfg(windows)]
