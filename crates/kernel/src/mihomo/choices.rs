@@ -52,7 +52,13 @@ struct Node {
 /// Compare complete samples, including implicit GLOBAL and manual pins on
 /// automatic groups. Health, history and unpinned test winners are volatile.
 #[derive(PartialEq, Eq, Serialize)]
-pub struct Choices(BTreeMap<String, Node>);
+#[serde(transparent)]
+pub struct Choices {
+    nodes: BTreeMap<String, Node>,
+    #[cfg(feature = "singbox")]
+    #[serde(skip)]
+    delivered: [u8; 32],
+}
 
 impl Entry {
     fn checked(self, expected: Option<&str>) -> Option<Node> {
@@ -187,14 +193,24 @@ impl Choices {
         }) {
             return None;
         }
-        expected.is_empty().then_some(Self(nodes))
+        if !expected.is_empty() {
+            return None;
+        }
+        Some(Self {
+            nodes,
+            #[cfg(feature = "singbox")]
+            delivered: {
+                use sha2::Digest as _;
+                sha2::Sha256::digest(delivered.as_bytes()).into()
+            },
+        })
     }
 
     /// Stable serialization for the host's topology digest. Preserve group member
     /// order, provider and dialer identity but exclude the mutable pins.
     #[must_use]
     pub fn topology(&self) -> impl Serialize + '_ {
-        self.0
+        self.nodes
             .iter()
             .map(|(name, node)| {
                 (
@@ -210,7 +226,7 @@ impl Choices {
 
     #[must_use]
     pub fn selections(&self) -> BTreeMap<String, String> {
-        self.0
+        self.nodes
             .iter()
             .filter_map(|(name, node)| Some((name.clone(), node.selected.clone()?)))
             .collect()
@@ -223,7 +239,7 @@ impl Choices {
     pub fn restore(&self, selections: &BTreeMap<String, String>) -> Option<Vec<ClashRequest>> {
         let mut writes = Vec::new();
         let mut found = 0;
-        for (name, node) in &self.0 {
+        for (name, node) in &self.nodes {
             let wanted = selections.get(name);
             let automatic = matches!(node.kind.as_str(), "URLTest" | "Fallback");
             if let Some(member) = wanted {
@@ -255,7 +271,19 @@ impl Choices {
 
     #[must_use]
     pub fn selected(&self, group: &str) -> Option<&str> {
-        self.0.get(group)?.selected.as_deref()
+        self.nodes.get(group)?.selected.as_deref()
+    }
+}
+
+#[cfg(feature = "singbox")]
+impl Choices {
+    pub(crate) const fn delivery(&self) -> [u8; 32] {
+        self.delivered
+    }
+
+    pub(crate) fn route_node(&self, name: &str) -> Option<(&str, &str, &str)> {
+        let node = self.nodes.get(name)?;
+        Some((&node.kind, &node.provider, &node.dialer))
     }
 }
 

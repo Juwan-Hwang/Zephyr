@@ -1,5 +1,6 @@
 //! Only this boundary releases the final managed bytes to the isolated checker.
 mod delivery;
+mod transfer;
 use super::{
     listeners::Listener,
     native::{inspect_resources, Section},
@@ -16,6 +17,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
+pub use transfer::BundledSelections;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditIssue {

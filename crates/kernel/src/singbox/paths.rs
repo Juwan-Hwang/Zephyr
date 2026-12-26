@@ -1543,6 +1543,73 @@ mod tests {
     }
 
     #[test]
+    fn bundled_choices_require_same_source_mode_and_complete_dialer_path() -> Result<(), PathIssue>
+    {
+        use crate::{control::Mode, managed::BundledSelections, mihomo::Choices};
+        use std::sync::Arc;
+        let body = r#"{"proxies":{
+            "GLOBAL":{"name":"GLOBAL","type":"Selector","provider-name":"","dialer-proxy":"","all":["DIRECT","G"],"now":"G"},
+            "G":{"name":"G","type":"Selector","provider-name":"","dialer-proxy":"","all":["A","DIRECT"],"now":"A"},
+            "A":{"name":"A","type":"Socks5","provider-name":"","dialer-proxy":"B"},
+            "B":{"name":"B","type":"Socks5","provider-name":"","dialer-proxy":""},
+            "DIRECT":{"name":"DIRECT","type":"Direct","provider-name":"","dialer-proxy":""}}}"#;
+        let read = |text, sample: &str| {
+            Choices::read(text, sample.as_bytes(), br#"{"providers":{}}"#)
+                .map(Arc::new)
+                .ok_or(PathIssue::Graph)
+        };
+        let bind = |sample: &str, profile, mode| {
+            BundledSelections::bind(profile, SOURCE, mode, read(SOURCE, sample)?)
+                .ok_or(PathIssue::Graph)
+        };
+        let live = bind(body, "a", Mode::Rule)?;
+        let (audit, selections) = bound(SOURCE)?
+            .finish_bundled(&live)
+            .map_err(|_audit| PathIssue::Graph)?;
+        assert_eq!(selections.len(), 2);
+        assert!(selections
+            .iter()
+            .any(|s| s.pair().group == "GLOBAL" && s.pair().member == "G"));
+        assert!(
+            audit.bytes()
+                == bound(SOURCE)?
+                    .finish(&selections)
+                    .map_err(|_audit| PathIssue::Graph)?
+                    .bytes()
+        );
+        let changed = SOURCE.replace("b.invalid", "another.invalid");
+        assert!(BundledSelections::bind("a", &changed, Mode::Rule, read(SOURCE, body)?).is_none());
+        assert!(bound(&changed)?.finish_bundled(&live).is_err());
+        for wrong in [
+            bind(body, "other", Mode::Rule)?,
+            bind(body, "a", Mode::Direct)?,
+            bind(
+                &body.replace(r#""dialer-proxy":"B""#, r#""dialer-proxy":"DIRECT""#),
+                "a",
+                Mode::Rule,
+            )?,
+            bind(&body.replace("Socks5", "Http"), "a", Mode::Rule)?,
+        ] {
+            assert_ne!(wrong.revision(), live.revision());
+            assert!(bound(SOURCE)?.finish_bundled(&wrong).is_err());
+        }
+        let variant = SOURCE.replace(
+            "port: 4321",
+            "port: 4321, x-variants: {sing-box: {server: changed.invalid}}",
+        );
+        let crate::canonical::Projection::Derived { bytes, .. } =
+            crate::Mihomo::default().project(crate::Canonical::Text(&variant), None)
+        else {
+            return Err(PathIssue::Graph);
+        };
+        let delivered = std::str::from_utf8(&bytes).map_err(|_utf8| PathIssue::Graph)?;
+        let selected = BundledSelections::bind("a", &variant, Mode::Rule, read(delivered, body)?)
+            .ok_or(PathIssue::Graph)?;
+        assert!(bound(&variant)?.finish_bundled(&selected).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn authenticated_manual_choices_bind_the_complete_current_path() -> Result<(), PathIssue> {
         let audit = bound(SOURCE)?
             .finish(&[])

@@ -11,8 +11,9 @@ pub use crate::singbox::{
     rules::{BoundRules, Format as RuleFormat, PendingRules, RuleIssue, RuleKey},
     selection::{SelectorComparison, VerifiedSelection},
     speed::SpeedTest,
-    AuditIssue, AuditedConfig, FetchPolicy, ModePolicy, NativeTrust, ProviderFormat, ProviderKey,
-    ProviderManifest, ProviderNode, ProviderPlan, ProviderRef, ProviderSource, RuleBehavior,
+    AuditIssue, AuditedConfig, BundledSelections, FetchPolicy, ModePolicy, NativeTrust,
+    ProviderFormat, ProviderKey, ProviderManifest, ProviderNode, ProviderPlan, ProviderRef,
+    ProviderSource, RuleBehavior,
 };
 
 impl AuditedConfig {

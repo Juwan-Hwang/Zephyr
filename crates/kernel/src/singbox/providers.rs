@@ -24,6 +24,7 @@ pub(super) struct Expansion {
     pub automatic: Vec<usize>,
     pub origins: BTreeMap<usize, ProviderNode>,
     pub sources: BTreeMap<usize, [u8; 32]>,
+    pub inline: BTreeMap<usize, String>,
 }
 
 impl Expansion {
@@ -391,6 +392,7 @@ pub(super) fn expand(
     let mut batches = BTreeMap::new();
     let mut origins = BTreeMap::new();
     let mut sources = BTreeMap::new();
+    let mut inline = BTreeMap::new();
     let mut proxies = match root.remove("proxies") {
         Some(Value::Sequence(items)) => items,
         None => Vec::new(),
@@ -426,11 +428,14 @@ pub(super) fn expand(
         .map_err(|_error| INVALID)?;
         sources.insert(provider, Sha256::digest(origin).into());
         let batch = match definition.get("type").and_then(Value::as_str) {
-            Some("inline") => definition
-                .get("payload")
-                .and_then(Value::as_sequence)
-                .ok_or(INVALID)?
-                .clone(),
+            Some("inline") => {
+                inline.insert(provider, id.to_owned());
+                definition
+                    .get("payload")
+                    .and_then(Value::as_sequence)
+                    .ok_or(INVALID)?
+                    .clone()
+            }
             Some("http" | "file") => nodes(&bodies.remove(id).ok_or(INVALID)?)?,
             _ => return Err(INVALID),
         };
@@ -483,6 +488,7 @@ pub(super) fn expand(
         unused,
         origins,
         sources,
+        inline,
         automatic,
     })
 }
@@ -531,6 +537,33 @@ mod tests {
         .map_err(|_issue| "translation")?
         .bind(BTreeMap::new())
         .map_err(|_issue| "binding")
+    }
+
+    #[test]
+    fn bundled_choices_distinguish_inline_from_independent_provider_fetches(
+    ) -> Result<(), &'static str> {
+        use crate::{control::Mode, managed::BundledSelections, mihomo::Choices};
+        use std::sync::Arc;
+        let body = r#"{"proxies":{
+            "GLOBAL":{"name":"GLOBAL","type":"Selector","provider-name":"","dialer-proxy":"","all":["G"],"now":"G"},
+            "G":{"name":"G","type":"Selector","provider-name":"","dialer-proxy":"","all":["P","Q"],"now":"P"}}}"#;
+        let providers = r#"{"providers":{
+            "z":{"name":"z","vehicleType":"Inline","proxies":[{"name":"P","type":"Http","provider-name":"z","dialer-proxy":""}]},
+            "a":{"name":"a","vehicleType":"HTTP","proxies":[{"name":"Q","type":"Http","provider-name":"a","dialer-proxy":""}]}}}"#;
+        for (name, allowed) in [("P", true), ("Q", false)] {
+            let groups = body.replace(r#""now":"P""#, &format!(r#""now":"{name}""#));
+            let choices =
+                Choices::read(SOURCE, groups.as_bytes(), providers.as_bytes()).ok_or("readback")?;
+            let live = BundledSelections::bind("example", SOURCE, Mode::Rule, Arc::new(choices))
+                .ok_or("bind")?;
+            assert_eq!(
+                pending(SOURCE, &[("a", BODY)])?
+                    .finish_bundled(&live)
+                    .is_ok(),
+                allowed
+            );
+        }
+        Ok(())
     }
 
     #[test]

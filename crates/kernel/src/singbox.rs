@@ -13,7 +13,7 @@ pub use fallback::ModePolicy;
 #[cfg(feature = "singbox")]
 mod finalize;
 #[cfg(feature = "singbox")]
-pub use finalize::{AuditIssue, AuditedConfig};
+pub use finalize::{AuditIssue, AuditedConfig, BundledSelections};
 #[cfg(feature = "singbox")]
 mod guards;
 #[cfg(feature = "singbox")]
