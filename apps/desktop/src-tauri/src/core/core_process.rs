@@ -2591,6 +2591,35 @@ async fn is_prism_confirmed_and_rule_files_unchanged(
         )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StartBasis {
+    network: u64,
+    instance: u64,
+    run: Option<crate::kernel::state::RunRef>,
+    live: bool,
+    uncertain: bool,
+}
+
+impl StartBasis {
+    fn capture(state: &CoreState) -> Result<Self, String> {
+        let core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+        Ok(Self {
+            network: crate::kernel::supervisor::network::revision(),
+            instance: core.instance_revision(),
+            run: core.run_ref(),
+            live: core.started_at().is_some() || core.process().is_some(),
+            uncertain: core.runtime_reload_unconfirmed(),
+        })
+    }
+
+    fn confirm(self, state: &CoreState) -> Result<(), String> {
+        if Self::capture(state)? != self {
+            return Err(CORE_START_SUPERSEDED.to_owned());
+        }
+        Ok(())
+    }
+}
+
 /// The start itself. The caller holds [`CORE_START_LOCK`] for as long as this
 /// runs (the guard lives in the caller's frame across the await).
 #[allow(clippy::cognitive_complexity)]
@@ -2606,10 +2635,10 @@ async fn start_core_locked(
     // The caller already owns the start guard. Never wait here for a
     // recovery worker which may need that same guard to publish.
     startup::require_ordinary(&app)?;
+    let basis = StartBasis::capture(&state)?;
     let startup_stop_epoch = user_stop_count();
     let safe_custom_args = validate_custom_args(&custom_args)?;
-    // With no profile at all the core runs the built-in minimal config (`last_config_path` stays None), and a repeated start must
-    // still reuse it.
+    // Repeated starts may reuse the built-in profile on an empty installation.
     let resolved_profile = resolve_app_paths(&app)
         .ok()
         .and_then(|paths| resolve_profile_path(&paths, &config_path).ok());
@@ -2837,11 +2866,6 @@ async fn start_core_locked(
     // previous child running until the user has authorized the replacement.
     let paths = ensure_app_storage(&app)?;
 
-    // Note: We no longer delete cache.db proactively
-    // cache.db contains DNS cache and other useful data
-    // If mihomo fails to start due to lock issues, we'll retry after removing it
-    // This is handled in the spawn error handling below
-
     let exe_path = get_core_exe_path(&app)?;
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2915,32 +2939,13 @@ async fn start_core_locked(
             message.to_owned()
         })?;
 
-    // Hold the start guard from here until the new child is published:
-    // a Prism write landing in between would re-write `run_config.yaml`
-    // with the previous run's port/secret and fail the startup health
-    // check. TUN-active restarts keep the old port/secret published
-    // until the new child is stored, so the `last_port` fail-closed
-    // check alone does not cover them. The guard clears on drop, so
-    // every failure path releases it too.
-    //
-    // Take the guard under the run-config lock: the Prism writers hold
-    // that lock from their last start check through the write, so
-    // acquiring the guard here serializes the start after any write
-    // already in flight, and any later writer sees the guard before
-    // its own check. The lock is released right after the guard is
-    // set — the start itself must not hold it while writing the new
-    // config, or writers would wait on a start instead of the guard.
-    // No lock is held at this point (the settings and state locks
-    // above are scoped), so waiting for it here cannot deadlock
-    // against a writer. A poisoned lock refuses the start, the same
-    // as the writers refuse.
-    // Take the guard under the run-config lock, off the Tokio worker:
-    // waiting on the lock here would block the async runtime while a
-    // writer runs scripts or waits on PUT timeouts. The poison
-    // semantics are unchanged: a poisoned lock still refuses the start
-    // (the closure returns the map_err), it is never silently swallowed
-    // with `PoisonError::into_inner`. `CoreStartGuard` is a fieldless
-    // unit struct, so it is `Send` and crosses `spawn_blocking`.
+    // Serialize with mode and restore writes before draining Prism writers.
+    // A cold start must be able to bring up the controller to replay a marker.
+    let _mode_guard = if basis.live {
+        super::subscription::lock_mode_for_overlay(&app).await?
+    } else {
+        super::subscription::lock_mode_for_user().await?
+    };
     let core_start_guard = tokio::task::spawn_blocking(|| {
         let _run_config = crate::prism::pipeline::RUN_CONFIG_LOCK
             .lock()
@@ -2954,6 +2959,7 @@ async fn start_core_locked(
     if user_stopped() || user_stopped_since(startup_stop_epoch) {
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
+    basis.confirm(&state)?;
     let same_source = match &profile {
         Some(source) => super::crypto::read_profile_file(&resolved_config_path)
             .is_ok_and(|current| current == source.original),
@@ -2980,6 +2986,7 @@ async fn start_core_locked(
         .dns
         .protect(&paths.app_data_dir.join("kernels"))?;
 
+    basis.confirm(&state)?;
     // In macOS TUN mode, the running mihomo is root-owned and cannot be killed by
     // ordinary child cleanup, and holds the port until restart_core_as_root runs.
     // Skipping unprivileged kill avoids a 7-second dead delay on TUN restart.
@@ -3056,6 +3063,7 @@ async fn start_core_locked(
         if user_stopped() || user_stopped_since(startup_stop_epoch) {
             return Err(CORE_STOPPED_BEFORE_START.to_owned());
         }
+        basis.confirm(&state)?;
         let app_clone = app.clone();
         tokio::task::spawn_blocking(move || {
             let state = app_clone.state::<CoreState>();
@@ -4447,6 +4455,26 @@ mod windows_kill_tests {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_basis_expires_on_replacement_or_same_process_reload() {
+        let state = CoreState(std::sync::Mutex::new(CoreData::new()));
+        let cold = StartBasis::capture(&state).unwrap();
+        state
+            .0
+            .lock()
+            .unwrap()
+            .set_started_at(Some(std::time::Instant::now()));
+        assert!(cold.confirm(&state).is_err());
+        let started = StartBasis::capture(&state).unwrap();
+        assert!(started.confirm(&state).is_ok());
+        state
+            .0
+            .lock()
+            .unwrap()
+            .set_confirmed_runtime_config(Some("mode: rule".into()));
+        assert!(started.confirm(&state).is_err());
+    }
 
     #[test]
     fn flatpak_is_detected_from_either_signal() {
