@@ -17,7 +17,7 @@ pub(crate) struct ExpectedRun {
 }
 
 impl ExpectedRun {
-    fn bundled(&self, core: &CoreData) -> Option<RunRef> {
+    pub(crate) fn bundled(&self, core: &CoreData) -> Option<RunRef> {
         let run = core.run_ref()?;
         (core.kernel() == KernelKind::Mihomo
             && core.extension_session().is_none()

@@ -949,6 +949,7 @@ fn resolve_profile_path(paths: &AppPaths, config_path: &str) -> Result<(String, 
 /// Contents of the profile a start with `config_path` runs: the bare file name
 /// inside the profiles directory, or the first available profile when it is
 /// missing (as `resolve_profile_path` does), never a caller-given absolute path.
+#[cfg(target_os = "macos")]
 pub(crate) fn read_start_profile(app: &AppHandle, config_path: &str) -> Option<String> {
     let paths = super::resolve_app_paths(app).ok()?;
     let name = sanitize_config_file_name(config_path.to_owned()).ok()?;

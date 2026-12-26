@@ -218,18 +218,25 @@ struct OrdinaryHost {
     settings: Arc<std::sync::Mutex<Settings>>,
 }
 
+fn intended_mode(preference: Option<&str>, original: &str) -> Result<Mode, Issue> {
+    match preference {
+        Some(mode) => Mode::parse(mode),
+        None => zephyr_kernel::mihomo::profile_mode(original),
+    }
+    .ok_or(Issue::Unconfirmed)
+}
+
 impl OrdinaryHost {
     fn read(app: &AppHandle, active: &dyn Fn() -> bool) -> Result<(Self, String), Issue> {
         let settings = Arc::clone(&app.state::<SettingsState>().0);
-        let (profile, host, mode) = {
+        let (profile, host, preference) = {
             let guard = settings.lock().map_err(|_lock| Issue::Unavailable)?;
             let profile = guard.last_config.clone().ok_or(Issue::RebuildProfile)?;
             let host =
                 host_revision(&guard, &profile, KernelKind::Mihomo).ok_or(Issue::Unconfirmed)?;
-            let mode =
-                Mode::parse(guard.mode.as_deref().unwrap_or("rule")).ok_or(Issue::Unconfirmed)?;
+            let preference = guard.mode.clone();
             drop(guard);
-            (profile, host, mode)
+            (profile, host, preference)
         };
         let profiles = resolve_app_paths(app)
             .map_err(|_paths| Issue::Unavailable)?
@@ -241,6 +248,7 @@ impl OrdinaryHost {
                 Issue::Stale
             }
         })?;
+        let mode = intended_mode(preference.as_deref(), &original)?;
         Ok((
             Self {
                 profile,
@@ -258,7 +266,7 @@ impl OrdinaryHost {
         let settings = self.settings.lock().map_err(|_lock| denied())?;
         let current = host_revision(&settings, &self.profile, KernelKind::Mihomo);
         drop(settings);
-        if binding.host != self.host || current != Some(self.host) {
+        if binding.host != self.host || current != Some(self.host) || binding.mode != self.mode {
             return Err(denied());
         }
         ProviderFile::confirm_batch(std::slice::from_ref(&self.file), &self.profiles)
@@ -378,6 +386,24 @@ pub(super) fn ordinary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_mode_reverts_to_the_confirmed_profile() {
+        let profile = "mode: global";
+        assert_eq!(intended_mode(None, "rules: []"), Ok(Mode::Rule));
+        assert_eq!(intended_mode(Some("rule"), profile), Ok(Mode::Rule));
+        assert_eq!(intended_mode(None, profile), Ok(Mode::Global));
+        assert_eq!(
+            intended_mode(Some("global"), "mode: rule"),
+            Ok(Mode::Global)
+        );
+        assert_eq!(
+            intended_mode(Some("other"), profile),
+            Err(Issue::Unconfirmed)
+        );
+        assert_eq!(intended_mode(None, "mode: []"), Err(Issue::Unconfirmed));
+    }
+
     #[test]
     fn cold_authority_tracks_selection_protection_and_source() -> io::Result<()> {
         let profile = "a.yaml";

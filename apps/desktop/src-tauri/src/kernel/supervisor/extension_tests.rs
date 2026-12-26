@@ -2716,7 +2716,7 @@ async fn official_bundled_selection_survives_managed_handoff() -> TestResult {
                 "local.yaml".to_owned(),
             )),
             Arc::new(providers::Input {
-                source: text.effective().into(),
+                source: choices.target_source(),
                 controller_port: core.last_port().unwrap(),
                 secret: core.last_secret().to_owned(),
                 launch: providers::Launch::default(),

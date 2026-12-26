@@ -396,7 +396,7 @@ pub struct Binding {
     pub(crate) port: u16,
     pub(crate) secret: String,
     proxy: ProxyEndpoint,
-    mode: Mode,
+    pub(crate) mode: Mode,
     overlay: bool,
     topology: [u8; 32],
     selections: BTreeMap<String, String>,

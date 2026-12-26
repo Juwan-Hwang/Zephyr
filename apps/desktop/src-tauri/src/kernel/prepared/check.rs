@@ -209,7 +209,10 @@ impl Snapshot {
     ) -> Result<managed::Request, Issue> {
         // Work on the exact accepted input after releasing the state lock.
         // A rendered projection may already have discarded target variants.
-        let source: Arc<str> = Arc::from(self.text.effective());
+        let source = live.as_ref().map_or_else(
+            || Arc::<str>::from(self.text.effective()),
+            zephyr_kernel::managed::BundledSelections::target_source,
+        );
         let yaml = serde_yaml::from_str(&source).map_err(|_error| Issue::Read)?;
         let speed = crate::speed_test::managed_speed_test(&yaml).map(|proof| providers::Speed {
             owner: proof.owner.to_owned(),

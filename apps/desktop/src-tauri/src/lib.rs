@@ -2838,7 +2838,7 @@ async fn switch_mode(
     use core_manager::core::subscription::{profile_default_mode, user_switch_mode};
     let clear = clear_preference == Some(true);
     let target = if clear {
-        profile_default_mode(&app)
+        profile_default_mode(&app, &run).await?
     } else {
         mode.ok_or_else(|| "Missing mode".to_owned())?
     };

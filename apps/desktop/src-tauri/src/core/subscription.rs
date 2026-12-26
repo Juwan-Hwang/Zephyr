@@ -852,21 +852,28 @@ pub(crate) fn user_switch_global_node(
     }
 }
 
-/// Mode the next start runs when no mode preference is stored: the `mode:` of
-/// the profile it loads, or mihomo's default `rule` when the profile sets none.
-#[must_use]
-pub fn profile_default_mode(app: &AppHandle) -> String {
-    let config = app
-        .state::<crate::SettingsState>()
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .last_config
-        .clone()
-        .unwrap_or_else(|| "config.yaml".to_owned());
-    super::core_process::read_start_profile(app, &config)
-        .and_then(|content| zephyr_core::config::tun::extract_mode_from_yaml(&content))
-        .unwrap_or_else(|| "rule".to_owned())
+/// Revert to the original profile of the run shown in the UI. Never read
+/// a newer draft or a preference-injected copy. The write checks the same
+/// generation again under all three guards after parsing.
+pub(crate) async fn profile_default_mode(
+    app: &AppHandle,
+    expected: &crate::kernel::commands::ExpectedRun,
+) -> Result<String, String> {
+    use crate::kernel::commands::STALE_WRITE;
+    let accepted = {
+        let state = app.state::<CoreState>();
+        let core = state.0.lock().map_err(|_lock| STALE_WRITE)?;
+        expected.bundled(&core).ok_or(STALE_WRITE)?;
+        core.profile_input().ok_or(STALE_WRITE)?
+    };
+    tokio::task::spawn_blocking(move || {
+        let profile = accepted.profile.as_ref()?;
+        zephyr_kernel::mihomo::profile_mode(&profile.original)
+    })
+    .await
+    .map_err(|_join| STALE_WRITE)?
+    .map(|mode| mode.as_str().to_owned())
+    .ok_or_else(|| "Cannot determine the active profile's default mode".to_owned())
 }
 
 /// Persist only after the controller for this run has reported the requested
