@@ -2268,7 +2268,7 @@ async fn apply_runtime_dns_inner(
     generation: Option<u64>,
 ) -> Result<DnsApplied, DnsFailure> {
     let admitted_generation = generation.unwrap_or_else(crate::speed_test::speed_test_generation);
-    let mode_guard = crate::core_manager::core::subscription::lock_mode_for_overlay(&app).await?;
+    let mode_guard = crate::core_manager::core::subscription::lock_mode_for_overlay(lock_mode_for_overlay(&app).await?;app).await.map_err(String::from)?;
     tokio::task::spawn_blocking(move || {
         // Mode lock precedes the config lock, as on combined rebuilds and
         // override removal. Keep both until live reads and reload finish.
