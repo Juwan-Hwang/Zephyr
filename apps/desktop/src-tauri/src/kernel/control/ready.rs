@@ -164,7 +164,6 @@ pub(crate) async fn root_health(
     secret: &str,
     timeout: std::time::Duration,
 ) -> bool {
-    use crate::kernel::supervisor::macos_root;
     let Some(owner) = owner else {
         return false;
     };
@@ -173,7 +172,7 @@ pub(crate) async fn root_health(
         secret,
         until,
         || owner.connect_loopback(port, until),
-        || macos_root::identity(owner.pid) == Some(owner),
+        || owner.current_root(),
     )
     .await
 }

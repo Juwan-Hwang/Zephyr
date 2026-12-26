@@ -214,6 +214,13 @@ impl From<Child> for ManagedChild {
 }
 
 impl OwnedPid {
+    /// Recheck both the native launch token and root ownership. A reused
+    /// numeric PID cannot continue a privileged controller challenge.
+    #[cfg(target_os = "macos")]
+    pub(in crate::kernel) fn current_root(self) -> bool {
+        macos_root::process_info(self.pid) == Some((self, 0))
+    }
+
     /// Open a fresh connection without sending application data until the
     /// established endpoint belongs to this exact process. Never wait on the
     /// process mutex across I/O, or extend the caller's readiness budget.
@@ -307,7 +314,7 @@ impl PrimaryPeer {
         if let Some(owner) = self.privileged {
             // The caller checks the published RunRef and controller on each
             // send. The root receipt is checked outside the state mutex.
-            return macos_root::process_info(owner.pid) == Some((owner, 0));
+            return owner.current_root();
         }
         self.process.upgrade().is_some_and(|handle| {
             handle.try_lock().is_ok_and(|mut process| {
