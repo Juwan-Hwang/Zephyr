@@ -7340,8 +7340,10 @@ dependencies = [
 name = "zephyr-service"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "zephyr-kernel",
 ]
 
