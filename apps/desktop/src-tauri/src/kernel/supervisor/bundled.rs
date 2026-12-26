@@ -1016,7 +1016,7 @@ pub(in crate::kernel) mod tests {
             } else {
                 "test"
             };
-            let text = if switch_local_rule == Some(false) {
+            let delivery = if switch_local_rule == Some(false) {
                 text.lines()
                     .filter(|line| !line.starts_with("rule-providers:"))
                     .collect::<Vec<_>>()
@@ -1025,7 +1025,7 @@ pub(in crate::kernel) mod tests {
             } else {
                 text
             };
-            (profile, secret, text)
+            (profile, secret, delivery)
         } else {
             let config = format!(
             "external-controller: 127.0.0.1:{port}\nsecret: fixture\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nhosts: {{blocked.invalid: 127.0.0.1, allowed.invalid: 127.0.0.1}}\nproxy-providers: {{P: {{type: inline, payload: [{{name: Local, type: http, server: 127.0.0.1, port: 1}}]}}}}\nproxy-groups: [{{name: Route, type: select, use: [P], proxies: [REJECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: ./local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','MATCH,DIRECT']\n",

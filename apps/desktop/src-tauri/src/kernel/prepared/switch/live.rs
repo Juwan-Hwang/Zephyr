@@ -41,20 +41,20 @@ async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
     let state = app.state::<CoreState>();
     *state.0.lock().unwrap() = core;
     let tunnel = preserved_stream(mixed).await?;
-    let ready = check::preflight_kernel(
+    let outcome = check::preflight_kernel(
         app.clone(),
         check::Intent::Switch { kind: NATIVE },
         tauri::ipc::Channel::new(|_| Ok(())),
     )
     .await;
     if local {
-        let Err(blocked) = ready else {
+        let Err(blocked) = outcome else {
             panic!("ungranted rule file was accepted")
         };
         assert_eq!(serde_json::to_value(blocked)?, "missing_permission");
     } else {
         let ready =
-            ready.map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+            outcome.map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
         let id = Uuid::parse_str(&ready.plan_id)?;
         let host = app.clone();
         tokio::task::spawn_blocking(move || {
