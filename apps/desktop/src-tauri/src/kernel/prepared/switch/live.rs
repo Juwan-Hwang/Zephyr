@@ -87,7 +87,7 @@ async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
     }
     if local {
         crate::core_manager::core::subscription::restore_live::isolated(app, &proxy).await?;
-        let old = std::mem::replace(&mut *state.0.lock().unwrap(), CoreData::new());
+        let old = std::mem::take(&mut *state.0.lock().unwrap());
         let restarted = restart_switch_fixture(&paths.core_dir, old).await?;
         assert_ne!(restarted.run_ref(), Some(run));
         *state.0.lock().unwrap() = restarted;

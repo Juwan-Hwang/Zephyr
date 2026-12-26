@@ -23,28 +23,7 @@ pub(crate) async fn adoption(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let controller = mihomo_base_api(app).ok_or("missing controller")?;
     assert_eq!(mode_at(&controller).await.as_deref(), Some("rule"));
-    // Controller authentication can succeed while the restarted kernel
-    // still exposes the first Route member. Wait for the stored selection
-    // without replaying a PUT. GLOBAL must be untouched throughout.
-    timeout(Duration::from_secs(5), async {
-        loop {
-            assert_eq!(
-                get_mihomo_proxy_group_at(&controller, "GLOBAL")
-                    .await
-                    .as_deref(),
-                Some("DIRECT")
-            );
-            match get_mihomo_proxy_group_at(&controller, "Route")
-                .await
-                .as_deref()
-            {
-                Some("DIRECT") => break,
-                Some("Other") => tokio::time::sleep(Duration::from_millis(30)).await,
-                _ => panic!("missing or unexpected Route selection"),
-            }
-        }
-    })
-    .await?;
+    wait_for_saved_selection(&controller).await?;
     assert!(read_global_mode_restore_marker(app).is_none());
     let mut origin = RestoreOrigin::capture(controller.run);
     origin.mode_switched = true;
@@ -155,6 +134,33 @@ pub(crate) async fn adoption(
     );
 
     check_receiver(mixed, proxy, direct).await
+}
+
+async fn wait_for_saved_selection(
+    controller: &super::CoreController,
+) -> Result<(), tokio::time::error::Elapsed> {
+    // Controller authentication can succeed while the restarted kernel
+    // still exposes the first Route member. Wait for the stored selection
+    // without replaying a PUT. GLOBAL must be untouched throughout.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            assert_eq!(
+                get_mihomo_proxy_group_at(controller, "GLOBAL")
+                    .await
+                    .as_deref(),
+                Some("DIRECT")
+            );
+            match get_mihomo_proxy_group_at(controller, "Route")
+                .await
+                .as_deref()
+            {
+                Some("DIRECT") => break,
+                Some("Other") => tokio::time::sleep(Duration::from_millis(30)).await,
+                _ => panic!("missing or unexpected Route selection"),
+            }
+        }
+    })
+    .await
 }
 
 async fn check_receiver(
