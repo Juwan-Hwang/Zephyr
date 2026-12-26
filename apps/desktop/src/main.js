@@ -922,21 +922,8 @@ async function initApp() {
 // Promise rejections that would otherwise silently vanish from the
 // app log. These run AFTER _backendListenersReady is started (above)
 // so that forwarded logs have a listener ready to receive them.
-window.addEventListener('error', (event) => {
-    const { error: err, message, filename, lineno, colno } = event;
-    const detail = err instanceof Error
-        ? `${err.name}: ${err.message}\n${err.stack || ''}`
-        : `${message} at ${filename}:${lineno}:${colno}`;
-    forwardToBackend('error', 'uncaught', `[Uncaught] ${detail}`);
-});
-
-window.addEventListener('unhandledrejection', (event) => {
-    const reason = event.reason;
-    const detail = reason instanceof Error
-        ? `${reason.name}: ${reason.message}\n${reason.stack || ''}`
-        : String(reason);
-    forwardToBackend('error', 'rejection', `[Unhandled Rejection] ${detail}`);
-});
+window.addEventListener('error', () => forwardToBackend('error', 'uncaught'));
+window.addEventListener('unhandledrejection', () => forwardToBackend('error', 'rejection'));
 
 window.addEventListener('DOMContentLoaded', () => {
     initInputModality();

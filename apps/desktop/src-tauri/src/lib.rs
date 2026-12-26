@@ -2757,12 +2757,12 @@ async fn rate_limited_unregister_shortcut(
 ///
 /// **No backend-side rate limiting** -- the frontend (`frontend-log.js`)
 /// already enforces a comprehensive limiter (50 non-error + 100 error
-/// entries per 5 s window with content-hash dedup). A previous 5 ms
+/// entries per 5 s window with category deduplication). A previous 5 ms
 /// minimum-interval limiter here dropped legitimate startup logs that
 /// arrived 1-2 ms apart (e.g. `get_settings` then `calling start_core`).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
-fn write_frontend_log(level: String, source: String, message: String) -> Result<(), String> {
+fn write_frontend_log(level: String, source: String) -> Result<(), String> {
     use crate::backend_event::codes;
     let code = match source.as_str() {
         "notification" => codes::FRONTEND_NOTIFICATION,
@@ -2770,23 +2770,7 @@ fn write_frontend_log(level: String, source: String, message: String) -> Result<
         "rejection" => codes::FRONTEND_REJECTION,
         _ => codes::FRONTEND_CONSOLE,
     };
-    // Cap message length to prevent unbounded disk writes from oversized
-    // stack traces or stringified circular objects. 16 KiB is generous
-    // for any realistic log entry while protecting the log file.
-    // Use is_char_boundary to avoid panicking when the cutoff lands
-    // inside a multibyte UTF-8 character (e.g., CJK, emoji).
-    const MAX_MESSAGE_LEN: usize = 16 * 1024;
-    const TRUNCATION_SUFFIX: &str = "… [truncated]";
-    let capped_message = if message.len() > MAX_MESSAGE_LEN {
-        let mut end = MAX_MESSAGE_LEN - TRUNCATION_SUFFIX.len();
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}{}", &message[..end], TRUNCATION_SUFFIX)
-    } else {
-        message
-    };
-    crate::backend_event::write_frontend_log(&level, code, &capped_message);
+    crate::backend_event::write_frontend_log(&level, code);
     Ok(())
 }
 

@@ -36,7 +36,11 @@ impl LogWriter {
 
     /// Append a line to today's log file.
     /// Rotates to a new file if date changed or size exceeded.
-    pub fn write_line(&self, line: &str) -> Result<(), String> {
+    pub(crate) fn write_event(
+        &self,
+        event: &crate::backend_event::BackendEvent,
+    ) -> Result<(), String> {
+        let line = event.log_line();
         let today = today_string();
         let mut guard = self
             .current_file

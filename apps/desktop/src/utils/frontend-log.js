@@ -4,7 +4,7 @@
  *
  * Architecture:
  *   - Fire-and-forget: never blocks UI, never throws
- *   - Rate-limited: 50 non-error + 100 error entries per 5 s window, deduped by content hash
+ *   - Rate-limited: 50 non-error + 100 error entries per 5 s window, deduped by severity and source
  *   - Zero circular deps: accesses __TAURI_INTERNALS__ directly,
  *     bypassing api.js (which imports logger.js → would be circular)
  *
@@ -36,12 +36,7 @@ const MAX_PER_WINDOW = 50;
 /** @type {number} Maximum error entries forwarded per dedup window (higher, but finite) */
 const MAX_ERRORS_PER_WINDOW = 100;
 
-/** @type {number} Cap message length on the frontend to prevent large memory
- *  allocations in the dedup Map and oversized IPC payloads. The backend
- *  also caps at 16 KiB with UTF-8-safe truncation. */
-const MAX_MESSAGE_CHARS = 16384;
-
-/** @type {Map<string, number>} message-hash → last-sent timestamp */
+/** @type {Map<string, number>} Severity and source → last-sent timestamp */
 const _dedupe = new Map();
 
 /** @type {number} Non-error entries forwarded in the current window */
@@ -67,10 +62,9 @@ let _windowStart = Date.now();
  *
  * @param {'error'|'warn'|'info'|'debug'} level   - Log severity (debug maps to Info on the backend)
  * @param {'console'|'notification'|'uncaught'|'rejection'} source - Origin
- * @param {string} message               - Log message text
  * @returns {void}
  */
-export function forwardToBackend(level, source, message) {
+export function forwardToBackend(level, source) {
     // — Rate limit: reset window if expired —
     const now = Date.now();
     if (now - _windowStart > DEDUPE_WINDOW_MS) {
@@ -89,30 +83,9 @@ export function forwardToBackend(level, source, message) {
         if (_errorCount >= MAX_ERRORS_PER_WINDOW) return;
     } else if (_windowCount >= MAX_PER_WINDOW) return;
 
-    // — Cap message length on the frontend to bound dedup Map memory and
-    // IPC payload size. The backend also caps at 16 KiB with UTF-8-safe
-    // truncation, but capping here prevents large strings from ever
-    // entering the IPC serialization or the dedup Map.
-    const SUFFIX = '\u2026 [truncated]';
-    const payload = message.length > MAX_MESSAGE_CHARS
-        ? (function () {
-              // Reserve space for the suffix so total <= MAX_MESSAGE_CHARS
-              let s = message.slice(0, MAX_MESSAGE_CHARS - SUFFIX.length);
-              // Avoid splitting a UTF-16 surrogate pair at the boundary:
-              // a trailing high surrogate (0xD800-0xDBFF) means the
-              // corresponding low surrogate was cut off — remove it.
-              if (s.length > 0) {
-                  const code = s.codePointAt(s.length - 1) ?? 0;
-                  if (code >= 0xD800 && code <= 0xDBFF) {
-                      s = s.slice(0, -1);
-                  }
-              }
-              return s + SUFFIX;
-          })()
-        : message;
-
-    // — Dedup: skip identical messages within the window —
-    const hash = `${level}:${source}:${payload}`;
+    // The same category always produces the same diagnostic. Keep free text
+    // out of both the deduplication cache and the IPC request.
+    const hash = [level, source].join(':');
     const last = _dedupe.get(hash);
     if (last !== undefined && now - last < DEDUPE_WINDOW_MS) return;
     _dedupe.set(hash, now);
@@ -129,6 +102,5 @@ export function forwardToBackend(level, source, message) {
     _tauri?.invoke?.(COMMANDS.WRITE_FRONTEND_LOG, {
         level,
         source,
-        message: payload,
     })?.catch?.(() => {});
 }

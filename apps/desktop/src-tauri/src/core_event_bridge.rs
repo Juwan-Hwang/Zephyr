@@ -11,32 +11,18 @@ pub struct TauriEventCallback;
 
 impl CoreEventCallback for TauriEventCallback {
     fn on_event(&self, event: CoreEvent) {
-        let redacted_message = crate::backend_event::redact_error_message(&event.message);
-
-        let backend_event = match &event.level {
-            EventLevel::Fatal => crate::backend_event::BackendEvent::fatal(
-                convert_module(&event.module),
-                event.code,
-                &redacted_message,
-            ),
-            EventLevel::Error => crate::backend_event::BackendEvent::error(
-                convert_module(&event.module),
-                event.code,
-                &redacted_message,
-            ),
-            EventLevel::Warn => crate::backend_event::BackendEvent::warn(
-                convert_module(&event.module),
-                event.code,
-                &redacted_message,
-            ),
-            EventLevel::Info => crate::backend_event::BackendEvent::info(
-                convert_module(&event.module),
-                event.code,
-                &redacted_message,
-            ),
+        use crate::backend_event::{emit_backend_event, BackendEvent, BackendLevel};
+        let level = match event.level {
+            EventLevel::Fatal => BackendLevel::Fatal,
+            EventLevel::Error => BackendLevel::Error,
+            EventLevel::Warn => BackendLevel::Warn,
+            EventLevel::Info => BackendLevel::Info,
         };
-
-        crate::backend_event::emit_backend_event(&backend_event);
+        emit_backend_event(&BackendEvent::new(
+            level,
+            convert_module(&event.module),
+            event.code,
+        ));
     }
 }
 
