@@ -41,7 +41,7 @@ describe('saving the selection before a profile switch', () => {
         vi.useFakeTimers();
         appStore.set('uiGroupName', 'Main');
         appStore.set('knownSelections', []);
-        api.restartCore.mockResolvedValue({ secret: 's', port: 9090, active_config: 'b.yaml' });
+        api.restartCore.mockResolvedValue({ run: { session: 'current', instance: 2, apply: 1 }, active_config: 'b.yaml' });
         api.invoke.mockImplementation(async (cmd) => (cmd === 'get_settings' ? { last_config: 'a.yaml' } : null));
     });
     afterEach(() => {
@@ -110,7 +110,7 @@ describe('saving the selection before a profile switch', () => {
     it('a late save for another profile does not replace the running profile\'s choice', async () => {
         // b.yaml runs now; a node click on a.yaml saved after the switch lands late.
         api.invoke.mockImplementation(async (cmd) => (cmd === 'get_settings' ? { last_config: 'b.yaml' } : null));
-        api.restartCore.mockResolvedValue({ secret: 's', port: 9090, active_config: 'c.yaml' });
+        api.restartCore.mockResolvedValue({ run: { session: 'current', instance: 2, apply: 1 }, active_config: 'c.yaml' });
         noteKnownSelection('b.yaml', { group: 'Main', node: 'node-b.example.com' });
         noteKnownSelection('a.yaml', { group: 'Main', node: 'node-a.example.com' });
         await switchWhileCoreBusy('c.yaml');

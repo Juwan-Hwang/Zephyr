@@ -204,7 +204,6 @@ async function saveSelectionOnce() {
  * 切换到指定配置（订阅）
  * @param {string} configName - 目标配置文件名
  * @param {string[]} [customArgs=[]] - 自定义核心参数
- * @returns {Promise<{secret: string, port: number, active_config: string|null, fallbackOccurred: boolean, actualConfig: string|null}>} coreResult
  */
 export async function switchToConfig(configName, customArgs = []) {
   // 中止正在进行的延迟测试，让 mihomo 处于空闲状态以便更快 kill
@@ -221,7 +220,6 @@ export async function switchToConfig(configName, customArgs = []) {
 
   // 重启核心
   const coreResult = await restartCore(configName, customArgs);
-  if (!coreResult?.secret) throw new Error('Core start failed: no secret returned');
 
   // 检测是否发生回退：实际加载的配置与请求的不一致
   const actualConfig = coreResult.active_config;

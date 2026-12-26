@@ -28,7 +28,7 @@ const memory = await import('./proxy-memory.js');
 describe('switchToConfig', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        api.restartCore.mockResolvedValue({ secret: 's', port: 9090, active_config: 'b.yaml' });
+        api.restartCore.mockResolvedValue({ run: { session: 'current', instance: 2, apply: 1 }, active_config: 'b.yaml' });
     });
 
     it('treats a failed save of the active profile as a warning, not a failed switch', async () => {
@@ -54,14 +54,14 @@ describe('switchToConfig', () => {
         await switchToConfig('b.yaml');
         const { fetchProxyGroups } = await import('./proxy-groups.js');
         fetchProxyGroups.mockResolvedValueOnce({ current: 'HK', uiGroupName: 'Main' });
-        api.restartCore.mockResolvedValue({ secret: 's', port: 9090, active_config: 'c.yaml' });
+        api.restartCore.mockResolvedValue({ run: { session: 'current', instance: 2, apply: 1 }, active_config: 'c.yaml' });
         await switchToConfig('c.yaml');
         expect(memory.saveProxySelection).toHaveBeenCalledWith('b.yaml', { node: 'HK', group: 'Main' });
     });
 
     it('restores no saved selection onto the minimal config when the profile fails to load', async () => {
         api.invoke.mockResolvedValue(null);
-        api.restartCore.mockResolvedValue({ secret: 's', port: 9090, active_config: null });
+        api.restartCore.mockResolvedValue({ run: { session: 'current', instance: 2, apply: 1 }, active_config: null });
         const result = await switchToConfig('b.yaml');
         expect(result.fallbackOccurred).toBe(true);
         expect(memory.restoreProxySelectionResult).toHaveBeenCalledWith('');
