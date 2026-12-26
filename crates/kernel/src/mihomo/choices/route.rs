@@ -205,7 +205,7 @@ mod tests {
         });
         let read = |body: &Value, group: &str| {
             let config = format!(
-                "proxy-groups: [{{name: G, type: {group}}}, {{name: private, type: select}}]"
+                "proxy-groups: [{{name: G, type: {group}, include-all: true}}, {{name: private, type: select, include-all: true}}]"
             );
             let choices =
                 Choices::read(&config, body.to_string().as_bytes(), br#"{"providers":{}}"#)?;
