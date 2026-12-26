@@ -16,7 +16,7 @@ use crate::backend_event::{codes, lock_critical, redact_error_message, BackendMo
 #[allow(unused_imports)]
 use crate::{emit_error, emit_info, emit_warn};
 use zephyr_core::config::sanitizer::{sanitize_config_file_name, validate_path_within_dir};
-use zephyr_kernel::{ClashDialect, ClashRequest, Kernel, LaunchMode};
+use zephyr_kernel::{Kernel, LaunchMode};
 
 const DEFAULT_API_PORT: u16 = 9090;
 pub const DEFAULT_MIXED_PORT: u16 = 7890;
@@ -396,91 +396,6 @@ fn parse_version_output(stdout: &str) -> String {
 #[must_use]
 pub const fn core_binary_name() -> &'static str {
     zephyr_kernel::mihomo::DESCRIPTOR.primary_binary_name(zephyr_kernel::Platform::current())
-}
-
-/// Kill all mihomo processes (cleanup function)
-/// Drain existing mihomo connections via REST API before killing the process.
-/// This helps mihomo exit faster when it has many active connections.
-/// Failure is non-fatal — we fall back to force kill.
-async fn drain_connections_if_alive(port: u16, secret_val: &str) {
-    let api = crate::kernel::control::ClashApi::new(port, secret_val);
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
-        // Loopback drain request must never be routed through an ambient
-        // (environment) proxy.
-        .no_proxy()
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            emit_error!(
-                Core,
-                CORE_STOP_FAILED,
-                "Failed to build HTTP client for drain: {e}"
-            );
-            return;
-        }
-    };
-
-    // Close all connections via mihomo API
-    if let Err(e) = api
-        .request(&client, &ClashRequest::close_all_connections())
-        .send()
-        .await
-    {
-        emit_error!(Core, CORE_STOP_FAILED, "DELETE /connections failed: {e}");
-    }
-
-    // Wait for connections to drain (max 2s)
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        match api
-            .request(&client, &ClashRequest::connections())
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                match resp.json::<serde_json::Value>().await {
-                    Ok(body) => {
-                        if ClashDialect::Mihomo.connection_count(&body) == Some(0) {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        emit_error!(
-                            Core,
-                            CORE_STOP_FAILED,
-                            "Failed to parse drain response JSON: {e}"
-                        );
-                        return;
-                    }
-                }
-            }
-            Ok(resp) => {
-                emit_warn!(
-                    Core,
-                    CORE_STOP_FAILED,
-                    "GET /connections returned status: {}",
-                    resp.status()
-                );
-                return; // Core already unreachable
-            }
-            Err(e) => {
-                emit_error!(
-                    Core,
-                    CORE_STOP_FAILED,
-                    "GET /connections request error: {e}"
-                );
-                return; // Core already unreachable
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    emit_warn!(
-        Core,
-        CORE_STOP_FAILED,
-        "Timeout waiting for connections to drain"
-    );
 }
 
 /// How long Windows waits for ended cores to be gone.
@@ -2965,94 +2880,42 @@ async fn start_core_locked(
         }
     }
 
-    // Check if core is already running with the SAME config (under CORE_START_LOCK protection).
-    // If the requested config differs from the current one, we must restart to apply it.
-    // Also extract port/secret for drain before killing.
-    enum RunningCoreDecision {
-        Reuse {
-            active_config: Option<String>,
-            core_rev: u64,
-            reload_unconfirmed: bool,
-        },
-        Drain(Option<(u16, String)>),
-    }
-
-    let decision: RunningCoreDecision = {
-        let lock = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
-        if lock.extension_session().is_some() {
+    // A replacement must not close application flows over the controller.
+    // Retire the old child through its handle when the start reaches that step.
+    let reuse = {
+        let core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+        if core.extension_session().is_some() {
             return Err("Extension kernel requires a prepared handoff".to_owned());
         }
-        if lock.process().is_some() {
-            // Check if the process is actually still alive before deciding what to do.
-            // If mihomo crashed, the Child handle still exists but the process
-            // is dead — we must restart instead of returning stale info or draining.
-            let alive = lock
+        let reusable = !force.unwrap_or(false)
+            && core.last_port().is_some()
+            && runs_requested_config(core.last_config_path(), &requested_name, requested_missing)
+            && core
                 .process()
-                .is_some_and(|p| matches!(p.try_wait(), Ok(None)));
-
-            if !alive {
-                // Process is dead — skip drain (no point draining a dead port)
-                RunningCoreDecision::Drain(None)
-            } else {
-                let same_config = runs_requested_config(
-                    lock.last_config_path(),
-                    &requested_name,
-                    requested_missing,
-                );
-                if same_config && !force.unwrap_or(false) {
-                    if lock.last_port().is_some() {
-                        RunningCoreDecision::Reuse {
-                            active_config: lock
-                                .last_config_path()
-                                .map(std::borrow::ToOwned::to_owned),
-                            core_rev: lock.instance_revision(),
-                            reload_unconfirmed: lock.runtime_reload_unconfirmed(),
-                        }
-                    } else {
-                        RunningCoreDecision::Drain(None)
-                    }
-                } else {
-                    // Core is running with a different config (or force restart) — prepare drain info
-                    RunningCoreDecision::Drain(
-                        lock.last_port()
-                            .map(|port| (port, lock.last_secret().to_owned())),
-                    )
-                }
-            }
-        } else {
-            RunningCoreDecision::Drain(None)
-        }
-    };
-
-    let drain_info: Option<(u16, String)> = match decision {
-        RunningCoreDecision::Reuse {
-            active_config,
-            core_rev,
-            reload_unconfirmed,
-        } => {
-            let prism_already_applied = is_prism_confirmed_and_rule_files_unchanged(
-                &app,
-                core_rev,
-                active_config.as_deref(),
-                reload_unconfirmed,
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+        reusable.then(|| {
+            (
+                core.last_config_path().map(str::to_owned),
+                core.instance_revision(),
+                core.runtime_reload_unconfirmed(),
             )
-            .await;
-            return Ok(CoreStartResult {
-                already_running: true,
-                prism_already_applied,
-                ..CoreStartResult::published(&state)
-            });
-        }
-        RunningCoreDecision::Drain(info) => info,
+        })
     };
-
-    // Same-core reuse has already returned. Cancel diagnostics before draining
-    // their connections, while retaining the old route if authorization aborts.
-    let replacement_diagnostics = crate::speed_test::ReloadGuard::acquire();
-    // Drain existing connections before killing to help mihomo exit faster
-    if let Some((port, secret)) = drain_info {
-        drain_connections_if_alive(port, &secret).await;
+    if let Some((active_config, core_rev, reload_unconfirmed)) = reuse {
+        let prism_already_applied = is_prism_confirmed_and_rule_files_unchanged(
+            &app,
+            core_rev,
+            active_config.as_deref(),
+            reload_unconfirmed,
+        )
+        .await;
+        return Ok(CoreStartResult {
+            already_running: true,
+            prism_already_applied,
+            ..CoreStartResult::published(&state)
+        });
     }
+    let replacement_diagnostics = crate::speed_test::ReloadGuard::acquire();
 
     // In macOS TUN mode, the running mihomo is root-owned and cannot be killed by
     // ordinary child cleanup, and holds the port until restart_core_as_root runs.
