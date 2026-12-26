@@ -732,6 +732,61 @@ impl Supervisor {
         Ok(managed)
     }
 
+    /// Start a checked bundled mihomo through the Windows TUN service.
+    ///
+    /// The service never receives a caller path. The exact checked bytes are
+    /// atomically published under the app-owned host handoff name, then the
+    /// service copies and verifies them before admitting the process. A
+    /// timed-out pipe request intentionally leaves the handoff file in place:
+    /// the service may still be reading it, and the next generation replaces
+    /// it atomically after a fresh admission.
+    #[cfg(windows)]
+    pub(crate) fn spawn_service_managed(
+        checked: CheckedConfig,
+        instance: std::num::NonZeroU64,
+        app_data_dir: &Path,
+    ) -> std::io::Result<ManagedChild> {
+        use zephyr_service::client::Connection;
+        use zephyr_service::protocol::{Request, StartCore};
+
+        if checked.identity().kind != KernelKind::Mihomo {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the TUN service only accepts the bundled mihomo build",
+            ));
+        }
+        let bytes = std::fs::read(checked.path())?;
+        let text = String::from_utf8(bytes).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("checked mihomo config is not UTF-8: {error}"),
+            )
+        })?;
+        let document = app_data_dir
+            .join("kernels")
+            .join(KernelKind::Mihomo.id())
+            .join("host")
+            .join(instance.to_string());
+        if let Some(parent) = document.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        crate::core_manager::core::secure_io::write_file_secure_atomic(&document, &text)
+            .map_err(std::io::Error::other)?;
+
+        let mut connection =
+            Connection::open().map_err(|error| std::io::Error::other(error.to_string()))?;
+        let request = StartCore::managed(instance, checked.identity(), text.as_bytes())
+            .map_err(|error| std::io::Error::other(error.as_str()))?;
+        let response = connection
+            .request(&Request::StartCore(request))
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let child = ManagedChild::from_service(connection, instance, response);
+        if child.is_ok() {
+            let _ = std::fs::remove_file(document);
+        }
+        child
+    }
+
     pub(crate) fn installed() -> std::io::Result<&'static Self> {
         SUPERVISOR
             .get()
