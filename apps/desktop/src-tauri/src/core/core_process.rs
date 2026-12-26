@@ -2944,55 +2944,96 @@ async fn start_core_locked(
         Some(settings.to_global_prefs())
     };
 
-    let (profile, final_config, config_port, proxy_port) = select_runtime_config(
-        &paths,
-        &resolved_config_name,
-        &resolved_config_path,
-        &resolved_secret,
-        global_prefs.as_ref(),
-    )?;
-    let mut speed_test_listener = crate::speed_test::route_from_config(&final_config);
-    let active_config_name = profile.as_ref().map(|source| source.name.clone());
-    let (startup_config, startup_report) =
-        crate::kernel::preflight::Preflight::startup(&final_config)?;
-    let projected = matches!(startup_config, std::borrow::Cow::Owned(_));
-    let config_to_write = match startup_config {
-        std::borrow::Cow::Borrowed(_) => final_config,
-        std::borrow::Cow::Owned(derived) => derived,
-    };
-    // A failed or cancelled check must leave the running primary, its
-    // connections, log pointer and active file untouched. Pass ownership of
-    // the exact buffer through the blocking task to avoid a second render.
+    // The blocking worker owns the only delivery buffer. A cancelled caller
+    // drops its interest and the worker will reap its own check process.
+    let interest = std::sync::Arc::new(());
     let checked = tokio::task::spawn_blocking({
+        let caller = std::sync::Arc::downgrade(&interest);
         let exe = exe_path.clone();
-        let home = paths.core_dir.clone();
+        let paths = paths.clone();
         let custom = safe_custom_args.clone();
+        let resolved_config_path = resolved_config_path.clone();
+        let global_prefs = global_prefs.clone();
         move || {
+            let active = || {
+                caller.strong_count() != 0
+                    && basis.network == crate::kernel::supervisor::network::revision()
+                    && !user_stopped_since(startup_stop_epoch)
+            };
+            if !active() {
+                return Err(CORE_START_SUPERSEDED.to_owned());
+            }
+            let (profile, final_config, config_port, proxy_port) = select_runtime_config(
+                &paths,
+                &resolved_config_name,
+                &resolved_config_path,
+                &resolved_secret,
+                global_prefs.as_ref(),
+            )?;
+            let mut speed_test_listener = crate::speed_test::route_from_config(&final_config);
+
+            let (startup_config, startup_report) =
+                crate::kernel::preflight::Preflight::startup(&final_config)?;
+            let projected = matches!(startup_config, std::borrow::Cow::Owned(_));
+            let config_to_write = match startup_config {
+                std::borrow::Cow::Borrowed(_) => final_config,
+                std::borrow::Cow::Owned(derived) => derived,
+            };
+            speed_test_listener.report = startup_report;
+            #[cfg(target_os = "macos")]
+            let custom =
+                if zephyr_core::config::tun::extract_tun_enabled_from_yaml(&config_to_write) {
+                    Vec::new()
+                } else {
+                    custom
+                };
             crate::kernel::launch::check_candidate(
                 &exe,
-                &home,
+                &paths.core_dir,
                 &custom,
                 config_to_write.as_bytes(),
-                || !user_stopped_since(startup_stop_epoch),
-            )?;
-            Ok::<_, std::io::Error>(config_to_write)
+                active,
+            )
+            .map_err(|error| {
+                if !active() {
+                    return CORE_START_SUPERSEDED.to_owned();
+                }
+                let message = match error.kind() {
+                    std::io::ErrorKind::InvalidData => {
+                        "Kernel rejected the candidate configuration"
+                    }
+                    std::io::ErrorKind::TimedOut => "Kernel configuration check timed out",
+                    _ => "Kernel configuration could not be checked",
+                };
+                emit_error!(Config, CONFIG_PARSE_FAILED, "{message}");
+                message.to_owned()
+            })?;
+            Ok((
+                profile,
+                config_to_write,
+                config_port,
+                proxy_port,
+                speed_test_listener,
+                projected,
+                resolved_secret,
+            ))
         }
     })
     .await;
+    drop(interest);
     if user_stopped() || user_stopped_since(startup_stop_epoch) {
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
-    let config_to_write = checked
-        .map_err(|_join| "Kernel check task failed")?
-        .map_err(|error| {
-            let message = match error.kind() {
-                std::io::ErrorKind::InvalidData => "Kernel rejected the candidate configuration",
-                std::io::ErrorKind::TimedOut => "Kernel configuration check timed out",
-                _ => "Kernel configuration could not be checked",
-            };
-            emit_error!(Config, CONFIG_PARSE_FAILED, "{message}");
-            message.to_owned()
-        })?;
+    let (
+        profile,
+        config_to_write,
+        config_port,
+        proxy_port,
+        mut speed_test_listener,
+        projected,
+        resolved_secret,
+    ) = checked.map_err(|_join| "Kernel check task failed")??;
+    let active_config_name = profile.as_ref().map(|source| source.name.clone());
 
     admission.reacquire(&CORE_START_LOCK).await?;
     startup::require_ordinary(&app)?;
@@ -3233,7 +3274,6 @@ async fn start_core_locked(
     })
     .await
     .map_err(|e| format!("Run config write task failed: {e}"))??;
-    speed_test_listener.report = startup_report;
     speed_test_listener.set_projection(projection);
 
     // Preflight passed, so the replacement core is going ahead: the
@@ -4537,10 +4577,10 @@ mod tests {
     async fn preparation_releases_start_lock_and_cancellation_cannot_unlock_a_successor() {
         static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let mut slot = Some(LOCK.lock().await);
-        let mut first = StartAdmission::Ordinary(&mut slot);
-        first.release_for_check();
+        StartAdmission::Ordinary(&mut slot).release_for_check();
         let successor = LOCK.try_lock().unwrap();
-        let mut pending = Box::pin(first.reacquire(&LOCK));
+        let mut pending =
+            Box::pin(async { StartAdmission::Ordinary(&mut slot).reacquire(&LOCK).await });
         assert!(futures_util::poll!(&mut pending).is_pending());
         drop(pending);
         assert!(slot.is_none());
