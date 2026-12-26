@@ -30,18 +30,36 @@ pub(super) fn spec(
             args.push(file.into());
             None
         }
-        LaunchMode::Run | LaunchMode::Check | LaunchMode::Privileged => {
+        LaunchMode::Run
+        | LaunchMode::Check
+        | LaunchMode::CheckCandidate(_)
+        | LaunchMode::Privileged => {
             if paths.rendered != paths.home.join("run_config.yaml")
                 || paths.rendered != paths.canonical
             {
                 return Err(LaunchError::InvalidConfigPath);
             }
             args.extend([OsString::from("-d"), OsString::from(".")]);
-            if mode == LaunchMode::Check {
+            let file = if let LaunchMode::CheckCandidate(file) = mode {
+                let Some(id) = file
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(".zephyr-check-"))
+                    .and_then(|name| name.strip_suffix(".yaml"))
+                else {
+                    return Err(LaunchError::InvalidConfigPath);
+                };
+                if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(LaunchError::InvalidConfigPath);
+                }
+                file
+            } else {
+                Path::new("run_config.yaml")
+            };
+            if matches!(mode, LaunchMode::Check | LaunchMode::CheckCandidate(_)) {
                 args.push("-t".into());
             }
             args.push("-f".into());
-            args.push("run_config.yaml".into());
+            args.push(file.into());
             if mode != LaunchMode::Privileged {
                 args.extend(filtered.into_iter().map(OsString::from));
             }
@@ -68,6 +86,9 @@ mod tests {
         for mode in [
             LaunchMode::Run,
             LaunchMode::Check,
+            LaunchMode::CheckCandidate(Path::new(
+                ".zephyr-check-0123456789abcdef0123456789abcdef.yaml",
+            )),
             LaunchMode::Privileged,
             LaunchMode::ValidateFile(&paths.canonical),
         ] {
@@ -83,6 +104,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn staged_check_only_changes_the_config_operand() -> Result<(), LaunchError> {
+        let kernel = Kernel::default();
+        let paths = kernel.paths(Path::new("/core/zephyr-mihomo"), Path::new("/core"));
+        let file = ".zephyr-check-0123456789abcdef0123456789abcdef.yaml";
+        let custom = ["-m".to_owned()];
+        let staged = kernel.launch(&paths, LaunchMode::CheckCandidate(Path::new(file)), &custom)?;
+        assert_eq!(staged.args, ["-d", ".", "-t", "-f", file, "-m"]);
+        let mut standard = kernel.launch(&paths, LaunchMode::Check, &custom)?;
+        for arg in &mut standard.args {
+            if arg.as_os_str() == "run_config.yaml" {
+                *arg = file.into();
+            }
+        }
+        assert!(standard == staged);
+        for invalid in [
+            "../file",
+            "run_config.yaml",
+            ".zephyr-check-00.yaml",
+            ".zephyr-check-0123456789abcd/../23456789abcdef.yaml",
+        ] {
+            assert!(matches!(
+                kernel.launch(&paths, LaunchMode::CheckCandidate(Path::new(invalid)), &[]),
+                Err(LaunchError::InvalidConfigPath)
+            ));
+        }
+        Ok(())
     }
 
     #[test]

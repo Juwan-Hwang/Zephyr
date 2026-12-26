@@ -15,6 +15,8 @@ pub struct KernelPaths {
 pub enum LaunchMode<'a> {
     Run,
     Check,
+    /// Check a staged file in the original home with the actual launch flags.
+    CheckCandidate(&'a Path),
     /// Check a temporary config with the caller's working directory.
     ValidateFile(&'a Path),
     /// Fixed host-owned arguments only. No user flags cross this boundary.
