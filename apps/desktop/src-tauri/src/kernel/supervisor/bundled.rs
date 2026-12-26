@@ -9,6 +9,7 @@ use crate::{
     core_manager::CoreData,
     kernel::{
         control::ready,
+        providers::Speed,
         state::{AcceptedText, AppliedConfig, EffectiveDns, ProfileSource},
     },
 };
@@ -351,6 +352,7 @@ impl Observation {
             secret: saved.secret.clone(),
             proxy: saved.proxy,
             overlay: saved.overlay,
+            speed: saved.text.speed.as_deref().cloned(),
             topology: topology(&self.choices)?,
             selections: self.choices.selections(),
         };
@@ -363,7 +365,14 @@ impl Observation {
             effective: saved.text.effective(),
             delivered: saved.text.delivered().as_bytes(),
         };
-        let check = BundledCheck::prepare(root, Arc::clone(launch), &source, dependencies, active)?;
+        let check = BundledCheck::prepare(
+            root,
+            Arc::clone(launch),
+            &source,
+            dependencies,
+            binding.speed.as_ref().map(Speed::proof).as_ref(),
+            active,
+        )?;
         let sealed = check.seal(&source, key, id)?;
         if !active() || !saved.matches(launch) {
             return Err(stale());
@@ -398,6 +407,7 @@ pub struct Binding {
     proxy: ProxyEndpoint,
     pub(crate) mode: Mode,
     overlay: bool,
+    pub(crate) speed: Option<Speed>,
     topology: [u8; 32],
     selections: BTreeMap<String, String>,
 }
@@ -526,13 +536,25 @@ impl Access {
 type Sockets = std::collections::BTreeSet<(std::net::SocketAddr, zephyr_kernel::NativeTransport)>;
 
 fn listeners(text: &AcceptedText, binding: &Binding) -> io::Result<Sockets> {
-    zephyr_kernel::mihomo::rollback_listeners(
+    let mut sockets = zephyr_kernel::mihomo::rollback_listeners(
         text.delivered(),
         binding.port,
         &binding.secret,
         binding.proxy,
     )
-    .ok_or_else(stale)
+    .ok_or_else(stale)?;
+    // BundledCheck has verified the complete listener and its hidden group.
+    // This pinned build cannot restore that listener with a port PATCH.
+    if let Some(speed) = &binding.speed {
+        let diagnostic = (
+            std::net::SocketAddr::from(([127, 0, 0, 1], speed.port)),
+            zephyr_kernel::NativeTransport::Tcp,
+        );
+        if !sockets.remove(&diagnostic) {
+            return Err(stale());
+        }
+    }
+    Ok(sockets)
 }
 
 pub struct Standby {
@@ -588,10 +610,12 @@ impl RecoveryIntent<'_> {
             self.launch,
             &replay,
             &binding.dependencies,
+            binding.speed.as_ref().map(Speed::proof).as_ref(),
             active,
         )?;
         let source = replay.source();
         let mut text = AcceptedText::new(source.base);
+        text.speed = binding.speed.clone().map(Arc::new);
         text.profile = Some(self.profile);
         if binding.overlay || source.effective != source.base {
             text.dns_input = Some(source.effective.to_owned());

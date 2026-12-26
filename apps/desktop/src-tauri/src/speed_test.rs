@@ -774,11 +774,24 @@ pub(crate) fn route_with_base(yaml: &serde_yaml::Value, base: Option<&str>) -> D
 
 pub(crate) fn route_with_accepted(
     yaml: &serde_yaml::Value,
-    confirmed_config: Option<crate::kernel::state::AcceptedText>,
+    mut confirmed_config: Option<crate::kernel::state::AcceptedText>,
 ) -> DiagnosticRoute {
     let root = untagged_root(yaml);
+    let listener = injected_listener(root);
+    if let (Some(text), Some(route)) = (&mut confirmed_config, &listener) {
+        let (username, password) = listener_credentials();
+        text.speed = Some(std::sync::Arc::new(
+            zephyr_kernel::managed::SpeedTest {
+                owner: owner_token(),
+                username,
+                password,
+                port: route.port,
+            }
+            .into(),
+        ));
+    }
     DiagnosticRoute {
-        listener: injected_listener(root),
+        listener,
         group_owned: app_owned(root.get("proxy-groups"), SPEED_TEST_GROUP) == Some(true),
         confirmed_config,
         dns: crate::kernel::state::EffectiveDns::read(root, false),

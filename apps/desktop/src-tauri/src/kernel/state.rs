@@ -46,6 +46,9 @@ pub struct ProfileSource {
 #[derive(Clone)]
 pub struct AcceptedText {
     base: Arc<str>,
+    // Host injection authority follows the exact accepted projection. It
+    // does not imply the diagnostic socket is currently listening.
+    pub(crate) speed: Option<Arc<crate::kernel::providers::Speed>>,
     pub(crate) profile: Option<Arc<ProfileSource>>,
     pub(crate) dns_input: Option<String>,
     pub(crate) projection: Option<String>,
@@ -55,6 +58,7 @@ impl AcceptedText {
     pub(crate) fn new(base: impl Into<Arc<str>>) -> Self {
         Self {
             base: base.into(),
+            speed: None,
             profile: None,
             dns_input: None,
             projection: None,
@@ -66,6 +70,7 @@ impl AcceptedText {
     pub(crate) fn with_dns(&self, input: String, projection: Option<String>) -> Self {
         Self {
             base: Arc::clone(&self.base),
+            speed: self.speed.clone(),
             profile: self.profile.clone(),
             dns_input: Some(input),
             projection,

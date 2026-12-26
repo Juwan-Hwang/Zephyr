@@ -447,6 +447,7 @@ mod tests {
                     ..sample()
                 },
                 deps,
+                None,
                 &|| true,
             )
         };

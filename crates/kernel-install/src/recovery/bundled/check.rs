@@ -143,9 +143,10 @@ impl BundledCheck {
         launch: Arc<BundledLaunch>,
         source: &BundledSource<'_>,
         dependencies: &BTreeMap<String, [u8; 32]>,
+        speed: Option<&zephyr_kernel::mihomo::SpeedTest<'_>>,
         active: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
-        Self::check(root, launch, source, dependencies, None, active)
+        Self::check(root, launch, source, dependencies, speed, None, active)
     }
 
     /// Only the authenticated recovery path may supply absent local files.
@@ -156,6 +157,7 @@ impl BundledCheck {
         launch: Arc<BundledLaunch>,
         replay: &BundledReplay<'_>,
         dependencies: &BTreeMap<String, [u8; 32]>,
+        speed: Option<&zephyr_kernel::mihomo::SpeedTest<'_>>,
         active: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
         let checked = Self::check(
@@ -163,6 +165,7 @@ impl BundledCheck {
             launch,
             &replay.source,
             dependencies,
+            speed,
             Some(&replay.copies),
             active,
         )?;
@@ -175,6 +178,7 @@ impl BundledCheck {
         launch: Arc<BundledLaunch>,
         source: &BundledSource<'_>,
         dependencies: &BTreeMap<String, [u8; 32]>,
+        speed: Option<&zephyr_kernel::mihomo::SpeedTest<'_>>,
         archived: Option<&BTreeMap<String, &[u8]>>,
         active: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
@@ -192,7 +196,7 @@ impl BundledCheck {
             return Err(invalid());
         }
         let report = source.verify_projection()?;
-        let ports = RollbackPorts::prepare(source.delivered)
+        let ports = RollbackPorts::for_host(source.delivered, speed)
             .filter(|plan| plan.closed().len() <= DOCUMENT)
             .ok_or(io::ErrorKind::Unsupported)?;
         let required =

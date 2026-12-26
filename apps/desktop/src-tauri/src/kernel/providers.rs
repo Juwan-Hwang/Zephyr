@@ -323,6 +323,28 @@ pub struct Speed {
     pub port: u16,
 }
 
+impl Speed {
+    pub(crate) fn proof(&self) -> managed::SpeedTest<'_> {
+        managed::SpeedTest {
+            owner: &self.owner,
+            username: &self.username,
+            password: &self.password,
+            port: self.port,
+        }
+    }
+}
+
+impl From<managed::SpeedTest<'_>> for Speed {
+    fn from(proof: managed::SpeedTest<'_>) -> Self {
+        Self {
+            owner: proof.owner.to_owned(),
+            username: proof.username.to_owned(),
+            password: proof.password.to_owned(),
+            port: proof.port,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Issue {
     Fetch(Failure),

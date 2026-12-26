@@ -89,12 +89,7 @@ impl Render {
 
 impl KeyInputs {
     fn speed(&self) -> Option<managed::SpeedTest<'_>> {
-        self.input.speed.as_ref().map(|proof| managed::SpeedTest {
-            owner: &proof.owner,
-            username: &proof.username,
-            password: &proof.password,
-            port: proof.port,
-        })
+        self.input.speed.as_ref().map(super::Speed::proof)
     }
 
     pub(super) fn collect(&self) -> Result<ProviderPlan, Issue> {

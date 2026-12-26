@@ -214,12 +214,10 @@ impl Snapshot {
             zephyr_kernel::managed::BundledSelections::target_source,
         );
         let yaml = serde_yaml::from_str(&source).map_err(|_error| Issue::Read)?;
-        let speed = crate::speed_test::managed_speed_test(&yaml).map(|proof| providers::Speed {
-            owner: proof.owner.to_owned(),
-            username: proof.username.to_owned(),
-            password: proof.password.to_owned(),
-            port: proof.port,
-        });
+        let speed =
+            self.text.speed.as_deref().cloned().or_else(|| {
+                crate::speed_test::managed_speed_test(&yaml).map(providers::Speed::from)
+            });
         let (intent, selection_revision, source_revision, selections) = if let Some(choices) = live
         {
             let profile = self

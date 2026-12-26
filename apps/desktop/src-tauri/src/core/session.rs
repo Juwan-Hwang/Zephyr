@@ -235,6 +235,8 @@ impl ForegroundRun for crate::kernel::supervisor::bundled::Restored {
             started_at: Some(self.started_at),
             last_port: Some(self.binding.port),
             last_secret: self.binding.secret,
+            speed_test_group_owned: self.binding.speed.is_some().then_some(true),
+            speed_test_listener: None,
             last_custom_args: Some(Vec::new()),
             last_config_path: self.applied.text.profile.as_ref().map(|p| p.name.clone()),
             runtime_facts: self.facts,
