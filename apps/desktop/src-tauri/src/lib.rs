@@ -2814,7 +2814,10 @@ async fn switch_global_node(
         window,
         run,
         GLOBAL_SWITCH_UNCONFIRMED,
-        move |_app, controller| user_switch_global_node(controller, &name),
+        move |owner, controller| {
+            speed_test::check_user_selection(owner, "GLOBAL", &name)?;
+            user_switch_global_node(controller, &name)
+        },
     )
     .await
 }
@@ -2868,6 +2871,15 @@ async fn switch_mode(
                 ("direct", None, None) => None,
                 _ => return Err("Invalid selection for proxy mode".to_owned()),
             };
+            match selection {
+                Some(ModeRoute::Global(Some(node))) => {
+                    speed_test::check_user_selection(owner, "GLOBAL", node)?
+                }
+                Some(ModeRoute::Rule(carry)) => {
+                    speed_test::check_user_selection(owner, &carry.group, &carry.target)?
+                }
+                _ => {}
+            }
             user_switch_mode(owner, controller, &target, selection, clear)?;
             Ok(target)
         },

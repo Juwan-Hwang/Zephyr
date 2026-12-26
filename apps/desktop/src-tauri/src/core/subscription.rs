@@ -1,3 +1,4 @@
+mod private;
 use std::time::Duration;
 use tauri::{AppHandle, Manager as _, State};
 
@@ -64,6 +65,14 @@ fn build_http_client_with_proxy(
         client_builder = client_builder.resolve(host, *addr);
     }
 
+    client_builder = client_builder.default_headers(subscription_headers(user_agent)?);
+    client_builder.build().map_err(|e| e.to_string())
+}
+
+fn subscription_headers(user_agent: Option<&str>) -> Result<reqwest::header::HeaderMap, String> {
+    use reqwest::header::{
+        HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, USER_AGENT,
+    };
     // Determine User-Agent: use provided UA if valid, or default to Zephyr.
     // Trim and validate once: the guard used to call `trim()` three times
     // and hide the fallback condition.
@@ -90,33 +99,28 @@ fn build_http_client_with_proxy(
         }
     };
 
-    // Apply User-Agent and headers based on type
+    let mut headers = HeaderMap::new();
     if ua_to_use.contains("Shadowrocket") {
-        let full_ua = "Shadowrocket/3082 CFNetwork/3826.600.41 Darwin/24.6.0 iPhone11,6";
-        client_builder = client_builder.user_agent(full_ua).default_headers({
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert("Accept", reqwest::header::HeaderValue::from_static("*/*"));
-            headers.insert(
-                "Accept-Language",
-                reqwest::header::HeaderValue::from_static("zh-CN,zh-Hans;q=0.9"),
-            );
-            headers.insert(
-                "Cache-Control",
-                reqwest::header::HeaderValue::from_static("no-cache"),
-            );
-            headers
-        });
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static(
+                "Shadowrocket/3082 CFNetwork/3826.600.41 Darwin/24.6.0 iPhone11,6",
+            ),
+        );
+        headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
+        headers.insert(
+            ACCEPT_LANGUAGE,
+            HeaderValue::from_static("zh-CN,zh-Hans;q=0.9"),
+        );
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     } else {
-        client_builder = client_builder
-                .user_agent(&ua_to_use)
-                .default_headers({
-                    let mut headers = reqwest::header::HeaderMap::new();
-                    headers.insert("Accept", reqwest::header::HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"));
-                    headers
-                });
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_str(&ua_to_use).map_err(|_e| "Invalid user agent")?,
+        );
+        headers.insert(ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"));
     }
-
-    client_builder.build().map_err(|e| e.to_string())
+    Ok(headers)
 }
 
 async fn read_response_body(resp: reqwest::Response) -> Result<Vec<u8>, String> {
@@ -391,18 +395,6 @@ async fn set_mihomo_mode(controller: &CoreController, mode: &str) -> Option<()> 
         return None;
     }
     (mode_at(controller).await.as_deref() == Some(canonical)).then_some(())
-}
-
-/// 查询 mihomo /proxies，获取主策略组当前激活的代理节点名以及 GLOBAL 组当前的选中项。
-async fn get_mihomo_active_node_and_global_now(
-    controller: &CoreController,
-) -> Option<(String, Option<String>)> {
-    let (bytes, choices) = global_sample(controller).await?;
-    let body: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let proxies = body.get("proxies")?.as_object()?;
-    let (target, now) = select_global_candidate(proxies)?;
-    choices.selector_route("GLOBAL", Some(&target))?;
-    Some((target, now))
 }
 
 async fn global_sample(controller: &CoreController) -> Option<(Vec<u8>, Choices)> {
@@ -1605,41 +1597,6 @@ fn write_marker_locked(
     Ok(())
 }
 
-async fn write_global_mode_restore_marker_async(
-    app: AppHandle,
-    origin: RestoreOrigin,
-    orig_mode: Option<String>,
-    orig_global_now: Option<String>,
-    candidate_node: Option<String>,
-    node_switched: bool,
-) -> Result<(), String> {
-    let ticket = issue_marker_ticket();
-    tokio::task::spawn_blocking(move || {
-        let io = lock_marker_io();
-        // A marker operation issued after this one already ran (typically the
-        // restore of a fallback whose future was cancelled while this write was
-        // queued): it is newer, so this write must not overwrite it, and the
-        // caller must not treat the marker as saved.
-        let result = if MARKER_APPLIED.load(std::sync::atomic::Ordering::SeqCst) > ticket {
-            Err("Restore marker write superseded by a newer marker operation".to_owned())
-        } else {
-            MARKER_APPLIED.store(ticket, std::sync::atomic::Ordering::SeqCst);
-            write_marker_locked(
-                &app,
-                origin,
-                orig_mode.as_deref(),
-                orig_global_now.as_deref(),
-                candidate_node.as_deref(),
-                node_switched,
-            )
-        };
-        drop(io);
-        result
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 pub fn remove_global_mode_restore_marker(app: &AppHandle) -> Result<(), String> {
     let io = claim_marker_io();
     let result = remove_marker_locked(app);
@@ -2098,10 +2055,9 @@ pub async fn reconcile_global_mode_restore_with_deadline(
     }
 }
 
-/// Drop guard: 在发出 mode 切换前先行构造 guard。
-/// 即使后续的 `set_mihomo_mode`、`get_mihomo_active_node_and_global_now`、
-/// `set_mihomo_proxy_group_at`、sleep 或 download 任务被超时取消（Cancel），
-/// 也能在 drop 时恢复 core 的原模式和原节点选择，并在恢复执行期间持续持有互斥锁。
+// Only the interrupted legacy download fixture can create a temporary
+// GLOBAL selection. Production subscription transfers use a private route.
+#[cfg(all(test, target_os = "linux"))]
 struct ModeRestoreGuard {
     app: tauri::AppHandle,
     orig_mode: Option<String>,
@@ -2112,6 +2068,7 @@ struct ModeRestoreGuard {
     switch_dispatched: bool,
 }
 
+#[cfg(all(test, target_os = "linux"))]
 impl Drop for ModeRestoreGuard {
     fn drop(&mut self) {
         let app = self.app.clone();
@@ -2309,6 +2266,14 @@ async fn do_download_stream(
         ));
     }
 
+    finish_download(resp, url, tier_deadline).await
+}
+
+async fn finish_download(
+    resp: reqwest::Response,
+    url: &str,
+    tier_deadline: std::time::Instant,
+) -> Result<(Vec<u8>, String, String, Option<String>), DownloadStreamError> {
     if let Some(content_length) = resp.content_length() {
         if usize::try_from(content_length).unwrap_or(0) > MAX_RESPONSE_SIZE {
             return Err(DownloadStreamError::Transport(format!(
@@ -2350,6 +2315,7 @@ async fn do_download_stream(
     Ok((bytes, sub_info_header, requested_url, disp_filename))
 }
 
+#[cfg(test)]
 async fn admit_global_download(
     lock_wait: Duration,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>, DownloadStreamError> {
@@ -2368,322 +2334,6 @@ async fn admit_global_download(
     }
 
     Ok(lock_guard)
-}
-
-async fn try_global_mode_tier(
-    app: &AppHandle,
-    m_url: &str,
-    url: &str,
-    user_agent: Option<&str>,
-    total_deadline: std::time::Instant,
-    fake_ip_ranges: &zephyr_core::config::FakeIpRanges,
-) -> Result<(Vec<u8>, String, String, Option<String>), DownloadStreamError> {
-    let remaining = total_deadline.saturating_duration_since(std::time::Instant::now());
-    if remaining < Duration::from_millis(3000) {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Skipped due to deadline exhaustion".to_owned(),
-        ));
-    }
-
-    let lock_wait = remaining.min(Duration::from_millis(1500));
-    let lock_guard = admit_global_download(lock_wait).await?;
-
-    // The active fake-IP ranges come from the caller's single verified read of the
-    // running configuration. Re-reading here would silently fall back to the
-    // built-in defaults on failure, letting a redirect into a custom
-    // `dns.fake-ip-range` pass the synthetic-address checks below.
-
-    // Reject a concurrent fallback *before* interpreting any marker as crash
-    // recovery. The mode lock is released for the duration of the download, so
-    // this flag is the actual mutual exclusion — and a marker found at this
-    // point can belong to a fallback that is still running, not only to one that
-    // terminated. Reconciling a live download's marker restores the mode and
-    // node selection it saved before switching, undoing the global routing it is
-    // mid-stream and relying on.
-    //
-    // A genuinely terminated fallback leaves the flag false: it is in-memory
-    // only, so a process restart resets it while the marker survives on disk.
-    // Its marker is therefore still reconciled below.
-    //
-    // A check here is sufficient rather than just advisory: a fallback sets the
-    // flag and writes its marker while it still holds `GLOBAL_MODE_LOCK`, and
-    // only releases that lock to stream. So whoever holds the lock now either
-    // sees the flag set, or the writer had already terminated. The `swap` claim
-    // further down stays as the authoritative acquisition.
-    if GLOBAL_FALLBACK_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Another fallback is already in progress".to_owned(),
-        ));
-    }
-
-    // If an unrestored recovery marker exists from an earlier abnormal termination,
-    // reconcile it first under the held mutex before observing current state.
-    if read_global_mode_restore_marker(app).is_some() {
-        reconcile_global_mode_restore_inner(app, Some(total_deadline)).await;
-        if read_global_mode_restore_marker(app).is_some() {
-            return Err(DownloadStreamError::Transport(
-                "Global-mode: Pending recovery marker could not be reconciled".to_owned(),
-            ));
-        }
-    }
-
-    let controller = mihomo_base_api(app).ok_or_else(|| {
-        DownloadStreamError::Transport(
-            "Global-mode: Controller unavailable. Verify the running kernel and TUN, then retry"
-                .to_owned(),
-        )
-    })?;
-    let orig_mode = mode_at(&controller).await.ok_or_else(|| {
-        DownloadStreamError::Transport("Global-mode: Failed to get current Mihomo mode".to_owned())
-    })?;
-
-    let (active_node, global_now) = get_mihomo_active_node_and_global_now(&controller)
-        .await
-        .ok_or_else(|| {
-            DownloadStreamError::Transport(
-                "Global-mode: No eligible proxy node found in GLOBAL group".to_owned(),
-            )
-        })?;
-
-    let orig_global_now = global_now.ok_or_else(|| {
-        DownloadStreamError::Transport(
-            "Global-mode: Original GLOBAL proxy group selection is unknown".to_owned(),
-        )
-    })?;
-
-    let need_mode_switch = !orig_mode.eq_ignore_ascii_case("global");
-    let need_node_switch = orig_global_now != active_node;
-
-    if !need_mode_switch && !need_node_switch {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Already in global mode with active node selected".to_owned(),
-        ));
-    }
-
-    // Re-check cumulative deadline before mutating any core state.
-    // Require enough remaining time for mode/node switching, settle delay (150ms),
-    // minimum usable download window (800ms), and downstream restoration reserve (1500ms).
-    let rem_before_mutate = total_deadline.saturating_duration_since(std::time::Instant::now());
-    let switch_budget_ms =
-        (if need_mode_switch { 400 } else { 0 }) + (if need_node_switch { 400 } else { 0 });
-    let min_pre_mutate_budget = Duration::from_millis(1500 + 800 + 150 + switch_budget_ms);
-    if rem_before_mutate < min_pre_mutate_budget {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Skipped due to deadline exhaustion".to_owned(),
-        ));
-    }
-
-    let run = controller.run;
-    let check_core_current = || controller.current();
-    if !check_core_current() {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Controller changed".to_owned(),
-        ));
-    }
-
-    // Reject a concurrent fallback before touching any state: the mode lock is
-    // released during the download, so this flag provides the mutual exclusion.
-    if GLOBAL_FALLBACK_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Another fallback is already in progress".to_owned(),
-        ));
-    }
-
-    let mut restore_guard = ModeRestoreGuard {
-        app: app.clone(),
-        orig_mode: None,
-        orig_global_now: None,
-        candidate_node: need_node_switch.then(|| active_node.clone()),
-        lock_guard: Some(lock_guard),
-        origin: RestoreOrigin::capture(run),
-        switch_dispatched: false,
-    };
-
-    // 在修改 Mihomo 状态前，先持久化恢复标记至磁盘（记录初始未切换状态）。
-    // 这样即便进程遭遇 SIGKILL、崩溃中止或意外掉电，
-    // 也能保证磁盘具备写入权限并记录预切换上下文。
-    if let Err(e) = write_global_mode_restore_marker_async(
-        app.clone(),
-        restore_guard.origin,
-        need_mode_switch.then_some(orig_mode.clone()),
-        need_node_switch.then_some(orig_global_now.clone()),
-        need_node_switch.then_some(active_node.clone()),
-        false,
-    )
-    .await
-    {
-        crate::emit_warn!(
-            Core,
-            CORE_MODE_RESTORE_FAILED,
-            "Skipping global-mode fallback: failed to persist recovery marker: {e}"
-        );
-        return Err(DownloadStreamError::Transport(format!(
-            "Global-mode: Failed to persist recovery marker: {e}"
-        )));
-    }
-
-    // Arm only the step about to be sent. If cancelled after selecting,
-    // before activation, restore just the selector.
-    let interrupted = || {
-        DownloadStreamError::Transport(
-            "Global-mode: Could not confirm the requested proxy route".to_owned(),
-        )
-    };
-    if need_node_switch {
-        write_global_mode_restore_marker_async(
-            app.clone(),
-            restore_guard.origin,
-            None,
-            Some(orig_global_now.clone()),
-            Some(active_node.clone()),
-            true,
-        )
-        .await
-        .map_err(|_error| interrupted())?;
-        if !check_core_current()
-            || restore_guard.origin.node_generation.is_some_and(|g| {
-                USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g
-            })
-        {
-            return Err(interrupted());
-        }
-        restore_guard.orig_global_now = Some(orig_global_now.clone());
-        restore_guard.switch_dispatched = true;
-        set_mihomo_proxy_group_at(&controller, "GLOBAL", &active_node)
-            .await
-            .map_err(|_failure| interrupted())?;
-    }
-    if need_mode_switch {
-        write_global_mode_restore_marker_async(
-            app.clone(),
-            RestoreOrigin {
-                mode_switched: true,
-                ..restore_guard.origin
-            },
-            Some(orig_mode.clone()),
-            restore_guard.orig_global_now.clone(),
-            restore_guard.candidate_node.clone(),
-            need_node_switch,
-        )
-        .await
-        .map_err(|_error| interrupted())?;
-    }
-    if !check_core_current()
-        || global_sample(&controller)
-            .await
-            .and_then(|(_, choices)| choices.selector_route("GLOBAL", Some(&active_node)))
-            != Some(GlobalRoute::Confirmed)
-        || !check_core_current()
-        || restore_guard
-            .origin
-            .mode_generation
-            .is_some_and(|g| USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g)
-    {
-        return Err(interrupted());
-    }
-    if need_mode_switch {
-        restore_guard.origin.mode_switched = true;
-        restore_guard.orig_mode = Some(orig_mode);
-        restore_guard.switch_dispatched = true;
-        set_mihomo_mode(&controller, "global")
-            .await
-            .ok_or_else(interrupted)?;
-    }
-    if !check_core_current() {
-        return Err(interrupted());
-    }
-
-    let rem_dl = total_deadline.saturating_duration_since(std::time::Instant::now());
-    // Reserve at least 1500ms for state restoration
-    let downstream_reserve = Duration::from_millis(1500);
-    let usable_dl = rem_dl.saturating_sub(downstream_reserve);
-    let (conn_to, req_to) = if usable_dl < Duration::from_millis(800) {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Skipped due to deadline exhaustion".to_owned(),
-        ));
-    } else {
-        (
-            Duration::from_millis(1500).min(usable_dl),
-            Duration::from_millis(5000).min(usable_dl),
-        )
-    };
-
-    let client = build_http_client_with_proxy(
-        user_agent,
-        None,
-        Some(m_url.to_owned()),
-        None,
-        conn_to,
-        rem_dl,
-        fake_ip_ranges,
-    )
-    .map_err(|e| DownloadStreamError::Transport(format!("Global-mode client build: {e}")))?;
-
-    let download_deadline = total_deadline
-        .checked_sub(downstream_reserve)
-        .unwrap_or(total_deadline);
-    let header_deadline = (std::time::Instant::now() + req_to).min(download_deadline);
-    // Release the mode lock for the download: user mode/node switches must not
-    // block for the whole fallback window (they fail fast after 1.5s). The
-    // generation counters protect the restore decisions while the lock is
-    // released, and `GLOBAL_FALLBACK_ACTIVE` keeps fallbacks mutually exclusive.
-    drop(restore_guard.lock_guard.take());
-    let download_res = do_download_stream(
-        &client,
-        url,
-        header_deadline,
-        download_deadline,
-        true,
-        Some(app),
-        None,
-        fake_ip_ranges,
-    )
-    .await;
-
-    // Re-acquire the mode lock for the inline restore so the restore's
-    // generation check and its PUT stay serialized against concurrent user
-    // switches. If it cannot be acquired quickly, the restore is left to the
-    // `ModeRestoreGuard` Drop, which waits for the lock in a background task and
-    // holds the fallback flag until the restore finishes. Running the restore
-    // inline WITHOUT the lock would let a second fallback or a user switch
-    // interleave with its checks and updates.
-    restore_guard.lock_guard = tokio::time::timeout(
-        Duration::from_millis(1500),
-        GLOBAL_MODE_LOCK.clone().lock_owned(),
-    )
-    .await
-    .ok();
-    if restore_guard.lock_guard.is_some() {
-        // 正常流程：尝试恢复原模式和策略组选择。
-        // 传递 restore_guard 字段的可变引用，成功恢复的字段会被置为 None；
-        // 若在 inline 恢复执行期间任务被取消，guard 内部尚未恢复的字段完好无损，
-        // Drop 守卫将在后台继续接管恢复，并在恢复期间继续持有互斥锁。
-        restore_core_state(
-            app,
-            &mut restore_guard.orig_global_now,
-            &mut restore_guard.orig_mode,
-            restore_guard.candidate_node.as_deref(),
-            Some(total_deadline),
-            false,
-            restore_guard.origin,
-        )
-        .await;
-    }
-    drop(restore_guard);
-
-    match download_res {
-        Ok(data) => Ok(data),
-        Err(DownloadStreamError::Ssrf(e)) => Err(DownloadStreamError::Ssrf(format!(
-            "Global-mode SSRF blocked: {e}"
-        ))),
-        Err(DownloadStreamError::Http(status, e)) => Err(DownloadStreamError::Http(
-            status,
-            format!("Global-mode: {e}"),
-        )),
-        Err(DownloadStreamError::Transport(e)) => {
-            Err(DownloadStreamError::Transport(format!("Global-mode: {e}")))
-        }
-    }
 }
 
 pub(crate) async fn download_sub_inner(
@@ -3819,6 +3469,12 @@ async fn download_sub_inner_raw(
     // consume the tiers' budget. A failed read while the core runs fails
     // closed: a custom fake-IP range could not be recognised. With no core
     // running there is no fake-IP DNS and the built-in default ranges apply.
+    let source_run = app
+        .state::<CoreState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|core| core.run_ref());
     let runtime_cfg = super::fetch_util::read_active_runtime_config(
         Some(app),
         tokio::time::Instant::from_std(total_deadline),
@@ -4139,7 +3795,7 @@ async fn download_sub_inner_raw(
             if let Some(m_url) = &mihomo_proxy_url {
                 let remaining_tier2 =
                     total_deadline.saturating_duration_since(std::time::Instant::now());
-                // Reserve at least 3500ms for Tier 3 (global mode)
+                // Reserve at least 3500ms for Tier 3 (private listener)
                 let rem_tier2_ms = u64::try_from(remaining_tier2.as_millis()).unwrap_or(u64::MAX);
                 let usable_tier2_ms = rem_tier2_ms.saturating_sub(3500);
                 let mut tier2_http_error = false;
@@ -4236,18 +3892,12 @@ async fn download_sub_inner_raw(
                     );
                 }
 
-                // ── Tier 3: 临时切换 global 模式并选择可用节点重试 ──────────────────
-                // 直连和普通代理（规则分流）都失败后，若使用的是 Mihomo 内核代理，
-                // 尝试把 Mihomo 切到 global 模式并确保 GLOBAL 策略组选择当前活跃的代理节点，
-                // 让所有流量走代理节点（绕过分流规则可能导致的不可达），
-                // 下载完成后或任务中断时自动切回原模式和原策略组选择。
-                // 注意：如果代理已返回 4xx 客户端错误（如 400/401/404/405 等确定性错误，或非 rule 模式下的 403 错误），
-                // 说明网络已达且属于订阅本身错误，绝不应切换全局模式去打扰用户全局流量；
-                // 仅当为 rule 模式下的 403（可能因规则分流直连导致地区限制）或瞬态错误（408/429）时，才允许进入 Tier 3 全局模式重试。
+                // Only the subscription request may take the private route.
+                // No global mode change or persistent user selection write.
                 if result.is_none() && tier2_attempted && !tier2_http_error && !is_ssrf_error {
-                    match try_global_mode_tier(
+                    match private::download(
                         app,
-                        m_url,
+                        source_run,
                         &url,
                         user_agent.as_deref(),
                         total_deadline,
@@ -4282,7 +3932,7 @@ async fn download_sub_inner_raw(
     // Three-tier download strategy:
     // Tier 1: Direct connection with DNS pinning (SSRF protection).
     // Tier 2: Mihomo mixed-port proxy connection.
-    // Tier 3: Mihomo global mode with active proxy node selection and auto-restoration.
+    // Tier 3: authenticated private listener, pinned to a verified remote leaf.
     //
     // System proxy fallback is intentionally removed to reduce SSRF attack surface.
     // The Mihomo proxy path is trusted (user-configured), while system proxy

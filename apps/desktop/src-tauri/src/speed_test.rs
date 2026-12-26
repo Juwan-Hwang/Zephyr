@@ -1101,6 +1101,24 @@ pub fn speed_test_group_owned(app: tauri::AppHandle) -> Option<bool> {
     owned
 }
 
+/// Called inside the user's run-checked write. A user-defined namesake is
+/// independent. Never allow ordinary commands to repurpose our private group.
+pub(crate) fn check_user_selection(
+    app: &tauri::AppHandle,
+    group: &str,
+    target: &str,
+) -> Result<(), String> {
+    use tauri::Manager as _;
+    if group == SPEED_TEST_GROUP || target == SPEED_TEST_GROUP {
+        let state = app.state::<crate::core_manager::CoreState>();
+        let core = state.0.lock().map_err(|_lock| CORE_UNAVAILABLE)?;
+        if core.speed_test_group_owned() != Some(false) {
+            return Err("This selector is reserved for private requests".to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// Select only our confirmed diagnostic group, serialized with config reloads.
 #[tauri::command]
 pub async fn speed_test_select_node(
