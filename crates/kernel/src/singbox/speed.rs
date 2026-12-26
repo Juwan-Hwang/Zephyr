@@ -8,8 +8,7 @@ use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 use std::collections::BTreeMap;
 
-pub(super) const GROUP: &str = "ZEPHYR-SPEED-TEST";
-const LISTENER: &str = "zephyr-speed-test";
+pub(super) use crate::mihomo::speed::GROUP;
 const INVALID: HostIssue = HostIssue::Protection;
 
 // Capture only member losses and the empty-group approximation before
@@ -48,58 +47,10 @@ impl MemberWarnings {
     }
 }
 
-pub struct SpeedTest<'a> {
-    pub owner: &'a str,
-    pub username: &'a str,
-    pub password: &'a str,
-    pub port: u16,
-}
+pub use crate::mihomo::SpeedTest;
 
 pub(super) fn owned(source: &Yaml, proof: &SpeedTest<'_>) -> Result<usize, HostIssue> {
-    if proof.owner.is_empty()
-        || proof.username.is_empty()
-        || proof.password.is_empty()
-        || proof.port == 0
-    {
-        return Err(INVALID);
-    }
-    let mut index = None;
-    let mut listener = false;
-    for (key, name, expected) in [
-        (
-            "proxy-groups",
-            GROUP,
-            json!({"name":GROUP,"type":"select","hidden":true,"include-all":true,
-            "exclude-type":"Direct|Compatible|Pass","proxies":["REJECT"],"x-zephyr-owner":proof.owner}),
-        ),
-        (
-            "listeners",
-            LISTENER,
-            json!({"name":LISTENER,"type":"mixed","listen":"127.0.0.1","port":proof.port,
-            "proxy":GROUP,"udp":false,"users":[{"username":proof.username,"password":proof.password}]}),
-        ),
-    ] {
-        let items = source.get(key).and_then(Yaml::as_sequence).ok_or(INVALID)?;
-        for (i, item) in items.iter().enumerate() {
-            if item.get("name").and_then(Yaml::as_str) != Some(name) {
-                continue;
-            }
-            if serde_json::to_value(item).map_err(|_error| INVALID)? != expected {
-                return Err(INVALID);
-            }
-            if name == GROUP {
-                if index.replace(i).is_some() {
-                    return Err(INVALID);
-                }
-            } else if std::mem::replace(&mut listener, true) {
-                return Err(INVALID);
-            }
-        }
-    }
-    if !listener {
-        return Err(INVALID);
-    }
-    index.ok_or(INVALID)
+    crate::mihomo::speed::owned(source, proof).ok_or(INVALID)
 }
 
 // Recompute from the immutable profile and final target types on every

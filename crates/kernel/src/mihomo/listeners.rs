@@ -26,7 +26,27 @@ impl RollbackPorts {
 
     #[must_use]
     pub fn prepare(delivered: &[u8]) -> Option<Self> {
+        Self::for_host(delivered, None)
+    }
+
+    /// The pinned build cannot add a secondary listener with a port PATCH.
+    /// Only the app's authenticated diagnostic route may stay offline. Keep
+    /// the hidden group so verification still covers the entire topology.
+    #[must_use]
+    pub fn for_host(delivered: &[u8], speed: Option<&super::SpeedTest<'_>>) -> Option<Self> {
         let mut expected = super::rollback_document(delivered)?;
+        let mut document: Value = serde_yaml::from_slice(delivered).ok()?;
+        if let Some(proof) = speed {
+            super::speed::owned(&expected, proof)?;
+            super::speed::owned(&document, proof)?;
+            for tree in [&mut expected, &mut document] {
+                let list = tree.get_mut("listeners")?.as_sequence_mut()?;
+                if list.len() != 1 {
+                    return None;
+                }
+                list.clear();
+            }
+        }
         let root = expected.as_mapping_mut()?;
         let mode = super::configured_mode(root)?;
         if root
@@ -51,7 +71,6 @@ impl RollbackPorts {
         }
         // Preserve every merge source, including conflicting inherited
         // rules. Shadow inherited ports only at the document root.
-        let mut document: Value = serde_yaml::from_slice(delivered).ok()?;
         let output = document.as_mapping_mut()?;
         let mut ports = [0; 3];
         for (key, recorded) in Self::KEYS.into_iter().zip(&mut ports) {
@@ -217,6 +236,38 @@ fn secondary(root: &serde_yaml::Mapping, sockets: &mut Sockets) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_exact_host_diagnostic_listener_can_stay_offline() -> Result<(), &'static str> {
+        let proof = crate::mihomo::SpeedTest {
+            owner: "injected",
+            username: "host",
+            password: "private",
+            port: 11081,
+        };
+        let source = format!("{BASE}proxy-groups: [{{name: ZEPHYR-SPEED-TEST, type: select, include-all: true, exclude-type: 'Direct|Compatible|Pass', proxies: [REJECT], hidden: true, x-zephyr-owner: injected}}]\nlisteners: [{{name: zephyr-speed-test, type: mixed, listen: 127.0.0.1, port: 11081, proxy: ZEPHYR-SPEED-TEST, udp: false, users: [{{username: host, password: private}}]}}]\n");
+        assert!(RollbackPorts::prepare(source.as_bytes()).is_none());
+        let plan = RollbackPorts::for_host(source.as_bytes(), Some(&proof)).ok_or("plan")?;
+        let closed: Value = serde_yaml::from_slice(plan.closed()).map_err(|_yaml| "closed")?;
+        assert!(closed
+            .get("listeners")
+            .and_then(Value::as_sequence)
+            .is_some_and(Vec::is_empty));
+        assert!(closed.get("proxy-groups").is_some());
+        for (before, after) in [
+            ("private", "another"),
+            ("injected", "other"),
+            ("11081", "11082"),
+            ("udp: false", "udp: true"),
+            ("listeners: [", "listeners: [{type: http}, "),
+            ("[REJECT]", "[DIRECT]"),
+            ("username: host", "username: other"),
+        ] {
+            let edited = source.replace(before, after);
+            assert!(RollbackPorts::for_host(edited.as_bytes(), Some(&proof)).is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn nested_sources_retain_the_first_route_and_inherited_port() -> Result<(), &'static str> {

@@ -9,7 +9,9 @@ pub mod dist;
 mod launch;
 mod listeners;
 mod pool;
+pub(crate) mod speed;
 pub use pool::FakePool;
+pub use speed::SpeedTest;
 
 use crate::adapter::KernelAdapter;
 use crate::caps::{
