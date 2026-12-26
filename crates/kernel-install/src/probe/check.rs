@@ -400,14 +400,7 @@ impl CheckedConfig {
     /// Bind one primary process to the installation, across all versions.
     /// Helpers and probes must not occupy this slot.
     pub fn primary_command(&mut self) -> io::Result<(std::process::Command, RuntimeLease)> {
-        let home = self
-            .probed
-            .build
-            .dir
-            .ancestors()
-            .nth(3)
-            .ok_or_else(invalid)?;
-        let input = crate::recovery::primary_input(home)?;
+        let input = crate::recovery::primary_input(&self.probed.build.root)?;
         let (mut command, writer) = self.run_command()?;
         command.stdin(input);
         Ok((command, writer))
@@ -439,13 +432,7 @@ impl CheckedConfig {
             .stderr(Stdio::null());
         #[cfg(feature = "singbox")]
         let lease = if let Some(pool) = self.pool {
-            let root = self
-                .candidate
-                .directory
-                .outer
-                .path()
-                .parent()
-                .ok_or_else(invalid)?;
+            let root = &self.probed.build.root;
             if let Some(name) = self.database.as_deref() {
                 let (binding, lease) =
                     cache::Binding::attach(root, self.working_directory(), name)?;
@@ -471,13 +458,7 @@ impl CheckedConfig {
     ) -> io::Result<std::process::Child> {
         #[cfg(feature = "singbox")]
         if let Some(pool) = self.pool.filter(|_| self.database.is_none()) {
-            let root = self
-                .candidate
-                .directory
-                .outer
-                .path()
-                .parent()
-                .ok_or_else(invalid)?;
+            let root = &self.probed.build.root;
             return cache::start_transient(root, pool, || command.spawn());
         }
         command.spawn()
@@ -635,13 +616,7 @@ impl ProbedBuild {
         checked.pool = config.fake_ip_pool();
         checked.database = config.fake_ip_database().map(str::to_owned);
         if let Some(pool) = checked.pool {
-            let root = checked
-                .candidate
-                .directory
-                .outer
-                .path()
-                .parent()
-                .ok_or_else(invalid)?;
+            let root = &checked.probed.build.root;
             let guard = CacheGuard::capture(root, pool, checked.database.as_deref())
                 .map_err(|_error| io::Error::other(CacheUnavailable))?;
             checked.guard = Some(std::sync::Arc::new(guard));
@@ -666,14 +641,8 @@ impl ProbedBuild {
             .kind
             .extension_probe()
             .ok_or_else(invalid)?;
-        let root = self
-            .build
-            .dir
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(invalid)?;
         self.verify_check_build(policy)?;
-        let candidate = stage(root)?;
+        let candidate = stage(&self.build.root)?;
         check_active(active)?;
         self.verify_check_build(policy)?;
         candidate.verify()?;
@@ -875,6 +844,16 @@ mod tests {
         assert!(checked.run_command().is_err());
         drop(checked);
         assert!(!dependency.exists());
+        // Use the public installation path, including the real version
+        // slot. A bundled allocation must be visible when reopening the
+        // extension as well as on the initial install path.
+        crate::record_bundled_pool(home.path(), pool)?;
+        let reopened = crate::VerifiedBuild::open(home.path(), kind)?.probe()?;
+        let rejected = reopened
+            .check_managed(&config, &|| true)
+            .err()
+            .ok_or("pool reused")?;
+        assert!(CheckedConfig::cache_unavailable(&rejected));
         Ok(())
     }
 

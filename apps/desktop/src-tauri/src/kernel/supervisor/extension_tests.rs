@@ -366,7 +366,7 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     let checked = check(&first)?;
     let original = checked.path();
     let database = first.fake_ip_database().ok_or("missing database")?;
-    let home = root.path().join(kind.id()).join(".fake-ip");
+    let home = root.path().join(".fake-ip");
     assert!(!home.exists());
     let owner = ProcessOwner::primary(1);
     let child = supervisor.start_checked(checked, owner)?;
@@ -380,6 +380,8 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     assert_eq!(&a[..2], &[198, 18]);
     verify_old_address(mixed, &receiver, a, false).await?;
     verify_old_address(mixed, &receiver, b, true).await?;
+    assert!(zephyr_kernel_install::record_bundled_pool(root.path(), [198, 18, 0, 1, 16]).is_err());
+    verify_old_address(mixed, &receiver, a, false).await?;
     let other = make("other", true, 3)?;
     let transient = make("primary", false, 5)?;
     for overlap in [

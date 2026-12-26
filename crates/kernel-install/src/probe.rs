@@ -124,9 +124,11 @@ impl StagedBuild {
         let guard = crate::lease::acquire(&self.home, &self.plan)?;
         let plan = self.plan.clone();
         let identity = self.identity.clone();
+        let root = self.root.clone();
         let dir = self.publish()?;
         Ok(ProbedBuild {
             build: VerifiedBuild {
+                root,
                 _lease: guard,
                 dir,
                 plan,

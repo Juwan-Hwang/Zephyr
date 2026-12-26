@@ -65,6 +65,7 @@ pub fn download_workspace(root: &Path, kind: KernelKind) -> io::Result<TempDir> 
 
 /// Private candidate. Dropping it discards every file as a unit.
 pub struct StagedBuild {
+    root: PathBuf,
     dir: TempDir,
     home: PathBuf,
     plan: InstallPlan,
@@ -152,6 +153,7 @@ impl StagedBuild {
             )?;
         }
         let candidate = Self {
+            root: root.to_owned(),
             dir,
             home,
             plan,
@@ -276,6 +278,9 @@ impl BuildReceipt {
 /// A published extension matched against trusted file pins.
 /// No persisted local record or mtime can establish executable integrity.
 pub struct VerifiedBuild {
+    // Shared by every kernel. Never infer the installation root from the
+    // depth of a version slot or a disposable candidate directory.
+    root: PathBuf,
     _lease: lease::Lease,
     dir: PathBuf,
     plan: InstallPlan,
@@ -365,6 +370,7 @@ impl VerifiedBuild {
             }
         })?;
         Ok(Some(Self {
+            root: root.to_owned(),
             _lease: guard,
             dir,
             plan,

@@ -256,6 +256,25 @@ mod tests {
     }
 
     #[test]
+    fn earlier_per_kernel_ranges_block_both_installation_allocators() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let previous = root.path().join(zephyr_kernel::KernelKind::SingBox.id());
+        fs::create_dir(&previous)?;
+        let pool = [198, 18, 0, 1, 16];
+        transient(&previous, pool)?;
+        assert!(record_bundled_pool(root.path(), pool).is_err());
+        assert!(super::compatible(root.path(), pool, None).is_err());
+        let name = format!("fakeip-{}-c613000110.db", "b".repeat(64));
+        let work = tempfile::tempdir_in(&previous)?;
+        drop(Binding::attach(&previous, work.path(), &name)?);
+        fs::remove_dir_all(previous.join(".fake-ip"))?;
+        let persistent = [198, 19, 0, 1, 16];
+        assert!(record_bundled_pool(root.path(), persistent).is_err());
+        assert!(super::compatible(root.path(), persistent, Some(&name)).is_err());
+        super::compatible(root.path(), [198, 20, 0, 1, 16], None)
+    }
+
+    #[test]
     fn failed_spawn_releases_only_its_own_range() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let home = root.path();

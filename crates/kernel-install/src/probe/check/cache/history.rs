@@ -9,7 +9,26 @@ use std::{
 
 const HISTORY: &str = ".fake-ip-history";
 
+// Older builds allocated in the per-kernel directory. Reserve those ranges
+// even for the same profile. The new root cannot prove it would use the
+// same live database, and must never copy or recreate it.
+fn prior_layout(home: &Path, pool: Pool) -> io::Result<()> {
+    let previous = home.join(zephyr_kernel::KernelKind::SingBox.id());
+    match previous.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_dir() => {}
+        _ => return Err(invalid()),
+    }
+    for dir in [previous.join(HISTORY), previous.join(".fake-ip")] {
+        if guard::private_directory_exists(&dir)? {
+            pool.check(&dir, None)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn bundled(home: &Path, pool: Pool, bytes: [u8; 5]) -> io::Result<()> {
+    prior_layout(home, pool)?;
     #[cfg(unix)]
     let dir = &crate::private::private_directory(home, HISTORY)?;
     #[cfg(windows)]
@@ -56,6 +75,7 @@ pub(super) fn verify(home: &Path, name: &str) -> io::Result<()> {
 }
 
 pub(super) fn check(home: &Path, pool: Pool, reuse: Option<&str>) -> io::Result<()> {
+    prior_layout(home, pool)?;
     let history = home.join(HISTORY);
     if guard::private_directory_exists(&history)? {
         pool.check(&history, reuse)?;
