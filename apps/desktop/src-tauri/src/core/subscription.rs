@@ -1730,6 +1730,29 @@ fn marker_choice_is_stale(
     user_changed_node_since_start(current_generation)
 }
 
+// Old versions could persist a temporary GLOBAL selection in mihomo's
+// cache. A retired run cannot distinguish that from a later user choice.
+// Keep the evidence in the same private directory, outside the set of
+// executable markers. A replacement marker must never be moved by this pass.
+fn quarantine_selection(path: &std::path::Path, expected: &GlobalModeRestoreMarker) -> bool {
+    let _io = claim_marker_io();
+    if read_restore_marker_at(path).as_ref() != Some(expected) {
+        return false;
+    }
+    for source in [restore_marker_tmp_path(path), path.to_path_buf()] {
+        let target = path.with_file_name(format!(
+            "{GLOBAL_MODE_RESTORE_FILE}.pending-{}",
+            uuid::Uuid::new_v4()
+        ));
+        match std::fs::rename(source, target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 async fn reconcile_global_mode_restore_inner(
     app: &AppHandle,
     deadline: Option<std::time::Instant>,
@@ -1747,6 +1770,19 @@ async fn reconcile_global_mode_restore_inner(
         .ok()
         .and_then(|core| core.run_ref());
     if marker.obsolete(active) {
+        if marker.node_switched && marker.orig_global_now.is_some() {
+            if !global_mode_restore_path(app)
+                .is_some_and(|path| quarantine_selection(&path, &marker))
+            {
+                return InnerReconcileOutcome::TimedOut;
+            }
+            crate::emit_warn!(
+                Core,
+                CORE_GLOBAL_RESTORE_FAILED,
+                "Interrupted subscription update from an earlier session. Check the GLOBAL selection before using global mode."
+            );
+            return InnerReconcileOutcome::NeedsReview;
+        }
         let _ = remove_global_mode_restore_marker(app);
         return InnerReconcileOutcome::Completed;
     }
@@ -1942,6 +1978,8 @@ pub enum ReconcileResult {
     NotNeeded,
     /// Restore marker was successfully reconciled and cleared.
     Reconciled,
+    /// An earlier session may have persisted a temporary selection.
+    NeedsReview,
     /// Core is not running or API is unavailable; marker remains on disk for future reconciliation.
     CoreUnavailable,
     /// Timed out acquiring the lock or waiting for the deadline; marker remains
@@ -1976,6 +2014,7 @@ async fn query_before_deadline<T>(
 /// completion from a back-off (controller unavailable or deadline exhausted).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InnerReconcileOutcome {
+    NeedsReview,
     /// Reconciliation ran to completion (restore attempted or nothing left to do).
     Completed,
     /// Backed off because the controller/API was unavailable.
@@ -2043,6 +2082,7 @@ pub async fn reconcile_global_mode_restore_with_deadline(
 
     drop(lock_guard);
     match outcome {
+        InnerReconcileOutcome::NeedsReview => ReconcileResult::NeedsReview,
         InnerReconcileOutcome::CoreUnavailable => ReconcileResult::CoreUnavailable,
         InnerReconcileOutcome::TimedOut => ReconcileResult::TimedOut,
         InnerReconcileOutcome::Completed => {
@@ -6557,6 +6597,32 @@ proxies:
         // still selected and the original node must be restored.
         assert!(!marker_choice_is_stale(Some(other_process), Some(7), 0));
         assert!(!marker_choice_is_stale(None, None, 0));
+    }
+
+    #[test]
+    fn retired_subscription_cannot_change_a_new_profile_or_a_newer_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::GLOBAL_MODE_RESTORE_FILE);
+        let prior = r#"{"active_config":"A","orig_global_now":"DIRECT","candidate_node":"Other","node_switched":true}"#;
+        let marker: super::GlobalModeRestoreMarker = serde_json::from_str(prior).unwrap();
+        assert!(marker.obsolete(Some(super::RunRef::new(3, 4))));
+        for newer in [
+            prior.replace("\"A\"", "\"B\""),
+            prior.replace("DIRECT", "Other"),
+        ] {
+            std::fs::write(&path, &newer).unwrap();
+            assert!(!super::quarantine_selection(&path, &marker));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        }
+        std::fs::write(super::restore_marker_tmp_path(&path), prior).unwrap();
+        std::fs::write(&path, prior).unwrap();
+        assert!(super::quarantine_selection(&path, &marker));
+        assert!(super::require_absent_restore_markers(&path).is_ok());
+        let saved = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|item| std::fs::read_to_string(item.unwrap().path()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(saved, [prior, prior]);
     }
 
     #[test]
