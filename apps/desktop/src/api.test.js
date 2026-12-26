@@ -775,6 +775,51 @@ describe('switchProxy', () => {
         expect(invoke).not.toHaveBeenCalled();
     });
 
+    it.each([true, false])('rechecks a failed start before releasing writes (survived=%s)', async (survived) => {
+        const invoke = vi.fn();
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const api = await import('./api.js');
+        await attachForSelection(api);
+        const stopped = {
+            info: { ...session.info, run: null, evidence: { level: 'stopped' } },
+            facts: {}, controller: null,
+        };
+        let reply;
+        invoke.mockRejectedValueOnce(new Error('start failed'))
+            .mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+        const pending = api.restartCore('c.yaml');
+        await vi.waitFor(() => expect(reply).toBeTypeOf('function'));
+        expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(['start_core', 'get_kernel_session']);
+        expect(api.bundledWriteRun()).toBeNull();
+        reply(survived ? session : stopped);
+        await expect(pending).rejects.toThrow('start failed');
+        expect(api.bundledWriteRun()).toEqual(survived ? run : null);
+        expect(api.currentKernelSession()?.activeConfig).toBe(survived ? 'b.yaml' : null);
+    });
+
+    it('leaves a newer receipt read in charge when an older start fails late', async () => {
+        const invoke = vi.fn();
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const api = await import('./api.js');
+        await attachForSelection(api);
+        let rejectOld, finish;
+        const next = { ...run, instance: 3 };
+        invoke.mockImplementationOnce(() => new Promise((_, reject) => { rejectOld = reject; }))
+            .mockResolvedValueOnce({ run: next })
+            .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+        const old = api.restartCore('a.yaml');
+        const recent = api.restartCore('c.yaml');
+        await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+        rejectOld(new Error('superseded'));
+        await expect(old).rejects.toThrow('superseded');
+        finish({ ...session, activeConfig: 'c.yaml', info: { ...session.info, run: next } });
+        await expect(recent).resolves.toMatchObject({ active_config: 'c.yaml' });
+        expect(api.bundledWriteRun()).toEqual(next);
+        expect(invoke).toHaveBeenCalledTimes(3);
+    });
+
     it('drops a switch still waiting when the core restarts', async () => {
         let finishSwitch = () => {};
         vi.stubGlobal('__TAURI_INTERNALS__', {

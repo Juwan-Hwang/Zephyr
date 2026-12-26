@@ -31,6 +31,16 @@ describe('switchToConfig', () => {
         api.restartCore.mockResolvedValue({ run: { session: 'current', instance: 2, apply: 1 }, active_config: 'b.yaml' });
     });
 
+    it('keeps traffic and profile ownership intact when preflight refuses the switch', async () => {
+        api.restartCore.mockRejectedValueOnce(new Error('candidate rejected'));
+        await expect(switchToConfig('b.yaml')).rejects.toThrow('candidate rejected');
+        expect(api.abortLatencyTests).toHaveBeenCalledOnce();
+        expect(api.closeAllConnections).not.toHaveBeenCalled();
+        expect(api.invoke).not.toHaveBeenCalledWith('update_last_config', expect.anything());
+        expect(prism.rebuild).not.toHaveBeenCalled();
+        expect(memory.restoreProxySelectionResult).not.toHaveBeenCalled();
+    });
+
     it('treats a failed save of the active profile as a warning, not a failed switch', async () => {
         api.invoke.mockImplementation(async (cmd) => {
             if (cmd === 'update_last_config') throw new Error('disk full');
@@ -81,5 +91,6 @@ describe('switchToConfig', () => {
         api.invoke.mockResolvedValue(null);
         await switchToConfig('b.yaml');
         expect(notify).not.toHaveBeenCalled();
+        expect(api.closeAllConnections).not.toHaveBeenCalled();
     });
 });

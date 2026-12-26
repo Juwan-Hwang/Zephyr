@@ -1846,13 +1846,21 @@ export async function restartCore(configPath, customArgs = []) {
   // had), and one made while it runs was made for that core.
   coreGeneration += 1;
   restartsRunning += 1;
+  const previous = published;
   let coreResult;
   try {
-    const receipt = await invoke(COMMANDS.START_CORE, {
-      configPath,
-      customArgs,
-      force: true,
-    });
+    let receipt;
+    try {
+      receipt = await invoke(COMMANDS.START_CORE, { configPath, customArgs, force: true });
+    } catch (error) {
+      // A refusal can leave the previous process untouched. A later failure
+      // can leave it stopped even when the exit notification was lost. Read
+      // back before unblocking writes, preserving streams on the same run.
+      if (restartsRunning === 1 && !readingKernelSession() && (!published || published === previous)) {
+        await refreshKernelSession({ notify: true });
+      }
+      throw error;
+    }
     coreResult = await attachStartedCore(receipt);
   } finally {
     restartsRunning -= 1;
@@ -1861,23 +1869,6 @@ export async function restartCore(configPath, customArgs = []) {
   Bus.emit(Events.CORE_RESTARTED, { activeConfig: coreResult.active_config, trafficUpdated: true });
   return coreResult;
 }
-
-/**
- * Switch to a different subscription config with full lifecycle management.
- * Shared by UI subscription switch and tray subscription switch.
- *
- * Steps:
- *   1. Abort any ongoing latency tests (user-invisible)
- *   2. Save current proxy selection
- *   3. Restart core with new config
- *   4. Update settings, close connections, rebuild prism, restore proxy selection
- *
- * @param {string} configName - Target config file name
- * @param {string[]} [customArgs=[]] - Custom core arguments
- * @returns {Promise<Object>} coreResult from restartCore
- */
-// Note: switchToConfig has been moved to ui/lifecycle.js to avoid layering violations.
-// Import it from there instead of from api.js.
 
 /**
  * Read mihomo core log (incremental)

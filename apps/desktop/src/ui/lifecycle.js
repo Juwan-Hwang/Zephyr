@@ -7,7 +7,7 @@
  */
 
 import { abortLatencyTests, invoke, proxySwitchMark, proxySwitchedSince, coreReplacements, settleProxySwitches } from '../api.js';
-import { closeAllConnections, restartCore } from '../kernel-client.js';
+import { restartCore } from '../kernel-client.js';
 import { COMMANDS } from '@zephyr/shared';
 import { appStore } from './state.js';
 import { invalidateSettingsCache, invalidateProxiesCache, invalidateConfigCache } from './cache.js';
@@ -206,14 +206,9 @@ async function saveSelectionOnce() {
  * @param {string[]} [customArgs=[]] - 自定义核心参数
  */
 export async function switchToConfig(configName, customArgs = []) {
-  // 中止正在进行的延迟测试，让 mihomo 处于空闲状态以便更快 kill
+  // Only cancel our own probes. Selection reads have a timeout and the
+  // current profile must keep serving traffic until native admission.
   abortLatencyTests();
-  // 关闭所有连接以解除 mihomo 的请求队列阻塞（给后续 fetchProxyGroups 解堵）
-  try {
-    await closeAllConnections();
-  } catch (e) {
-    apiLogger.warn('[switchToConfig] closeAllConnections failed:', e);
-  }
 
   // 切换前保存当前代理选择
   await saveCurrentSelection();
