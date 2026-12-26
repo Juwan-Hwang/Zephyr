@@ -158,7 +158,7 @@ mod tests {
         capture()?.confirm()?;
         let (running, writer) = attach(work.path())?;
         running.spawn(|| fs::write(&running.link, b"assigned"))?;
-        running.finish()?;
+        running.finish(&writer)?;
         let db = home.join(".fake-ip").join(&name);
         let saved = home.join("original");
         fs::rename(&db, &saved)?;

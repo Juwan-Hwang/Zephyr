@@ -423,6 +423,7 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     assert!(exits.try_recv()?.report.requested);
     assert!(!original.exists());
     assert!(home.join(database).metadata()?.len() > 0);
+    let previous_contents = fs::read(home.join(database))?;
     for overlap in [other, transient] {
         let blocked = check(&overlap).err().ok_or("stale client address reused")?;
         assert!(zephyr_kernel_install::CheckedConfig::cache_unavailable(
@@ -465,9 +466,29 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
             verify_old_address(mixed, &receiver, a, false).await?;
             verify_old_address(mixed, &receiver, b, true).await?;
         }
+        if id == 7 {
+            let third = fake_address(listen, b'c').await?;
+            assert!(third != a && third != b);
+        }
         child.terminate()?;
         assert_eq!(exits.try_recv()?.report.owner, owner);
     }
+    let path = home.join(database);
+    let latest = fs::read(&path)?;
+    assert!(latest != previous_contents);
+    for stale in [b"".as_slice(), previous_contents.as_slice()] {
+        let mut pending = check(&first)?;
+        let files = pending.verify_for_admission()?;
+        fs::write(&path, stale)?;
+        assert!(files.confirm().is_err());
+        assert!(pending.primary_command().is_err());
+        let denied = check(&first).err().ok_or("stale assignments admitted")?;
+        assert!(zephyr_kernel_install::CheckedConfig::cache_unavailable(
+            &denied
+        ));
+        fs::write(&path, &latest)?;
+    }
+    drop(check(&first)?);
     assert!(exits.try_recv().is_err());
     for server in [upstream, replacement] {
         assert_eq!(

@@ -14,6 +14,7 @@ use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
 };
 
 use crate::private::create_or_open;
@@ -110,7 +111,7 @@ pub(super) fn compatible(home: &Path, bytes: [u8; 5], name: Option<&str>) -> io:
 fn allocating(dir: &Path) -> io::Result<RuntimeLease> {
     let file = create_or_open(&dir.join("allocation.lock"))?;
     file.try_lock()?;
-    Ok(RuntimeLease(Some(file)))
+    Ok(RuntimeLease(Some(Arc::new(file))))
 }
 
 /// The ordinary core owns a separate allocator. Even identical profile
@@ -178,6 +179,7 @@ pub(super) struct Binding {
     #[cfg(windows)]
     _directory: crate::windows::PrivateDirectory,
     database: File,
+    writer: Weak<File>,
     path: PathBuf,
     link: PathBuf,
 }
@@ -195,7 +197,9 @@ impl Binding {
         lock.try_lock()?;
         // A concurrent fork can retain a copy of this file description
         // until exec. Unlock explicitly even on a rejected pool or mount.
-        let lease = RuntimeLease(Some(lock));
+        let handle = Arc::new(lock);
+        let writer = Arc::downgrade(&handle);
+        let lease = RuntimeLease(Some(handle));
         let _guard = allocating(dir)?;
         history::check(home, range, Some(name))?;
         range.check(dir, Some(name))?;
@@ -215,6 +219,7 @@ impl Binding {
             #[cfg(windows)]
             _directory: protected,
             database,
+            writer,
             path,
             link,
         };
@@ -224,11 +229,20 @@ impl Binding {
     }
 
     pub(super) fn spawn<T>(&self, create: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let handle = self.writer.upgrade().ok_or_else(invalid)?;
         let (home, name) = self.location()?;
-        history::spawn(home, name, create)
+        let child = history::spawn(home, name, create);
+        drop(handle);
+        child
     }
 
-    pub(super) fn finish(&self) -> io::Result<()> {
+    pub(super) fn finish(&self, lease: &RuntimeLease) -> io::Result<()> {
+        // A delayed exit may still retain the database and the candidate.
+        // Only this binding's original lease can close its active record.
+        let owner = lease.0.as_ref().ok_or_else(invalid)?;
+        if !self.writer.ptr_eq(&Arc::downgrade(owner)) {
+            return Err(invalid());
+        }
         let (home, name) = self.location()?;
         history::finish(home, name)
     }
@@ -399,7 +413,7 @@ mod tests {
         // Model a concurrent fork retaining this descriptor through the
         // next admission, without introducing a timing-dependent subprocess.
         let inherited = lease.0.as_ref().ok_or_else(invalid)?.try_clone()?;
-        binding.finish()?;
+        binding.finish(&lease)?;
         drop(lease);
         for pool in blocked {
             assert_eq!(
@@ -426,13 +440,15 @@ mod tests {
         let (binding, lease) = Binding::attach(home, first.path(), &name)?;
         assert!(binding.spawn(|| Err::<(), _>(invalid())).is_err());
         binding.spawn(|| fs::write(&binding.link, b"old"))?;
-        binding.finish()?;
+        binding.finish(&lease)?;
         drop(lease);
         let second = tempfile::tempdir_in(home)?;
         let (next, writer) = Binding::attach(home, second.path(), &name)?;
         next.spawn(|| fs::write(&next.link, b"new"))?;
         compatible(home, &name)?;
-        next.finish()?;
+        assert!(binding.finish(&writer).is_err());
+        assert!(binding.spawn(|| Ok(())).is_err());
+        next.finish(&writer)?;
         drop(writer);
         for bytes in [b"".as_slice(), b"old", b"bad"] {
             fs::write(&next.path, bytes)?;
@@ -482,7 +498,7 @@ mod tests {
         let disjoint = other.replace("c612", "c613");
         let (unrelated, _lock) = Binding::attach(home, next.path(), &disjoint)?;
         assert_eq!(unrelated.database.metadata()?.len(), 0);
-        binding.finish()?;
+        binding.finish(&lease)?;
         drop(lease);
         let (reopened, _lease) = attach(next.path())?;
         assert_eq!(fs::read(&reopened.link)?, b"first");

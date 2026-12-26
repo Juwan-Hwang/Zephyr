@@ -242,7 +242,7 @@ impl LaunchCheck {
 /// Keep exclusive write authority with the supervised process. A pending
 /// signal may pin a receipt beyond process exit, never the writer lock.
 #[must_use]
-pub struct RuntimeLease(Option<File>);
+pub struct RuntimeLease(Option<Arc<File>>);
 
 impl Drop for RuntimeLease {
     fn drop(&mut self) {
@@ -473,10 +473,7 @@ impl CheckedConfig {
     #[cfg(feature = "singbox")]
     pub fn finish_runtime_cache(&self, lease: &RuntimeLease) -> io::Result<()> {
         if let Some(binding) = &self.binding {
-            if lease.0.is_none() {
-                return Err(invalid());
-            }
-            binding.finish()?;
+            binding.finish(lease)?;
         }
         Ok(())
     }
