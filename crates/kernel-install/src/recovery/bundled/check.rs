@@ -14,12 +14,13 @@ use std::{
     collections::BTreeMap, fs, io, os::unix::fs::MetadataExt as _, path::Path, process::Command,
     sync::Arc,
 };
-use zephyr_kernel::{Kernel, LaunchMode};
+use zephyr_kernel::{mihomo::RollbackPorts, Kernel, LaunchMode};
 
 /// Non-serializable. Only this delivery and the files checked with it may
 /// take part in the handoff. Staging disappears before returning the receipt.
 pub struct BundledCheck {
     launch: Arc<BundledLaunch>,
+    ports: RollbackPorts,
     delivered: Box<[u8]>,
     report: zephyr_kernel::RenderReport,
     files: Vec<ProviderFile>,
@@ -195,9 +196,14 @@ impl BundledCheck {
             return Err(invalid());
         }
         let report = source.verify_projection()?;
+        let ports = RollbackPorts::prepare(source.delivered)
+            .filter(|plan| plan.closed().len() <= DOCUMENT)
+            .ok_or(io::ErrorKind::Unsupported)?;
         let required =
             zephyr_kernel::mihomo::rollback_files(source.delivered).ok_or_else(invalid)?;
-        if !required.iter().eq(dependencies.keys()) {
+        if !required.iter().eq(dependencies.keys())
+            || zephyr_kernel::mihomo::rollback_files(ports.closed()).as_ref() != Some(&required)
+        {
             return Err(invalid());
         }
         launch.confirm()?;
@@ -214,18 +220,28 @@ impl BundledCheck {
         if !zephyr_kernel::mihomo::rollback_rule_files_valid(source.delivered, &copies) {
             return Err(invalid());
         }
-        staged.push(ProviderFile::verify(
-            work,
-            filename,
-            sha2::Sha256::digest(source.delivered).into(),
-            active,
-        )?);
-        isolated(&launch, work, active)?;
-        ProviderFile::confirm_batch(&staged, work)?;
+        // Check both the preserved delivery and the controller-only startup
+        // against the same immutable attachments before retiring any child.
+        for (index, bytes) in [source.delivered, ports.closed()].into_iter().enumerate() {
+            if index != 0 {
+                fs::remove_file(work.join(filename))?;
+                write_new_private_file(&work.join(filename), bytes)?;
+            }
+            staged.push(ProviderFile::verify(
+                work,
+                filename,
+                sha2::Sha256::digest(bytes).into(),
+                active,
+            )?);
+            isolated(&launch, work, active)?;
+            ProviderFile::confirm_batch(&staged, work)?;
+            drop(staged.pop());
+        }
         drop(staged);
         directory.close()?;
         let receipt = Self {
             launch,
+            ports,
             files,
             copies,
             missing,
@@ -321,6 +337,38 @@ impl BundledCheck {
 }
 
 impl BundledDelivery {
+    /// The caller keeps the private startup file alive through the first
+    /// authenticated readback. The accepted run file remains unchanged.
+    pub fn controller_only(&self, active: &dyn Fn() -> bool) -> io::Result<ControllerOnly> {
+        use std::io::Write as _;
+        let launch = self.installed()?;
+        let home = &launch.paths().home;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".restore-")
+            .suffix(".yaml")
+            .tempfile_in(home)?;
+        let bytes = self.check.ports.closed();
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        let name = super::name(temp.path())?;
+        let pin = ProviderFile::verify(home, name, sha2::Sha256::digest(bytes).into(), active)?;
+        let mut command = launch.run().clone();
+        let last = command.args.last_mut().ok_or_else(invalid)?;
+        if *last != super::name(&launch.paths().rendered)? {
+            return Err(invalid());
+        }
+        *last = name.into();
+        let plan = ControllerOnly { temp, pin, command };
+        plan.confirm()?;
+        self.confirm()?;
+        Ok(plan)
+    }
+
+    #[must_use]
+    pub fn open_ports(&self) -> zephyr_kernel::ClashRequest {
+        self.check.ports.open()
+    }
+
     #[must_use]
     pub const fn report(&self) -> &zephyr_kernel::RenderReport {
         &self.check.report
@@ -393,5 +441,29 @@ impl BundledDelivery {
         self.file.as_ref().ok_or_else(invalid)?;
         self.confirm()?;
         Ok(&self.check.launch)
+    }
+}
+
+pub struct ControllerOnly {
+    temp: tempfile::NamedTempFile,
+    pin: ProviderFile,
+    command: zephyr_kernel::LaunchSpec,
+}
+
+impl ControllerOnly {
+    pub fn confirm(&self) -> io::Result<()> {
+        self.pin.require_private()?;
+        if !self.pin.same_file(self.temp.as_file())? {
+            return Err(invalid());
+        }
+        ProviderFile::confirm_batch(
+            std::slice::from_ref(&self.pin),
+            self.temp.path().parent().ok_or_else(invalid)?,
+        )
+    }
+
+    #[must_use]
+    pub const fn command(&self) -> &zephyr_kernel::LaunchSpec {
+        &self.command
     }
 }
