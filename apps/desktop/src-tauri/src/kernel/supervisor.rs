@@ -2,7 +2,7 @@
 //! or path never gain the right to signal another process.
 use super::state::RunRef;
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -27,6 +27,7 @@ pub mod macos_root;
 pub mod native;
 pub(crate) mod network;
 pub mod observe;
+pub(crate) mod output;
 pub(crate) mod pool;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod receipt;
@@ -88,13 +89,22 @@ pub struct ExitReport {
 
 struct PendingExit {
     report: ExitReport,
-    log: Option<(Kernel, PathBuf)>,
+    output: Option<output::Capture>,
+}
+
+impl PendingExit {
+    async fn classified(mut self) -> ExitReport {
+        if let Some(capture) = self.output {
+            self.report.class = capture.finish().await;
+        }
+        self.report
+    }
 }
 
 struct Registration {
     owner: ProcessOwner,
     kind: KernelKind,
-    log: Option<(Kernel, PathBuf)>,
+    output: Option<output::Capture>,
     exits: mpsc::UnboundedSender<PendingExit>,
 }
 
@@ -165,7 +175,7 @@ impl Process {
                     requested: self.requested,
                     process: self.identity,
                 },
-                log: reg.log,
+                output: reg.output,
             });
         }
     }
@@ -499,14 +509,14 @@ impl Supervisor {
         }
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            while let Some(mut exit) = rx.recv().await {
-                if let Some((kernel, log)) = exit.log {
-                    if let Ok(text) = log_tail(&log).await {
-                        exit.report.class = kernel.classify_exit(&text);
-                    }
-                }
+            while let Some(exit) = rx.recv().await {
+                // Never delay recovery or a second exit on an inherited pipe writer.
                 crate::kernel::prepared::native::exit::dispatch(&handle, &exit.report);
-                crate::backend_event::emit_to_main(&handle, "kernel-exited", exit.report);
+                let target = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let report = exit.classified().await;
+                    crate::backend_event::emit_to_main(&target, "kernel-exited", report);
+                });
             }
         });
     }
@@ -616,7 +626,7 @@ impl Supervisor {
         let registration = Registration {
             owner,
             kind: checked.identity().kind,
-            log: None,
+            output: None,
             exits: self.exits.clone(),
         };
         let child = Self::launch(
@@ -632,10 +642,10 @@ impl Supervisor {
         child: &ManagedChild,
         owner: ProcessOwner,
         kernel: Kernel,
-        log: Option<PathBuf>,
+        capture: output::Capture,
     ) {
         if let Some(supervisor) = SUPERVISOR.get() {
-            supervisor.register(child, owner, kernel, log);
+            supervisor.register(child, owner, kernel, Some(capture));
             tauri::async_runtime::spawn(monitor(Arc::downgrade(&child.0)));
         }
     }
@@ -645,12 +655,12 @@ impl Supervisor {
         child: &ManagedChild,
         owner: ProcessOwner,
         kernel: Kernel,
-        log: Option<PathBuf>,
+        output: Option<output::Capture>,
     ) {
         lock(&child.0).registration = Some(Registration {
             owner,
             kind: kernel.kind(),
-            log: log.map(|path| (kernel, path)),
+            output,
             exits: self.exits.clone(),
         });
     }
@@ -720,17 +730,6 @@ async fn monitor(child: Weak<Mutex<Process>>) {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-}
-
-async fn log_tail(path: &std::path::Path) -> std::io::Result<String> {
-    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
-    const LIMIT: u64 = 16 * 1024;
-    let mut file = tokio::fs::File::open(path).await?;
-    let offset = file.metadata().await?.len().saturating_sub(LIMIT);
-    file.seek(std::io::SeekFrom::Start(offset)).await?;
-    let mut raw = Vec::new();
-    file.take(LIMIT).read_to_end(&mut raw).await?;
-    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -895,6 +894,34 @@ mod tests {
         child.terminate().unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_class_belongs_to_the_child_even_when_reports_arrive_late() -> std::io::Result<()>
+    {
+        let (supervisor, mut events) = Supervisor::channel();
+        for (instance, message) in [(1, "cache.db"), (2, "ordinary")] {
+            let mut command = Command::new("/bin/echo");
+            command.arg(message);
+            let capture = output::Capture::attach(&mut command, None);
+            let child = Supervisor::spawn(command)?;
+            supervisor.register(
+                &child,
+                ProcessOwner::primary(instance),
+                Kernel::default(),
+                Some(capture),
+            );
+            while child.try_wait()?.is_none() {
+                tokio::task::yield_now().await;
+            }
+        }
+        let first = events.try_recv().unwrap();
+        let second = events.try_recv().unwrap();
+        assert_eq!(second.classified().await.class, ExitClass::Unknown);
+        assert_eq!(first.classified().await.class, ExitClass::CacheLocked);
+        assert!(events.try_recv().is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn consecutive_exits_are_reported_once_per_role_and_apply() {
         let (supervisor, mut rx) = Supervisor::channel();
@@ -909,7 +936,7 @@ mod tests {
                 role: ProcessRole::Helper,
             },
             Kernel::default(),
-            Some(PathBuf::from("private-log-path")),
+            None,
         );
         primary.update_run(RunRef::new(3, 7));
         primary.update_run(RunRef::new(3, 2));
@@ -945,7 +972,7 @@ mod tests {
             assert_eq!(report.code, Some(42));
             assert!(!report.requested);
             let output = serde_json::to_string(&report).unwrap();
-            assert!(!output.contains("private-log-path"));
+            assert!(!output.contains("output"));
             assert!(!output.contains("started_at"));
         }
     }

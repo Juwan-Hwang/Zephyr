@@ -1,4 +1,3 @@
-mod output;
 use rand::RngExt as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +8,7 @@ use crate::kernel::prepared::native::startup;
 use crate::kernel::start_intent::STARTS;
 use crate::kernel::state::ProfileSource;
 pub use crate::kernel::supervisor::ensure_executable;
-use crate::kernel::supervisor::{ManagedChild, ProcessOwner, Supervisor};
+use crate::kernel::supervisor::{output, ManagedChild, ProcessOwner, Supervisor};
 
 use super::secure_io::write_file_secure;
 #[cfg(target_os = "macos")]
@@ -1977,7 +1976,7 @@ async fn retry_spawn_after_cache_lock(
     retry_log_path: Option<PathBuf>,
     attempted_log: &mut Option<PathBuf>,
     pool: Option<&zephyr_kernel_install::BundledPool>,
-) -> Result<(ManagedChild, Option<PathBuf>), String> {
+) -> Result<(ManagedChild, Option<PathBuf>, output::Capture), String> {
     let retry_child = Supervisor::spawn_bundled(retry_cmd, pool)
         .map_err(|e| format!("Failed to spawn mihomo on retry: {e}"))?;
     // Only replace `attempted_log` when the retry actually opened a log;
@@ -1987,7 +1986,7 @@ async fn retry_spawn_after_cache_lock(
     }
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     match retry_child.try_wait() {
-        Ok(None) => Ok((retry_child, retry_log_path)),
+        Ok(None) => Ok((retry_child, retry_log_path, output)),
         Ok(Some(retry_status)) => {
             let class = output.finish().await;
             Err(format!(
@@ -2000,7 +1999,7 @@ async fn retry_spawn_after_cache_lock(
 
 /// Spawn mihomo, detect immediate exit, and retry on cache lock issues.
 ///
-/// Returns the successfully spawned `Child` process and the log file path, or an error string.
+/// The exit classifier follows the process that supplied its output.
 /// `attempted_log` always holds the log of the latest attempt, so a failed start
 /// can still point the log viewer at the output of the run that failed.
 async fn spawn_with_cache_retry(
@@ -2010,7 +2009,7 @@ async fn spawn_with_cache_retry(
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
     pool: Option<&zephyr_kernel_install::BundledPool>,
-) -> Result<(ManagedChild, Option<PathBuf>), String> {
+) -> Result<(ManagedChild, Option<PathBuf>, output::Capture), String> {
     let kernel = Kernel::default();
     let spec = kernel
         .launch(
@@ -2041,11 +2040,8 @@ async fn spawn_with_cache_retry(
     let (cmd, log_path, capture) = attach_log(spawn_cmd(), "run").await?;
     attempted_log.clone_from(&log_path);
 
-    let mut child =
+    let child =
         Supervisor::spawn_bundled(cmd, pool).map_err(|e| format!("Failed to spawn mihomo: {e}"))?;
-
-    // Track the actual log file path (may change on retry)
-    let mut actual_log_path = log_path.clone();
 
     // Check if process exits immediately
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -2073,24 +2069,18 @@ async fn spawn_with_cache_retry(
 
             let (retry_cmd, retry_log_path, retry_capture) =
                 attach_log(spawn_cmd(), "retry").await?;
-            let (retry_child, retry_actual_path) = retry_spawn_after_cache_lock(
+            retry_spawn_after_cache_lock(
                 retry_cmd,
                 retry_capture,
                 retry_log_path,
                 attempted_log,
                 pool,
             )
-            .await?;
-            child = retry_child;
-            actual_log_path = retry_actual_path;
+            .await
         }
-        Ok(None) => {}
-        Err(e) => {
-            return Err(format!("try_wait error: {e}"));
-        }
+        Ok(None) => Ok((child, log_path, capture)),
+        Err(e) => Err(format!("try_wait error: {e}")),
     }
-
-    Ok((child, actual_log_path))
 }
 
 /// Probe the launch handle before publishing this process. An unrelated
@@ -2258,6 +2248,7 @@ fn store_child_in_core_state(
     port: u16,
     proxy_endpoint: Option<ProxyEndpoint>,
     log_path: Option<&std::path::Path>,
+    capture: output::Capture,
     started_at: std::time::Instant,
 ) -> Result<(), (ManagedChild, String)> {
     let mut lock = match lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED) {
@@ -2283,7 +2274,7 @@ fn store_child_in_core_state(
         &child,
         ProcessOwner::primary(lock.instance_revision()),
         Kernel::default(),
-        log_path.map(Path::to_owned),
+        capture,
     );
     lock.set_process(Some(child));
     drop(lock);
@@ -3919,7 +3910,7 @@ async fn start_core_locked(
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
 
-    // Spawn mihomo (stdout/stderr redirected to log file internally)
+    // Capture both descriptors before launch. Only classified events reach the file.
     let mut attempted_log = None;
     let spawn_result = spawn_with_cache_retry(
         &exe_path,
@@ -3930,7 +3921,7 @@ async fn start_core_locked(
         pool.as_ref(),
     )
     .await;
-    let (child, log_path) = match spawn_result {
+    let (child, log_path, capture) = match spawn_result {
         Ok(spawned) => spawned,
         Err(e) => {
             remember_failed_log(&state, attempted_log.as_deref());
@@ -3962,6 +3953,7 @@ async fn start_core_locked(
         port,
         proxy_port,
         log_path.as_deref(),
+        capture,
         started_at,
     ) {
         let _ = tokio::task::spawn_blocking(move || terminate_child_process(untracked_child)).await;

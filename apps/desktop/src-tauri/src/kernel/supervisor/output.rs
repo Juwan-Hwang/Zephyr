@@ -9,10 +9,10 @@ use std::{
 use tokio::sync::oneshot;
 use zephyr_kernel::{exit::OutputEvent, ExitClass, Kernel};
 
-pub(super) struct Capture(oneshot::Receiver<ExitClass>);
+pub(crate) struct Capture(oneshot::Receiver<ExitClass>);
 
 impl Capture {
-    pub(super) fn attach(command: &mut Command, file: Option<File>) -> Self {
+    pub(crate) fn attach(command: &mut Command, file: Option<File>) -> Self {
         // Both writes share a single reader and file. Set the safe fallback
         // before allocating handles or starting the draining thread.
         command.stdout(Stdio::null()).stderr(Stdio::null());
@@ -21,7 +21,7 @@ impl Capture {
         Self(receive)
     }
 
-    pub(super) async fn finish(self) -> ExitClass {
+    pub(crate) async fn finish(self) -> ExitClass {
         // Another process could inherit a writer. Never wait indefinitely
         // for EOF or consult an earlier run's entries in a shared log file.
         tokio::time::timeout(Duration::from_secs(1), self.0)
