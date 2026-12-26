@@ -800,7 +800,7 @@ impl ClaimedRollback<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::{fs, net::TcpListener, path::PathBuf, process::Stdio, time::Duration};
     use zephyr_kernel::Platform;
@@ -819,7 +819,9 @@ mod tests {
         .ok_or_else(stale)
     }
 
-    async fn exercise_local_rule(proxy: ProxyEndpoint) -> io::Result<()> {
+    pub(in crate::kernel::supervisor) async fn exercise_local_rule(
+        proxy: ProxyEndpoint,
+    ) -> io::Result<()> {
         use tokio::{
             io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
             net::TcpStream,
@@ -869,22 +871,24 @@ mod tests {
         .map_err(|_elapsed| io::ErrorKind::TimedOut)?
     }
 
-    #[tokio::test]
-    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official unpacked baseline"]
-    async fn official_primary_requires_exact_accepted_generation() -> io::Result<()> {
-        let root = tempfile::tempdir()?;
-        let home = root.path();
+    const RULES: &[u8] = b"payload:\n  - 'blocked.invalid'\n";
+
+    pub(in crate::kernel::supervisor) async fn start(
+        home: &Path,
+        supervisor: &Supervisor,
+        mixed_port: u16,
+    ) -> io::Result<(CoreData, Observation)> {
         let descriptor = Kernel::default().descriptor();
         let name = descriptor.primary_binary_name(Platform::current());
         let exe = home.join(name);
         let releases = PathBuf::from(std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or_else(stale)?);
         fs::copy(releases.join(descriptor.kind.id()), &exe)?;
         let launch = BundledLaunch::verify(home, &exe, &[], &|| true)?;
+        let mixed = TcpListener::bind(("127.0.0.1", mixed_port))?;
         let api = TcpListener::bind("127.0.0.1:0")?;
-        let mixed = TcpListener::bind("127.0.0.1:0")?;
         let port = api.local_addr()?.port();
         let proxy = ProxyEndpoint::http(mixed.local_addr()?.port());
-        let rules = b"payload:\n  - 'blocked.invalid'\n";
+        let rules = RULES;
         let local = home.join("local.yaml");
         fs::write(&local, rules)?;
         let pins = BTreeMap::from([("local.yaml".to_owned(), Sha256::digest(rules).into())]);
@@ -893,6 +897,8 @@ mod tests {
             proxy.port
         );
         fs::write(&launch.paths().rendered, &config)?;
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&launch.paths().rendered, fs::Permissions::from_mode(0o600))?;
         let mut command = crate::kernel::launch::command(launch.run());
         command
             .stdin(Stdio::null())
@@ -900,7 +906,6 @@ mod tests {
             .stderr(Stdio::null());
         drop((api, mixed));
         let child = Supervisor::spawn(command)?;
-        let (supervisor, _events) = Supervisor::channel();
         let mut core = CoreData::new();
         core.set_started_at(Some(std::time::Instant::now()));
         supervisor.register(
@@ -959,6 +964,68 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         };
+        Ok((core, observation))
+    }
+
+    pub(in crate::kernel::supervisor) fn prior(
+        observation: &Observation,
+        root: &Path,
+        key: &[u8; 32],
+    ) -> io::Result<(
+        Arc<crate::core_manager::core::session::RecoverySource>,
+        SealedSnapshot,
+    )> {
+        use crate::core_manager::core::session::{RecoveryAccess, RecoverySource};
+        let files = observation.verified.dependencies(&|| true)?;
+        let (first, sealed) = observation.prepare(root, [1; 32], &files, key, [3; 16], &|| true)?;
+        let snapshot = first.snapshot();
+        let profile = Arc::clone(&observation.verified.capture.profile);
+        let launch = Arc::clone(&observation.verified.launch);
+        let dir = root.to_owned();
+        let access = Access {
+            first: std::sync::Mutex::new(Some(first)),
+            authorize: Arc::new(move |b| {
+                (b.snapshot == snapshot && b.host == [1; 32])
+                    .then_some(())
+                    .ok_or_else(stale)
+            }),
+            reopen: Arc::new(move |store, secret, old| {
+                RecoveryIntent {
+                    root: &dir,
+                    launch: Arc::clone(&launch),
+                    profile: Arc::clone(&profile),
+                    host: [1; 32],
+                    snapshot: old,
+                }
+                .reopen(store, secret, &|| true)
+            }),
+        };
+        Ok((
+            Arc::new(RecoverySource {
+                snapshot,
+                access: RecoveryAccess::Bundled(Arc::new(access)),
+            }),
+            sealed,
+        ))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official unpacked baseline"]
+    async fn official_primary_requires_exact_accepted_generation() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let (supervisor, _events) = Supervisor::channel();
+        let (mut core, observation) = start(home, &supervisor, 0).await?;
+        let verified = observation.verified().clone();
+        let launch = &verified.launch;
+        let exe = &launch.paths().exe;
+        let port = verified.capture.port;
+        let proxy = verified.capture.proxy;
+        let config = verified.capture.text.delivered();
+        let local = home.join("local.yaml");
+        let rules = RULES;
+        let pins = verified.dependencies(&|| true)?;
+        let until = Instant::now() + Duration::from_secs(45);
         assert_eq!(observation.facts.endpoint, Fact::Observed(Some(proxy)));
         exercise_local_rule(proxy).await?;
         assert_eq!(observation.choices.selected("Route"), Some("REJECT"));
@@ -1086,7 +1153,7 @@ mod tests {
         drop(standby);
         drop(store);
         let mut reopened = Store::acquire(staging.path())?;
-        let current_launch = Arc::new(BundledLaunch::verify(home, &exe, &[], &|| true)?);
+        let current_launch = Arc::new(BundledLaunch::verify(home, exe, &[], &|| true)?);
         let reopen = |host, profile| {
             RecoveryIntent {
                 root: staging.path(),

@@ -2326,3 +2326,211 @@ async fn official_cold_retry_reauthorizes_previous_snapshot_at_limit() -> TestRe
     .await??;
     Ok(())
 }
+
+type StreamPair = (tokio::net::TcpStream, tokio::net::TcpStream);
+
+async fn preserved_stream(mixed: u16) -> std::io::Result<StreamPair> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    let receiver = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let target = receiver.local_addr()?;
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mixed)).await?;
+    client
+        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+        .await?;
+    timeout(Duration::from_secs(5), async {
+        let (peer, _) = receiver.accept().await?;
+        let mut response = BufReader::new(client);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            if headers.len() > 4096 || response.read_line(&mut headers).await? == 0 {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+        }
+        assert!(headers.starts_with("HTTP/1.1 200 "));
+        let mut client = response.into_inner();
+        client.write_all(b"before").await?;
+        Ok((client, peer))
+    })
+    .await?
+}
+
+async fn prove_stream((mut client, mut peer): StreamPair) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    timeout(Duration::from_secs(5), async {
+        client.write_all(b"after").await?;
+        let mut marker = [0; 11];
+        peer.read_exact(&mut marker).await?;
+        assert_eq!(&marker, b"beforeafter");
+        peer.write_all(b"ack").await?;
+        client.read_exact(&mut marker[..3]).await?;
+        assert_eq!(&marker[..3], b"ack");
+        Ok(())
+    })
+    .await?
+}
+
+/// A, B and C reuse a single mixed listener. Only A has reached stability.
+/// C's crash must not promote B, even when B's observation fires late.
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with both pinned builds"]
+async fn official_bundled_native_managed_chain_restores_only_stable() -> TestResult {
+    use super::{
+        bundled::tests::{exercise_local_rule, prior, start},
+        observe::StabilityWindow,
+        recovery::{managed::ManagedCandidate, Rollback},
+        retry::{RetryRequest, Standby},
+    };
+    use crate::core_manager::core::session::{ManagedAccess, NativeOwner};
+    use sha2::{Digest as _, Sha256};
+    use zephyr_kernel::{
+        control::ProxyEndpoint,
+        recovery::{Health, Journal},
+    };
+    use zephyr_kernel_install::recovery::Store;
+    let HandoffFixture {
+        root,
+        source,
+        mixed,
+        protected,
+        control,
+        checked,
+        ..
+    } = handoff_fixture().await?;
+    let home = tempfile::tempdir()?;
+    let (supervisor, mut exits) = Supervisor::channel();
+    let (core, observation) = start(home.path(), &supervisor, mixed).await?;
+    let proxy = ProxyEndpoint::http(mixed);
+    let key = [8; 32];
+    let origin = core.instance_revision();
+    let middle = ProcessOwner::primary(origin + 2);
+    let last = ProcessOwner::primary(origin + 4);
+    let tunnel = preserved_stream(mixed).await?;
+    let raw = native_direct(root.path(), mixed, &key, middle)?;
+    let binding = checked.binding(
+        Sha256::digest(source.as_bytes()).into(),
+        None,
+        last.operation,
+    );
+    let target = ManagedCandidate::prepare(source.as_bytes(), checked, &key, last, binding)?;
+    let (fallback, sealed) = prior(&observation, root.path(), &key)?;
+    let stable = fallback.snapshot;
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let runtime = tokio::runtime::Handle::current();
+        let pid = core.process().and_then(ManagedChild::identity);
+        let state = std::sync::Mutex::new(core);
+        let mut store = Store::acquire(root.path())?;
+        let mut first = NativeOwner::capture_bundled(
+            &state,
+            observation.verified(),
+            stable,
+            &|| false,
+            &|_| Ok(()),
+        )?;
+        let ready = raw
+            .reserve(&mut store, &Journal::default(), Some(stable), Some(sealed))?
+            .preflight(
+                &mut store,
+                &FallbackCheck {
+                    root: root.path(),
+                    key: &key,
+                    source: Some(&fallback),
+                    authorize: &|_| panic!("unexpected native fallback"),
+                },
+            )?;
+        assert!(runtime.block_on(observation.reconfirm(deadline())));
+        runtime.block_on(exercise_local_rule(proxy))?;
+        runtime.block_on(prove_stream(tunnel))?;
+        let mut applying = ready.begin(&mut store, pid)?;
+        let first_standby = applying.take_standby().unwrap();
+        let live = applying.launch(&mut store, &supervisor, &mut first)?;
+        let second = live.snapshot;
+        let next_pid = live.child.identity();
+        let early = StabilityWindow::native(&live).unwrap();
+        first.publish_replacing(live, (), Some(fallback))?;
+        runtime.block_on(check_destination(mixed, &protected, true))?;
+        let journal = store.read()?;
+        let mut host = ManagedSlot::capture_for(
+            &state,
+            middle.run.instance,
+            &|| false,
+            &|_| Ok(()),
+            Some(second),
+        )?;
+        let inherited = host.stable(&journal)?;
+        assert_eq!(inherited.as_ref().unwrap().snapshot, stable);
+        let mut change = target
+            .reserve(&mut store, &journal, Some(second), None)?
+            .preflight(
+                &mut store,
+                &FallbackCheck {
+                    root: root.path(),
+                    key: &key,
+                    source: inherited.as_deref(),
+                    authorize: &|_| panic!("B was never stable"),
+                },
+                false,
+            )?
+            .begin(&mut store, next_pid, false)?;
+        let standby = change.take_standby();
+        let candidate = change.launch(&mut store, &supervisor, &mut host)?;
+        let trial = candidate.snapshot;
+        let mut window = StabilityWindow::managed(&candidate).unwrap();
+        host.publish_replacing(
+            candidate,
+            ManagedAccess {
+                authorize: Arc::new(|_| panic!("unconfirmed target")),
+                resolve: Arc::new(|_| panic!("unconfirmed target")),
+            },
+            inherited,
+        )?;
+        drop(first_standby);
+        assert!(early.promote(&mut store).is_err());
+        runtime.block_on(check_destination(mixed, &control, true))?;
+        runtime.block_on(check_destination(mixed, &protected, false))?;
+        let exit = crash_primary(&state, &mut exits, last)?;
+        assert!(RetryRequest::schedule(&store, &exit).is_err());
+        assert_eq!(runtime.block_on(window.tick()), Some(Health::Restore));
+        let expected = store.read()?;
+        let mut restoring = ManagedSlot::capture_for(
+            &state,
+            last.run.instance,
+            &|| false,
+            &|_| Ok(()),
+            Some(trial),
+        )?;
+        let owner = ProcessOwner {
+            operation: last.operation,
+            ..ProcessOwner::primary(origin + 6)
+        };
+        let claim = Rollback {
+            store: &mut store,
+            expected: &expected,
+            owner,
+            supervisor: &supervisor,
+        }
+        .claim(&mut restoring, false)
+        .unwrap();
+        let published = Standby::restore(
+            standby,
+            claim,
+            restoring,
+            &|_| panic!("B was never stable"),
+            &|| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(published.id, stable.id);
+        let released = store.update(&store.read()?, |j| j.release_restored(published))?;
+        assert!(released.active().is_none());
+        assert!(window.promote(&mut store).is_err());
+        assert!(RetryRequest::schedule(&store, &exit).is_err());
+        let mut current = state.into_inner().unwrap();
+        assert_eq!(current.run_ref(), Some(owner.run));
+        assert!(current.extension_session().is_none());
+        runtime.block_on(exercise_local_rule(proxy))?;
+        current.take_process().unwrap().terminate()?;
+        store.require_retired()
+    })
+    .await??;
+    Ok(())
+}
