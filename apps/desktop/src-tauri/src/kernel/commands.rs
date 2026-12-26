@@ -6,6 +6,31 @@ use crate::core_manager::{CoreData, CoreState};
 use serde::Serialize;
 use zephyr_kernel::{Kernel, KernelCaps, KernelKind, KernelSelection};
 
+/// A webview can name a previously published run, never create one. Do not
+/// intern the session supplied over IPC into a process-local `RunRef`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExpectedRun {
+    session: String,
+    instance: u64,
+    apply: u64,
+}
+
+impl ExpectedRun {
+    fn bundled(&self, core: &CoreData) -> Option<RunRef> {
+        let run = core.run_ref()?;
+        (core.kernel() == KernelKind::Mihomo
+            && core.extension_session().is_none()
+            && !core.runtime_reload_unconfirmed()
+            && core.started_at().is_some()
+            && core.instance_revision() == run.instance
+            && self.session == run.session
+            && self.instance == run.instance
+            && self.apply == run.apply)
+            .then_some(run)
+    }
+}
+
 /// Small enough to piggyback on the existing heartbeat. A missed event can
 /// prompt a fresh authorized read, without polling credentials or profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -347,6 +372,94 @@ pub(crate) async fn get_kernel_session(
     Ok(session)
 }
 
+pub(crate) const STALE_WRITE: &str = "Core configuration changed before the proxy switch";
+
+/// Serialize an interactive write with replacement, subscription restore and
+/// synchronous Prism writers, in that order. Move both outer guards into the
+/// worker so cancelling the IPC future cannot release them during the PUT.
+pub(crate) async fn write_bundled<T: Send + 'static>(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    expected: ExpectedRun,
+    uncertain: &'static str,
+    write: impl FnOnce(
+            &tauri::AppHandle,
+            super::control::ClashApi<'_>,
+            &dyn Fn() -> bool,
+        ) -> Result<T, String>
+        + Send
+        + 'static,
+) -> Result<T, String> {
+    use crate::core_manager::core::{
+        core_process::{user_stop_count, user_stopped_since},
+        subscription::lock_mode_for_user,
+        CORE_START_LOCK,
+    };
+    use std::time::Duration;
+    use tauri::Manager as _;
+    let url = window.url().map_err(|_error| "unavailable")?;
+    if !main_document(window.label(), &url) {
+        return Err("denied".to_owned());
+    }
+    let stop = user_stop_count();
+    #[cfg(target_os = "macos")]
+    let root = privileged(&app.state::<CoreState>()).await?;
+    let start = tokio::time::timeout(Duration::from_millis(1500), CORE_START_LOCK.lock())
+        .await
+        .map_err(|_timeout| STALE_WRITE)?;
+    let mode = lock_mode_for_user().await?;
+    tokio::task::spawn_blocking(move || {
+        let _start = start;
+        let _mode = mode;
+        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(3))?;
+        let state = app.state::<CoreState>();
+        let authorized = |core: &CoreData| {
+            let Some(run) = expected.bundled(core) else {
+                return false;
+            };
+            if user_stopped_since(stop) || crate::prism::pipeline::core_start_in_progress() {
+                return false;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some((verified, controller)) = &root {
+                return run == *verified
+                    && core.process().is_none()
+                    && core.last_port() == Some(controller.port)
+                    && core.last_secret() == controller.secret
+                    && crate::core_manager::core::tun_manager::is_tun_mode();
+            }
+            core.process()
+                .is_some_and(|child| child.bundled_current(run))
+        };
+        let controller = {
+            let core = state.0.lock().map_err(|_lock| STALE_WRITE)?;
+            if !authorized(&core) {
+                return Err(STALE_WRITE.to_owned());
+            }
+            Controller::new(core.last_port().ok_or(STALE_WRITE)?, core.last_secret())
+                .ok_or(STALE_WRITE)?
+        };
+        let current = || {
+            state.0.lock().is_ok_and(|core| {
+                authorized(&core)
+                    && core.last_port() == Some(controller.port)
+                    && core.last_secret() == controller.secret
+            })
+        };
+        let result = write(
+            &app,
+            super::control::ClashApi::new(controller.port, &controller.secret),
+            &current,
+        )?;
+        if !current() {
+            return Err(uncertain.to_owned());
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_join| uncertain.to_owned())?
+}
+
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 pub(crate) fn get_kernel_info(
@@ -370,6 +483,41 @@ pub(crate) fn get_kernel_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_bind_the_exact_session_process_and_apply_even_on_a_reused_port(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{Duration, Instant};
+        let mut core = CoreData::new();
+        let started = Instant::now();
+        core.set_started_at(Some(started));
+        core.set_last_port(Some(9090));
+        core.set_confirmed_runtime_config(Some("mode: rule".to_owned()));
+        let first = core.run_ref().ok_or("no first run")?;
+        let input = serde_json::to_value(first)?;
+        let expected: ExpectedRun = serde_json::from_value(input.clone())?;
+        assert_eq!(expected.bundled(&core), Some(first));
+        for field in ["session", "instance", "apply"] {
+            let mut missing = input.clone();
+            missing.as_object_mut().ok_or("no run")?.remove(field);
+            assert!(serde_json::from_value::<ExpectedRun>(missing).is_err());
+        }
+        let mut foreign = input;
+        foreign["session"] = "different".into();
+        assert!(serde_json::from_value::<ExpectedRun>(foreign)?
+            .bundled(&core)
+            .is_none());
+        core.set_confirmed_runtime_config(Some("mode: global".to_owned()));
+        assert!(expected.bundled(&core).is_none());
+        let current: ExpectedRun = serde_json::from_value(serde_json::to_value(core.run_ref())?)?;
+        core.mark_runtime_reload_unconfirmed();
+        assert!(current.bundled(&core).is_none());
+        core.set_started_at(Some(started + Duration::from_secs(1)));
+        core.set_confirmed_runtime_config(Some("mode: rule".to_owned()));
+        assert_eq!(core.last_port(), Some(9090));
+        assert!(expected.bundled(&core).is_none());
+        Ok(())
+    }
 
     #[test]
     fn only_the_local_main_document_may_request_a_session() -> Result<(), url::ParseError> {

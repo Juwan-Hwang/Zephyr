@@ -390,7 +390,7 @@ fn group_switch_status_outcome(status: reqwest::StatusCode) -> Result<(), GroupS
 /// Start of the error a GLOBAL switch returns when it was sent but no answer
 /// came back. The frontend matches it (`GLOBAL_SWITCH_UNCONFIRMED` in api.js)
 /// to treat the switch as maybe taken: keep the two in step.
-const GLOBAL_SWITCH_UNCONFIRMED: &str = "Failed to switch GLOBAL proxy group";
+pub(crate) const GLOBAL_SWITCH_UNCONFIRMED: &str = "Failed to switch GLOBAL proxy group";
 
 /// 查询指定策略组当前的活动选中项（now）。
 async fn get_mihomo_proxy_group_now(app: &AppHandle, group: &str) -> Option<String> {
@@ -749,76 +749,70 @@ pub fn notify_user_node_changed() {
     USER_NODE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Apply a user-initiated GLOBAL selection change atomically with the
-/// restoration machinery.
-///
-/// The selection PUT runs first and the generation bump only after it is
-/// accepted, both under `GLOBAL_MODE_LOCK`. A concurrent restore (which holds
-/// the same lock across its generation check and its restore PUT) therefore
-/// either observes the accepted change and aborts, or completes before this
-/// switch and is then overwritten by it. Either way the user's choice wins and
-/// can never be silently reverted.
-pub async fn user_switch_global_node(app: &AppHandle, name: &str) -> Result<bool, String> {
-    // The mode lock is held only while core state is being switched or restored
-    // (it is released during the fallback download, guarded by
-    // GLOBAL_FALLBACK_ACTIVE), so user switches fail fast with a clear error
-    // instead of blocking the UI.
-    let lock_guard = match tokio::time::timeout(
+/// Unlike an overlay, user intent is admitted while a temporary fallback is
+/// downloading. Its generation bump prevents restoration over this choice.
+pub(crate) async fn lock_mode_for_user() -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    tokio::time::timeout(
         Duration::from_millis(1500),
         GLOBAL_MODE_LOCK.clone().lock_owned(),
     )
     .await
+    .map_err(|_timeout| "Subscription update in progress, please try again".to_owned())
+}
+
+/// Called under the lifecycle and configuration guards in `write_bundled`.
+/// Use one controller for both requests and recheck the run after the GET.
+pub(crate) fn user_switch_global_node(
+    controller: ClashApi<'_>,
+    name: &str,
+    current: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    use crate::kernel::commands::STALE_WRITE;
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(1))
+        .build()
+        .map_err(|_error| "Core controller is unavailable")?;
+    let already_current = controller
+        .request_blocking(&client, &ClashRequest::proxy("GLOBAL"))
+        .timeout(Duration::from_millis(250))
+        .send()
+        .ok()
+        .filter(|response| response.status().is_success())
+        .and_then(|response| response.json::<serde_json::Value>().ok())
+        .is_some_and(|body| ClashDialect::Mihomo.proxy_now(&body) == Some(name));
+    if !current() {
+        return Err(STALE_WRITE.to_owned());
+    }
+    let outcome = match controller
+        .request_blocking(&client, &ClashRequest::select("GLOBAL", name))
+        .send()
     {
-        Ok(guard) => guard,
-        Err(_timeout) => {
-            return Err("Subscription update in progress, please try again".to_owned());
+        Ok(response) => group_switch_status_outcome(response.status()),
+        Err(error) if error.is_connect() || error.is_builder() => {
+            Err(GroupSwitchFailure::NotApplied)
         }
+        Err(_) => Err(GroupSwitchFailure::Unconfirmed),
     };
-    // The PUT runs first: only a change the core took (or may have taken,
-    // when no answer came back) is recorded as a user change. The lock is
-    // held across the PUT and the bump, so a concurrent restore cannot
-    // interleave; a refused request bumps nothing and persists nothing,
-    // leaving any pending fallback restore intact.
-    // The frontend tells the messages apart: only the unconfirmed one may
-    // have changed the core's node.
-    let state = app.state::<CoreState>();
-    let requested_instance = crate::backend_event::lock_best_effort(&state.0).started_at();
-    let controller = mihomo_base_api(app).ok_or("Core controller is unavailable")?;
-    let already_current = tokio::time::timeout(
-        Duration::from_millis(250),
-        get_mihomo_proxy_group_at(&controller, "GLOBAL"),
-    )
-    .await
-    .is_ok_and(|current| current.as_deref() == Some(name));
-    let outcome = match set_mihomo_proxy_group_at(&controller, "GLOBAL", name).await {
+    match outcome {
         Ok(()) => {
             notify_user_node_changed();
-            // A privileged restart may reuse the same port and secret. The
-            // old GET cannot prove the replacement already selected this node.
-            let current = crate::backend_event::lock_best_effort(&state.0);
-            let unchanged = already_current
-                && requested_instance.is_some()
-                && current.started_at() == requested_instance;
-            drop(current);
-            Ok(unchanged)
+            Ok(already_current)
         }
-        Err(GroupSwitchFailure::Missing) => Err(format!(
-            "GLOBAL proxy group no longer contains node '{name}'"
-        )),
+        Err(GroupSwitchFailure::Missing) => {
+            Err("GLOBAL proxy group no longer contains the selected node".to_owned())
+        }
         Err(GroupSwitchFailure::NotApplied) => {
             Err("The core did not switch the GLOBAL proxy group".to_owned())
         }
         Err(GroupSwitchFailure::Unconfirmed) => {
-            // The core may have switched: a waiting fallback restore must not
-            // put the old node back over the user's choice.
             notify_user_node_changed();
             Err(format!(
                 "{GLOBAL_SWITCH_UNCONFIRMED} (no answer from the core)"
             ))
         }
-    };
-    drop(lock_guard);
-    outcome
+    }
 }
 
 /// Mode the next start runs when no mode preference is stored: the `mode:` of

@@ -476,10 +476,11 @@ describe('switchProxy', () => {
         });
         vi.resetModules();
         const api = await import('./api.js');
+        await attachForSelection(api);
 
         const result = await api.switchProxy('GLOBAL', 'Auto');
         expect(result).toBe(true);
-        expect(invokeSpy).toHaveBeenCalledWith('switch_global_node', { name: 'Auto' });
+        expect(invokeSpy).toHaveBeenCalledWith('switch_global_node', { run, name: 'Auto' });
 
         // A user-defined group named "Global" uses the ordinary native lock.
         const fetchSpy = vi.fn().mockResolvedValue({ ok: true });
@@ -487,7 +488,7 @@ describe('switchProxy', () => {
         const otherResult = await api.switchProxy('Global', 'Node1');
         expect(otherResult).toBe(true);
         expect(fetchSpy).not.toHaveBeenCalled();
-        expect(invokeSpy).toHaveBeenCalledWith('switch_proxy_node', { group: 'Global', name: 'Node1', generation: 7 });
+        expect(invokeSpy).toHaveBeenCalledWith('switch_proxy_node', { run, group: 'Global', name: 'Node1', generation: 7 });
         expect(invokeSpy).toHaveBeenCalledTimes(3);
 
     });
@@ -561,13 +562,14 @@ describe('switchProxy', () => {
         });
         vi.resetModules();
         const api = await import('./api.js');
+        await attachForSelection(api);
 
         const fetchSpy = vi.fn();
         vi.stubGlobal('fetch', fetchSpy);
 
         const result = await api.switchProxy('GLOBAL', 'Auto');
         expect(result).toBe(false);
-        expect(invokeSpy).toHaveBeenCalledWith('switch_global_node', { name: 'Auto' });
+        expect(invokeSpy).toHaveBeenCalledWith('switch_global_node', { run, name: 'Auto' });
         // Never retried as a direct PUT: that would bypass the restore lock.
         expect(fetchSpy).not.toHaveBeenCalled();
 
@@ -584,8 +586,9 @@ describe('switchProxy', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            await attachForSelection(api);
             expect(await api.switchProxyResult('Proxy', 'node')).toMatchObject({ ok: false, maybeApplied: unconfirmed });
-            expect(invokeSpy).toHaveBeenCalledWith('switch_proxy_node', { group: 'Proxy', name: 'node', generation: 7 });
+            expect(invokeSpy).toHaveBeenCalledWith('switch_proxy_node', { run, group: 'Proxy', name: 'node', generation: 7 });
             expect(fetch).not.toHaveBeenCalled();
         } finally { vi.unstubAllGlobals(); vi.resetModules(); }
     });
@@ -599,8 +602,9 @@ describe('switchProxy', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            await attachForSelection(api);
             await expect(api.switchProxy('Proxy', 'node')).rejects.toMatchObject({ name: 'ApiError', status: 400 });
-            expect(bridge).toHaveBeenCalledWith('switch_proxy_node', { group: 'Proxy', name: 'node', generation: 7 });
+            expect(bridge).toHaveBeenCalledWith('switch_proxy_node', { run, group: 'Proxy', name: 'node', generation: 7 });
         } finally { vi.unstubAllGlobals(); vi.resetModules(); }
     });
 
@@ -753,6 +757,24 @@ describe('switchProxy', () => {
         facts: {}, activeConfig: 'b.yaml', controller: { port: 9091, secret: 's' },
     };
 
+    async function attachForSelection(api) {
+        const bridge = globalThis.__TAURI_INTERNALS__.invoke;
+        bridge.mockResolvedValueOnce(session);
+        await api.refreshKernelSession();
+        bridge.mockClear();
+    }
+
+    it('rejects desktop selection before an authorized session has been published', async () => {
+        const invoke = vi.fn();
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const api = await import('./api.js');
+        for (const group of ['Proxy', 'GLOBAL']) {
+            await expect(api.switchProxyResult(group, 'node')).resolves.toMatchObject({ ok: false, reason: api.SWITCH_BUSY });
+        }
+        expect(invoke).not.toHaveBeenCalled();
+    });
+
     it('drops a switch still waiting when the core restarts', async () => {
         let finishSwitch = () => {};
         vi.stubGlobal('__TAURI_INTERNALS__', {
@@ -763,13 +785,14 @@ describe('switchProxy', () => {
         });
         vi.resetModules();
         const api = await import('./api.js');
+        await attachForSelection(api);
         const bridge = globalThis.__TAURI_INTERNALS__.invoke;
         const first = api.switchProxyResult('Proxy', 'node-a.example');
         const waiting = api.switchProxyResult('Proxy', 'node-b.example');
-        await vi.waitFor(() => expect(bridge).toHaveBeenCalledWith('switch_proxy_node', { group: 'Proxy', name: 'node-a.example', generation: 7 }));
+        await vi.waitFor(() => expect(bridge).toHaveBeenCalledWith('switch_proxy_node', { run, group: 'Proxy', name: 'node-a.example', generation: 7 }));
         await api.restartCore('b.yaml');
         finishSwitch();
-        expect((await first).ok).toBe(true);
+        expect(await first).toMatchObject({ ok: false, maybeApplied: true, reason: api.SWITCH_BUSY });
         expect(await waiting).toMatchObject({ ok: false, reason: api.SWITCH_BUSY });
         expect(bridge.mock.calls.filter(([command]) => command === 'switch_proxy_node')).toHaveLength(1);
         vi.unstubAllGlobals();
@@ -789,14 +812,15 @@ describe('switchProxy', () => {
         });
         vi.resetModules();
         const api = await import('./api.js');
+        await attachForSelection(api);
         const bridge = globalThis.__TAURI_INTERNALS__.invoke;
         const first = api.switchProxyResult('Proxy', 'node-a.example');
         const waiting = api.switchProxyResult('Proxy', 'node-b.example');
-        await vi.waitFor(() => expect(bridge).toHaveBeenCalledWith('switch_proxy_node', { group: 'Proxy', name: 'node-a.example', generation: 7 }));
+        await vi.waitFor(() => expect(bridge).toHaveBeenCalledWith('switch_proxy_node', { run, group: 'Proxy', name: 'node-a.example', generation: 7 }));
         const restart = api.restartCore('b.yaml');
         // Its turn comes before the restart has finished.
         finishSwitch();
-        expect((await first).ok).toBe(true);
+        expect(await first).toMatchObject({ ok: false, maybeApplied: true, reason: api.SWITCH_BUSY });
         expect(await waiting).toMatchObject({ ok: false, reason: api.SWITCH_BUSY });
         expect(bridge.mock.calls.filter(([command]) => command === 'switch_proxy_node')).toHaveLength(1);
         finishStart({ run });
@@ -967,6 +991,7 @@ describe('switchProxy', () => {
         vi.stubGlobal('__TAURI_INTERNALS__', { invoke: invokeSpy, transformCallback: vi.fn() });
         vi.resetModules();
         const api = await import('./api.js');
+        await attachForSelection(api);
         const a = await api.switchProxyResult('GLOBAL', 'node-a.example');
         expect(a.ok).toBe(true);
         // Refused by the backend: the core did not switch.
@@ -994,11 +1019,12 @@ describe('switchProxy', () => {
         vi.stubGlobal('fetch', request);
         vi.resetModules();
         const api = await import('./api.js');
+        await attachForSelection(api);
         try {
             const result = await api.switchProxyResult('GLOBAL', 'selected-node', { skipIfCurrent: true });
             expect(result).toMatchObject({ ok: true, selectionUnchanged: alreadyCurrent });
             expect(result.unchanged).not.toBe(true);
-            expect(invokeSpy).toHaveBeenCalledWith('switch_global_node', { name: 'selected-node' });
+            expect(invokeSpy).toHaveBeenCalledWith('switch_global_node', { run, name: 'selected-node' });
             expect(request).not.toHaveBeenCalled();
         } finally { vi.unstubAllGlobals(); }
     });
@@ -1012,6 +1038,7 @@ describe('switchProxy', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            await attachForSelection(api);
             await expect(api.switchProxyResult('Proxy', 'node')).resolves.toMatchObject({ ok: false, reason: api.SWITCH_BUSY, maybeApplied: false });
         } finally { vi.unstubAllGlobals(); vi.resetModules(); }
     });
@@ -1030,6 +1057,7 @@ describe('switchProxy', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            await attachForSelection(api);
             const result = await api.switchProxyResult('Proxy', 'selected-node', { skipIfCurrent: true });
             expect(result.ok).toBe(!busy);
             if (busy) expect(result.reason).toBe(api.SWITCH_BUSY);
@@ -1052,6 +1080,7 @@ describe('switchProxy', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            await attachForSelection(api);
             const result = await api.switchProxyResult('Proxy', 'selected-node', { skipIfCurrent: true });
             expect(result.ok).toBe(!changed);
             if (changed) expect(result.reason).toBe(api.SWITCH_BUSY);
@@ -1068,6 +1097,7 @@ describe('switchProxy', () => {
         vi.resetModules();
         try {
             const api = await import('./api.js');
+            await attachForSelection(api);
             const beforeSend = vi.fn();
             const result = await api.switchProxyResult('Proxy', 'selected-node', {
                 skipIfCurrent: true, prepare: async () => { generation = 9; }, beforeSend,

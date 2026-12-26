@@ -544,8 +544,10 @@ impl RebuildSelections {
 /// Keep ordinary user selections ordered with full runtime overlays. GLOBAL
 /// uses its existing mode lock and user-change generation through its command.
 #[tauri::command]
-pub async fn switch_proxy_node(
+pub(crate) async fn switch_proxy_node(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    run: crate::kernel::commands::ExpectedRun,
     group: String,
     name: String,
     generation: u64,
@@ -554,74 +556,47 @@ pub async fn switch_proxy_node(
         return Err("GLOBAL switches require the global selection command".to_owned());
     }
     if crate::speed_test::speed_test_ready_generation()? != generation {
-        return Err("Core configuration changed before the proxy switch".to_owned());
+        return Err(crate::kernel::commands::STALE_WRITE.to_owned());
     }
-    tokio::task::spawn_blocking(move || {
-        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))?;
-        if crate::speed_test::speed_test_ready_generation()? != generation {
-            return Err("Core configuration changed before the proxy switch".to_owned());
-        }
-        let state = app.state::<crate::core_manager::CoreState>();
-        let (port, secret, instance) = {
-            let core = crate::backend_event::lock_best_effort(&state.0);
-            if core.runtime_reload_unconfirmed() {
-                return Err(format!(
-                    "{PROXY_SWITCH_UNCONFIRMED}: restart the core before another switch"
-                ));
+    crate::kernel::commands::write_bundled(
+        app,
+        window,
+        run,
+        PROXY_SWITCH_UNCONFIRMED,
+        move |owner, controller, current| {
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(1))
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|_error| "Core controller is unavailable")?;
+            if crate::speed_test::speed_test_ready_generation()? != generation || !current() {
+                return Err(crate::kernel::commands::STALE_WRITE.to_owned());
             }
-            (
-                core.last_port().ok_or("Core is stopped")?,
-                core.last_secret().to_owned(),
-                core.started_at(),
-            )
-        };
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(1))
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|error| error.to_string())?;
-        let switched = send_proxy_selection(
-            &client,
-            port,
-            &secret,
-            &group,
-            &name,
-            Duration::from_secs(5),
-        );
-        if let Err(error) = switched {
-            if error.starts_with(PROXY_SWITCH_UNCONFIRMED) {
-                let mut core = crate::backend_event::lock_best_effort(&state.0);
-                let same_instance = core.last_port() == Some(port)
-                    && core.last_secret() == secret
-                    && core.started_at() == instance;
-                if same_instance {
-                    core.mark_runtime_reload_unconfirmed();
-                }
-                drop(core);
-                if same_instance {
-                    crate::speed_test::speed_test_cancel(None);
-                    crate::speed_test::lookup_exit_ip_cancel();
-                    crate::speed_test::notify_reloaded(&app);
-                }
+            let switched = send_proxy_selection(
+                &client,
+                controller.port,
+                controller.secret,
+                &group,
+                &name,
+                Duration::from_secs(5),
+            );
+            if switched
+                .as_ref()
+                .is_err_and(|error| error.starts_with(PROXY_SWITCH_UNCONFIRMED))
+                && current()
+            {
+                let state = owner.state::<crate::core_manager::CoreState>();
+                crate::backend_event::lock_best_effort(&state.0).mark_runtime_reload_unconfirmed();
+                crate::speed_test::speed_test_cancel(None);
+                crate::speed_test::lookup_exit_ip_cancel();
+                crate::speed_test::notify_reloaded(owner);
             }
-            return Err(error);
-        }
-        let core = crate::backend_event::lock_best_effort(&state.0);
-        if core.last_port() != Some(port)
-            || core.last_secret() != secret
-            || core.started_at() != instance
-            || crate::prism::pipeline::core_start_in_progress()
-        {
-            return Err(format!(
-                "{PROXY_SWITCH_UNCONFIRMED}: core changed during the switch"
-            ));
-        }
-        drop(core);
-        Ok(())
-    })
+            switched
+        },
+    )
     .await
-    .map_err(|error| format!("{PROXY_SWITCH_UNCONFIRMED}: {error}"))?
 }
 
 #[cfg(test)]

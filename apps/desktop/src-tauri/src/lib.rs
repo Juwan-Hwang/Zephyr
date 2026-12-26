@@ -2793,8 +2793,21 @@ fn get_app_version() -> String {
 /// user-change generation bump, so an in-flight fallback restore cannot
 /// overwrite the user's choice.
 #[tauri::command]
-async fn switch_global_node(app: tauri::AppHandle, name: String) -> Result<bool, String> {
-    core_manager::core::subscription::user_switch_global_node(&app, &name).await
+async fn switch_global_node(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    name: String,
+    run: kernel::commands::ExpectedRun,
+) -> Result<bool, String> {
+    use core_manager::core::subscription::{user_switch_global_node, GLOBAL_SWITCH_UNCONFIRMED};
+    kernel::commands::write_bundled(
+        app,
+        window,
+        run,
+        GLOBAL_SWITCH_UNCONFIRMED,
+        move |_app, controller, current| user_switch_global_node(controller, &name, current),
+    )
+    .await
 }
 
 #[tauri::command]

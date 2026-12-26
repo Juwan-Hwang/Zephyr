@@ -406,6 +406,15 @@ export function currentKernelSession() {
   return published;
 }
 
+/** Capture at user intent, before waiting for a queue or reading a profile.
+ * @returns {import('./kernel-client/session.js').RunRef|null}
+ */
+export function bundledWriteRun() {
+  const info = published?.info;
+  return !_state.readOnly && !coreReplacementInProgress() && info?.caps?.control === 'ClashMihomo'
+    && validRun(info.run) ? info.run : null;
+}
+
 export function readingKernelSession() {
   return pendingSessionRead === sessionRead && pendingSessionRead !== 0;
 }
@@ -991,13 +1000,16 @@ export async function switchProxyResult(group, name, options = {}) {
   // generation is the one at the time it was made, also when `prepare`
   // still runs.
   const generation = coreGeneration;
-  const desktopOrdinary = !_state.readOnly && group !== 'GLOBAL' && isIpcAvailable();
+  const desktop = isIpcAvailable();
+  const run = bundledWriteRun();
+  const desktopOrdinary = desktop && !!run && group !== 'GLOBAL';
   const nativeGenerationAtClick = desktopOrdinary ? speedTestReadyGeneration().catch(() => null) : Promise.resolve(null);
   // A hot reload can replace same-named groups without replacing the process.
   // Capture its invalidation before waiting for this group's earlier switches.
   const providersGeneration = _providerGen;
   const selectionGeneration = _selectionGen;
-  const outdated = () => _state.readOnly || generation !== coreGeneration || providersGeneration !== _providerGen || restartsRunning > 0;
+  const outdated = () => _state.readOnly || (desktop && !run) || generation !== coreGeneration
+    || providersGeneration !== _providerGen || restartsRunning > 0;
   // Whether the request went out: one that failed after that (no answer)
   // may still have been applied by the core.
   let sent = false;
@@ -1007,7 +1019,7 @@ export async function switchProxyResult(group, name, options = {}) {
     if (outdated() || (desktopOrdinary && nativeGeneration === null)) return { ok: false, reason: SWITCH_BUSY };
     if (!options.prepare && !options.canSend && !options.skipIfCurrent && !options.beforeSend) {
       sent = true;
-      return sendProxySwitch(group, name, nativeGeneration);
+      return sendProxySwitch(group, name, run, nativeGeneration);
     }
     const prepared = options.prepare ? await options.prepare() : undefined;
     if (outdated()) return { ok: false, reason: SWITCH_BUSY, prepared };
@@ -1035,7 +1047,7 @@ export async function switchProxyResult(group, name, options = {}) {
     }
     options.beforeSend?.();
     sent = true;
-    return { ...(await sendProxySwitch(group, name, nativeGeneration)), prepared };
+    return { ...(await sendProxySwitch(group, name, run, nativeGeneration)), prepared };
   });
   /** @type {Promise<unknown>} */
   const settled = mine.catch(() => undefined);
@@ -1061,6 +1073,9 @@ export async function switchProxyResult(group, name, options = {}) {
     // a sent switch with no answer does above.
     if (sent && (result.ok || ('maybeApplied' in result && result.maybeApplied))) noteAcceptedSwitch(group, seq, generation, selectionGeneration);
     else noteRefusedSwitch(seq);
+    if (desktop && result.ok && outdated()) {
+      return { ok: false, reason: SWITCH_BUSY, maybeApplied: sent, seq };
+    }
     return { ...result, seq };
   } finally {
     proxySwitchesInFlight -= 1;
@@ -1323,10 +1338,11 @@ const GLOBAL_SWITCH_UNCONFIRMED = 'Failed to switch GLOBAL proxy group';
 /**
  * @param {string} group
  * @param {string} name
+ * @param {import('./kernel-client/session.js').RunRef|null} run
  * @param {number|null} [generation] captured before an ordinary desktop switch queued
  * @returns {Promise<{ ok: boolean, reason: unknown, error?: ApiError, maybeApplied?: boolean, selectionUnchanged?: boolean }>}
  */
-async function sendProxySwitch(group, name, generation = null) {
+async function sendProxySwitch(group, name, run, generation = null) {
   try {
     // GLOBAL switches go through the backend so the user-change generation is
     // bumped under the restore lock; otherwise an in-flight fallback restore
@@ -1334,11 +1350,11 @@ async function sendProxySwitch(group, name, generation = null) {
     // group (exact name) uses this path. Other desktop groups share the
     // runtime config lock with DNS reloads so selections survive an overlay.
     if (group === 'GLOBAL') {
-      const alreadyCurrent = await invoke(COMMANDS.SWITCH_GLOBAL_NODE, { name });
+      const alreadyCurrent = await invoke(COMMANDS.SWITCH_GLOBAL_NODE, { name, run });
       return { ok: true, reason: null, selectionUnchanged: alreadyCurrent === true };
     }
     if (isIpcAvailable()) {
-      await invoke(COMMANDS.SWITCH_PROXY_NODE, { group, name, generation });
+      await invoke(COMMANDS.SWITCH_PROXY_NODE, { group, name, generation, run });
       return { ok: true, reason: null };
     }
     await apiFetch(`/proxies/${controllerPathSegment(group)}`, {
@@ -1371,7 +1387,7 @@ async function sendProxySwitch(group, name, generation = null) {
     // The backend rejects with a plain Error carrying the real reason (e.g.
     // "Subscription update in progress, please try again", "GLOBAL proxy group
     // no longer contains node '<name>'").
-    apiLogger.warn(`switchProxy('${group}', '${name}') rejected:`, err);
+    apiLogger.warn('Controller selection rejected');
     // The backend says when a request reached the core but got no answer (a
     // timeout, a lost reply): the core may have switched, so the switch is
     // reported failed but not filed as refused. No core, a failed
