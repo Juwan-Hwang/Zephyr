@@ -320,7 +320,7 @@ impl Session {
     }
 }
 
-fn main_document(label: &str, url: &url::Url) -> bool {
+pub(crate) fn main_document(label: &str, url: &url::Url) -> bool {
     label == "main"
         && matches!(
             (url.scheme(), url.host_str()),

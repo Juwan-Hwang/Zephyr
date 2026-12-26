@@ -15,7 +15,7 @@ vi.mock('../api.js', () => ({
     ownsWriteRun: vi.fn(() => true),
     refreshKernelSession: vi.fn(async () => null),
     coreReplacementInProgress: vi.fn(() => false),
-    attachStartedCore: vi.fn(async () => ({ active_config: 'live.yaml' })),
+    attachStartedCore: vi.fn(async receipt => ({ active_config: 'live.yaml', run: receipt.run })),
     getConfig: vi.fn(),
     getCurrentWindow: vi.fn(() => ({
         show: mShow,
@@ -685,11 +685,10 @@ describe('recovery restart after a failed root TUN start', () => {
         setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
         mInvoke.mockImplementation(async (command) => {
             if (command === 'get_core_instance_revision') return 7;
-            if (command === 'restart_core_as_root_cmd') return 'root-secret';
+            if (command === 'restart_core_as_root_cmd') return { run: { session: 'local', instance: 7, apply: 1 } };
             if (command === 'record_tun_enabled') throw new Error('TUN_UPDATE_UNCONFIRMED');
             return null;
         });
-        vi.mocked(bundledWriteRun).mockReturnValueOnce({ session: 'local', instance: 7, apply: 1 });
         const { home, mirror } = mount();
         click(home);
         await settle();
@@ -712,6 +711,19 @@ describe('recovery restart after a failed root TUN start', () => {
         expect(mirror.indeterminate).toBe(unknown);
         expect(document.getElementById('tun-status-text').dataset.i18n).toBe(unknown ? 'unknown' : 'stateOff');
     });
+    it('does not persist a privileged receipt retired before recording the preference', async () => {
+        setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
+        mInvoke.mockImplementation(async cmd => cmd === 'restart_core_as_root_cmd'
+            ? { run: { session: 'local', instance: 2, apply: 1 } } : null);
+        vi.mocked(ownsWriteRun).mockReturnValueOnce(false);
+        const { home } = mount();
+        click(home);
+        await settle();
+        expect(mInvoke).toHaveBeenCalledWith('restart_core_as_root_cmd', { run: { session: 'local', instance: 1, apply: 1 } });
+        expect(mInvoke).not.toHaveBeenCalledWith('record_tun_enabled', expect.anything());
+        expect(home.indeterminate).toBe(true);
+    });
+
     it('announces a successful privileged replacement after authorized readback', async () => {
         setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
         mInvoke.mockImplementation(async (cmd) => cmd === 'get_core_instance_revision' ? 1 : cmd === 'restart_core_as_root_cmd' ? { run: { session: 'one', instance: 2, apply: 1 } } : null);

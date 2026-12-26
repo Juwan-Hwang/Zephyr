@@ -260,8 +260,6 @@ pub fn restore_live_tun_override_if_current(
     compare_and_set_live_tun_override(snapshot, expected_epoch)
 }
 
-#[cfg(target_os = "macos")]
-use zephyr_core::config::tun::{extract_secret_from_yaml, set_secret_in_yaml};
 use zephyr_core::config::tun::{
     extract_tun_enabled_from_yaml, update_tun_in_yaml as core_update_tun_in_yaml,
 };
@@ -523,17 +521,31 @@ pub async fn restart_core_as_root(
     stop_epoch: u64,
     staged_candidate: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 ) -> Result<(String, OwnedPid), RootStartError> {
-    restart_core_as_root_with_config(app, enable_tun, stop_epoch, Some(staged_candidate))
+    if !enable_tun {
+        return Err(RootStartError::ExecutionFailed(
+            "Expected a TUN launch".to_owned(),
+        ));
+    }
+    restart_core_as_root_with_config(app, stop_epoch, RootDelivery::Installed(staged_candidate))
         .await
         .map(|(secret, _, owner)| (secret, owner))
 }
 
 #[cfg(target_os = "macos")]
+enum RootDelivery {
+    Installed(std::sync::Arc<std::sync::Mutex<Vec<u8>>>),
+    Toggle {
+        previous: std::sync::Arc<crate::kernel::state::AcceptedText>,
+        checked: String,
+        installed: zephyr_kernel_install::recovery::OrdinaryLaunch,
+    },
+}
+
+#[cfg(target_os = "macos")]
 async fn restart_core_as_root_with_config(
     app: &AppHandle,
-    enable_tun: bool,
     stop_epoch: u64,
-    staged_candidate: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+    delivery: RootDelivery,
 ) -> Result<(String, String, OwnedPid), RootStartError> {
     let paths = resolve_app_paths(app)?;
     let core_path = get_core_exe_path(app)?;
@@ -558,20 +570,34 @@ async fn restart_core_as_root_with_config(
 
     let api_port = zephyr_core::process::parse_external_controller_port(content.clone());
 
-    let (secret, updated) = if let Some(checked) = &staged_candidate {
-        let bytes = checked
-            .lock()
-            .map_err(|_lock| "Candidate unavailable".to_owned())?;
-        let secret = super::root_candidate::credential(&content, &bytes).map_err(str::to_owned)?;
-        drop(bytes);
-        (secret, content.clone())
-    } else {
-        let secret = extract_secret_from_yaml(&content)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(generate_secret);
-        let updated = update_tun_in_yaml(&content, enable_tun)
-            .and_then(|toggled| set_secret_in_yaml(&toggled, &secret).map_err(|e| e.to_string()))?;
-        (secret, updated)
+    let (secret, updated, staged_candidate) = match delivery {
+        RootDelivery::Installed(checked) => {
+            let bytes = checked
+                .lock()
+                .map_err(|_lock| "Candidate unavailable".to_owned())?;
+            let secret =
+                super::root_candidate::credential(&content, &bytes).map_err(str::to_owned)?;
+            drop(bytes);
+            (secret, content.clone(), Some(checked))
+        }
+        RootDelivery::Toggle {
+            previous,
+            checked,
+            installed,
+        } => {
+            installed
+                .confirm(&paths.core_dir, &core_path)
+                .map_err(|_io| "Kernel changed during TUN preflight".to_owned())?;
+            if content != previous.delivered() {
+                return Err(RootStartError::ExecutionFailed(
+                    "Runtime configuration changed during TUN preflight".to_owned(),
+                ));
+            }
+            let secret = zephyr_core::config::tun::extract_secret_from_yaml(&checked)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "Missing TUN credential".to_owned())?;
+            (secret, checked, None)
+        }
     };
 
     // Verify the previous launch before staging a replacement. An inaccessible
@@ -2253,27 +2279,96 @@ pub fn init_tun_mode_from_config(app: &AppHandle) -> Result<(), String> {
 /// Only return the published generation to the frontend.
 #[tauri::command]
 #[cfg(target_os = "macos")]
-pub async fn restart_core_as_root_cmd(
+pub(crate) async fn restart_core_as_root_cmd(
     app: tauri::AppHandle,
-    enable_tun: bool,
+    window: tauri::WebviewWindow,
+    run: crate::kernel::commands::ExpectedRun,
 ) -> Result<super::CoreStartResult, String> {
+    use crate::kernel::{
+        commands, prepared::native::startup, start_intent::STARTS, supervisor::network,
+    };
+    const STALE: &str = "TUN_RECORD_RETIRED: the running delivery changed";
+    let url = window.url().map_err(|_error| STALE)?;
+    if !commands::main_document(window.label(), &url) {
+        return Err(STALE.to_owned());
+    }
     // A stop the user begins while this restart waits for the lock below
     // cancels it: the restart asked for before that stop no longer runs.
     let stops_before = super::core_process::user_stop_begins();
-    // One privileged start at a time: a core start runs its own root start
-    // under this lock, and two authorization scripts at once would each
-    // kill the other's core.
+    let stop_epoch = super::core_process::user_stop_count();
+    let network_epoch = network::revision();
+    let state = app.state::<super::CoreState>();
+    let current = || -> Result<_, String> {
+        startup::require_ordinary(&app)?;
+        if super::core_process::user_stopped_since(stop_epoch)
+            || network::revision() != network_epoch
+        {
+            return Err(STALE.to_owned());
+        }
+        let core = state.0.lock().map_err(|_lock| STALE)?;
+        let expected = run.bundled(&core).ok_or(STALE)?;
+        if !core
+            .process()
+            .is_some_and(|child| child.bundled_current(expected))
+        {
+            return Err(STALE.to_owned());
+        }
+        Ok(std::sync::Arc::clone(&core.applied().ok_or(STALE)?.text))
+    };
+    let (intent, previous) = {
+        let _start = super::CORE_START_LOCK.try_lock().map_err(|_busy| STALE)?;
+        let previous = current()?;
+        (STARTS.begin(false).ok_or(STALE)?, previous)
+    };
+    let permit = intent.permit().await.ok_or(STALE)?;
+    let caller = intent.id();
+    let host = app.clone();
+    let candidate = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let active = || {
+            STARTS.active(&caller)
+                && !super::core_process::user_stopped_since(stop_epoch)
+                && network::revision() == network_epoch
+        };
+        if !active() {
+            return Err(STALE.to_owned());
+        }
+        let paths = resolve_app_paths(&host)?;
+        let exe = get_core_exe_path(&host)?;
+        let installed =
+            zephyr_kernel_install::recovery::OrdinaryLaunch::capture(&paths.core_dir, &exe)
+                .map_err(|_io| STALE)?;
+        let checked = super::root_candidate::prepare(previous.delivered(), &generate_secret())?;
+        crate::kernel::launch::check_candidate(
+            &exe,
+            &paths.core_dir,
+            &[],
+            checked.as_bytes(),
+            active,
+        )
+        .map_err(|_error| "TUN candidate check failed")?;
+        Ok(RootDelivery::Toggle {
+            previous,
+            checked,
+            installed,
+        })
+    })
+    .await
+    .map_err(|_join| "TUN candidate task failed")??;
     let _start_guard =
         super::wait_for_start_lock(&super::CORE_START_LOCK, super::StartLockWait::Bounded)
             .await
             .ok_or_else(|| super::CORE_ALREADY_STARTING.to_owned())?;
+    if !intent.current() {
+        return Err(STALE.to_owned());
+    }
+    let _mode = super::subscription::lock_mode_for_overlay(&app).await?;
     // A stop of the user's still running is cleaning up the core this
     // restart replaces: as a start does, the restart lets it finish first,
     // instead of racing its kill with the authorization script.
     if !super::core_process::wait_for_running_stops().await {
         return Err(super::core_process::CORE_STILL_STOPPING.to_owned());
     }
-    let stop_epoch = super::core_process::user_stop_count();
     if super::core_process::user_stop_begins() != stops_before {
         return Err(super::core_process::CORE_STOPPED_BEFORE_START.to_owned());
     }
@@ -2292,12 +2387,12 @@ pub async fn restart_core_as_root_cmd(
     if user_stopped() {
         return Err(super::core_process::CORE_STOPPED_BEFORE_START.to_owned());
     }
-    let restarted = restart_core_as_root_with_config(&app, enable_tun, stop_epoch, None).await;
+    current()?;
+    let restarted = restart_core_as_root_with_config(&app, stop_epoch, candidate).await;
     if let Some(error) = restarted.as_ref().err().filter(|error| error.script_ran()) {
         // The helper may have replaced the tracked child before failing.
         // Its old diagnostic route is no longer evidence of a live listener.
         // Recovery/adoption will confirm a surviving or restarted core.
-        let state = app.state::<super::CoreState>();
         let mut core = crate::backend_event::lock_best_effort(&state.0);
         core.set_speed_test_listener(None);
         core.set_speed_test_group_owned(None);
@@ -2450,9 +2545,10 @@ async fn adopt_toggled_root_core(
 /// On non-macOS platforms, this is a no-op
 #[tauri::command]
 #[cfg(not(target_os = "macos"))]
-pub async fn restart_core_as_root_cmd(
+pub(crate) async fn restart_core_as_root_cmd(
     _app: tauri::AppHandle,
-    _enable_tun: bool,
+    _window: tauri::WebviewWindow,
+    _run: crate::kernel::commands::ExpectedRun,
 ) -> Result<super::CoreStartResult, String> {
     Err("Privileged restart unavailable".to_owned())
 }

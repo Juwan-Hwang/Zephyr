@@ -39,16 +39,6 @@ async function readTunObservation() {
     return { config, instance };
 }
 
-/** @param {boolean} enable @param {(instance: number) => void} [onInstance] */
-async function recordCurrentTun(enable, onInstance) {
-    const expectedInstance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION);
-    if (!Number.isSafeInteger(expectedInstance)) throw new Error('TUN_RECORD_RETIRED: core identity unavailable');
-    onInstance?.(expectedInstance);
-    const run = bundledWriteRun();
-    if (!run || run.instance !== expectedInstance) throw new Error('TUN_RECORD_RETIRED');
-    await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true, expectedInstance, run });
-}
-
 /** Re-syncs every mirrored TUN switch from the home toggle (see `mirrorTunToggle`). */
 /** @type {Set<() => void>} */
 const mirrorSyncs = new Set();
@@ -301,7 +291,7 @@ export function initTunToggle() {
         const currentTunWrite = () => tunWriteGeneration === null
             || (tunWriteGeneration === coreReplacements() && !coreReplacementInProgress());
 
-        const initialRun = isMac ? null : bundledWriteRun();
+        const initialRun = bundledWriteRun();
         /** @param {import('../kernel-client/session.js').RunRef|null} run */
         const applyLiveTun = async run => {
             // Share the native config lock with full DNS overlay reloads.
@@ -360,15 +350,19 @@ export function initTunToggle() {
             // On macOS, handle TUN mode with root privileges
             if (isMac) {
                 if (enable) {
+                    if (!initialRun) throw new Error('TUN_RECORD_RETIRED');
+                    let replacement;
                     try {
                         // The root core replaces the running one: switches
                         // made for the core before it are not sent to it.
                         const result = await whileCoreReplaced(async () => {
-                            const receipt = await invoke(COMMANDS.RESTART_AS_ROOT, { enableTun: true });
+                            const receipt = await invoke(COMMANDS.RESTART_AS_ROOT, { run: initialRun });
                             return attachStartedCore(receipt);
                         });
+                        replacement = result.run;
                         Bus.emit(Events.CORE_RESTARTED, { activeConfig: result.active_config, trafficUpdated: true });
                     } catch (authErr) {
+                        if (String(authErr).includes('TUN_RECORD_RETIRED')) throw authErr;
                         // A stop of the user's during the restart is no failure.
                         if (authErr !== CORE_STOPPED_BEFORE_START && authErr !== CORE_STOPPED_MEANWHILE) {
                             tunLogger.error('authErr', authErr);
@@ -406,7 +400,11 @@ export function initTunToggle() {
                     // core this very toggle just started.
                     tunWriteGeneration = coreReplacements();
                     try {
-                        await recordCurrentTun(true, (instance) => { tunWriteInstance = instance; });
+                        if (!replacement || !ownsWriteRun(replacement)) throw new Error('TUN_RECORD_RETIRED');
+                        tunWriteInstance = replacement.instance;
+                        await invoke(RECORD_TUN_ENABLED, {
+                            enable: true, alreadyApplied: true, expectedInstance: tunWriteInstance, run: replacement,
+                        });
                     } catch (recordErr) {
                         tunRuntimeUnconfirmed = String(recordErr).includes('TUN_UPDATE_UNCONFIRMED');
                         if (tunRuntimeUnconfirmed) throw recordErr;

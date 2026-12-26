@@ -46,10 +46,9 @@ use core_manager::{
     encrypt_all_profiles, ensure_app_storage, export_logs, fetch_text, get_core_uptime,
     get_core_version, grant_linux_tun_permission, init_tun_mode_from_config,
     is_machine_key_persisted, kill_all_mihomo_as_root_cmd, list_configs, open_config_folder,
-    open_log_folder, read_config_file, rename_config, restart_core_as_root_cmd, set_tun_enabled,
-    start_core, stop_core, update_config_url, update_subscription_interval,
-    update_subscription_private_network, update_subscription_ua, write_config_file, CoreData,
-    CoreState,
+    open_log_folder, read_config_file, rename_config, set_tun_enabled, start_core, stop_core,
+    update_config_url, update_subscription_interval, update_subscription_private_network,
+    update_subscription_ua, write_config_file, CoreData, CoreState,
 };
 use global_shortcut::ShortcutRegistry;
 use serde::{Deserialize, Serialize};
@@ -3701,7 +3700,7 @@ pub fn run() {
             get_latest_client_version,
             update_client,
             fetch_text,
-            restart_core_as_root_cmd,
+            core_manager::core::tun_manager::restart_core_as_root_cmd,
             set_tun_enabled,
             core_manager::core::tun_manager::apply_runtime_tun,
             core_manager::core::tun_manager::record_tun_enabled,
