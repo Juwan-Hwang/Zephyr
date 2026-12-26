@@ -257,7 +257,7 @@ fn recover_ordinary(
     let mut host = SessionOwner::<Restored>::capture_for(&slot.0, 0, stopping, &allowed, None)
         .map_err(|_owner| Failure::Stale)?;
     let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
-    let claim = lifecycle.admit_retry(|| {
+    let admission = lifecycle.admit_retry(|| {
         if stopping() || store.stop_requested().map_err(|_io| Failure::Frozen)? {
             return Err(Failure::Stopped);
         }
@@ -282,7 +282,7 @@ fn recover_ordinary(
         .claim(&mut host, false)
         .map(Some)
     })?;
-    if let Some(claim) = claim {
+    if let Some(claim) = admission {
         let live = claim.execute_bundled(standby, &mut host)?;
         let published = live.snapshot;
         host.publish_with(live, ())
@@ -295,6 +295,9 @@ fn recover_ordinary(
             .update(&restored, |j| j.release_restored(published))
             .map_err(|_io| Failure::Frozen)?;
     }
+    // The outer start and mode guards cover readiness, publication and
+    // durable release. Only the synchronous config guard ended at admission.
+    drop(lifecycle);
     Ok(true)
 }
 
