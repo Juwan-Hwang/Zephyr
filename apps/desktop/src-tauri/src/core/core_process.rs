@@ -1735,6 +1735,22 @@ fn prune_runtime_core_logs(dir: &Path, keep_newest: usize) {
 /// unlink the file while `zephyr-mihomo.exe` is writing to it, while
 /// `read_core_log` and `export_logs` can still read it concurrently.
 pub(crate) fn open_log_file_for_append(log_path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    open_log_file(log_path, options)
+}
+
+/// Apply the same redirect and handle checks to historical logs as to writers.
+pub(super) fn open_log_file_for_read(log_path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    open_log_file(log_path, options)
+}
+
+fn open_log_file(
+    log_path: &Path,
+    mut options: std::fs::OpenOptions,
+) -> std::io::Result<std::fs::File> {
     let existing_meta = std::fs::symlink_metadata(log_path).ok();
     if existing_meta
         .as_ref()
@@ -1756,8 +1772,6 @@ pub(crate) fn open_log_file_for_append(log_path: &Path) -> std::io::Result<std::
         FILE_SHARE_WRITE,
     };
 
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
     #[cfg(unix)]
     {
         options.mode(0o600);

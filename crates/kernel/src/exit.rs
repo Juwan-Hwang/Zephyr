@@ -1,4 +1,4 @@
-//! Why a kernel exited, read from the tail of its log.
+//! Exit evidence and safe diagnostics from a supervised kernel.
 
 use serde::Serialize;
 
@@ -21,7 +21,34 @@ pub struct OutputEvent {
     code: &'static str,
 }
 
+const CATEGORIES: &[(&str, &str)] = &[
+    ("address already in use", "LISTENER_BUSY"),
+    ("permission denied", "PERMISSION_DENIED"),
+    ("database is locked", "CACHE_BUSY"),
+    ("Parse config error", "CONFIG_REJECTED"),
+    ("decode config", "CONFIG_REJECTED"),
+    ("[DNS]", "DNS"),
+    ("[TCP]", "TCP"),
+    ("[UDP]", "UDP"),
+    ("[TUN]", "TUN"),
+];
+
 impl OutputEvent {
+    /// Project both previously filtered records and legacy third-party output.
+    /// A log file may have been replaced. Never trust even a host-shaped line.
+    #[must_use]
+    pub fn from_log(line: &str) -> Self {
+        let mut event = Self::classify(line);
+        let saved = line
+            .trim_end()
+            .split_once(" msg=\"")
+            .and_then(|(_, value)| value.strip_suffix('"'));
+        if let Some((_, category)) = CATEGORIES.iter().find(|(_, known)| Some(*known) == saved) {
+            event.code = category;
+        }
+        event
+    }
+
     #[must_use]
     pub fn classify(line: &str) -> Self {
         let level = line.split_ascii_whitespace().take(3).find_map(|field| {
@@ -34,25 +61,10 @@ impl OutputEvent {
                 _ => return None,
             })
         });
-        let code = if line.contains("address already in use") {
-            "LISTENER_BUSY"
-        } else if line.contains("permission denied") {
-            "PERMISSION_DENIED"
-        } else if line.contains("database is locked") {
-            "CACHE_BUSY"
-        } else if line.contains("Parse config error") || line.contains("decode config") {
-            "CONFIG_REJECTED"
-        } else if line.contains("[DNS]") {
-            "DNS"
-        } else if line.contains("[TCP]") {
-            "TCP"
-        } else if line.contains("[UDP]") {
-            "UDP"
-        } else if line.contains("[TUN]") {
-            "TUN"
-        } else {
-            "KERNEL_OUTPUT"
-        };
+        let code = CATEGORIES
+            .iter()
+            .find_map(|(marker, code)| line.contains(marker).then_some(*code))
+            .unwrap_or("KERNEL_OUTPUT");
         Self {
             level: level.unwrap_or("info"),
             code,
@@ -73,6 +85,19 @@ impl OutputEvent {
 #[cfg(test)]
 mod tests {
     use super::OutputEvent;
+
+    #[test]
+    fn persisted_categories_round_trip_without_accepting_arbitrary_messages() {
+        for (marker, code) in super::CATEGORIES {
+            let raw = OutputEvent::classify(&format!("WARN {marker} password"));
+            let saved = format!(r#"time="secret" level=warning msg="{code}""#);
+            assert_eq!(OutputEvent::from_log(&saved), raw);
+        }
+        for forged in [r#"msg="DNS-secret""#, r#"msg="TCP" extra="secret""#] {
+            let event = OutputEvent::from_log(&format!("level=error {forged}"));
+            assert_eq!((event.level(), event.code()), ("error", "KERNEL_OUTPUT"));
+        }
+    }
 
     #[test]
     fn captured_lines_contribute_only_allowlisted_categories() {

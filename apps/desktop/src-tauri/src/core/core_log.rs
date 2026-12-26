@@ -2,26 +2,37 @@ use tauri::State;
 
 use super::{CoreState, ReadLogResult};
 
-/// Drain bytes from `reader` through the next `'\n'` (or EOF) without heap allocation,
-/// returning the number of bytes consumed.
-fn discard_until_newline<R: std::io::BufRead>(reader: &mut R) -> Result<u64, String> {
-    let mut skipped: u64 = 0;
-    loop {
-        let chunk = reader
-            .fill_buf()
-            .map_err(|e| format!("Failed to read log: {e}"))?;
-        if chunk.is_empty() {
-            return Ok(skipped);
-        }
-        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
-            let consume_len = pos + 1;
-            reader.consume(consume_len);
-            return Ok(skipped + consume_len as u64);
-        }
-        let chunk_len = chunk.len();
-        reader.consume(chunk_len);
-        skipped += chunk_len as u64;
+/// Keep one bounded prefix per physical record. Offsets count the original
+/// bytes, including invalid UTF-8 and any discarded suffix. Both the local
+/// viewer and aggregate export limit readers to a snapshot of the file size.
+pub(super) fn read_record(
+    reader: &mut impl std::io::BufRead,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<u64> {
+    use std::io::{BufRead as _, Read as _};
+    const LIMIT: u64 = 16 * 1024;
+    buf.clear();
+    let count = reader.by_ref().take(LIMIT).read_until(b'\n', buf)? as u64;
+    if count == LIMIT && !buf.ends_with(b"\n") {
+        return Ok(count + reader.skip_until(b'\n')? as u64);
     }
+    Ok(count)
+}
+
+fn local_line(buf: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(buf);
+    let event = zephyr_kernel::exit::OutputEvent::from_log(&raw);
+    let time = raw
+        .strip_prefix("time=\"")
+        .and_then(|rest| rest.split_once('"'))
+        .and_then(|(value, _)| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|date| date.to_utc().to_rfc3339())
+        .unwrap_or_default();
+    format!(
+        "time=\"{time}\" level={} msg=\"{}\"\n",
+        event.level(),
+        event.code()
+    )
 }
 
 /// Read lines from a log file starting at `start_offset`, up to `max_lines`.
@@ -33,7 +44,8 @@ fn read_log_file(
     start_offset: u64,
     max_lines: usize,
 ) -> Result<ReadLogResult, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("Failed to open log file: {e}"))?;
+    let file = super::core_process::open_log_file_for_read(path)
+        .map_err(|e| format!("Failed to open log file: {e}"))?;
 
     let metadata = file
         .metadata()
@@ -44,7 +56,7 @@ fn read_log_file(
     // the file was likely rotated. Signal the frontend to reset.
     let rotated = start_offset > file_size;
 
-    use std::io::{BufRead as _, Read as _, Seek as _, SeekFrom};
+    use std::io::{Read as _, Seek as _, SeekFrom};
     let mut reader = std::io::BufReader::new(file);
 
     if start_offset > 0 && !rotated {
@@ -57,34 +69,15 @@ fn read_log_file(
     let mut lines = Vec::with_capacity(capped_max_lines);
     let mut bytes_read = if rotated { 0 } else { start_offset };
 
-    const MAX_LINE_LENGTH: usize = 64 * 1024; // 64 KB per line
-
-    // Read raw bytes with a hard per-line cap: an offset can land inside a
-    // multi-byte character, the core may log non-UTF-8 text, and a single
-    // oversized line without '\n' must not cause unbounded allocation.
+    let mut reader = reader.take(file_size - bytes_read);
     let mut buf = Vec::new();
     for _ in 0..capped_max_lines {
-        buf.clear();
-        let read_limit = (MAX_LINE_LENGTH + 1) as u64;
-        match reader.by_ref().take(read_limit).read_until(b'\n', &mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                bytes_read += n as u64;
-                if n > MAX_LINE_LENGTH && buf.last() != Some(&b'\n') {
-                    bytes_read += discard_until_newline(&mut reader)?;
-                }
-                let truncated = buf.len() > MAX_LINE_LENGTH;
-                if truncated {
-                    buf.truncate(MAX_LINE_LENGTH);
-                }
-                let mut line = String::from_utf8_lossy(&buf).into_owned();
-                if truncated {
-                    line.push_str("... [truncated]");
-                }
-                lines.push(line);
-            }
-            Err(e) => return Err(format!("Failed to read log: {e}")),
+        let count = read_record(&mut reader, &mut buf).map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
         }
+        bytes_read += count;
+        lines.push(local_line(&buf));
     }
 
     Ok(ReadLogResult {
@@ -135,12 +128,41 @@ mod tests {
     use std::io::Write as _;
 
     #[test]
+    fn history_projects_each_record_before_returning_to_the_webview() {
+        let mut file = create_temp_log_file(
+            "time=\"2026-12-26T05:02:00+02:00\" level=error msg=\"CACHE_BUSY\"\r\n\
+             time=\"token\" level=warning msg=\"[TCP] https://secret.invalid\"\n",
+        );
+        file.write_all(b"\xfftoken=secret").unwrap();
+        let page = read_log_file(file.path(), 0, 10).unwrap();
+        assert_eq!(
+            page.lines,
+            [
+                "time=\"2026-12-26T03:02:00+00:00\" level=error msg=\"CACHE_BUSY\"\n",
+                "time=\"\" level=warning msg=\"TCP\"\n",
+                "time=\"\" level=info msg=\"KERNEL_OUTPUT\"\n",
+            ]
+        );
+        assert_eq!(page.next_offset, page.file_size);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_rejects_redirected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let file = create_temp_log_file("secret");
+        std::os::unix::fs::symlink(file.path(), &path).unwrap();
+        assert!(read_log_file(&path, 0, 1).is_err());
+    }
+
+    #[test]
     fn test_offset_inside_multibyte_char() {
-        let file = create_temp_log_file("节点一\nsecond\n");
+        let file = create_temp_log_file("节点一\nERROR [DNS] secret\n");
         // Byte 1 is inside the first three-byte character.
         let result = read_log_file(file.path(), 1, 10).unwrap();
         assert_eq!(result.lines.len(), 2);
-        assert_eq!(result.lines[1], "second\n");
+        assert_eq!(result.lines[1], "time=\"\" level=error msg=\"DNS\"\n");
     }
 
     fn create_temp_log_file(content: &str) -> tempfile::NamedTempFile {
@@ -151,23 +173,23 @@ mod tests {
 
     #[test]
     fn test_read_log_from_start() {
-        let file = create_temp_log_file("line1\nline2\nline3\n");
+        let file = create_temp_log_file("[TCP]\n[UDP]\n[DNS]\n");
         let result = read_log_file(file.path(), 0, 100).unwrap();
         assert_eq!(result.lines.len(), 3);
-        assert_eq!(result.lines[0], "line1\n");
-        assert_eq!(result.lines[1], "line2\n");
-        assert_eq!(result.lines[2], "line3\n");
+        assert_eq!(result.lines[0], "time=\"\" level=info msg=\"TCP\"\n");
+        assert_eq!(result.lines[1], "time=\"\" level=info msg=\"UDP\"\n");
+        assert_eq!(result.lines[2], "time=\"\" level=info msg=\"DNS\"\n");
         assert!(!result.has_more);
         assert!(!result.rotated);
     }
 
     #[test]
     fn test_read_log_with_offset() {
-        let file = create_temp_log_file("line1\nline2\nline3\n");
+        let file = create_temp_log_file("[TCP]\n[UDP]\n[DNS]\n");
         let result = read_log_file(file.path(), 6, 100).unwrap();
         assert_eq!(result.lines.len(), 2);
-        assert_eq!(result.lines[0], "line2\n");
-        assert_eq!(result.lines[1], "line3\n");
+        assert_eq!(result.lines[0], "time=\"\" level=info msg=\"UDP\"\n");
+        assert_eq!(result.lines[1], "time=\"\" level=info msg=\"DNS\"\n");
     }
 
     #[test]
@@ -175,8 +197,8 @@ mod tests {
         let file = create_temp_log_file("a\nb\nc\nd\ne\n");
         let result = read_log_file(file.path(), 0, 2).unwrap();
         assert_eq!(result.lines.len(), 2);
-        assert_eq!(result.lines[0], "a\n");
-        assert_eq!(result.lines[1], "b\n");
+        assert_eq!(result.next_offset, 4);
+        assert_eq!(result.lines, [local_line(b""), local_line(b"")]);
         assert!(result.has_more);
     }
 
@@ -235,7 +257,7 @@ mod tests {
         // Concurrent reader must succeed while the writer holds the append handle.
         let read_res = read_log_file(&path, 0, 100).unwrap();
         assert_eq!(read_res.lines.len(), 1);
-        assert!(read_res.lines[0].contains("core started"));
+        assert_eq!(read_res.lines[0], local_line(b""));
 
         // On Windows, omitting FILE_SHARE_DELETE prevents Storage Sense / external
         // cleaners from unlinking the active core log while mihomo is writing.
@@ -505,18 +527,17 @@ mod tests {
     #[test]
     fn test_read_log_oversized_line_truncated_and_advances_offset() {
         let oversized = "x".repeat(100 * 1024);
-        let content = format!("{oversized}\nafter-oversized\n");
+        let content = format!("{oversized}\nWARN [TUN] after-oversized\n");
         let file = create_temp_log_file(&content);
 
         let first = read_log_file(file.path(), 0, 1).unwrap();
         assert_eq!(first.lines.len(), 1);
-        assert!(first.lines[0].ends_with("... [truncated]"));
-        assert_eq!(first.lines[0].len(), 64 * 1024 + "... [truncated]".len());
+        assert_eq!(first.lines[0], local_line(b""));
         assert_eq!(first.next_offset, (oversized.len() + 1) as u64);
         assert!(first.has_more);
 
         let second = read_log_file(file.path(), first.next_offset, 10).unwrap();
-        assert_eq!(second.lines, vec!["after-oversized\n"]);
+        assert_eq!(second.lines, ["time=\"\" level=warning msg=\"TUN\"\n"]);
         assert!(!second.has_more);
         assert_eq!(second.next_offset, second.file_size);
     }
