@@ -13,11 +13,19 @@ pub enum NativeObservation {
 
 impl ManagedChild {
     pub(crate) fn native_current(&self, owner: ProcessOwner) -> bool {
+        self.current_native(owner).is_some()
+    }
+
+    pub(crate) fn native_version(&self, owner: ProcessOwner) -> Option<String> {
+        Some(self.current_native(owner)?.identity().version.raw.clone())
+    }
+
+    fn current_native(&self, owner: ProcessOwner) -> Option<Arc<CheckedConfig>> {
         self.0
             .lock()
             .ok()
             .and_then(|mut process| Self::receipt(&mut process, owner))
-            .is_some_and(|receipt| receipt.native_probes().is_some())
+            .filter(|receipt| receipt.native_probes().is_some())
     }
 
     fn receipt(process: &mut super::Process, owner: ProcessOwner) -> Option<Arc<CheckedConfig>> {

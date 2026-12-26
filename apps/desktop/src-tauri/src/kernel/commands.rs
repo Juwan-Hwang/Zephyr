@@ -1,9 +1,32 @@
 //! Kernel metadata for the active desktop session. The command never runs a
 //! child, reads a profile or returns raw diagnostics or controller credentials.
-use super::state::RunRef;
+use super::{state::RunRef, supervisor::native::NativeObservation};
+use crate::core_manager::core::session::{ExtensionSession, Mode};
 use crate::core_manager::{CoreData, CoreState};
 use serde::Serialize;
 use zephyr_kernel::{Kernel, KernelCaps, KernelKind, KernelSelection};
+
+/// A local handshake says nothing about external connectivity. A missing
+/// receipt on an extension must never restore the default controller surface.
+#[derive(Serialize, PartialEq, Eq, Debug)]
+#[serde(tag = "level", rename_all = "snake_case")]
+enum Evidence {
+    Stopped,
+    Unconfirmed,
+    Applied,
+    ProcessOnly,
+    LocalHandshakes { count: usize },
+    ManagedReady,
+}
+
+impl From<NativeObservation> for Evidence {
+    fn from(value: NativeObservation) -> Self {
+        match value {
+            NativeObservation::ProcessOnly => Self::ProcessOnly,
+            NativeObservation::LocalHandshakes(count) => Self::LocalHandshakes { count },
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,36 +38,102 @@ pub(crate) struct KernelInfo {
     run: Option<RunRef>,
     /// The bundled version is not proof of the installed version.
     version: Option<String>,
-    caps: KernelCaps,
+    /// None for native documents or an unconfirmed extension generation.
+    caps: Option<KernelCaps>,
+    evidence: Evidence,
+    native: bool,
     runtime_unconfirmed: bool,
     diagnostic_count: Option<usize>,
 }
 
 impl KernelInfo {
-    fn snapshot(core: &CoreData) -> Self {
-        let kernel = Kernel::default();
-        Self {
+    pub(super) fn snapshot(core: &CoreData, default: KernelSelection) -> Self {
+        let mut info = Self {
             kind: core.kernel(),
-            display_name: kernel.descriptor().display_name,
-            default: KernelSelection::MIHOMO,
+            display_name: core.kernel().id(),
+            default,
             profile_override: None,
             run: core.run_ref(),
             version: None,
-            caps: zephyr_kernel::Mihomo::default().static_caps(),
-            runtime_unconfirmed: core.runtime_reload_unconfirmed(),
-            diagnostic_count: core.applied().map(|config| config.report.diagnostics.len()),
+            caps: None,
+            evidence: Evidence::Unconfirmed,
+            native: false,
+            runtime_unconfirmed: true,
+            diagnostic_count: None,
+        };
+        if let Some(session) = core.extension_session() {
+            info.native = matches!(session.mode, Mode::Native { .. });
+            if info.extension(core, session).is_none() {
+                info.run = None;
+            }
+        } else if core.kernel() == KernelKind::Mihomo {
+            info.display_name = Kernel::default().descriptor().display_name;
+            info.caps = Some(zephyr_kernel::Mihomo::default().static_caps());
+            info.runtime_unconfirmed = core.runtime_reload_unconfirmed()
+                || core.started_at().is_some() != info.run.is_some();
+            if info.runtime_unconfirmed {
+                info.run = None;
+            } else {
+                info.evidence = if info.run.is_some() {
+                    Evidence::Applied
+                } else {
+                    Evidence::Stopped
+                };
+                info.diagnostic_count =
+                    core.applied().map(|config| config.report.diagnostics.len());
+            }
         }
+        info
+    }
+
+    fn extension(&mut self, core: &CoreData, session: &ExtensionSession) -> Option<()> {
+        if core.runtime_reload_unconfirmed()
+            || core.started_at().is_none()
+            || session.owner.run.instance != core.instance_revision()
+            || session.owner.run.durable().ok()? != session.snapshot.run
+        {
+            return None;
+        }
+        let child = core.process()?;
+        match &session.mode {
+            Mode::Native { evidence, .. } => {
+                self.version = Some(child.native_version(session.owner)?);
+                self.evidence = (*evidence).into();
+            }
+            #[cfg(target_os = "linux")]
+            Mode::Managed { audited, .. } => {
+                if !child.managed_current(session.owner, audited) {
+                    return None;
+                }
+                self.version = Some(audited.build().identity.version.raw.clone());
+                self.caps = Some(audited.static_caps());
+                self.diagnostic_count = Some(audited.report().diagnostics.len());
+                self.evidence = Evidence::ManagedReady;
+            }
+        }
+        self.runtime_unconfirmed = false;
+        Some(())
     }
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-pub(crate) fn get_kernel_info(state: tauri::State<'_, CoreState>) -> Result<KernelInfo, String> {
+pub(crate) fn get_kernel_info(
+    state: tauri::State<'_, CoreState>,
+    settings: tauri::State<'_, crate::SettingsState>,
+) -> Result<KernelInfo, String> {
+    let default = settings
+        .0
+        .lock()
+        .map_err(|_lock| "Kernel settings unavailable")?
+        .kernel;
     let core = state
         .0
         .lock()
         .map_err(|_error| "Kernel state unavailable")?;
-    Ok(KernelInfo::snapshot(&core))
+    let info = KernelInfo::snapshot(&core, default);
+    drop(core);
+    Ok(info)
 }
 
 #[cfg(test)]
@@ -54,14 +143,14 @@ mod tests {
     #[test]
     fn info_only_includes_confirmed_metadata() -> Result<(), serde_json::Error> {
         let mut core = CoreData::new();
-        let initial = KernelInfo::snapshot(&core);
+        let initial = KernelInfo::snapshot(&core, KernelSelection::MIHOMO);
         assert_eq!(initial.kind, KernelKind::Mihomo);
         assert_eq!(
-            initial.caps.control,
+            initial.caps.as_ref().unwrap().control,
             zephyr_kernel::ControlDialect::ClashMihomo
         );
         assert_eq!(
-            initial.caps.group_kinds,
+            initial.caps.as_ref().unwrap().group_kinds,
             &[
                 zephyr_kernel::GroupKind::Select,
                 zephyr_kernel::GroupKind::UrlTest,
@@ -71,17 +160,20 @@ mod tests {
         );
         assert!(initial.version.is_none());
         assert!(initial.run.is_none());
+        assert_eq!(initial.evidence, Evidence::Stopped);
         core.set_started_at(Some(std::time::Instant::now()));
         core.set_last_secret("private-token".to_owned());
         core.set_confirmed_runtime_config(Some("private-config".to_owned()));
-        let live = KernelInfo::snapshot(&core);
+        let live = KernelInfo::snapshot(&core, KernelSelection::MIHOMO);
         assert_eq!(live.run, core.run_ref());
+        assert_eq!(live.evidence, Evidence::Applied);
         assert_eq!(live.diagnostic_count, Some(0));
         assert!(!serde_json::to_string(&live)?.contains("private-"));
         core.mark_runtime_reload_unconfirmed();
-        let lost = KernelInfo::snapshot(&core);
+        let lost = KernelInfo::snapshot(&core, KernelSelection::MIHOMO);
         assert!(lost.runtime_unconfirmed);
         assert!(lost.run.is_none());
+        assert_eq!(lost.evidence, Evidence::Unconfirmed);
         assert!(lost.diagnostic_count.is_none());
         Ok(())
     }

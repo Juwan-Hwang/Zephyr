@@ -2369,6 +2369,22 @@ async fn prove_stream((mut client, mut peer): StreamPair) -> std::io::Result<()>
     .await?
 }
 
+fn published_info(core: &crate::core_manager::CoreData) -> serde_json::Value {
+    let info =
+        crate::kernel::commands::KernelInfo::snapshot(core, zephyr_kernel::KernelSelection::MIHOMO);
+    let value = serde_json::to_value(info).unwrap();
+    let serialized = value.to_string();
+    for private in [
+        "fixture",
+        "abcdefghijklmnopqrstuvwxyz012345",
+        "native.jsonc",
+        "domains.yaml",
+    ] {
+        assert!(!serialized.contains(private));
+    }
+    value
+}
+
 /// A, B and C reuse a single mixed listener. Only A has reached stability.
 /// C's crash must not promote B, even when B's observation fires late.
 #[tokio::test]
@@ -2448,6 +2464,15 @@ async fn official_bundled_native_managed_chain_restores_only_stable() -> TestRes
         let early = StabilityWindow::native(&live).unwrap();
         first.publish_replacing(live, (), Some(fallback))?;
         runtime.block_on(check_destination(mixed, &protected, true))?;
+        let raw_info = published_info(&state.lock().unwrap());
+        assert_eq!(raw_info["kind"], KernelKind::SingBox.id());
+        assert_eq!(raw_info["displayName"], KernelKind::SingBox.id());
+        assert_eq!(raw_info["native"], true);
+        assert_eq!(raw_info["evidence"]["level"], "local_handshakes");
+        assert!(raw_info["caps"].is_null());
+        assert!(raw_info
+            .get("version")
+            .is_some_and(serde_json::Value::is_string));
         let journal = store.read()?;
         let mut host = ManagedSlot::capture_for(
             &state,
@@ -2483,6 +2508,11 @@ async fn official_bundled_native_managed_chain_restores_only_stable() -> TestRes
             },
             inherited,
         )?;
+        let managed_info = published_info(&state.lock().unwrap());
+        assert_eq!(managed_info.get("version"), raw_info.get("version"));
+        assert_eq!(managed_info["caps"]["control"], "ClashSingBox");
+        assert_eq!(managed_info["native"], false);
+        assert_eq!(managed_info["evidence"]["level"], "managed_ready");
         drop(first_standby);
         assert!(early.promote(&mut store).is_err());
         runtime.block_on(check_destination(mixed, &control, true))?;
@@ -2490,6 +2520,9 @@ async fn official_bundled_native_managed_chain_restores_only_stable() -> TestRes
         let exit = crash_primary(&state, &mut exits, last)?;
         assert!(RetryRequest::schedule(&store, &exit).is_err());
         assert_eq!(runtime.block_on(window.tick()), Some(Health::Restore));
+        let exited = published_info(&state.lock().unwrap());
+        assert_eq!(exited["evidence"]["level"], "unconfirmed");
+        assert!(exited["caps"].is_null() && exited["run"].is_null());
         let expected = store.read()?;
         let mut restoring = ManagedSlot::capture_for(
             &state,
@@ -2527,6 +2560,7 @@ async fn official_bundled_native_managed_chain_restores_only_stable() -> TestRes
         let mut current = state.into_inner().unwrap();
         assert_eq!(current.run_ref(), Some(owner.run));
         assert!(current.extension_session().is_none());
+        assert_eq!(published_info(&current)["caps"]["control"], "ClashMihomo");
         runtime.block_on(exercise_local_rule(proxy))?;
         current.take_process().unwrap().terminate()?;
         store.require_retired()

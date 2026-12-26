@@ -52,6 +52,73 @@ pub use slots::translate_with_native;
 use crate::{BuildFeatures, Feature, ProbeSpec};
 use crate::{BuildIdentity, KernelKind, KernelVersion, Platform};
 
+/// Static ceiling for an audited managed configuration. Native documents
+/// grant no controller authority, even when they include a private API.
+#[cfg(feature = "singbox")]
+impl AuditedConfig {
+    #[must_use]
+    pub fn static_caps(&self) -> crate::KernelCaps {
+        managed_caps(self.build().identity.platform)
+    }
+}
+
+#[cfg(feature = "singbox")]
+const fn managed_caps(platform: Platform) -> crate::KernelCaps {
+    use crate::{
+        ConfigFormat, ControlDialect, GeoData, GroupKind, KernelCaps, LogFormat, ReloadKind,
+        RulesView,
+    };
+    KernelCaps {
+        kind: KernelKind::SingBox,
+        config_format: ConfigFormat::Json,
+        control: ControlDialect::ClashSingBox,
+        reload: match platform {
+            Platform::Linux | Platform::MacOs => ReloadKind::Signal,
+            Platform::Windows => ReloadKind::Restart,
+        },
+        reload_is_disruptive: true,
+        runtime_mode_switch: true,
+        runtime_tun_toggle: false,
+        configs_reports_listeners: false,
+        configs_reports_tun: false,
+        group_kinds: &[GroupKind::Select, GroupKind::UrlTest],
+        proxy_providers_api: false,
+        provider_healthcheck: false,
+        rules_view: RulesView::Canonical,
+        dns_query_api: true,
+        delay_accepts_http_url: false,
+        geodata: GeoData::RuleSetSrs,
+        log_format: LogFormat::SingBox,
+        tunnels: true,
+        diagnostic_listener: true,
+        unified_delay: false,
+        unsupported_proxy_types: &[],
+    }
+}
+
+#[cfg(all(test, feature = "singbox"))]
+#[test]
+fn managed_controller_is_never_a_listener_or_tun_authority() {
+    use crate::{ControlDialect, ReloadKind, RulesView};
+    for platform in [Platform::Linux, Platform::MacOs, Platform::Windows] {
+        let caps = managed_caps(platform);
+        assert_eq!(caps.kind, KernelKind::SingBox);
+        assert_eq!(caps.control, ControlDialect::ClashSingBox);
+        assert_eq!(caps.rules_view, RulesView::Canonical);
+        assert_eq!(
+            caps.reload == ReloadKind::Signal,
+            platform != Platform::Windows
+        );
+        assert!(caps.reload_is_disruptive);
+        assert!(
+            !caps.runtime_tun_toggle
+                && !caps.configs_reports_tun
+                && !caps.configs_reports_listeners
+        );
+        assert!(!caps.proxy_providers_api && !caps.provider_healthcheck);
+    }
+}
+
 pub(crate) const PROBE: ProbeSpec = ProbeSpec {
     version_args: &["version"],
     check_args: &["check", "-c", "config.json"],
