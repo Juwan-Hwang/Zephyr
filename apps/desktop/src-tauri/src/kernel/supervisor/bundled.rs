@@ -868,7 +868,7 @@ impl ClaimedRollback<'_> {
 }
 
 #[cfg(test)]
-pub(in crate::kernel) mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{fs, net::TcpListener, path::PathBuf, process::Stdio, time::Duration};
     use zephyr_kernel::Platform;
@@ -970,7 +970,7 @@ pub(in crate::kernel) mod tests {
         start_fixture(home, supervisor, mixed_port, protected, None).await
     }
 
-    pub(in crate::kernel) async fn switch_fixture(
+    pub(crate) async fn switch_fixture(
         home: &Path,
         blocked: u16,
         local_rule: bool,

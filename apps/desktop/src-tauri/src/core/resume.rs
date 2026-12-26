@@ -270,4 +270,53 @@ mod tests {
         core.mark_runtime_reload_unconfirmed();
         assert!(!same_delivery(&core, current, started, 1234, "test"));
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official unpacked baseline"]
+    async fn official_wake_requires_a_current_owned_controller() -> std::io::Result<()> {
+        use crate::kernel::supervisor::bundled::tests::switch_fixture;
+        use tokio::io::AsyncReadExt as _;
+        let home = tempfile::tempdir()?;
+        let core = switch_fixture(home.path(), 1, false).await?;
+        let state = CoreState(std::sync::Mutex::new(core));
+        let revision = network::revision();
+        let wake = Wake::capture(&state, revision).unwrap();
+        assert_eq!(wake.probe(&state).await, Health::Verified);
+        assert!(!wake.still_stalled(&state).await);
+        assert!(Wake::capture(&state, revision.wrapping_sub(1)).is_none());
+
+        // The process is still alive, but this socket belongs to the test.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        state.0.lock().unwrap().set_last_port(Some(port));
+        let foreign = Wake::capture(&state, revision).unwrap();
+        let receiver = async {
+            let (mut socket, _) = listener.accept().await?;
+            socket.read_to_end(&mut Vec::new()).await
+        };
+        let (result, bytes) = tokio::join!(
+            foreign.probe(&state),
+            tokio::time::timeout(Duration::from_secs(7), receiver),
+        );
+        assert_eq!(result, Health::Unknown);
+        assert_eq!(bytes??, 0);
+        assert!(!wake.current(&state));
+        {
+            let mut core = state.0.lock().unwrap();
+            core.set_last_port(Some(wake.port));
+            let delivery = core.applied().unwrap().text.as_ref().clone();
+            core.record_applied(
+                Some(delivery),
+                None,
+                zephyr_kernel::RenderReport::default(),
+                crate::kernel::state::EffectiveDns::default(),
+            );
+        }
+        assert!(!wake.still_stalled(&state).await);
+        assert_eq!(wake.probe(&state).await, Health::Unknown);
+        let next = Wake::capture(&state, revision).unwrap();
+        assert_eq!(next.probe(&state).await, Health::Verified);
+        Ok(())
+    }
 }
