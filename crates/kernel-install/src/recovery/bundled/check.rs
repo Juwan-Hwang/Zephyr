@@ -42,7 +42,7 @@ fn isolated(launch: &BundledLaunch, work: &Path, active: &dyn Fn() -> bool) -> i
     child
         .env_clear()
         .current_dir(work)
-        .stdin(launch.executable.try_clone()?)
+        .stdin(launch.installed.executable.try_clone()?)
         .args([
             "--unshare-all",
             "--die-with-parent",
@@ -433,7 +433,7 @@ impl BundledDelivery {
             let installed = temp
                 .persist_noclobber(&paths.rendered)
                 .map_err(|e| e.error)?;
-            self.check.launch.home.sync_all()?;
+            self.check.launch.installed.home.sync_all()?;
             let pinned = self.check.pin(active)?;
             if !pinned.same_file(&installed)? {
                 return Err(invalid());

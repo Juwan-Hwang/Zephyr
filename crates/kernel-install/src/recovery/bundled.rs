@@ -1,6 +1,6 @@
 //! Evidence for a disruptive handoff from an ordinary, unprivileged primary.
 //! Keep the actual file and working directory open across the admission wait.
-//! Ordinary startup and PUT do not construct this object.
+//! Ordinary startup only binds its installed executable and home to a check.
 #[cfg(target_os = "linux")]
 mod check;
 #[cfg(target_os = "linux")]
@@ -27,12 +27,57 @@ use std::{
 };
 use zephyr_kernel::{BuildIdentity, Kernel, KernelPaths, LaunchMode, LaunchSpec, Mihomo, Platform};
 
-/// Only constructed from host paths, current arguments and an embedded pin.
-/// Never reconstruct a command from an archived path or argument vector.
-pub struct BundledLaunch {
+/// A change detector for ordinary startup, including user-updated builds and
+/// privileged TUN launches. This does not grant extension or recovery rights.
+pub struct OrdinaryLaunch {
     home: File,
     executable: File,
     version: Version,
+}
+
+impl OrdinaryLaunch {
+    pub fn capture(home: &Path, exe: &Path) -> io::Result<Self> {
+        let filename = name(exe)?;
+        if !home.is_absolute()
+            || exe != home.join(filename)
+            || !Kernel::default()
+                .descriptor()
+                .is_binary_file(filename, Platform::current())
+        {
+            return Err(invalid());
+        }
+        let directory = open_root(home)?;
+        let executable = open_below(home, filename)?;
+        let meta = executable.metadata()?;
+        if !meta.is_file() || !(1..=MAX_UNPACKED).contains(&meta.len()) {
+            return Err(invalid());
+        }
+        let version = Version::read(&executable)?;
+        let receipt = Self {
+            home: directory,
+            executable,
+            version,
+        };
+        receipt.confirm(home, exe)?;
+        Ok(receipt)
+    }
+
+    pub fn confirm(&self, home: &Path, exe: &Path) -> io::Result<()> {
+        if exe.parent() != Some(home)
+            || directory_id(&self.home)? != directory_id(&open_root(home)?)?
+            || Version::read(&self.executable)? != self.version
+            || Version::read(&open_below(home, name(exe)?)?)? != self.version
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+/// Only constructed from host paths, current arguments and an embedded pin.
+/// Never reconstruct a command from an archived path or argument vector.
+pub struct BundledLaunch {
+    installed: OrdinaryLaunch,
     identity: BuildIdentity,
     paths: KernelPaths,
     run: LaunchSpec,
@@ -90,29 +135,16 @@ impl BundledLaunch {
     ) -> io::Result<Self> {
         check_native_privileges()?;
         let kernel = Kernel::default();
-        let filename = name(exe)?;
-        if !home.is_absolute()
-            || exe != home.join(filename)
-            || !kernel
-                .descriptor()
-                .is_binary_file(filename, Platform::current())
-        {
-            return Err(invalid());
-        }
+        let installed = OrdinaryLaunch::capture(home, exe)?;
         let paths = kernel.paths(exe, home);
         let run = kernel
             .launch(&paths, LaunchMode::Run, custom)
             .map_err(|_args| invalid())?;
-        let directory = open_root(home)?;
-        let executable = open_below(home, filename)?;
-        permissions(&executable)?;
-        let version = Version::read(&executable)?;
-        let plan =
-            Mihomo::installed_plan(&digest(&executable, active)?).map_err(|_pin| invalid())?;
+        permissions(&installed.executable)?;
+        let plan = Mihomo::installed_plan(&digest(&installed.executable, active)?)
+            .map_err(|_pin| invalid())?;
         let launch = Self {
-            home: directory,
-            executable,
-            version,
+            installed,
             identity: pinned_identity(&plan)?,
             paths,
             run,
@@ -125,14 +157,8 @@ impl BundledLaunch {
     /// replacement of either the executable or its containing directory.
     pub fn confirm(&self) -> io::Result<()> {
         check_native_privileges()?;
-        let home = &self.paths.home;
-        if directory_id(&self.home)? != directory_id(&open_root(home)?)?
-            || Version::read(&self.executable)? != self.version
-            || Version::read(&open_below(home, name(&self.paths.exe)?)?)? != self.version
-        {
-            return Err(invalid());
-        }
-        permissions(&self.executable)
+        self.installed.confirm(&self.paths.home, &self.paths.exe)?;
+        permissions(&self.installed.executable)
     }
 
     #[must_use]
@@ -159,7 +185,7 @@ impl BundledLaunch {
         let mut bytes = Vec::new();
         put(
             &mut bytes,
-            &serde_json::to_vec(&(&self.identity, directory_id(&self.home)?))
+            &serde_json::to_vec(&(&self.identity, directory_id(&self.installed.home)?))
                 .map_err(|_json| invalid())?,
         )?;
         for field in [
@@ -182,6 +208,34 @@ impl BundledLaunch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_check_expires_on_binary_or_home_replacement() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("home");
+        std::fs::create_dir(&home)?;
+        let filename = Kernel::default()
+            .descriptor()
+            .primary_binary_name(Platform::current());
+        let exe = home.join(filename);
+        std::fs::write(&exe, b"local")?;
+        let guard = OrdinaryLaunch::capture(&home, &exe)?;
+        guard.confirm(&home, &exe)?;
+        assert!(guard.confirm(root.path(), &exe).is_err());
+        assert!(OrdinaryLaunch::capture(root.path(), &exe).is_err());
+        #[cfg(unix)]
+        {
+            std::fs::rename(&exe, home.join("previous"))?;
+            std::fs::write(&exe, b"local")?;
+            assert!(guard.confirm(&home, &exe).is_err());
+            let new_guard = OrdinaryLaunch::capture(&home, &exe)?;
+            std::fs::rename(&home, root.path().join("previous"))?;
+            std::fs::create_dir(&home)?;
+            std::fs::rename(root.path().join("previous").join(filename), &exe)?;
+            assert!(new_guard.confirm(&home, &exe).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn unpinned_or_uncontrolled_launch_is_never_restorable() -> io::Result<()> {
