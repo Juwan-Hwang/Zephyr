@@ -266,7 +266,10 @@ mod tests {
         });
         assert!(result.is_err());
         super::compatible(home, bytes, None)?;
-        transient(home, bytes)?;
+        let mut child = start_transient(home, bytes, || {
+            std::process::Command::new("/bin/false").spawn()
+        })?;
+        assert!(!child.wait()?.success());
         assert!(super::compatible(home, bytes, None).is_err());
         Ok(())
     }

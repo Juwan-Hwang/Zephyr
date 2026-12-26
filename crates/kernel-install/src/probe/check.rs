@@ -808,7 +808,11 @@ mod tests {
         let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
         let archive = fs::read(Path::new(&releases).join(name))?;
         let probed = crate::StagedBuild::pinned(home.path(), kind, &archive)?.install()?;
-        let source = include_str!("testdata/managed-rule-provider.yaml");
+        let source = concat!(
+            include_str!("testdata/managed-rule-provider.yaml"),
+            "\ndns: {enable: true, enhanced-mode: fake-ip, nameserver: ['127.0.0.1:1153']}\n",
+            "profile: {store-fake-ip: false}\n",
+        );
         let host = managed::Host {
             profile_id: "test",
             controller_port: 19090,
@@ -854,6 +858,10 @@ mod tests {
             .map_err(|_issue| "rotate")?;
         assert!(!checked.checked_managed(&rotated));
         replay_managed(home.path(), source, &host, &checked, &config, &rotated)?;
+        let pool = checked.pool.ok_or("missing transient range")?;
+        assert!(checked.database.is_none());
+        drop(checked.primary_command()?);
+        cache::compatible(home.path(), pool, None)?;
         let (command, _lease) = checked.run_command()?;
         assert_eq!(command.get_program(), image);
         assert_eq!(command.get_current_dir(), Some(checked.working_directory()));
