@@ -8,7 +8,7 @@ import { COMMANDS } from '@zephyr/shared';
 import { validRun, covers } from './kernel-client/session.js';
 import {
     invoke, invokeWithStartTicket, refreshKernelSession, currentKernelSession,
-    readingKernelSession, coreReplacementInProgress,
+    readingKernelSession, coreReplacementInProgress, canFollowRun, replaceControllerSession,
 } from './api.js';
 
 export const transport = 'direct-clash';
@@ -25,8 +25,9 @@ export function ownsResume(run) {
 
 /** @param {unknown} run */
 export async function resumedSession(run) {
+    if (!validRun(run) || !canFollowRun(run) || coreReplacementInProgress()) return null;
     const session = await refreshKernelSession();
-    return session && ownsResume(run) ? session : null;
+    return session && session === currentKernelSession() && !coreReplacementInProgress() && ownsResume(run) ? session : null;
 }
 
 /** Events identify the operation that finished. A rollback and a retry
@@ -50,10 +51,12 @@ export async function reconcileKernelSession(source, payload) {
         const run = exit ? payload.owner.run : payload?.run;
         if (!validRun(run)) {
             // A failed cold recovery can have no published generation.
-            if (exit || live || payload?.status !== 'recovery_failed') return;
-        } else if (live && !covers(run, live)) return;
+            if (exit || live || readingKernelSession() || payload?.status !== 'recovery_failed') return;
+        } else if (!canFollowRun(run)) return;
         if (exit && live && run.instance === live.instance) {
-            // Abort the old requests before waiting for the startup lock.
+            // A restart will acquire its own session from the launch receipt.
+            // Retire the old requests without racing it for the startup lock.
+            if (coreReplacementInProgress()) return replaceControllerSession(null);
             await refreshKernelSession({ invalidate: true, notify: true });
             return;
         }

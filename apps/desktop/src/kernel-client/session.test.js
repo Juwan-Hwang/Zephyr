@@ -421,4 +421,39 @@ describe('ordinary start receipt', () => {
         expect(client.currentKernelSession()).toBe(current);
         expect(invoke).toHaveBeenCalledOnce();
     });
+
+    it('parks on the old exit without requesting credentials during a frontend restart', async () => {
+        const start = Promise.withResolvers();
+        const next = ordinary(9);
+        const invoke = vi.fn().mockResolvedValueOnce(ordinary(8)).mockReturnValueOnce(start.promise)
+            .mockResolvedValueOnce(next);
+        const client = await setup(invoke);
+        const { info } = await client.refreshKernelSession();
+        const pending = client.restartCore('verified.yaml');
+        await client.reconcileKernelSession('kernel-exited', { owner: { role: 'primary', run: info.run } });
+        await expect(client.getConnections()).rejects.toThrow('unavailable');
+        expect(await client.resumedSession(info.run)).toBeNull();
+        expect(invoke).toHaveBeenCalledTimes(2);
+        start.resolve({ run: next.info.run });
+        await expect(pending).resolves.toMatchObject({ run: next.info.run });
+        expect(client.ownsResume(next.info.run)).toBe(true);
+    });
+
+    it('ignores retired events while reading the same-port launch receipt outside restartCore', async () => {
+        const read = Promise.withResolvers();
+        const next = ordinary(9);
+        const invoke = vi.fn().mockResolvedValueOnce(ordinary(8)).mockReturnValueOnce(read.promise);
+        const client = await setup(invoke);
+        const { info } = await client.refreshKernelSession();
+        const { attachStartedCore } = await import('../api.js');
+        const pending = attachStartedCore({ run: next.info.run });
+        await client.reconcileKernelSession('kernel-exited', { owner: { role: 'primary', run: info.run } });
+        await client.reconcileKernelSession('kernel-transition', { status: 'rolled_back', run: info.run });
+        await client.reconcileKernelSession('kernel-transition', { status: 'recovery_failed' });
+        expect(await client.resumedSession(info.run)).toBeNull();
+        expect(invoke).toHaveBeenCalledTimes(2);
+        read.resolve(next);
+        await expect(pending).resolves.toMatchObject({ run: next.info.run });
+        expect(client.ownsResume(next.info.run)).toBe(true);
+    });
 });

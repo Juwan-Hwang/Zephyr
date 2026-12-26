@@ -410,6 +410,14 @@ export function readingKernelSession() {
   return pendingSessionRead === sessionRead && pendingSessionRead !== 0;
 }
 
+/** A launch receipt advances the floor even while its controller is parked.
+ * A delayed notification for the retired process must not cancel that read.
+ * @param {import('./kernel-client/session.js').RunRef} run
+ */
+export function canFollowRun(run) {
+  return !latestRun || covers(run, latestRun);
+}
+
 function dialect() {
   return published?.info.caps?.control ?? 'ClashMihomo';
 }
@@ -420,7 +428,7 @@ function dialect() {
  */
 export async function refreshKernelSession({ invalidate = false, receipt, notify = false } = {}) {
   if (validRun(receipt)) {
-    if (latestRun && !covers(receipt, latestRun)) return null;
+    if (!canFollowRun(receipt)) return null;
     latestRun = Object.freeze({ ...receipt });
   }
   const previous = published?.info;
