@@ -13,6 +13,7 @@ import {
     settleProxySwitches,
     coreReplacements,
     bundledWriteRun,
+    ownsWriteRun,
 } from '../api.js';
 import { switchProxyResult, getProxies } from '../kernel-client.js';
 import { fetchProxyGroups } from './proxy-groups.js';
@@ -56,6 +57,7 @@ export async function applyMode(mode, { silent = false } = {}) {
     const run = bundledWriteRun();
     if (!run) return false;
     const coreBefore = coreReplacements();
+    const currentRun = () => coreReplacements() === coreBefore && ownsWriteRun(run);
     const container = document.getElementById('mode-selector-container');
     /** @type {Record<string, string>} */
     const t = /** @type {Record<string, string>} */ (/** @type {any} */ (translations)[currentLang] || /** @type {any} */ (translations).en);
@@ -76,7 +78,7 @@ export async function applyMode(mode, { silent = false } = {}) {
         // does nothing once another one runs (a resume restart that loaded
         // a fallback profile, say). null: unreadable, nothing is carried.
         const profileBefore = await readRunningProfile();
-        if (coreBefore !== coreReplacements()) return false;
+        if (!currentRun()) return false;
         // 1. Capture current node for inheritance
         let nodeToInherit = null;
         try {
@@ -92,11 +94,11 @@ export async function applyMode(mode, { silent = false } = {}) {
         // happens under the restore lock; otherwise an in-flight
         // fallback restore could overwrite the user's choice. The
         // backend persists the accepted mode to settings.json itself.
-        if (coreBefore !== coreReplacements()) return false;
+        if (!currentRun()) return false;
         try {
             await invoke(COMMANDS.SWITCH_MODE, { mode, run });
         } catch (err) {
-            if (coreBefore !== coreReplacements()) return false;
+            if (!currentRun()) return false;
             // The backend can apply the mode to the core and still fail
             // (e.g. the settings write failed after the core PUT), so
             // reconcile the buttons with the live core instead of leaving
@@ -114,7 +116,7 @@ export async function applyMode(mode, { silent = false } = {}) {
         // Publish the new mode before any further await, so a
         // syncCoreConfig() already in flight sees the switch and does
         // not roll the UI and tray back to the old mode.
-        if (coreBefore !== coreReplacements()) return false;
+        if (!currentRun()) return false;
         appStore.set('currentOutboundMode', mode);
         // The backend writes settings.json, so drop the cached snapshot:
         // other readers take the mode from `getSettingsCached()`.
@@ -124,8 +126,8 @@ export async function applyMode(mode, { silent = false } = {}) {
         // 3. Existing connections keep their route. Carry the selection for
         // new connections only. The mode switch already succeeded,
         // so a failed inheritance must not fail the whole action.
-        const inherited = await carryNodeOver(nodeToInherit, mode, { revisionBefore, switchMark, groupBefore, profileBefore, coreBefore });
-        if (coreBefore !== coreReplacements()) return false;
+        const inherited = await carryNodeOver(nodeToInherit, mode, { revisionBefore, switchMark, groupBefore, profileBefore, currentRun });
+        if (!currentRun()) return false;
 
         import('./proxies.js').then(m => m.refreshProxies()).catch(() => {});
         if (!inherited && !silent) {
@@ -146,18 +148,18 @@ export async function applyMode(mode, { silent = false } = {}) {
  * Carry the previously selected node into the group the new mode exposes.
  * @param {string|null} nodeToInherit
  * @param {string} mode
- * @param {{ revisionBefore: number, switchMark: number, groupBefore: any, profileBefore: string|null, coreBefore: number }} marks
+ * @param {{ revisionBefore: number, switchMark: number, groupBefore: any, profileBefore: string|null, currentRun: () => boolean }} marks
  *   knownSelectionRevision(), proxySwitchMark(), the open group and the
  *   running profile, all taken before the node was read
  * @returns {Promise<boolean>} false when the node could not be carried over
  */
-async function carryNodeOver(nodeToInherit, mode, { revisionBefore, switchMark, groupBefore, profileBefore, coreBefore }) {
+async function carryNodeOver(nodeToInherit, mode, { revisionBefore, switchMark, groupBefore, profileBefore, currentRun }) {
     // A built-in selection (GLOBAL's default DIRECT, say) is not a node the
     // user picked, so there is nothing to carry over or to report as lost.
     if (!nodeToInherit || mode === 'direct'
         || SPECIAL_PROXY_NAMES.has(String(nodeToInherit).toUpperCase())) {
         if (mode === 'global' && appStore.get('currentOutboundMode') === mode
-            && appStore.get('uiGroupName') === groupBefore && coreReplacements() === coreBefore) {
+            && appStore.get('uiGroupName') === groupBefore && currentRun()) {
             appStore.set('uiGroupName', 'GLOBAL');
         }
         return true;
@@ -171,7 +173,7 @@ async function carryNodeOver(nodeToInherit, mode, { revisionBefore, switchMark, 
             // Use uiGroupName from resolver for accurate group targeting
             const targetGroup = resultAfter.uiGroupName || resultAfter.mainGroup;
             if (!targetGroup) return true;
-            return await switchCarriedNode(targetGroup, nodeToInherit, { groupBefore, revisionBefore, switchMark, profileBefore, coreBefore });
+            return await switchCarriedNode(targetGroup, nodeToInherit, { groupBefore, revisionBefore, switchMark, profileBefore, currentRun });
         }
         // The previous node is not present in the target group, so it cannot
         // carry over and the group keeps its default selection. (When the group
@@ -211,13 +213,13 @@ function newerChoiceSince(revisionBefore, profile, node) {
  * than the one the node was read from.
  * @param {string} targetGroup
  * @param {string} node
- * @param {{ groupBefore: any, revisionBefore: number, switchMark: number, profileBefore: string|null, coreBefore: number }} before
+ * @param {{ groupBefore: any, revisionBefore: number, switchMark: number, profileBefore: string|null, currentRun: () => boolean }} before
  *   what was open, known and running when the carry started
  * @returns {Promise<boolean>} whether the node is carried over (or a newer choice stands)
  */
-async function switchCarriedNode(targetGroup, node, { groupBefore, revisionBefore, switchMark, profileBefore, coreBefore }) {
+async function switchCarriedNode(targetGroup, node, { groupBefore, revisionBefore, switchMark, profileBefore, currentRun }) {
     if (profileBefore === null) return false;
-    if (coreReplacements() !== coreBefore) return true;
+    if (!currentRun()) return true;
     const profile = await readRunningProfile();
     if (profile === null) return false;
     // Another profile came up since the node was read: the node is not one
@@ -237,7 +239,7 @@ async function switchCarriedNode(targetGroup, node, { groupBefore, revisionBefor
     if (proxySwitchedSince(switchMark, 0, { landedOnly: true })) return true;
     // Checked again after that wait: the core may have been replaced, or
     // another profile brought up, or a choice recorded, while it ran.
-    if (coreReplacements() !== coreBefore) {
+    if (!currentRun()) {
         modesLogger.info('Node not carried over: the core changed while switches settled');
         return true;
     }
@@ -250,7 +252,7 @@ async function switchCarriedNode(targetGroup, node, { groupBefore, revisionBefor
         return true;
     }
     if (profile && newerChoiceSince(revisionBefore, profile, node)) return true;
-    if (coreReplacements() !== coreBefore) return true;
+    if (!currentRun()) return true;
     // Checked again when its turn comes: a node switch started since the
     // checks above (the user's pick, made while the profile was read, goes
     // out first) and taken by the core stays, as before. A core restart
@@ -258,7 +260,7 @@ async function switchCarriedNode(targetGroup, node, { groupBefore, revisionBefor
     const result = await switchProxyResult(targetGroup, node, {
         // A choice recorded since (a delayed save of a switch the core took
         // before switchMark) is newer than the carried node too.
-        canSend: () => !proxySwitchedSince(switchMark, 1, { landedOnly: true, ownInFlight: 1 })
+        canSend: () => currentRun() && !proxySwitchedSince(switchMark, 1, { landedOnly: true, ownInFlight: 1 })
             && !(profile && newerChoiceSince(revisionBefore, profile, node)),
     });
     if (result.reason === SWITCH_BUSY) {
@@ -278,7 +280,7 @@ async function switchCarriedNode(targetGroup, node, { groupBefore, revisionBefor
     // A group the user opened since the carry started stays open, and a
     // core that replaced this one meanwhile (whose profile may not have the
     // group) leaves the page to follow it.
-    if (appStore.get('uiGroupName') === groupBefore && coreReplacements() === coreBefore) {
+    if (appStore.get('uiGroupName') === groupBefore && currentRun()) {
         appStore.set('uiGroupName', targetGroup);
     }
     // Saved like any other choice: a restart restores it, and a profile
@@ -286,12 +288,12 @@ async function switchCarriedNode(targetGroup, node, { groupBefore, revisionBefor
     // the same profile still runs and no newer choice came in for it.
     // A core replaced during the switch runs its own selection, whatever
     // profile it loaded.
-    if (profile && await readRunningProfile() === profile && coreReplacements() === coreBefore) {
+    if (profile && await readRunningProfile() === profile && currentRun()) {
         const { saveProxySelection } = await import('./proxy-memory.js');
         // Checked after the import, right before the save (it records
         // first): a choice recorded while the module loaded is newer, and a
         // core that replaced this one meanwhile runs its own selection.
-        if (!newerChoiceSince(revisionBefore, profile, node) && coreReplacements() === coreBefore) {
+        if (!newerChoiceSince(revisionBefore, profile, node) && currentRun()) {
             await saveProxySelection(profile, { group: targetGroup, node });
         }
     }

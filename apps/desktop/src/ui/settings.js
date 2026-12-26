@@ -22,6 +22,7 @@ import {
     openPrismFolder,
     attachStartedCore,
     bundledWriteRun,
+    ownsWriteRun,
     coreReplacements,
     speedTestReadyGeneration,
 } from '../api.js';
@@ -2815,7 +2816,7 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     let defaultMode;
                     try {
                         defaultMode = await invoke(COMMANDS.SWITCH_MODE, { clearPreference: true, run });
-                        if (generation !== coreReplacements()) throw new Error('Core changed during mode reset');
+                        if (generation !== coreReplacements() || !ownsWriteRun(run)) throw new Error('Core changed during mode reset');
                     } finally {
                         appStore.set('isNetworkUpdating', false);
                     }

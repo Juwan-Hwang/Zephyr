@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const api = {
     invoke: vi.fn(),
+    ownsWriteRun: vi.fn(() => true),
     bundledWriteRun: vi.fn(() => ({ session: 'local', instance: 2, apply: 3 })),
     closeAllConnections: vi.fn(async () => {}),
     // The raw send; switchProxyResult below checks canSend at its turn first.
@@ -36,6 +37,7 @@ describe('carrying the node over on a mode switch', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         api.coreReplacements.mockReturnValue(0);
+        api.ownsWriteRun.mockReturnValue(true);
         api.proxySwitchedSince.mockReset();
         api.proxySwitchedSince.mockReturnValue(false);
         appStore.set('isNetworkUpdating', false);
@@ -80,6 +82,16 @@ describe('carrying the node over on a mode switch', () => {
         expect(appStore.get('isNetworkUpdating')).toBe(false);
         expect(api.switchProxy).not.toHaveBeenCalled();
         expect(api.closeAllConnections).not.toHaveBeenCalled();
+    });
+
+    it('does not carry a node after a same-process reload while reading the target', async () => {
+        groups.fetchProxyGroups.mockReset().mockResolvedValueOnce({ current: 'node-b.example.com' })
+            .mockImplementationOnce(async () => {
+                api.ownsWriteRun.mockReturnValue(false);
+                return { current: 'other', uiGroupName: 'Proxy', proxies: ['node-b.example.com'] };
+            });
+        await expect(applyMode('rule')).resolves.toBe(false);
+        expect(api.switchProxy).not.toHaveBeenCalled();
     });
 
     it.each([null, 'DIRECT', 'REJECT'])('opens GLOBAL when %s does not need carrying', async (current) => {

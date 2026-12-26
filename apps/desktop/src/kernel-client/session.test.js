@@ -409,6 +409,37 @@ describe('ordinary start receipt', () => {
         expect(fetch.mock.calls[0][1].headers.Authorization).toBe('Bearer new-token');
     });
 
+    it.each(['prism_rebuild', 'apply_runtime_dns', 'update_config'])('reads the approved apply before %s returns to selection recovery', async command => {
+        const previous = ordinary(8);
+        const next = ordinary(8);
+        next.info.run.apply++;
+        const reply = command === 'apply_runtime_dns' ? undefined : { hot_reload_success: true };
+        const invoke = vi.fn().mockResolvedValueOnce(previous).mockResolvedValueOnce(reply)
+            .mockResolvedValueOnce(next).mockResolvedValueOnce(false);
+        const client = await setup(invoke);
+        const api = await import('../api.js');
+        await client.refreshKernelSession();
+        const process = api.coreReplacements();
+        const pass = api.getLatencyTestSignal();
+        expect(await api.invoke(command)).toBe(reply);
+        expect(api.coreReplacements()).toBe(process);
+        expect(pass.aborted).toBe(true);
+        expect(api.ownsWriteRun(previous.info.run)).toBe(false);
+        expect(api.ownsWriteRun(next.info.run)).toBe(true);
+        expect((await api.switchProxyResult('GLOBAL', 'B')).ok).toBe(true);
+        expect(invoke).toHaveBeenLastCalledWith('switch_global_node', { name: 'B', run: next.info.run });
+    });
+
+    it('does not reread or retire the session when a candidate was rejected', async () => {
+        const invoke = vi.fn().mockResolvedValueOnce(ordinary(8)).mockResolvedValueOnce({ hot_reload_success: false });
+        const client = await setup(invoke);
+        const api = await import('../api.js');
+        const previous = await client.refreshKernelSession();
+        await api.invoke('prism_rebuild');
+        expect(client.currentKernelSession()).toBe(previous);
+        expect(invoke).toHaveBeenCalledTimes(2);
+    });
+
     it('refuses a delayed start after a newer process has taken the same controller', async () => {
         const live = ordinary(9);
         const invoke = vi.fn().mockResolvedValueOnce(live);

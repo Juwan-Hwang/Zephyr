@@ -190,8 +190,26 @@ const _t = typeof window !== 'undefined' ? window.__TAURI_INTERNALS__ : undefine
  */
 function invoke(cmd, args) {
   if (!_t?.invoke) throw new Error('[API] Tauri IPC not available');
-  return _t.invoke(cmd, args);
+  if (!reloadCommands.has(cmd)) return _t.invoke(cmd, args);
+  const run = bundledWriteRun();
+  const result = _t.invoke(cmd, args);
+  if (!run) return result;
+  // A subsequent selection restore must target the confirmed PUT. A missed
+  // event or the heartbeat can arrive after that restore would have run.
+  return result.then(async (/** @type {any} */ reply) => {
+    const changed = cmd === COMMANDS.APPLY_RUNTIME_DNS || reply?.hot_reload_uncertain === true
+      || (reply?.status?.hot_reload_success ?? reply?.hot_reload_success) === true
+      || (reply?.configModified && reply?.reloaded !== false);
+    if (changed && ownsWriteRun(run)) await refreshKernelSession({ notify: true });
+    return reply;
+  });
 }
+
+/** @type {Set<string>} */
+const reloadCommands = new Set([
+  COMMANDS.UPDATE_CONFIG, COMMANDS.APPLY_RUNTIME_DNS, COMMANDS.PRISM.REBUILD, COMMANDS.PRISM.APPLY,
+  COMMANDS.OVERRIDE.SET_CONTENT, COMMANDS.OVERRIDE.REFRESH_REMOTE, COMMANDS.OVERRIDE.APPLY_ALL,
+]);
 
 /** A Tauri Channel<String> with exactly one start ticket. The end frame
  * can precede the message. Release the callback even on an IPC error.
@@ -387,14 +405,17 @@ export function replaceControllerSession(controller, readOnly = false) {
   appStore.set('kernelControl', valid && !readOnly ? 'ClashMihomo' : null);
 }
 
-/** @param {import('./kernel-client/session.js').Controller|null} controller @param {boolean} readOnly */
-function replaceTransport(controller, readOnly) {
+/** @param {import('./kernel-client/session.js').Controller|null} controller @param {boolean} readOnly
+ * @param {boolean} [sameProcess] */
+function replaceTransport(controller, readOnly, sameProcess = false) {
   const retired = requests;
   requests = new AbortController();
   BASE_URL = controller ? 'http://127.0.0.1:' + controller.port : '';
   _state.secret = controller?.secret ?? '';
   _state.readOnly = !controller || readOnly;
-  noteCoreReplaced();
+  // A profile recovery owns its process across its own Prism and DNS PUTs.
+  // Each PUT still retires requests, streams, provider reads and queued writes.
+  if (!sameProcess) noteCoreReplaced();
   setCoreReachable(!!controller);
   clearProviderCache();
   replaceTrafficSession(controller);
@@ -413,6 +434,12 @@ export function bundledWriteRun() {
   const info = published?.info;
   return !_state.readOnly && !coreReplacementInProgress() && info?.caps?.control === 'ClashMihomo'
     && validRun(info.run) ? info.run : null;
+}
+
+/** @param {import('./kernel-client/session.js').RunRef} expected */
+export function ownsWriteRun(expected) {
+  const run = bundledWriteRun();
+  return !!run && covers(run, expected) && covers(expected, run);
 }
 
 export function readingKernelSession() {
@@ -480,7 +507,9 @@ async function readKernelSession(read, invalidate, notify, previous) {
     if (run) latestRun = Object.freeze(run);
     const activeConfig = typeof response.activeConfig === 'string' ? response.activeConfig : null;
     published = Object.freeze({ info: Object.freeze(info), facts: Object.freeze(facts), activeConfig });
-    if (!unchanged && (controller || BASE_URL)) replaceTransport(controller, control !== 'ClashMihomo');
+    const sameProcess = !invalidate && sameTransport && control === 'ClashMihomo'
+      && previous?.run?.instance === run?.instance;
+    if (!unchanged && (controller || BASE_URL)) replaceTransport(controller, control !== 'ClashMihomo', sameProcess);
     appStore.set({ kernel: info.kind, kernelControl: control });
     if (notify && !unchanged) {
       if (run && previous?.run?.instance !== run.instance) {
@@ -1008,7 +1037,7 @@ export async function switchProxyResult(group, name, options = {}) {
   // Capture its invalidation before waiting for this group's earlier switches.
   const providersGeneration = _providerGen;
   const selectionGeneration = _selectionGen;
-  const outdated = () => _state.readOnly || (desktop && !run) || generation !== coreGeneration
+  const outdated = () => _state.readOnly || (desktop && (!run || !ownsWriteRun(run))) || generation !== coreGeneration
     || providersGeneration !== _providerGen || restartsRunning > 0;
   // Whether the request went out: one that failed after that (no answer)
   // may still have been applied by the core.
