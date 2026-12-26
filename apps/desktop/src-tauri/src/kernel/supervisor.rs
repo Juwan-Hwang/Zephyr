@@ -120,6 +120,12 @@ impl Process {
     fn publish(&mut self, status: ExitStatus) {
         // Taking the registration gives the monitor, liveness queries and
         // synchronous stop one shared delivery point, whichever reaps first.
+        if let (true, Some(checked), Some(writer)) = (status.success(), &self.checked, &self.writer)
+        {
+            // The durable active marker blocks reuse if sealing fails. An
+            // abnormal exit cannot attest that the last mappings were flushed.
+            let _ = checked.finish_runtime_cache(writer);
+        }
         // Release the Windows deny-delete handle and its candidate link
         // before the profile writer is available to a replacement process.
         #[cfg(windows)]

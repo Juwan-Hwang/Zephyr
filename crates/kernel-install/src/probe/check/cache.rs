@@ -223,7 +223,22 @@ impl Binding {
         Ok((binding, lease))
     }
 
+    pub(super) fn spawn<T>(&self, create: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let (home, name) = self.location()?;
+        history::spawn(home, name, create)
+    }
+
+    pub(super) fn finish(&self) -> io::Result<()> {
+        let (home, name) = self.location()?;
+        history::finish(home, name)
+    }
+
     pub(super) fn verify(&self) -> io::Result<()> {
+        let (home, name) = self.location()?;
+        history::verify(home, name)
+    }
+
+    fn location(&self) -> io::Result<(&Path, &str)> {
         #[cfg(windows)]
         hardlink::verify(&self.database, &self.path, &self.link)?;
         #[cfg(unix)]
@@ -242,7 +257,7 @@ impl Binding {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(invalid)?;
-        history::verify(home, name)
+        Ok((home, name))
     }
 }
 
@@ -367,7 +382,7 @@ mod tests {
         compatible(home, &original)?;
         assert!(!home.join(".fake-ip").exists());
         let (binding, lease) = Binding::attach(home, work.path(), &original)?;
-        std::fs::write(&binding.link, b"previous")?;
+        binding.spawn(|| std::fs::write(&binding.link, b"previous"))?;
         let blocked = [
             "c612000111",
             "c61200010f",
@@ -384,6 +399,7 @@ mod tests {
         // Model a concurrent fork retaining this descriptor through the
         // next admission, without introducing a timing-dependent subprocess.
         let inherited = lease.0.as_ref().ok_or_else(invalid)?.try_clone()?;
+        binding.finish()?;
         drop(lease);
         for pool in blocked {
             assert_eq!(
@@ -401,6 +417,44 @@ mod tests {
     }
 
     #[test]
+    fn offline_mapping_must_match_the_last_clean_exit_including_in_place_changes() -> io::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let name = format!("fakeip-{}-c612000110.db", "4".repeat(64));
+        let first = tempfile::tempdir_in(home)?;
+        let (binding, lease) = Binding::attach(home, first.path(), &name)?;
+        assert!(binding.spawn(|| Err::<(), _>(invalid())).is_err());
+        binding.spawn(|| fs::write(&binding.link, b"old"))?;
+        binding.finish()?;
+        drop(lease);
+        let second = tempfile::tempdir_in(home)?;
+        let (next, writer) = Binding::attach(home, second.path(), &name)?;
+        next.spawn(|| fs::write(&next.link, b"new"))?;
+        compatible(home, &name)?;
+        next.finish()?;
+        drop(writer);
+        for bytes in [b"".as_slice(), b"old", b"bad"] {
+            fs::write(&next.path, bytes)?;
+            assert!(compatible(home, &name).is_err());
+            let work = tempfile::tempdir_in(home)?;
+            assert!(Binding::attach(home, work.path(), &name).is_err());
+            assert!(!work.path().join(&name).exists());
+        }
+        fs::write(&next.path, b"new")?;
+        compatible(home, &name)?;
+        let last = tempfile::tempdir_in(home)?;
+        let (live, owner) = Binding::attach(home, last.path(), &name)?;
+        live.spawn(|| Ok(()))?;
+        // Crash before the checkpoint. Even unchanged bytes are inconclusive.
+        drop(owner);
+        assert!(compatible(home, &name).is_err());
+        let work = tempfile::tempdir_in(home)?;
+        assert!(Binding::attach(home, work.path(), &name).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn only_one_active_writer_per_profile_and_no_aliasing() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let home = root.path();
@@ -409,7 +463,7 @@ mod tests {
         let name = format!("fakeip-{}-c612000110.db", "a".repeat(64));
         let attach = |dir: &Path| Binding::attach(home, dir, &name);
         let (binding, lease) = attach(work.path())?;
-        fs::write(&binding.link, b"first")?;
+        binding.spawn(|| fs::write(&binding.link, b"first"))?;
         assert_eq!(
             attach(next.path()).err().map(|error| error.kind()),
             Some(io::ErrorKind::WouldBlock)
@@ -428,6 +482,7 @@ mod tests {
         let disjoint = other.replace("c612", "c613");
         let (unrelated, _lock) = Binding::attach(home, next.path(), &disjoint)?;
         assert_eq!(unrelated.database.metadata()?.len(), 0);
+        binding.finish()?;
         drop(lease);
         let (reopened, _lease) = attach(next.path())?;
         assert_eq!(fs::read(&reopened.link)?, b"first");

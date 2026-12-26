@@ -457,11 +457,28 @@ impl CheckedConfig {
         command: &mut std::process::Command,
     ) -> io::Result<std::process::Child> {
         #[cfg(feature = "singbox")]
-        if let Some(pool) = self.pool.filter(|_| self.database.is_none()) {
+        if let Some(pool) = self.pool {
+            if self.database.is_some() {
+                let binding = self.binding.as_ref().ok_or_else(invalid)?;
+                return binding.spawn(|| command.spawn());
+            }
             let root = &self.probed.build.root;
             return cache::start_transient(root, pool, || command.spawn());
         }
         command.spawn()
+    }
+
+    /// Only the supervisor which reaped a clean exit can seal the previous
+    /// mappings. A failed checkpoint leaves the range unavailable for reuse.
+    #[cfg(feature = "singbox")]
+    pub fn finish_runtime_cache(&self, lease: &RuntimeLease) -> io::Result<()> {
+        if let Some(binding) = &self.binding {
+            if lease.0.is_none() {
+                return Err(invalid());
+            }
+            binding.finish()?;
+        }
+        Ok(())
     }
 
     /// Recheck after waiting for lifecycle admission. Another plan may

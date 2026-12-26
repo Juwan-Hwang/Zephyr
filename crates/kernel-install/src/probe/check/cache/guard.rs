@@ -157,7 +157,8 @@ mod tests {
         let attach = |dir: &Path| super::super::Binding::attach(home, dir, &name);
         capture()?.confirm()?;
         let (running, writer) = attach(work.path())?;
-        fs::write(&running.link, b"assigned")?;
+        running.spawn(|| fs::write(&running.link, b"assigned"))?;
+        running.finish()?;
         let db = home.join(".fake-ip").join(&name);
         let saved = home.join("original");
         fs::rename(&db, &saved)?;
@@ -194,6 +195,7 @@ mod tests {
         assert!(!dir.exists());
         let (binding, _lease) = super::super::Binding::attach(home, work.path(), &name)?;
         assert!(initial.confirm().is_err());
+        binding.spawn(|| fs::write(&binding.link, b"assigned"))?;
         let running = capture()?;
         fs::write(&binding.link, b"new mapping")?;
         running.confirm()?;
