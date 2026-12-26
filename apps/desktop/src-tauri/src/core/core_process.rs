@@ -2493,7 +2493,7 @@ pub async fn start_core_with(
     // guard releases the lock, so one still running after the timeout (a
     // macOS TUN start waiting for authorization) keeps it: this start gives
     // up instead of running alongside it.
-    let Some(_start_guard) = wait_for_start_lock(&CORE_START_LOCK, StartLockWait::Bounded).await
+    let Some(start_guard) = wait_for_start_lock(&CORE_START_LOCK, StartLockWait::Bounded).await
     else {
         emit_warn!(
             Core,
@@ -2519,13 +2519,17 @@ pub async fn start_core_with(
     }
 
     let app_for_stop = app.clone();
+    let mut slot = Some(start_guard);
     let result = Box::pin(start_core_locked(
         app,
         state,
-        config_path,
-        custom_args,
-        secret,
-        force,
+        StartInput {
+            config_path,
+            custom_args,
+            secret,
+            force,
+        },
+        StartAdmission::Ordinary(&mut slot),
         user_stopped,
     ))
     .await;
@@ -2620,21 +2624,55 @@ impl StartBasis {
     }
 }
 
-/// The start itself. The caller holds [`CORE_START_LOCK`] for as long as this
-/// runs (the guard lives in the caller's frame across the await).
-#[allow(clippy::cognitive_complexity)]
-async fn start_core_locked(
-    app: AppHandle,
-    state: State<'_, CoreState>,
+struct StartInput {
     config_path: String,
     custom_args: Vec<String>,
     secret: Option<String>,
     force: Option<bool>,
+}
+
+/// Keep the caller's guard across publication and the late stop check. A
+/// cancelled or failed preparation leaves its slot empty and publishes nothing.
+enum StartAdmission<'a> {
+    Ordinary(&'a mut Option<tokio::sync::MutexGuard<'static, ()>>),
+    Exclusive,
+}
+
+impl StartAdmission<'_> {
+    fn release_for_check(&mut self) {
+        if let Self::Ordinary(slot) = self {
+            drop(slot.take());
+        }
+    }
+
+    async fn reacquire(self, lock: &'static tokio::sync::Mutex<()>) -> Result<(), String> {
+        if let Self::Ordinary(slot) = self {
+            *slot = wait_for_start_lock(lock, StartLockWait::Bounded).await;
+            if slot.is_none() {
+                return Err(CORE_ALREADY_STARTING.to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::cognitive_complexity)]
+async fn start_core_locked(
+    app: AppHandle,
+    state: State<'_, CoreState>,
+    input: StartInput,
+    mut admission: StartAdmission<'_>,
     user_stopped: impl Fn() -> bool + Send + Sync,
 ) -> Result<CoreStartResult, String> {
     // The caller already owns the start guard. Never wait here for a
     // recovery worker which may need that same guard to publish.
     startup::require_ordinary(&app)?;
+    let StartInput {
+        config_path,
+        custom_args,
+        secret,
+        force,
+    } = input;
     let basis = StartBasis::capture(&state)?;
     let startup_stop_epoch = user_stop_count();
     let safe_custom_args = validate_custom_args(&custom_args)?;
@@ -2871,6 +2909,10 @@ async fn start_core_locked(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     ensure_executable(&exe_path)?;
 
+    let installed =
+        zephyr_kernel_install::recovery::OrdinaryLaunch::capture(&paths.core_dir, &exe_path)
+            .map_err(|_io| "Cannot bind kernel executable to preflight")?;
+    admission.release_for_check();
     let (resolved_config_name, resolved_config_path) = resolve_profile_path(&paths, &config_path)?;
 
     // An empty secret would leave the controller open and the core
@@ -2939,6 +2981,12 @@ async fn start_core_locked(
             message.to_owned()
         })?;
 
+    admission.reacquire(&CORE_START_LOCK).await?;
+    startup::require_ordinary(&app)?;
+    if user_stopped() || user_stopped_since(startup_stop_epoch) {
+        return Err(CORE_STOPPED_BEFORE_START.to_owned());
+    }
+    basis.confirm(&state)?;
     // Serialize with mode and restore writes before draining Prism writers.
     // A cold start must be able to bring up the controller to replay a marker.
     let _mode_guard = if basis.live {
@@ -2976,6 +3024,9 @@ async fn start_core_locked(
         .0
         .lock()
         .is_ok_and(|settings| Some(settings.to_global_prefs()) == global_prefs);
+    installed
+        .confirm(&paths.core_dir, &exe_path)
+        .map_err(|_io| "Kernel changed during preflight. Retry the start.")?;
     if !same_source || !same_prefs {
         return Err("Configuration changed during preflight. Retry the start.".to_owned());
     }
@@ -4036,10 +4087,13 @@ async fn start_core_recorded(
         Box::pin(start_core_locked(
             app,
             state,
-            config_path,
-            custom_args,
-            secret,
-            force,
+            StartInput {
+                config_path,
+                custom_args,
+                secret,
+                force,
+            },
+            StartAdmission::Exclusive,
             move || expect_user_stops.is_some_and(user_stopped_since),
         ))
         .await
@@ -4455,6 +4509,28 @@ mod windows_kill_tests {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preparation_releases_start_lock_and_cancellation_cannot_unlock_a_successor() {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let mut slot = Some(LOCK.lock().await);
+        let mut first = StartAdmission::Ordinary(&mut slot);
+        first.release_for_check();
+        let successor = LOCK.try_lock().unwrap();
+        let mut pending = Box::pin(first.reacquire(&LOCK));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        drop(pending);
+        assert!(slot.is_none());
+        assert!(LOCK.try_lock().is_err());
+        drop(successor);
+        StartAdmission::Ordinary(&mut slot)
+            .reacquire(&LOCK)
+            .await
+            .unwrap();
+        assert!(LOCK.try_lock().is_err());
+        drop(slot);
+        assert!(LOCK.try_lock().is_ok());
+    }
 
     #[test]
     fn startup_basis_expires_on_replacement_or_same_process_reload() {
