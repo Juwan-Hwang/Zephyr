@@ -18,6 +18,7 @@ type Sockets = BTreeSet<(SocketAddr, NativeTransport)>;
 pub struct RollbackPorts {
     closed: String,
     ports: [u16; 3],
+    mode: crate::control::Mode,
 }
 
 impl RollbackPorts {
@@ -28,6 +29,10 @@ impl RollbackPorts {
         let mut document: Value = serde_yaml::from_slice(delivered).ok()?;
         document.apply_merge().ok()?;
         let root = document.as_mapping_mut()?;
+        let mode = match root.get("mode") {
+            Some(value) => crate::control::Mode::parse(value.as_str()?)?,
+            None => crate::control::Mode::Rule,
+        };
         if root
             .get("listeners")
             .is_some_and(|v| v.as_sequence().is_none_or(|list| !list.is_empty()))
@@ -57,7 +62,12 @@ impl RollbackPorts {
         }
         let closed = serde_yaml::to_string(&document).ok()?;
         let round_trip: Value = serde_yaml::from_str(&closed).ok()?;
-        (round_trip == document).then_some(Self { closed, ports })
+        (round_trip == document).then_some(Self { closed, ports, mode })
+    }
+
+    #[must_use]
+    pub const fn initial_mode(&self) -> crate::control::Mode {
+        self.mode
     }
 
     #[must_use]
@@ -207,6 +217,7 @@ mod tests {
     {
         let config = format!("{BASE}mode: direct\n<<: {{port: 8111, socks-port: 8222}}\nproxy-groups: [{{name: G, type: select, proxies: [DIRECT, REJECT]}}]\nrules: ['MATCH,G']\n");
         let plan = RollbackPorts::prepare(config.as_bytes()).ok_or("closed")?;
+        assert_eq!(plan.initial_mode(), crate::control::Mode::Direct);
         let closed: Value = serde_yaml::from_slice(plan.closed()).map_err(|_yaml| "document")?;
         for name in RollbackPorts::KEYS {
             assert_eq!(closed.get(name).and_then(Value::as_u64), Some(0));
@@ -222,6 +233,7 @@ mod tests {
             "tun: {enable: true}",
             "tproxy-port: 7891",
             "port: bad",
+            "mode: unknown",
         ] {
             assert!(RollbackPorts::prepare(format!("{BASE}{extra}").as_bytes()).is_none());
         }

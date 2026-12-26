@@ -402,6 +402,22 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn verify_closed_file(
+        delivery: &crate::recovery::BundledDelivery,
+        home: &std::path::Path,
+    ) -> io::Result<()> {
+        let parked = delivery.controller_only(&|| true)?;
+        let path = home.join(parked.command().args.last().ok_or_else(invalid)?);
+        assert_ne!(path, home.join("run_config.yaml"));
+        parked.confirm()?;
+        std::fs::write(&path, b"mixed-port: 6789")?;
+        assert!(parked.confirm().is_err());
+        drop(parked);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires the official baseline archive and unprivileged bubblewrap"]
     fn official_isolated_check() -> io::Result<()> {
@@ -461,14 +477,7 @@ mod tests {
         fs::remove_file(draft)?;
         delivery.install(&|| true)?;
         assert!(Arc::ptr_eq(delivery.installed()?, &launch));
-        let parked = delivery.controller_only(&|| true)?;
-        let path = home.join(parked.command().args.last().ok_or_else(invalid)?);
-        assert_ne!(path, *draft);
-        parked.confirm()?;
-        fs::write(&path, b"mixed-port: 6789")?;
-        assert!(parked.confirm().is_err());
-        drop(parked);
-        assert!(!path.exists());
+        verify_closed_file(&delivery, home)?;
         assert_eq!(fs::read(draft)?, text.as_bytes());
         let mut reused = prepare(text, &pins)?.bind(&|| true)?;
         reused.install(&|| true)?;

@@ -85,7 +85,7 @@ impl Capture {
         let Some(child) = self.peer.process.upgrade() else {
             return false;
         };
-        let owner = {
+        let (owner, recovery_file) = {
             let Ok(process) = child.try_lock() else {
                 return false;
             };
@@ -97,11 +97,21 @@ impl Capture {
             {
                 return false;
             }
-            process.identity
+            (process.identity, process.recovery_file.clone())
         };
+        let mut command = launch.run().clone();
+        if let Some(name) = recovery_file {
+            let Some(operand) = command.args.last_mut() else {
+                return false;
+            };
+            if !self.args.is_empty() || *operand != "run_config.yaml" {
+                return false;
+            }
+            *operand = name;
+        }
         self.network == super::network::revision()
             && self.peer.current()
-            && owner.is_some_and(|pid| linux::owns_launch(pid, launch.run()))
+            && owner.is_some_and(|pid| linux::owns_launch(pid, &command))
             && launch.confirm().is_ok()
             && self.peer.current()
     }
@@ -171,12 +181,12 @@ impl Verified {
     /// This path is restricted to ordinary non-TUN launches. The host must
     /// recheck the observations, intent and ownership at admission.
     pub async fn observe(&self, mode: Mode, deadline: Instant) -> Option<Observation> {
-        self.sample(deadline)
+        self.sample(deadline, true)
             .await
             .filter(|sample| sample.facts.mode == Fact::Kernel(mode))
     }
 
-    async fn sample(&self, deadline: Instant) -> Option<Observation> {
+    async fn sample(&self, deadline: Instant, serving: bool) -> Option<Observation> {
         let capture = &self.capture;
         let peer = &capture.peer;
         if capture.network != super::network::revision() {
@@ -195,34 +205,41 @@ impl Verified {
             )
             .await?;
             ready::reject_challenge(peer, capture.port, deadline).await?;
-            let configs = serde_json::from_slice(&settings).ok()?;
+            let configs: serde_json::Value = serde_json::from_slice(&settings).ok()?;
             let mut facts = RuntimeFacts::UNKNOWN.read_configs(ClashDialect::Mihomo, &configs);
             if !matches!(facts.mode, Fact::Kernel(_))
                 || facts.tun_enabled != Fact::Kernel(false)
-                || facts.endpoint != Fact::Kernel(Some(capture.proxy))
+                || facts.endpoint != Fact::Kernel(serving.then_some(capture.proxy))
             {
                 return None;
             }
-            let mut stream = peer.connect(capture.proxy.port, deadline).await?;
-            match capture.proxy.scheme {
-                ProxyScheme::Socks5h => ready::handshake(stream, ProxyScheme::Socks5h).await?,
-                ProxyScheme::Http => {
-                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                    // The bundled HTTP adapter closes after the status line.
-                    // No host or destination can trigger an outbound dial.
-                    stream
-                        .write_all(b"OPTIONS * HTTP/1.1\r\nConnection: close\r\n\r\n")
-                        .await
-                        .ok()?;
-                    let expected = b"HTTP/1.1 400 Bad Request\r\n";
-                    let mut response = [0; 26];
-                    stream.read_exact(&mut response).await.ok()?;
-                    if &response != expected {
-                        return None;
+            if serving {
+                let mut stream = peer.connect(capture.proxy.port, deadline).await?;
+                match capture.proxy.scheme {
+                    ProxyScheme::Socks5h => ready::handshake(stream, ProxyScheme::Socks5h).await?,
+                    ProxyScheme::Http => {
+                        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                        // The bundled HTTP adapter closes after the status line.
+                        // No host or destination can trigger an outbound dial.
+                        stream
+                            .write_all(b"OPTIONS * HTTP/1.1\r\nConnection: close\r\n\r\n")
+                            .await
+                            .ok()?;
+                        let expected = b"HTTP/1.1 400 Bad Request\r\n";
+                        let mut response = [0; 26];
+                        stream.read_exact(&mut response).await.ok()?;
+                        if &response != expected {
+                            return None;
+                        }
                     }
                 }
+                facts.endpoint = Fact::Observed(Some(capture.proxy));
+            } else if ["port", "socks-port", "mixed-port"]
+                .iter()
+                .any(|name| configs.get(*name).and_then(serde_json::Value::as_u64) != Some(0))
+            {
+                return None;
             }
-            facts.endpoint = Fact::Observed(Some(capture.proxy));
             let choices = self.choices(deadline).await?;
             (peer.current()
                 && capture.network == super::network::revision()
@@ -653,14 +670,14 @@ impl Standby {
             if !current() || !capture.peer.current() || Instant::now() >= deadline {
                 return Err(stale());
             }
-            if let Some(sample) = verified.sample(deadline).await {
+            if let Some(sample) = verified.sample(deadline, false).await {
                 break sample;
             }
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         };
         let expected = &self.binding;
         if topology(&sample.choices)? != expected.topology
-            || (sample.facts.mode == Fact::Kernel(Mode::Direct) && expected.mode != Mode::Direct)
+            || sample.facts.mode != Fact::Kernel(self.delivery.initial_mode())
         {
             return Err(stale());
         }
@@ -686,6 +703,28 @@ impl Standby {
             .await
             .ok_or_else(stale)?;
         }
+        // Even an initial Direct mode is confined to the controller-only
+        // process. Do not expose a single inbound until an independent
+        // observation proves the entire original path and intended mode.
+        let closed = verified.sample(deadline, false).await.ok_or_else(stale)?;
+        if !current()
+            || closed.facts.mode != Fact::Kernel(expected.mode)
+            || topology(&closed.choices)? != expected.topology
+            || closed.choices.selections() != expected.selections
+        {
+            return Err(stale());
+        }
+        self.confirm()?;
+        ready::write_primary(
+            &capture.peer,
+            capture.port,
+            &capture.secret,
+            &self.delivery.open_ports(),
+            deadline,
+            current,
+        )
+        .await
+        .ok_or_else(stale)?;
         let confirmed = verified
             .observe(expected.mode, deadline)
             .await
@@ -715,7 +754,9 @@ impl Standby {
         if linux::occupied(&launch.paths().exe, &launch.paths().home, None)? {
             return Err(stale());
         }
-        let mut command = crate::kernel::launch::command(launch.run());
+        let closed = self.delivery.controller_only(active)?;
+        let filename = closed.command().args.last().ok_or_else(stale)?.clone();
+        let mut command = crate::kernel::launch::command(closed.command());
         command
             .stdin(lease)
             .stdout(Stdio::null())
@@ -723,7 +764,9 @@ impl Standby {
         if !active() || self.network != network::revision() {
             return Err(stale());
         }
+        closed.confirm()?;
         let child = Supervisor::launch(command, None)?;
+        super::lock(&child.0).recovery_file = Some(filename);
         let started_at = std::time::Instant::now();
         supervisor.track(&child);
         supervisor.register(&child, owner, Kernel::default(), None);
@@ -747,7 +790,7 @@ impl Standby {
             launch: Arc::clone(launch),
         };
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        let permitted = || matches!(store.stop_requested(), Ok(false));
+        let permitted = || closed.confirm().is_ok() && matches!(store.stop_requested(), Ok(false));
         let facts = runtime.block_on(self.replay(&verified, &permitted, deadline))?;
         self.confirm()?;
         let owner_pid = child.identity().ok_or_else(stale)?;

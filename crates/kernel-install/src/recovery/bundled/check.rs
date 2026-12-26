@@ -365,6 +365,11 @@ impl BundledDelivery {
     }
 
     #[must_use]
+    pub const fn initial_mode(&self) -> zephyr_kernel::control::Mode {
+        self.check.ports.initial_mode()
+    }
+
+    #[must_use]
     pub fn open_ports(&self) -> zephyr_kernel::ClashRequest {
         self.check.ports.open()
     }

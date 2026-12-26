@@ -105,6 +105,10 @@ struct Process {
     // even if start was cancelled while the monitor held the process lock.
     checked: Option<Arc<CheckedConfig>>,
     writer: Option<RuntimeLease>,
+    // Only the rollback launcher may replace the fixed final -f operand.
+    // Keep that exact argument for later ownership checks after cleanup.
+    #[cfg(target_os = "linux")]
+    recovery_file: Option<std::ffi::OsString>,
     #[cfg(target_os = "linux")]
     delivery: signal::Delivery,
     requested: bool,
@@ -198,6 +202,8 @@ impl From<Child> for ManagedChild {
             registration: None,
             checked: None,
             writer: None,
+            #[cfg(target_os = "linux")]
+            recovery_file: None,
             #[cfg(target_os = "linux")]
             delivery: signal::Delivery::default(),
             requested: false,
