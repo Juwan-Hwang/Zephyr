@@ -182,6 +182,7 @@ impl OrdinaryHost {
             let profile = guard.last_config.clone().ok_or_else(denied)?;
             let host = host_revision(&guard, &profile, KernelKind::Mihomo).ok_or_else(denied)?;
             let mode = Mode::parse(guard.mode.as_deref().unwrap_or("rule")).ok_or_else(denied)?;
+            drop(guard);
             (profile, host, mode)
         };
         let profiles = resolve_app_paths(app)

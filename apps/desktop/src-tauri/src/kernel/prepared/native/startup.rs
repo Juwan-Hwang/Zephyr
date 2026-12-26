@@ -130,7 +130,7 @@ fn reconcile(
     settings_authoritative: bool,
 ) -> Result<Status, Failure> {
     let home = install::root(app).map_err(|_paths| Failure::Frozen)?;
-    let Some((store, journal)) = open(&home)? else {
+    let Some((writer, journal)) = open(&home)? else {
         return Ok(Status::Ordinary);
     };
     match journal.resume() {
@@ -149,6 +149,14 @@ fn reconcile(
     install::developer_access().map_err(|_disabled| Failure::Frozen)?;
     eligible(app).map_err(|_permission| Failure::Frozen)?;
     let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
+    #[cfg(target_os = "linux")]
+    let mut store = writer;
+    #[cfg(not(target_os = "linux"))]
+    let store = writer;
+    #[cfg(target_os = "linux")]
+    if recover_ordinary(app, &mut store, &journal, &key, &stopping)? {
+        return Ok(Status::Ordinary);
+    }
     let request = if journal.resume() == Resume::Normal {
         RetryRequest::startup(&store, journal)?
     } else {
@@ -191,6 +199,103 @@ fn reconcile(
     drop(writer);
     drop(lifecycle);
     Ok(Status::Extension)
+}
+
+/// Only interrupted changes can restore a different profile. A stable
+/// extension must continue through its own intent and retry checks.
+#[cfg(target_os = "linux")]
+fn recover_ordinary(
+    app: &AppHandle,
+    store: &mut Store,
+    journal: &Journal,
+    key: &[u8; 32],
+    stopping: &dyn Fn() -> bool,
+) -> Result<bool, Failure> {
+    use crate::{
+        core_manager::core::session::SessionOwner,
+        kernel::supervisor::{
+            bundled::{Binding, Restored},
+            recovery::Rollback,
+            ProcessOwner, Supervisor,
+        },
+    };
+    use zephyr_kernel::recovery::Stage;
+    let transition = journal.active().ok_or(Failure::Frozen)?;
+    let Some(snapshot) = transition.fallback else {
+        return Ok(false);
+    };
+    if transition.stage == Stage::Stable
+        || !zephyr_kernel_install::recovery::BundledImage::identifies(store, key, snapshot.id)
+            .map_err(|_io| Failure::Frozen)?
+    {
+        return Ok(false);
+    }
+    let owner = ProcessOwner {
+        operation: transition.change.operation,
+        ..ProcessOwner::primary(1)
+    };
+    let session = owner
+        .run
+        .durable()
+        .map_err(|_session| Failure::Frozen)?
+        .session;
+    if transition.change.target.run.session == session
+        || matches!(transition.stage, Stage::Restoring(r) | Stage::Restored(r) if r.session == session)
+    {
+        return Err(Failure::Stale);
+    }
+    let (standby, access) = super::super::cold::reopen(app, store, key, snapshot, &|| !stopping())
+        .map_err(|_check| Failure::Frozen)?;
+    let lifecycle = tokio::runtime::Handle::current()
+        .block_on(Lifecycle::acquire(app))
+        .map_err(|_lock| Failure::Frozen)?;
+    let slot = app.state::<super::CoreState>();
+    let allowed = |binding: &Binding| {
+        eligible(app).map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
+        (access.authorize)(binding)
+    };
+    let mut host = SessionOwner::<Restored>::capture_for(&slot.0, 0, stopping, &allowed, None)
+        .map_err(|_owner| Failure::Stale)?;
+    let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
+    let claim = lifecycle.admit_retry(|| {
+        if stopping() || store.stop_requested().map_err(|_io| Failure::Frozen)? {
+            return Err(Failure::Stopped);
+        }
+        store.require_retired().map_err(|_io| Failure::Frozen)?;
+        allowed(&standby.binding).map_err(|_denied| Failure::Frozen)?;
+        standby.admit(None).map_err(|_guard| Failure::Frozen)?;
+        if let Stage::Restored(_) = transition.stage {
+            // The previous app committed a verified restore but died before
+            // releasing it. Its retired process has no remaining launch claim.
+            let published = transition.current().ok_or(Failure::Frozen)?;
+            store
+                .update(journal, |j| j.release_restored(published))
+                .map_err(|_io| Failure::Frozen)?;
+            return Ok(None);
+        }
+        Rollback {
+            store,
+            expected: journal,
+            owner,
+            supervisor,
+        }
+        .claim(&mut host, false)
+        .map(Some)
+    })?;
+    if let Some(claim) = claim {
+        let live = claim.execute_bundled(standby, &mut host)?;
+        let published = live.snapshot;
+        host.publish_with(live, ())
+            .map_err(|_commit| Failure::Frozen)?;
+        if stopping() || store.stop_requested().map_err(|_io| Failure::Frozen)? {
+            return Err(Failure::Stopped);
+        }
+        let restored = store.read().map_err(|_io| Failure::Frozen)?;
+        store
+            .update(&restored, |j| j.release_restored(published))
+            .map_err(|_io| Failure::Frozen)?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

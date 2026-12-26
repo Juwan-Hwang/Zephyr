@@ -122,6 +122,12 @@ fn text(field: &[u8]) -> io::Result<&str> {
 }
 
 impl BundledImage {
+    /// Dispatch only after authenticating the referenced snapshot. A failed
+    /// read is never permission to try a different recovery protocol.
+    pub fn identifies(store: &Store, key: &[u8; 32], id: [u8; 16]) -> io::Result<bool> {
+        Ok(store.read_snapshot(key, id)?.starts_with(MAGIC))
+    }
+
     pub fn open(store: &Store, key: &[u8; 32], id: [u8; 16]) -> io::Result<Self> {
         let bytes = store.read_snapshot(key, id)?;
         if !bytes.starts_with(MAGIC) {

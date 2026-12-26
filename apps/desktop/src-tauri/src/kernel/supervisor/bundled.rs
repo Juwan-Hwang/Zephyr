@@ -508,7 +508,7 @@ pub struct Standby {
     delivery: BundledDelivery,
     files: AdmissionFiles,
     text: Arc<AcceptedText>,
-    pub(super) binding: Binding,
+    pub(crate) binding: Binding,
     network: u64,
 }
 
@@ -609,7 +609,7 @@ impl Restored {
 }
 
 impl Standby {
-    pub(super) fn admit(&self, retiring: Option<super::OwnedPid>) -> io::Result<()> {
+    pub(crate) fn admit(&self, retiring: Option<super::OwnedPid>) -> io::Result<()> {
         super::native::check_listeners(&self.sockets, retiring)?;
         self.confirm()
     }
@@ -777,7 +777,7 @@ impl Rollback<'_, '_> {
 }
 
 impl ClaimedRollback<'_> {
-    pub(super) fn execute_bundled(
+    pub(crate) fn execute_bundled(
         self,
         standby: Standby,
         host: &mut impl SessionHost<Binding, Restored>,
@@ -1081,6 +1081,9 @@ mod tests {
         // Discard the standby and reopen the writer and launch from disk.
         // A different host, subscription or draft must block recovery.
         let snapshot = standby.binding.snapshot;
+        assert!(BundledImage::identifies(&store, &[2; 32], snapshot.id)?);
+        assert!(!BundledImage::identifies(&store, &[2; 32], target.id)?);
+        assert!(BundledImage::identifies(&store, &[1; 32], snapshot.id).is_err());
         drop(standby);
         drop(store);
         let mut reopened = Store::acquire(staging.path())?;
