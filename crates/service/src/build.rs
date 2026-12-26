@@ -58,6 +58,9 @@ impl VerifiedInputs {
         {
             return Err(ErrorCode::InvalidRequest);
         }
+        if !request.kernel.permits_private_tun(&delivered) {
+            return Err(ErrorCode::PolicyDenied);
+        }
         let preliminary = match request.kernel {
             KernelKind::Mihomo => Mihomo::plan_install(Channel::Pinned),
             KernelKind::SingBox => extension::pinned_plan(request.kernel),
@@ -133,22 +136,60 @@ mod tests {
     fn changed_delivery_aborts_before_open_and_forged_pin_cannot_authorize_a_binary() {
         for kernel in KernelKind::ALL {
             let bytes = b"untrusted";
+            let config = match kernel {
+                KernelKind::Mihomo => {
+                    b"external-controller: 127.0.0.1:9090\nsecret: abcdefghijklmnopqrstuvwxyz012345\ntun: {enable: true}\n".as_slice()
+                }
+                KernelKind::SingBox => br#"{"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"abcdefghijklmnopqrstuvwxyz012345"}},"inbounds":[{"type":"tun","auto_route":true}]}"#.as_slice(),
+            };
             let request = StartCore {
                 kernel,
                 instance: NonZeroU64::MIN,
                 build: Sha256::digest(bytes).into(),
-                delivery: Sha256::digest(b"prepared").into(),
+                delivery: Sha256::digest(config).into(),
             };
             let mut opened = 0;
             let mut read = |_: &InstallPlan, _: &str, _: usize| {
                 opened += 1;
                 Ok(bytes.to_vec())
             };
-            let changed = VerifiedInputs::read(&request, b"prepared\n".to_vec(), &mut read);
+            let mut changed_config = config.to_vec();
+            changed_config.push(b' ');
+            let changed = VerifiedInputs::read(&request, changed_config, &mut read);
             assert!(matches!(changed, Err(ErrorCode::InvalidRequest)));
-            let forged = VerifiedInputs::read(&request, b"prepared".to_vec(), read);
+            let forged = VerifiedInputs::read(&request, config.to_vec(), read);
             assert!(matches!(forged, Err(ErrorCode::CoreMissing)));
             assert_eq!(opened, 1);
+        }
+    }
+
+    #[test]
+    fn privileged_policy_rejects_malicious_delivery_before_opening_kernel_assets() {
+        let cases = [
+            (
+                KernelKind::Mihomo,
+                b"external-controller: 0.0.0.0:9090\nsecret: abcdefghijklmnopqrstuvwxyz012345\ntun: {enable: true}\n".as_slice(),
+            ),
+            (
+                KernelKind::SingBox,
+                br#"{"experimental":{"clash_api":{"external_controller":"0.0.0.0:9090","secret":"abcdefghijklmnopqrstuvwxyz012345"}},"inbounds":[{"type":"tun","auto_route":true}]}"#.as_slice(),
+            ),
+        ];
+
+        for (kernel, delivered) in cases {
+            let request = StartCore {
+                kernel,
+                instance: NonZeroU64::MIN,
+                build: [0; 32],
+                delivery: Sha256::digest(delivered).into(),
+            };
+            let mut opened = false;
+            let result = VerifiedInputs::read(&request, delivered.to_vec(), |_, _, _| {
+                opened = true;
+                Err(ErrorCode::CoreMissing)
+            });
+            assert!(matches!(result, Err(ErrorCode::PolicyDenied)));
+            assert!(!opened);
         }
     }
 

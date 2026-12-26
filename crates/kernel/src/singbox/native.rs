@@ -417,7 +417,7 @@ pub(super) fn private_tun(bytes: &[u8]) -> Option<()> {
                 return None;
             }
         } else {
-            listener(inbound)?;
+            return None;
         }
     }
     if !tun {

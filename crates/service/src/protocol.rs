@@ -16,7 +16,7 @@ use std::num::NonZeroU64;
 use zephyr_kernel::KernelKind;
 
 /// Bumped whenever a request or response changes shape or meaning.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The service's name in the service control manager.
 pub const SERVICE_NAME: &str = "ZephyrService";
@@ -119,6 +119,8 @@ pub enum ErrorCode {
     NotAdmin,
     /// The request failed validation.
     InvalidRequest,
+    /// The requested configuration exceeds the privileged launch policy.
+    PolicyDenied,
     /// The requested managed build is unavailable.
     CoreMissing,
     /// Another start won admission or the account still owns a process.
@@ -138,6 +140,7 @@ impl ErrorCode {
             Self::NotAuthorized => "not_authorized",
             Self::NotAdmin => "not_admin",
             Self::InvalidRequest => "invalid_request",
+            Self::PolicyDenied => "policy_denied",
             Self::CoreMissing => "core_missing",
             Self::Occupied => "occupied",
             Self::LaunchFailed => "launch_failed",
@@ -361,7 +364,7 @@ mod tests {
             protocol: PROTOCOL_VERSION,
         })
         .unwrap_or_default();
-        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":2}\n");
+        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":3}\n");
         let line = encode(&Response::Error {
             code: ErrorCode::ProtocolMismatch,
         })

@@ -134,4 +134,28 @@ mod tests {
         }
         assert!(!accepts(&json.replace("127.0.0.1", "0.0.0.0")));
     }
+
+    #[test]
+    fn elevated_singbox_tun_rejects_every_secondary_inbound() {
+        let base = r#"{"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"abcdefghijklmnopqrstuvwxyz012345"}},"inbounds":[{"type":"tun","auto_route":true}]}"#;
+        for (kind, address) in [
+            ("mixed", "127.0.0.1"),
+            ("socks", "127.0.0.1"),
+            ("http", "127.0.0.1"),
+            ("direct", "127.0.0.1"),
+            ("mixed", "127.0.0.2"),
+            ("socks", "::1"),
+        ] {
+            let config = base.replace(
+                "}]}",
+                &format!(
+                    "}},{{\"type\":\"{kind}\",\"listen\":\"{address}\",\"listen_port\":1001}}]}}"
+                ),
+            );
+            assert!(
+                !KernelKind::SingBox.permits_private_tun(config.as_bytes()),
+                "accepted {kind} inbound on {address}"
+            );
+        }
+    }
 }
