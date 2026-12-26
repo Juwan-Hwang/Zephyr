@@ -52,7 +52,7 @@ pub enum Request {
     /// A delayed stop cannot match a replacement on this connection.
     StopCore { instance: NonZeroU64 },
     /// Whether the caller's core runs.
-    Status,
+    Status {},
 }
 
 /// Bind a managed start to the prepared build and delivered bytes. Digests
@@ -79,7 +79,7 @@ impl std::fmt::Debug for StartCore {
 
 /// What the service answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
     /// The service's protocol and build version.
     Hello { protocol: u32, version: String },
@@ -125,6 +125,8 @@ pub enum ErrorCode {
     InvalidRequest,
     /// The requested managed build is unavailable.
     CoreMissing,
+    /// Another start won admission or the account still owns a process.
+    Occupied,
     /// Starting the core failed.
     LaunchFailed,
     /// Anything else on the service's side.
@@ -141,6 +143,7 @@ impl ErrorCode {
             Self::NotAdmin => "not_admin",
             Self::InvalidRequest => "invalid_request",
             Self::CoreMissing => "core_missing",
+            Self::Occupied => "occupied",
             Self::LaunchFailed => "launch_failed",
             Self::Internal => "internal",
         }
@@ -265,7 +268,7 @@ mod tests {
         assert_eq!(line.iter().position(|&b| b == b'\n'), Some(line.len() - 1));
         let mut reader = Cursor::new(line);
         let frame = read_frame(&mut reader).ok().flatten().unwrap_or_default();
-        decode_request(&frame).unwrap_or(Request::Status)
+        decode_request(&frame).unwrap_or(Request::Status {})
     }
 
     #[test]
@@ -349,9 +352,20 @@ mod tests {
     }
 
     #[test]
+    fn extra_status_and_error_fields_are_rejected() {
+        assert!(decode_request(br#"{"type":"status","pid":42}"#).is_err());
+        assert!(
+            decode_response(br#"{"type":"error","code":"internal","message":"secret"}"#).is_err()
+        );
+    }
+
+    #[test]
     fn the_wire_format_is_stable() {
-        let line = encode(&Request::Hello { protocol: 1 }).unwrap_or_default();
-        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":1}\n");
+        let line = encode(&Request::Hello {
+            protocol: PROTOCOL_VERSION,
+        })
+        .unwrap_or_default();
+        assert_eq!(line, b"{\"type\":\"hello\",\"protocol\":2}\n");
         let line = encode(&Response::Error {
             code: ErrorCode::ProtocolMismatch,
         })
