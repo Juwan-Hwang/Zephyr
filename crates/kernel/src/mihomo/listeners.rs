@@ -247,6 +247,11 @@ mod tests {
         };
         let source = format!("{BASE}proxy-groups: [{{name: ZEPHYR-SPEED-TEST, type: select, include-all: true, exclude-type: 'Direct|Compatible|Pass', proxies: [REJECT], hidden: true, x-zephyr-owner: injected}}]\nlisteners: [{{name: zephyr-speed-test, type: mixed, listen: 127.0.0.1, port: 11081, proxy: ZEPHYR-SPEED-TEST, udp: false, users: [{{username: host, password: private}}]}}]\n");
         assert!(RollbackPorts::prepare(source.as_bytes()).is_none());
+        assert!(proof.isolated(&source));
+        assert!(!proof.isolated(&source.replace("private", "changed")));
+        assert!(!proof.isolated(&format!(
+            r#"{source}sub-rules: {{extra: ["MATCH,\x5aEPHYR-SPEED-TEST"]}}"#
+        )));
         let plan = RollbackPorts::for_host(source.as_bytes(), Some(&proof)).ok_or("plan")?;
         let closed: Value = serde_yaml::from_slice(plan.closed()).map_err(|_yaml| "closed")?;
         assert!(closed

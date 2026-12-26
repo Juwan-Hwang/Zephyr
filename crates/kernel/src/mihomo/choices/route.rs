@@ -5,6 +5,47 @@ use crate::control::GlobalRoute;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Choices {
+    /// Resolve a candidate without changing GLOBAL or any user selector.
+    /// Only a chain of plain manual selections can be projected onto a
+    /// private leaf selector. Never flatten balancing, a group dialer or an
+    /// automatic policy. The host must separately prove listener ownership.
+    #[must_use]
+    pub fn private_route<'a>(
+        &'a self,
+        private: &str,
+        candidate: &'a str,
+    ) -> Option<(&'a str, GlobalRoute)> {
+        if private == "GLOBAL"
+            || self.nodes.iter().any(|(name, entry)| {
+                entry.dialer == private
+                    || entry.selected.as_deref() == Some(private)
+                    || (name != "GLOBAL"
+                        && entry
+                            .members
+                            .as_ref()
+                            .is_some_and(|all| all.iter().any(|member| member == private)))
+            })
+        {
+            return None;
+        }
+        self.selector_route("GLOBAL", Some(candidate))?;
+        let mut leaf = candidate;
+        loop {
+            if leaf == private {
+                return None;
+            }
+            let node = self.nodes.get(leaf)?;
+            if node.members.is_none() {
+                return Some((leaf, self.selector_route(private, Some(leaf))?));
+            }
+            // selector_route has already bounded the path and ruled out cycles.
+            if node.kind != "Selector" || !node.dialer.is_empty() {
+                return None;
+            }
+            leaf = node.selected.as_deref()?;
+        }
+    }
+
     /// Verify a selector and its exact target. Automatic groups must keep
     /// every possible branch remote. Explicit user DIRECT is a separate act.
     #[must_use]
@@ -153,6 +194,48 @@ mod tests {
         assert_eq!(route(&body, Some("REJECT")), None);
         assert!(set_field(&mut body, "GLOBAL", "type", json!("Fallback")));
         assert_eq!(route(&body, None), None);
+    }
+
+    #[test]
+    fn private_route_requires_an_isolated_selector_and_the_same_remote_chain() {
+        let mut body = sample();
+        body["proxies"]["private"] = json!({
+            "name":"private", "type":"Selector", "provider-name":"", "dialer-proxy":"",
+            "all":["REJECT","A","B"], "now":"REJECT"
+        });
+        let read = |body: &Value, group: &str| {
+            let config = format!(
+                "proxy-groups: [{{name: G, type: {group}}}, {{name: private, type: select}}]"
+            );
+            let choices =
+                Choices::read(&config, body.to_string().as_bytes(), br#"{"providers":{}}"#)?;
+            let (leaf, route) = choices.private_route("private", "G")?;
+            assert_eq!(leaf, "A");
+            Some(route)
+        };
+        assert_eq!(read(&body, "select"), Some(GlobalRoute::Select));
+        body["proxies"]["private"]["now"] = json!("A");
+        assert_eq!(read(&body, "select"), Some(GlobalRoute::Confirmed));
+        for (name, key, value) in [
+            ("G", "now", json!("DIRECT")),
+            ("G", "dialer-proxy", json!("B")),
+            ("G", "all", json!(["A", "private"])),
+            ("B", "dialer-proxy", json!("private")),
+            ("A", "dialer-proxy", json!("DIRECT")),
+            ("private", "all", json!(["A", "A"])),
+        ] {
+            let mut rejected = body.clone();
+            rejected["proxies"][name][key] = value;
+            assert_eq!(read(&rejected, "select"), None);
+        }
+        body["proxies"]["GLOBAL"]["all"] = json!(["DIRECT", "G", "private"]);
+        body["proxies"]["GLOBAL"]["now"] = json!("private");
+        assert_eq!(read(&body, "select"), None);
+        body["proxies"]["GLOBAL"]["now"] = json!("DIRECT");
+        body["proxies"]["G"]["all"] = json!(["A", "B"]);
+        body["proxies"]["G"]["type"] = json!("Fallback");
+        body["proxies"]["G"]["fixed"] = json!("");
+        assert_eq!(read(&body, "fallback"), None);
     }
 
     #[test]

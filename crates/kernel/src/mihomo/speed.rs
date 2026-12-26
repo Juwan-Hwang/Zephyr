@@ -13,6 +13,31 @@ pub struct SpeedTest<'a> {
     pub port: u16,
 }
 
+impl SpeedTest<'_> {
+    /// A private selector may only serve the authenticated host listener.
+    /// Check resolved values, including aliases and escaped rule targets.
+    #[must_use]
+    pub fn isolated(&self, delivered: &str) -> bool {
+        self.check_isolation(delivered).is_some()
+    }
+
+    fn check_isolation(&self, delivered: &str) -> Option<()> {
+        let mut document = super::rollback_document(delivered.as_bytes())?;
+        let index = owned(&document, self)?;
+        document
+            .get_mut("proxy-groups")?
+            .as_sequence_mut()?
+            .remove(index);
+        document
+            .get_mut("listeners")?
+            .as_sequence_mut()?
+            .retain(|item| item.get("name").and_then(Yaml::as_str) != Some(LISTENER));
+        // Reject ambiguous references even outside common rule positions.
+        // JSON does not wrap strings or escape the ASCII selector name.
+        (!serde_json::to_string(&document).ok()?.contains(GROUP)).then_some(())
+    }
+}
+
 pub(crate) fn owned(source: &Yaml, proof: &SpeedTest<'_>) -> Option<usize> {
     if proof.owner.is_empty()
         || proof.username.is_empty()
