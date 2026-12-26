@@ -179,8 +179,8 @@ impl BackendEvent {
         Self::new(BackendLevel::Info, module, code)
     }
 
-    pub(crate) fn new(level: BackendLevel, module: BackendModule, code: u16) -> Self {
-        let (code, message) = codes::diagnostic(code);
+    pub(crate) fn new(level: BackendLevel, module: BackendModule, input_code: u16) -> Self {
+        let (code, message) = codes::diagnostic(input_code);
         Self {
             level,
             module,

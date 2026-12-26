@@ -69,10 +69,10 @@ fn read_log_file(
     let mut lines = Vec::with_capacity(capped_max_lines);
     let mut bytes_read = if rotated { 0 } else { start_offset };
 
-    let mut reader = reader.take(file_size - bytes_read);
+    let mut snapshot = reader.take(file_size - bytes_read);
     let mut buf = Vec::new();
     for _ in 0..capped_max_lines {
-        let count = read_record(&mut reader, &mut buf).map_err(|e| e.to_string())?;
+        let count = read_record(&mut snapshot, &mut buf).map_err(|e| e.to_string())?;
         if count == 0 {
             break;
         }

@@ -75,8 +75,13 @@ impl CoreEvent {
         }
     }
 
-    fn new(level: EventLevel, module: EventModule, code: u16, _message: impl Into<String>) -> Self {
-        let (code, message) = codes::diagnostic(code);
+    fn new(
+        level: EventLevel,
+        module: EventModule,
+        input_code: u16,
+        _message: impl Into<String>,
+    ) -> Self {
+        let (code, message) = codes::diagnostic(input_code);
         Self {
             level,
             module,
