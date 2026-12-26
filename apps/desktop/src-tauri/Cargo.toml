@@ -29,6 +29,7 @@ zephyr-core = { path = "../../../crates/core", version = "0.1.0" }
 zephyr-kernel = { path = "../../../crates/kernel", version = "0.1.0", features = ["singbox"] }
 zephyr-kernel-install = { path = "../../../crates/kernel-install", version = "0.1.0", features = ["singbox"] }
 zephyr-unlock = { path = "../../../crates/unlock", version = "0.1.0" }
+zephyr-service = { path = "../../../crates/service", version = "0.1.0" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-opener = "2"

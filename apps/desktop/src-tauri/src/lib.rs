@@ -29,6 +29,7 @@ pub mod os_notification;
 pub mod prism;
 pub mod process_icon;
 pub mod runtime_dns;
+pub mod service_mode;
 pub mod speed_test;
 pub mod sys_proxy;
 pub mod tray;
@@ -3603,6 +3604,9 @@ pub fn run() {
             speed_test::unlock_check_generation,
             speed_test::commands::lookup_exit_ip_cancel,
             get_portable_mode,
+            service_mode::get_tun_service_status,
+            service_mode::install_tun_service,
+            service_mode::uninstall_tun_service,
             get_flatpak_mode,
             set_ui_scale,
             kernel::commands::get_kernel_info,

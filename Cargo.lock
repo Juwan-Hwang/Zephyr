@@ -61,6 +61,7 @@ dependencies = [
  "zephyr-core",
  "zephyr-kernel",
  "zephyr-kernel-install",
+ "zephyr-service",
  "zephyr-unlock",
  "zip",
 ]
