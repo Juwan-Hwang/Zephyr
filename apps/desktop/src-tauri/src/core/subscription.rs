@@ -902,7 +902,9 @@ pub(crate) fn user_switch_mode(
                 .applied()
                 .filter(|a| Some(a.run) == guard.run_ref())
                 .ok_or(STALE_WRITE)?;
-            std::sync::Arc::clone(&applied.text)
+            let accepted = std::sync::Arc::clone(&applied.text);
+            drop(guard);
+            accepted
         };
         controller.prepare_selection(
             &client,
