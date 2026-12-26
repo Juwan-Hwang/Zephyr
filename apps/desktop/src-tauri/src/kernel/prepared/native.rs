@@ -289,7 +289,8 @@ impl NativePlan {
             supervisor,
         }
         .claim(&mut host, false)?;
-        restore(app, standby, claim, host)?;
+        let restored = restore(app, standby, claim, host)?;
+        startup::released(app, &mut store, restored)?;
         Ok(HandoffResult::RolledBack)
     }
 }
@@ -299,7 +300,7 @@ pub(super) fn restore<R: crate::core_manager::core::session::ForegroundRun>(
     standby: Option<Standby>,
     claim: crate::kernel::supervisor::recovery::ClaimedRollback<'_>,
     host: crate::core_manager::core::session::SessionOwner<'_, R>,
-) -> Result<(), Failure> {
+) -> Result<Option<Snapshot>, Failure> {
     Standby::restore(
         standby,
         claim,

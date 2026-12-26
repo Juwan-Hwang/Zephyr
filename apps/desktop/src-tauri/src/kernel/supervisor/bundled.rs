@@ -2,7 +2,7 @@
 //! holding its exact accepted generation may seal it as the stable fallback.
 use super::{
     linux, network,
-    recovery::{Failure, Rollback, SessionHost},
+    recovery::{ClaimedRollback, Failure, Rollback, SessionHost},
     ManagedChild, PrimaryPeer, ProcessOwner, Supervisor,
 };
 use crate::{
@@ -76,6 +76,11 @@ impl Capture {
         })
     }
 
+    #[must_use]
+    pub fn profile(&self) -> &ProfileSource {
+        &self.profile
+    }
+
     fn matches(&self, launch: &BundledLaunch) -> bool {
         let Some(child) = self.peer.process.upgrade() else {
             return false;
@@ -126,6 +131,16 @@ pub struct Verified {
 }
 
 impl Verified {
+    /// Enumerate only files reached by the accepted projection. The offline
+    /// check independently re-reads and pins each exact digest.
+    pub fn dependencies(
+        &self,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<BTreeMap<String, [u8; 32]>> {
+        self.launch
+            .manifest(self.capture.text.delivered().as_bytes(), active)
+    }
+
     async fn choices(&self, deadline: Instant) -> Option<Choices> {
         let saved = &self.capture;
         let current = || saved.network == super::network::revision();
@@ -432,12 +447,48 @@ fn effective_dns(text: &AcceptedText, overlay: bool) -> io::Result<EffectiveDns>
     })
 }
 
+/// Retain only revocable host authority after the first reservation. A
+/// successor in the observation window must independently reopen the same
+/// sealed image, never retain the original secret or live process.
+pub struct Access {
+    pub first: std::sync::Mutex<Option<Fallback>>,
+    pub authorize: Arc<Authorize>,
+    pub reopen: Arc<Reopen>,
+}
+
+type Authorize = dyn Fn(&Binding) -> io::Result<()> + Send + Sync;
+type Reopen = dyn Fn(&Store, &[u8; 32], Snapshot) -> io::Result<Standby> + Send + Sync;
+
+impl Access {
+    pub(super) fn bind(
+        &self,
+        store: &Store,
+        key: &[u8; 32],
+        expected: Snapshot,
+    ) -> io::Result<Standby> {
+        let initial = self.first.lock().map_err(|_lock| stale())?.take();
+        let standby = if let Some(first) = initial {
+            if first.snapshot() != expected {
+                return Err(stale());
+            }
+            first.bind(store, key, &|| matches!(store.stop_requested(), Ok(false)))?
+        } else {
+            (self.reopen)(store, key, expected)?
+        };
+        if standby.binding.snapshot != expected {
+            return Err(stale());
+        }
+        (self.authorize)(&standby.binding)?;
+        Ok(standby)
+    }
+}
+
 pub struct Standby {
     dns: EffectiveDns,
     delivery: BundledDelivery,
     files: AdmissionFiles,
     text: Arc<AcceptedText>,
-    binding: Binding,
+    pub(super) binding: Binding,
     network: u64,
 }
 
@@ -691,21 +742,31 @@ impl Rollback<'_, '_> {
         standby.confirm().map_err(|_stale| Failure::Stale)?;
         host.authorize(&standby.binding)
             .map_err(|_denied| Failure::Stale)?;
-        self.claim(host, crash_loop)?.execute_with(
-            host,
-            |store, supervisor, owner, snapshot, lifecycle| {
-                lifecycle.authorize(&standby.binding)?;
-                let live = standby.launch(supervisor, owner, snapshot, store, &|| {
-                    !lifecycle.stopping() && matches!(store.stop_requested(), Ok(false))
-                })?;
-                lifecycle.authorize(&live.binding)?;
-                lifecycle.commit(&live)?;
-                if live.child.try_wait()?.is_some() {
-                    return Err(stale());
-                }
-                Ok((live.snapshot, live))
-            },
-        )
+        self.claim(host, crash_loop)?.execute_bundled(standby, host)
+    }
+}
+
+impl ClaimedRollback<'_> {
+    pub(super) fn execute_bundled(
+        self,
+        standby: Standby,
+        host: &mut impl SessionHost<Binding, Restored>,
+    ) -> Result<Restored, Failure> {
+        if self.fallback() != Some(standby.binding.snapshot) {
+            return Err(Failure::Stale);
+        }
+        self.execute_with(host, |store, supervisor, owner, snapshot, lifecycle| {
+            lifecycle.authorize(&standby.binding)?;
+            let live = standby.launch(supervisor, owner, snapshot, store, &|| {
+                !lifecycle.stopping() && matches!(store.stop_requested(), Ok(false))
+            })?;
+            lifecycle.authorize(&live.binding)?;
+            lifecycle.commit(&live)?;
+            if live.child.try_wait()?.is_some() {
+                return Err(stale());
+            }
+            Ok((live.snapshot, live))
+        })
     }
 }
 
@@ -845,6 +906,20 @@ mod tests {
             .ok_or_else(stale)?
             .verify(home, &exe, &|| true)?;
         assert!(verified.current(&core));
+        assert_eq!(verified.dependencies(&|| true)?, pins);
+        // A reload of identical bytes on this process still invalidates an
+        // observation. Reacquire authority before exercising retirement.
+        let text = core.applied().ok_or_else(stale)?.text.as_ref().clone();
+        core.record_applied(
+            Some(text),
+            None,
+            zephyr_kernel::RenderReport::default(),
+            EffectiveDns::default(),
+        );
+        assert!(!verified.current(&core));
+        let verified = Capture::read(&core)
+            .ok_or_else(stale)?
+            .verify(home, &exe, &|| true)?;
         let until = Instant::now() + Duration::from_secs(45);
         let observation = loop {
             if let Some(sample) = verified.observe(Mode::Rule, until).await {

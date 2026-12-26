@@ -291,6 +291,9 @@ impl RetryRequest {
             return Err(Failure::Frozen);
         }
         match &source.access {
+            // An ordinary fallback cannot authorize an extension restart.
+            #[cfg(target_os = "linux")]
+            RecoveryAccess::Bundled(_) => Err(Failure::Frozen),
             RecoveryAccess::Native(expected) => {
                 let plan = self.prepare(store, root, key, active)?;
                 if plan
@@ -587,6 +590,11 @@ pub(crate) struct Standby {
 }
 
 enum StandbyDelivery {
+    #[cfg(target_os = "linux")]
+    Bundled(
+        Box<super::bundled::Standby>,
+        std::sync::Arc<super::bundled::Access>,
+    ),
     Native(Box<Material<NativeBinding, CheckedConfig>>),
     #[cfg(target_os = "linux")]
     Managed(Box<Material<Binding, Delivery>>, ManagedAccess),
@@ -609,6 +617,11 @@ impl FallbackCheck<'_> {
         let file = store.hold_snapshot(old.id)?;
         let active = || matches!(store.stop_requested(), Ok(false));
         let delivery = match &policy.access {
+            #[cfg(target_os = "linux")]
+            RecoveryAccess::Bundled(access) => {
+                let standby = access.bind(store, self.key, old)?;
+                StandbyDelivery::Bundled(Box::new(standby), std::sync::Arc::clone(access))
+            }
             RecoveryAccess::Native(expected) => {
                 (self.authorize)(expected)?;
                 let image = NativeImage::open(store, self.key, old.id)?;
@@ -650,6 +663,11 @@ impl FallbackCheck<'_> {
 impl Standby {
     pub(super) fn confirm(&self, retiring: Option<super::OwnedPid>) -> std::io::Result<()> {
         let (files, sockets) = match &self.delivery {
+            #[cfg(target_os = "linux")]
+            StandbyDelivery::Bundled(plan, access) => {
+                (access.authorize)(&plan.binding)?;
+                return plan.confirm();
+            }
             StandbyDelivery::Native(plan) => (&plan.files, &plan.sockets),
             #[cfg(target_os = "linux")]
             StandbyDelivery::Managed(plan, access) => {
@@ -670,11 +688,24 @@ impl Standby {
         slot: SessionOwner<'_, R>,
         native: &dyn Fn(&NativeBinding) -> std::io::Result<()>,
         check: &dyn Fn() -> std::io::Result<()>,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<Snapshot>, Failure> {
         if prepared.as_ref().map(|p| p.snapshot) != claim.fallback() {
             return Err(Failure::Frozen);
         }
         match prepared.map(|p| p.delivery) {
+            #[cfg(target_os = "linux")]
+            Some(StandbyDelivery::Bundled(plan, access)) => {
+                let allowed = |binding: &super::bundled::Binding| {
+                    check()?;
+                    (access.authorize)(binding)
+                };
+                let mut host = slot.transfer::<super::bundled::Restored>(&allowed);
+                let live = claim.execute_bundled(*plan, &mut host)?;
+                let snapshot = live.snapshot;
+                host.publish_with(live, ())
+                    .map_err(|_commit| Failure::Frozen)?;
+                Ok(Some(snapshot))
+            }
             #[cfg(target_os = "linux")]
             Some(StandbyDelivery::Managed(plan, access)) => {
                 let allowed = |binding: &Binding| {
@@ -685,7 +716,8 @@ impl Standby {
                 let live = AdmittedRetry(Action::Restore(Box::new(claim), Some(plan)))
                     .launch_managed(&mut host)?;
                 host.publish_with(live, access.clone())
-                    .map_err(|_commit| Failure::Frozen)
+                    .map_err(|_commit| Failure::Frozen)?;
+                Ok(None)
             }
             delivery => {
                 #[cfg(not(target_os = "linux"))]
@@ -694,12 +726,15 @@ impl Standby {
                     Some(StandbyDelivery::Native(plan)) => Some(plan),
                     None => None,
                     #[cfg(target_os = "linux")]
-                    Some(StandbyDelivery::Managed(..)) => return Err(Failure::Frozen),
+                    Some(StandbyDelivery::Managed(..) | StandbyDelivery::Bundled(..)) => {
+                        return Err(Failure::Frozen)
+                    }
                 };
                 let mut host = slot.transfer::<NativeRun>(native);
                 let live =
                     AdmittedRetry(Action::Restore(Box::new(claim), material)).launch(&mut host)?;
-                host.publish(live).map_err(|_commit| Failure::Frozen)
+                host.publish(live).map_err(|_commit| Failure::Frozen)?;
+                Ok(None)
             }
         }
     }

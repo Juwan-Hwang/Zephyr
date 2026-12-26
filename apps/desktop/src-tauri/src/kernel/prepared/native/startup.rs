@@ -91,6 +91,26 @@ pub(in crate::kernel::prepared) fn handoff(app: &AppHandle) {
     app.state::<Startup>().0.send_replace(Status::Extension);
 }
 
+/// Called with the writer and lifecycle guards still held. Release the
+/// transition only after the verified ordinary generation was published.
+pub(in crate::kernel::prepared) fn released(
+    app: &AppHandle,
+    store: &mut Store,
+    restored: Option<zephyr_kernel::recovery::Snapshot>,
+) -> Result<(), Failure> {
+    if let Some(snapshot) = restored {
+        if store.stop_requested().map_err(|_io| Failure::Frozen)? {
+            return Err(Failure::Stopped);
+        }
+        let journal = store.read().map_err(|_io| Failure::Frozen)?;
+        store
+            .update(&journal, |j| j.release_restored(snapshot))
+            .map_err(|_io| Failure::Frozen)?;
+        app.state::<Startup>().0.send_replace(Status::Ordinary);
+    }
+    Ok(())
+}
+
 fn open(home: &Path) -> Result<Option<(Store, Journal)>, Failure> {
     for _ in 0..60 {
         match Store::startup(home) {

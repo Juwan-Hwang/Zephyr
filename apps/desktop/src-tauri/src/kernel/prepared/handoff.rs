@@ -266,7 +266,8 @@ impl ManagedPlan {
             supervisor,
         }
         .claim(&mut host, false)?;
-        native::restore(app, standby, claim, host)?;
+        let restored = native::restore(app, standby, claim, host)?;
+        startup::released(app, &mut store, restored)?;
         drop(store);
         drop(lifecycle);
         Ok(HandoffResult::RolledBack)

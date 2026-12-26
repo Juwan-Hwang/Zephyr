@@ -58,6 +58,8 @@ pub enum Mode {
 /// build lease or the delivery bytes across a delay.
 #[derive(Clone)]
 pub(crate) enum RecoveryAccess {
+    #[cfg(target_os = "linux")]
+    Bundled(Arc<crate::kernel::supervisor::bundled::Access>),
     Native(NativeBinding),
     #[cfg(target_os = "linux")]
     Managed {

@@ -138,6 +138,8 @@ fn finish(
         Health::Pending => return Ok(Action::Recheck),
         Health::Stable => {
             match &access {
+                #[cfg(target_os = "linux")]
+                RecoveryAccess::Bundled(_) => return Err(Failure::Stale),
                 RecoveryAccess::Native(binding) => authorize(app, binding),
                 #[cfg(target_os = "linux")]
                 RecoveryAccess::Managed {
@@ -199,7 +201,8 @@ fn finish(
                 Err(managed::Error::State(Issue::Stale)) => return Ok(Action::Recheck),
                 Err(_) => return Err(Failure::Frozen),
             };
-            super::restore(app, standby.take(), claim, host)?;
+            let restored = super::restore(app, standby.take(), claim, host)?;
+            super::startup::released(app, &mut store, restored)?;
             notify(app, change, "rolled_back");
         }
     }

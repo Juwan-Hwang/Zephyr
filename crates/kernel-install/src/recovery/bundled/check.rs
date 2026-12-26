@@ -60,6 +60,30 @@ fn isolated(launch: &BundledLaunch, work: &Path, active: &dyn Fn() -> bool) -> i
     isolated_check(&mut child, active)
 }
 
+impl BundledLaunch {
+    /// Establish the initial content manifest from the actual delivered
+    /// document. Use the same aggregate limits as the isolated staging pass.
+    pub fn manifest(
+        &self,
+        delivered: &[u8],
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<BTreeMap<String, [u8; 32]>> {
+        self.confirm()?;
+        let required = zephyr_kernel::mihomo::rollback_files(delivered)
+            .filter(|files| files.len() <= MAX_DEPENDENCIES)
+            .ok_or_else(invalid)?;
+        let mut budget = MAX_TOTAL;
+        let mut manifest = BTreeMap::new();
+        for name in required {
+            let bytes = read_provider_file(&self.paths().home, &name, budget, active)?;
+            budget = budget.checked_sub(bytes.len() as u64).ok_or_else(invalid)?;
+            manifest.insert(name, sha2::Sha256::digest(&bytes).into());
+        }
+        self.confirm()?;
+        Ok(manifest)
+    }
+}
+
 struct Staging {
     live: Vec<ProviderFile>,
     staged: Vec<ProviderFile>,
