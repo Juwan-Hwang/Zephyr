@@ -3,10 +3,14 @@
 #![deny(unsafe_code)]
 
 pub mod build;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod client;
+pub mod client_error;
 pub mod layout;
 pub mod protocol;
 pub mod security;
 pub mod session;
+pub mod timeouts;
 #[cfg(windows)]
-#[allow(unsafe_code)]
 pub mod win;
