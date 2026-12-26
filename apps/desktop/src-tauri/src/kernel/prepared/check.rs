@@ -14,6 +14,7 @@ use zephyr_kernel::{
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Intent {
     Check { kind: KernelKind },
+    Switch { kind: KernelKind },
 }
 
 #[derive(Serialize)]
@@ -198,6 +199,14 @@ impl Snapshot {
     }
 
     fn request(self, home: PathBuf) -> Result<managed::Request, Issue> {
+        self.build(home, None)
+    }
+
+    fn build(
+        self,
+        home: PathBuf,
+        live: Option<zephyr_kernel::managed::BundledSelections>,
+    ) -> Result<managed::Request, Issue> {
         // Work on the exact accepted input after releasing the state lock.
         // A rendered projection may already have discarded target variants.
         let source: Arc<str> = Arc::from(self.text.effective());
@@ -208,12 +217,34 @@ impl Snapshot {
             password: proof.password.to_owned(),
             port: proof.port,
         });
+        let (intent, selection_revision, source_revision, selections) = if let Some(choices) = live
+        {
+            let profile = self
+                .text
+                .profile
+                .as_ref()
+                .filter(|p| p.name == self.profile)
+                .ok_or(Issue::RebuildProfile)?;
+            (
+                managed::Intent::Activate,
+                Some(choices.revision()),
+                Sha256::digest(profile.original.as_bytes()).into(),
+                providers::Selections::Bundled(Arc::new(choices)),
+            )
+        } else {
+            (
+                managed::Intent::Check,
+                None,
+                Sha256::digest(source.as_bytes()).into(),
+                providers::Selections::default(),
+            )
+        };
         Ok(managed::Request {
-            intent: managed::Intent::Check,
+            intent,
             sequence: self.revision,
-            selection_revision: None,
+            selection_revision,
             host_revision: None,
-            source_revision: Sha256::digest(source.as_bytes()).into(),
+            source_revision,
             profile: self.profile,
             input: Arc::new(providers::Input {
                 source,
@@ -222,7 +253,7 @@ impl Snapshot {
                 speed,
                 launch: providers::Launch::default(),
                 approved_native_revision: None,
-                selections: providers::Selections::default(),
+                selections,
             }),
             home,
             files: BTreeSet::new(),
@@ -265,6 +296,25 @@ pub(super) async fn read_selectors(
     .await
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn switch_request(
+    app: &AppHandle,
+    base: Base,
+    active: &dyn Fn() -> bool,
+) -> Result<managed::Request, Issue> {
+    use crate::kernel::supervisor::bundled::Capture;
+    let slot = app.state::<CoreState>();
+    let state = slot.0.lock().map_err(|_error| Issue::Unavailable)?;
+    let snapshot = Snapshot::capture(&state, base)?;
+    let capture = Capture::read(&state).ok_or(Issue::RebuildProfile)?;
+    drop(state);
+    let choices = super::cold::switch_choices(app, base, capture, active)?;
+    let paths = crate::core_manager::resolve_app_paths(app).map_err(|_error| Issue::Unavailable)?;
+    let mut request = snapshot.build(paths.core_dir, Some(choices))?;
+    request.host_revision = Some(super::cold::revision(app, &request).ok_or(Issue::Unconfirmed)?);
+    Ok(request)
+}
+
 #[tauri::command]
 pub(crate) async fn preflight_kernel(
     app: AppHandle,
@@ -272,8 +322,11 @@ pub(crate) async fn preflight_kernel(
     on_started: tauri::ipc::Channel<String>,
 ) -> Result<Ready, Blocked> {
     install::developer_access().map_err(|_error| Issue::Unavailable)?;
-    let Intent::Check { kind } = intent;
-    if kind != super::NATIVE {
+    let (kind, switching) = match intent {
+        Intent::Check { kind } => (kind, false),
+        Intent::Switch { kind } => (kind, true),
+    };
+    if kind != super::NATIVE || (switching && !cfg!(target_os = "linux")) {
         return Err(Blocked::UnsupportedTarget);
     }
     let operation = managed::Operation::begin(&app)?;
@@ -285,6 +338,10 @@ pub(crate) async fn preflight_kernel(
     let request = super::worker(move || {
         if !active() {
             return Err(Issue::Cancelled);
+        }
+        #[cfg(target_os = "linux")]
+        if switching {
+            return switch_request(&app, base, &active);
         }
         let state = app.state::<CoreState>();
         let core = state.0.lock().map_err(|_error| Issue::Unavailable)?;
@@ -360,8 +417,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../src/kernel-client/preflight.test.json"
         )))?;
-        let Intent::Check { kind } = args.intent;
-        assert_eq!(kind, super::super::NATIVE);
+        assert!(matches!(args.intent, Intent::Check { kind } if kind == super::super::NATIVE));
         let _ticket_channel = args.on_started;
         Ok(())
     }

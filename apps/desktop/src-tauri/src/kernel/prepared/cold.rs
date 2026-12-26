@@ -284,19 +284,14 @@ pub(super) fn reopen(
     Ok((standby, host.policy(app, None)))
 }
 
-pub(super) fn ordinary(
+fn observe_ordinary(
     app: &AppHandle,
     base: Base,
-    root: &Path,
-    key: &[u8; 32],
     capture: bundled::Capture,
-) -> Result<(bundled::Observation, Arc<RecoverySource>, SealedSnapshot), Issue> {
+    active: &dyn Fn() -> bool,
+) -> Result<(OrdinaryHost, bundled::Observation), Issue> {
     super::native::eligible(app)?;
-    let active = || {
-        !user_stopped_since(base.stop_epoch)
-            && crate::kernel::supervisor::network::revision() == base.network
-    };
-    let (host, original) = OrdinaryHost::read(app, &active)?;
+    let (host, original) = OrdinaryHost::read(app, active)?;
     if host.profile != capture.profile().name || original != capture.profile().original {
         return Err(Issue::RebuildProfile);
     }
@@ -304,12 +299,39 @@ pub(super) fn ordinary(
     let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
     let exe = get_core_exe_path(app).map_err(|_paths| Issue::Unavailable)?;
     let verified = capture
-        .verify(&paths.core_dir, &exe, &active)
+        .verify(&paths.core_dir, &exe, active)
         .map_err(|_build| Issue::Build)?;
     let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let observation = tokio::runtime::Handle::current()
         .block_on(verified.observe(host.mode, until))
         .ok_or(Issue::Unconfirmed)?;
+    base.require(Base::read(app)?)?;
+    Ok((host, observation))
+}
+
+pub(super) fn switch_choices(
+    app: &AppHandle,
+    base: Base,
+    capture: bundled::Capture,
+    active: &dyn Fn() -> bool,
+) -> Result<zephyr_kernel::managed::BundledSelections, Issue> {
+    let (_, observation) = observe_ordinary(app, base, capture, active)?;
+    observation.selections().ok_or(Issue::Selection)
+}
+
+pub(super) fn ordinary(
+    app: &AppHandle,
+    base: Base,
+    root: &Path,
+    key: &[u8; 32],
+    capture: bundled::Capture,
+) -> Result<(bundled::Observation, Arc<RecoverySource>, SealedSnapshot), Issue> {
+    let active = || {
+        !user_stopped_since(base.stop_epoch)
+            && crate::kernel::supervisor::network::revision() == base.network
+    };
+    let (host, observation) = observe_ordinary(app, base, capture, &active)?;
+    let verified = observation.verified();
     let files = verified
         .dependencies(&active)
         .map_err(|_files| Issue::Recovery)?;
