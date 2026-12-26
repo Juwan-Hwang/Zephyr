@@ -488,9 +488,12 @@ pub fn run_elevated_and_wait(
 ) -> Result<u32, String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt as _;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, WaitForSingleObject, WAIT_OBJECT_0,
+        GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -522,18 +525,44 @@ pub fn run_elevated_and_wait(
         return Err("Elevated helper returned no process handle".to_owned());
     }
     let wait = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
-    let result = if unsafe { WaitForSingleObject(process, wait) } == WAIT_OBJECT_0 {
-        let mut code = 1_u32;
-        if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
-            Err(format!(
-                "Elevated helper exit code unavailable (error {})",
-                unsafe { GetLastError() }
-            ))
-        } else {
-            Ok(code)
+    let wait_status = unsafe { WaitForSingleObject(process, wait) };
+    let result = match wait_status {
+        WAIT_OBJECT_0 => {
+            let mut code = 1_u32;
+            if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
+                Err(format!(
+                    "Elevated helper exit code unavailable (error {})",
+                    unsafe { GetLastError() }
+                ))
+            } else {
+                Ok(code)
+            }
         }
-    } else {
-        Err("Elevated helper timed out".to_owned())
+        WAIT_TIMEOUT => {
+            // Do not leave an install/uninstall helper detached from the UI.
+            // The process handle comes from ShellExecuteExW with no inherited
+            // caller state; terminate it, then wait for the kernel object to
+            // signal before reporting the operation as failed.
+            if unsafe { TerminateProcess(process, 1) } != 0 {
+                let stopped = unsafe { WaitForSingleObject(process, 5_000) } == WAIT_OBJECT_0;
+                if stopped {
+                    Err("Elevated helper timed out and was terminated".to_owned())
+                } else {
+                    Err("Elevated helper timed out and did not terminate".to_owned())
+                }
+            } else {
+                Err(format!(
+                    "Elevated helper timed out and could not be terminated (error {})",
+                    unsafe { GetLastError() }
+                ))
+            }
+        }
+        WAIT_FAILED => Err(format!("Elevated helper wait failed (error {})", unsafe {
+            GetLastError()
+        })),
+        other => Err(format!(
+            "Elevated helper returned unexpected wait status {other}"
+        )),
     };
     unsafe { CloseHandle(process) };
     result
