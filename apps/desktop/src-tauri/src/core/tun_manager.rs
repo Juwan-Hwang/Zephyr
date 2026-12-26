@@ -410,18 +410,27 @@ fn root_script_failure(
     original_config: &str,
     stop_epoch: u64,
     staged_candidate: Option<&std::sync::Mutex<Vec<u8>>>,
+    writer: Option<zephyr_kernel_install::BundledWriter>,
 ) -> RootStartError {
     restore_run_config(config_file, original_config, stop_epoch, staged_candidate);
     let mut err = String::new();
     if let Some(mut stderr) = child.stderr.take() {
         let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
     }
+    // Only the explicit Apple event cancellation code proves that the
+    // authorization dialog was dismissed before the command was run.
+    if err.trim_end().ends_with("(-128)") {
+        if let Some(writer) = writer {
+            let _ = writer.unsent();
+        }
+        return RootStartError::Canceled("canceled".to_owned());
+    }
     if err.contains("canceled") || err.contains("User canceled") {
         RootStartError::Canceled("canceled".to_owned())
     } else if err.is_empty() {
         RootStartError::ExecutionFailed("osascript failed".to_owned())
     } else {
-        RootStartError::ExecutionFailed(format!("osascript failed: {err}"))
+        RootStartError::ExecutionFailed("Privileged launch failed".to_owned())
     }
 }
 
@@ -623,6 +632,11 @@ async fn restart_core_as_root_with_config(
     let log_path = get_tun_log_path();
     let script = privileged_script(&prefix, &launch_paths, &log_path, uid, &helper)?;
 
+    let reservation = crate::kernel::supervisor::pool::PrivilegedPool::prepare(
+        &paths.app_data_dir.join("kernels"),
+        &paths.core_dir,
+        &updated,
+    )?;
     // Ordinary starts already installed the checked bytes under the writer
     // guard. Never replace that file a second time before authorization.
     if staged_candidate.is_none() {
@@ -673,6 +687,9 @@ async fn restart_core_as_root_with_config(
         }
     };
 
+    // A root launch receipt proves process identity, but provides no wait
+    // status for the kernel itself. Never seal its database on script exit.
+    let pool_writer = reservation.dispatched();
     // Wait a bit for osascript to potentially show errors (like user cancel)
     tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
@@ -686,6 +703,7 @@ async fn restart_core_as_root_with_config(
                     &content,
                     stop_epoch,
                     staged_candidate.as_deref(),
+                    pool_writer,
                 ));
             }
         }
@@ -725,6 +743,7 @@ async fn restart_core_as_root_with_config(
                             &content,
                             stop_epoch,
                             staged_candidate.as_deref(),
+                            pool_writer,
                         ));
                     }
                     script_finished = true;

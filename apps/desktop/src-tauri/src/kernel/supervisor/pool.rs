@@ -97,11 +97,64 @@ impl SentPool {
     }
 }
 
+// The authorization dialog can outlive this future. Once osascript has
+// started, silence or a missing PID is not evidence that no kernel ran.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) struct PrivilegedPool(UnsentPool);
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+impl PrivilegedPool {
+    pub(crate) fn prepare(
+        root: &std::path::Path,
+        home: &std::path::Path,
+        text: &str,
+    ) -> Result<Self, String> {
+        let yaml =
+            serde_yaml::from_str(text).map_err(|_parse| "Cannot verify privileged DNS settings")?;
+        let pool = EffectiveDns::read(&yaml, false).checked_pool(root, home)?;
+        let writer = pool.as_ref().map(BundledPool::reserve).transpose()
+            .map_err(|_io| "Cannot transfer the running fake-IP pool. Stop the kernel cleanly or choose a non-overlapping range.")?;
+        Ok(Self(UnsentPool(writer)))
+    }
+
+    pub(crate) fn dispatched(self) -> Option<BundledWriter> {
+        let Self(mut reservation) = self;
+        reservation.0.take()
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::super::{tests::waiting_child, ProcessOwner, Supervisor};
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn bundled_pool_privileged_admission_requires_an_independent_writer(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("kernels");
+        let home = dir.path();
+        let text = "dns: {enable: true, enhanced-mode: fake-ip}";
+        let durable = format!("{text}\nprofile: {{store-fake-ip: true}}");
+        let prepare = |config: &str| PrivilegedPool::prepare(&root, home, config);
+        let ordinary = BundledPool::new(&root, home, [198, 18, 0, 1, 16], true);
+        let writer = ordinary.reserve()?;
+        std::fs::write(home.join("cache.db"), b"mapping")?;
+        assert!(prepare(&durable).is_err());
+        assert!(prepare(text).is_err());
+        writer.finish()?;
+        drop(prepare(&durable)?);
+        prepare(&durable)?
+            .dispatched()
+            .ok_or("missing writer")?
+            .unsent()?;
+        drop(prepare(&durable)?.dispatched());
+        assert!(ordinary.check().is_err());
+        assert!(prepare(&durable).is_err());
+        assert!(prepare("dns: null")?.dispatched().is_none());
+        Ok(())
+    }
 
     #[test]
     fn bundled_pool_failed_creation_releases_only_the_unsent_attempt() -> std::io::Result<()> {
