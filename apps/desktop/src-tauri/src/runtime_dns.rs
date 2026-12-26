@@ -2140,13 +2140,42 @@ fn read_confirmed_tunnels_inner(app: &tauri::AppHandle) -> Result<JsonValue, Str
     Ok(result)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DnsApplied {
+    Unchanged,
+    Confirmed,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "delivery", content = "message", rename_all = "camelCase")]
+pub enum DnsFailure {
+    Unsent(String),
+    Rejected(String),
+    Unknown(String),
+}
+
+// Only preparation uses implicit error conversion. All failures after the
+// PUT must explicitly distinguish rejection from a possibly applied write.
+impl From<String> for DnsFailure {
+    fn from(message: String) -> Self {
+        Self::Unsent(message)
+    }
+}
+
+impl From<&str> for DnsFailure {
+    fn from(message: &str) -> Self {
+        Self::Unsent(message.to_owned())
+    }
+}
+
 #[tauri::command]
 pub async fn apply_runtime_dns(
     app: tauri::AppHandle,
     enabled: bool,
     dns: Option<JsonValue>,
     generation: Option<u64>,
-) -> Result<(), String> {
+) -> Result<DnsApplied, DnsFailure> {
     apply_runtime_dns_inner(app, enabled, dns, false, generation).await
 }
 
@@ -2195,7 +2224,14 @@ async fn restore_saved_dns_once(app: tauri::AppHandle) -> Result<(), String> {
     if app.get_webview_window("main").is_some() {
         return Ok(());
     }
-    apply_runtime_dns_inner(app, true, None, true, None).await
+    apply_runtime_dns_inner(app, true, None, true, None)
+        .await
+        .map(drop)
+        .map_err(|error| match error {
+            DnsFailure::Unsent(message)
+            | DnsFailure::Rejected(message)
+            | DnsFailure::Unknown(message) => message,
+        })
 }
 
 // Keep these defaults identical to buildDnsRewritePayload in dns-shared.js.
@@ -2230,7 +2266,7 @@ async fn apply_runtime_dns_inner(
     dns: Option<JsonValue>,
     background_only: bool,
     generation: Option<u64>,
-) -> Result<(), String> {
+) -> Result<DnsApplied, DnsFailure> {
     let admitted_generation = generation.unwrap_or_else(crate::speed_test::speed_test_generation);
     let mode_guard = crate::core_manager::core::subscription::lock_mode_for_overlay(&app).await?;
     tokio::task::spawn_blocking(move || {
@@ -2243,16 +2279,16 @@ async fn apply_runtime_dns_inner(
                 .is_some_and(|c| c.is_shutdown())
         };
         if crate::speed_test::speed_test_generation() != admitted_generation {
-            return Err(if background_only {
+            return Err(DnsFailure::Unsent(if background_only {
                 "DNS_READ_RETRY: core changed before DNS admission".to_owned()
             } else {
                 DNS_UPDATE_RETIRED.to_owned()
-            });
+            }));
         }
         // A newly opened page owns current/unsaved choices. It performs its
         // startup restoration; a previously queued background restore yields.
         if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
-            return Ok(());
+            return Ok(DnsApplied::Unchanged);
         }
         // Read saved intent only after admission. A page may have opened,
         // saved another preference and closed while this worker waited.
@@ -2262,7 +2298,7 @@ async fn apply_runtime_dns_inner(
             let Some(saved_enabled) = settings.dns_rewrite_enabled else {
                 // A returning page may still hold the legacy local-storage
                 // choice. Wait for migration instead of inventing an on value.
-                return Ok(());
+                return Ok(DnsApplied::Unchanged);
             };
             (
                 saved_enabled,
@@ -2275,17 +2311,17 @@ async fn apply_runtime_dns_inner(
             (enabled, dns)
         };
         if crate::prism::pipeline::core_start_in_progress() {
-            return Err("DNS update unavailable during core startup or reload".to_owned());
+            return Err("DNS update unavailable during core startup or reload".into());
         }
         let state = app.state::<crate::core_manager::CoreState>();
         let (port, secret, instance, source) = {
             let core = crate::backend_event::lock_best_effort(&state.0);
             let port = core.last_port().ok_or("Core is stopped")?;
             if core.runtime_reload_unconfirmed() {
-                return Err(
+                return Err(DnsFailure::Unknown(
                     "DNS update requires a confirmed core configuration; restart the core first"
                         .to_owned(),
-                );
+                ));
             }
             let source = core.applied().ok_or(
                 "DNS update requires a confirmed core configuration; reload or restart first",
@@ -2293,10 +2329,10 @@ async fn apply_runtime_dns_inner(
             // A recreated page confirms its saved-off preference through this
             // command too. A fresh confirmed core needs no disabling reload.
             if !requested_enabled && !core.dns_overlay_applied() {
-                return Ok(());
+                return Ok(DnsApplied::Unchanged);
             }
             if port == 0 {
-                return Err("DNS update requires an enabled core controller".to_owned());
+                return Err("DNS update requires an enabled core controller".into());
             }
             (
                 port,
@@ -2345,7 +2381,7 @@ async fn apply_runtime_dns_inner(
         let live = read_controller_json(general_response, "live general config", background_only)
             .map_err(current_error)?;
         if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
-            return Ok(());
+            return Ok(DnsApplied::Unchanged);
         }
         let proxy_response = ClashApi::new(port, &secret)
             .request_blocking(&client, &ClashRequest::proxies())
@@ -2376,14 +2412,14 @@ async fn apply_runtime_dns_inner(
         )
         .map_err(current_error)?;
         if !same_core() {
-            return Err(current_error("Core changed during DNS update".to_owned()));
+            return Err(current_error("Core changed during DNS update".to_owned()).into());
         }
         // DNS is an overlay. Preserve its pre-overlay base for disable/reapply;
         // a save-only disk candidate must never become this reload's source.
         let mut route = crate::speed_test::route_with_base(&candidate, None);
         route.dns.overlay = requested_enabled;
         if background_only && (app.get_webview_window("main").is_some() || is_shutting_down()) {
-            return Ok(());
+            return Ok(DnsApplied::Unchanged);
         }
         let (checked, report) = crate::kernel::preflight::Preflight::run(
             zephyr_kernel::ReloadSource::Inline(&payload),
@@ -2405,10 +2441,11 @@ async fn apply_runtime_dns_inner(
         .reload_sync(&client);
         let projection = checked.into_projection();
         route.confirmed_config = Some(source.with_dns(payload, projection));
+        let unknown = |message| DnsFailure::Unknown(current_error(message));
         match sent {
             Ok(reload_response) if reload_response.status().is_success() => {
                 if !same_core() {
-                    return Err(current_error(
+                    return Err(unknown(
                         "DNS update outcome is unconfirmed; core changed during update".to_owned(),
                     ));
                 }
@@ -2425,19 +2462,19 @@ async fn apply_runtime_dns_inner(
                             }
                             drop(diagnostics);
                             crate::speed_test::notify_reloaded(&app);
-                            return Err(current_error(format!(
+                            return Err(unknown(format!(
                                 "DNS update outcome is unconfirmed; proxy selections could not be restored: {error}"
                             )));
                         }
                     };
                 if !same_core() {
-                    return Err(current_error(
+                    return Err(unknown(
                         "DNS update outcome is unconfirmed; core changed during selection restore"
                             .to_owned(),
                     ));
                 }
                 if !crate::speed_test::confirm_listener(&app, route, port, &secret, instance) {
-                    return Err(current_error(
+                    return Err(unknown(
                         "DNS update outcome is unconfirmed; runtime confirmation was not accepted"
                             .to_owned(),
                     ));
@@ -2451,13 +2488,13 @@ async fn apply_runtime_dns_inner(
                     let starting = crate::prism::pipeline::core_start_in_progress();
                     drop(core);
                     if retired {
-                        return Err(DNS_UPDATE_RETIRED.to_owned());
+                        return Err(DnsFailure::Unknown(DNS_UPDATE_RETIRED.to_owned()));
                     }
                     if starting {
-                        return Err(
+                        return Err(DnsFailure::Unknown(
                             "DNS update outcome is unconfirmed; core changed during confirmation"
                                 .to_owned(),
-                        );
+                        ));
                     }
                 }
                 if let Some((previous_generation, generation)) = diagnostics.finish_preserving() {
@@ -2473,15 +2510,15 @@ async fn apply_runtime_dns_inner(
                 } else {
                     crate::speed_test::notify_reloaded(&app);
                 }
-                Ok(())
+                Ok(DnsApplied::Confirmed)
             }
-            Ok(reload_response) => Err(current_error(format!(
+            Ok(reload_response) => Err(DnsFailure::Rejected(current_error(format!(
                 "Core rejected DNS update with HTTP {}",
                 reload_response.status()
-            ))),
+            )))),
             Err(error) => {
                 if !same_instance() {
-                    return Err(DNS_UPDATE_RETIRED.to_owned());
+                    return Err(DnsFailure::Unknown(DNS_UPDATE_RETIRED.to_owned()));
                 }
                 if crate::config_manager::reload_may_still_land(&error) {
                     if same_core() {
@@ -2493,25 +2530,47 @@ async fn apply_runtime_dns_inner(
                     }
                     drop(diagnostics);
                     crate::speed_test::notify_reloaded(&app);
-                    return Err(current_error(
+                    return Err(unknown(
                         "DNS update outcome is unconfirmed; restart the core, then retry"
                             .to_owned(),
                     ));
                 }
-                Err(current_error(format!(
+                Err(DnsFailure::Unsent(current_error(format!(
                     "DNS update did not reach the core: {}",
                     error.without_url()
-                )))
+                ))))
             }
         }
     })
     .await
-    .map_err(|error| format!("DNS update task failed: {error}"))?
+    .map_err(|_join| DnsFailure::Unknown("DNS update outcome is unconfirmed after task interruption".to_owned()))?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_delivery_errors_distinguish_failed_preparation_rejection_and_unknown() {
+        for (failure, delivery) in [
+            (DnsFailure::from("fixture"), "unsent"),
+            (DnsFailure::Rejected("fixture".to_owned()), "rejected"),
+            (DnsFailure::Unknown("fixture".to_owned()), "unknown"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(failure).unwrap(),
+                serde_json::json!({"delivery": delivery, "message": "fixture"})
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(DnsApplied::Unchanged).unwrap(),
+            "unchanged"
+        );
+        assert_eq!(
+            serde_json::to_value(DnsApplied::Confirmed).unwrap(),
+            "confirmed"
+        );
+    }
 
     #[test]
     fn confirmed_tunnels_default_only_when_the_field_is_absent() {

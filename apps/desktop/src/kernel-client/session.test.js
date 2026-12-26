@@ -433,7 +433,7 @@ describe('ordinary start receipt', () => {
     it.each([
         ['prism_rebuild', { hot_reload_success: true }],
         ['prism_apply', { status: { hot_reload_success: true } }],
-        ['apply_runtime_dns', undefined],
+        ['apply_runtime_dns', 'confirmed'],
         ['update_config', { hot_reload_success: true }],
         ['override_set_content', { configModified: true, reloaded: true }],
         ['override_apply_all', [{ success: false }, { configModified: true, reloaded: true }]],
@@ -458,6 +458,7 @@ describe('ordinary start receipt', () => {
     });
 
     it.each([
+        ['apply_runtime_dns', 'unchanged'],
         ['prism_rebuild', { hot_reload_success: false }],
         ['update_config', { hot_reload_success: false, reload_unconfirmed: false }],
         ['override_apply_all', [{ configModified: true, reloaded: false }]],
@@ -494,6 +495,54 @@ describe('ordinary start receipt', () => {
         pending.resolve(next);
         expect(await result).toBe(reply);
         expect(api.bundledWriteRun()).toEqual(next.info.run);
+    });
+
+    it.each(['unsent', 'rejected'])('preserves the current session on a %s DNS write', async delivery => {
+        const invoke = vi.fn().mockResolvedValueOnce(ordinary(8)).mockRejectedValueOnce({ delivery, message: 'DNS failed' });
+        const client = await setup(invoke);
+        const api = await import('../api.js');
+        const previous = await client.refreshKernelSession();
+        await expect(api.invoke('apply_runtime_dns')).rejects.toThrow('DNS failed');
+        expect(client.currentKernelSession()).toBe(previous);
+        expect(invoke).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([{ delivery: 'unknown', message: 'DNS failed' }, new Error('DNS failed')])(
+        'parks the submitting session on an uncertain DNS error without an event', async failure => {
+            const read = Promise.withResolvers();
+            const invoke = vi.fn().mockResolvedValueOnce(ordinary(8)).mockRejectedValueOnce(failure)
+                .mockReturnValueOnce(read.promise);
+            const client = await setup(invoke);
+            const api = await import('../api.js');
+            await client.refreshKernelSession();
+            const pass = api.getLatencyTestSignal();
+            const failed = expect(api.invoke('apply_runtime_dns')).rejects.toThrow('DNS failed');
+            await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));
+            expect(api.bundledWriteRun()).toBeNull();
+            expect(pass.aborted).toBe(true);
+            const next = ordinary(8);
+            next.info.run.apply++;
+            read.resolve(next);
+            await failed;
+            expect(api.bundledWriteRun()).toEqual(next.info.run);
+        },
+    );
+
+    it('leaves a newer apply in place when a DNS error arrives late', async () => {
+        const reply = Promise.withResolvers();
+        const next = ordinary(8);
+        next.info.run.apply++;
+        const invoke = vi.fn().mockResolvedValueOnce(ordinary(8)).mockReturnValueOnce(reply.promise).mockResolvedValueOnce(next);
+        const client = await setup(invoke);
+        const api = await import('../api.js');
+        await client.refreshKernelSession();
+        const failed = expect(api.invoke('apply_runtime_dns')).rejects.toThrow('DNS failed');
+        const current = await client.refreshKernelSession();
+        reply.reject({ delivery: 'unknown', message: 'DNS failed' });
+        await failed;
+        expect(client.currentKernelSession()).toBe(current);
+        expect(api.bundledWriteRun()).toEqual(next.info.run);
+        expect(invoke).toHaveBeenCalledTimes(3);
     });
 
     it('ignores an uncertain response after a newer apply took ownership', async () => {

@@ -193,15 +193,26 @@ function invoke(cmd, args) {
   if (!reloadCommands.has(cmd)) return _t.invoke(cmd, args);
   const run = bundledWriteRun();
   const result = _t.invoke(cmd, args);
-  if (!run) return result;
+  if (!run && cmd !== COMMANDS.APPLY_RUNTIME_DNS) return result;
   // A subsequent selection restore must target the confirmed PUT. A missed
   // event or the heartbeat can arrive after that restore would have run.
   return result.then(async (/** @type {any} */ reply) => {
     const outcome = reloadOutcome(cmd, reply);
-    if (outcome !== 'unchanged' && ownsWriteRun(run)) {
+    if (run && outcome !== 'unchanged' && ownsWriteRun(run)) {
       await refreshKernelSession({ invalidate: outcome === 'uncertain', notify: true });
     }
     return reply;
+  }, async (/** @type {any} */ failure) => {
+    if (cmd !== COMMANDS.APPLY_RUNTIME_DNS) throw failure;
+    // A lost IPC reply can also hide an applied PUT. Retire the submitting
+    // generation before the read, even if no invalidation event arrived.
+    if (run && ownsWriteRun(run) && failure?.delivery !== 'unsent' && failure?.delivery !== 'rejected') {
+      await refreshKernelSession({ invalidate: true, notify: true });
+    }
+    if (typeof failure?.message === 'string' && typeof failure?.delivery === 'string') {
+      throw new Error(failure.message);
+    }
+    throw failure;
   });
 }
 
@@ -213,7 +224,7 @@ function invoke(cmd, args) {
 function reloadOutcome(cmd, reply) {
   switch (cmd) {
     case COMMANDS.APPLY_RUNTIME_DNS:
-      return 'changed';
+      return reply === 'unchanged' ? 'unchanged' : 'changed';
     case COMMANDS.UPDATE_CONFIG:
       if (reply?.reload_unconfirmed === true) return 'uncertain';
       return reply?.hot_reload_success === true ? 'changed' : 'unchanged';
