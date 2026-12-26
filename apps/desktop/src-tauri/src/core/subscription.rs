@@ -1055,6 +1055,43 @@ where
     (ok, deferred)
 }
 
+/// Captured under the mode lock before the first marker. A successful mode
+/// restore or user adoption clears a pending step, never its dispatch history.
+#[derive(Clone, Copy)]
+struct RestoreOrigin {
+    run: RunRef,
+    mode_generation: Option<u64>,
+    node_generation: Option<u64>,
+    mode_switched: bool,
+}
+
+impl RestoreOrigin {
+    fn capture(run: RunRef) -> Self {
+        Self {
+            run,
+            mode_generation: Some(USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
+            node_generation: Some(USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
+            mode_switched: false,
+        }
+    }
+
+    fn discard_superseded(
+        self,
+        current: Self,
+        mode: &mut Option<String>,
+        selection: &mut Option<String>,
+    ) -> bool {
+        let mut changed = false;
+        if self.mode_generation != current.mode_generation {
+            changed |= mode.take().is_some();
+        }
+        if self.node_generation != current.node_generation {
+            changed |= selection.take().is_some();
+        }
+        changed
+    }
+}
+
 /// 恢复 Mihomo 的原模式和原 GLOBAL 策略组选择。
 /// 支持在 inline 流程中受 deadline 约束，若时间耗尽则提前退出，由 `ModeRestoreGuard` 的 `Drop` 实现接管在后台异步完成。
 #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
@@ -1065,45 +1102,47 @@ async fn restore_core_state(
     candidate_node: Option<&str>,
     deadline: Option<std::time::Instant>,
     on_drop: bool,
-    run: RunRef,
-    user_mode_generation: Option<u64>,
-    user_node_generation: Option<u64>,
+    origin: RestoreOrigin,
 ) {
-    let Some(controller) = mihomo_base_api(app) else {
-        return;
-    };
-    let check_core_alive = || controller.run == run && controller.current();
-    if !check_core_alive() {
+    if !app
+        .state::<CoreState>()
+        .0
+        .lock()
+        .is_ok_and(|core| core.run_ref() == Some(origin.run))
+    {
         return;
     }
-
-    // Record whether this fallback tier originally switched the mode before any user change overrides it.
-    let fallback_switched_mode = orig_mode.is_some();
-
-    // Check if user changed the mode during download (via settings or UI).
-    // If so, preserve their choice and cancel the mode restore.
-    let user_changed_mode = user_mode_generation
-        .is_some_and(|g| USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g);
-
-    if user_changed_mode {
-        *orig_mode = None;
-        if orig_global_now.is_none() {
-            let _ = remove_global_mode_restore_marker(app);
-        } else if let Err(e) = write_global_mode_restore_marker(
+    // Both decisions precede any marker rewrite or await. In particular,
+    // adopting the temporary route can change both generations without a PUT.
+    if origin.discard_superseded(
+        RestoreOrigin::capture(origin.run),
+        orig_mode,
+        orig_global_now,
+    ) {
+        if let Err(error) = write_global_mode_restore_marker(
             app,
-            run,
-            None,
+            origin,
+            orig_mode.as_deref(),
             orig_global_now.as_deref(),
             candidate_node,
-            false,
-            true,
+            orig_global_now.is_some(),
         ) {
             crate::emit_warn!(
                 Core,
                 CORE_MODE_RESTORE_FAILED,
-                "Failed to update global mode restore marker after user mode change: {e}"
+                "Failed to retire superseded subscription recovery steps: {error}"
             );
         }
+    }
+    if orig_mode.is_none() && orig_global_now.is_none() {
+        return;
+    }
+    let Some(controller) = mihomo_base_api(app) else {
+        return;
+    };
+    let check_core_alive = || controller.run == origin.run && controller.current();
+    if !check_core_alive() {
+        return;
     }
 
     // Restore captured `orig_mode` (the live mode immediately before global fallback was engaged).
@@ -1117,7 +1156,6 @@ async fn restore_core_state(
     } else {
         None
     };
-    let mode_was_switched = orig_mode.is_some();
     let mut mode_is_safe = orig_mode.is_none();
 
     let is_special_target = |s: &str| {
@@ -1133,7 +1171,7 @@ async fn restore_core_state(
             // Mihomo remains in global mode.
             *orig_mode = None;
             if let Some(orig_node) = orig_global_now.as_deref() {
-                if (fallback_switched_mode || mode_was_switched) && is_special_target(orig_node) {
+                if origin.mode_switched && is_special_target(orig_node) {
                     // Do not restore a DIRECT/REJECT selection while global mode is active
                     // if this tier was the one that switched the mode to global.
                     *orig_global_now = None;
@@ -1201,10 +1239,7 @@ async fn restore_core_state(
                 // Keep the marker until restoring a direct choice is safe.
                 return;
             };
-            if live_mode == "global"
-                && (fallback_switched_mode || mode_was_switched)
-                && is_special_target(&orig_node)
-            {
+            if live_mode == "global" && origin.mode_switched && is_special_target(&orig_node) {
                 *orig_global_now = None;
             }
             if !check_core_alive() {
@@ -1213,7 +1248,7 @@ async fn restore_core_state(
                 return;
             }
             // If user selected a new GLOBAL node during download, preserve their choice.
-            let user_changed_node = user_node_generation.is_some_and(|g| {
+            let user_changed_node = origin.node_generation.is_some_and(|g| {
                 USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g
             });
             if user_changed_node {
@@ -1229,19 +1264,7 @@ async fn restore_core_state(
                 }
             }
             if orig_global_now.is_none() {
-                if orig_mode.is_none() {
-                    let _ = remove_global_mode_restore_marker(app);
-                } else {
-                    let _ = write_global_mode_restore_marker(
-                        app,
-                        run,
-                        orig_mode.as_deref(),
-                        None,
-                        None,
-                        true,
-                        false,
-                    );
-                }
+                let _ = remove_global_mode_restore_marker(app);
                 return;
             }
             let is_missing_flag = std::sync::atomic::AtomicBool::new(false);
@@ -1249,7 +1272,7 @@ async fn restore_core_state(
                 if !check_core_alive() {
                     return None;
                 }
-                if user_node_generation.is_some_and(|g| {
+                if origin.node_generation.is_some_and(|g| {
                     USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g
                 }) {
                     return Some(());
@@ -1269,13 +1292,21 @@ async fn restore_core_state(
                 if !check_core_alive() {
                     return None;
                 }
+                // A retry may run after a lost reply. Revalidate the mode
+                // immediately before each potentially bypassing selection.
+                if origin.mode_switched && is_special_target(&orig_node) {
+                    let mode = mode_at(&controller).await?;
+                    if canonicalize_mode(&mode)? == "global" {
+                        return Some(());
+                    }
+                }
                 match set_mihomo_proxy_group_at(&controller, "GLOBAL", &orig_node).await {
                     Ok(()) => {
                         // Defense in depth: the restore PUT and user switches are
                         // serialized by `GLOBAL_MODE_LOCK`, but re-check the
                         // generation after writing so a change that slipped
                         // through any gap stops further restore attempts.
-                        if user_node_generation.is_some_and(|g| {
+                        if origin.node_generation.is_some_and(|g| {
                             USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g
                         }) {
                             return Some(());
@@ -1338,11 +1369,10 @@ async fn restore_core_state(
         }
     } else if let Err(e) = write_global_mode_restore_marker(
         app,
-        run,
+        origin,
         orig_mode.as_deref(),
         orig_global_now.as_deref(),
         candidate_node,
-        orig_mode.is_some(),
         orig_global_now.is_some(),
     ) {
         crate::emit_warn!(
@@ -1379,12 +1409,12 @@ pub struct GlobalModeRestoreMarker {
     /// Process instance that wrote this marker (`process_instance_id()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_id: Option<u64>,
-    /// `USER_NODE_GENERATION` value captured when the marker was written.
+    /// Node generation captured before the first temporary switch.
     /// Only node changes that happened *after* this value may discard the
     /// saved original GLOBAL selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_generation: Option<u64>,
-    /// `USER_MODE_GENERATION` value captured when the marker was written.
+    /// Mode generation captured before the first temporary switch.
     /// Only mode changes that happened *after* this value may discard the
     /// saved original mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1453,21 +1483,19 @@ fn claim_marker_io() -> std::sync::MutexGuard<'static, ()> {
 
 fn write_global_mode_restore_marker(
     app: &AppHandle,
-    run: RunRef,
+    origin: RestoreOrigin,
     orig_mode: Option<&str>,
     orig_global_now: Option<&str>,
     candidate_node: Option<&str>,
-    mode_switched: bool,
     node_switched: bool,
 ) -> Result<(), String> {
     let io = claim_marker_io();
     let result = write_marker_locked(
         app,
-        run,
+        origin,
         orig_mode,
         orig_global_now,
         candidate_node,
-        mode_switched,
         node_switched,
     );
     drop(io);
@@ -1477,11 +1505,10 @@ fn write_global_mode_restore_marker(
 /// Caller holds `MARKER_IO`.
 fn write_marker_locked(
     app: &AppHandle,
-    run: RunRef,
+    origin: RestoreOrigin,
     orig_mode: Option<&str>,
     orig_global_now: Option<&str>,
     candidate_node: Option<&str>,
-    mode_switched: bool,
     node_switched: bool,
 ) -> Result<(), String> {
     if orig_mode.is_none() && orig_global_now.is_none() {
@@ -1495,25 +1522,27 @@ fn write_marker_locked(
             .0
             .lock()
             .map_err(|_lock| "Controller ownership unavailable")?;
-        if core.run_ref() != Some(run) || core.runtime_reload_unconfirmed() {
+        if core.run_ref() != Some(origin.run) || core.runtime_reload_unconfirmed() {
             return Err("Controller ownership changed".to_owned());
         }
         core.last_config_path().map(str::to_owned)
     };
     let marker = GlobalModeRestoreMarker {
         owner: Some(
-            run.durable()
+            origin
+                .run
+                .durable()
                 .map_err(|_error| "Controller session unavailable")?,
         ),
         orig_mode: orig_mode.map(str::to_owned),
         orig_global_now: orig_global_now.map(str::to_owned),
         candidate_node: candidate_node.map(str::to_owned),
         active_config,
-        mode_switched,
+        mode_switched: origin.mode_switched,
         node_switched,
         process_id: Some(process_instance_id()),
-        node_generation: Some(USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
-        mode_generation: Some(USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
+        node_generation: origin.node_generation,
+        mode_generation: origin.mode_generation,
     };
     let data = serde_json::to_string(&marker)
         .map_err(|e| format!("Failed to serialize restore marker: {e}"))?;
@@ -1578,11 +1607,10 @@ fn write_marker_locked(
 
 async fn write_global_mode_restore_marker_async(
     app: AppHandle,
-    run: RunRef,
+    origin: RestoreOrigin,
     orig_mode: Option<String>,
     orig_global_now: Option<String>,
     candidate_node: Option<String>,
-    mode_switched: bool,
     node_switched: bool,
 ) -> Result<(), String> {
     let ticket = issue_marker_ticket();
@@ -1598,11 +1626,10 @@ async fn write_global_mode_restore_marker_async(
             MARKER_APPLIED.store(ticket, std::sync::atomic::Ordering::SeqCst);
             write_marker_locked(
                 &app,
-                run,
+                origin,
                 orig_mode.as_deref(),
                 orig_global_now.as_deref(),
                 candidate_node.as_deref(),
-                mode_switched,
                 node_switched,
             )
         };
@@ -1777,6 +1804,46 @@ async fn reconcile_global_mode_restore_inner(
     let mut orig_global_now = marker.orig_global_now.filter(|_| marker.node_switched);
     let candidate_node = marker.candidate_node;
 
+    let current_generation = USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    // A node change may only discard the saved original GLOBAL selection when it
+    // happened AFTER this marker was written (i.e. after the fallback captured
+    // the original selection). Changes that preceded the fallback are unrelated
+    // and must not leave the fallback candidate selected.
+    //
+    // For a marker written by the same process, the captured generation decides.
+    // A marker left by a previous process instance cannot be compared (the
+    // counter resets with the process), and the live-state comparison against
+    // `candidate_node` alone cannot tell "the crashed fallback left the candidate
+    // selected" apart from "the user re-selected that very node after the
+    // restart". Since the counter starts at 0 in a fresh process and only a user
+    // switch bumps it, a non-zero count proves the user chose in this process,
+    // and that choice must never be overwritten by the restore.
+    let user_changed_after_marker = marker_choice_is_stale(
+        marker.process_id,
+        marker.node_generation,
+        current_generation,
+    );
+    if user_changed_after_marker {
+        orig_global_now = None;
+    }
+
+    // The same rule for the mode, including a marker from a previous process: a
+    // user mode switch in this process postdates it, even when the switch's
+    // preference write failed and the saved setting does not show it.
+    let user_mode_changed_after_marker = marker_choice_is_stale(
+        marker.process_id,
+        marker.mode_generation,
+        USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst),
+    );
+    if user_mode_changed_after_marker {
+        orig_mode = None;
+    }
+
+    if orig_mode.is_none() && orig_global_now.is_none() {
+        let _ = remove_global_mode_restore_marker(app);
+        return InnerReconcileOutcome::Completed;
+    }
+
     // Always verify the live core mode, not only when the marker says the
     // switch never completed: after a crash and restart the user may have
     // picked a different mode (e.g. Direct via `switch_mode`) before this
@@ -1892,41 +1959,6 @@ async fn reconcile_global_mode_restore_inner(
         }
     }
 
-    let current_generation = USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
-    // A node change may only discard the saved original GLOBAL selection when it
-    // happened AFTER this marker was written (i.e. after the fallback captured
-    // the original selection). Changes that preceded the fallback are unrelated
-    // and must not leave the fallback candidate selected.
-    //
-    // For a marker written by the same process, the captured generation decides.
-    // A marker left by a previous process instance cannot be compared (the
-    // counter resets with the process), and the live-state comparison against
-    // `candidate_node` alone cannot tell "the crashed fallback left the candidate
-    // selected" apart from "the user re-selected that very node after the
-    // restart". Since the counter starts at 0 in a fresh process and only a user
-    // switch bumps it, a non-zero count proves the user chose in this process,
-    // and that choice must never be overwritten by the restore.
-    let user_changed_after_marker = marker_choice_is_stale(
-        marker.process_id,
-        marker.node_generation,
-        current_generation,
-    );
-    if user_changed_after_marker {
-        orig_global_now = None;
-    }
-
-    // The same rule for the mode, including a marker from a previous process: a
-    // user mode switch in this process postdates it, even when the switch's
-    // preference write failed and the saved setting does not show it.
-    let user_mode_changed_after_marker = marker_choice_is_stale(
-        marker.process_id,
-        marker.mode_generation,
-        USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst),
-    );
-    if user_mode_changed_after_marker {
-        orig_mode = None;
-    }
-
     restore_core_state(
         app,
         &mut orig_global_now,
@@ -1934,9 +1966,12 @@ async fn reconcile_global_mode_restore_inner(
         candidate_node.as_deref(),
         deadline,
         false,
-        run,
-        None,
-        Some(current_generation),
+        RestoreOrigin {
+            run,
+            mode_generation: marker.mode_generation,
+            node_generation: marker.node_generation,
+            mode_switched: marker.mode_switched,
+        },
     )
     .await;
 
@@ -2073,9 +2108,7 @@ struct ModeRestoreGuard {
     orig_global_now: Option<String>,
     candidate_node: Option<String>,
     lock_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-    run: RunRef,
-    user_mode_generation: Option<u64>,
-    user_node_generation: Option<u64>,
+    origin: RestoreOrigin,
     switch_dispatched: bool,
 }
 
@@ -2086,9 +2119,7 @@ impl Drop for ModeRestoreGuard {
         let mut orig_global_now = self.orig_global_now.take();
         let candidate_node = self.candidate_node.take();
         let lock_guard = self.lock_guard.take();
-        let run = self.run;
-        let user_mode_generation = self.user_mode_generation;
-        let user_node_generation = self.user_node_generation;
+        let origin = self.origin;
         if orig_mode.is_some() || orig_global_now.is_some() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
@@ -2109,9 +2140,7 @@ impl Drop for ModeRestoreGuard {
                         candidate_node.as_deref(),
                         None,
                         true,
-                        run,
-                        user_mode_generation,
-                        user_node_generation,
+                        origin,
                     )
                     .await;
                     GLOBAL_FALLBACK_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2466,11 +2495,7 @@ async fn try_global_mode_tier(
         orig_global_now: None,
         candidate_node: need_node_switch.then(|| active_node.clone()),
         lock_guard: Some(lock_guard),
-        run,
-        user_mode_generation: need_mode_switch
-            .then(|| USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
-        user_node_generation: need_node_switch
-            .then(|| USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
+        origin: RestoreOrigin::capture(run),
         switch_dispatched: false,
     };
 
@@ -2479,11 +2504,10 @@ async fn try_global_mode_tier(
     // 也能保证磁盘具备写入权限并记录预切换上下文。
     if let Err(e) = write_global_mode_restore_marker_async(
         app.clone(),
-        run,
+        restore_guard.origin,
         need_mode_switch.then_some(orig_mode.clone()),
         need_node_switch.then_some(orig_global_now.clone()),
         need_node_switch.then_some(active_node.clone()),
-        false,
         false,
     )
     .await
@@ -2508,17 +2532,16 @@ async fn try_global_mode_tier(
     if need_node_switch {
         write_global_mode_restore_marker_async(
             app.clone(),
-            run,
+            restore_guard.origin,
             None,
             Some(orig_global_now.clone()),
             Some(active_node.clone()),
-            false,
             true,
         )
         .await
         .map_err(|_error| interrupted())?;
         if !check_core_current()
-            || restore_guard.user_node_generation.is_some_and(|g| {
+            || restore_guard.origin.node_generation.is_some_and(|g| {
                 USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g
             })
         {
@@ -2533,11 +2556,13 @@ async fn try_global_mode_tier(
     if need_mode_switch {
         write_global_mode_restore_marker_async(
             app.clone(),
-            run,
+            RestoreOrigin {
+                mode_switched: true,
+                ..restore_guard.origin
+            },
             Some(orig_mode.clone()),
             restore_guard.orig_global_now.clone(),
             restore_guard.candidate_node.clone(),
-            true,
             need_node_switch,
         )
         .await
@@ -2550,12 +2575,14 @@ async fn try_global_mode_tier(
             != Some(GlobalRoute::Confirmed)
         || !check_core_current()
         || restore_guard
-            .user_mode_generation
+            .origin
+            .mode_generation
             .is_some_and(|g| USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g)
     {
         return Err(interrupted());
     }
     if need_mode_switch {
+        restore_guard.origin.mode_switched = true;
         restore_guard.orig_mode = Some(orig_mode);
         restore_guard.switch_dispatched = true;
         set_mihomo_mode(&controller, "global")
@@ -2638,9 +2665,7 @@ async fn try_global_mode_tier(
             restore_guard.candidate_node.as_deref(),
             Some(total_deadline),
             false,
-            run,
-            restore_guard.user_mode_generation,
-            restore_guard.user_node_generation,
+            restore_guard.origin,
         )
         .await;
     }
@@ -6816,6 +6841,39 @@ proxies:
         let yaml = "    short-id: 34010e92\n";
         let result = quote_short_id_values(yaml);
         assert!(result.contains(r#"short-id: "34010e92""#));
+    }
+
+    #[test]
+    fn subscription_adoption_survives_missing_replies_and_cancellation() {
+        let origin = super::RestoreOrigin {
+            run: super::RunRef::new(2, 3),
+            mode_generation: Some(8),
+            node_generation: Some(12),
+            mode_switched: true,
+        };
+        for (mode, node, keep_mode, keep_node) in [
+            (8, 12, true, true),
+            (8, 13, true, false),
+            (9, 12, false, true),
+            (9, 13, false, false),
+        ] {
+            let current = super::RestoreOrigin {
+                mode_generation: Some(mode),
+                node_generation: Some(node),
+                ..origin
+            };
+            let mut restore_mode = Some("rule".to_owned());
+            let mut restore_node = Some("DIRECT".to_owned());
+            // No controller reply during inline or Drop cleanup. The same
+            // authority must still hold at the next reconciliation.
+            for attempt in 0..3 {
+                let changed =
+                    origin.discard_superseded(current, &mut restore_mode, &mut restore_node);
+                assert_eq!(changed, attempt == 0 && !(keep_mode && keep_node));
+                assert_eq!(restore_mode.is_some(), keep_mode);
+                assert_eq!(restore_node.is_some(), keep_node);
+            }
+        }
     }
 
     #[test]
