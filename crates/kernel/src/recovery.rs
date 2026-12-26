@@ -570,6 +570,24 @@ impl Journal {
         Ok(next)
     }
 
+    /// After publishing a verified ordinary process, hand ownership back to
+    /// the ordinary lifecycle. No extension replay may outlive that transfer.
+    /// The caller must establish the image kind and hold the writer through
+    /// publication. An interrupted or superseded transfer keeps its record.
+    pub fn release_restored(&self, published: Snapshot) -> Result<Self, Error> {
+        let active = self.active.ok_or(Error::Stale)?;
+        if self.resume() != Resume::Normal
+            || active.stage != Stage::Restored(published.run)
+            || active.current() != Some(published)
+            || active.attempted.is_some()
+        {
+            return Err(Error::Stale);
+        }
+        let mut next = self.next()?;
+        next.active = None;
+        Ok(next)
+    }
+
     /// Retain the active references until owned resources have actually been
     /// retired. A reservation has no side effects and must not survive a stop,
     /// otherwise it prevents an explicit new start after a crash.

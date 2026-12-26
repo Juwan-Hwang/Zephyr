@@ -76,6 +76,38 @@ fn interrupted_boundaries_restore_only_a_verified_new_instance() -> Test {
 }
 
 #[test]
+fn ordinary_release_requires_the_exact_verified_restoration() -> Test {
+    let old = change(1).target;
+    let b = change(2);
+    let run = change(3).target.run;
+    let published = Snapshot { run, ..old };
+    let restoring = Journal::default()
+        .prepare(b, Some(old))?
+        .apply(b, Some(old))?
+        .restore(b, run, false)?;
+    let restored = restoring.finish_restore(b, run, Some(published))?;
+    for invalid in [
+        restoring,
+        restored.stop()?,
+        restored.prepare(change(4), Some(published))?,
+        restored.claim_restart(run, change(4).target.run)?,
+    ] {
+        assert_eq!(invalid.release_restored(published), Err(Error::Stale));
+    }
+    for wrong in [old, change(3).target] {
+        assert_eq!(restored.release_restored(wrong), Err(Error::Stale));
+    }
+    let ordinary = restored.release_restored(published)?;
+    restart(&ordinary, Resume::Normal)?;
+    assert_eq!(ordinary.revision(), restored.revision() + 1);
+    assert!(ordinary.active().is_none());
+    assert!(ordinary.snapshot_ids().is_empty());
+    assert_eq!(ordinary.release_restored(published), Err(Error::Stale));
+    ordinary.prepare(change(5), Some(change(4).target))?;
+    Ok(())
+}
+
+#[test]
 fn c_inherits_a_and_late_b_events_lose_ownership() -> Test {
     let a = Some(change(1).target);
     let b = change(2);
