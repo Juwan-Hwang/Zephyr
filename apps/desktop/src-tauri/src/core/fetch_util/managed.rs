@@ -2,28 +2,21 @@
 //! authorization and a public IP pin. The original authority is still used
 //! for TLS and HTTP. No proxy URL, connection pool or detached IO task.
 use super::super::ProxyScheme;
+use super::verified::{connector, tunnel};
 use super::{
     check_dependency_redirect, read_response, resolve_and_pin, validate_url_basic,
     DependencyError as Error, Purpose,
 };
 use http_body_util::Empty;
-use hyper::{body::Bytes, client::conn::http1, header, Request, Uri};
-use hyper_util::{
-    client::legacy::connect::proxy::{SocksV5, Tunnel},
-    rt::TokioIo,
-};
-use rustls_platform_verifier::BuilderVerifierExt as _;
-use std::{future::Future, net::SocketAddr, sync::Arc};
+use hyper::{body::Bytes, client::conn::http1, header, Request};
+use hyper_util::rt::TokioIo;
+use std::future::Future;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     time::{timeout_at, Instant},
 };
-use tokio_rustls::{
-    rustls::{self, pki_types::ServerName},
-    TlsConnector,
-};
-use tower::{service_fn, ServiceExt as _};
+use tokio_rustls::rustls::pki_types::ServerName;
 use url::{Position, Url};
 use zephyr_core::config::FakeIpRanges;
 
@@ -59,7 +52,7 @@ pub(crate) async fn download<F: Future<Output = Option<(TcpStream, ProxyScheme)>
             if !current() {
                 return Err(Error::Policy);
             }
-            let socket = tunnel(stream, scheme, pin).await?;
+            let socket = tunnel(stream, scheme, &pin.to_string(), None).await?;
             let hop = if parsed.scheme() == "https" {
                 let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())
                     .map_err(|_e| Error::Policy)?;
@@ -84,68 +77,6 @@ pub(crate) async fn download<F: Future<Output = Option<(TcpStream, ProxyScheme)>
     })
     .await
     .map_err(|_e| Error::Deadline)?
-}
-
-async fn connector() -> Result<TlsConnector, Error> {
-    // Reading the system trust store can block. Never disable verification
-    // or retry as cleartext when trust initialization fails.
-    static TLS: tokio::sync::OnceCell<TlsConnector> = tokio::sync::OnceCell::const_new();
-    TLS.get_or_try_init(|| async {
-        tokio::task::spawn_blocking(|| {
-            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .map_err(|_e| Error::Transport)?
-            .with_platform_verifier()
-            .map_err(|_e| Error::Transport)?
-            .with_no_client_auth();
-            Ok(TlsConnector::from(Arc::new(config)))
-        })
-        .await
-        .map_err(|_e| Error::Transport)?
-    })
-    .await
-    .cloned()
-}
-
-async fn tunnel(
-    stream: TcpStream,
-    scheme: ProxyScheme,
-    pin: SocketAddr,
-) -> Result<TcpStream, Error> {
-    let proxy = Uri::builder()
-        .authority(
-            stream
-                .peer_addr()
-                .map_err(|_e| Error::Transport)?
-                .to_string(),
-        )
-        .build()
-        .map_err(|_e| Error::Transport)?;
-    let destination = Uri::builder()
-        .authority(pin.to_string())
-        .build()
-        .map_err(|_e| Error::Policy)?;
-    let mut verified = Some(TokioIo::new(stream));
-    let once = service_fn(move |_: Uri| {
-        std::future::ready(
-            verified
-                .take()
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected)),
-        )
-    });
-    let connected = match scheme {
-        ProxyScheme::Http => Tunnel::new(proxy, once)
-            .oneshot(destination)
-            .await
-            .map_err(|_e| Error::Transport)?,
-        ProxyScheme::Socks5h => SocksV5::new(proxy, once)
-            .oneshot(destination)
-            .await
-            .map_err(|_e| Error::Transport)?,
-    };
-    Ok(connected.into_inner())
 }
 
 async fn exchange(
@@ -225,6 +156,7 @@ async fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
     use std::{
         sync::atomic::{AtomicBool, Ordering},
         time::Duration,
@@ -354,7 +286,9 @@ mod tests {
             .unwrap();
         let addr: SocketAddr = "[2001:db8::1]:8080".parse().unwrap();
         let transfer = async {
-            let tunnelled = tunnel(client, ProxyScheme::Socks5h, addr).await.unwrap();
+            let tunnelled = tunnel(client, ProxyScheme::Socks5h, &addr.to_string(), None)
+                .await
+                .unwrap();
             let origin = Url::parse("http://rules.invalid:8080/list").unwrap();
             exchange(
                 tunnelled,

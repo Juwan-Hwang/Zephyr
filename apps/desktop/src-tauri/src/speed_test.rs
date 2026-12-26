@@ -74,6 +74,10 @@ static RUN_CANCELLATIONS: std::sync::LazyLock<std::sync::Mutex<std::collections:
 
 /// Bumped by [`lookup_exit_ip_cancel`]; a lookup sends nothing more once it changes.
 static LOOKUP_GEN: AtomicU64 = AtomicU64::new(0);
+// Keep the selector pinned through the body of each diagnostic or private
+// transfer. A queued selection must keep its lease even if the IPC is dropped.
+pub(crate) static PRIVATE_ROUTE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+const ROUTE_BUSY: &str = "The diagnostic route is in use";
 static RELOADS: AtomicUsize = AtomicUsize::new(0);
 static LOOKUP_CANCELLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -1112,6 +1116,7 @@ pub async fn speed_test_select_node(
     }
     tokio::task::spawn_blocking(move || {
         use tauri::Manager as _;
+        let _selection = PRIVATE_ROUTE.try_write().map_err(|_busy| ROUTE_BUSY)?;
         // An unlock run's selection also stops for its Stop: one pressed while
         // this waits for the config lock ends the wait and never sends the PUT.
         let cancelled = || {
@@ -1384,6 +1389,7 @@ pub async fn speed_test_download(
         });
     }
     let target = checked_url(&url)?;
+    let _route = PRIVATE_ROUTE.try_read().map_err(|_busy| ROUTE_BUSY)?;
     let listener = running_listener(&app).ok_or("speed test is not available for this profile")?;
     let secs = max_secs.clamp(1, MAX_SECS);
     let byte_cap = max_bytes.unwrap_or(MAX_BYTES_CAP).min(MAX_BYTES_CAP);
@@ -1416,7 +1422,7 @@ pub async fn speed_test_download(
     tokio::select! {
         biased;
         () = cancelled_since(gen, run.as_deref()) => return Ok(stopped(start)),
-        result = tokio::time::timeout(deadline, confirm_proxy_leaf(&app, None, || {
+        result = tokio::time::timeout(deadline, confirm_proxy_leaf(&app, Some(&id), || {
             CANCEL_GEN.load(Ordering::SeqCst) != gen || run_cancelled(run.as_deref())
         })) => result.map_err(|elapsed| format!("timed out: {elapsed}"))??,
     }
@@ -1826,6 +1832,7 @@ pub async fn lookup_exit_ip(
     }
     // Only through the listener the caller pinned, as the core runs it now,
     // with its credentials: another port could be anything.
+    let _route = PRIVATE_ROUTE.try_read().map_err(|_busy| ROUTE_BUSY)?;
     let listener = running_listener(&app)
         .filter(|l| l.port == port)
         .ok_or("the speed-test listener changed")?;
@@ -2106,6 +2113,7 @@ pub async fn unlock_check(
     if speed_test_ready_generation().ok() != Some(generation) {
         return Err(UNLOCK_ROUTE_MOVED.to_owned());
     }
+    let _route = PRIVATE_ROUTE.try_read().map_err(|_busy| ROUTE_BUSY)?;
     let listener = running_listener(&app)
         .filter(|l| l.port == port)
         .ok_or(UNLOCK_ROUTE_MOVED)?;

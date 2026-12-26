@@ -18,6 +18,7 @@ use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod managed;
+pub(super) mod verified;
 
 use super::{ProxyEndpoint, MAX_RESPONSE_SIZE};
 pub use zephyr_core::config::fetch_util::{
