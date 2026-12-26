@@ -147,7 +147,12 @@ mod tests {
         let busy = lock_primary(&path, |delay| delays.push(delay.as_millis()));
         assert!(matches!(busy, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
         assert_eq!(delays, [1, 2, 4, 8]);
-        let probe = lock_primary(&path, |_| drop(duplicate.take()))?;
+        // Unrelated tests can fork between try_clone and close. Give their
+        // CLOEXEC copies the same bounded release window as production.
+        let probe = lock_primary(&path, |delay| {
+            drop(duplicate.take());
+            std::thread::sleep(delay);
+        })?;
         assert!(duplicate.is_none());
         probe.unlock()
     }
