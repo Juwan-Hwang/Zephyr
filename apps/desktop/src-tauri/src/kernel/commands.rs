@@ -1,5 +1,5 @@
-//! Kernel metadata for the active desktop session. The command never runs a
-//! child, reads a profile or returns raw diagnostics or controller credentials.
+//! Discovery is public metadata. Only the main application document may
+//! retrieve the complete live session, including its controller credentials.
 use super::{state::RunRef, supervisor::native::NativeObservation};
 use crate::core_manager::core::session::{ExtensionSession, Mode};
 use crate::core_manager::{CoreData, CoreState};
@@ -116,6 +116,111 @@ impl KernelInfo {
     }
 }
 
+/// IPC response only. Never log, persist, broadcast or derive Debug.
+#[derive(Serialize)]
+pub(crate) struct Session {
+    info: KernelInfo,
+    facts: zephyr_kernel::control::RuntimeFacts,
+    controller: Option<Controller>,
+}
+
+#[derive(Serialize)]
+struct Controller {
+    port: u16,
+    secret: String,
+}
+
+impl Controller {
+    fn new(port: u16, secret: &str) -> Option<Self> {
+        (port != 0 && !secret.is_empty()).then(|| Self {
+            port,
+            secret: secret.to_owned(),
+        })
+    }
+
+    fn read(core: &CoreData, info: &KernelInfo) -> Option<Self> {
+        let run = info.run?;
+        if info.runtime_unconfirmed || info.native || run.instance != core.instance_revision() {
+            return None;
+        }
+        match core.extension_session().map(|s| &s.mode) {
+            Some(Mode::Native { .. }) => None,
+            #[cfg(target_os = "linux")]
+            Some(Mode::Managed { audited, .. }) => {
+                let host = audited.host()?;
+                Self::new(host.controller_port, host.secret)
+            }
+            None => {
+                if !core.process()?.bundled_current(run) {
+                    return None;
+                }
+                Self::new(core.last_port()?, core.last_secret())
+            }
+        }
+    }
+}
+
+impl Session {
+    pub(super) fn snapshot(core: &CoreData, default: KernelSelection) -> Self {
+        let mut info = KernelInfo::snapshot(core, default);
+        let controller = Controller::read(core, &info);
+        if info.run.is_some() && !info.native && controller.is_none() {
+            info.run = None;
+            info.caps = None;
+            info.evidence = Evidence::Unconfirmed;
+            info.runtime_unconfirmed = true;
+        }
+        let facts = if controller.is_some() {
+            core.runtime_facts()
+        } else {
+            zephyr_kernel::control::RuntimeFacts::UNKNOWN
+        };
+        Self {
+            info,
+            facts,
+            controller,
+        }
+    }
+}
+
+fn main_document(label: &str, url: &url::Url) -> bool {
+    label == "main"
+        && matches!(
+            (url.scheme(), url.host_str()),
+            ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
+        )
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.path(), "/" | "/index.html")
+}
+
+#[tauri::command]
+pub(crate) async fn get_kernel_session(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, CoreState>,
+    settings: tauri::State<'_, crate::SettingsState>,
+) -> Result<Session, &'static str> {
+    use crate::core_manager::core::{
+        core_process::{user_stop_count, user_stopped_since},
+        CORE_START_LOCK,
+    };
+    let url = window.url().map_err(|_error| "unavailable")?;
+    if !main_document(window.label(), &url) {
+        return Err("denied");
+    }
+    let stop = user_stop_count();
+    let _start = CORE_START_LOCK.try_lock().map_err(|_busy| "busy")?;
+    let default = settings.0.lock().map_err(|_lock| "unavailable")?.kernel;
+    let core = state.0.lock().map_err(|_lock| "unavailable")?;
+    let session = Session::snapshot(&core, default);
+    drop(core);
+    if user_stopped_since(stop) && session.info.run.is_some() {
+        return Err("stopped");
+    }
+    Ok(session)
+}
+
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
 pub(crate) fn get_kernel_info(
@@ -139,6 +244,29 @@ pub(crate) fn get_kernel_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_local_main_document_may_request_a_session() -> Result<(), url::ParseError> {
+        for source in [
+            "tauri://localhost/",
+            "http://tauri.localhost/index.html",
+            "https://tauri.localhost/",
+        ] {
+            let url = url::Url::parse(source)?;
+            assert!(main_document("main", &url));
+            assert!(!main_document("other", &url));
+        }
+        for source in [
+            "https://tauri.localhost.example/",
+            "http://localhost/",
+            "tauri://localhost/another.html",
+            "http://tauri.localhost:8181/",
+            "tauri://user@localhost/",
+        ] {
+            assert!(!main_document("main", &url::Url::parse(source)?));
+        }
+        Ok(())
+    }
 
     #[test]
     fn info_only_includes_confirmed_metadata() -> Result<(), serde_json::Error> {
@@ -169,6 +297,12 @@ mod tests {
         assert_eq!(live.evidence, Evidence::Applied);
         assert_eq!(live.diagnostic_count, Some(0));
         assert!(!serde_json::to_string(&live)?.contains("private-"));
+        core.set_last_proxy_endpoint(Some(zephyr_kernel::control::ProxyEndpoint::http(8010)));
+        let missing = Session::snapshot(&core, KernelSelection::MIHOMO);
+        assert!(missing.controller.is_none());
+        assert!(missing.info.run.is_none() && missing.info.runtime_unconfirmed);
+        assert_eq!(missing.facts, zephyr_kernel::control::RuntimeFacts::UNKNOWN);
+        assert!(!serde_json::to_string(&missing)?.contains("private-"));
         core.mark_runtime_reload_unconfirmed();
         let lost = KernelInfo::snapshot(&core, KernelSelection::MIHOMO);
         assert!(lost.runtime_unconfirmed);

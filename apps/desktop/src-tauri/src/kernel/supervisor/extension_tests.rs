@@ -2406,6 +2406,33 @@ fn published_info(core: &crate::core_manager::CoreData) -> serde_json::Value {
     let info =
         crate::kernel::commands::KernelInfo::snapshot(core, zephyr_kernel::KernelSelection::MIHOMO);
     let value = serde_json::to_value(info).unwrap();
+    let live =
+        crate::kernel::commands::Session::snapshot(core, zephyr_kernel::KernelSelection::MIHOMO);
+    let session = serde_json::to_value(live).unwrap();
+    assert_eq!(session["info"], value);
+    let controller = &session["controller"];
+    match value["evidence"]["level"].as_str() {
+        Some("managed_ready") => {
+            let crate::core_manager::core::session::Mode::Managed { audited, .. } =
+                &core.extension_session().unwrap().mode
+            else {
+                panic!("missing managed delivery")
+            };
+            let host = audited.host().unwrap();
+            assert_eq!(controller["port"], host.controller_port);
+            assert!(controller["secret"].as_str() == Some(host.secret));
+            assert!(host.secret != "abcdefghijklmnopqrstuvwxyz012345");
+            assert_eq!(session["facts"]["endpoint"]["source"], "observed");
+        }
+        Some("applied") => {
+            assert_eq!(controller["port"].as_u64(), core.last_port().map(u64::from));
+            assert!(controller["secret"].as_str() == Some(core.last_secret()));
+        }
+        _ => {
+            assert!(controller.is_null());
+            assert_eq!(session["facts"]["endpoint"]["source"], "unknown");
+        }
+    }
     let serialized = value.to_string();
     for private in [
         "fixture",

@@ -173,6 +173,9 @@ impl CoreData {
     pub const fn last_port(&self) -> Option<u16> {
         self.last_port
     }
+    pub(crate) const fn runtime_facts(&self) -> RuntimeFacts {
+        self.runtime_facts
+    }
     #[must_use]
     pub const fn last_proxy_endpoint(&self) -> Option<ProxyEndpoint> {
         match self.runtime_facts.endpoint {

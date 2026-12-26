@@ -3585,6 +3585,7 @@ pub fn run() {
             get_flatpak_mode,
             set_ui_scale,
             kernel::commands::get_kernel_info,
+            kernel::commands::get_kernel_session,
             kernel::install::list_kernels,
             kernel::install::check_kernel_update,
             kernel::install::install_kernel,

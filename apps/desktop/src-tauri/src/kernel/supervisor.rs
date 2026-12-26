@@ -246,6 +246,21 @@ impl PrimaryPeer {
 }
 
 impl ManagedChild {
+    /// A live handle for the exact published primary. Do not infer ownership
+    /// from the last port, a previous PID or an auxiliary process.
+    pub(crate) fn bundled_current(&self, run: RunRef) -> bool {
+        self.0.lock().is_ok_and(|mut process| {
+            !process.requested
+                && process.checked.is_none()
+                && process.registration.as_ref().is_some_and(|r| {
+                    r.kind == Kernel::default().kind()
+                        && r.owner.role == ProcessRole::Primary
+                        && r.owner.run == run
+                })
+                && matches!(process.try_wait(), Ok(None))
+        })
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn primary_peer(&self, run: RunRef) -> PrimaryPeer {
         PrimaryPeer {
