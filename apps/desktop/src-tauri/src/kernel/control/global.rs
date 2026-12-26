@@ -1,7 +1,6 @@
 //! Establish the user's outgoing route before switching the live mode.
-use super::ClashApi;
-use reqwest::blocking::Client;
-use std::io::Read as _;
+use super::{DispatchError, Writer};
+use std::time::Duration;
 use zephyr_kernel::{control::GlobalRoute, mihomo::Choices, ClashRequest};
 
 const UNAVAILABLE: &str = "Cannot verify the proxy route. Select a proxy and try again";
@@ -58,40 +57,29 @@ impl ModeRoute<'_> {
     }
 }
 
-impl ClashApi<'_> {
-    fn routing_sample(self, client: &Client, request: &ClashRequest) -> Option<Vec<u8>> {
-        const LIMIT: u64 = 16 * 1024 * 1024;
-        let response = self.request_blocking(client, request).send().ok()?;
-        if !response.status().is_success() || response.content_length().is_some_and(|n| n > LIMIT) {
-            return None;
-        }
-        // Preserve duplicate keys until the dialect can reject them.
-        let mut bytes = Vec::new();
-        if response.take(LIMIT + 1).read_to_end(&mut bytes).ok()? > usize::try_from(LIMIT).ok()? {
-            return None;
-        }
-        Some(bytes)
+impl Writer<'_> {
+    fn routing_sample(&self, request: &ClashRequest) -> Option<Vec<u8>> {
+        let (status, bytes) = self.send(request, Duration::from_secs(1)).ok()?;
+        status.is_success().then_some(bytes)
     }
 
     /// The caller holds the start, mode and config guards through the PATCH.
     /// A successful PUT alone cannot authorize a mode change.
     pub(crate) fn prepare_selection(
-        self,
-        client: &Client,
+        &self,
         delivered: &str,
         selection: ModeRoute<'_>,
-        current: &dyn Fn() -> bool,
         changed: impl FnOnce(),
     ) -> Result<(), &'static str> {
         let read = || {
-            current().then_some(())?;
-            let proxies = self.routing_sample(client, &ClashRequest::proxies())?;
-            current().then_some(())?;
-            let providers = self.routing_sample(client, &ClashRequest::proxy_providers())?;
+            self.current().then_some(())?;
+            let proxies = self.routing_sample(&ClashRequest::proxies())?;
+            self.current().then_some(())?;
+            let providers = self.routing_sample(&ClashRequest::proxy_providers())?;
             selection.check(&Choices::read(delivered, &proxies, &providers)?)
         };
         let route = read().ok_or(UNAVAILABLE)?;
-        if !current() {
+        if !self.current() {
             return Err(UNAVAILABLE);
         }
         if route == GlobalRoute::Confirmed {
@@ -101,15 +89,15 @@ impl ClashApi<'_> {
             return Ok(());
         }
         let request = selection.request().ok_or(UNAVAILABLE)?;
-        match self.request_blocking(client, &request).send() {
-            Ok(response) if response.status().is_success() => changed(),
-            Err(error) if !error.is_connect() && !error.is_builder() => {
+        match self.send(&request, Duration::from_secs(1)) {
+            Ok((status, _body)) if status.is_success() => changed(),
+            Err(DispatchError::Unconfirmed) => {
                 changed();
                 return Err(UNCONFIRMED);
             }
             _ => return Err(UNAVAILABLE),
         }
-        if read() != Some(GlobalRoute::Confirmed) || !current() {
+        if read() != Some(GlobalRoute::Confirmed) || !self.current() {
             return Err(UNCONFIRMED);
         }
         Ok(())

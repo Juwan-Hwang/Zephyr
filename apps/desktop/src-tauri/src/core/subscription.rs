@@ -17,7 +17,12 @@ use super::crypto::{
 use super::{CoreState, MAX_RESPONSE_SIZE};
 #[allow(unused_imports)]
 use crate::emit_warn;
-use crate::kernel::{control::ClashApi, state::RunRef};
+#[cfg(not(target_os = "linux"))]
+use crate::kernel::control::ClashApi;
+use crate::kernel::{
+    control::{DispatchError, Writer},
+    state::RunRef,
+};
 use zephyr_kernel::{control::GlobalRoute, mihomo::Choices, ClashDialect, ClashRequest};
 
 fn build_http_client_with_proxy(
@@ -253,8 +258,8 @@ impl CoreController {
         request: &ClashRequest,
         timeout: Duration,
     ) -> Result<reqwest::Response, GroupSwitchFailure> {
-        use crate::kernel::control::ready::{interactive, DispatchError};
-        let (status, bytes) = interactive(
+        use crate::kernel::control::ready::interactive;
+        let (status, bytes) = Box::pin(interactive(
             &self.peer,
             self.port,
             &self.secret,
@@ -262,7 +267,7 @@ impl CoreController {
             MAX_RESPONSE_SIZE,
             tokio::time::Instant::now() + timeout,
             || self.current(),
-        )
+        ))
         .await
         .map_err(|failure| match failure {
             DispatchError::Unsent => GroupSwitchFailure::NotApplied,
@@ -850,38 +855,24 @@ pub(crate) async fn lock_mode_for_user() -> Result<tokio::sync::OwnedMutexGuard<
 
 /// Called under the lifecycle and configuration guards in `write_bundled`.
 /// Use one controller for both requests and recheck the run after the GET.
-pub(crate) fn user_switch_global_node(
-    controller: ClashApi<'_>,
-    name: &str,
-    current: &dyn Fn() -> bool,
-) -> Result<bool, String> {
+pub(crate) fn user_switch_global_node(controller: &Writer<'_>, name: &str) -> Result<bool, String> {
     use crate::kernel::commands::STALE_WRITE;
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(1))
-        .build()
-        .map_err(|_error| "Core controller is unavailable")?;
     let already_current = controller
-        .request_blocking(&client, &ClashRequest::proxy("GLOBAL"))
-        .timeout(Duration::from_millis(250))
-        .send()
+        .send(&ClashRequest::proxy("GLOBAL"), Duration::from_millis(250))
         .ok()
-        .filter(|response| response.status().is_success())
-        .and_then(|response| response.json::<serde_json::Value>().ok())
+        .filter(|(status, _)| status.is_success())
+        .and_then(|(_, bytes)| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .is_some_and(|body| ClashDialect::Mihomo.proxy_now(&body) == Some(name));
-    if !current() {
+    if !controller.current() {
         return Err(STALE_WRITE.to_owned());
     }
-    let outcome = match controller
-        .request_blocking(&client, &ClashRequest::select("GLOBAL", name))
-        .send()
-    {
-        Ok(response) => group_switch_status_outcome(response.status()),
-        Err(error) if error.is_connect() || error.is_builder() => {
-            Err(GroupSwitchFailure::NotApplied)
-        }
-        Err(_) => Err(GroupSwitchFailure::Unconfirmed),
+    let outcome = match controller.send(
+        &ClashRequest::select("GLOBAL", name),
+        Duration::from_secs(1),
+    ) {
+        Ok((status, _)) => group_switch_status_outcome(status),
+        Err(DispatchError::Unsent) => Err(GroupSwitchFailure::NotApplied),
+        Err(DispatchError::Unconfirmed) => Err(GroupSwitchFailure::Unconfirmed),
     };
     match outcome {
         Ok(()) => {
@@ -932,24 +923,17 @@ pub(crate) async fn profile_default_mode(
 /// if a reply was lost. The caller retains all three lifecycle guards.
 pub(crate) fn user_switch_mode(
     app: &AppHandle,
-    controller: ClashApi<'_>,
+    controller: &Writer<'_>,
     mode: &str,
     selection: Option<crate::kernel::control::ModeRoute<'_>>,
     clear_preference: bool,
-    current: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     use crate::kernel::commands::STALE_WRITE;
     const UNKNOWN: &str = "Mode switch outcome is unconfirmed";
     if !matches!(mode, "rule" | "global" | "direct") {
         return Err("Invalid proxy mode".to_owned());
     }
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(1))
-        .build()
-        .map_err(|_error| "Core controller is unavailable")?;
-    if !current() {
+    if !controller.current() {
         return Err(STALE_WRITE.to_owned());
     }
     if let Some(route) = selection {
@@ -964,39 +948,26 @@ pub(crate) fn user_switch_mode(
             drop(guard);
             accepted
         };
-        controller.prepare_selection(
-            &client,
-            text.delivered(),
-            route,
-            current,
-            notify_user_node_changed,
-        )?;
-        if !current() {
+        controller.prepare_selection(text.delivered(), route, notify_user_node_changed)?;
+        if !controller.current() {
             return Err(STALE_WRITE.to_owned());
         }
     }
-    match controller
-        .request_blocking(&client, &ClashRequest::patch_mode(mode))
-        .send()
-    {
-        Ok(response) if response.status().is_success() => notify_user_mode_changed(),
-        Err(error) if crate::config_manager::reload_may_still_land(&error) => {
+    match controller.send(&ClashRequest::patch_mode(mode), Duration::from_secs(1)) {
+        Ok((status, _)) if status.is_success() => notify_user_mode_changed(),
+        Err(DispatchError::Unconfirmed) => {
             notify_user_mode_changed();
             return Err(UNKNOWN.to_owned());
         }
         _ => return Err("Failed to switch proxy mode".to_owned()),
     }
-    if !current() {
-        return Err(UNKNOWN.to_owned());
-    }
     let confirmed = controller
-        .request_blocking(&client, &ClashRequest::get_configs())
-        .send()
+        .send(&ClashRequest::get_configs(), Duration::from_secs(1))
         .ok()
-        .filter(|response| response.status().is_success())
-        .and_then(|response| response.json::<serde_json::Value>().ok())
+        .filter(|(status, _)| status.is_success())
+        .and_then(|(_, bytes)| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .is_some_and(|body| ClashDialect::Mihomo.config_mode(&body) == Some(mode));
-    if !confirmed || !current() {
+    if !confirmed || !controller.current() {
         return Err(UNKNOWN.to_owned());
     }
     persist_mode_setting(app, (!clear_preference).then_some(mode))

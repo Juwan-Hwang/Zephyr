@@ -263,41 +263,6 @@ fn proxy_rejection_message(status: reqwest::StatusCode, body: &[u8]) -> String {
     }
 }
 
-fn send_proxy_selection(
-    client: &reqwest::blocking::Client,
-    port: u16,
-    secret: &str,
-    group: &str,
-    name: &str,
-    timeout: Duration,
-) -> Result<(), String> {
-    validate_selection_group_name(group)?;
-    match ClashApi::new(port, secret)
-        .request_blocking(client, &ClashRequest::select(group, name))
-        .timeout(timeout)
-        .send()
-    {
-        Ok(response) if response.status().is_success() => Ok(()),
-        Ok(response) => {
-            use std::io::Read as _;
-            let status = response.status();
-            let mut bytes = Vec::new();
-            // A body failure cannot turn a definite HTTP rejection into an
-            // uncertain write. Preserve the status and only bounded detail.
-            let _ = response.take(4096).read_to_end(&mut bytes);
-            Err(proxy_rejection_message(status, &bytes))
-        }
-        Err(error) if crate::config_manager::reload_may_still_land(&error) => Err(format!(
-            "{PROXY_SWITCH_UNCONFIRMED}: {}",
-            error.without_url()
-        )),
-        Err(error) => Err(format!(
-            "Proxy switch did not reach the core: {}",
-            error.without_url()
-        )),
-    }
-}
-
 fn restore_selector_choices(
     port: u16,
     secret: &str,
@@ -563,29 +528,26 @@ pub(crate) async fn switch_proxy_node(
         window,
         run,
         PROXY_SWITCH_UNCONFIRMED,
-        move |owner, controller, current| {
-            let client = reqwest::blocking::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(1))
-                .timeout(Duration::from_secs(5))
-                .build()
-                .map_err(|_error| "Core controller is unavailable")?;
-            if crate::speed_test::speed_test_ready_generation()? != generation || !current() {
+        move |owner, controller| {
+            use crate::kernel::control::DispatchError;
+            if crate::speed_test::speed_test_ready_generation()? != generation
+                || !controller.current()
+            {
                 return Err(crate::kernel::commands::STALE_WRITE.to_owned());
             }
-            let switched = send_proxy_selection(
-                &client,
-                controller.port,
-                controller.secret,
-                &group,
-                &name,
-                Duration::from_secs(5),
-            );
+            validate_selection_group_name(&group)?;
+            let switched = match controller
+                .send(&ClashRequest::select(&group, &name), Duration::from_secs(5))
+            {
+                Ok((status, _)) if status.is_success() => Ok(()),
+                Ok((status, _)) => Err(proxy_rejection_message(status, &[])),
+                Err(DispatchError::Unsent) => Err(crate::kernel::commands::STALE_WRITE.to_owned()),
+                Err(DispatchError::Unconfirmed) => Err(PROXY_SWITCH_UNCONFIRMED.to_owned()),
+            };
             if switched
                 .as_ref()
                 .is_err_and(|error| error.starts_with(PROXY_SWITCH_UNCONFIRMED))
-                && current()
+                && controller.current()
             {
                 let state = owner.state::<crate::core_manager::CoreState>();
                 crate::backend_event::lock_best_effort(&state.0).mark_runtime_reload_unconfirmed();

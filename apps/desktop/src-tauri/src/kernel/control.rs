@@ -87,6 +87,99 @@ impl<'a> ClashApi<'a> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use ready::DispatchError;
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchError {
+    Unsent,
+    Unconfirmed,
+}
+
+/// Borrow the lifecycle authorization for the entire interactive operation.
+/// No caller receives the credential or a builder that can outlive it.
+pub(crate) struct Writer<'a> {
+    api: ClashApi<'a>,
+    #[cfg(target_os = "linux")]
+    peer: &'a crate::kernel::supervisor::PrimaryPeer,
+    current: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl<'a> Writer<'a> {
+    pub(crate) const fn new(
+        api: ClashApi<'a>,
+        #[cfg(target_os = "linux")] peer: &'a crate::kernel::supervisor::PrimaryPeer,
+        current: &'a (dyn Fn() -> bool + Sync),
+    ) -> Self {
+        Self {
+            api,
+            #[cfg(target_os = "linux")]
+            peer,
+            current,
+        }
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        (self.current)()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn send(
+        &self,
+        request: &ClashRequest,
+        timeout: std::time::Duration,
+    ) -> Result<(reqwest::StatusCode, Vec<u8>), DispatchError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (status, body) = tokio::runtime::Handle::current().block_on(ready::interactive(
+            self.peer,
+            self.api.port,
+            self.api.secret,
+            request,
+            16 * 1024 * 1024,
+            deadline,
+            self.current,
+        ))?;
+        Ok((status, body.to_vec()))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn send(
+        &self,
+        request: &ClashRequest,
+        timeout: std::time::Duration,
+    ) -> Result<(reqwest::StatusCode, Vec<u8>), DispatchError> {
+        use std::io::Read as _;
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()
+            .map_err(|_error| DispatchError::Unsent)?;
+        let request = self.api.request_blocking(&client, request);
+        if !self.current() {
+            return Err(DispatchError::Unsent);
+        }
+        let response = request.send().map_err(|error| {
+            if error.is_connect() || error.is_builder() {
+                DispatchError::Unsent
+            } else {
+                DispatchError::Unconfirmed
+            }
+        })?;
+        let status = response.status();
+        let mut body = Vec::new();
+        response
+            .take(LIMIT + 1)
+            .read_to_end(&mut body)
+            .map_err(|_error| DispatchError::Unconfirmed)?;
+        if body.len() > 16 * 1024 * 1024 || !self.current() {
+            return Err(DispatchError::Unconfirmed);
+        }
+        Ok((status, body))
+    }
+}
+
 const fn method(method: HttpMethod) -> reqwest::Method {
     match method {
         HttpMethod::Get => reqwest::Method::GET,

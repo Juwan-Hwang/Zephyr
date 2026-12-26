@@ -1118,9 +1118,14 @@ pub(super) mod tests {
         let (mut core, previous) = start_profile(root.path(), &supervisor, 0, Some(1)).await?;
         let text = Arc::clone(&previous.verified().capture.text);
         let port = core.last_port().ok_or_else(stale)?;
+        let peer = core
+            .process()
+            .ok_or_else(stale)?
+            .primary_peer(core.run_ref().ok_or_else(stale)?);
         let secret = core.last_secret().to_owned();
         tokio::task::spawn_blocking(move || -> io::Result<()> {
             let api = ClashApi::new(port, &secret);
+            let writer = crate::kernel::control::Writer::new(api, &peer, &|| true);
             let client = reqwest::blocking::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -1131,22 +1136,17 @@ pub(super) mod tests {
             let record = || changed.set(true);
             // The implicit GLOBAL starts at DIRECT. Revocation after the
             // first GET must also leave this selector untouched.
-            assert!(api
-                .prepare_selection(&client, text.delivered(), Global(None), &|| true, record)
+            assert!(writer
+                .prepare_selection(text.delivered(), Global(None), record)
                 .is_err());
-            let revoked = std::cell::Cell::new(false);
-            assert!(api
-                .prepare_selection(
-                    &client,
-                    text.delivered(),
-                    Global(Some("Other")),
-                    &|| !revoked.replace(true),
-                    record
-                )
+            let revoked = std::sync::atomic::AtomicBool::new(false);
+            let active = || !revoked.swap(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(crate::kernel::control::Writer::new(api, &peer, &active)
+                .prepare_selection(text.delivered(), Global(Some("Other")), record)
                 .is_err());
             assert!(!changed.get());
-            assert!(api
-                .prepare_selection(&client, text.delivered(), Global(None), &|| true, record)
+            assert!(writer
+                .prepare_selection(text.delivered(), Global(None), record)
                 .is_err());
             // Another valid proxy path wins after the PUT. Even though both
             // lead to Other, a different selected group is not confirmation.
@@ -1158,26 +1158,16 @@ pub(super) mod tests {
                         .is_ok_and(|r| r.status().is_success()),
                 );
             };
-            assert!(api
-                .prepare_selection(
-                    &client,
-                    text.delivered(),
-                    Global(Some("Other")),
-                    &|| true,
-                    replace
-                )
+            assert!(writer
+                .prepare_selection(text.delivered(), Global(Some("Other")), replace)
                 .is_err());
             assert!(replaced.get());
-            api.prepare_selection(&client, text.delivered(), Global(None), &|| true, record)
+            writer
+                .prepare_selection(text.delivered(), Global(None), record)
                 .map_err(io::Error::other)?;
-            api.prepare_selection(
-                &client,
-                text.delivered(),
-                Global(Some("Other")),
-                &|| true,
-                record,
-            )
-            .map_err(io::Error::other)?;
+            writer
+                .prepare_selection(text.delivered(), Global(Some("Other")), record)
+                .map_err(io::Error::other)?;
             let mut carry = RuleCarry {
                 group: "Route".to_owned(),
                 previous: "Other".to_owned(),
@@ -1190,14 +1180,15 @@ pub(super) mod tests {
                     .is_ok_and(|r| r.status().is_success()));
             };
             reset();
-            assert!(api
-                .prepare_selection(&client, text.delivered(), Rule(&carry), &|| true, record)
+            assert!(writer
+                .prepare_selection(text.delivered(), Rule(&carry), record)
                 .is_err());
             carry.previous = "DIRECT".to_owned();
-            assert!(api
-                .prepare_selection(&client, text.delivered(), Rule(&carry), &|| true, reset)
+            assert!(writer
+                .prepare_selection(text.delivered(), Rule(&carry), reset)
                 .is_err());
-            api.prepare_selection(&client, text.delivered(), Rule(&carry), &|| true, record)
+            writer
+                .prepare_selection(text.delivered(), Rule(&carry), record)
                 .map_err(io::Error::other)?;
             Ok(())
         })

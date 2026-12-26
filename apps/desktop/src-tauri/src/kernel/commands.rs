@@ -430,11 +430,7 @@ pub(crate) async fn write_bundled<T: Send + 'static>(
     window: tauri::WebviewWindow,
     expected: ExpectedRun,
     uncertain: &'static str,
-    write: impl FnOnce(
-            &tauri::AppHandle,
-            super::control::ClashApi<'_>,
-            &dyn Fn() -> bool,
-        ) -> Result<T, String>
+    write: impl FnOnce(&tauri::AppHandle, &super::control::Writer<'_>) -> Result<T, String>
         + Send
         + 'static,
 ) -> Result<T, String> {
@@ -488,18 +484,34 @@ pub(crate) async fn write_bundled<T: Send + 'static>(
             Controller::new(core.last_port().ok_or(STALE_WRITE)?, core.last_secret())
                 .ok_or(STALE_WRITE)?
         };
+        #[cfg(target_os = "linux")]
+        let peer = {
+            let core = state.0.lock().map_err(|_lock| STALE_WRITE)?;
+            let run = expected.bundled(&core).ok_or(STALE_WRITE)?;
+            core.process().ok_or(STALE_WRITE)?.primary_peer(run)
+        };
         let current = || {
+            #[cfg(target_os = "macos")]
+            if let Some((_, owner, _)) = &root {
+                let observed = tokio::runtime::Handle::current()
+                    .block_on(crate::core_manager::core::tun_manager::current_root());
+                if observed != Some(*owner) {
+                    return false;
+                }
+            }
             state.0.lock().is_ok_and(|core| {
                 authorized(&core)
                     && core.last_port() == Some(controller.port)
                     && core.last_secret() == controller.secret
             })
         };
-        let result = write(
-            &app,
+        let writer = super::control::Writer::new(
             super::control::ClashApi::new(controller.port, &controller.secret),
+            #[cfg(target_os = "linux")]
+            &peer,
             &current,
-        )?;
+        );
+        let result = write(&app, &writer)?;
         if !current() {
             return Err(uncertain.to_owned());
         }

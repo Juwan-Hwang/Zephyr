@@ -2815,7 +2815,7 @@ async fn switch_global_node(
         window,
         run,
         GLOBAL_SWITCH_UNCONFIRMED,
-        move |_app, controller, current| user_switch_global_node(controller, &name, current),
+        move |_app, controller| user_switch_global_node(controller, &name),
     )
     .await
 }
@@ -2857,7 +2857,7 @@ async fn switch_mode(
         window,
         run,
         "Mode switch outcome is unconfirmed",
-        move |owner, controller, current| {
+        move |owner, controller| {
             use kernel::control::ModeRoute;
             let selection = match (
                 target.as_str(),
@@ -2869,7 +2869,7 @@ async fn switch_mode(
                 ("direct", None, None) => None,
                 _ => return Err("Invalid selection for proxy mode".to_owned()),
             };
-            user_switch_mode(owner, controller, &target, selection, clear, current)?;
+            user_switch_mode(owner, controller, &target, selection, clear)?;
             Ok(target)
         },
     )
