@@ -409,11 +409,17 @@ describe('ordinary start receipt', () => {
         expect(fetch.mock.calls[0][1].headers.Authorization).toBe('Bearer new-token');
     });
 
-    it.each(['prism_rebuild', 'apply_runtime_dns', 'update_config'])('reads the approved apply before %s returns to selection recovery', async command => {
+    it.each([
+        ['prism_rebuild', { hot_reload_success: true }],
+        ['prism_apply', { status: { hot_reload_success: true } }],
+        ['apply_runtime_dns', undefined],
+        ['update_config', { hot_reload_success: true }],
+        ['override_set_content', { configModified: true, reloaded: true }],
+        ['override_apply_all', [{ success: false }, { configModified: true, reloaded: true }]],
+    ])('reads the approved apply before %s returns to selection recovery', async (command, reply) => {
         const previous = ordinary(8);
         const next = ordinary(8);
         next.info.run.apply++;
-        const reply = command === 'apply_runtime_dns' ? undefined : { hot_reload_success: true };
         const invoke = vi.fn().mockResolvedValueOnce(previous).mockResolvedValueOnce(reply)
             .mockResolvedValueOnce(next).mockResolvedValueOnce(false);
         const client = await setup(invoke);
@@ -430,14 +436,61 @@ describe('ordinary start receipt', () => {
         expect(invoke).toHaveBeenLastCalledWith('switch_global_node', { name: 'B', run: next.info.run });
     });
 
-    it('does not reread or retire the session when a candidate was rejected', async () => {
-        const invoke = vi.fn().mockResolvedValueOnce(ordinary(8)).mockResolvedValueOnce({ hot_reload_success: false });
+    it.each([
+        ['prism_rebuild', { hot_reload_success: false }],
+        ['update_config', { hot_reload_success: false, reload_unconfirmed: false }],
+        ['override_apply_all', [{ configModified: true, reloaded: false }]],
+        ['override_set_content', { configModified: true }],
+    ])('preserves the session when %s saves without delivery or is rejected', async (command, reply) => {
+        const invoke = vi.fn().mockResolvedValueOnce(ordinary(8)).mockResolvedValueOnce(reply);
         const client = await setup(invoke);
         const api = await import('../api.js');
         const previous = await client.refreshKernelSession();
-        await api.invoke('prism_rebuild');
+        await api.invoke(command);
         expect(client.currentKernelSession()).toBe(previous);
         expect(invoke).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+        ['update_config', { reload_unconfirmed: true, hot_reload_success: false }],
+        ['prism_apply', { hot_reload_uncertain: true, status: { hot_reload_success: true } }],
+        ['override_refresh_remote', { reloaded: false, reloadUncertain: true }],
+        ['override_apply_all', [{ reloaded: true }, { reloadUncertain: true }]],
+    ])('parks before reading an uncertain %s outcome', async (command, reply) => {
+        const pending = Promise.withResolvers();
+        const invoke = vi.fn().mockResolvedValueOnce(ordinary(8)).mockResolvedValueOnce(reply)
+            .mockReturnValueOnce(pending.promise);
+        const client = await setup(invoke);
+        const api = await import('../api.js');
+        await client.refreshKernelSession();
+        const pass = api.getLatencyTestSignal();
+        const result = api.invoke(command);
+        await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));
+        expect(api.bundledWriteRun()).toBeNull();
+        expect(pass.aborted).toBe(true);
+        const next = ordinary(8);
+        next.info.run.apply++;
+        pending.resolve(next);
+        expect(await result).toBe(reply);
+        expect(api.bundledWriteRun()).toEqual(next.info.run);
+    });
+
+    it('ignores an uncertain response after a newer apply took ownership', async () => {
+        const pending = Promise.withResolvers();
+        const next = ordinary(8);
+        next.info.run.apply++;
+        const invoke = vi.fn().mockResolvedValueOnce(ordinary(8)).mockReturnValueOnce(pending.promise)
+            .mockResolvedValueOnce(next);
+        const client = await setup(invoke);
+        const api = await import('../api.js');
+        await client.refreshKernelSession();
+        const old = api.invoke('override_apply_all');
+        const current = await client.refreshKernelSession();
+        pending.resolve([{ reloadUncertain: true }]);
+        await old;
+        expect(client.currentKernelSession()).toBe(current);
+        expect(api.bundledWriteRun()).toEqual(next.info.run);
+        expect(invoke).toHaveBeenCalledTimes(3);
     });
 
     it('refuses a delayed start after a newer process has taken the same controller', async () => {

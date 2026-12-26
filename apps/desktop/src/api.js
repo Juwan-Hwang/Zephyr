@@ -197,12 +197,38 @@ function invoke(cmd, args) {
   // A subsequent selection restore must target the confirmed PUT. A missed
   // event or the heartbeat can arrive after that restore would have run.
   return result.then(async (/** @type {any} */ reply) => {
-    const changed = cmd === COMMANDS.APPLY_RUNTIME_DNS || reply?.hot_reload_uncertain === true
-      || (reply?.status?.hot_reload_success ?? reply?.hot_reload_success) === true
-      || (reply?.configModified && reply?.reloaded !== false);
-    if (changed && ownsWriteRun(run)) await refreshKernelSession({ notify: true });
+    const outcome = reloadOutcome(cmd, reply);
+    if (outcome !== 'unchanged' && ownsWriteRun(run)) {
+      await refreshKernelSession({ invalidate: outcome === 'uncertain', notify: true });
+    }
     return reply;
   });
+}
+
+/** Interpret the Rust result for each command. An uncertain PUT in a batch
+ * invalidates the prior session even if another entry reports success.
+ * @param {string} cmd @param {any} reply
+ * @returns {'changed'|'uncertain'|'unchanged'}
+ */
+function reloadOutcome(cmd, reply) {
+  switch (cmd) {
+    case COMMANDS.APPLY_RUNTIME_DNS:
+      return 'changed';
+    case COMMANDS.UPDATE_CONFIG:
+      if (reply?.reload_unconfirmed === true) return 'uncertain';
+      return reply?.hot_reload_success === true ? 'changed' : 'unchanged';
+    case COMMANDS.PRISM.REBUILD:
+    case COMMANDS.PRISM.APPLY:
+      if (reply?.hot_reload_uncertain === true) return 'uncertain';
+      return (reply?.status?.hot_reload_success ?? reply?.hot_reload_success) === true ? 'changed' : 'unchanged';
+    default: {
+      // OverrideLog uses camelCase. A dry run or stopped-core save may
+      // modify the document without delivering it to the active process.
+      const logs = Array.isArray(reply) ? reply : [reply];
+      if (logs.some(log => log?.reloadUncertain === true)) return 'uncertain';
+      return logs.some(log => log?.reloaded === true) ? 'changed' : 'unchanged';
+    }
+  }
 }
 
 /** @type {Set<string>} */
