@@ -175,7 +175,7 @@ mod tests {
         fs::remove_dir_all(home.join(".fake-ip"))?;
         assert!(capture().is_err());
         assert!(compatible(home, pool, None).is_err());
-        assert!(super::super::transient(home, [198, 18, 128, 1, 17]).is_err());
+        assert!(super::super::start_transient(home, [198, 18, 128, 1, 17], || Ok(())).is_err());
         compatible(home, [198, 19, 0, 1, 16], None)
     }
 

@@ -452,7 +452,7 @@ impl CheckedConfig {
                 self.binding = Some(binding);
                 lease
             } else {
-                require_cache(cache::transient(root, pool))?;
+                require_cache(cache::compatible(root, pool, None))?;
                 RuntimeLease(None)
             }
         } else {
@@ -461,6 +461,26 @@ impl CheckedConfig {
         #[cfg(not(feature = "singbox"))]
         let lease = RuntimeLease(None);
         Ok((command, lease))
+    }
+
+    /// The supervisor calls this on the actual process creator thread.
+    /// A discarded command or a closed creator queue never allocates a pool.
+    pub fn spawn_prepared(
+        &self,
+        command: &mut std::process::Command,
+    ) -> io::Result<std::process::Child> {
+        #[cfg(feature = "singbox")]
+        if let Some(pool) = self.pool.filter(|_| self.database.is_none()) {
+            let root = self
+                .candidate
+                .directory
+                .outer
+                .path()
+                .parent()
+                .ok_or_else(invalid)?;
+            return cache::start_transient(root, pool, || command.spawn());
+        }
+        command.spawn()
     }
 
     /// Recheck after waiting for lifecycle admission. Another plan may

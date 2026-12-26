@@ -136,19 +136,40 @@ pub fn record_bundled_pool(home: &Path, bytes: [u8; 5]) -> io::Result<()> {
 
 // A transient allocator cannot be recovered. Preserve only its range, never
 // domain data, and refuse any overlapping allocator on a later launch.
-pub(super) fn transient(home: &Path, bytes: [u8; 5]) -> io::Result<()> {
+pub(super) fn start_transient<T>(
+    home: &Path,
+    bytes: [u8; 5],
+    spawn: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    use crate::private::{identity, open_private};
     #[cfg(unix)]
     let dir = &private_directory(home, ".fake-ip")?;
     #[cfg(windows)]
     let protected = crate::windows::PrivateDirectory::persistent(home, ".fake-ip")?;
     #[cfg(windows)]
     let dir = protected.path();
+    // The allocation lock spans publication and process creation. A panic,
+    // lost reply or immediate child exit must retain the published range.
     let _guard = allocating(dir)?;
-    compatible(home, bytes, None)?;
-    crate::write_new_private_file(&dir.join(format!("transient-{}", hex::encode(bytes))), &[])?;
+    super::require_cache(compatible(home, bytes, None))?;
+    let path = dir.join(format!("transient-{}", hex::encode(bytes)));
+    crate::write_new_private_file(&path, &[])?;
+    let marker = open_private(&path)?;
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
-    Ok(())
+    match spawn() {
+        Ok(child) => Ok(child),
+        Err(error) => {
+            // Command::spawn returned no child. Never remove a replacement.
+            if identity(&marker)? == identity(&open_private(&path)?)? {
+                drop(marker);
+                std::fs::remove_file(path)?;
+                #[cfg(unix)]
+                File::open(dir)?.sync_all()?;
+            }
+            Err(error)
+        }
+    }
 }
 
 // Hold the inode across readiness and HUP. The exclusive writer lease is
@@ -229,6 +250,43 @@ impl Binding {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+    fn transient(home: &Path, bytes: [u8; 5]) -> io::Result<()> {
+        start_transient(home, bytes, || Ok(()))
+    }
+
+    #[test]
+    fn failed_spawn_releases_only_its_own_range() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let bytes = [198, 18, 0, 1, 16];
+        let result = start_transient(home, bytes, || {
+            assert!(super::compatible(home, bytes, None).is_err());
+            std::process::Command::new(home.join("missing")).spawn()
+        });
+        assert!(result.is_err());
+        super::compatible(home, bytes, None)?;
+        transient(home, bytes)?;
+        assert!(super::compatible(home, bytes, None).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_spawn_preserves_a_replaced_marker() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let bytes = [198, 18, 0, 1, 16];
+        let marker = home.join(".fake-ip/transient-c612000110");
+        let result = start_transient(home, bytes, || -> io::Result<()> {
+            fs::remove_file(&marker)?;
+            crate::write_new_private_file(&marker, b"other")?;
+            Err(invalid())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(marker)?, b"other");
+        Ok(())
+    }
 
     fn compatible(home: &Path, name: &str) -> io::Result<()> {
         let (_, pool) = Pool::parse(name)?;

@@ -423,7 +423,10 @@ impl Supervisor {
         extension: Option<Extension>,
     ) -> std::io::Result<ManagedChild> {
         Self::configure(&mut command);
-        let child = command.spawn()?;
+        let child = match &extension {
+            Some((_, checked, _)) => checked.spawn_prepared(&mut command)?,
+            None => command.spawn()?,
+        };
         #[cfg(target_os = "windows")]
         crate::core_manager::core::core_process::assign_core_to_job(&child);
         let managed = ManagedChild::from(child);
