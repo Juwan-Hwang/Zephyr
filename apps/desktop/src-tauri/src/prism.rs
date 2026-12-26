@@ -26,6 +26,7 @@ use crate::core_manager::ensure_app_storage;
 // ---------------------------------------------------------------------------
 
 mod commands_core;
+mod diagnostic;
 mod failover_commands;
 pub(crate) mod host;
 mod kv_commands;

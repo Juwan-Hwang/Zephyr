@@ -330,8 +330,8 @@ fn atomic_rename(src: &Path, dst: &Path) -> Result<(), String> {
             let temp_path = dst_dir.join(format!(".tmp-atomic-{}", uuid::Uuid::new_v4()));
 
             if let Err(e) = fs::copy(src, &temp_path) {
-                if let Err(rm_err) = fs::remove_file(&temp_path) {
-                    eprintln!("[Backup] Failed to clean up temp file {temp_path:?}: {rm_err}");
+                if fs::remove_file(&temp_path).is_err() {
+                    eprintln!("[Backup] Failed to clean up temporary file");
                 }
                 return Err(format!(
                     "Failed to move {src:?} to {dst:?}: \
@@ -339,8 +339,8 @@ fn atomic_rename(src: &Path, dst: &Path) -> Result<(), String> {
                 ));
             }
             if let Err(e) = fs::rename(&temp_path, dst) {
-                if let Err(rm_err) = fs::remove_file(&temp_path) {
-                    eprintln!("[Backup] Failed to clean up temp file {temp_path:?}: {rm_err}");
+                if fs::remove_file(&temp_path).is_err() {
+                    eprintln!("[Backup] Failed to clean up temporary file");
                 }
                 return Err(format!(
                     "Failed to move {src:?} to {dst:?}: \
@@ -830,7 +830,7 @@ pub async fn import_backup(app: AppHandle) -> Result<String, String> {
                     // Rollback partially failed — preserve backup_dir
                     // so the user can manually recover their files.
                     eprintln!(
-                        "[Backup] {e}. Rollback also failed: {rollback_err}. Backup preserved at {backup_dir:?}"
+                        "[Backup] Restore and rollback failed. Original files retained."
                     );
                     return Err(format!(
                         "{e}. Rollback also failed: {rollback_err}. Original files preserved in {backup_dir:?}"
@@ -1194,10 +1194,10 @@ fn restore_rollback(backup_dir: &Path, paths: &AppPaths) -> Result<(), String> {
                     if let Some(dest) = map_rel_to_dest(rel, paths) {
                         files.push((path, dest));
                     } else {
-                        eprintln!("[Backup] Unknown path in rollback: {rel:?}");
+                        eprintln!("[Backup] Unknown rollback entry");
                     }
                 } else {
-                    eprintln!("[Backup] Failed to strip prefix for {path:?}");
+                    eprintln!("[Backup] Invalid rollback entry");
                 }
             }
         }
@@ -1220,7 +1220,7 @@ fn restore_rollback(backup_dir: &Path, paths: &AppPaths) -> Result<(), String> {
         }
         if let Err(e) = atomic_rename(src, dest) {
             let rel = src.strip_prefix(backup_dir).unwrap_or(src);
-            eprintln!("[Backup] Rollback failed for {rel:?}: {e}");
+            eprintln!("[Backup] Could not restore an entry");
             errors.push(format!("{rel:?}: {e}"));
         }
     }

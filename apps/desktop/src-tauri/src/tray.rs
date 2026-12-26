@@ -780,9 +780,9 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         "copy_env" => {
             let app_handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                if let Err(e) = copy_proxy_env_to_clipboard(&app_handle) {
-                    eprintln!("[tray] Failed to copy proxy env: {e}");
-                    crate::backend_event::emit_to_main(&app_handle, "tray-copy-env-failed", e);
+                if copy_proxy_env_to_clipboard(&app_handle).is_err() {
+                    eprintln!("[tray] Failed to copy proxy environment");
+                    crate::backend_event::emit_to_main(&app_handle, "tray-copy-env-failed", ());
                 }
             });
         }

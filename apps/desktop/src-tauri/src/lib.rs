@@ -360,17 +360,17 @@ enum KernelChannel {
 /// This is called when JSON parsing or Settings deserialization fails.
 /// The corrupt file is renamed to `settings.corrupt.<timestamp>.json`
 /// so the user can recover their data manually if needed.
-fn handle_corrupt_settings(settings_file: &Path, error: impl std::fmt::Display) -> Settings {
-    eprintln!("[Settings] Failed to parse settings.json: {error}");
+fn handle_corrupt_settings(settings_file: &Path) -> Settings {
+    eprintln!("[Settings] Failed to parse settings.json");
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
     let backup_path = settings_file.with_extension(format!("corrupt.{ts}.json"));
-    if let Err(e) = std::fs::rename(settings_file, &backup_path) {
-        eprintln!("[Settings] Failed to back up corrupt settings: {e}");
+    if std::fs::rename(settings_file, &backup_path).is_err() {
+        eprintln!("[Settings] Failed to back up corrupt settings");
     } else {
-        eprintln!("[Settings] Corrupt settings backed up to {backup_path:?}");
+        eprintln!("[Settings] Corrupt settings backed up");
     }
     let default_settings = Settings {
         close_to_tray: true,
@@ -454,8 +454,8 @@ pub(crate) fn migrate_settings(mut settings: Settings, settings_file: &Path) -> 
     settings.schema_version = CURRENT_SCHEMA_VERSION;
     let json_str = match serde_json::to_string_pretty(&settings) {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("[Settings] Failed to serialize migrated settings: {e}");
+        Err(_) => {
+            eprintln!("[Settings] Failed to serialize migrated settings");
             return Settings {
                 schema_version: CURRENT_SCHEMA_VERSION,
                 close_to_tray: true,
@@ -463,16 +463,14 @@ pub(crate) fn migrate_settings(mut settings: Settings, settings_file: &Path) -> 
             };
         }
     };
-    if let Err(e) =
-        core_manager::core::secure_io::write_file_secure_atomic(settings_file, &json_str)
-    {
+    if core_manager::core::secure_io::write_file_secure_atomic(settings_file, &json_str).is_err() {
         // The original settings file was successfully parsed (it is NOT
         // corrupt), so we must NOT rename it away — that would leave the
         // app with no settings.json on the next launch, causing the user
         // to lose all their settings. Just log the error; the in-memory
         // migrated settings are still returned and will be used for this
         // session. The next save_settings call will retry persistence.
-        eprintln!("[Settings] Failed to persist migrated settings: {e}");
+        eprintln!("[Settings] Failed to persist migrated settings");
     }
 
     eprintln!(
@@ -3103,16 +3101,16 @@ pub fn run() {
                                     settings_authoritative = true;
                                     migrate_settings(s, &settings_file)
                                 }
-                                Err(e) => handle_corrupt_settings(&settings_file, e),
+                                Err(_) => handle_corrupt_settings(&settings_file),
                             },
-                            Err(e) => handle_corrupt_settings(&settings_file, e),
+                            Err(_) => handle_corrupt_settings(&settings_file),
                         }
                     }
-                    Err(e) => {
+                    Err(_) => {
                         // Read failure (transient I/O, permission, etc.) — do
                         // NOT treat as corruption. Return defaults without
                         // touching the file so the user's settings survive.
-                        eprintln!("[Settings] Failed to read settings.json: {e}");
+                        eprintln!("[Settings] Failed to read settings.json");
                         Settings {
                             close_to_tray: true,
                             log_retention_days: default_log_retention_days(),

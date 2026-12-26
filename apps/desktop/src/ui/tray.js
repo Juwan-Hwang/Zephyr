@@ -591,10 +591,8 @@ export async function initTrayEventListeners() {
     _trayEventUnlisteners.push(unlisten6);
 
     // Listen for clipboard write failure from tray (Rust-side arboard error)
-    const unlisten7 = await listen('tray-copy-env-failed', async (event) => {
-        /** @type {any} */
-        const ev = event;
-        showNotification(`${tr('trayCopyEnvFailed', 'Failed to copy proxy env')}: ${ev.payload}`, 'error');
+    const unlisten7 = await listen('tray-copy-env-failed', () => {
+        showNotification(tr('trayCopyEnvFailed', 'Failed to copy proxy env'), 'error');
     });
     _trayEventUnlisteners.push(unlisten7);
 }

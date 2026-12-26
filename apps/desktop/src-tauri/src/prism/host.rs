@@ -1187,7 +1187,11 @@ None => "Config saved. Failed to apply via core REST API (connection or response
     }
 
     fn notify(&self, event: PrismEvent) {
-        crate::backend_event::emit_to_main(&self.app, "prism-event", event);
+        crate::backend_event::emit_to_main(
+            &self.app,
+            "prism-event",
+            super::diagnostic::project(&event),
+        );
     }
 
     // -- Optional methods (override defaults) --------------------------------
