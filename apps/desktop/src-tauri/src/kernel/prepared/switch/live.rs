@@ -6,7 +6,7 @@ use super::{
 use crate::{
     core_manager::{resolve_app_paths, CoreData},
     kernel::supervisor::{
-        bundled::tests::switch_fixture,
+        bundled::tests::{restart_switch_fixture, switch_fixture},
         extension_tests::{check_destination, crash_extension, preserved_stream, prove_stream},
         Supervisor,
     },
@@ -86,6 +86,11 @@ async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
         verify_rollback(app, change, run, mixed, diagnostic, &allowed, &blocked).await?;
     }
     if local {
+        crate::core_manager::core::subscription::restore_live::isolated(app, &proxy).await?;
+        let old = std::mem::replace(&mut *state.0.lock().unwrap(), CoreData::new());
+        let restarted = restart_switch_fixture(&paths.core_dir, old).await?;
+        assert_ne!(restarted.run_ref(), Some(run));
+        *state.0.lock().unwrap() = restarted;
         crate::core_manager::core::subscription::restore_live::adoption(
             app, mixed, &proxy, &allowed,
         )

@@ -22,6 +22,14 @@ pub(crate) async fn adoption(
     direct: &TcpListener,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let controller = mihomo_base_api(app).ok_or("missing controller")?;
+    assert_eq!(mode_at(&controller).await.as_deref(), Some("rule"));
+    assert_eq!(
+        get_mihomo_proxy_group_at(&controller, "Route")
+            .await
+            .as_deref(),
+        Some("DIRECT")
+    );
+    assert!(read_global_mode_restore_marker(app).is_none());
     let mut origin = RestoreOrigin::capture(controller.run);
     origin.mode_switched = true;
     assert_eq!(
@@ -150,5 +158,91 @@ async fn check_receiver(
     assert!(timeout(Duration::from_millis(150), direct.accept())
         .await
         .is_err());
+    Ok(())
+}
+
+async fn headers(stream: &mut TcpStream) -> Result<String, Box<dyn std::error::Error>> {
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        assert!(bytes.len() < 8192);
+        bytes.push(stream.read_u8().await?);
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+/// Run through the production private connection, interrupt after the
+/// origin has received the GET, and inspect both user selectors in flight.
+pub(crate) async fn isolated(
+    app: &AppHandle,
+    proxy: &TcpListener,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::speed_test::{check_user_selection, PRIVATE_ROUTE, SPEED_TEST_GROUP};
+    let controller = mihomo_base_api(app).ok_or("missing controller")?;
+    let ranges = app
+        .state::<CoreState>()
+        .0
+        .lock()
+        .unwrap()
+        .applied()
+        .unwrap()
+        .dns
+        .ranges
+        .clone()
+        .ok_or("missing ranges")?;
+    let original = "http://subscription.invalid:8080/profile?token=test";
+    let verify = || async {
+        assert_eq!(mode_at(&controller).await.as_deref(), Some("rule"));
+        for group in ["GLOBAL", "Route"] {
+            assert_eq!(
+                get_mihomo_proxy_group_at(&controller, group)
+                    .await
+                    .as_deref(),
+                Some("DIRECT")
+            );
+        }
+        assert!(read_global_mode_restore_marker(app).is_none());
+    };
+    verify().await;
+    assert!(check_user_selection(app, "GLOBAL", SPEED_TEST_GROUP).is_err());
+    assert!(check_user_selection(app, SPEED_TEST_GROUP, "Other").is_err());
+    for interrupt in [true, false] {
+        let mut transfer = Box::pin(super::private::download(
+            app,
+            Some(controller.run),
+            original,
+            Some("test-client"),
+            std::time::Instant::now() + Duration::from_secs(12),
+            &ranges,
+        ));
+        let receive = async {
+            let (mut stream, _) = proxy.accept().await?;
+            let connect = headers(&mut stream).await?;
+            assert!(connect.starts_with("CONNECT subscription.invalid:8080 HTTP/"));
+            assert!(!connect.to_ascii_lowercase().contains("proxy-authorization"));
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+            let get = headers(&mut stream).await?;
+            assert!(get.starts_with("GET /profile?token=test HTTP/"));
+            assert!(get.to_ascii_lowercase().contains("user-agent: test-client"));
+            assert!(!get.to_ascii_lowercase().contains("proxy-authorization"));
+            assert!(PRIVATE_ROUTE.try_read().is_err());
+            verify().await;
+            Ok::<_, Box<dyn std::error::Error>>(stream)
+        };
+        let mut stream = tokio::select! {
+            early = &mut transfer => return Err(early.err().ok_or("unexpected early success")?.into()),
+            receiver = receive => receiver?,
+        };
+        if interrupt {
+            drop(transfer);
+        } else {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nSubscription-Userinfo: upload=1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await?;
+            let data = transfer.await?;
+            assert_eq!(data.0, b"ok");
+            assert_eq!(data.1, "upload=1");
+            assert_eq!(data.2, original);
+        }
+        assert!(PRIVATE_ROUTE.try_write().is_ok());
+        verify().await;
+    }
     Ok(())
 }

@@ -1010,6 +1010,58 @@ pub(crate) mod tests {
         start_fixture(home, supervisor, mixed_port, protected, None).await
     }
 
+    /// Relaunch exactly the same checked file and selection database. No
+    /// selector PUT is allowed before the caller inspects the new instance.
+    pub(crate) async fn restart_switch_fixture(
+        home: &Path,
+        mut core: CoreData,
+    ) -> io::Result<CoreData> {
+        let original = Arc::clone(&core.applied().ok_or_else(stale)?.text);
+        let kernel = Kernel::default();
+        let exe = home.join(kernel.descriptor().primary_binary_name(Platform::current()));
+        let launch = BundledLaunch::verify(home, &exe, &[], &|| true)?;
+        assert!(fs::read(&launch.paths().rendered)? == original.delivered().as_bytes());
+        core.take_process().ok_or_else(stale)?.terminate()?;
+        let mut command = crate::kernel::launch::command(launch.run());
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = Supervisor::spawn(command)?;
+        let (supervisor, _events) = Supervisor::channel();
+        core.set_started_at(Some(std::time::Instant::now()));
+        supervisor.register(
+            &child,
+            ProcessOwner::primary(core.instance_revision()),
+            kernel,
+            None,
+        );
+        let until = Instant::now() + Duration::from_secs(15);
+        while !crate::kernel::control::ready::child_health(
+            &child,
+            core.last_port().ok_or_else(stale)?,
+            core.last_secret(),
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            if Instant::now() >= until || child.try_wait()?.is_some() {
+                return Err(stale());
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        core.set_process(Some(child));
+        core.set_speed_test_listener(None);
+        let yaml = serde_yaml::from_str(original.delivered()).map_err(io::Error::other)?;
+        core.record_applied(
+            Some(original.as_ref().clone()),
+            None,
+            zephyr_kernel::RenderReport::default(),
+            EffectiveDns::read(&yaml, false),
+        );
+        Ok(core)
+    }
+
     pub(crate) async fn switch_fixture(
         home: &Path,
         blocked: u16,
@@ -1065,7 +1117,9 @@ pub(crate) mod tests {
             } else {
                 "test"
             };
-            let delivery = if switch_local_rule == Some(false) {
+            let delivery = if switch_local_rule == Some(true) {
+                text.replace("store-selected: false", "store-selected: true")
+            } else if switch_local_rule == Some(false) {
                 text.lines()
                     .filter(|line| !line.starts_with("rule-providers:"))
                     .collect::<Vec<_>>()
