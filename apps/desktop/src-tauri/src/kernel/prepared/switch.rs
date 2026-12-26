@@ -1,0 +1,178 @@
+//! Only the backend can supply the accepted source, exact selection evidence
+//! and permission to use previously checked offline dependencies.
+use super::{
+    admission::{HandoffError, HandoffResult},
+    check, cold,
+    handoff::ManagedPlan,
+    install,
+    managed::{Error, Intent},
+    native::eligible,
+    providers::Decision,
+    AppHandle, Base, CoreState, Delivery, Issue, PreparedChange, Previews, Uuid, NATIVE,
+};
+use crate::{core_manager::core::session::ManagedAccess, kernel::state::AcceptedText};
+use std::{sync::Arc, time::Duration};
+use tauri::Manager as _;
+use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
+
+pub(super) struct Switch {
+    plan: ManagedPlan,
+    text: Arc<AcceptedText>,
+    access: ManagedAccess,
+}
+
+fn consent(
+    stale: &[Duration],
+    version: &str,
+    check: impl Fn() -> Result<(), Issue>,
+    ask: impl Fn(String) -> bool,
+) -> Result<bool, Issue> {
+    check()?;
+    if let Some(oldest) = stale.iter().max() {
+        if !ask(format!(
+            "Use {} previously checked, expired dependencies for this switch? The oldest was fetched {} seconds ago. These files may contain outdated rules or server addresses.",
+            stale.len(), oldest.as_secs()
+        )) {
+            return Err(Issue::Cancelled);
+        }
+        check()?;
+    }
+    let name = NATIVE.id();
+    if !ask(format!("Switch the active profile to managed {name} {version}?
+
+This will stop the current process and interrupt its connections. Zephyr will keep an encrypted recovery copy and try to restore the previous process if startup fails. The global default stays unchanged. No elevation, TUN or automatic system proxy changes.")) {
+        return Err(Issue::Cancelled);
+    }
+    check()?;
+    Ok(!stale.is_empty())
+}
+
+impl Switch {
+    pub(super) fn prepare(app: &AppHandle, id: Uuid) -> Result<Self, Error> {
+        install::developer_access().map_err(|_disabled| Issue::Unavailable)?;
+        eligible(app)?;
+        let previews = app.state::<Previews>();
+        let claim = previews
+            .plans
+            .claim(NATIVE, id.as_u128())
+            .map_err(Issue::from)?;
+        let change = claim.candidate();
+        let Delivery::Managed {
+            request,
+            decision: Decision::CheckPassed(checked),
+        } = &change.delivery
+        else {
+            return Err(Issue::CheckOnly.into());
+        };
+        if request.intent != Intent::Activate {
+            return Err(Issue::CheckOnly.into());
+        }
+        let base = change.base;
+        let (current, text) = check::switch_request(app, base, &|| claim.check().is_ok())?;
+        change.require(Base::read(app)?, Some(&current))?;
+        let source = text.profile.as_ref().ok_or(Issue::RebuildProfile)?;
+        let stale = checked.stale_ages();
+        let dialog = Arc::clone(&previews.picker)
+            .try_lock_owned()
+            .map_err(|_busy| Issue::Busy)?;
+        let accepted_stale = consent(
+            &stale,
+            checked.version(),
+            || {
+                claim.check().map_err(Issue::from)?;
+                base.require(Base::read(app)?)
+            },
+            |message| {
+                app.dialog()
+                    .message(message)
+                    .title(format!("Zephyr · {}", NATIVE.id()))
+                    .buttons(MessageDialogButtons::OkCancel)
+                    .blocking_show()
+            },
+        )?;
+        drop(dialog);
+        let admission = PreparedChange::verify_claim(app, claim, Some(&current), accepted_stale)?;
+        let plan = ManagedPlan::prepare(
+            app,
+            id,
+            admission,
+            source.original.as_bytes(),
+            accepted_stale,
+        )?;
+        let access = plan.access(app)?;
+        Ok(Self { plan, text, access })
+    }
+
+    pub(super) fn run(self, app: &AppHandle) -> Result<HandoffResult, HandoffError> {
+        let Self { plan, text, access } = self;
+        plan.run(
+            app,
+            |base, request| {
+                cold::confirm_switch(app, request)?;
+                let slot = app.state::<CoreState>();
+                let core = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
+                base.require(Base::capture(&core)?)?;
+                if !core
+                    .profile_input()
+                    .is_some_and(|live| Arc::ptr_eq(&live, &text))
+                {
+                    return Err(Issue::Stale);
+                }
+                drop(core);
+                Ok(())
+            },
+            access,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn consent_is_scoped_to_the_live_plan_and_each_disclosed_risk() {
+        let stale = [Duration::from_secs(123), Duration::from_secs(456)];
+        for (expire_at, decline_at, expected, dialogs) in [
+            (0, 3, Err(Issue::Expired), 0),
+            (1, 3, Err(Issue::Expired), 1),
+            (2, 3, Err(Issue::Expired), 2),
+            (3, 1, Err(Issue::Cancelled), 1),
+            (3, 2, Err(Issue::Cancelled), 2),
+            (3, 3, Ok(true), 2),
+        ] {
+            let shown = Cell::new(0);
+            let result = consent(
+                &stale,
+                "1.0",
+                || {
+                    if shown.get() == expire_at {
+                        Err(Issue::Expired)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |message| {
+                    if shown.get() == 0 {
+                        assert!(message.contains("456 seconds"));
+                    } else {
+                        assert!(message.contains("interrupt its connections"));
+                    }
+                    shown.set(shown.get() + 1);
+                    shown.get() != decline_at
+                },
+            );
+            assert_eq!((result, shown.get()), (expected, dialogs));
+        }
+        assert_eq!(
+            consent(
+                &[],
+                "1.0",
+                || Ok(()),
+                |message| message.contains("recovery")
+            ),
+            Ok(false)
+        );
+    }
+}

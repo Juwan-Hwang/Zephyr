@@ -33,6 +33,10 @@ fn fingerprint(settings: &Settings, profile: &str) -> Option<Revision> {
 // default. Bind both the original preference and the explicit target.
 fn switch_revision(settings: &Settings, profile: &str) -> Option<Revision> {
     let baseline = host_revision(settings, profile, KernelKind::Mihomo)?;
+    switch_stamp(settings, baseline)
+}
+
+fn switch_stamp(settings: &Settings, baseline: Revision) -> Option<Revision> {
     if !pinned(settings, NATIVE) {
         return None;
     }
@@ -111,6 +115,21 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     };
     drop(settings);
     stamp
+}
+
+/// Never queue behind a settings writer while holding the run-config guard.
+pub(super) fn confirm_switch(app: &AppHandle, request: &Request) -> Result<(), Issue> {
+    let state = app.state::<SettingsState>();
+    let settings = state.0.try_lock().map_err(|error| match error {
+        std::sync::TryLockError::WouldBlock => Issue::Busy,
+        std::sync::TryLockError::Poisoned(_) => Issue::Unavailable,
+    })?;
+    let stamp = switch_revision(&settings, &request.profile).ok_or(Issue::Stale)?;
+    drop(settings);
+    if Some(stamp) != request.host_revision {
+        return Err(Issue::Stale);
+    }
+    Ok(())
 }
 
 fn denied() -> io::Error {
@@ -314,9 +333,19 @@ pub(super) fn switch_choices(
     base: Base,
     capture: bundled::Capture,
     active: &dyn Fn() -> bool,
-) -> Result<zephyr_kernel::managed::BundledSelections, Issue> {
-    let (_, observation) = observe_ordinary(app, base, capture, active)?;
-    observation.selections().ok_or(Issue::Selection)
+) -> Result<(zephyr_kernel::managed::BundledSelections, Revision), Issue> {
+    let (host, observation) = observe_ordinary(app, base, capture, active)?;
+    let choices = observation.selections().ok_or(Issue::Selection)?;
+    // Never attach a newer settings revision to an earlier observation.
+    let settings = host.settings.lock().map_err(|_lock| Issue::Unavailable)?;
+    let stamp = switch_stamp(&settings, host.host).ok_or(Issue::Unconfirmed)?;
+    if switch_revision(&settings, &host.profile) != Some(stamp) {
+        return Err(Issue::Stale);
+    }
+    drop(settings);
+    ProviderFile::confirm_batch(std::slice::from_ref(&host.file), &host.profiles)
+        .map_err(|_changed| Issue::RebuildProfile)?;
+    Ok((choices, stamp))
 }
 
 pub(super) fn ordinary(
@@ -357,7 +386,15 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(fingerprint(&settings, profile), None);
+        let baseline = host_revision(&settings, profile, KernelKind::Mihomo).ok_or_else(denied)?;
         let explicit = switch_revision(&settings, profile).ok_or_else(denied)?;
+        assert_eq!(switch_stamp(&settings, baseline), Some(explicit));
+        settings.webrtc_leak_protection = !settings.webrtc_leak_protection;
+        assert_ne!(
+            switch_stamp(&settings, baseline),
+            switch_revision(&settings, profile)
+        );
+        settings.webrtc_leak_protection = !settings.webrtc_leak_protection;
         settings
             .kernel_args
             .insert(NATIVE, vec!["--other".to_owned()]);

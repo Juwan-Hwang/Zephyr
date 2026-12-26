@@ -9,6 +9,8 @@ pub mod handoff;
 pub mod managed;
 pub mod native;
 mod previous;
+#[cfg(target_os = "linux")]
+mod switch;
 use super::{install, providers, state::RunRef};
 use crate::core_manager::{CoreData, CoreState};
 use serde::Serialize;
@@ -216,6 +218,15 @@ impl PreparedChange {
             .plans
             .claim(NATIVE, id.as_u128())
             .map_err(Issue::from)?;
+        Self::verify_claim(app, claim, current, accepted_stale)
+    }
+
+    fn verify_claim(
+        app: &AppHandle,
+        claim: Claim<Self, NativeDraft>,
+        current: Option<&managed::Request>,
+        accepted_stale: bool,
+    ) -> Result<Admission, managed::Error> {
         let change = claim.candidate();
         change.require(Base::read(app)?, current)?;
         let mut files = Vec::new();
@@ -468,6 +479,24 @@ pub(crate) async fn preflight_native_kernel(
     })?;
     store.expire(NATIVE, plan_id.as_u128(), deadline);
     Ok(summary)
+}
+
+#[tauri::command]
+pub(crate) async fn switch_kernel(
+    app: AppHandle,
+    plan_id: String,
+) -> Result<admission::HandoffResult, native::ActivationFailure> {
+    #[cfg(target_os = "linux")]
+    {
+        native::activate(app, &plan_id, switch::Switch::prepare, switch::Switch::run).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, plan_id);
+        Err(native::ActivationFailure::Blocked {
+            reason: check::Blocked::UnsupportedTarget,
+        })
+    }
 }
 
 #[tauri::command]

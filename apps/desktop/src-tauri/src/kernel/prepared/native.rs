@@ -350,13 +350,22 @@ pub(crate) async fn activate_native_kernel(
     app: AppHandle,
     plan_id: String,
 ) -> Result<HandoffResult, ActivationFailure> {
-    let id = Uuid::parse_str(&plan_id).map_err(|_invalid| ActivationFailure::Blocked {
+    activate(app, &plan_id, NativePlan::prepare, NativePlan::run).await
+}
+
+pub(super) async fn activate<P: Send + 'static>(
+    app: AppHandle,
+    plan_id: &str,
+    prepare: impl FnOnce(&AppHandle, Uuid) -> Result<P, managed::Error> + Send + 'static,
+    run: impl FnOnce(P, &AppHandle) -> Result<HandoffResult, HandoffError> + Send + 'static,
+) -> Result<HandoffResult, ActivationFailure> {
+    let id = Uuid::parse_str(plan_id).map_err(|_invalid| ActivationFailure::Blocked {
         reason: Issue::Stale.into(),
     })?;
     // A cancelled caller waiting for the host confirmation cannot leave a
     // detached dialog worker with permission to begin a handoff.
     let handle = app.clone();
-    let plan = tokio::task::spawn_blocking(move || NativePlan::prepare(&handle, id))
+    let plan = tokio::task::spawn_blocking(move || prepare(&handle, id))
         .await
         .map_err(|_worker| ActivationFailure::Blocked {
             reason: Issue::Unavailable.into(),
@@ -364,7 +373,7 @@ pub(crate) async fn activate_native_kernel(
         .map_err(HandoffError::Admission)?;
     // Once handed to this worker the ticket remains explicitly cancellable
     // until admission. After that the worker owns reconciliation to completion.
-    tokio::task::spawn_blocking(move || plan.run(&app))
+    tokio::task::spawn_blocking(move || run(plan, &app))
         .await
         .map_err(|_worker| ActivationFailure::Frozen)?
         .map_err(Into::into)

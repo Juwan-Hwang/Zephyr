@@ -301,18 +301,19 @@ pub(super) fn switch_request(
     app: &AppHandle,
     base: Base,
     active: &dyn Fn() -> bool,
-) -> Result<managed::Request, Issue> {
+) -> Result<(managed::Request, Arc<crate::kernel::state::AcceptedText>), Issue> {
     use crate::kernel::supervisor::bundled::Capture;
     let slot = app.state::<CoreState>();
     let state = slot.0.lock().map_err(|_error| Issue::Unavailable)?;
     let snapshot = Snapshot::capture(&state, base)?;
     let capture = Capture::read(&state).ok_or(Issue::RebuildProfile)?;
     drop(state);
-    let choices = super::cold::switch_choices(app, base, capture, active)?;
+    let (choices, stamp) = super::cold::switch_choices(app, base, capture, active)?;
     let paths = crate::core_manager::resolve_app_paths(app).map_err(|_error| Issue::Unavailable)?;
+    let text = Arc::clone(&snapshot.text);
     let mut request = snapshot.build(paths.core_dir, Some(choices))?;
-    request.host_revision = Some(super::cold::revision(app, &request).ok_or(Issue::Unconfirmed)?);
-    Ok(request)
+    request.host_revision = Some(stamp);
+    Ok((request, text))
 }
 
 #[tauri::command]
@@ -341,7 +342,7 @@ pub(crate) async fn preflight_kernel(
         }
         #[cfg(target_os = "linux")]
         if switching {
-            return switch_request(&app, base, &active);
+            return switch_request(&app, base, &active).map(|(request, _text)| request);
         }
         let state = app.state::<CoreState>();
         let core = state.0.lock().map_err(|_error| Issue::Unavailable)?;
@@ -425,21 +426,25 @@ mod tests {
     #[test]
     fn check_accepts_only_a_target_and_reports_indices_without_payloads(
     ) -> Result<(), serde_json::Error> {
-        let check = json!({"action": "check", "kind": super::super::NATIVE.id()});
-        assert!(serde_json::from_value::<Intent>(check.clone()).is_ok());
-        for key in [
-            "profile",
-            "files",
-            "source",
-            "privateUrls",
-            "build",
-            "approvedNativeRevision",
-        ] {
-            let mut bad = check.clone();
-            if let Some(map) = bad.as_object_mut() {
-                map.insert(key.to_owned(), json!("private"));
+        for action in ["check", "switch"] {
+            let check = json!({"action": action, "kind": super::super::NATIVE.id()});
+            assert!(serde_json::from_value::<Intent>(check.clone()).is_ok());
+            for key in [
+                "profile",
+                "files",
+                "source",
+                "privateUrls",
+                "build",
+                "approvedNativeRevision",
+                "acceptedStale",
+                "hostRevision",
+            ] {
+                let mut bad = check.clone();
+                if let Some(map) = bad.as_object_mut() {
+                    map.insert(key.to_owned(), json!("private"));
+                }
+                assert!(serde_json::from_value::<Intent>(bad).is_err());
             }
-            assert!(serde_json::from_value::<Intent>(bad).is_err());
         }
         assert!(serde_json::from_value::<Intent>(
             json!({"action":"activate","kind":super::super::NATIVE.id()})

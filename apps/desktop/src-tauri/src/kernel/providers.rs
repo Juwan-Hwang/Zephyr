@@ -397,6 +397,11 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn version(&self) -> &str {
+        &self.checked.identity().version.raw
+    }
+
     #[must_use]
     pub fn effective(&self) -> Arc<Effective> {
         Arc::clone(&self.effective)

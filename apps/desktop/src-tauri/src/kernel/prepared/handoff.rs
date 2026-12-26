@@ -26,7 +26,7 @@ use tauri::Manager as _;
 use zephyr_kernel::recovery::{Journal, Resume};
 use zephyr_kernel_install::{plans::AdmissionTicket, recovery::Store};
 
-pub struct ManagedPlan {
+pub(super) struct ManagedPlan {
     ticket: AdmissionTicket<PreparedChange, NativeDraft>,
     base: Base,
     request: Arc<Request>,
@@ -42,13 +42,12 @@ impl ManagedPlan {
     pub fn prepare(
         app: &AppHandle,
         id: Uuid,
-        current: &Request,
+        admission: super::Admission,
         original: &[u8],
         accepted_stale: bool,
     ) -> Result<Self, Error> {
         install::developer_access().map_err(|_disabled| Issue::Unavailable)?;
         eligible(app)?;
-        let admission = PreparedChange::verify(app, id, Some(current), accepted_stale)?;
         let (change, ticket) = admission.claim.split();
         let Delivery::Managed {
             request,
@@ -93,13 +92,19 @@ impl ManagedPlan {
         })
     }
 
+    pub(super) fn access(&self, app: &AppHandle) -> Result<ManagedAccess, Issue> {
+        let access = super::cold::access(app, &self.binding, &|| self.ticket.check().is_ok());
+        self.ticket.check().map_err(Issue::from)?;
+        access.map_err(|_denied| Issue::Privilege)
+    }
+
     fn enter(
         self,
         app: &AppHandle,
         store: &mut Store,
         prior: Previous<'_>,
         authorize: &dyn Fn(&Binding) -> io::Result<()>,
-        read: impl FnOnce() -> Result<Arc<Request>, Issue>,
+        confirm: impl FnOnce(Base, &Request) -> Result<(), Issue>,
     ) -> Result<(Lifecycle, ManagedApplying), Error> {
         let Self {
             ticket,
@@ -130,7 +135,7 @@ impl ManagedPlan {
             authorize(&binding).map_err(|_denied| Issue::Privilege)?;
             prior.origin.reconfirm()?;
             let applying = lifecycle.with_config(|| {
-                request.require(read()?.as_ref())?;
+                confirm(base, &request)?;
                 ProviderFile::confirm_batch(&files, &request.home).map_err(|_file| Issue::Stale)?;
                 let slot = app.state::<CoreState>();
                 let state = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
@@ -168,13 +173,13 @@ impl ManagedPlan {
         result
     }
 
-    /// The read callback samples already prepared host state under the file
+    /// The callback confirms already prepared host state under the file
     /// lock. Authorization runs outside that lock. A new source or intent
     /// invalidates this operation even if the active process did not change.
     pub fn run(
         self,
         app: &AppHandle,
-        read: impl FnOnce() -> Result<Arc<Request>, Issue>,
+        confirm: impl FnOnce(Base, &Request) -> Result<(), Issue>,
         access: ManagedAccess,
     ) -> Result<HandoffResult, HandoffError> {
         if !startup::can_enter(app) {
@@ -216,7 +221,7 @@ impl ManagedPlan {
                     },
                 },
                 &allowed,
-                read,
+                confirm,
             )
             .map_err(HandoffError::Admission)?;
         startup::handoff(app);

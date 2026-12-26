@@ -3594,6 +3594,7 @@ pub fn run() {
             kernel::prepared::preview_native_kernel,
             kernel::prepared::preflight_native_kernel,
             kernel::prepared::native::activate_native_kernel,
+            kernel::prepared::switch_kernel,
             kernel::prepared::cancel_kernel_preflight,
             start_core,
             stop_core,
