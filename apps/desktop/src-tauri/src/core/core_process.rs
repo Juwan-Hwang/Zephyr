@@ -2322,23 +2322,25 @@ pub(crate) async fn authenticated_health_check_once(
         .is_some()
 }
 
-/// Perform an authenticated HTTP health check against the mihomo API.
-///
-/// Sends `GET /version` with `Authorization: Bearer <secret>` and accepts only HTTP 200.
-/// Returns `Ok(())` if the core responds with 200 OK within the retry limit.
-///
-/// The secret is what makes this probe trustworthy: an unauthenticated probe
-/// cannot tell our own core apart from whatever else happens to be listening on
-/// the port, so a spawn whose child failed to bind would be reported as a
-/// successful start.
-async fn authenticated_health_check(port: u16, secret: &str) -> Result<(), String> {
+/// Probe the launch handle before publishing this process. An unrelated
+/// service that won the port race must never receive the new credential.
+async fn authenticated_health_check(
+    child: &ManagedChild,
+    port: u16,
+    secret: &str,
+) -> Result<(), String> {
     let mut interval = std::time::Duration::from_millis(HEALTH_CHECK_INITIAL_INTERVAL_MS);
     let max_interval = std::time::Duration::from_millis(HEALTH_CHECK_MAX_INTERVAL_MS);
 
     for _ in 0..HEALTH_CHECK_MAX_RETRIES {
-        if authenticated_health_check_once(port, secret, std::time::Duration::from_millis(500))
-            .await
-        {
+        let timeout = std::time::Duration::from_millis(500);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let healthy =
+            crate::kernel::control::ready::child_health(child, port, secret, timeout).await;
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let healthy = matches!(child.try_wait(), Ok(None))
+            && authenticated_health_check_once(port, secret, timeout).await;
+        if healthy {
             return Ok(());
         }
         tokio::time::sleep(interval).await;
@@ -4104,12 +4106,7 @@ async fn start_core_locked(
     // Use config port directly, rely on health check to verify
     let port = config_port;
 
-    // HTTP Health Check via raw TCP. Authenticated, so a listener that merely
-    // holds the port (a foreign mihomo/clash instance, or a leftover root core)
-    // cannot make a failed start look healthy: it would still hold the port the
-    // new child needed, which would then surface as API errors against the
-    // wrong core.
-    if let Err(e) = authenticated_health_check(port, &resolved_secret).await {
+    if let Err(e) = Box::pin(authenticated_health_check(&child, port, &resolved_secret)).await {
         let _ = tokio::task::spawn_blocking(move || terminate_child_process(child)).await;
         remember_failed_log(&state, log_path.as_deref().or(attempted_log.as_deref()));
         return Err(e);

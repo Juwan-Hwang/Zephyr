@@ -169,14 +169,47 @@ pub(crate) async fn root_health(
         return false;
     };
     let until = Instant::now() + timeout;
-    let live = || macos_root::identity(owner.pid) == Some(owner) && Instant::now() < until;
+    health(
+        secret,
+        until,
+        || owner.connect_loopback(port, until),
+        || macos_root::identity(owner.pid) == Some(owner),
+    )
+    .await
+}
+
+/// The process has not been published or registered yet. Only its original
+/// child handle can authorize the two connections used for the startup probe.
+pub(crate) async fn child_health(
+    child: &ManagedChild,
+    port: u16,
+    secret: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    let until = Instant::now() + timeout;
+    health(
+        secret,
+        until,
+        || child.connect_loopback(port, until),
+        || matches!(child.try_wait(), Ok(None)),
+    )
+    .await
+}
+
+async fn health<F: std::future::Future<Output = Option<TcpStream>> + Send>(
+    secret: &str,
+    until: Instant,
+    connect: impl Fn() -> F + Send + Sync,
+    current: impl Fn() -> bool + Send + Sync,
+) -> bool {
+    let live = || current() && Instant::now() < until;
     if secret.is_empty() || !live() {
         return false;
     }
     timeout_at(until, async {
         let request = ClashRequest::version();
         get(
-            owner.connect_loopback(port, until).await?,
+            connect().await?,
             secret,
             &request,
             StatusCode::OK,
@@ -185,7 +218,7 @@ pub(crate) async fn root_health(
         )
         .await?;
         get(
-            owner.connect_loopback(port, until).await?,
+            connect().await?,
             "invalid-challenge",
             &request,
             StatusCode::UNAUTHORIZED,

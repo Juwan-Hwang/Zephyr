@@ -1106,6 +1106,15 @@ pub(in crate::kernel) mod tests {
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         };
+        assert!(
+            crate::kernel::control::ready::child_health(
+                core.process().ok_or_else(stale)?,
+                port,
+                secret,
+                Duration::from_secs(5),
+            )
+            .await
+        );
         Ok((core, observation))
     }
 
