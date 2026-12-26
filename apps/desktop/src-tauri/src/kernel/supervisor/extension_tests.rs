@@ -2953,14 +2953,30 @@ async fn official_bundled_pool_restart_never_reassigns_a_denied_address() -> Tes
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             let child = Supervisor::spawn_bundled(command, Some(&pool))?;
+            let owner = child
+                .identity()
+                .ok_or_else(|| std::io::Error::other("missing pid"))?;
+            let required = std::collections::BTreeSet::from([
+                (
+                    (std::net::Ipv4Addr::LOCALHOST, mixed).into(),
+                    zephyr_kernel::NativeTransport::Tcp,
+                ),
+                (
+                    (std::net::Ipv4Addr::LOCALHOST, listen).into(),
+                    zephyr_kernel::NativeTransport::Udp,
+                ),
+            ]);
             let until = deadline();
-            while !crate::kernel::control::ready::child_health(
-                &child,
-                port,
-                "fixture",
-                Duration::from_secs(2),
-            )
-            .await
+            // The controller can authenticate while DNS is still starting.
+            // Require both data-plane bindings before the first DNS packet.
+            while !super::linux::owns_listeners(owner, &required)
+                || !crate::kernel::control::ready::child_health(
+                    &child,
+                    port,
+                    "fixture",
+                    Duration::from_secs(2),
+                )
+                .await
             {
                 assert!(child.try_wait()?.is_none() && Instant::now() < until);
                 tokio::time::sleep(Duration::from_millis(40)).await;
