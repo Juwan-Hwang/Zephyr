@@ -69,7 +69,10 @@ impl Pool {
             let name = leaf.to_str().ok_or_else(invalid)?;
             let prior = if name.starts_with("fakeip-") && name.ends_with(".db") {
                 Self::parse(name)?.1
-            } else if let Some(pool) = name.strip_prefix("transient-") {
+            } else if let Some(pool) = name
+                .strip_prefix("transient-")
+                .or_else(|| name.strip_prefix("bundled-"))
+            {
                 let mut bytes = [0; 5];
                 hex::decode_to_slice(pool, &mut bytes).map_err(|_hex| invalid())?;
                 Self::from_bytes(bytes)?
@@ -108,6 +111,27 @@ fn allocating(dir: &Path) -> io::Result<RuntimeLease> {
     let file = create_or_open(&dir.join("allocation.lock"))?;
     file.try_lock()?;
     Ok(RuntimeLease(Some(file)))
+}
+
+/// The ordinary core owns a separate allocator. Even identical profile
+/// bytes and DNS ports cannot transfer its assignments to an extension.
+/// Share the allocation lock with both managed launch paths. No domain
+/// names, profile identifiers or user data are retained in this marker.
+pub fn record_bundled_pool(home: &Path, bytes: [u8; 5]) -> io::Result<()> {
+    let pool = Pool::from_bytes(bytes)?;
+    std::fs::create_dir_all(home)?;
+    if !home.symlink_metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    let dir = &private_directory(home, ".fake-ip")?;
+    #[cfg(windows)]
+    let protected = crate::windows::PrivateDirectory::persistent(home, ".fake-ip")?;
+    #[cfg(windows)]
+    let dir = protected.path();
+    let _guard = allocating(dir)?;
+    pool.check(dir, None)?;
+    history::bundled(home, pool, bytes)
 }
 
 // A transient allocator cannot be recovered. Preserve only its range, never
@@ -210,6 +234,28 @@ mod tests {
         let (_, pool) = Pool::parse(name)?;
         let [a, b, c, d] = pool.start.to_be_bytes();
         super::compatible(home, [a, b, c, d, pool.bits], Some(name))
+    }
+
+    #[test]
+    fn independent_cores_never_reassign_each_others_addresses() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let work = tempfile::tempdir_in(home)?;
+        let original = [198, 18, 0, 1, 16];
+        record_bundled_pool(home, original)?;
+        record_bundled_pool(home, original)?;
+        for bytes in [original, [198, 18, 128, 1, 17], [198, 19, 0, 1, 15]] {
+            let name = format!("fakeip-{}-{}.db", "a".repeat(64), hex::encode(bytes));
+            assert!(compatible(home, &name).is_err());
+            assert!(Binding::attach(home, work.path(), &name).is_err());
+            assert!(transient(home, bytes).is_err());
+        }
+        let managed = format!("fakeip-{}-c613000110.db", "b".repeat(64));
+        drop(Binding::attach(home, work.path(), &managed)?);
+        assert!(record_bundled_pool(home, [198, 19, 0, 1, 16]).is_err());
+        transient(home, [198, 20, 0, 1, 16])?;
+        assert!(record_bundled_pool(home, [198, 20, 0, 1, 17]).is_err());
+        record_bundled_pool(home, original)
     }
 
     #[test]

@@ -9,6 +9,22 @@ use std::{
 
 const HISTORY: &str = ".fake-ip-history";
 
+pub(super) fn bundled(home: &Path, pool: Pool, bytes: [u8; 5]) -> io::Result<()> {
+    #[cfg(unix)]
+    let dir = &crate::private::private_directory(home, HISTORY)?;
+    #[cfg(windows)]
+    let protected = crate::windows::PrivateDirectory::persistent(home, HISTORY)?;
+    #[cfg(windows)]
+    let dir = protected.path();
+    let marker = format!("bundled-{}", hex::encode(bytes));
+    pool.check(dir, Some(&marker))?;
+    let file = crate::private::create_or_open(&dir.join(marker))?;
+    if file.metadata()?.len() != 0 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn fingerprint(path: &Path) -> io::Result<[u8; 32]> {
     let (file, (volume, object)) = guard::database(path)?;
     // Include birth time on filesystems that expose it. The inode alone
