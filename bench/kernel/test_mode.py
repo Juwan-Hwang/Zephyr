@@ -94,6 +94,46 @@ class Mode(unittest.TestCase):
                         process.terminate()
                         worker.join()
 
+    def test_return_to_rule_never_exposes_the_direct_default(self):
+        with tempfile.TemporaryDirectory() as home, receiver(b'D') as direct,                 receiver(b'A', direct.port) as a, receiver(b'B', direct.port) as b:
+            binary = Path(home) / 'mihomo'
+            pin = tomllib.loads(MANIFEST.read_text())['mihomo']
+            asset = pin['assets']['linux-' + platform.machine()]
+            archive = Path(os.environ['ZEPHYR_RELEASE_DIR']) / asset['name'].format(ver=pin['version'])
+            unpack(archive, asset, binary)
+            mixed, control = ports(2)
+            source = json.loads(config(mixed, control, SECRET, [a, b], 'choice'))
+            source['mixed-port'] = source.pop('socks-port')
+            source['rules'].insert(0, HEALTH_RULE)
+            source['profile'] = {'store-selected': False}
+            source['proxy-groups'] = [{'name': 'choice', 'type': 'select', 'proxies': ['DIRECT', 'A']}]
+            path = Path(home) / 'config.yaml'
+            path.write_text(json.dumps(source))
+            with run(home, [binary, '-d', home, '-f', path], control, mixed):
+                change(control, 'PUT', '/proxies/GLOBAL', {'name': 'A'})
+                change(control, 'PATCH', '/configs', {'mode': 'global'})
+                self.assertEqual(controller(control, '/proxies/choice')['now'], 'DIRECT')
+                with tunnel(mixed, direct.port) as old:
+                    self.assertEqual(request(old), 'A')
+                    # A rejected selection cannot authorize the PATCH.
+                    with self.assertRaises(ValueError):
+                        change(control, 'PUT', '/proxies/choice', {'name': 'B'})
+                    self.assertEqual(controller(control, '/configs')['mode'], 'global')
+                    with tunnel(mixed, direct.port) as fresh:
+                        self.assertEqual(request(fresh), 'A')
+                    change(control, 'PUT', '/proxies/choice', {'name': 'A'})
+                    self.assertEqual(controller(control, '/proxies/choice')['now'], 'A')
+                    with tunnel(mixed, direct.port) as between:
+                        self.assertEqual(request(between), 'A')
+                        change(control, 'PATCH', '/configs', {'mode': 'rule'})
+                        self.assertEqual(controller(control, '/configs')['mode'], 'rule')
+                        self.assertEqual(request(between), 'A')
+                    with tunnel(mixed, direct.port) as fresh:
+                        self.assertEqual(request(fresh), 'A')
+                    self.assertEqual(request(old), 'A')
+                self.assertEqual(direct.connections, 0)
+                self.assertEqual(b.connections, 0)
+
     def test_pinned_mode_and_selection_keep_established_flow(self):
         with tempfile.TemporaryDirectory() as home, receiver(b'D') as direct, \
                 receiver(b'A', direct.port) as a, receiver(b'B', direct.port) as b:

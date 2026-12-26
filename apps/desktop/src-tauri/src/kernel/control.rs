@@ -6,6 +6,7 @@
 //! URL and body in the app is built in one place.
 
 mod global;
+pub(crate) use global::{ModeRoute, RuleCarry};
 #[cfg(target_os = "linux")]
 pub mod ready;
 

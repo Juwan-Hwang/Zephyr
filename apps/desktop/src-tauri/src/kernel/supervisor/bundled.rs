@@ -1093,7 +1093,11 @@ pub(super) mod tests {
     #[tokio::test]
     #[ignore = "requires ZEPHYR_RELEASE_DIR with the official unpacked baseline"]
     async fn official_global_requires_the_requested_proxy_before_activation() -> io::Result<()> {
-        use crate::kernel::control::ClashApi;
+        use crate::kernel::control::{
+            ClashApi,
+            ModeRoute::{Global, Rule},
+            RuleCarry,
+        };
         let root = tempfile::tempdir()?;
         let (supervisor, _events) = Supervisor::channel();
         let (mut core, previous) = start_profile(root.path(), &supervisor, 0, Some(1)).await?;
@@ -1113,21 +1117,21 @@ pub(super) mod tests {
             // The implicit GLOBAL starts at DIRECT. Revocation after the
             // first GET must also leave this selector untouched.
             assert!(api
-                .prepare_global(&client, text.delivered(), None, &|| true, record)
+                .prepare_selection(&client, text.delivered(), Global(None), &|| true, record)
                 .is_err());
             let revoked = std::cell::Cell::new(false);
             assert!(api
-                .prepare_global(
+                .prepare_selection(
                     &client,
                     text.delivered(),
-                    Some("Other"),
+                    Global(Some("Other")),
                     &|| !revoked.replace(true),
                     record
                 )
                 .is_err());
             assert!(!changed.get());
             assert!(api
-                .prepare_global(&client, text.delivered(), None, &|| true, record)
+                .prepare_selection(&client, text.delivered(), Global(None), &|| true, record)
                 .is_err());
             // Another valid proxy path wins after the PUT. Even though both
             // lead to Other, a different selected group is not confirmation.
@@ -1140,12 +1144,45 @@ pub(super) mod tests {
                 );
             };
             assert!(api
-                .prepare_global(&client, text.delivered(), Some("Other"), &|| true, replace)
+                .prepare_selection(
+                    &client,
+                    text.delivered(),
+                    Global(Some("Other")),
+                    &|| true,
+                    replace
+                )
                 .is_err());
             assert!(replaced.get());
-            api.prepare_global(&client, text.delivered(), None, &|| true, record)
+            api.prepare_selection(&client, text.delivered(), Global(None), &|| true, record)
                 .map_err(io::Error::other)?;
-            api.prepare_global(&client, text.delivered(), Some("Other"), &|| true, record)
+            api.prepare_selection(
+                &client,
+                text.delivered(),
+                Global(Some("Other")),
+                &|| true,
+                record,
+            )
+            .map_err(io::Error::other)?;
+            let mut carry = RuleCarry {
+                group: "Route".to_owned(),
+                previous: "Other".to_owned(),
+                target: "Other".to_owned(),
+            };
+            let reset = || {
+                assert!(api
+                    .request_blocking(&client, &ClashRequest::select("Route", "DIRECT"))
+                    .send()
+                    .is_ok_and(|r| r.status().is_success()));
+            };
+            reset();
+            assert!(api
+                .prepare_selection(&client, text.delivered(), Rule(&carry), &|| true, record)
+                .is_err());
+            carry.previous = "DIRECT".to_owned();
+            assert!(api
+                .prepare_selection(&client, text.delivered(), Rule(&carry), &|| true, reset)
+                .is_err());
+            api.prepare_selection(&client, text.delivered(), Rule(&carry), &|| true, record)
                 .map_err(io::Error::other)?;
             Ok(())
         })
@@ -1157,6 +1194,7 @@ pub(super) mod tests {
             .await
             .ok_or_else(stale)?;
         assert_eq!(ready.choices.selected("GLOBAL"), Some("Other"));
+        assert_eq!(ready.choices.selected("Route"), Some("Other"));
         core.take_process().ok_or_else(stale)?.terminate()
     }
 

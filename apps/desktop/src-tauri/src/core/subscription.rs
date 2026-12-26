@@ -876,7 +876,7 @@ pub(crate) fn user_switch_mode(
     app: &AppHandle,
     controller: ClashApi<'_>,
     mode: &str,
-    global_target: Option<&str>,
+    selection: Option<crate::kernel::control::ModeRoute<'_>>,
     clear_preference: bool,
     current: &dyn Fn() -> bool,
 ) -> Result<(), String> {
@@ -894,7 +894,7 @@ pub(crate) fn user_switch_mode(
     if !current() {
         return Err(STALE_WRITE.to_owned());
     }
-    if mode == "global" {
+    if let Some(route) = selection {
         let text = {
             let core = app.state::<CoreState>();
             let guard = core.0.lock().map_err(|_lock| STALE_WRITE)?;
@@ -904,10 +904,10 @@ pub(crate) fn user_switch_mode(
                 .ok_or(STALE_WRITE)?;
             std::sync::Arc::clone(&applied.text)
         };
-        controller.prepare_global(
+        controller.prepare_selection(
             &client,
             text.delivered(),
-            global_target,
+            route,
             current,
             notify_user_node_changed,
         )?;
