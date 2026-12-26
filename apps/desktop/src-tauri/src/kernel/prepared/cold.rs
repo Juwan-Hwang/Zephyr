@@ -29,6 +29,33 @@ fn fingerprint(settings: &Settings, profile: &str) -> Option<Revision> {
     host_revision(settings, profile, NATIVE)
 }
 
+// A foreground switch can outlive the app without changing its global
+// default. Bind both the original preference and the explicit target.
+fn switch_revision(settings: &Settings, profile: &str) -> Option<Revision> {
+    let baseline = host_revision(settings, profile, KernelKind::Mihomo)?;
+    if !pinned(settings, NATIVE) {
+        return None;
+    }
+    Some(
+        Sha256::new()
+            .chain_update(b"zephyr/foreground-switch/v1")
+            .chain_update(baseline)
+            .chain_update(NATIVE.id())
+            .finalize()
+            .into(),
+    )
+}
+
+fn pinned(settings: &Settings, kind: KernelKind) -> bool {
+    settings.kernel_args.get(&kind).is_none_or(Vec::is_empty)
+        && settings
+            .kernel_channel
+            .get(&kind)
+            .copied()
+            .unwrap_or_default()
+            == KernelChannel::Pinned
+}
+
 fn host_revision(settings: &Settings, profile: &str, kind: KernelKind) -> Option<Revision> {
     if settings.last_config.as_deref() != Some(profile)
         || settings.kernel.kind != kind
@@ -36,16 +63,7 @@ fn host_revision(settings: &Settings, profile: &str, kind: KernelKind) -> Option
         || settings.kernel.flavor != zephyr_kernel::Flavor::Release
         || settings.tun_enabled == Some(true)
         || settings.protect_during_disconnect
-        || settings
-            .kernel_args
-            .get(&kind)
-            .is_some_and(|args| !args.is_empty())
-        || settings
-            .kernel_channel
-            .get(&kind)
-            .copied()
-            .unwrap_or_default()
-            != KernelChannel::Pinned
+        || !pinned(settings, kind)
     {
         return None;
     }
@@ -87,7 +105,10 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     }
     let state = app.state::<SettingsState>();
     let settings = state.0.lock().ok()?;
-    let stamp = fingerprint(&settings, &request.profile);
+    let stamp = match &request.input.selections {
+        super::providers::Selections::Bundled(_) => switch_revision(&settings, &request.profile),
+        super::providers::Selections::Managed(_) => fingerprint(&settings, &request.profile),
+    };
     drop(settings);
     stamp
 }
@@ -150,7 +171,11 @@ pub(super) fn access(
                 return Err(denied());
             }
             let guard = settings.lock().map_err(|_lock| denied())?;
-            let current = fingerprint(&guard, &profile);
+            let current = fingerprint(&guard, &profile).or_else(|| {
+                saved
+                    .selection_revision
+                    .and_then(|_| switch_revision(&guard, &profile))
+            });
             drop(guard);
             if current != Some(expected) {
                 return Err(denied());
@@ -310,7 +335,15 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(fingerprint(&settings, profile), None);
+        let explicit = switch_revision(&settings, profile).ok_or_else(denied)?;
+        settings
+            .kernel_args
+            .insert(NATIVE, vec!["--other".to_owned()]);
+        assert!(switch_revision(&settings, profile).is_none());
+        settings.kernel_args.clear();
         settings.kernel.kind = NATIVE;
+        assert!(switch_revision(&settings, profile).is_none());
+        assert_ne!(fingerprint(&settings, profile), Some(explicit));
         let initial = fingerprint(&settings, profile).ok_or_else(denied)?;
         settings.close_to_tray = !settings.close_to_tray;
         assert_eq!(fingerprint(&settings, profile), Some(initial));

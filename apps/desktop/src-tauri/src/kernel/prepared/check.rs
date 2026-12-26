@@ -212,6 +212,7 @@ impl Snapshot {
             intent: managed::Intent::Check,
             sequence: self.revision,
             selection_revision: None,
+            host_revision: None,
             source_revision: Sha256::digest(source.as_bytes()).into(),
             profile: self.profile,
             input: Arc::new(providers::Input {

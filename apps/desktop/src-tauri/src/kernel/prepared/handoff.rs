@@ -72,7 +72,10 @@ impl ManagedPlan {
             request.sequence,
         );
         binding.host_revision = super::cold::revision(app, &request);
-        if binding.profile != request.profile {
+        if binding.profile != request.profile
+            || binding.host_revision.is_none()
+            || binding.host_revision != request.host_revision
+        {
             return Err(Issue::Stale.into());
         }
         let key = crypto::kernel_snapshot_key().ok_or(Issue::Recovery)?;
