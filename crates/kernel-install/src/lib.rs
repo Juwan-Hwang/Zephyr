@@ -15,7 +15,7 @@ mod private;
 mod provider_file;
 pub mod recovery;
 pub use private::{write_new_private_file, PrivateCandidate};
-pub use provider_file::{read_provider_file, ProviderFile};
+pub use provider_file::{read_provider_file, ProviderFile, SourceFile};
 mod probe;
 pub mod transfer;
 #[cfg(windows)]

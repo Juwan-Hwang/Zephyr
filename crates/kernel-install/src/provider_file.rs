@@ -178,11 +178,48 @@ fn read_snapshot(file: &mut File, limit: u64, active: &dyn Fn() -> bool) -> io::
 /// Keep the descriptor alive across the lock wait so an inode or file index
 /// cannot be recycled for a different file. The path is always re-resolved
 /// beneath the approved home. No file names or digests are exposed to IPC.
-pub struct ProviderFile {
+pub struct SourceFile {
     held: File,
     relative: String,
-    digest: [u8; 32],
     version: Version,
+}
+
+impl SourceFile {
+    /// Capture the descriptor and bounded bytes together. Plain startup
+    /// does not need a separate content digest to identify an atomic save.
+    pub fn read(
+        home: &Path,
+        relative: &str,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<(Vec<u8>, Self)> {
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut held = open_below(home, relative)?;
+        let version = Version::read(&held)?;
+        let bytes = read_snapshot(&mut held, LIMIT, active)?;
+        let source = Self {
+            held,
+            relative: relative.to_owned(),
+            version,
+        };
+        source.confirm(home)?;
+        Ok((bytes, source))
+    }
+
+    /// Final metadata fence for the original open file and the live name.
+    pub fn confirm(&self, home: &Path) -> io::Result<()> {
+        let current = open_below(home, &self.relative)?;
+        if Version::read(&current)? != self.version || Version::read(&self.held)? != self.version {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+pub struct ProviderFile {
+    source: SourceFile,
+    digest: [u8; 32],
 }
 
 #[derive(PartialEq, Eq)]
@@ -219,13 +256,13 @@ impl Version {
 impl ProviderFile {
     #[cfg(target_os = "linux")]
     pub(crate) fn same_file(&self, other: &File) -> io::Result<bool> {
-        Ok(self.version == Version::read(other)?)
+        Ok(self.source.version == Version::read(other)?)
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn require_private(&self) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt as _;
-        let meta = self.held.metadata()?;
+        let meta = self.source.held.metadata()?;
         if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o7777 != 0o600 {
             return Err(invalid());
         }
@@ -238,21 +275,12 @@ impl ProviderFile {
         digest: [u8; 32],
         active: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
-        if !active() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let mut held = open_below(home, relative)?;
-        let version = Version::read(&held)?;
-        let bytes = read_snapshot(&mut held, LIMIT, active)?;
-        if <[u8; 32]>::from(Sha256::digest(&bytes)) != digest || Version::read(&held)? != version {
+        let (bytes, source) = SourceFile::read(home, relative, active)?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != digest {
             return Err(invalid());
         }
-        Ok(Self {
-            held,
-            relative: relative.to_owned(),
-            digest,
-            version,
-        })
+        source.confirm(home)?;
+        Ok(Self { source, digest })
     }
 
     /// Timestamp granularity varies across filesystems. Recheck the bounded
@@ -261,12 +289,12 @@ impl ProviderFile {
         if !active() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let mut current = open_below(home, &self.relative)?;
-        if Version::read(&current)? != self.version {
+        let mut current = open_below(home, &self.source.relative)?;
+        if Version::read(&current)? != self.source.version {
             return Err(invalid());
         }
         let mut hash = Sha256::new();
-        let mut remaining = self.version.len;
+        let mut remaining = self.source.version.len;
         let mut block = [0; 16384];
         while remaining != 0 {
             if !active() {
@@ -282,15 +310,7 @@ impl ProviderFile {
         if <[u8; 32]>::from(hash.finalize()) != self.digest {
             return Err(invalid());
         }
-        self.confirm(home)
-    }
-
-    fn confirm(&self, home: &Path) -> io::Result<()> {
-        let current = open_below(home, &self.relative)?;
-        if Version::read(&current)? != self.version || Version::read(&self.held)? != self.version {
-            return Err(invalid());
-        }
-        Ok(())
+        self.source.confirm(home)
     }
 
     /// Final metadata fence after *all* slow checks and the lifecycle lock wait.
@@ -298,7 +318,7 @@ impl ProviderFile {
     /// must still designate its original, held version. Subsequent writes are
     /// for the next refresh. Delivery uses only the frozen, checked bytes.
     pub fn confirm_batch(files: &[Self], home: &Path) -> io::Result<()> {
-        files.iter().try_for_each(|file| file.confirm(home))
+        files.iter().try_for_each(|file| file.source.confirm(home))
     }
 }
 
@@ -306,6 +326,32 @@ impl ProviderFile {
 mod tests {
     use super::*;
     use std::{cell::Cell, fs};
+
+    #[test]
+    fn source_read_is_confined_cancellable_and_bound_to_the_original_object() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("profile.yaml");
+        fs::write(&path, b"original")?;
+        let read = |active| SourceFile::read(root.path(), "profile.yaml", &|| active);
+        assert_eq!(
+            read(false).err().map(|e| e.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
+        assert!(SourceFile::read(root.path(), "../profile.yaml", &|| true).is_err());
+        let (bytes, source) = read(true)?;
+        assert_eq!(bytes, b"original");
+        source.confirm(root.path())?;
+        #[cfg(unix)]
+        {
+            fs::rename(&path, root.path().join("old"))?;
+            fs::write(&path, b"original")?;
+            assert!(source.confirm(root.path()).is_err());
+            fs::remove_file(&path)?;
+            std::os::unix::fs::symlink("old", &path)?;
+            assert!(read(true).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn verified_versions_recheck_cancellation_and_contents() -> io::Result<()> {
