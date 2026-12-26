@@ -1,3 +1,4 @@
+mod output;
 use rand::RngExt as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1823,23 +1824,6 @@ fn open_ephemeral_log_file_exclusive(log_path: &Path) -> std::io::Result<std::fs
     options.open(log_path)
 }
 
-/// Attach an already-opened log file (if available) to a `Command` for
-/// stdout/stderr redirection, falling back to `Stdio::null()` on failure.
-fn attach_opened_log_file(cmd: &mut Command, log_file: Option<std::fs::File>) {
-    if let Some(file) = log_file {
-        let stderr_handle = file.try_clone();
-        cmd.stdout(std::process::Stdio::from(file));
-        cmd.stderr(
-            stderr_handle
-                .map(std::process::Stdio::from)
-                .unwrap_or_else(|_| std::process::Stdio::null()),
-        );
-    } else {
-        cmd.stdout(std::process::Stdio::null());
-        cmd.stderr(std::process::Stdio::null());
-    }
-}
-
 /// Choose and open the log file for one start attempt.
 ///
 /// Returns `Some((file, path))` only when a file handle was genuinely opened,
@@ -1987,15 +1971,9 @@ pub(crate) fn assign_core_to_job(child: &std::process::Child) {
     }
 }
 
-async fn read_optional_log_text(log_path: Option<&Path>) -> String {
-    match log_path {
-        Some(path) => tokio::fs::read_to_string(path).await.unwrap_or_default(),
-        None => String::new(),
-    }
-}
-
 async fn retry_spawn_after_cache_lock(
     retry_cmd: Command,
+    output: output::Capture,
     retry_log_path: Option<PathBuf>,
     attempted_log: &mut Option<PathBuf>,
     pool: Option<&zephyr_kernel_install::BundledPool>,
@@ -2011,9 +1989,9 @@ async fn retry_spawn_after_cache_lock(
     match retry_child.try_wait() {
         Ok(None) => Ok((retry_child, retry_log_path)),
         Ok(Some(retry_status)) => {
-            let retry_log = read_optional_log_text(retry_log_path.as_deref()).await;
+            let class = output.finish().await;
             Err(format!(
-                "mihomo retry also failed: {retry_status:?}, log: {retry_log}"
+                "mihomo retry also failed: {retry_status:?} ({class:?})"
             ))
         }
         Err(e) => Err(format!("retry try_wait error: {e}")),
@@ -2052,15 +2030,15 @@ async fn spawn_with_cache_retry(
                     Some((file, path)) => (Some(file), Some(path)),
                     None => (None, None),
                 };
-                attach_opened_log_file(&mut cmd, log_file);
-                (cmd, log_path)
+                let capture = output::Capture::attach(&mut cmd, log_file);
+                (cmd, log_path, capture)
             })
             .await
             .map_err(|e| format!("Failed to prepare mihomo log: {e}"))
         }
     };
 
-    let (cmd, log_path) = attach_log(spawn_cmd(), "run").await?;
+    let (cmd, log_path, capture) = attach_log(spawn_cmd(), "run").await?;
     attempted_log.clone_from(&log_path);
 
     let mut child =
@@ -2073,9 +2051,9 @@ async fn spawn_with_cache_retry(
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     match child.try_wait() {
         Ok(Some(status)) => {
-            let log = read_optional_log_text(log_path.as_deref()).await;
-            if kernel.classify_exit(&log) != zephyr_kernel::ExitClass::CacheLocked {
-                return Err(format!("mihomo exited immediately: {status:?}, log: {log}"));
+            let class = capture.finish().await;
+            if class != zephyr_kernel::ExitClass::CacheLocked {
+                return Err(format!("mihomo exited immediately: {status:?} ({class:?})"));
             }
             emit_warn!(
                 Core,
@@ -2093,10 +2071,16 @@ async fn spawn_with_cache_retry(
             .map_err(|e| format!("Failed to inspect kernel cache: {e}"))?
             .map_err(|e| format!("Kernel cache unavailable for retry: {e}"))?;
 
-            let (retry_cmd, retry_log_path) = attach_log(spawn_cmd(), "retry").await?;
-            let (retry_child, retry_actual_path) =
-                retry_spawn_after_cache_lock(retry_cmd, retry_log_path, attempted_log, pool)
-                    .await?;
+            let (retry_cmd, retry_log_path, retry_capture) =
+                attach_log(spawn_cmd(), "retry").await?;
+            let (retry_child, retry_actual_path) = retry_spawn_after_cache_lock(
+                retry_cmd,
+                retry_capture,
+                retry_log_path,
+                attempted_log,
+                pool,
+            )
+            .await?;
             child = retry_child;
             actual_log_path = retry_actual_path;
         }
