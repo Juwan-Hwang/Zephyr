@@ -2,12 +2,103 @@
 //! or path never gain the right to signal another process.
 use super::state::RunRef;
 use serde::Serialize;
+#[cfg(windows)]
+use std::os::windows::{io::AsRawHandle as _, process::ExitStatusExt as _};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use zephyr_kernel::{ExitClass, Kernel, KernelKind};
+
+#[cfg(windows)]
+struct ServiceProcess {
+    process: std::os::windows::io::OwnedHandle,
+    connection: zephyr_service::client::Connection,
+    instance: std::num::NonZeroU64,
+    pid: u32,
+}
+
+#[cfg(windows)]
+enum ProcessHandle {
+    Local(Child),
+    Service(ServiceProcess),
+}
+
+#[cfg(not(windows))]
+type ProcessHandle = Child;
+
+#[cfg(windows)]
+impl ProcessHandle {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Local(child) => child.id(),
+            Self::Service(process) => process.pid,
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        match self {
+            Self::Local(child) => child.try_wait(),
+            Self::Service(process) => {
+                use windows_sys::Win32::System::Threading::{GetExitCodeProcess, STILL_ACTIVE};
+                let mut code = 0_u32;
+                // SAFETY: the duplicated handle is owned for the lifetime of this process.
+                if unsafe { GetExitCodeProcess(process.process.as_raw_handle(), &mut code) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if code == STILL_ACTIVE {
+                    Ok(None)
+                } else {
+                    Ok(Some(ExitStatus::from_raw(code)))
+                }
+            }
+        }
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Local(child) => child.kill(),
+            Self::Service(process) => {
+                use zephyr_service::protocol::{Request, Response};
+                let response = process
+                    .connection
+                    .request(&Request::StopCore {
+                        instance: process.instance,
+                    })
+                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+                match response {
+                    Response::Stopped { .. } => Ok(()),
+                    other => Err(std::io::Error::other(format!(
+                        "unexpected service stop response: {other:?}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        match self {
+            Self::Local(child) => child.wait(),
+            Self::Service(process) => {
+                use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+                use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                // SAFETY: the duplicated handle is a valid synchronization handle.
+                if unsafe { WaitForSingleObject(process.process.as_raw_handle(), 5_000) }
+                    != WAIT_OBJECT_0
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "service core did not stop",
+                    ));
+                }
+                self.try_wait()?.ok_or_else(|| {
+                    std::io::Error::other("service core exited without an exit status")
+                })
+            }
+        }
+    }
+}
 use zephyr_kernel_install::{BundledPool, BundledWriter, CheckedConfig, RuntimeLease};
 
 #[cfg(target_os = "linux")]
@@ -124,7 +215,7 @@ impl Drop for UnsentPool {
 }
 
 struct Process {
-    child: Child,
+    child: ProcessHandle,
     identity: Option<OwnedPid>,
     registration: Option<Registration>,
     // Keep the directory and full build pinned until the child has stopped,
@@ -237,7 +328,7 @@ impl From<Child> for ManagedChild {
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let identity = None;
         Self(Arc::new(Mutex::new(Process {
-            child,
+            child: child.into(),
             identity,
             registration: None,
             checked: None,
@@ -252,6 +343,60 @@ impl From<Child> for ManagedChild {
     }
 }
 
+#[cfg(windows)]
+impl ManagedChild {
+    /// Adopt the process handle duplicated by the trusted TUN service. The
+    /// connection remains owned by the child so dropping it stops the core.
+    pub(crate) fn from_service(
+        connection: zephyr_service::client::Connection,
+        instance: std::num::NonZeroU64,
+        started: zephyr_service::protocol::Response,
+    ) -> std::io::Result<Self> {
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+        let zephyr_service::protocol::Response::Started {
+            instance: started_instance,
+            pid,
+            process_handle,
+            ..
+        } = started
+        else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "service did not return a started core",
+            ));
+        };
+        if started_instance != instance || process_handle == 0 || pid == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "service returned an invalid process identity",
+            ));
+        }
+        // SAFETY: the service duplicated this owned process handle into this
+        // process and transfers exactly one ownership reference here.
+        let process =
+            unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(process_handle as *mut _) };
+        let identity = windows::identity_handle(process.as_raw_handle(), pid).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "service process identity could not be verified",
+            )
+        })?;
+        Ok(Self(Arc::new(Mutex::new(Process {
+            child: ProcessHandle::Service(ServiceProcess {
+                process,
+                connection,
+                instance,
+                pid,
+            }),
+            identity: Some(identity),
+            registration: None,
+            checked: None,
+            writer: None,
+            pool: None,
+            requested: false,
+        }))))
+    }
+}
 impl OwnedPid {
     /// Recheck both the native launch token and root ownership. A reused
     /// numeric PID cannot continue a privileged controller challenge.
