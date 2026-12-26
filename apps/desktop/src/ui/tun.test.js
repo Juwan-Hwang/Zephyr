@@ -12,7 +12,7 @@ vi.mock('../api.js', () => ({
     whileCoreReplaced: vi.fn((/** @type {() => Promise<any>} */ replace) => replace()),
     coreReplacements: vi.fn(() => 0),
     coreReplacementInProgress: vi.fn(() => false),
-    setSecret: vi.fn(),
+    attachStartedCore: vi.fn(async () => ({ active_config: 'live.yaml' })),
     getConfig: vi.fn(),
     getCurrentWindow: vi.fn(() => ({
         show: mShow,
@@ -32,8 +32,9 @@ vi.mock('./lifecycle.js', () => ({
 }));
 vi.mock('./settings/subscriptions.js', () => ({ keepFallbackProfile: vi.fn().mockResolvedValue(true) }));
 
-import { invoke, getConfig, patchConfig, restartCore, setSecret, coreReplacements, coreReplacementInProgress, closeAllConnections } from '../api.js';
+import { invoke, getConfig, patchConfig, restartCore, attachStartedCore, coreReplacements, coreReplacementInProgress, closeAllConnections } from '../api.js';
 import { Bus, Events } from './events.js';
+import { noteRunningProfile } from './active-profile.js';
 import { postRestartRecovery } from './lifecycle.js';
 import { keepFallbackProfile } from './settings/subscriptions.js';
 import { showNotification, showConfirmModal } from './notifications.js';
@@ -89,6 +90,7 @@ function click(el) {
 
 beforeEach(() => {
     vi.clearAllMocks();
+    noteRunningProfile(undefined);
     vi.mocked(coreReplacements).mockReturnValue(0);
     vi.mocked(coreReplacementInProgress).mockReturnValue(false);
     appStore.set('isTunEnabled', false);
@@ -669,17 +671,18 @@ describe('recovery restart after a failed root TUN start', () => {
         expect(mirror.indeterminate).toBe(unknown);
         expect(document.getElementById('tun-status-text').dataset.i18n).toBe(unknown ? 'unknown' : 'stateOff');
     });
-    it('announces a successful privileged replacement after installing its secret', async () => {
+    it('announces a successful privileged replacement after authorized readback', async () => {
         setPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel');
-        mInvoke.mockImplementation(async (cmd) => cmd === 'get_core_instance_revision' ? 1 : cmd === 'restart_core_as_root_cmd' ? 'new-secret' : null);
-        const replaced = vi.fn(() => vi.mocked(setSecret).mock.calls.at(-1)?.[0]);
+        mInvoke.mockImplementation(async (cmd) => cmd === 'get_core_instance_revision' ? 1 : cmd === 'restart_core_as_root_cmd' ? { run: { session: 'one', instance: 2, apply: 1 } } : null);
+        const replaced = vi.fn(() => vi.mocked(attachStartedCore).mock.calls.at(-1)?.[0]);
         const unsubscribe = Bus.on(Events.CORE_RESTARTED, replaced);
         try {
             const { home } = mount();
             click(home);
             await settle();
             expect(replaced).toHaveBeenCalledOnce();
-            expect(replaced).toHaveReturnedWith('new-secret');
+            expect(replaced).toHaveReturnedWith({ run: { session: 'one', instance: 2, apply: 1 } });
+            expect(replaced).toHaveBeenCalledWith({ activeConfig: 'live.yaml', trafficUpdated: true });
         } finally { unsubscribe(); }
     });
     it('keeps the fallback profile and recovers the one the core loaded', async () => {

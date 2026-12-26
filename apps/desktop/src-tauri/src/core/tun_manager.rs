@@ -2258,7 +2258,7 @@ pub fn init_tun_mode_from_config(app: &AppHandle) -> Result<(), String> {
 pub async fn restart_core_as_root_cmd(
     app: tauri::AppHandle,
     enable_tun: bool,
-) -> Result<String, String> {
+) -> Result<super::CoreStartResult, String> {
     // A stop the user begins while this restart waits for the lock below
     // cancels it: the restart asked for before that stop no longer runs.
     let stops_before = super::core_process::user_stop_begins();
@@ -2319,7 +2319,7 @@ pub async fn restart_core_as_root_cmd(
     if user_stopped() {
         if let Ok((secret, launch_content)) = &restarted {
             adopt_toggled_root_core(&app, secret, launch_content).await;
-            return stop_root_core_after_user_stop(&app, secret).await;
+            return stop_root_core_after_user_stop(&app).await;
         }
         return Err(super::core_process::CORE_STOPPED_MEANWHILE.to_owned());
     }
@@ -2340,18 +2340,20 @@ pub async fn restart_core_as_root_cmd(
     // no root core to stop yet, and the adoption then marked it running:
     // stop it now, as when the stop came during the authorization.
     if user_stopped() {
-        return stop_root_core_after_user_stop(&app, &secret).await;
+        return stop_root_core_after_user_stop(&app).await;
     }
     drop(config_start);
     crate::speed_test::notify_reloaded(&app);
-    Ok(secret)
+    Ok(super::CoreStartResult::published(
+        &app.state::<super::CoreState>(),
+    ))
 }
 
 /// Stop the root core a TUN restart brought up after the user stopped the
 /// core meanwhile. Reports the restart (TUN on, core running) only when the
 /// stop failed and the core is still tracked; otherwise the stop.
 #[cfg(target_os = "macos")]
-async fn stop_root_core_after_user_stop(app: &AppHandle, secret: &str) -> Result<String, String> {
+async fn stop_root_core_after_user_stop(app: &AppHandle) -> Result<super::CoreStartResult, String> {
     let app_for_stop = app.clone();
     let (stop_res, still_tracked) = tokio::task::spawn_blocking(move || {
         let stop_state = app_for_stop.state::<super::CoreState>();
@@ -2378,7 +2380,9 @@ async fn stop_root_core_after_user_stop(app: &AppHandle, secret: &str) -> Result
         if still_tracked {
             // The root core still runs: report the restart (TUN on,
             // core running), not a stop that did not happen.
-            return Ok(secret.to_owned());
+            return Ok(super::CoreStartResult::published(
+                &app.state::<super::CoreState>(),
+            ));
         }
     }
     Err(super::core_process::CORE_STOPPED_MEANWHILE.to_owned())
@@ -2445,8 +2449,8 @@ async fn adopt_toggled_root_core(app: &AppHandle, secret: &str, launch_content: 
 pub async fn restart_core_as_root_cmd(
     _app: tauri::AppHandle,
     _enable_tun: bool,
-) -> Result<String, String> {
-    Ok(String::new())
+) -> Result<super::CoreStartResult, String> {
+    Err("Privileged restart unavailable".to_owned())
 }
 
 /// Grant `CAP_NET_ADMIN` capability to the mihomo binary on Linux and install

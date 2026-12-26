@@ -138,9 +138,16 @@ describe('direct Clash controller', () => {
 
     it('publishes only the family on restart and never persists controller state', async () => {
         vi.useFakeTimers();
-        const invoke = vi.fn(async command => command === 'get_kernel_info'
-            ? { kind: 'mihomo' }
-            : { port: 12345, secret: 'private-token', kernel: 'mihomo' });
+        const run = { session: 'local', instance: 2, apply: 1 };
+        const invoke = vi.fn(async command => {
+            if (command === 'start_core') return { run };
+            if (command === 'get_kernel_info') return { kind: 'mihomo' };
+            return {
+                info: { kind: 'mihomo', native: false, runtimeUnconfirmed: false, run,
+                    caps: { kind: 'mihomo', control: 'ClashMihomo' }, evidence: { level: 'applied' } },
+                facts: {}, activeConfig: 'test.yaml', controller: { port: 12345, secret: 'private-token' },
+            };
+        });
         vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
         vi.resetModules();
         const bridge = await import('../kernel-client.js');
@@ -152,9 +159,10 @@ describe('direct Clash controller', () => {
         await vi.advanceTimersByTimeAsync(150);
         const saved = localStorage.getItem('zephyr.app');
         expect(JSON.parse(saved)).not.toHaveProperty('kernel');
+        expect(JSON.parse(saved)).not.toHaveProperty('kernelControl');
         expect(saved).not.toContain('private-token');
         expect(await bridge.getKernelInfo()).toEqual({ kind: 'mihomo' });
-        expect(invoke).toHaveBeenCalledTimes(2);
+        expect(invoke).toHaveBeenCalledTimes(3);
     });
 });
 

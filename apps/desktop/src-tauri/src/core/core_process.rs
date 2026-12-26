@@ -3023,12 +3023,9 @@ async fn start_core_locked(
                 )
                 .await;
                 return Ok(CoreStartResult {
-                    kernel: Kernel::default().kind(),
-                    secret: recorded_secret,
-                    port,
-                    active_config,
                     already_running: true,
                     prism_already_applied,
+                    ..CoreStartResult::published(&state)
                 });
             }
         }
@@ -3039,8 +3036,6 @@ async fn start_core_locked(
     // Also extract port/secret for drain before killing.
     enum RunningCoreDecision {
         Reuse {
-            secret: String,
-            port: u16,
             active_config: Option<String>,
             core_rev: u64,
             reload_unconfirmed: bool,
@@ -3071,10 +3066,8 @@ async fn start_core_locked(
                     requested_missing,
                 );
                 if same_config && !force.unwrap_or(false) {
-                    if let Some(port) = lock.last_port() {
+                    if lock.last_port().is_some() {
                         RunningCoreDecision::Reuse {
-                            secret: lock.last_secret().to_owned(),
-                            port,
                             active_config: lock
                                 .last_config_path()
                                 .map(std::borrow::ToOwned::to_owned),
@@ -3099,8 +3092,6 @@ async fn start_core_locked(
 
     let drain_info: Option<(u16, String)> = match decision {
         RunningCoreDecision::Reuse {
-            secret,
-            port,
             active_config,
             core_rev,
             reload_unconfirmed,
@@ -3113,12 +3104,9 @@ async fn start_core_locked(
             )
             .await;
             return Ok(CoreStartResult {
-                kernel: Kernel::default().kind(),
-                secret,
-                port,
-                active_config,
                 already_running: true,
                 prism_already_applied,
+                ..CoreStartResult::published(&state)
             });
         }
         RunningCoreDecision::Drain(info) => info,
@@ -3893,14 +3881,7 @@ async fn start_core_locked(
                         let _ = super::subscription::reconcile_global_mode_restore(&app_reconcile)
                             .await;
                     });
-                    return Ok(CoreStartResult {
-                        kernel: Kernel::default().kind(),
-                        secret: resolved_secret,
-                        port: config_port,
-                        active_config: active_config_name,
-                        already_running: false,
-                        prism_already_applied: false,
-                    });
+                    return Ok(CoreStartResult::published(&state));
                 } else if has_root {
                     // Script ran (old root was killed), so the surviving root uses the new config.
                     // Scope the privileged kill to this app's managed core so an
@@ -4035,14 +4016,7 @@ async fn start_core_locked(
             let _ = super::subscription::reconcile_global_mode_restore(&app_reconcile).await;
         });
         run_config_guard.disarm();
-        return Ok(CoreStartResult {
-            kernel: Kernel::default().kind(),
-            secret,
-            port: config_port,
-            active_config: active_config_name,
-            already_running: false,
-            prism_already_applied: false,
-        });
+        return Ok(CoreStartResult::published(&state));
     }
 
     // The user stopped the core while this start waited (the preflight,
@@ -4094,8 +4068,8 @@ async fn start_core_locked(
     if let Err((untracked_child, e)) = store_child_in_core_state(
         &state,
         child,
-        resolved_secret.clone(),
-        active_config_name.clone(),
+        resolved_secret,
+        active_config_name,
         safe_custom_args,
         port,
         proxy_port,
@@ -4111,19 +4085,7 @@ async fn start_core_locked(
 
     // A stop during the health check could not see this child yet. Settle
     // that stop while diagnostics are still blocked by the start guard.
-    let settled_start = stop_if_stopped_meanwhile(
-        app.clone(),
-        Ok(CoreStartResult {
-            kernel: Kernel::default().kind(),
-            secret: resolved_secret,
-            port,
-            active_config: active_config_name,
-            already_running: false,
-            prism_already_applied: false,
-        }),
-        &user_stopped,
-    )
-    .await?;
+    stop_if_stopped_meanwhile(app.clone(), Ok(()), &user_stopped).await?;
 
     // The child is published and the health check already passed, so
     // the guard's job is done: the published state now carries the new
@@ -4132,6 +4094,7 @@ async fn start_core_locked(
     // instead of at the end of the function, so the notify and tray
     // refresh below do not keep Prism writes refused.
     confirm_started_listener(&app, speed_test_listener).await;
+    let settled_start = CoreStartResult::published(&state);
     drop(core_start_guard);
 
     notify_core_started(&app).await;
@@ -4174,7 +4137,6 @@ pub async fn start_core(
     state: State<'_, CoreState>,
     config_path: String,
     custom_args: Vec<String>,
-    secret: Option<String>,
     force: Option<bool>,
 ) -> Result<CoreStartResult, String> {
     catch_start_panic(start_core_inner(
@@ -4182,7 +4144,7 @@ pub async fn start_core(
         state,
         config_path,
         custom_args,
-        secret,
+        None,
         force,
     ))
     .await
@@ -4275,11 +4237,11 @@ pub async fn start_core_holding_lock(
 /// [`CORE_STOPPED_MEANWHILE`]. A failed start that left a root TUN core
 /// running and tracked counts as one that brought a core up. When that stop
 /// fails, the start's result is returned, since the core runs.
-async fn stop_if_stopped_meanwhile(
+async fn stop_if_stopped_meanwhile<T>(
     app: AppHandle,
-    result: Result<CoreStartResult, String>,
+    result: Result<T, String>,
     user_stopped: impl Fn() -> bool,
-) -> Result<CoreStartResult, String> {
+) -> Result<T, String> {
     let core_runs = match &result {
         Ok(_) => true,
         Err(e) => e.contains(super::tun_manager::ROOT_CORE_STILL_RUNNING),

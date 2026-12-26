@@ -404,15 +404,11 @@ pub struct AppPaths {
     pub profiles_dir: PathBuf,
 }
 
-#[derive(serde::Serialize)]
+/// Startup, update and elevated restart return only a generation receipt.
+/// Controller and profile data stay on the authorized session channel.
+#[derive(Default, serde::Serialize)]
 pub struct CoreStartResult {
-    pub kernel: KernelKind,
-    pub secret: String,
-    pub port: u16,
-    /// The name of the config that was actually loaded.
-    /// May differ from the requested config if a fallback occurred.
-    /// `None` means a minimal/generated config was used.
-    pub active_config: Option<String>,
+    pub run: Option<RunRef>,
     /// `true` when `start_core` reused an already-running core instance on the
     /// same config (e.g. lightweight-mode reopen or `WebView2` crash recovery)
     /// instead of spawning a new core process.
@@ -422,6 +418,24 @@ pub struct CoreStartResult {
     /// instance, allowing the recreated frontend to skip the redundant startup
     /// rebuild.
     pub prism_already_applied: bool,
+}
+
+impl CoreStartResult {
+    /// Sample while the start lock still excludes the next process.
+    pub(crate) fn published(state: &CoreState) -> Self {
+        let run = state.0.lock().ok().and_then(|core| {
+            core.run_ref().filter(|run| {
+                core.started_at().is_some()
+                    && core.instance_revision() == run.instance
+                    && core.extension_session().is_none()
+                    && !core.runtime_reload_unconfirmed()
+            })
+        });
+        Self {
+            run,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -481,6 +495,25 @@ pub use tun_manager::{
 #[cfg(test)]
 mod runtime_fact_tests {
     use super::*;
+
+    #[test]
+    fn ordinary_start_receipt_exposes_only_the_confirmed_generation() {
+        let mut core = CoreData::new();
+        core.set_started_at(Some(std::time::Instant::now()));
+        core.set_last_secret("private".to_owned());
+        core.set_last_port(Some(1234));
+        core.set_last_config_path(Some("private.yaml".to_owned()));
+        core.set_confirmed_runtime_config(Some("rules: []".to_owned()));
+        let run = core.run_ref().unwrap();
+        let slot = CoreState(Mutex::new(core));
+        let receipt = CoreStartResult::published(&slot);
+        slot.0.lock().unwrap().mark_runtime_reload_unconfirmed();
+        assert!(CoreStartResult::published(&slot).run.is_none());
+        assert_eq!(
+            serde_json::to_value(receipt).unwrap(),
+            serde_json::json!({"run": run, "already_running": false, "prism_already_applied": false})
+        );
+    }
 
     #[test]
     fn extension_endpoints_require_confirmation_before_system_proxy_use() {

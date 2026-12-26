@@ -20,14 +20,11 @@ import {
     disableAutoStart,
     openConfigFolder,
     openPrismFolder,
-    setSecret,
-    setBaseUrl,
-    noteCoreReplaced,
+    attachStartedCore,
     coreReplacements,
     speedTestReadyGeneration,
 } from '../api.js';
 import { restartCore, getConfig, closeAllConnections } from '../kernel-client.js';
-import { setWsSecret, setWsBaseUrl, forceReconnect } from '../websocket.js';
 import { translations, setLanguage } from '../i18n.js';
 import { escapeHtml } from '../utils/sanitize.js';
 import { debounce } from '../utils/debounce.js';
@@ -4118,19 +4115,6 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
         const current = await invoke(COMMANDS.GET_SETTINGS);
         return current?.last_config || 'config.yaml';
     };
-    /** Point the API and traffic stream at the core an update started. @param {any} coreResult */
-    const pointAtNewCore = (coreResult) => {
-        noteCoreReplaced();
-        if (coreResult?.kernel) appStore.set('kernel', coreResult.kernel);
-        if (coreResult?.port) {
-            setBaseUrl(`http://127.0.0.1:${coreResult.port}`);
-            setWsBaseUrl(`ws://127.0.0.1:${coreResult.port}`);
-        }
-        if (coreResult?.secret !== undefined) {
-            setSecret(coreResult.secret);
-            setWsSecret(coreResult.secret);
-        }
-    };
     /**
      * A minimal config (no subscription) or another profile: the
      * subscription-only controls follow what the new core loaded.
@@ -4154,24 +4138,12 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
         }
     };
     /** After an in-app core update: point the API and traffic stream at the new core. */
-    const onCoreUpdated = async (/** @type {any} */ coreResult) => {
-        pointAtNewCore(coreResult);
-        // forceReconnect() keeps the original callback (TRAFFIC_UPDATE for the console
-        // dashboard); main.js picks up the new handle from CORE_RESTARTED.
-        const newHandle = forceReconnect();
-        if (!newHandle) {
-            settingsLogger.warn('forceReconnect() returned null — traffic stream may be stalled after core update');
-        }
-        // Every listener learns of the restart (caches, latency state), with
-        // the profile it actually loaded when known (a fallback or the minimal
-        // config), as after any other restart.
-        /** @type {{ handle?: any, activeConfig?: string | null }} */
-        const restarted = { handle: newHandle || undefined };
-        if (coreResult && 'active_config' in coreResult) restarted.activeConfig = coreResult.active_config;
+    const onCoreUpdated = async (/** @type {any} */ receipt) => {
+        const coreResult = await attachStartedCore(receipt);
         // Read before the restart event updates it: already on the minimal
         // config (no subscription yet), the update rejected nothing.
         const ranProfile = !appStore.get('noSubscription');
-        Bus.emit(Events.CORE_RESTARTED, restarted);
+        Bus.emit(Events.CORE_RESTARTED, { activeConfig: coreResult.active_config, trafficUpdated: true });
         await followLoadedProfile(coreResult, ranProfile);
         await loadCoreVersion();
         // The new core started from the saved profile: re-run the Prism

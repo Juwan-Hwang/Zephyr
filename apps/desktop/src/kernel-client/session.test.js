@@ -382,3 +382,43 @@ describe('host invalidations and heartbeat reconciliation', () => {
         await expect(client.getConnections()).rejects.toThrow('unavailable');
     });
 });
+
+describe('ordinary start receipt', () => {
+    function ordinary(instance) {
+        const result = snapshot(instance);
+        const kind = 'mihomo';
+        Object.assign(result.info, { kind, caps: { kind, control: 'ClashMihomo' }, evidence: { level: 'applied' } });
+        result.activeConfig = 'verified.yaml';
+        return result;
+    }
+
+    it('reports only authorized profile data after restart and retires the old controller', async () => {
+        const result = ordinary(8);
+        const receipt = { run: result.info.run, active_config: 'wrong.yaml', ...first };
+        const invoke = vi.fn().mockResolvedValueOnce(receipt).mockResolvedValueOnce(result);
+        const client = await setup(invoke);
+        const { Bus, Events } = await import('../ui/events.js');
+        const listener = vi.fn();
+        Bus.on(Events.CORE_RESTARTED, listener);
+        expect(await client.restartCore('requested.yaml')).toEqual({
+            kernel: 'mihomo', run: result.info.run, active_config: 'verified.yaml',
+            already_running: false, prism_already_applied: false,
+        });
+        expect(listener).toHaveBeenCalledExactlyOnceWith({ activeConfig: 'verified.yaml', trafficUpdated: true });
+        await client.getConnections();
+        expect(fetch.mock.calls[0][1].headers.Authorization).toBe('Bearer new-token');
+    });
+
+    it('refuses a delayed start after a newer process has taken the same controller', async () => {
+        const live = ordinary(9);
+        const invoke = vi.fn().mockResolvedValueOnce(live);
+        const client = await setup(invoke);
+        const { attachStartedCore } = await import('../api.js');
+        await expect(attachStartedCore({ run: ordinary(8).info.run })).rejects.toThrow('no longer confirmed');
+        const current = client.currentKernelSession();
+        expect(client.ownsResume(live.info.run)).toBe(true);
+        await expect(attachStartedCore({ run: ordinary(7).info.run })).rejects.toThrow('no longer confirmed');
+        expect(client.currentKernelSession()).toBe(current);
+        expect(invoke).toHaveBeenCalledOnce();
+    });
+});

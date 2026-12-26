@@ -38,7 +38,7 @@ import {
   getCurrentWindow,
   invoke,
   listen,
-  replaceControllerSession,
+  attachStartedCore,
   setLatencyTestUrl,
 } from './api.js';
 import { connectTraffic, ownsResume, resumedSession, refreshKernelSession, reconcileKernelSession } from './kernel-client.js';
@@ -403,7 +403,7 @@ async function startCoreAndConfigure() {
     const configPath = settings.last_config || 'config.yaml';
     const customArgs = settings.custom_args || [];
     apiLogger.info(`[Zephyr] calling start_core (config=${configPath})`);
-    const startArgs = { configPath, customArgs, secret: null };
+    const startArgs = { configPath, customArgs };
     let coreResult;
     try {
       coreResult = await invoke(COMMANDS.START_CORE, startArgs);
@@ -421,6 +421,7 @@ async function startCoreAndConfigure() {
     }
     apiLogger.info(`[Zephyr] start_core: +${(performance.now() - tStartCore).toFixed(0)}ms`);
 
+    coreResult = await attachStartedCore(coreResult);
     // If start_core silently fell back (requested config doesn't exist),
     // correct last_config to the actually loaded file.
     if (coreResult.active_config && coreResult.active_config !== configPath) {
@@ -432,13 +433,10 @@ async function startCoreAndConfigure() {
       }
     }
 
-    appStore.set('kernel', coreResult.kernel ?? 'mihomo');
     appStore.set('noSubscription', coreResult.active_config === null);
     // Startup emits no CORE_RESTARTED: record the profile (or the minimal
     // config) the core loaded, so choices are not saved under the stored one.
-    if (coreResult && 'active_config' in coreResult) noteRunningProfile(coreResult.active_config);
-
-    replaceControllerSession(coreResult);
+    noteRunningProfile(coreResult.active_config);
 
     windowReattached = shouldSkipStartupAutoApply(coreResult);
 

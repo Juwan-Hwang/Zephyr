@@ -746,12 +746,19 @@ describe('switchProxy', () => {
         expect((await other).ok).toBe(true);
     });
 
+    const run = { session: 'local', instance: 2, apply: 1 };
+    const session = {
+        info: { kind: 'mihomo', native: false, runtimeUnconfirmed: false, run,
+            caps: { kind: 'mihomo', control: 'ClashMihomo' }, evidence: { level: 'applied' } },
+        facts: {}, activeConfig: 'b.yaml', controller: { port: 9091, secret: 's' },
+    };
+
     it('drops a switch still waiting when the core restarts', async () => {
         let finishSwitch = () => {};
         vi.stubGlobal('__TAURI_INTERNALS__', {
             invoke: vi.fn(async (command) => command === 'switch_proxy_node'
                 ? new Promise((resolve) => { finishSwitch = () => resolve(undefined); })
-                : command === 'speed_test_ready_generation' ? 7 : { port: 9091, secret: 's', active_config: 'b.yaml' }),
+                : command === 'speed_test_ready_generation' ? 7 : command === 'get_kernel_session' ? session : { run }),
             transformCallback: vi.fn(),
         });
         vi.resetModules();
@@ -775,6 +782,7 @@ describe('switchProxy', () => {
         vi.stubGlobal('__TAURI_INTERNALS__', {
             invoke: vi.fn((command) => command === 'speed_test_ready_generation' ? Promise.resolve(7) : new Promise((resolve) => {
                 if (command === 'switch_proxy_node') finishSwitch = () => resolve(undefined);
+                else if (command === 'get_kernel_session') resolve(session);
                 else finishStart = resolve;
             })),
             transformCallback: vi.fn(),
@@ -791,7 +799,7 @@ describe('switchProxy', () => {
         expect((await first).ok).toBe(true);
         expect(await waiting).toMatchObject({ ok: false, reason: api.SWITCH_BUSY });
         expect(bridge.mock.calls.filter(([command]) => command === 'switch_proxy_node')).toHaveLength(1);
-        finishStart({ port: 9091, secret: 's', active_config: 'b.yaml' });
+        finishStart({ run });
         await restart;
         vi.unstubAllGlobals();
     });
@@ -878,7 +886,8 @@ describe('switchProxy', () => {
         let finishStart = () => {};
         vi.stubGlobal('__TAURI_INTERNALS__', {
             invoke: vi.fn((command) => command === 'speed_test_ready_generation'
-                ? Promise.resolve(7) : new Promise((resolve) => { finishStart = resolve; })),
+                ? Promise.resolve(7) : command === 'get_kernel_session' ? Promise.resolve(session)
+                    : new Promise((resolve) => { finishStart = resolve; })),
             transformCallback: vi.fn(),
         });
         vi.resetModules();
@@ -888,7 +897,7 @@ describe('switchProxy', () => {
         // Made while the restart runs, with no switch ahead of it.
         expect(await api.switchProxyResult('Proxy', 'node-a.example')).toMatchObject({ ok: false, reason: api.SWITCH_BUSY });
         expect(fetch).not.toHaveBeenCalled();
-        finishStart({ port: 9091, secret: 's', active_config: 'b.yaml' });
+        finishStart({ run });
         await restart;
         vi.unstubAllGlobals();
     });

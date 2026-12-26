@@ -4,10 +4,9 @@
  * Extracted from ui.js for modularity.
  */
 
-import { invoke, setSecret, getCurrentWindow, whileCoreReplaced, coreReplacements, coreReplacementInProgress } from '../api.js';
+import { invoke, attachStartedCore, getCurrentWindow, whileCoreReplaced, coreReplacements, coreReplacementInProgress } from '../api.js';
 import { closeAllConnections, restartCore, getConfig } from '../kernel-client.js';
 import { tunLogger } from '../utils/logger.js';
-import { setWsSecret } from '../websocket.js';
 import { showNotification, showConfirmModal } from './notifications.js';
 import { translations, currentLang } from '../i18n.js';
 import { appStore } from './state.js';
@@ -301,15 +300,11 @@ export function initTunToggle() {
                     try {
                         // The root core replaces the running one: switches
                         // made for the core before it are not sent to it.
-                        const result = await whileCoreReplaced(
-                            () => invoke(COMMANDS.RESTART_AS_ROOT, { enableTun: true }));
-                        if (result) {
-                            setSecret(result);
-                            setWsSecret(result);
-                        }
-                        // This privileged replacement bypasses restartCore's
-                        // event. Restore runtime overlays using the new secret.
-                        Bus.emit(Events.CORE_RESTARTED);
+                        const result = await whileCoreReplaced(async () => {
+                            const receipt = await invoke(COMMANDS.RESTART_AS_ROOT, { enableTun: true });
+                            return attachStartedCore(receipt);
+                        });
+                        Bus.emit(Events.CORE_RESTARTED, { activeConfig: result.active_config, trafficUpdated: true });
                     } catch (authErr) {
                         // A stop of the user's during the restart is no failure.
                         if (authErr !== CORE_STOPPED_BEFORE_START && authErr !== CORE_STOPPED_MEANWHILE) {
@@ -667,11 +662,7 @@ export function initTunToggle() {
                         showNotification(t.tunLinuxPermissionGranted || 'Permission granted. Restarting core...', 'success');
                         try {
                             try { await invoke(COMMANDS.STOP_CORE); } catch (_) {}
-                            const coreResult = await restartOnCurrentProfile();
-                            if (coreResult?.secret) {
-                                setSecret(coreResult.secret);
-                                setWsSecret(coreResult.secret);
-                            }
+                            await restartOnCurrentProfile();
                             // Best-effort, as on the normal TUN path: the core
                             // is up with TUN by now, so a rejection here must
                             // not reach the retry-failure handling below.

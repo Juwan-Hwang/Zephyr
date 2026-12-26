@@ -1734,17 +1734,34 @@ export async function openPrismFolder() {
   return invoke(COMMANDS.RULE.OPEN_PRISM_FOLDER);
 }
 
+/** A successful launch can be superseded before its IPC response arrives.
+ * Reacquire both profile and controller from the same authorized run. Only
+ * this metadata may be returned to recovery and profile selection callers.
+ * @param {any} receipt
+ */
+export async function attachStartedCore(receipt) {
+  const expected = receipt?.run;
+  const session = await refreshKernelSession({ invalidate: true, receipt: expected });
+  const run = session?.info.run;
+  if (!session || session !== published || !validRun(expected) || !validRun(run)
+      || !covers(expected, run) || !covers(run, expected) || session.info.caps?.control !== 'ClashMihomo') {
+    throw new Error('Core start no longer confirmed');
+  }
+  return {
+    run, kernel: session.info.kind, active_config: session.activeConfig,
+    already_running: receipt.already_running === true,
+    prism_already_applied: receipt.prism_already_applied === true,
+  };
+}
+
 /**
- * 重启 mihomo 核心，并同步更新本模块及 websocket 模块的连接参数。
+ * 重启主核，并同步更新本模块及流订阅的连接参数。
  *
  * @param {string}   configPath        - 配置文件路径
  * @param {string[]} [customArgs=[]]   - 传递给核心的额外命令行参数
- * @returns {Promise<{ port: number, secret: string, kernel: string, active_config: string | null }>} 核心启动结果（含 port、secret、active_config 等）
  * @throws {Error}
  */
 export async function restartCore(configPath, customArgs = []) {
-  // eslint-disable-next-line no-console
-  console.log(`[API] restartCore called (config=${configPath})`);
   // Counted when the restart begins too: a switch queued before it and sent
   // while it runs would reach the core being replaced (or the address it
   // had), and one made while it runs was made for that core.
@@ -1752,17 +1769,16 @@ export async function restartCore(configPath, customArgs = []) {
   restartsRunning += 1;
   let coreResult;
   try {
-    coreResult = await invoke(COMMANDS.START_CORE, {
+    const receipt = await invoke(COMMANDS.START_CORE, {
       configPath,
       customArgs,
       force: true,
     });
+    coreResult = await attachStartedCore(receipt);
   } finally {
     restartsRunning -= 1;
     coreGeneration += 1;
   }
-  replaceControllerSession(coreResult);
-  appStore.set('kernel', coreResult.kernel ?? 'mihomo');
   Bus.emit(Events.CORE_RESTARTED, { activeConfig: coreResult.active_config, trafficUpdated: true });
   return coreResult;
 }

@@ -4072,26 +4072,12 @@ async fn handle_system_resume(app: &tauri::AppHandle) {
     ))
     .await
     {
-        // A different start may have completed before this worker resumed.
-        // Broadcast only the generation. The authorized window reads the
-        // controller and profile together from get_kernel_session.
-        Ok(result) => {
-            let state = app.state::<CoreState>();
-            let run = state.0.lock().ok().and_then(|core| {
-                core.run_ref().filter(|_| {
-                    !core.runtime_reload_unconfirmed()
-                        && core.extension_session().is_none()
-                        && core.last_port() == Some(result.port)
-                        && core.last_secret() == result.secret
-                        && core.last_config_path() == result.active_config.as_deref()
-                })
-            });
-            crate::backend_event::emit_to_main(
-                app,
-                "core-restarted-after-resume",
-                serde_json::json!({"run": run}),
-            );
-        }
+        // A later process can reuse both the controller and the profile.
+        Ok(result) => crate::backend_event::emit_to_main(
+            app,
+            "core-restarted-after-resume",
+            serde_json::json!({"run": result.run}),
+        ),
         Err(e) if e == core_manager::core::core_process::CORE_START_SUPERSEDED => superseded(),
         Err(e)
             if e == core_manager::core::core_process::CORE_STOPPED_MEANWHILE
