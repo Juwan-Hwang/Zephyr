@@ -2667,8 +2667,18 @@ async fn official_bundled_native_managed_chain_restores_only_stable() -> TestRes
 #[tokio::test]
 #[ignore = "requires ZEPHYR_RELEASE_DIR with both pinned builds"]
 async fn official_bundled_selection_survives_managed_handoff() -> TestResult {
+    bundled_handoff(zephyr_kernel::control::Mode::Rule).await
+}
+
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with both pinned builds"]
+async fn official_bundled_selection_with_runtime_mode_change() -> TestResult {
+    bundled_handoff(zephyr_kernel::control::Mode::Global).await
+}
+
+async fn bundled_handoff(mode: zephyr_kernel::control::Mode) -> TestResult {
     use super::{
-        bundled::tests::{prior, select, start_profile},
+        bundled::tests::{prior, select, start_profile, write},
         recovery::managed::ManagedCandidate,
     };
     use crate::{
@@ -2693,14 +2703,24 @@ async fn official_bundled_selection_survives_managed_handoff() -> TestResult {
     let mixed = core.last_proxy_endpoint().unwrap().port;
     let verified = previous.verified();
     select(verified, "DIRECT", deadline()).await?;
-    let observation = verified
-        .observe(Mode::Rule, deadline())
-        .await
-        .ok_or("readback")?;
+    let tunnel = preserved_stream(mixed).await?;
+    if mode == Mode::Global {
+        // Establish the unreachable proxy before PATCH. A mistaken Rule
+        // delivery would reach the control receiver via Route's DIRECT.
+        use zephyr_kernel::ClashRequest;
+        write(
+            verified,
+            &ClashRequest::select("GLOBAL", "Other"),
+            deadline(),
+        )
+        .await?;
+        write(verified, &ClashRequest::patch_mode("global"), deadline()).await?;
+        assert!(verified.observe(Mode::Rule, deadline()).await.is_none());
+    }
+    let observation = verified.observe(mode, deadline()).await.ok_or("readback")?;
     let choices = observation.selections().ok_or("selection proof")?;
     let revision = choices.revision();
     assert_ne!(previous.selections().unwrap().revision(), revision);
-    let tunnel = preserved_stream(mixed).await?;
     let kind = KernelKind::SingBox;
     let plan = pinned_plan(kind)?;
     let filename = plan.url.path().rsplit('/').next().ok_or("archive")?;
@@ -2709,6 +2729,14 @@ async fn official_bundled_selection_survives_managed_handoff() -> TestResult {
     let build = StagedBuild::pinned(root.path(), kind, &archive)?.install()?;
     let text = &core.applied().unwrap().text;
     let original = text.profile.as_ref().unwrap().original.as_bytes();
+    assert_eq!(
+        zephyr_kernel::mihomo::profile_mode(text.effective()),
+        Some(Mode::Rule)
+    );
+    assert_eq!(
+        zephyr_kernel::mihomo::profile_mode(&choices.target_source()),
+        Some(mode)
+    );
     let checked = providers::Store::default()
         .check(
             Arc::new(providers::Policy::local_fixture(
@@ -2779,6 +2807,7 @@ async fn official_bundled_selection_survives_managed_handoff() -> TestResult {
             ready
                 .begin(&mut store, retiring, false)?
                 .launch(&mut store, &supervisor, &mut host)?;
+        assert_eq!(live.facts.mode, Fact::Kernel(mode));
         let saved = Saved::open(&store, &key, live.snapshot.id)?;
         let prior_identity = Arc::clone(&live.effective);
         host.publish_replacing(
@@ -2797,7 +2826,7 @@ async fn official_bundled_selection_survives_managed_handoff() -> TestResult {
             .unwrap()
             .iter()
             .any(|choice| choice.pair().group == "Route" && choice.pair().member == "DIRECT"));
-        runtime.block_on(check_destination(mixed, &control, true))?;
+        runtime.block_on(check_destination(mixed, &control, mode == Mode::Rule))?;
         runtime.block_on(check_destination(mixed, &protected, false))?;
         let stop = state
             .lock()

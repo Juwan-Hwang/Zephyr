@@ -878,12 +878,20 @@ pub(super) mod tests {
         member: &str,
         until: Instant,
     ) -> io::Result<()> {
+        write(verified, &ClashRequest::select("Route", member), until).await
+    }
+
+    pub(in crate::kernel::supervisor) async fn write(
+        verified: &Verified,
+        request: &ClashRequest,
+        until: Instant,
+    ) -> io::Result<()> {
         let capture = &verified.capture;
         ready::write_primary(
             &capture.peer,
             capture.port,
             &capture.secret,
-            &ClashRequest::select("Route", member),
+            request,
             until,
             || capture.network == super::super::network::revision(),
         )
