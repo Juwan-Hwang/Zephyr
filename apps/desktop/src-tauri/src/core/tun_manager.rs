@@ -558,16 +558,21 @@ async fn restart_core_as_root_with_config(
 
     let api_port = zephyr_core::process::parse_external_controller_port(content.clone());
 
-    // Keep the current secret, or generate one when it is missing or empty: an
-    // empty secret would let any unauthenticated controller pass the probe.
-    let secret = extract_secret_from_yaml(&content)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| generate_secret());
-
-    // Update TUN setting, then the top-level controller secret (nested
-    // `secret:` keys in proxy/listener blocks stay untouched).
-    let updated = update_tun_in_yaml(&content, enable_tun)
-        .and_then(|toggled| set_secret_in_yaml(&toggled, &secret).map_err(|e| e.to_string()))?;
+    let (secret, updated) = if let Some(checked) = &staged_candidate {
+        let bytes = checked
+            .lock()
+            .map_err(|_lock| "Candidate unavailable".to_owned())?;
+        let secret = super::root_candidate::credential(&content, &bytes).map_err(str::to_owned)?;
+        drop(bytes);
+        (secret, content.clone())
+    } else {
+        let secret = extract_secret_from_yaml(&content)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(generate_secret);
+        let updated = update_tun_in_yaml(&content, enable_tun)
+            .and_then(|toggled| set_secret_in_yaml(&toggled, &secret).map_err(|e| e.to_string()))?;
+        (secret, updated)
+    };
 
     // Verify the previous launch before staging a replacement. An inaccessible
     // identity must leave the old configuration and process untouched.
@@ -592,21 +597,18 @@ async fn restart_core_as_root_with_config(
     let log_path = get_tun_log_path();
     let script = privileged_script(&prefix, &launch_paths, &log_path, uid, &helper)?;
 
-    let staging_path = config_file.clone();
-    let staging_content = updated.clone();
-    let staging_candidate = staged_candidate.as_ref().map(std::sync::Arc::clone);
-    tokio::task::spawn_blocking(move || {
-        let _reconcile = crate::prism::pipeline::acquire_reload_reconcile_lock();
-        write_tun_config_tracking_candidate(
-            &staging_path,
-            &staging_content,
-            stop_epoch,
-            staging_candidate.as_deref(),
-        )
-    })
-    .await
-    .map_err(|error| format!("TUN staging task failed: {error}"))?
-    .map_err(|error| format!("Failed to write config: {error}"))?;
+    // Ordinary starts already installed the checked bytes under the writer
+    // guard. Never replace that file a second time before authorization.
+    if staged_candidate.is_none() {
+        let staging_path = config_file.clone();
+        let staging_content = updated.clone();
+        tokio::task::spawn_blocking(move || {
+            let _reconcile = crate::prism::pipeline::acquire_reload_reconcile_lock();
+            write_tun_config_unless_stopped(&staging_path, &staging_content, stop_epoch)
+        })
+        .await
+        .map_err(|_join| "TUN staging task failed".to_owned())??;
+    }
 
     let spawned = spawn_recorded_root_script(
         std::process::Command::new("/usr/bin/osascript")

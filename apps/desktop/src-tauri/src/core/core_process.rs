@@ -2204,42 +2204,6 @@ fn started_listener_identity(app: &AppHandle) -> Option<(u16, String, Option<std
     ))
 }
 
-#[cfg(target_os = "macos")]
-async fn confirm_started_root_listener(
-    app: &AppHandle,
-    mut listener: crate::speed_test::DiagnosticRoute,
-    run_config_path: PathBuf,
-    replacement_confirmed: bool,
-) {
-    let expected = started_listener_identity(app);
-    let app_for_listener = app.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        // The start guard still excludes runtime writers. The root helper
-        // rewrote TUN defaults in this launch file after the route was built.
-        // Keep its listener, but never publish the earlier text as a baseline.
-        let replacement = if replacement_confirmed {
-            std::fs::read_to_string(run_config_path)
-                .ok()
-                .map(|text| crate::speed_test::route_from_config(&text))
-                .unwrap_or_default()
-        } else {
-            crate::speed_test::DiagnosticRoute::default()
-        };
-        listener.confirmed_config = replacement.confirmed_config;
-        listener.dns = replacement.dns;
-        if let Some((port, secret, instance)) = expected {
-            let _ = crate::speed_test::confirm_listener(
-                &app_for_listener,
-                listener,
-                port,
-                &secret,
-                instance,
-            );
-        }
-    })
-    .await;
-}
-
 /// How long after a core start the page's recovery rebuild may take to begin.
 const EXTERNAL_REBUILD_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -2989,13 +2953,22 @@ async fn start_core_locked(
                 worker_prefs.as_ref(),
                 &active,
             )?;
-            let mut speed_test_listener = crate::speed_test::route_from_config(&final_config);
+            #[cfg(target_os = "macos")]
+            let prepared_config =
+                if zephyr_core::config::tun::extract_tun_enabled_from_yaml(&final_config) {
+                    super::root_candidate::prepare(&final_config, &resolved_secret)?
+                } else {
+                    final_config
+                };
+            #[cfg(not(target_os = "macos"))]
+            let prepared_config = final_config;
+            let mut speed_test_listener = crate::speed_test::route_from_config(&prepared_config);
 
             let (startup_config, startup_report) =
-                crate::kernel::preflight::Preflight::startup(&final_config)?;
+                crate::kernel::preflight::Preflight::startup(&prepared_config)?;
             let projected = matches!(startup_config, std::borrow::Cow::Owned(_));
             let config_to_write = match startup_config {
-                std::borrow::Cow::Borrowed(_) => final_config,
+                std::borrow::Cow::Borrowed(_) => prepared_config,
                 std::borrow::Cow::Owned(derived) => derived,
             };
             speed_test_listener.report = startup_report;
@@ -3681,13 +3654,11 @@ async fn start_core_locked(
                             replacement_confirmed,
                         );
                     }
-                    confirm_started_root_listener(
-                        &app,
-                        speed_test_listener,
-                        run_config_path.clone(),
-                        replacement_confirmed,
-                    )
-                    .await;
+                    if !replacement_confirmed {
+                        speed_test_listener.confirmed_config = None;
+                        speed_test_listener.dns = crate::kernel::state::EffectiveDns::default();
+                    }
+                    confirm_started_listener(&app, speed_test_listener).await;
                     drop(core_start_guard);
                     notify_core_started(&app).await;
                     refresh_tray_icon_after_start(&app).await;
@@ -3819,8 +3790,7 @@ async fn start_core_locked(
                 true,
             );
         }
-        confirm_started_root_listener(&app, speed_test_listener, run_config_path.clone(), true)
-            .await;
+        confirm_started_listener(&app, speed_test_listener).await;
         drop(core_start_guard);
         notify_core_started(&app).await;
         refresh_tray_icon_after_start(&app).await;
