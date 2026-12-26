@@ -293,6 +293,15 @@ impl PrimaryPeer {
         )
     }
 
+    pub(crate) fn owns_child(&self, child: &ManagedChild) -> bool {
+        self.process.ptr_eq(&Arc::downgrade(&child.0)) && child.bundled_current(self.run)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn owns_root(&self, owner: Option<OwnedPid>) -> bool {
+        receipt::confirms(self.privileged, owner) && self.current()
+    }
+
     pub(crate) fn current(&self) -> bool {
         #[cfg(target_os = "macos")]
         if let Some(owner) = self.privileged {

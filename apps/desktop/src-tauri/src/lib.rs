@@ -3285,6 +3285,8 @@ pub fn run() {
             app.manage(scheduler_state);
 
             // Start Network Change Coordinator (SSID/interface monitoring & single-flight auto-apply)
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            core_manager::core::resume::install(app.handle());
             let coordinator_handle = network_coordinator::start_coordinator(app.handle());
             app.manage(coordinator_handle);
 
@@ -3951,14 +3953,7 @@ pub fn run() {
             }
             tauri::RunEvent::Resumed => {
                 crate::kernel::supervisor::network::invalidate();
-                // System woke up from sleep. The mihomo core's TCP connections
-                // are likely stale or dead. Spawn an async task to:
-                // 1. Probe the core API (health check).
-                // 2. If unreachable, restart the core with the last-known config.
-                let app_handle = handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    handle_system_resume(&app_handle).await;
-                });
+                handle_system_resume(handle);
             }
             tauri::RunEvent::Ready
             | tauri::RunEvent::MainEventsCleared
@@ -3971,43 +3966,8 @@ pub fn run() {
     });
 }
 
-/// Handle system resume from sleep.
-///
-/// After waking from sleep, the mihomo core's TCP connections are often stale
-/// or dead. This function:
-/// 1. Reads the last-known core port from `CoreState`.
-/// 2. Probes the core API with an authenticated `GET /version`.
-/// 3. If it does not answer after 3 attempts (each up to 6 s, 1 s apart:
-///    about 20 s at most), restarts the core using the last-known config
-///    path and custom args.
-///
-/// All steps emit backend events so the frontend can show status.
-async fn handle_system_resume(app: &tauri::AppHandle) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
-    /// Guard: prevents concurrent resume handlers from racing.
-    /// Multiple `Resumed` events can fire in rapid succession on some OSes.
-    static RESUME_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-    if RESUME_IN_PROGRESS.swap(true, Ordering::SeqCst) {
-        return; // Another resume handler is already running.
-    }
-
-    /// Drop guard: resets the flag when the handler completes (or panics).
-    struct ResumeGuard;
-    impl Drop for ResumeGuard {
-        fn drop(&mut self) {
-            RESUME_IN_PROGRESS.store(false, Ordering::SeqCst);
-        }
-    }
-    let _guard = ResumeGuard;
-
-    crate::emit_info!(
-        System,
-        SYS_RESUMED_HEALTH_CHECK,
-        "System resumed from sleep — checking core health"
-    );
-
+/// Notify the coordinator separately from the generation-bound health check.
+fn handle_system_resume(app: &tauri::AppHandle) {
     // Notify Network Change Coordinator that system woke from sleep.
     // Use try_notify (non-blocking) so a full channel cannot delay the
     // subsequent resume health check.
@@ -4030,118 +3990,6 @@ async fn handle_system_resume(app: &tauri::AppHandle) {
                 }
             }
         }
-    }
-
-    // A stop the user makes from here on (the page, the tray) is kept: the
-    // restart below is skipped once one happened.
-    let stops_before = core_manager::core::core_process::user_stop_count();
-
-    // Read the last-known core port, secret and start time from CoreState.
-    let (port, secret, started_at) = {
-        let state = app.state::<CoreState>();
-        let guard = state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            guard.last_port(),
-            guard.last_secret().to_owned(),
-            guard.started_at(),
-        )
-    };
-
-    let Some(core_port) = port else {
-        // Core was never started — nothing to do.
-        return;
-    };
-
-    // Probe: an authenticated `GET /version`, 3 attempts with 1s delay.
-    // Each attempt gives up after 6 s, so a core the OS still accepts
-    // connections for but that is frozen (common after sleep/wake) does not
-    // hang the check, and another service on the port does not pass it.
-    let mut healthy = false;
-    for i in 0..3 {
-        if core_manager::core::core_process::core_api_answers(core_port, &secret).await {
-            healthy = true;
-            break;
-        }
-        // Skip the sleep on the final iteration to reduce restart downtime.
-        if i < 2 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    }
-
-    if healthy {
-        crate::emit_info!(
-            System,
-            SYS_RESUMED_CORE_HEALTHY,
-            "Core health check passed after resume — no action needed"
-        );
-        return;
-    }
-
-    // A restart made while the probe ran (a profile switch or a restart of
-    // the same profile from the page) already replaced the core. The restart
-    // below tells by the start time once it holds the start lock, so a start
-    // still running now is not undone either, and a replacement that has
-    // exited since is restarted.
-    let superseded = || {
-        crate::emit_info!(
-            System,
-            SYS_RESUMED_CORE_HEALTHY,
-            "Core was restarted while it was checked after resume — no action needed"
-        );
-    };
-
-    // Core is unresponsive — restart it.
-    // start_core_inner already handles stopping the old core process
-    // via spawn_blocking internally, so no manual stop is needed here.
-    crate::emit_warn!(
-        System,
-        SYS_RESUMED_CORE_RESTART,
-        "Core unresponsive after resume — restarting"
-    );
-
-    // Restart with the profile and arguments the core was last started
-    // with, read once the start lock is held: a start still running may fail
-    // and leave this core unresponsive, so it waits for that start; the start
-    // time then tells whether it replaced the core, and a replacement that
-    // has since exited is restarted as it was, not as this check found it.
-    let state = app.state::<CoreState>();
-    // On success, start_core_locked already notifies the coordinator with a
-    // Manual event, so no duplicate notification is needed here.
-    match Box::pin(core_manager::core::core_process::start_core_after_pending(
-        app.clone(),
-        state,
-        Some(true), // Force restart: the old process may still be alive but unresponsive
-        Some(started_at),
-        Some(stops_before),
-    ))
-    .await
-    {
-        // A later process can reuse both the controller and the profile.
-        Ok(result) => crate::backend_event::emit_to_main(
-            app,
-            "core-restarted-after-resume",
-            serde_json::json!({"run": result.run}),
-        ),
-        Err(e) if e == core_manager::core::core_process::CORE_START_SUPERSEDED => superseded(),
-        Err(e)
-            if e == core_manager::core::core_process::CORE_STOPPED_MEANWHILE
-                || e == core_manager::core::core_process::CORE_STOPPED_BEFORE_START
-                || e == core_manager::core::core_process::CORE_STILL_STOPPING =>
-        {
-            crate::emit_info!(
-                System,
-                SYS_RESUMED_CORE_HEALTHY,
-                "Core was stopped while it was checked after resume — not restarting it"
-            );
-        }
-        Err(e) => crate::emit_error!(
-            System,
-            SYS_RESUMED_CORE_RESTART,
-            "Failed to restart core after resume: {e}"
-        ),
     }
 }
 

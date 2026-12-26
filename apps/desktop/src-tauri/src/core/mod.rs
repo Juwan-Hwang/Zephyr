@@ -483,6 +483,8 @@ pub mod crypto;
 pub mod fetch_util;
 pub mod log_writer;
 pub mod network_optim;
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+pub(crate) mod resume;
 pub mod secure_io;
 #[cfg(test)]
 mod start_lock_test;

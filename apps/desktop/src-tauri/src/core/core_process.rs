@@ -3,8 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tauri::{AppHandle, Manager as _, State};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
 
 use crate::kernel::prepared::native::startup;
 use crate::kernel::state::ProfileSource;
@@ -2264,64 +2262,6 @@ async fn spawn_with_cache_retry(
     Ok((child, actual_log_path))
 }
 
-/// HTTP status of `GET /version` sent with `token` as the bearer secret.
-async fn version_status(port: u16, token: &str) -> Option<u16> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.ok()?;
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{}Connection: close\r\n\r\n",
-        ClashRequest::version().path_and_query(),
-        crate::kernel::control::ClashApi::new(port, token).authorization()
-    );
-    stream.write_all(request.as_bytes()).await.ok()?;
-    // One read may return only part of the status line: read on until the
-    // line ends, the buffer is full or the core closes the connection.
-    let mut response = [0u8; 256];
-    let mut n = 0;
-    while n < response.len() && !response.get(..n).unwrap_or(&[]).contains(&b'\n') {
-        let read = stream.read(response.get_mut(n..)?).await.ok()?;
-        if read == 0 {
-            break;
-        }
-        n += read;
-    }
-    let head = String::from_utf8_lossy(response.get(..n).unwrap_or(&[]));
-    let rest = head
-        .strip_prefix("HTTP/1.1 ")
-        .or_else(|| head.strip_prefix("HTTP/1.0 "))?;
-    rest.get(..3)?.parse().ok()
-}
-
-/// A single authenticated `GET /version` probe, without the retry loop.
-///
-/// [`authenticated_health_check`] is a one-shot-after-start check: it retries with
-/// backoff so it can wait out a slow boot. That is wrong inside a polling loop
-/// that is already retrying, because each call would then consume the whole
-/// budget on its own.
-pub(crate) async fn authenticated_health_check_once(
-    port: u16,
-    secret: &str,
-    timeout: std::time::Duration,
-) -> bool {
-    let attempt = async {
-        if version_status(port, secret).await? != 200 {
-            return None;
-        }
-        // A controller without a secret (another client's core on the same
-        // port) accepts any token, ours included. Only one that rejects a wrong
-        // token is enforcing our secret.
-        if !secret.is_empty() && version_status(port, &format!("{secret}-x")).await? != 401 {
-            return None;
-        }
-        Some(())
-    };
-
-    tokio::time::timeout(timeout, attempt)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-}
-
 /// Probe the launch handle before publishing this process. An unrelated
 /// service that won the port race must never receive the new credential.
 async fn authenticated_health_check(
@@ -2329,24 +2269,24 @@ async fn authenticated_health_check(
     port: u16,
     secret: &str,
 ) -> Result<(), String> {
-    let mut interval = std::time::Duration::from_millis(HEALTH_CHECK_INITIAL_INTERVAL_MS);
-    let max_interval = std::time::Duration::from_millis(HEALTH_CHECK_MAX_INTERVAL_MS);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let _ = (child, port, secret);
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let mut interval = std::time::Duration::from_millis(HEALTH_CHECK_INITIAL_INTERVAL_MS);
+        let max_interval = std::time::Duration::from_millis(HEALTH_CHECK_MAX_INTERVAL_MS);
 
-    for _ in 0..HEALTH_CHECK_MAX_RETRIES {
-        let timeout = std::time::Duration::from_millis(500);
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let healthy =
-            crate::kernel::control::ready::child_health(child, port, secret, timeout).await;
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        let healthy = matches!(child.try_wait(), Ok(None))
-            && authenticated_health_check_once(port, secret, timeout).await;
-        if healthy {
-            return Ok(());
+        for _ in 0..HEALTH_CHECK_MAX_RETRIES {
+            let timeout = std::time::Duration::from_millis(500);
+            let healthy =
+                crate::kernel::control::ready::child_health(child, port, secret, timeout).await;
+            if healthy {
+                return Ok(());
+            }
+            tokio::time::sleep(interval).await;
+            interval = (interval * 2).min(max_interval);
         }
-        tokio::time::sleep(interval).await;
-        interval = (interval * 2).min(max_interval);
     }
-
     Err(
         "Core started but authenticated health check failed. Check the logs for details."
             .to_owned(),
@@ -2686,18 +2626,6 @@ impl Drop for UserStop {
 #[must_use]
 pub fn user_stop_count() -> u64 {
     USER_STOPS.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Whether our core answers its API on `port`: `GET /version` with
-/// `secret` succeeds and a wrong one is refused, so another service or
-/// another client's core on that port does not count (with no secret
-/// nothing can tell, so it does not count either). Gives up
-/// after 6 s in all, so a core that accepts connections but is frozen (common
-/// after a sleep) counts as not answering.
-pub async fn core_api_answers(port: u16, secret: &str) -> bool {
-    // No secret: whatever answers on the port would pass.
-    !secret.is_empty()
-        && authenticated_health_check_once(port, secret, std::time::Duration::from_secs(6)).await
 }
 
 /// Like [`start_core_inner`]. With `expect_started_at`, the start only goes
@@ -4161,47 +4089,31 @@ pub async fn start_core(
     .await
 }
 
-/// [`start_core`] for the recovery restart after a resume. It waits for a
-/// start still in progress instead of giving up after
-/// [`CORE_START_LOCK_TIMEOUT`]: that start may fail and leave the
-/// unresponsive core in place.
-///
-/// The profile, arguments and secret are read only once it holds the start
-/// lock, so a start that was in progress (another profile, say) is restarted
-/// as it ended up, not as it was before. With `expect_started_at` it returns
-/// [`CORE_START_SUPERSEDED`] when that start replaced the core, as
-/// [`start_core_with`] does. With `expect_user_stops` (a
-/// [`user_stop_count`] read before the caller decided to restart) it returns
-/// [`CORE_STOPPED_BEFORE_START`] or [`CORE_STOPPED_MEANWHILE`] when the user
-/// stopped the core since (see [`start_core_holding_lock`]).
-pub async fn start_core_after_pending(
+/// A queued wake cannot restart a different process, a new delivery on the
+/// same process, or a controller which recovered while waiting for the lock.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+pub(super) async fn start_core_after_pending(
     app: AppHandle,
     state: State<'_, CoreState>,
-    force: Option<bool>,
-    expect_started_at: Option<Option<std::time::Instant>>,
-    expect_user_stops: Option<u64>,
+    wake: &super::resume::Wake,
 ) -> Result<CoreStartResult, String> {
     startup::wait_for_ordinary(&app).await?;
-    let start_guard = wait_for_start_lock(&CORE_START_LOCK, StartLockWait::UntilFree)
-        .await
-        .ok_or_else(|| CORE_ALREADY_STARTING.to_owned())?;
-    // A Stop still running is not counted yet: this start waits for it, as
-    // a plain start and the updater do, so it cannot bring up a core that
-    // Stop then takes down while the start reports success.
-    if !wait_for_running_stops().await {
-        return Err(CORE_STILL_STOPPING.to_owned());
+    let start_guard = CORE_START_LOCK.lock().await;
+    if user_stopped_since(wake.stops) {
+        return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
-    let result = Box::pin(start_core_holding_lock(
+    if !wake.still_stalled(&state).await {
+        return Err(CORE_START_SUPERSEDED.to_owned());
+    }
+    Box::pin(start_core_holding_lock(
         app,
         state,
-        force,
-        expect_started_at,
-        expect_user_stops,
+        Some(true),
+        Some(Some(wake.started)),
+        Some(wake.stops),
         &start_guard,
     ))
-    .await;
-    drop(start_guard);
-    result
+    .await
 }
 
 /// A start by a caller that already holds [`CORE_START_LOCK`] (the guard it
