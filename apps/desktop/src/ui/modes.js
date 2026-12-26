@@ -12,8 +12,9 @@ import {
     proxySwitchedSince,
     settleProxySwitches,
     coreReplacements,
+    bundledWriteRun,
 } from '../api.js';
-import { closeAllConnections, switchProxyResult, getProxies } from '../kernel-client.js';
+import { switchProxyResult, getProxies } from '../kernel-client.js';
 import { fetchProxyGroups } from './proxy-groups.js';
 import { showNotification } from './notifications.js';
 import { translations, currentLang } from '../i18n.js';
@@ -52,6 +53,9 @@ export function initModeSelector() {
  */
 export async function applyMode(mode, { silent = false } = {}) {
     if (appStore.get('isNetworkUpdating')) return false;
+    const run = bundledWriteRun();
+    if (!run) return false;
+    const coreBefore = coreReplacements();
     const container = document.getElementById('mode-selector-container');
     /** @type {Record<string, string>} */
     const t = /** @type {Record<string, string>} */ (/** @type {any} */ (translations)[currentLang] || /** @type {any} */ (translations).en);
@@ -72,10 +76,7 @@ export async function applyMode(mode, { silent = false } = {}) {
         // does nothing once another one runs (a resume restart that loaded
         // a fallback profile, say). null: unreadable, nothing is carried.
         const profileBefore = await readRunningProfile();
-        // The core the node is read from: one replaced from here on (a
-        // restart after resume, also of the same profile) runs its own
-        // selection, and the node is not carried to it.
-        const coreBefore = coreReplacements();
+        if (coreBefore !== coreReplacements()) return false;
         // 1. Capture current node for inheritance
         let nodeToInherit = null;
         try {
@@ -91,9 +92,11 @@ export async function applyMode(mode, { silent = false } = {}) {
         // happens under the restore lock; otherwise an in-flight
         // fallback restore could overwrite the user's choice. The
         // backend persists the accepted mode to settings.json itself.
+        if (coreBefore !== coreReplacements()) return false;
         try {
-            await invoke(COMMANDS.SWITCH_MODE, { mode });
+            await invoke(COMMANDS.SWITCH_MODE, { mode, run });
         } catch (err) {
+            if (coreBefore !== coreReplacements()) return false;
             // The backend can apply the mode to the core and still fail
             // (e.g. the settings write failed after the core PUT), so
             // reconcile the buttons with the live core instead of leaving
@@ -111,22 +114,18 @@ export async function applyMode(mode, { silent = false } = {}) {
         // Publish the new mode before any further await, so a
         // syncCoreConfig() already in flight sees the switch and does
         // not roll the UI and tray back to the old mode.
+        if (coreBefore !== coreReplacements()) return false;
         appStore.set('currentOutboundMode', mode);
         // The backend writes settings.json, so drop the cached snapshot:
         // other readers take the mode from `getSettingsCached()`.
         invalidateSettingsCache();
         updateModeUI(mode);
 
-        // 3. Close existing connections (fire-and-forget). The mode change has
-        // already been applied and persisted; when the core is stopped this
-        // rejects, which must not report the switch as failed.
-        closeAllConnections().catch((e) =>
-            modesLogger.warn("Failed to close connections", e)
-        );
-
-        // 4. Inherit node in target mode. The mode switch already succeeded,
+        // 3. Existing connections keep their route. Carry the selection for
+        // new connections only. The mode switch already succeeded,
         // so a failed inheritance must not fail the whole action.
         const inherited = await carryNodeOver(nodeToInherit, mode, { revisionBefore, switchMark, groupBefore, profileBefore, coreBefore });
+        if (coreBefore !== coreReplacements()) return false;
 
         import('./proxies.js').then(m => m.refreshProxies()).catch(() => {});
         if (!inherited && !silent) {

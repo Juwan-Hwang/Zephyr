@@ -832,61 +832,55 @@ pub fn profile_default_mode(app: &AppHandle) -> String {
         .unwrap_or_else(|| "rule".to_owned())
 }
 
-/// Apply a user-initiated proxy mode change atomically with the restoration
-/// machinery (counterpart of [`user_switch_global_node`] for modes).
-///
-/// The mode PUT runs first and the generation bump only after it is accepted,
-/// both under `GLOBAL_MODE_LOCK`. A concurrent fallback or restore therefore
-/// either observes the accepted change and aborts, or completes before this
-/// switch and is then overwritten by it.
-///
-/// The persisted `SettingsState.mode` is updated here as well, so the settings
-/// path (`save_settings` / `patch_settings`) does not fire a second, unlocked
-/// generation bump after the lock is released.
-pub async fn user_switch_mode(
+/// Persist only after the controller for this run has reported the requested
+/// mode. A concurrent subscription restore observes the generation bump even
+/// if a reply was lost. The caller retains all three lifecycle guards.
+pub(crate) fn user_switch_mode(
     app: &AppHandle,
+    controller: ClashApi<'_>,
     mode: &str,
     clear_preference: bool,
+    current: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    use crate::kernel::commands::STALE_WRITE;
+    const UNKNOWN: &str = "Mode switch outcome is unconfirmed";
     if !matches!(mode, "rule" | "global" | "direct") {
-        return Err(format!("Invalid mode: {mode}"));
+        return Err("Invalid proxy mode".to_owned());
     }
-    // The mode lock is held only while core state is being switched or restored
-    // (it is released during the fallback download, guarded by
-    // GLOBAL_FALLBACK_ACTIVE), so user switches fail fast with a clear error
-    // instead of blocking the UI.
-    let lock_guard = match tokio::time::timeout(
-        Duration::from_millis(1500),
-        GLOBAL_MODE_LOCK.clone().lock_owned(),
-    )
-    .await
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(1))
+        .build()
+        .map_err(|_error| "Core controller is unavailable")?;
+    if !current() {
+        return Err(STALE_WRITE.to_owned());
+    }
+    match controller
+        .request_blocking(&client, &ClashRequest::patch_mode(mode))
+        .send()
     {
-        Ok(guard) => guard,
-        Err(_timeout) => {
-            return Err("Subscription update in progress, please try again".to_owned());
+        Ok(response) if response.status().is_success() => notify_user_mode_changed(),
+        Err(error) if crate::config_manager::reload_may_still_land(&error) => {
+            notify_user_mode_changed();
+            return Err(UNKNOWN.to_owned());
         }
-    };
-    // The PUT runs first: only an accepted mode is recorded (generation bump +
-    // persisted setting). The lock is held across the PUT and the bump, so a
-    // concurrent restore cannot interleave; a failed request bumps nothing and
-    // persists nothing, leaving a pending fallback restore intact and the
-    // persisted preference consistent with the live core.
-    //
-    // When the core is not running there is nothing to PUT: the mode is still
-    // recorded so it applies at the next start (the previous settings-write
-    // path also did not depend on a running core).
-    let core_running = is_core_running(app);
-    if core_running && set_mihomo_mode(app, mode).await.is_none() {
-        return Err(format!("Failed to switch Mihomo mode to '{mode}'"));
+        _ => return Err("Failed to switch proxy mode".to_owned()),
     }
-    notify_user_mode_changed();
-    // `None` records "use the default" rather than naming the mode we just
-    // switched to. Both are coherent with the live core here, because the core is
-    // being set to exactly that default; the difference matters only to a
-    // concurrent user switch, which this same lock serialises against.
-    let persisted = persist_mode_setting(app, if clear_preference { None } else { Some(mode) });
-    drop(lock_guard);
-    persisted
+    if !current() {
+        return Err(UNKNOWN.to_owned());
+    }
+    let confirmed = controller
+        .request_blocking(&client, &ClashRequest::get_configs())
+        .send()
+        .ok()
+        .filter(|response| response.status().is_success())
+        .and_then(|response| response.json::<serde_json::Value>().ok())
+        .is_some_and(|body| ClashDialect::Mihomo.config_mode(&body) == Some(mode));
+    if !confirmed || !current() {
+        return Err(UNKNOWN.to_owned());
+    }
+    persist_mode_setting(app, (!clear_preference).then_some(mode))
 }
 
 /// Persist a user-initiated mode change into `SettingsState` + `settings.json`.

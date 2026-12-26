@@ -2828,6 +2828,8 @@ fn get_core_instance_revision(state: tauri::State<'_, CoreState>) -> u64 {
 #[tauri::command]
 async fn switch_mode(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    run: kernel::commands::ExpectedRun,
     mode: Option<String>,
     clear_preference: Option<bool>,
 ) -> Result<String, String> {
@@ -2838,8 +2840,17 @@ async fn switch_mode(
     } else {
         mode.ok_or_else(|| "Missing mode".to_owned())?
     };
-    user_switch_mode(&app, &target, clear).await?;
-    Ok(target)
+    kernel::commands::write_bundled(
+        app,
+        window,
+        run,
+        "Mode switch outcome is unconfirmed",
+        move |owner, controller, current| {
+            user_switch_mode(owner, controller, &target, clear, current)?;
+            Ok(target)
+        },
+    )
+    .await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

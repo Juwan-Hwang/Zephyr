@@ -21,10 +21,11 @@ import {
     openConfigFolder,
     openPrismFolder,
     attachStartedCore,
+    bundledWriteRun,
     coreReplacements,
     speedTestReadyGeneration,
 } from '../api.js';
-import { restartCore, getConfig, closeAllConnections } from '../kernel-client.js';
+import { restartCore, getConfig } from '../kernel-client.js';
 import { translations, setLanguage } from '../i18n.js';
 import { escapeHtml } from '../utils/sanitize.js';
 import { debounce } from '../utils/debounce.js';
@@ -2806,22 +2807,20 @@ document.getElementById('custom-args-paste-btn')?.addEventListener('click', (e) 
                     if (appStore.get('isNetworkUpdating')) {
                         throw new Error('A TUN or network change is already in progress');
                     }
+                    const run = bundledWriteRun();
+                    if (!run) throw new Error('Core controller is unavailable');
+                    const generation = coreReplacements();
                     appStore.set('isNetworkUpdating', true);
                     /** @type {string} */
                     let defaultMode;
                     try {
-                        defaultMode = await invoke(COMMANDS.SWITCH_MODE, { clearPreference: true });
+                        defaultMode = await invoke(COMMANDS.SWITCH_MODE, { clearPreference: true, run });
+                        if (generation !== coreReplacements()) throw new Error('Core changed during mode reset');
                     } finally {
                         appStore.set('isNetworkUpdating', false);
                     }
                     invalidateSettingsCache();
                     updateModeUI(defaultMode);
-                    // As a normal mode switch does: connections opened under the
-                    // old mode keep its routing until they close. The mode is
-                    // already committed, so a failed close only warns.
-                    closeAllConnections().catch((e) =>
-                        settingsLogger.warn('Failed to close connections after mode reset', e)
-                    );
                     // The buttons alone are not the mode: the store (console
                     // selector, tray menu) follows MODE_CHANGED.
                     Bus.emit(Events.MODE_CHANGED, defaultMode);

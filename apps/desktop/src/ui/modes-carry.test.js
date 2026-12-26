@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const api = {
     invoke: vi.fn(),
+    bundledWriteRun: vi.fn(() => ({ session: 'local', instance: 2, apply: 3 })),
     closeAllConnections: vi.fn(async () => {}),
     // The raw send; switchProxyResult below checks canSend at its turn first.
     switchProxy: vi.fn(),
@@ -34,6 +35,7 @@ const { noteKnownSelection, knownSelection } = await import('./known-selection.j
 describe('carrying the node over on a mode switch', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        api.coreReplacements.mockReturnValue(0);
         api.proxySwitchedSince.mockReset();
         api.proxySwitchedSince.mockReturnValue(false);
         appStore.set('isNetworkUpdating', false);
@@ -47,6 +49,37 @@ describe('carrying the node over on a mode switch', () => {
         groups.fetchProxyGroups
             .mockResolvedValueOnce({ current: 'node-b.example.com', uiGroupName: 'GLOBAL', proxies: [] })
             .mockResolvedValueOnce({ current: 'node-a.example.com', uiGroupName: 'Proxy', proxies: ['node-a.example.com', 'node-b.example.com'] });
+    });
+
+    it('binds the mode command to the run at click and keeps existing connections', async () => {
+        await expect(applyMode('rule')).resolves.toBe('ok');
+        expect(api.invoke).toHaveBeenCalledWith('switch_mode', { mode: 'rule', run: api.bundledWriteRun() });
+        expect(api.closeAllConnections).not.toHaveBeenCalled();
+    });
+
+    it('does not issue a mode write with no confirmed run', async () => {
+        api.bundledWriteRun.mockReturnValueOnce(null);
+        await expect(applyMode('direct')).resolves.toBe(false);
+        expect(api.invoke).not.toHaveBeenCalled();
+    });
+
+    it.each(['profile', 'groups', 'response'])('drops a replacement during %s without publishing or carrying a mode', async stage => {
+        appStore.set('currentOutboundMode', 'global');
+        if (stage === 'profile') api.coreReplacements.mockReturnValueOnce(0).mockReturnValue(1);
+        if (stage === 'groups') groups.fetchProxyGroups.mockReset().mockImplementationOnce(async () => {
+            api.coreReplacements.mockReturnValue(1);
+            return { current: 'node-b.example.com' };
+        });
+        if (stage === 'response') api.invoke.mockImplementation(async cmd => {
+            if (cmd === 'switch_mode') api.coreReplacements.mockReturnValue(1);
+            return { last_config: 'a.yaml' };
+        });
+        await expect(applyMode('rule')).resolves.toBe(false);
+        expect(api.invoke.mock.calls.filter(([cmd]) => cmd === 'switch_mode')).toHaveLength(stage === 'response' ? 1 : 0);
+        expect(appStore.get('currentOutboundMode')).toBe('global');
+        expect(appStore.get('isNetworkUpdating')).toBe(false);
+        expect(api.switchProxy).not.toHaveBeenCalled();
+        expect(api.closeAllConnections).not.toHaveBeenCalled();
     });
 
     it.each([null, 'DIRECT', 'REJECT'])('opens GLOBAL when %s does not need carrying', async (current) => {
