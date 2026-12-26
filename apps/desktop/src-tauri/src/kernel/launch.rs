@@ -46,8 +46,7 @@ pub(crate) fn check_candidate(
         )
         .map_err(|_args| ErrorKind::InvalidInput)?;
     let path = home.join(&name);
-    zephyr_kernel_install::write_new_private_file(&path, bytes)?;
-    let candidate = tempfile::TempPath::try_from_path(path)?;
+    let candidate = zephyr_kernel_install::PrivateCandidate::write(&path, bytes)?;
     if !active() {
         return Err(ErrorKind::Interrupted.into());
     }
@@ -72,10 +71,10 @@ pub(crate) fn check_candidate(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    if !active() || std::fs::read(&candidate)? != bytes {
+    if !active() {
         return Err(ErrorKind::Interrupted.into());
     }
-    candidate.close()
+    candidate.finish(bytes)
 }
 
 #[cfg(test)]

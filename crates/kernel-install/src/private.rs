@@ -24,6 +24,13 @@ fn create(
     bytes: &[u8],
     secure: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut file = create_exclusive(path)?;
+    secure(&file)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn create_exclusive(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -41,10 +48,79 @@ fn create(
         opts.access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
             .share_mode(0);
     }
-    let mut file = opts.open(path)?;
-    secure(&file)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    opts.open(path)
+}
+
+/// A private, short-lived configuration alongside the active file. Register
+/// cleanup before the first payload byte and refuse to remove a replacement.
+pub struct PrivateCandidate {
+    path: std::path::PathBuf,
+    id: (u64, u64),
+    held: Option<File>,
+}
+
+impl PrivateCandidate {
+    pub fn write(path: &Path, bytes: &[u8]) -> io::Result<Self> {
+        let mut file = create_exclusive(path)?;
+        #[cfg(windows)]
+        crate::windows::protect(&file)?;
+        let mut owner = Self {
+            path: path.to_owned(),
+            id: identity(&file)?,
+            held: None,
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        // Windows creates with exclusive sharing until the ACL is installed.
+        drop(file);
+        written?;
+        owner.held = Some(owner.reopen()?);
+        Ok(owner)
+    }
+
+    fn reopen(&self) -> io::Result<File> {
+        let file = open_private(&self.path)?;
+        if identity(&file)? != self.id {
+            return Err(crate::invalid());
+        }
+        Ok(file)
+    }
+
+    /// Compare against the actual delivery without allocating based on the
+    /// current length of a mutable file. Close all handles before unlinking.
+    pub fn finish(mut self, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Read as _;
+        let mut file = self.reopen()?;
+        let mut block = [0; 16384];
+        for chunk in bytes.chunks(block.len()) {
+            let part = block.get_mut(..chunk.len()).ok_or_else(crate::invalid)?;
+            file.read_exact(part)?;
+            if part != chunk {
+                return Err(crate::invalid());
+            }
+        }
+        if file.read(&mut block)? != 0 {
+            return Err(crate::invalid());
+        }
+        drop(file);
+        self.cleanup()
+    }
+
+    fn cleanup(&mut self) -> io::Result<()> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        drop(self.reopen()?);
+        drop(self.held.take());
+        std::fs::remove_file(&self.path)?;
+        self.path.clear();
+        Ok(())
+    }
+}
+
+impl Drop for PrivateCandidate {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
 }
 
 #[cfg(unix)]
@@ -126,6 +202,32 @@ pub(super) fn identity(file: &File) -> io::Result<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_cleanup_preserves_other_files_and_rejects_edits() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("candidate");
+        let bytes = vec![9; 16385];
+        let guard = PrivateCandidate::write(&path, &bytes)?;
+        assert!(PrivateCandidate::write(&path, b"other").is_err());
+        guard.finish(&bytes)?;
+        assert!(!path.try_exists()?);
+        drop(PrivateCandidate::write(&path, b"cancelled")?);
+        assert!(!path.try_exists()?);
+        let changed = PrivateCandidate::write(&path, &bytes)?;
+        std::fs::write(&path, b"modified")?;
+        assert!(changed.finish(&bytes).is_err());
+        assert!(!path.try_exists()?);
+        #[cfg(unix)]
+        {
+            let replaced = PrivateCandidate::write(&path, &bytes)?;
+            std::fs::remove_file(&path)?;
+            write_new_private_file(&path, &bytes)?;
+            assert!(replaced.finish(&bytes).is_err());
+            assert_eq!(std::fs::read(&path)?, bytes);
+        }
+        Ok(())
+    }
 
     #[test]
     fn permission_failure_writes_no_payload_or_replacement() -> io::Result<()> {

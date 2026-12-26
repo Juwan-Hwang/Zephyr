@@ -1162,6 +1162,59 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[ignore = "requires ZEPHYR_RELEASE_DIR with the official unpacked baseline"]
+    async fn official_candidate_check_preserves_the_live_config_and_stream() -> io::Result<()> {
+        use super::super::extension_tests::{preserved_stream, prove_stream};
+        use crate::kernel::launch::check_candidate;
+        let root = tempfile::tempdir()?;
+        let (supervisor, _events) = Supervisor::channel();
+        let (mut core, observation) = start(root.path(), &supervisor, 0).await?;
+        let verified = observation.verified();
+        let proxy = verified.capture.proxy;
+        let active = verified.launch.paths().rendered.clone();
+        let exe = verified.launch.paths().exe.clone();
+        let bytes = fs::read(&active)?;
+        let stream = preserved_stream(proxy.port).await?;
+        let directory = root.path().to_owned();
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let home = directory.as_path();
+            check_candidate(&exe, home, &[], &bytes, || true)?;
+            let invalid = check_candidate(&exe, home, &[], b"rules: [", || true);
+            assert_eq!(
+                invalid.err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidData)
+            );
+            let polls = std::cell::Cell::new(0);
+            let cancelled = check_candidate(&exe, home, &[], &bytes, || {
+                polls.set(polls.get() + 1);
+                polls.get() <= 2
+            });
+            assert_eq!(
+                cancelled.err().map(|e| e.kind()),
+                Some(io::ErrorKind::Interrupted)
+            );
+            assert!(fs::read(&active)? == bytes);
+            for entry in fs::read_dir(home)? {
+                assert!(!entry?
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".zephyr-check-"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)??;
+        prove_stream(stream).await?;
+        exercise_local_rule(proxy).await?;
+        assert!(
+            observation
+                .reconfirm(Instant::now() + Duration::from_secs(5))
+                .await
+        );
+        core.take_process().ok_or_else(stale)?.terminate()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official unpacked baseline"]
     async fn official_global_requires_the_requested_proxy_before_activation() -> io::Result<()> {
         use crate::kernel::control::{
             ClashApi,
