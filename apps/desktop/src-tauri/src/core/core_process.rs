@@ -1163,22 +1163,17 @@ pub fn prepare_runtime_config_with_live_proxies(
         // address. This avoids DNS re-resolution and connection disruption,
         // aligning with Google's recommendation to minimize DNS queries
         // as a key latency contributor.
-        let profile_key = yaml_key("profile");
-        let store_fake_ip_key = yaml_key("store-fake-ip");
-        // Handle three cases: existing Mapping, existing Null/non-Mapping, or missing key
-        let needs_insert =
-            if let Some(serde_yaml::Value::Mapping(profile_map)) = mapping.get_mut(&profile_key) {
-                if !profile_map.contains_key(&store_fake_ip_key) {
-                    profile_map.insert(store_fake_ip_key, serde_yaml::Value::Bool(true));
-                }
-                false
-            } else {
-                true
-            };
-        if needs_insert {
-            let mut profile_map = serde_yaml::Mapping::new();
-            profile_map.insert(yaml_key("store-fake-ip"), serde_yaml::Value::Bool(true));
-            mapping.insert(profile_key, serde_yaml::Value::Mapping(profile_map));
+        use zephyr_core::config::sanitizer::{merged_mapping_get, merged_mapping_get_mut};
+        let existing = merged_mapping_get_mut(mapping, "profile", 0)
+            .and_then(serde_yaml::Value::as_mapping_mut);
+        if let Some(profile) = existing {
+            if merged_mapping_get(profile, "store-fake-ip", 0).is_none() {
+                profile.insert(yaml_key("store-fake-ip"), serde_yaml::Value::Bool(true));
+            }
+        } else {
+            let mut profile = serde_yaml::Mapping::new();
+            profile.insert(yaml_key("store-fake-ip"), serde_yaml::Value::Bool(true));
+            mapping.insert(yaml_key("profile"), serde_yaml::Value::Mapping(profile));
         }
 
         // find-process-mode: always match the originating process for
@@ -5062,6 +5057,32 @@ mod tests {
         let (config, _, _) = result.unwrap();
         assert!(config.contains("keep-alive-idle: 300"));
         assert_eq!(config.matches("keep-alive-idle").count(), 1);
+    }
+
+    #[test]
+    fn startup_preserves_inherited_ephemeral_pool() -> Result<(), Box<dyn std::error::Error>> {
+        use zephyr_kernel::mihomo::FakePool;
+        let source = "<<: {profile: {<<: {store-fake-ip: false}}}\ndns: {enable: true, enhanced-mode: fake-ip}";
+        let (config, ..) = prepare_runtime_config(source, "local", None).ok_or("prepare")?;
+        assert!(matches!(
+            FakePool::read(&serde_yaml::from_str(&config)?),
+            FakePool::Active {
+                persistent: false,
+                ..
+            }
+        ));
+        for source in [
+            "dns:",
+            "dns: null",
+            "<<: {dns: {enable: true, enhanced-mode: fake-ip}}\ndns: null",
+        ] {
+            let (config, ..) = prepare_runtime_config(source, "local", None).ok_or("prepare")?;
+            assert_eq!(
+                FakePool::read(&serde_yaml::from_str(&config)?),
+                FakePool::Disabled
+            );
+        }
+        Ok(())
     }
 
     #[test]

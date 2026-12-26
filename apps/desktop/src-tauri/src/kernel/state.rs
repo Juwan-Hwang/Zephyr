@@ -127,8 +127,13 @@ impl EffectiveDns {
         match self.pool {
             FakePool::Disabled => Ok(()),
             FakePool::Unknown => Err("Cannot verify the active fake-IP range".to_owned()),
-            FakePool::Active(bytes) => zephyr_kernel_install::record_bundled_pool(root, bytes)
-                .map_err(|_error| "Cannot reserve this fake-IP pool. Check storage or choose a non-overlapping range.".to_owned()),
+            FakePool::Active { range: bytes, .. } => zephyr_kernel_install::record_bundled_pool(
+                root, bytes,
+            )
+            .map_err(|_error| {
+                "Cannot reserve this fake-IP pool. Check storage or choose a non-overlapping range."
+                    .to_owned()
+            }),
         }
     }
 }
