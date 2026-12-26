@@ -151,10 +151,21 @@ impl ClashRequest {
     }
 
     /// `PUT /proxies/{group} {"name": member}`: select a member of a group.
+    /// Use [`Self::try_select`] for names originating in configuration or UI.
     #[must_use]
     pub fn select(group: &str, member: &str) -> Self {
         Self::new(HttpMethod::Put, &["proxies", group])
             .with_body(serde_json::json!({ "name": member }))
+    }
+
+    /// Reject group names containing a percent-escape sequence before they
+    /// reach controllers that may decode a path more than once.
+    #[must_use]
+    pub fn try_select(group: &str, member: &str) -> Option<Self> {
+        let ambiguous = group.as_bytes().windows(3).any(|part| {
+            matches!(part, [b'%', first, second] if first.is_ascii_hexdigit() && second.is_ascii_hexdigit())
+        });
+        (!ambiguous).then(|| Self::select(group, member))
     }
 
     /// Release a manual pin on an automatic group. Plain selectors do not
@@ -295,6 +306,13 @@ impl ClashDialect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percent_escaped_group_selection_is_rejected() {
+        assert!(ClashRequest::try_select("group%2Fname", "node").is_none());
+        assert!(ClashRequest::try_select("group%ZZ", "node").is_some());
+        assert!(ClashRequest::try_select("group", "node%2Fname").is_some());
+    }
 
     #[test]
     fn paths_are_encoded_one_segment_per_name() {

@@ -31,6 +31,7 @@ impl ModeRoute<'_> {
                 let target = carry.target.as_str();
                 // Verify both ends on the same samples before and after PUT.
                 if matches!(group, "GLOBAL" | "" | "." | "..")
+                    || ClashRequest::try_select(group, target).is_none()
                     || group.chars().any(char::is_control)
                     || choices.selector_route("GLOBAL", Some(target))? != GlobalRoute::Confirmed
                 {
@@ -51,8 +52,8 @@ impl ModeRoute<'_> {
 
     fn request(self) -> Option<ClashRequest> {
         match self {
-            Self::Global(target) => Some(ClashRequest::select("GLOBAL", target?)),
-            Self::Rule(carry) => Some(ClashRequest::select(&carry.group, &carry.target)),
+            Self::Global(target) => ClashRequest::try_select("GLOBAL", target?),
+            Self::Rule(carry) => ClashRequest::try_select(&carry.group, &carry.target),
         }
     }
 }

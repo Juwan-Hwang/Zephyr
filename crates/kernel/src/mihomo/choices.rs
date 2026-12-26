@@ -299,11 +299,14 @@ impl Choices {
                 continue;
             }
             // URL path segments must not collapse or normalize to another group.
-            if matches!(name.as_str(), "." | "..") || name.chars().any(char::is_control) {
+            if matches!(name.as_str(), "." | "..")
+                || name.chars().any(char::is_control)
+                || ClashRequest::try_select(name, "").is_none()
+            {
                 return None;
             }
             let request = match wanted {
-                Some(member) => ClashRequest::select(name, member),
+                Some(member) => ClashRequest::try_select(name, member)?,
                 None if automatic => ClashRequest::release_pin(name),
                 None => return None,
             };

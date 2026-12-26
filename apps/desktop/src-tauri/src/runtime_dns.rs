@@ -224,10 +224,7 @@ fn changed_selector_choices_inner<'a>(
 }
 
 pub(crate) fn controller_name_requires_collection(name: &str) -> bool {
-    matches!(name, "." | "..")
-        || name.as_bytes().windows(3).any(|part| {
-            matches!(part, [b'%', first, second] if first.is_ascii_hexdigit() && second.is_ascii_hexdigit())
-        })
+    matches!(name, "." | "..") || ClashRequest::try_select(name, "").is_none()
 }
 
 fn validate_selection_group_name(group: &str) -> Result<(), String> {
