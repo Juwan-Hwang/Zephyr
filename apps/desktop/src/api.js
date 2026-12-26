@@ -23,7 +23,7 @@ let requests = new AbortController();
 let sessionRead = 0;
 /** @type {import('./kernel-client/session.js').RunRef|null} */
 let latestRun = null;
-/** @type {{info: any, facts: any}|null} Controller credentials stay private. */
+/** @type {{info: any, facts: any, activeConfig: string|null}|null} Controller credentials stay private. */
 let published = null;
 
 /** @type {boolean} 内核是否可达（连接未被拒绝） */
@@ -438,7 +438,8 @@ export async function refreshKernelSession({ invalidate = false, receipt } = {})
       && (run ? previous.run && covers(previous.run, run) : !previous.run)
       && (controller ? BASE_URL === 'http://127.0.0.1:' + controller.port && _state.secret === controller.secret : !BASE_URL);
     if (run) latestRun = Object.freeze(run);
-    published = Object.freeze({ info: Object.freeze(info), facts: Object.freeze(facts) });
+    const activeConfig = typeof response.activeConfig === 'string' ? response.activeConfig : null;
+    published = Object.freeze({ info: Object.freeze(info), facts: Object.freeze(facts), activeConfig });
     if (!unchanged) replaceTransport(controller, info.caps?.control !== 'ClashMihomo');
     appStore.set('kernel', info.kind);
     return published;
@@ -1731,7 +1732,7 @@ export async function restartCore(configPath, customArgs = []) {
   }
   replaceControllerSession(coreResult);
   appStore.set('kernel', coreResult.kernel ?? 'mihomo');
-  Bus.emit(Events.CORE_RESTARTED, { activeConfig: coreResult.active_config });
+  Bus.emit(Events.CORE_RESTARTED, { activeConfig: coreResult.active_config, trafficUpdated: true });
   return coreResult;
 }
 

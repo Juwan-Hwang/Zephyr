@@ -269,3 +269,36 @@ describe('managed controller fixtures shared with Rust', () => {
         expect(new URL(fetch.mock.calls[0][0]).searchParams.get('url')).toBe('https://local.invalid');
     });
 });
+
+describe('resume invalidation', () => {
+    function ordinary(instance, apply) {
+        const result = snapshot(instance, apply);
+        result.activeConfig = 'confirmed.yaml';
+        const kind = 'mihomo';
+        Object.assign(result.info, { kind, caps: { kind, control: 'ClashMihomo' }, evidence: { level: 'applied' } });
+        return result;
+    }
+
+    it('restores only the authorized profile and rechecks ownership after asynchronous work', async () => {
+        const previous = ordinary(3, 1);
+        const invoke = vi.fn().mockResolvedValueOnce(previous).mockResolvedValueOnce(ordinary(3, 2));
+        const client = await setup(invoke);
+        const run = { ...previous.info.run, activeConfig: 'injected.yaml', ...first };
+        const session = await client.resumedSession(run);
+        expect(session.activeConfig).toBe('confirmed.yaml');
+        expect(client.ownsResume(run)).toBe(true);
+        await client.getConnections();
+        expect(fetch.mock.calls[0][1].headers.Authorization).toBe('Bearer new-token');
+        await client.refreshKernelSession();
+        expect(client.ownsResume(run)).toBe(false);
+    });
+
+    it('does not run ordinary recovery for an extension or an old or missing generation', async () => {
+        const invoke = vi.fn().mockResolvedValueOnce(snapshot()).mockResolvedValue(ordinary(4, 2));
+        const client = await setup(invoke);
+        for (const run of [snapshot().info.run, null, ordinary(4, 1).info.run, ordinary(3, 2).info.run]) {
+            expect(await client.resumedSession(run)).toBeNull();
+        }
+        expect(client.currentKernelSession().info.run).toEqual(ordinary(4, 2).info.run);
+    });
+});

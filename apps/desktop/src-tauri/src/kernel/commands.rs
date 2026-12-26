@@ -182,9 +182,14 @@ impl Session {
         } else {
             zephyr_kernel::control::RuntimeFacts::UNKNOWN
         };
-        let active_config = info
-            .run
-            .and_then(|_| core.last_config_path().map(str::to_owned));
+        let active_config =
+            info.run
+                .and_then(|_| match core.extension_session().map(|s| &s.mode) {
+                    #[cfg(target_os = "linux")]
+                    Some(Mode::Managed { binding, .. }) => Some(binding.profile.clone()),
+                    Some(Mode::Native { .. }) => None,
+                    None => core.last_config_path().map(str::to_owned),
+                });
         Self {
             info,
             facts,

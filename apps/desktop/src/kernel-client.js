@@ -5,9 +5,26 @@
  * Host commands unrelated to the kernel stay in api.js.
  */
 import { COMMANDS } from '@zephyr/shared';
-import { invoke, invokeWithStartTicket, refreshKernelSession } from './api.js';
+import { validRun, covers } from './kernel-client/session.js';
+import { invoke, invokeWithStartTicket, refreshKernelSession, currentKernelSession } from './api.js';
 
 export const transport = 'direct-clash';
+
+/** A wake event can arrive after a profile switch. Only an authenticated
+ * snapshot of that exact ordinary run may start profile recovery.
+ * @param {unknown} run
+ */
+export function ownsResume(run) {
+    const current = currentKernelSession()?.info;
+    return validRun(run) && current?.caps?.control === 'ClashMihomo' && validRun(current.run)
+        && covers(current.run, run) && covers(run, current.run);
+}
+
+/** @param {unknown} run */
+export async function resumedSession(run) {
+    const session = await refreshKernelSession();
+    return session && ownsResume(run) ? session : null;
+}
 
 export function getKernelInfo() {
     return invoke(COMMANDS.GET_KERNEL_INFO);

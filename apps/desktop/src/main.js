@@ -38,17 +38,10 @@ import {
   getCurrentWindow,
   invoke,
   listen,
-  setBaseUrl,
-  setSecret,
-  setCoreReachable,
-  noteCoreReplaced,
+  replaceControllerSession,
   setLatencyTestUrl,
 } from './api.js';
-import {
-  setBaseUrl as setWsBaseUrl,
-  setSecret as setWsSecret,
-} from './websocket.js';
-import { connectTraffic } from './kernel-client.js';
+import { connectTraffic, ownsResume, resumedSession, refreshKernelSession } from './kernel-client.js';
 import {
   translations,
   applyTranslations,
@@ -382,8 +375,6 @@ function handleStartupRebuildResult(applyResult, elapsed) {
  */
 
 async function startCoreAndConfigure() {
-  /** @type {string|null} */
-  let secret = null;
   try {
     const tGetSettings = performance.now();
     const settings = await invoke(COMMANDS.GET_SETTINGS);
@@ -417,6 +408,15 @@ async function startCoreAndConfigure() {
     try {
       coreResult = await invoke(COMMANDS.START_CORE, startArgs);
     } catch (startErr) {
+      // The ordinary scheduler declines to start over a recovered extension.
+      // Only attach to the published run. Never apply the bundled overlays.
+      const live = await refreshKernelSession();
+      if (live?.info.run && (live.info.native || live.info.evidence.level === 'managed_ready')) {
+        windowReattached = true;
+        appStore.set('noSubscription', live.activeConfig === null);
+        noteRunningProfile(live.activeConfig);
+        return true;
+      }
       coreResult = await retryStartWithoutTun(settings, startArgs, startErr);
     }
     apiLogger.info(`[Zephyr] start_core: +${(performance.now() - tStartCore).toFixed(0)}ms`);
@@ -438,14 +438,7 @@ async function startCoreAndConfigure() {
     // config) the core loaded, so choices are not saved under the stored one.
     if (coreResult && 'active_config' in coreResult) noteRunningProfile(coreResult.active_config);
 
-    secret = coreResult.secret;
-    const port = coreResult.port;
-
-    setBaseUrl(`http://127.0.0.1:${port}`);
-    setWsBaseUrl(`ws://127.0.0.1:${port}`);
-    setSecret(secret || '');
-    setWsSecret(secret || '');
-    setCoreReachable(true);
+    replaceControllerSession(coreResult);
 
     windowReattached = shouldSkipStartupAutoApply(coreResult);
 
@@ -798,7 +791,7 @@ async function initApp() {
   });
 
   // 9b. Reconnect traffic stream when core restarts
-  const _unsubCoreRestarted = Bus.on(Events.CORE_RESTARTED, (/** @type {{ handle?: any }} */ { handle } = {}) => {
+  const _unsubCoreRestarted = Bus.on(Events.CORE_RESTARTED, (/** @type {{ handle?: any, trafficUpdated?: boolean }} */ { handle, trafficUpdated } = {}) => {
     // If forceReconnect() returned a new handle (fallback path), adopt it.
     if (handle) {
       // Close the existing handle first to prevent resource leaks,
@@ -807,7 +800,7 @@ async function initApp() {
         _trafficWsHandle.close();
       }
       _trafficWsHandle = handle;
-    } else if (_trafficWsHandle) {
+    } else if (_trafficWsHandle && !trafficUpdated) {
       _trafficWsHandle.reconnect();
     }
   });
@@ -818,23 +811,10 @@ async function initApp() {
   Bus.on(Events.CORE_RESTARTED, countRestart);
   registerCleanup(() => Bus.off(Events.CORE_RESTARTED, countRestart));
   listen('core-restarted-after-resume', async (/** @type {any} */ event) => {
-    const r = event?.payload;
-    noteCoreReplaced();
-    if (r?.kernel) appStore.set('kernel', r.kernel);
-    if (r?.port) {
-      setBaseUrl(`http://127.0.0.1:${r.port}`);
-      setWsBaseUrl(`ws://127.0.0.1:${r.port}`);
-    }
-    if (typeof r?.secret === 'string') {
-      setSecret(r.secret);
-      setWsSecret(r.secret);
-    }
-    // A new core answers: polling that slowed down while it was unreachable
-    // (refused requests during sleep) goes back to its normal pace, as after restartCore().
-    setCoreReachable(true);
-    // With the loaded profile (null: none, the minimal config), as restartCore()
-    // reports it, so the no-subscription state follows.
-    Bus.emit(Events.CORE_RESTARTED, { activeConfig: r?.active_config });
+    const run = event?.payload?.run;
+    const session = await resumedSession(run);
+    if (!session) return;
+    Bus.emit(Events.CORE_RESTARTED, { activeConfig: session.activeConfig, trafficUpdated: true });
     const restart = coreRestarts;
     // Recover under the same lock as a profile switch, so one can't start
     // halfway and get this profile's node applied to it. One already running
@@ -842,11 +822,13 @@ async function initApp() {
     // Re-checked after each wait: another operation can take the lock
     // between the release and this continuation.
     while (appStore.get('isNetworkUpdating')) await networkIdle();
-    if (restart !== coreRestarts) return;
+    if (restart !== coreRestarts || !ownsResume(run)) return;
     appStore.set('isNetworkUpdating', true);
     try {
       const { postRestartRecovery } = await import('./ui/lifecycle.js');
-      await postRestartRecovery(await resumeRecoveryConfig(r?.active_config));
+      if (!ownsResume(run)) return;
+      const profile = await resumeRecoveryConfig(session.activeConfig, run);
+      if (ownsResume(run)) await postRestartRecovery(profile);
     } catch (err) {
       apiLogger.warn('Recovery after the resume restart failed', err);
     } finally {
@@ -983,9 +965,10 @@ function networkIdle() {
  * the saved profile, as at startup. Null (the minimal config) has no saved
  * selection to restore.
  * @param {string | null | undefined} active
+ * @param {unknown} run
  * @returns {Promise<string>}
  */
-async function resumeRecoveryConfig(active) {
+async function resumeRecoveryConfig(active, run) {
   if (active === null) return '';
   /** @type {any} */
   let settings = null;
@@ -994,6 +977,7 @@ async function resumeRecoveryConfig(active) {
   } catch (err) {
     apiLogger.warn('Could not read settings after the resume restart', err);
   }
+  if (!ownsResume(run)) return '';
   if (typeof active !== 'string' || !active) return activeProfile(settings, 'config.yaml');
   if (settings?.last_config === active) {
     // The core runs the stored profile again: no unsaved one is running.
@@ -1001,10 +985,12 @@ async function resumeRecoveryConfig(active) {
   } else if (settings) {
     try {
       await invoke(COMMANDS.UPDATE_LAST_CONFIG, { configName: active });
+      if (!ownsResume(run)) return '';
       noteActiveProfile(active, true);
       // The refresh that follows must not mark the old profile active from the cache.
       invalidateSettingsCache();
     } catch (err) {
+      if (!ownsResume(run)) return '';
       noteActiveProfile(active, false);
       apiLogger.warn(`Failed to update last_config after the resume fallback: ${err}`);
     }
