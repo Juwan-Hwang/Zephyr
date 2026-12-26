@@ -1126,23 +1126,58 @@ fn assert_rotation(previous: &managed::AuditedConfig, current: &managed::Audited
     assert!(previous.fake_ip_database().is_some());
 }
 
-async fn temporary_direct(
-    child: &ManagedChild,
-    config: &managed::AuditedConfig,
-) -> std::io::Result<()> {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let host = config.host().unwrap();
-    let mut stream = child
-        .connect_loopback(host.controller_port, deadline())
-        .await
-        .ok_or(std::io::ErrorKind::NotConnected)?;
-    let body = r#"{"mode":"direct"}"#;
-    let request = format!("PATCH /configs HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", host.secret, body.len());
-    stream.write_all(request.as_bytes()).await?;
-    let mut status = [0; 12];
-    timeout(Duration::from_secs(3), stream.read_exact(&mut status)).await??;
-    assert_eq!(&status, b"HTTP/1.1 204");
-    Ok(())
+fn check_managed_foreground(
+    state: &std::sync::Mutex<crate::core_manager::CoreData>,
+    archived: &managed::AuditedConfig,
+    mixed: u16,
+) -> std::io::Result<super::foreground::Capture> {
+    use super::{foreground::Capture, network};
+    use crate::kernel::control::ready::write_primary;
+    use zephyr_kernel::ClashRequest;
+    let runtime = tokio::runtime::Handle::current();
+    let (sample, peer, proxy) = {
+        let core = state.lock().unwrap();
+        let net = network::revision();
+        assert!(Capture::read(&core, net.wrapping_add(1)).is_none());
+        (
+            Capture::read(&core, net).unwrap(),
+            core.process()
+                .unwrap()
+                .primary_peer(core.run_ref().unwrap()),
+            crate::kernel::providers::ManagedProxy::capture(&core).unwrap(),
+        )
+    };
+    let host = archived.host().unwrap();
+    let change = |request: ClashRequest| {
+        runtime
+            .block_on(write_primary(
+                &peer,
+                host.controller_port,
+                host.secret,
+                &request,
+                deadline(),
+                || true,
+            ))
+            .unwrap();
+    };
+    let stream = runtime.block_on(preserved_stream(mixed))?;
+    let initial = sample.delivered(deadline()).unwrap();
+    assert!(initial
+        .iter()
+        .any(|s| s.pair().group == "GLOBAL" && s.pair().member == "DIRECT"));
+    assert!(sample.delivered(Instant::now()).is_none());
+    change(ClashRequest::select("GLOBAL", "REJECT"));
+    assert!(sample.delivered(deadline()).is_none());
+    change(ClashRequest::select("GLOBAL", "DIRECT"));
+    assert!(sample.delivered(deadline()).unwrap() == initial);
+    change(ClashRequest::patch_mode("direct"));
+    assert!(runtime.block_on(proxy.connect(deadline())).is_none());
+    assert!(sample.delivered(deadline()).is_none());
+    change(ClashRequest::patch_mode("rule"));
+    assert!(sample.delivered(deadline()).unwrap() == initial);
+    assert!(sample.current(&state.lock().unwrap()));
+    runtime.block_on(prove_stream(stream))?;
+    Ok(sample)
 }
 
 fn check_managed_publication(
@@ -1820,13 +1855,9 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         assert_eq!(host.slot.stable(&stable)?.unwrap().snapshot, base);
         runtime.block_on(check_destination(mixed, &control, true))?;
         runtime.block_on(check_destination(mixed, &protected, false))?;
-        let child = ManagedChild(Arc::clone(&state.lock().unwrap().process().unwrap().0));
-        let proxy =
-            crate::kernel::providers::ManagedProxy::capture(&state.lock().unwrap()).unwrap();
-        runtime.block_on(temporary_direct(&child, &archived))?;
-        assert!(runtime.block_on(proxy.connect(deadline())).is_none());
-        let retiring = child.identity();
-        drop(child);
+        let sample = check_managed_foreground(&state, &archived, mixed)?;
+        runtime.block_on(check_destination(mixed, &protected, false))?;
+        let retiring = state.lock().unwrap().process().unwrap().identity();
         // B has a different protocol, no controller and no managed rules.
         // Its timer remains pending when C supersedes it.
         let fallback = displaced.stable(&stable)?;
@@ -1848,6 +1879,8 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let trial_snapshot = trial.snapshot;
         let pid = trial.child.identity();
         displaced.publish_replacing(trial, (), fallback)?;
+        assert!(!sample.current(&state.lock().unwrap()));
+        assert!(sample.delivered(deadline()).is_none());
         let trial_stop = state
             .lock()
             .unwrap()

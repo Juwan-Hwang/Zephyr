@@ -14,12 +14,23 @@ use zephyr_kernel::recovery::{Journal, Snapshot};
 use zephyr_kernel_install::recovery::SealedSnapshot;
 
 #[cfg(target_os = "linux")]
-use crate::kernel::supervisor::bundled;
+use crate::kernel::supervisor::{bundled, foreground};
+
+#[cfg(target_os = "linux")]
+enum Evidence {
+    Ordinary(bundled::Observation, Arc<RecoverySource>),
+    Managed(Box<foreground::Capture>),
+}
+
+#[cfg(target_os = "linux")]
+fn deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(5)
+}
 
 pub(super) struct Origin {
     base: Base,
     #[cfg(target_os = "linux")]
-    bundled: Option<(bundled::Observation, Arc<RecoverySource>)>,
+    evidence: Option<Evidence>,
 }
 
 pub(super) struct Previous<'a> {
@@ -57,9 +68,22 @@ impl Origin {
                 return Ok((
                     Self {
                         base,
-                        bundled: Some((observation, source)),
+                        evidence: Some(Evidence::Ordinary(observation, source)),
                     },
                     Some(sealed),
+                ));
+            }
+            if state.native_session().is_none() {
+                let managed =
+                    foreground::Capture::read(&state, base.network).ok_or(Issue::Stale)?;
+                drop(state);
+                managed.delivered(deadline()).ok_or(Issue::Unconfirmed)?;
+                return Ok((
+                    Self {
+                        base,
+                        evidence: Some(Evidence::Managed(Box::new(managed))),
+                    },
+                    None,
                 ));
             }
         }
@@ -69,7 +93,7 @@ impl Origin {
             Self {
                 base,
                 #[cfg(target_os = "linux")]
-                bundled: None,
+                evidence: None,
             },
             None,
         ))
@@ -83,7 +107,7 @@ impl Origin {
         journal: &Journal,
     ) -> Result<(SessionOwner<'a, R>, Option<Arc<RecoverySource>>), Failure> {
         #[cfg(target_os = "linux")]
-        if let Some((observation, source)) = &self.bundled {
+        if let Some(Evidence::Ordinary(observation, source)) = &self.evidence {
             if journal.active().is_some()
                 || journal.resume() != zephyr_kernel::recovery::Resume::Normal
             {
@@ -114,9 +138,14 @@ impl Origin {
     /// before entering the synchronous configuration section.
     pub fn reconfirm(&self) -> Result<(), Issue> {
         #[cfg(target_os = "linux")]
-        if let Some((observation, _)) = &self.bundled {
-            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            if !tokio::runtime::Handle::current().block_on(observation.reconfirm(until)) {
+        if let Some(evidence) = &self.evidence {
+            let confirmed = match evidence {
+                Evidence::Ordinary(observation, _) => {
+                    tokio::runtime::Handle::current().block_on(observation.reconfirm(deadline()))
+                }
+                Evidence::Managed(capture) => capture.delivered(deadline()).is_some(),
+            };
+            if !confirmed {
                 return Err(Issue::Stale);
             }
         }
@@ -126,19 +155,31 @@ impl Origin {
     pub fn current(&self, state: &CoreData) -> Result<Option<Snapshot>, Issue> {
         self.base.require(Base::capture(state)?)?;
         #[cfg(target_os = "linux")]
-        if let Some((observation, source)) = &self.bundled {
+        if let Some(Evidence::Ordinary(observation, source)) = &self.evidence {
             return observation
                 .verified()
                 .current(state)
                 .then_some(Some(source.snapshot))
                 .ok_or(Issue::Stale);
         }
-        let active = state.extension_session();
-        if active.is_some() != self.base.run.is_some()
-            || state.process().is_some() != active.is_some()
-        {
-            return Err(Issue::Unconfirmed);
+        #[cfg(target_os = "linux")]
+        if let Some(Evidence::Managed(capture)) = &self.evidence {
+            return state
+                .extension_session()
+                .filter(|_| capture.current(state))
+                .map(|session| Some(session.snapshot))
+                .ok_or(Issue::Stale);
         }
-        Ok(active.map(|session| session.snapshot))
+        match (self.base.run, state.process(), state.extension_session()) {
+            (None, None, None) => Ok(None),
+            (Some(run), Some(child), Some(session))
+                if session.owner.run == run
+                    && run.durable().ok() == Some(session.snapshot.run)
+                    && child.native_current(session.owner) =>
+            {
+                Ok(Some(session.snapshot))
+            }
+            _ => Err(Issue::Unconfirmed),
+        }
     }
 }
