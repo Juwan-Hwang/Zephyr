@@ -18,7 +18,7 @@ use super::{CoreState, MAX_RESPONSE_SIZE};
 #[allow(unused_imports)]
 use crate::emit_warn;
 use crate::kernel::control::ClashApi;
-use zephyr_kernel::{ClashDialect, ClashRequest};
+use zephyr_kernel::{control::GlobalRoute, ClashDialect, ClashRequest};
 
 fn build_http_client_with_proxy(
     user_agent: Option<&str>,
@@ -208,12 +208,28 @@ pub(crate) fn core_running_from(started: bool, has_process: bool, has_port: bool
 
 /// The running core's controller and a client for it.
 struct CoreController {
+    run: crate::kernel::state::RunRef,
     client: reqwest::Client,
     port: u16,
     secret: String,
 }
 
 impl CoreController {
+    fn current(&self, app: &AppHandle) -> bool {
+        let state = app.state::<CoreState>();
+        state.0.lock().is_ok_and(|core| {
+            core.run_ref() == Some(self.run)
+                && !core.runtime_reload_unconfirmed()
+                && core.started_at().is_some()
+                && core.last_port() == Some(self.port)
+                && core.last_secret() == self.secret
+                && core.extension_session().is_none()
+                && core
+                    .process()
+                    .is_some_and(|child| child.bundled_current(self.run))
+        })
+    }
+
     fn request(&self, request: &ClashRequest) -> reqwest::RequestBuilder {
         ClashApi::new(self.port, &self.secret).request(&self.client, request)
     }
@@ -222,17 +238,30 @@ impl CoreController {
 /// 获取 mihomo API 的客户端、端口和 secret。
 /// 失败时返回 None（核心未运行或端口未就绪）。
 fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
-    let (started, has_process, port, secret) = {
+    let (started, has_process, port, secret, run) = {
         let state = app.state::<CoreState>();
         let guard = state
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let run = guard.run_ref()?;
+        if guard.extension_session().is_some()
+            || guard.kernel() != zephyr_kernel::KernelKind::Mihomo
+            || guard.runtime_reload_unconfirmed()
+            || guard.instance_revision() != run.instance
+            || guard.last_secret().is_empty()
+            || guard
+                .process()
+                .is_some_and(|child| !child.bundled_current(run))
+        {
+            return None;
+        }
         (
             guard.started_at().is_some(),
             guard.process().is_some(),
             guard.last_port(),
             guard.last_secret().to_owned(),
+            run,
         )
     };
     if !started {
@@ -254,10 +283,12 @@ fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
 
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(1000))
         .build()
         .ok()?;
     Some(CoreController {
+        run,
         client,
         port: api_port,
         secret,
@@ -268,6 +299,10 @@ fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
 /// 失败时返回 None，调用方可据此跳过 global 回退。
 async fn get_mihomo_mode(app: &AppHandle) -> Option<String> {
     let controller = mihomo_base_api(app)?;
+    mode_at(&controller).await
+}
+
+async fn mode_at(controller: &CoreController) -> Option<String> {
     let resp = controller
         .request(&ClashRequest::get_configs())
         .send()
@@ -295,41 +330,48 @@ const fn canonicalize_mode(mode: &str) -> Option<&'static str> {
 }
 
 /// 通过 mihomo API 切换代理模式。失败时返回 None。
-async fn set_mihomo_mode(app: &AppHandle, mode: &str) -> Option<()> {
-    let canonical = canonicalize_mode(mode).unwrap_or(mode);
-    let controller = mihomo_base_api(app)?;
+async fn set_mihomo_mode(controller: &CoreController, mode: &str) -> Option<()> {
+    let canonical = canonicalize_mode(mode)?;
     let resp = controller
         .request(&ClashRequest::patch_mode(canonical))
-        .send()
-        .await
-        .ok()?;
-    resp.status().is_success().then_some(())
-}
-
-/// 查询 mihomo /proxies，获取主策略组当前激活的代理节点名以及 GLOBAL 组当前的选中项。
-async fn get_mihomo_active_node_and_global_now(
-    app: &AppHandle,
-) -> Option<(String, Option<String>)> {
-    let controller = mihomo_base_api(app)?;
-    let resp = controller
-        .request(&ClashRequest::proxies())
         .send()
         .await
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
-    let proxies = body.get("proxies")?.as_object()?;
-    select_global_candidate(proxies)
+    (mode_at(controller).await.as_deref() == Some(canonical)).then_some(())
 }
 
-/// 通过 mihomo REST API 设置策略组的选中项。
-/// 返回 Ok(()) 表示成功；Err(true) 表示永久性客户端错误（4xx，如目标节点或策略组不存在）；Err(false) 表示暂态错误。
-async fn set_mihomo_proxy_group(app: &AppHandle, group: &str, name: &str) -> Result<(), bool> {
-    set_mihomo_proxy_group_outcome(app, group, name)
+/// 查询 mihomo /proxies，获取主策略组当前激活的代理节点名以及 GLOBAL 组当前的选中项。
+async fn get_mihomo_active_node_and_global_now(
+    controller: &CoreController,
+) -> Option<(String, Option<String>)> {
+    let bytes = global_sample(controller).await?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let proxies = body.get("proxies")?.as_object()?;
+    let (target, now) = select_global_candidate(proxies)?;
+    ClashDialect::Mihomo.global_route(&bytes, Some(&target))?;
+    Some((target, now))
+}
+
+async fn global_sample(controller: &CoreController) -> Option<Vec<u8>> {
+    let mut response = controller
+        .request(&ClashRequest::proxies())
+        .send()
         .await
-        .map_err(|failure| failure == GroupSwitchFailure::Missing)
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len().checked_add(chunk.len())? > MAX_RESPONSE_SIZE {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(bytes)
 }
 
 /// Why a proxy group switch did not go through.
@@ -343,17 +385,6 @@ enum GroupSwitchFailure {
     /// Sent, but no answer came back (a timeout, a lost reply): the core may
     /// have switched.
     Unconfirmed,
-}
-
-async fn set_mihomo_proxy_group_outcome(
-    app: &AppHandle,
-    group: &str,
-    name: &str,
-) -> Result<(), GroupSwitchFailure> {
-    let Some(controller) = mihomo_base_api(app) else {
-        return Err(GroupSwitchFailure::NotApplied);
-    };
-    set_mihomo_proxy_group_at(&controller, group, name).await
 }
 
 async fn set_mihomo_proxy_group_at(
@@ -994,33 +1025,15 @@ async fn restore_core_state(
     candidate_node: Option<&str>,
     deadline: Option<std::time::Instant>,
     on_drop: bool,
-    core_started_at: Option<std::time::Instant>,
+    run: crate::kernel::state::RunRef,
     user_mode_generation: Option<u64>,
     user_node_generation: Option<u64>,
 ) {
-    let check_core_alive = || -> bool {
-        if let Some(expected_started_at) = core_started_at {
-            let state = app.state::<CoreState>();
-            let guard = state
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.started_at() != Some(expected_started_at) {
-                return false;
-            }
-        }
-        true
-    };
-
-    if !check_core_alive() {
-        // Do not delete the recovery marker from disk: if the core restarted,
-        // background/startup reconciliation needs the marker to restore the new core.
-        *orig_mode = None;
-        *orig_global_now = None;
+    let Some(controller) = mihomo_base_api(app) else {
         return;
-    }
-
-    if mihomo_base_api(app).is_none() {
+    };
+    let check_core_alive = || controller.run == run && controller.current(app);
+    if !check_core_alive() {
         return;
     }
 
@@ -1098,12 +1111,15 @@ async fn restore_core_state(
                     return None;
                 }
                 // If user changed Mihomo's mode away from "global" during download, do not overwrite it.
-                if let Some(live_mode) = get_mihomo_mode(app).await {
+                if let Some(live_mode) = mode_at(&controller).await {
                     if !live_mode.eq_ignore_ascii_case("global") {
                         return Some(());
                     }
                 }
-                set_mihomo_mode(app, target).await
+                if !check_core_alive() {
+                    return None;
+                }
+                set_mihomo_mode(&controller, target).await
             })
             .await;
 
@@ -1137,7 +1153,7 @@ async fn restore_core_state(
     // 避免在 global 模式下将节点切换回原节点（如 DIRECT）导致流量直接直连泄露。
     if mode_is_safe && orig_mode.is_none() {
         if let Some(orig_node) = orig_global_now.clone() {
-            let is_currently_global = get_mihomo_mode(app)
+            let is_currently_global = mode_at(&controller)
                 .await
                 .map(|m| m.eq_ignore_ascii_case("global"))
                 .unwrap_or(false);
@@ -1158,7 +1174,7 @@ async fn restore_core_state(
             });
             if user_changed_node {
                 *orig_global_now = None;
-            } else if let Some(live_now) = get_mihomo_proxy_group_now(app, "GLOBAL").await {
+            } else if let Some(live_now) = get_mihomo_proxy_group_at(&controller, "GLOBAL").await {
                 if let Some(cand) = candidate_node {
                     if live_now != cand {
                         *orig_global_now = None;
@@ -1193,7 +1209,7 @@ async fn restore_core_state(
                 }) {
                     return Some(());
                 }
-                let current_selection = get_mihomo_proxy_group_now(app, "GLOBAL").await;
+                let current_selection = get_mihomo_proxy_group_at(&controller, "GLOBAL").await;
                 let Some(live_now) = current_selection else {
                     // Failed to read current selection; retry verification rather than blindly issuing PUT
                     return None;
@@ -1205,7 +1221,10 @@ async fn restore_core_state(
                 } else if live_now == orig_node {
                     return Some(());
                 }
-                match set_mihomo_proxy_group(app, "GLOBAL", &orig_node).await {
+                if !check_core_alive() {
+                    return None;
+                }
+                match set_mihomo_proxy_group_at(&controller, "GLOBAL", &orig_node).await {
                     Ok(()) => {
                         // Defense in depth: the restore PUT and user switches are
                         // serialized by `GLOBAL_MODE_LOCK`, but re-check the
@@ -1218,11 +1237,11 @@ async fn restore_core_state(
                         }
                         Some(())
                     }
-                    Err(true) => {
+                    Err(GroupSwitchFailure::Missing) => {
                         is_missing_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         None
                     }
-                    Err(false) => None,
+                    Err(GroupSwitchFailure::Unconfirmed | GroupSwitchFailure::NotApplied) => None,
                 }
             })
             .await;
@@ -1239,7 +1258,7 @@ async fn restore_core_state(
                     crate::emit_warn!(
                         Core,
                         CORE_GLOBAL_RESTORE_FAILED,
-                        "Original GLOBAL proxy group selection '{orig_node}' no longer exists in proxies; clearing restore marker"
+                        "Original GLOBAL proxy group selection no longer exists in proxies; clearing restore marker"
                     );
                 }
                 *orig_global_now = None;
@@ -1247,13 +1266,13 @@ async fn restore_core_state(
                 crate::emit_warn!(
                     Core,
                     CORE_GLOBAL_RESTORE_DROPPED,
-                    "Failed to restore original GLOBAL proxy group selection '{orig_node}' on drop"
+                    "Failed to restore original GLOBAL proxy group selection on drop"
                 );
             } else if !deferred {
                 crate::emit_warn!(
                     Core,
                     CORE_GLOBAL_RESTORE_FAILED,
-                    "Failed to restore original GLOBAL proxy group selection '{orig_node}'"
+                    "Failed to restore original GLOBAL proxy group selection"
                 );
             }
         }
@@ -1653,6 +1672,10 @@ async fn reconcile_global_mode_restore_inner(
         return InnerReconcileOutcome::Completed;
     };
 
+    let Some(controller) = mihomo_base_api(app) else {
+        return InnerReconcileOutcome::CoreUnavailable;
+    };
+    let run = controller.run;
     let mut orig_mode = marker.orig_mode;
     let mut orig_global_now = marker.orig_global_now;
     let candidate_node = marker.candidate_node;
@@ -1763,13 +1786,6 @@ async fn reconcile_global_mode_restore_inner(
         return InnerReconcileOutcome::Completed;
     }
 
-    let core_started_at = app
-        .state::<CoreState>()
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .started_at();
-
     if let Some(dl) = deadline {
         if dl
             .saturating_duration_since(std::time::Instant::now())
@@ -1821,7 +1837,7 @@ async fn reconcile_global_mode_restore_inner(
         candidate_node.as_deref(),
         deadline,
         false,
-        core_started_at,
+        run,
         None,
         Some(current_generation),
     )
@@ -1956,7 +1972,7 @@ pub async fn reconcile_global_mode_restore_with_deadline(
 
 /// Drop guard: 在发出 mode 切换前先行构造 guard。
 /// 即使后续的 `set_mihomo_mode`、`get_mihomo_active_node_and_global_now`、
-/// `set_mihomo_proxy_group`、sleep 或 download 任务被超时取消（Cancel），
+/// `set_mihomo_proxy_group_at`、sleep 或 download 任务被超时取消（Cancel），
 /// 也能在 drop 时恢复 core 的原模式和原节点选择，并在恢复执行期间持续持有互斥锁。
 struct ModeRestoreGuard {
     app: tauri::AppHandle,
@@ -1964,7 +1980,7 @@ struct ModeRestoreGuard {
     orig_global_now: Option<String>,
     candidate_node: Option<String>,
     lock_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-    core_started_at: Option<std::time::Instant>,
+    run: crate::kernel::state::RunRef,
     user_mode_generation: Option<u64>,
     user_node_generation: Option<u64>,
     switch_dispatched: bool,
@@ -1977,7 +1993,7 @@ impl Drop for ModeRestoreGuard {
         let mut orig_global_now = self.orig_global_now.take();
         let candidate_node = self.candidate_node.take();
         let lock_guard = self.lock_guard.take();
-        let core_started_at = self.core_started_at;
+        let run = self.run;
         let user_mode_generation = self.user_mode_generation;
         let user_node_generation = self.user_node_generation;
         if orig_mode.is_some() || orig_global_now.is_some() {
@@ -2000,7 +2016,7 @@ impl Drop for ModeRestoreGuard {
                         candidate_node.as_deref(),
                         None,
                         true,
-                        core_started_at,
+                        run,
                         user_mode_generation,
                         user_node_generation,
                     )
@@ -2013,7 +2029,7 @@ impl Drop for ModeRestoreGuard {
                 crate::emit_warn!(
                     Core,
                     CORE_MODE_RESTORE_DROPPED,
-                    "No Tokio runtime available in Drop; mihomo mode '{orig_mode:?}' and GLOBAL selection '{orig_global_now:?}' were not restored"
+                    "No runtime available for restoring the previous mode and selection"
                 );
             }
         } else {
@@ -2289,11 +2305,14 @@ async fn try_global_mode_tier(
         }
     }
 
-    let orig_mode = get_mihomo_mode(app).await.ok_or_else(|| {
+    let controller = mihomo_base_api(app).ok_or_else(|| {
+        DownloadStreamError::Transport("Global-mode: No confirmed bundled controller".to_owned())
+    })?;
+    let orig_mode = mode_at(&controller).await.ok_or_else(|| {
         DownloadStreamError::Transport("Global-mode: Failed to get current Mihomo mode".to_owned())
     })?;
 
-    let (active_node, global_now) = get_mihomo_active_node_and_global_now(app)
+    let (active_node, global_now) = get_mihomo_active_node_and_global_now(&controller)
         .await
         .ok_or_else(|| {
             DownloadStreamError::Transport(
@@ -2329,14 +2348,13 @@ async fn try_global_mode_tier(
         ));
     }
 
-    let core_started_at = {
-        let state = app.state::<CoreState>();
-        let guard = state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.started_at()
-    };
+    let run = controller.run;
+    let check_core_current = || controller.current(app);
+    if !check_core_current() {
+        return Err(DownloadStreamError::Transport(
+            "Global-mode: Controller changed".to_owned(),
+        ));
+    }
 
     // Reject a concurrent fallback before touching any state: the mode lock is
     // released during the download, so this flag provides the mutual exclusion.
@@ -2352,7 +2370,7 @@ async fn try_global_mode_tier(
         orig_global_now: None,
         candidate_node: need_node_switch.then(|| active_node.clone()),
         lock_guard: Some(lock_guard),
-        core_started_at,
+        run,
         user_mode_generation: need_mode_switch
             .then(|| USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)),
         user_node_generation: need_node_switch
@@ -2383,137 +2401,71 @@ async fn try_global_mode_tier(
         )));
     }
 
-    let check_core_current = || -> bool {
-        let state = app.state::<CoreState>();
-        let guard = state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.started_at() == core_started_at && guard.started_at().is_some()
-    };
-
-    let mode_switched = if need_mode_switch {
-        if !check_core_current() {
-            restore_guard.orig_mode = None;
-            return Err(DownloadStreamError::Transport(
-                "Global-mode: Core restarted before mode switch".to_owned(),
-            ));
-        }
-        // Arm before the call: the switch may apply even if the response is lost.
-        restore_guard.orig_mode = Some(orig_mode.clone());
-        if let Err(e) = write_global_mode_restore_marker_async(
-            app.clone(),
-            Some(orig_mode.clone()),
-            need_node_switch.then_some(orig_global_now.clone()),
-            need_node_switch.then_some(active_node.clone()),
-            true,
-            false,
+    // Arm only the step about to be sent. If cancelled after selecting,
+    // before activation, restore just the selector.
+    let interrupted = || {
+        DownloadStreamError::Transport(
+            "Global-mode: Could not confirm the requested proxy route".to_owned(),
         )
-        .await
-        {
-            restore_guard.orig_mode = None;
-            return Err(DownloadStreamError::Transport(format!(
-                "Global-mode: Failed to persist mode restore marker: {e}"
-            )));
-        }
-        if restore_guard
-            .user_mode_generation
-            .is_some_and(|g| USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g)
-        {
-            restore_guard.orig_mode = None;
-            let _ = remove_global_mode_restore_marker(app);
-            return Err(DownloadStreamError::Transport(
-                "Global-mode: User changed mode during preparation".to_owned(),
-            ));
-        }
-        restore_guard.switch_dispatched = true;
-        if set_mihomo_mode(app, "global").await.is_none() {
-            return Err(DownloadStreamError::Transport(
-                "Global-mode: Failed to switch Mihomo mode to global".to_owned(),
-            ));
-        }
-        true
-    } else {
-        false
     };
-
     if need_node_switch {
-        if !check_core_current() {
-            return Err(DownloadStreamError::Transport(
-                "Global-mode: Core restarted before node switch".to_owned(),
-            ));
-        }
-        // Arm before the call: the switch may apply even if the response is lost.
-        restore_guard.orig_global_now = Some(orig_global_now.clone());
-        if let Err(e) = write_global_mode_restore_marker_async(
+        write_global_mode_restore_marker_async(
             app.clone(),
-            need_mode_switch.then_some(orig_mode.clone()),
+            None,
             Some(orig_global_now.clone()),
             Some(active_node.clone()),
-            mode_switched,
+            false,
             true,
         )
         .await
+        .map_err(|_error| interrupted())?;
+        if !check_core_current()
+            || restore_guard.user_node_generation.is_some_and(|g| {
+                USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g
+            })
         {
-            restore_guard.orig_global_now = None;
-            return Err(DownloadStreamError::Transport(format!(
-                "Global-mode: Failed to persist node restore marker: {e}"
-            )));
+            return Err(interrupted());
         }
-        if restore_guard
-            .user_node_generation
-            .is_some_and(|g| USER_NODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g)
-        {
-            restore_guard.orig_global_now = None;
-            // The user changed the node before the fallback switch, so drop the
-            // persisted node-restore state: crash recovery must not restore the
-            // original selection when the user may have chosen the candidate
-            // node themselves. Keep mode restoration (if the mode was switched)
-            // so recovery still restores the mode; drop the marker otherwise.
-            let keep_mode = restore_guard.orig_mode.clone();
-            if let Err(e) = write_global_mode_restore_marker_async(
-                app.clone(),
-                keep_mode,
-                None,
-                None,
-                mode_switched,
-                false,
-            )
-            .await
-            {
-                crate::emit_warn!(
-                    Core,
-                    CORE_MODE_RESTORE_FAILED,
-                    "Failed to update restore marker after user node change: {e}"
-                );
-            }
-            return Err(DownloadStreamError::Transport(
-                "Global-mode: User changed node during preparation".to_owned(),
-            ));
-        }
+        restore_guard.orig_global_now = Some(orig_global_now.clone());
         restore_guard.switch_dispatched = true;
-        if set_mihomo_proxy_group(app, "GLOBAL", &active_node)
+        set_mihomo_proxy_group_at(&controller, "GLOBAL", &active_node)
             .await
-            .is_err()
-        {
-            crate::emit_warn!(
-                Core,
-                CORE_GLOBAL_SWITCH_FAILED,
-                "Failed to switch GLOBAL proxy group to '{active_node}'"
-            );
-            return Err(DownloadStreamError::Transport(format!(
-                "Global-mode: Failed to select node '{active_node}'"
-            )));
-        }
+            .map_err(|_failure| interrupted())?;
     }
-
-    // 切换后短暂等待 mihomo 生效
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
+    if need_mode_switch {
+        write_global_mode_restore_marker_async(
+            app.clone(),
+            Some(orig_mode.clone()),
+            restore_guard.orig_global_now.clone(),
+            restore_guard.candidate_node.clone(),
+            true,
+            need_node_switch,
+        )
+        .await
+        .map_err(|_error| interrupted())?;
+    }
+    if !check_core_current()
+        || global_sample(&controller)
+            .await
+            .as_deref()
+            .and_then(|bytes| ClashDialect::Mihomo.global_route(bytes, Some(&active_node)))
+            != Some(GlobalRoute::Confirmed)
+        || !check_core_current()
+        || restore_guard
+            .user_mode_generation
+            .is_some_and(|g| USER_MODE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g)
+    {
+        return Err(interrupted());
+    }
+    if need_mode_switch {
+        restore_guard.orig_mode = Some(orig_mode);
+        restore_guard.switch_dispatched = true;
+        set_mihomo_mode(&controller, "global")
+            .await
+            .ok_or_else(interrupted)?;
+    }
     if !check_core_current() {
-        return Err(DownloadStreamError::Transport(
-            "Global-mode: Core restarted after mode switch".to_owned(),
-        ));
+        return Err(interrupted());
     }
 
     let rem_dl = total_deadline.saturating_duration_since(std::time::Instant::now());
@@ -2588,7 +2540,7 @@ async fn try_global_mode_tier(
             restore_guard.candidate_node.as_deref(),
             Some(total_deadline),
             false,
-            core_started_at,
+            run,
             restore_guard.user_mode_generation,
             restore_guard.user_node_generation,
         )
