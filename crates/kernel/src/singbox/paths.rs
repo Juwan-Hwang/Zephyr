@@ -1566,12 +1566,23 @@ mod tests {
         let live = json!({"proxies":groups});
         let body = live.to_string();
         assert!(!audit.confirms_initial_groups(body.as_bytes()));
+        assert!(audit.delivered_selections(body.as_bytes()).is_err());
         let choices = audit.read_selections(body.as_bytes())?;
         assert_eq!(choices.len(), 2);
         let restored = bound(SOURCE)?
             .finish(&choices)
             .map_err(|_issue| PathIssue::Graph)?;
         assert!(restored.confirms_initial_groups(body.as_bytes()));
+        assert!(restored.delivered_selections(body.as_bytes())? == choices);
+        let mut pinned = live.clone();
+        pinned
+            .pointer_mut("/proxies/G")
+            .and_then(Json::as_object_mut)
+            .ok_or(PathIssue::Graph)?
+            .insert("fixed".into(), json!("A"));
+        assert!(restored
+            .delivered_selections(pinned.to_string().as_bytes())
+            .is_err());
         assert!(bound(&SOURCE.replace("b.invalid", "changed.invalid"))?
             .finish(&choices)
             .is_err());

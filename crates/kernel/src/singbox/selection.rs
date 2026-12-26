@@ -289,8 +289,12 @@ impl Graph {
         self.read_groups(body, true).is_some()
     }
 
-    pub(super) fn read_selections(&self, body: &[u8]) -> Result<Vec<VerifiedSelection>, PathIssue> {
-        let live = self.read_groups(body, false).ok_or(PathIssue::Graph)?;
+    pub(super) fn read_selections(
+        &self,
+        body: &[u8],
+        initial: bool,
+    ) -> Result<Vec<VerifiedSelection>, PathIssue> {
+        let live = self.read_groups(body, initial).ok_or(PathIssue::Graph)?;
         let mut pairs = Vec::new();
         for (tag, node) in &self.0 {
             if node.members.is_empty() {

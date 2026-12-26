@@ -99,7 +99,13 @@ impl AuditedConfig {
     /// Verify the entire group sample before tracing the chosen paths against
     /// the accepted delivery, including nested choices and provider origins.
     pub fn read_selections(&self, body: &[u8]) -> Result<Vec<VerifiedSelection>, PathIssue> {
-        self.audit.graph.read_selections(body)
+        self.audit.graph.read_selections(body, false)
+    }
+
+    /// A rollback image restores the delivered defaults. Never use it to
+    /// represent a later manual change, even when the new path is valid.
+    pub fn delivered_selections(&self, body: &[u8]) -> Result<Vec<VerifiedSelection>, PathIssue> {
+        self.audit.graph.read_selections(body, true)
     }
 
     /// Record the complete set of controller choices from this generation.
