@@ -7344,6 +7344,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "windows-sys 0.101.0",
  "zephyr-kernel",
 ]
 

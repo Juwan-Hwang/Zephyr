@@ -31,11 +31,7 @@ pub const PIPE_NAME: &str = r"\\.\pipe\zephyr-service";
 /// directory under `%APPDATA%`.
 pub const APP_IDENTIFIER: &str = "com.zephyr.desktop";
 
-/// Custom service control code that stops every core the service runs.
-/// The accounts that installed the service may send it without elevation
-/// (see `security::service_sddl`), so the
-/// installer stops the core before it replaces files:
-/// `sc control ZephyrService 128`. Codes 128-255 are the user-defined range.
+/// Administrator-only stop for servicing the machine-wide installation.
 pub const CONTROL_STOP_CORES: u32 = 128;
 
 /// Longest line either side accepts.
