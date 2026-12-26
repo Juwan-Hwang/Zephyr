@@ -36,19 +36,35 @@ pub(crate) fn primary_input(home: &Path) -> io::Result<File> {
     exclusive(&root.join(PRIMARY))
 }
 
+#[cfg(unix)]
+fn lock_primary(path: &Path, mut pause: impl FnMut(std::time::Duration)) -> io::Result<File> {
+    use crate::private::{identity, open_private};
+    use rustix::fs::{open, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = File::from(open(path, flags, Mode::empty())?);
+    // An unrelated fork can retain a CLOEXEC duplicate until exec even
+    // after wait() reaped the primary. Never unlock a transferred lease.
+    // Retry only contention, on this descriptor, with a 15 ms sleep budget.
+    let mut delays = [1, 2, 4, 8].into_iter();
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let ms = delays.next().ok_or(io::ErrorKind::WouldBlock)?;
+                pause(std::time::Duration::from_millis(ms));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if identity(&file)? != identity(&open_private(path)?)? {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
 fn exclusive(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
-    let file = {
-        use crate::private::{identity, open_private};
-        use rustix::fs::{open, Mode, OFlags};
-        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-        let file = File::from(open(path, flags, Mode::empty())?);
-        file.try_lock()?;
-        if identity(&file)? != identity(&open_private(path)?)? {
-            return Err(invalid());
-        }
-        file
-    };
+    let file = lock_primary(path, std::thread::sleep)?;
     #[cfg(windows)]
     let file = {
         use std::os::windows::fs::OpenOptionsExt as _;
@@ -117,6 +133,23 @@ mod tests {
         assert!(Store::startup(home.path()).is_err());
         assert!(primary_input(home.path()).is_err());
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retirement_retries_only_until_the_last_duplicate_closes() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let child = primary_input(home.path())?;
+        let path = home.path().join(DIRECTORY).join(PRIMARY);
+        let mut duplicate = Some(child.try_clone()?);
+        drop(child);
+        let mut delays = Vec::new();
+        let busy = lock_primary(&path, |delay| delays.push(delay.as_millis()));
+        assert!(matches!(busy, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        assert_eq!(delays, [1, 2, 4, 8]);
+        let probe = lock_primary(&path, |_| drop(duplicate.take()))?;
+        assert!(duplicate.is_none());
+        probe.unlock()
     }
 
     #[cfg(unix)]
