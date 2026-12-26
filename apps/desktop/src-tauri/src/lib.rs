@@ -2873,10 +2873,10 @@ async fn switch_mode(
             };
             match selection {
                 Some(ModeRoute::Global(Some(node))) => {
-                    speed_test::check_user_selection(owner, "GLOBAL", node)?
+                    speed_test::check_user_selection(owner, "GLOBAL", node)?;
                 }
                 Some(ModeRoute::Rule(carry)) => {
-                    speed_test::check_user_selection(owner, &carry.group, &carry.target)?
+                    speed_test::check_user_selection(owner, &carry.group, &carry.target)?;
                 }
                 _ => {}
             }
