@@ -36,6 +36,7 @@ pub struct Effective {
 impl Effective {
     pub(super) fn new(
         audit: &managed::AuditedConfig,
+        choices: &[managed::VerifiedSelection],
         input: &Input,
         scope: [u8; 32],
         evidence: ProbeEvidence,
@@ -48,8 +49,7 @@ impl Effective {
             approval: input.approved_native_revision,
             launch: input.launch.clone(),
             remember: audit.remember_selections(),
-            selections: input
-                .selections
+            selections: choices
                 .iter()
                 .filter(|choice| choice.pair().requires_restore())
                 .cloned()

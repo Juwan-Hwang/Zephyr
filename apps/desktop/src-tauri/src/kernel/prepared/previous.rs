@@ -99,6 +99,28 @@ impl Origin {
         ))
     }
 
+    /// An executable switch away from the bundled primary needs the exact
+    /// selection snapshot used by the target audit. No check-only comparison
+    /// or unbound vector of names can authorize that switch.
+    #[cfg(target_os = "linux")]
+    pub fn require_selections(&self, request: &super::managed::Request) -> Result<(), Issue> {
+        use super::providers::Selections;
+        match (&self.evidence, &request.input.selections) {
+            (Some(Evidence::Ordinary(live, _)), Selections::Bundled(expected)) => {
+                if request.selection_revision != Some(expected.revision())
+                    || live.selections().as_ref() != Some(expected.as_ref())
+                {
+                    return Err(Issue::Stale);
+                }
+            }
+            (Some(Evidence::Ordinary(..)), _) | (_, Selections::Bundled(_)) => {
+                return Err(Issue::Stale)
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
     pub fn capture<'a, R: ForegroundRun>(
         &'a self,
         slot: &'a Mutex<CoreData>,

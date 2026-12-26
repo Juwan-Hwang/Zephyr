@@ -230,7 +230,7 @@ impl Verified {
                 .then_some(Observation {
                     verified: self.clone(),
                     facts,
-                    choices,
+                    choices: Arc::new(choices),
                 })
         })
         .await
@@ -262,10 +262,26 @@ impl Verified {
 pub struct Observation {
     verified: Verified,
     facts: RuntimeFacts,
-    choices: Choices,
+    choices: Arc<Choices>,
 }
 
 impl Observation {
+    /// Compare this complete authenticated readback with the accepted source
+    /// projection. Call before acquiring any lifecycle guards.
+    #[must_use]
+    pub fn selections(&self) -> Option<zephyr_kernel::managed::BundledSelections> {
+        let Fact::Kernel(mode) = self.facts.mode else {
+            return None;
+        };
+        let saved = &self.verified.capture;
+        zephyr_kernel::managed::BundledSelections::bind(
+            &saved.profile.name,
+            saved.text.effective(),
+            mode,
+            Arc::clone(&self.choices),
+        )
+    }
+
     #[must_use]
     pub const fn verified(&self) -> &Verified {
         &self.verified

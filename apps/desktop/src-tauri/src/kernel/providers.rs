@@ -287,6 +287,20 @@ impl Store {
     }
 }
 
+/// A readback from the bundled primary still needs cross-adapter validation.
+/// Only the final audited target can turn it into restorable path receipts.
+#[derive(PartialEq, Eq)]
+pub enum Selections {
+    Managed(Arc<[managed::VerifiedSelection]>),
+    Bundled(Arc<managed::BundledSelections>),
+}
+
+impl Default for Selections {
+    fn default() -> Self {
+        Self::Managed(Arc::default())
+    }
+}
+
 /// The desktop takes one immutable source snapshot before leaving the locks.
 #[derive(PartialEq, Eq)]
 pub struct Input {
@@ -297,7 +311,7 @@ pub struct Input {
     /// Independent approval is specific to the exact snapshot.
     pub approved_native_revision: Option<[u8; 32]>,
     pub speed: Option<Speed>,
-    pub selections: Vec<managed::VerifiedSelection>,
+    pub selections: Selections,
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -370,6 +384,7 @@ impl Decision {
 }
 
 pub struct Candidate {
+    choices: Arc<[managed::VerifiedSelection]>,
     input: Arc<Input>,
     scope: [u8; 32],
     effective: Arc<Effective>,
@@ -537,6 +552,7 @@ impl Store {
         rules.promote(self, Key::Rule);
         self.cache.remember(&render);
         Ok(Decision::CheckPassed(Box::new(Candidate {
+            choices: Arc::clone(&render.choices),
             input: Arc::clone(input),
             scope: policy.scope,
             effective,
@@ -761,7 +777,7 @@ mod tests {
             secret: "abcdefghijklmnopqrstuvwxyz012345".to_owned(),
             approved_native_revision: None,
             speed: None,
-            selections: Vec::new(),
+            selections: Selections::default(),
         });
         let body = r#"{"version":3,"rules":[{"domain":["remote.invalid"]}]}"#;
         let receive = async move {

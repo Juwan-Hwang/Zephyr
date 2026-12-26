@@ -1681,7 +1681,7 @@ async fn handoff_fixture() -> Result<HandoffFixture, Box<dyn std::error::Error>>
         secret: "abcdefghijklmnopqrstuvwxyz012345".to_owned(),
         approved_native_revision: None,
         speed: None,
-        selections: Vec::new(),
+        selections: providers::Selections::default(),
     });
     let pool = providers::Store::default();
     let prepare = |build| {

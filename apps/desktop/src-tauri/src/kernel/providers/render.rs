@@ -24,6 +24,7 @@ pub(super) struct KeyInputs {
 }
 
 pub(super) struct Render {
+    pub(super) choices: Arc<[managed::VerifiedSelection]>,
     key: KeyInputs,
     pub(super) template: managed::AuditedConfig,
     pub(super) effective: Arc<Effective>,
@@ -141,18 +142,26 @@ impl KeyInputs {
         pending: managed::PendingRules,
         rules: &Batch<RuleKey>,
     ) -> Result<Render, Issue> {
-        let template = pending
-            .bind(rules.contents())
-            .map_err(Issue::Rule)?
-            .finish(&self.input.selections)
-            .map_err(Issue::Audit)?;
+        let bound = pending.bind(rules.contents()).map_err(Issue::Rule)?;
+        let (template, choices) = match &self.input.selections {
+            super::Selections::Managed(existing) => (
+                bound.finish(existing).map_err(Issue::Audit)?,
+                Arc::clone(existing),
+            ),
+            super::Selections::Bundled(live) => {
+                let (audit, verified) = bound.finish_bundled(live).map_err(Issue::Audit)?;
+                (audit, verified.into())
+            }
+        };
         let effective = Arc::new(Effective::new(
             &template,
+            &choices,
             &self.input,
             self.scope,
             self.evidence.clone(),
         ));
         Ok(Render {
+            choices,
             effective,
             key: self,
             template,

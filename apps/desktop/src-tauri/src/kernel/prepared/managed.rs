@@ -302,7 +302,7 @@ mod tests {
                 secret: "private-secret".to_owned(),
                 approved_native_revision: None,
                 speed: None,
-                selections: Vec::new(),
+                selections: providers::Selections::default(),
             }),
             home: PathBuf::from("private-home"),
             files: BTreeSet::from(["private-file".to_owned()]),

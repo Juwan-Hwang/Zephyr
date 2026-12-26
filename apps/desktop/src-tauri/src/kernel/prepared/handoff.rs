@@ -190,6 +190,9 @@ impl ManagedPlan {
         };
         let (origin, sealed) = Origin::prepare(app, base, &home, &key)
             .map_err(|issue| HandoffError::Admission(issue.into()))?;
+        origin
+            .require_selections(&self.request)
+            .map_err(|issue| HandoffError::Admission(issue.into()))?;
         let mut store = Store::acquire(&home).map_err(|_disk| Failure::Frozen)?;
         let journal_before = store.read().map_err(|_disk| Failure::Frozen)?;
         let (mut host, fallback) =

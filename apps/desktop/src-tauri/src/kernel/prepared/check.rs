@@ -221,7 +221,7 @@ impl Snapshot {
                 speed,
                 launch: providers::Launch::default(),
                 approved_native_revision: None,
-                selections: Vec::new(),
+                selections: providers::Selections::default(),
             }),
             home,
             files: BTreeSet::new(),

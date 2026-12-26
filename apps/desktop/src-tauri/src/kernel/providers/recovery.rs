@@ -126,6 +126,11 @@ impl Candidate {
             return Err(invalid());
         }
         let input = &self.input;
+        if let super::Selections::Bundled(live) = &input.selections {
+            if binding.selection_revision != Some(live.revision()) {
+                return Err(invalid());
+            }
+        }
         if input.launch != Launch::default() {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -136,7 +141,7 @@ impl Candidate {
             delivered_secret: self.controller_secret.clone(),
             approved_native_revision: input.approved_native_revision,
             speed: input.speed.clone(),
-            choices: input.selections.iter().map(Choice::save).collect(),
+            choices: self.choices.iter().map(Choice::save).collect(),
         };
         let bytes = serde_json::to_vec(&context).map_err(|_encoding| invalid())?;
         ManagedSource {
@@ -201,7 +206,7 @@ impl Saved {
         }
         let Self { image, context } = self;
         let probed = image.probe(build, active)?;
-        let mut key = KeyInputs {
+        let key = KeyInputs {
             input: Arc::new(Input {
                 source: Arc::from(image.effective()),
                 controller_port: context.controller_port,
@@ -209,7 +214,7 @@ impl Saved {
                 secret: context.injected_secret,
                 approved_native_revision: context.approved_native_revision,
                 speed: context.speed,
-                selections: Vec::new(),
+                selections: super::Selections::default(),
             }),
             profile: context.binding.profile,
             scope: context.binding.scope,
@@ -228,8 +233,7 @@ impl Saved {
         let audit = archived
             .rotate_controller(&fresh_secret)
             .map_err(|_issue| invalid())?;
-        Arc::get_mut(&mut key.input).ok_or_else(invalid)?.selections = choices;
-        let effective = Effective::new(&audit, &key.input, key.scope, key.evidence);
+        let effective = Effective::new(&audit, &choices, &key.input, key.scope, key.evidence);
         let checked = image.recheck_rotated(probed, &archived, &audit, active)?;
         Ok(Delivery {
             checked,
