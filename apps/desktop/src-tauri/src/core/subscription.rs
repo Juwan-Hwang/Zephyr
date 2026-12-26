@@ -206,96 +206,115 @@ pub(crate) fn core_running_from(started: bool, has_process: bool, has_port: bool
     }
 }
 
-/// The running core's controller and a client for it.
+/// A controller can only be used by the generation which supplied its
+/// authenticated delivery. A privileged launch has no ordinary Child.
 struct CoreController {
+    app: AppHandle,
     run: RunRef,
     text: std::sync::Arc<crate::kernel::state::AcceptedText>,
     client: reqwest::Client,
     port: u16,
     secret: String,
+    #[cfg(target_os = "macos")]
+    privileged: Option<crate::kernel::supervisor::OwnedPid>,
 }
 
 impl CoreController {
-    fn current(&self, app: &AppHandle) -> bool {
-        let state = app.state::<CoreState>();
+    fn current(&self) -> bool {
+        let state = self.app.state::<CoreState>();
         state.0.lock().is_ok_and(|core| {
-            core.run_ref() == Some(self.run)
-                && !core.runtime_reload_unconfirmed()
-                && core.started_at().is_some()
-                && core.last_port() == Some(self.port)
-                && core.last_secret() == self.secret
-                && core.extension_session().is_none()
-                && core
-                    .process()
-                    .is_some_and(|child| child.bundled_current(self.run))
+            if core.run_ref() != Some(self.run)
+                || core.runtime_reload_unconfirmed()
+                || core.started_at().is_none()
+                || core.instance_revision() != self.run.instance
+                || core.last_port() != Some(self.port)
+                || core.last_secret() != self.secret
+                || core.extension_session().is_some()
+            {
+                return false;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(owner) = self.privileged {
+                return core.process().is_none()
+                    && super::tun_manager::is_tun_mode()
+                    && core.privileged_owner() == Some(owner);
+            }
+            core.process()
+                .is_some_and(|child| child.bundled_current(self.run))
         })
     }
 
-    fn request(&self, request: &ClashRequest) -> reqwest::RequestBuilder {
-        ClashApi::new(self.port, &self.secret).request(&self.client, request)
+    /// Never query a missing or replaced privileged controller, including
+    /// the first GET of a recovery. Keep the marker on inconclusive reads.
+    async fn send(
+        &self,
+        request: &ClashRequest,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, GroupSwitchFailure> {
+        #[cfg(target_os = "macos")]
+        if self.privileged.is_some()
+            && !crate::kernel::supervisor::receipt::confirms(
+                self.privileged,
+                super::tun_manager::current_root().await,
+            )
+        {
+            return Err(GroupSwitchFailure::NotApplied);
+        }
+        if !self.current() {
+            return Err(GroupSwitchFailure::NotApplied);
+        }
+        let response = ClashApi::new(self.port, &self.secret)
+            .request(&self.client, request)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_connect() || error.is_builder() {
+                    GroupSwitchFailure::NotApplied
+                } else {
+                    GroupSwitchFailure::Unconfirmed
+                }
+            })?;
+        #[cfg(target_os = "macos")]
+        if self.privileged.is_some()
+            && !crate::kernel::supervisor::receipt::confirms(
+                self.privileged,
+                super::tun_manager::current_root().await,
+            )
+        {
+            return Err(GroupSwitchFailure::Unconfirmed);
+        }
+        self.current()
+            .then_some(response)
+            .ok_or(GroupSwitchFailure::Unconfirmed)
     }
 }
 
-/// 获取 mihomo API 的客户端、端口和 secret。
-/// 失败时返回 None（核心未运行或端口未就绪）。
 fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
-    let (started, has_process, port, secret, run, text) = {
-        let state = app.state::<CoreState>();
-        let guard = state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let run = guard.run_ref()?;
-        if guard.extension_session().is_some()
-            || guard.kernel() != zephyr_kernel::KernelKind::Mihomo
-            || guard.runtime_reload_unconfirmed()
-            || guard.instance_revision() != run.instance
-            || guard.last_secret().is_empty()
-            || guard
-                .process()
-                .is_some_and(|child| !child.bundled_current(run))
-        {
-            return None;
-        }
-        (
-            guard.started_at().is_some(),
-            guard.process().is_some(),
-            guard.last_port(),
-            guard.last_secret().to_owned(),
-            run,
-            std::sync::Arc::clone(&guard.applied().filter(|a| a.run == run)?.text),
-        )
-    };
-    if !started {
-        return None;
-    }
-    if !has_process {
-        #[cfg(target_os = "macos")]
-        {
-            if port.is_none() || !super::tun_manager::is_tun_mode() {
-                return None;
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            return None;
-        }
-    }
-    let api_port = port?;
-
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(1000))
+        .timeout(Duration::from_secs(1))
         .build()
         .ok()?;
-    Some(CoreController {
+    let state = app.state::<CoreState>();
+    let core = state.0.lock().ok()?;
+    let run = core.run_ref()?;
+    if core.kernel() != zephyr_kernel::KernelKind::Mihomo || core.last_secret().is_empty() {
+        return None;
+    }
+    let controller = CoreController {
+        app: app.clone(),
         run,
-        text,
+        text: std::sync::Arc::clone(&core.applied().filter(|a| a.run == run)?.text),
         client,
-        port: api_port,
-        secret,
-    })
+        port: core.last_port().filter(|port| *port != 0)?,
+        secret: core.last_secret().to_owned(),
+        #[cfg(target_os = "macos")]
+        privileged: core.privileged_owner(),
+    };
+    drop(core);
+    controller.current().then_some(controller)
 }
 
 /// 获取 mihomo 当前的代理模式（rule / global / direct）。
@@ -307,8 +326,7 @@ async fn get_mihomo_mode(app: &AppHandle) -> Option<String> {
 
 async fn mode_at(controller: &CoreController) -> Option<String> {
     let resp = controller
-        .request(&ClashRequest::get_configs())
-        .send()
+        .send(&ClashRequest::get_configs(), Duration::from_secs(1))
         .await
         .ok()?;
     if !resp.status().is_success() {
@@ -336,8 +354,7 @@ const fn canonicalize_mode(mode: &str) -> Option<&'static str> {
 async fn set_mihomo_mode(controller: &CoreController, mode: &str) -> Option<()> {
     let canonical = canonicalize_mode(mode)?;
     let resp = controller
-        .request(&ClashRequest::patch_mode(canonical))
-        .send()
+        .send(&ClashRequest::patch_mode(canonical), Duration::from_secs(1))
         .await
         .ok()?;
     if !resp.status().is_success() {
@@ -371,7 +388,10 @@ async fn global_sample(controller: &CoreController) -> Option<(Vec<u8>, Choices)
 }
 
 async fn routing_sample(controller: &CoreController, request: &ClashRequest) -> Option<Vec<u8>> {
-    let mut response = controller.request(request).send().await.ok()?;
+    let mut response = controller
+        .send(request, Duration::from_secs(1))
+        .await
+        .ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -403,14 +423,9 @@ async fn set_mihomo_proxy_group_at(
     group: &str,
     name: &str,
 ) -> Result<(), GroupSwitchFailure> {
-    let req = controller.request(&ClashRequest::select(group, name));
-    let resp = match req.send().await {
-        Ok(resp) => resp,
-        Err(err) if err.is_connect() || err.is_builder() => {
-            return Err(GroupSwitchFailure::NotApplied);
-        }
-        Err(_) => return Err(GroupSwitchFailure::Unconfirmed),
-    };
+    let resp = controller
+        .send(&ClashRequest::select(group, name), Duration::from_secs(1))
+        .await?;
     group_switch_status_outcome(resp.status())
 }
 
@@ -437,8 +452,7 @@ pub(crate) const GLOBAL_SWITCH_UNCONFIRMED: &str = "Failed to switch GLOBAL prox
 /// 查询指定策略组当前的活动选中项（now）。
 async fn get_mihomo_proxy_group_at(controller: &CoreController, group: &str) -> Option<String> {
     let resp = controller
-        .request(&ClashRequest::proxy(group))
-        .send()
+        .send(&ClashRequest::proxy(group), Duration::from_secs(1))
         .await
         .ok()?;
     if !resp.status().is_success() {
@@ -531,10 +545,10 @@ async fn query_mihomo_dns_type(
     qtype: &str,
     timeout_dur: Duration,
 ) -> MihomoDnsQuery {
-    let req = controller
-        .request(&ClashRequest::dns_query(host, qtype))
-        .timeout(timeout_dur);
-    let resp = match req.send().await {
+    let resp = match controller
+        .send(&ClashRequest::dns_query(host, qtype), timeout_dur)
+        .await
+    {
         Ok(r) => r,
         Err(_) => return MihomoDnsQuery::Failed,
     };
@@ -1062,7 +1076,7 @@ async fn restore_core_state(
     let Some(controller) = mihomo_base_api(app) else {
         return;
     };
-    let check_core_alive = || controller.run == run && controller.current(app);
+    let check_core_alive = || controller.run == run && controller.current();
     if !check_core_alive() {
         return;
     }
@@ -1760,7 +1774,7 @@ async fn reconcile_global_mode_restore_inner(
         return InnerReconcileOutcome::CoreUnavailable;
     };
     let run = controller.run;
-    if !marker.owns(run) || !controller.current(app) {
+    if !marker.owns(run) || !controller.current() {
         return InnerReconcileOutcome::CoreUnavailable;
     }
     let mut orig_mode = marker.orig_mode.filter(|_| marker.mode_switched);
@@ -2389,7 +2403,10 @@ async fn try_global_mode_tier(
     }
 
     let controller = mihomo_base_api(app).ok_or_else(|| {
-        DownloadStreamError::Transport("Global-mode: No confirmed bundled controller".to_owned())
+        DownloadStreamError::Transport(
+            "Global-mode: Controller unavailable. Verify the running kernel and TUN, then retry"
+                .to_owned(),
+        )
     })?;
     let orig_mode = mode_at(&controller).await.ok_or_else(|| {
         DownloadStreamError::Transport("Global-mode: Failed to get current Mihomo mode".to_owned())
@@ -2432,7 +2449,7 @@ async fn try_global_mode_tier(
     }
 
     let run = controller.run;
-    let check_core_current = || controller.current(app);
+    let check_core_current = || controller.current();
     if !check_core_current() {
         return Err(DownloadStreamError::Transport(
             "Global-mode: Controller changed".to_owned(),

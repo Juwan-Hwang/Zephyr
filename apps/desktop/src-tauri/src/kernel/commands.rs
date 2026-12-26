@@ -61,8 +61,7 @@ impl SessionHint {
             return None;
         }
         Some(
-            if observed.is_some()
-                && observed == core.privileged_owner()
+            if super::supervisor::receipt::confirms(core.privileged_owner(), observed)
                 && !core.runtime_reload_unconfirmed()
                 && core.started_at().is_some()
                 && core.instance_revision() == run.instance

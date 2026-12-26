@@ -2,6 +2,12 @@
 //! directory. It stores neither the profile path nor controller credentials.
 use super::OwnedPid;
 
+/// The receipt observed now can only confirm the launch already pinned
+/// to the running generation. Absence on both sides never authorizes I/O.
+pub(crate) fn confirms(expected: Option<OwnedPid>, observed: Option<OwnedPid>) -> bool {
+    expected.is_some() && expected == observed
+}
+
 pub(crate) fn receipt_path(uid: u32) -> String {
     format!("/private/var/run/zephyr-{uid}.kernel")
 }
@@ -19,6 +25,17 @@ pub(crate) fn parse(text: &str) -> Option<OwnedPid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_unavailable_or_replaced_receipt_never_authorizes_the_first_query() {
+        let first = parse("20 811");
+        let replacement = parse("20 812");
+        assert!(confirms(first, first));
+        for evidence in [None, replacement, parse("21 811")] {
+            assert!(!confirms(first, evidence));
+            assert!(!confirms(None, evidence));
+        }
+    }
+
     #[test]
     fn malformed_receipts_never_authorize_a_signal() {
         for text in [
