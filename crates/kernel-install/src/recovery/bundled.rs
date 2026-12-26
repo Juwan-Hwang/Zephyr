@@ -6,6 +6,8 @@ mod check;
 #[cfg(target_os = "linux")]
 pub use check::{BundledCheck, BundledDelivery};
 mod image;
+#[cfg(target_os = "linux")]
+mod missing;
 pub use image::{BundledImage, BundledReplay, BundledSource};
 
 use super::{

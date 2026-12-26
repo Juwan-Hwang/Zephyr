@@ -1,7 +1,7 @@
 //! Linux rollback checks use the pinned static executable, an empty root
 //! and a private network namespace. No mutable state from the live home is
 //! mounted. Never retry without isolation when user namespaces are disabled.
-use super::{BundledLaunch, BundledSource};
+use super::{missing::Missing, BundledLaunch, BundledReplay, BundledSource};
 use crate::{
     invalid, private_workspace,
     probe::{isolated_check, MAX_DEPENDENCIES, MAX_TOTAL},
@@ -24,6 +24,7 @@ pub struct BundledCheck {
     report: zephyr_kernel::RenderReport,
     files: Vec<ProviderFile>,
     copies: BTreeMap<String, Vec<u8>>,
+    missing: BTreeMap<String, Missing>,
 }
 
 fn isolated(launch: &BundledLaunch, work: &Path, active: &dyn Fn() -> bool) -> io::Result<()> {
@@ -88,15 +89,18 @@ struct Staging {
     live: Vec<ProviderFile>,
     staged: Vec<ProviderFile>,
     copies: BTreeMap<String, Vec<u8>>,
+    missing: BTreeMap<String, Missing>,
 }
 
 fn stage(
     launch: &BundledLaunch,
     work: &Path,
     dependencies: &BTreeMap<String, [u8; 32]>,
+    archived: Option<&BTreeMap<String, &[u8]>>,
     active: &dyn Fn() -> bool,
 ) -> io::Result<Staging> {
     let mut copies = BTreeMap::new();
+    let mut missing = BTreeMap::new();
     let mut live = Vec::new();
     let mut staged = Vec::new();
     let mut budget = MAX_TOTAL;
@@ -104,9 +108,21 @@ fn stage(
         // read_provider_file checks every component before we may use it
         // below the private staging directory, including nested paths.
         let home = &launch.paths().home;
-        let bytes = read_provider_file(home, relative, budget, active)?;
+        let bytes = match read_provider_file(home, relative, budget, active) {
+            Ok(bytes) => {
+                live.push(ProviderFile::verify(home, relative, *digest, active)?);
+                bytes
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let copy = archived
+                    .and_then(|files| files.get(relative))
+                    .ok_or(error)?;
+                missing.insert(relative.clone(), Missing::pin(home, relative, *digest)?);
+                copy.to_vec()
+            }
+            Err(error) => return Err(error),
+        };
         budget = budget.checked_sub(bytes.len() as u64).ok_or_else(invalid)?;
-        live.push(ProviderFile::verify(home, relative, *digest, active)?);
         let path = work.join(relative);
         fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
         write_new_private_file(&path, &bytes)?;
@@ -117,6 +133,7 @@ fn stage(
         live,
         staged,
         copies,
+        missing,
     })
 }
 
@@ -129,6 +146,39 @@ impl BundledCheck {
         launch: Arc<BundledLaunch>,
         source: &BundledSource<'_>,
         dependencies: &BTreeMap<String, [u8; 32]>,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
+        Self::check(root, launch, source, dependencies, None, active)
+    }
+
+    /// Only the authenticated recovery path may supply absent local files.
+    /// Existing files always have to match. No writes reach the live home
+    /// until the recovery owner installs the checked delivery.
+    pub fn replay(
+        root: &Path,
+        launch: Arc<BundledLaunch>,
+        replay: &BundledReplay<'_>,
+        dependencies: &BTreeMap<String, [u8; 32]>,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
+        let checked = Self::check(
+            root,
+            launch,
+            &replay.source,
+            dependencies,
+            Some(&replay.copies),
+            active,
+        )?;
+        checked.confirm_copies(&replay.copies)?;
+        Ok(checked)
+    }
+
+    fn check(
+        root: &Path,
+        launch: Arc<BundledLaunch>,
+        source: &BundledSource<'_>,
+        dependencies: &BTreeMap<String, [u8; 32]>,
+        archived: Option<&BTreeMap<String, &[u8]>>,
         active: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
         if !active() {
@@ -159,7 +209,8 @@ impl BundledCheck {
             live: files,
             mut staged,
             copies,
-        } = stage(&launch, work, dependencies, active)?;
+            missing,
+        } = stage(&launch, work, dependencies, archived, active)?;
         if !zephyr_kernel::mihomo::rollback_rule_files_valid(source.delivered, &copies) {
             return Err(invalid());
         }
@@ -177,6 +228,7 @@ impl BundledCheck {
             launch,
             files,
             copies,
+            missing,
             delivered: source.delivered.into(),
             report,
         };
@@ -215,7 +267,11 @@ impl BundledCheck {
     /// host policy, choices and ownership of the retiring run.
     pub fn confirm(&self) -> io::Result<()> {
         self.launch.confirm()?;
-        ProviderFile::confirm_batch(&self.files, &self.launch.paths().home)
+        let home = &self.launch.paths().home;
+        for (name, pin) in &self.missing {
+            pin.confirm(home, name)?;
+        }
+        ProviderFile::confirm_batch(&self.files, home)
     }
 
     #[must_use]
@@ -292,6 +348,13 @@ impl BundledDelivery {
         if !active() {
             return Err(io::ErrorKind::Interrupted.into());
         }
+        while let Some((name, pin)) = self.check.missing.first_key_value() {
+            let copy = self.check.copies.get(name).ok_or_else(invalid)?;
+            let file = pin.install(&self.check.launch.paths().home, name, copy, active)?;
+            self.check.files.push(file);
+            self.check.missing.pop_first();
+        }
+        self.confirm()?;
         if self.file.is_none() {
             let paths = self.check.launch.paths();
             let mut temp = tempfile::NamedTempFile::new_in(&paths.home)?;
@@ -324,6 +387,9 @@ impl BundledDelivery {
 
     /// An absent path can pass preflight but cannot authorize a launch.
     pub fn installed(&self) -> io::Result<&Arc<BundledLaunch>> {
+        if !self.check.missing.is_empty() {
+            return Err(invalid());
+        }
         self.file.as_ref().ok_or_else(invalid)?;
         self.confirm()?;
         Ok(&self.check.launch)

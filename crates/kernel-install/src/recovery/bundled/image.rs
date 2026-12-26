@@ -109,8 +109,20 @@ fn required(delivered: &[u8]) -> io::Result<std::collections::BTreeSet<String>> 
 }
 
 pub struct BundledReplay<'a> {
-    pub source: BundledSource<'a>,
-    pub copies: BTreeMap<String, &'a [u8]>,
+    pub(super) source: BundledSource<'a>,
+    pub(super) copies: BTreeMap<String, &'a [u8]>,
+}
+
+impl<'a> BundledReplay<'a> {
+    #[must_use]
+    pub const fn source(&self) -> &BundledSource<'a> {
+        &self.source
+    }
+
+    #[must_use]
+    pub const fn copies(&self) -> &BTreeMap<String, &'a [u8]> {
+        &self.copies
+    }
 }
 
 /// Hold the authenticated plaintext without duplicating full YAML documents.

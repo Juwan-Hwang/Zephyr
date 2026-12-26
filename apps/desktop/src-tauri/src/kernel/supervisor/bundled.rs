@@ -411,8 +411,8 @@ impl Fallback {
         let files = store.hold_snapshot(self.snapshot().id)?;
         let image = BundledImage::open(store, key, self.snapshot().id)?;
         let replay = image.replay(self.check.launch(), &profile.name, &self.binding.encode()?)?;
-        self.check.confirm_copies(&replay.copies)?;
-        let source = replay.source;
+        self.check.confirm_copies(replay.copies())?;
+        let source = replay.source();
         if source.original != profile.original.as_bytes()
             || source.base != self.text.base()
             || source.effective != self.text.effective()
@@ -547,18 +547,17 @@ impl RecoveryIntent<'_> {
         let context = image.context(&self.launch, &self.profile.name)?;
         let binding = Binding::decode(context, self.snapshot, self.host)?;
         let replay = image.replay(&self.launch, &self.profile.name, context)?;
-        let source = replay.source;
-        if source.original != self.profile.original.as_bytes() || !active() {
+        if replay.source().original != self.profile.original.as_bytes() || !active() {
             return Err(stale());
         }
-        let check = BundledCheck::prepare(
+        let check = BundledCheck::replay(
             self.root,
             self.launch,
-            &source,
+            &replay,
             &binding.dependencies,
             active,
         )?;
-        check.confirm_copies(&replay.copies)?;
+        let source = replay.source();
         let mut text = AcceptedText::new(source.base);
         text.profile = Some(self.profile);
         if binding.overlay || source.effective != source.base {
@@ -1114,8 +1113,15 @@ mod tests {
         fs::remove_file(&launch.paths().rendered)?;
         fs::write(&local, b"payload:\n  - 'allowed.invalid'\n")?;
         assert!(reopen([1; 32], source()).is_err());
-        fs::write(&local, rules)?;
+        fs::remove_file(&local)?;
+        let missing = reopen([1; 32], source())?;
+        assert!(!local.try_exists()?);
+        fs::write(&local, b"new draft")?;
+        assert!(missing.confirm().is_err());
+        assert_eq!(fs::read(&local)?, b"new draft");
+        fs::remove_file(&local)?;
         let standby = reopen([1; 32], source())?;
+        assert!(!local.try_exists()?);
         assert_eq!(standby.text.delivered(), config);
         let restored = tokio::task::spawn_blocking(move || {
             let owner = ProcessOwner {
@@ -1161,6 +1167,7 @@ mod tests {
         .await
         .map_err(io::Error::other)??;
         let (restored_child, restored_owner) = restored;
+        assert_eq!(fs::read(&local)?, rules);
         assert_eq!(fs::read_to_string(&launch.paths().rendered)?, config);
         // The snapshot intentionally restores Global. Prove the rule set
         // still governs traffic after returning to Rule on that same child.
