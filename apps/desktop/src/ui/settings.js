@@ -1317,6 +1317,7 @@ function initLogSettingsModal() {
                     </button>
                 </div>
 
+                <p class="text-xs text-[var(--text-muted)]">${escapeHtml(t.logExportSummary)}</p>
                 <div class="grid grid-cols-2 gap-2">
                     <div class="flex flex-col gap-1">
                         <label for="log-export-from" class="text-xs font-medium text-[var(--text-muted)]">${escapeHtml(t.logExportFrom || 'From')}</label>
@@ -1433,13 +1434,12 @@ function initLogSettingsModal() {
             void (async () => {
                 try {
                     showNotification(t.logExporting || 'Exporting logs...');
-                    const path = await invoke(COMMANDS.EXPORT_LOGS, {
+                    await invoke(COMMANDS.EXPORT_LOGS, {
                         logType,
                         fromDate: from,
                         toDate: to,
                         level: level || null,
                     });
-                    settingsLogger.info(`[log-settings] Exported to: ${path}`);
                     showNotification(t.logExportSuccess || 'Export completed', 'success');
                 } catch (err) {
                     settingsLogger.error('[log-settings] Export failed:', err);
