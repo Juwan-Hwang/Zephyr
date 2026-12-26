@@ -26,6 +26,22 @@ use crate::version::KernelVersion;
 use crate::{KernelPaths, LaunchError, LaunchMode, LaunchSpec};
 use std::path::Path;
 
+/// Resolve the mode from an accepted profile, before preference injection.
+/// A missing field has a default. A malformed or unknown value does not.
+#[must_use]
+pub fn profile_mode(text: &str) -> Option<crate::control::Mode> {
+    let document = serde_yaml::from_str::<serde_yaml::Value>(text).ok()?;
+    configured_mode(document.as_mapping()?)
+}
+
+pub(crate) fn configured_mode(root: &serde_yaml::Mapping) -> Option<crate::control::Mode> {
+    use crate::control::Mode;
+    match zephyr_core::config::sanitizer::merged_mapping_get(root, "mode", 0) {
+        Some(value) => Mode::parse(value.as_str()?),
+        None => Some(Mode::Rule),
+    }
+}
+
 /// The mihomo kernel (`MetaCubeX/mihomo`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Mihomo {

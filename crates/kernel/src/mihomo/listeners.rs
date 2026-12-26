@@ -29,10 +29,7 @@ impl RollbackPorts {
         let mut document: Value = serde_yaml::from_slice(delivered).ok()?;
         document.apply_merge().ok()?;
         let root = document.as_mapping_mut()?;
-        let mode = match root.get("mode") {
-            Some(value) => crate::control::Mode::parse(value.as_str()?)?,
-            None => crate::control::Mode::Rule,
-        };
+        let mode = super::configured_mode(root)?;
         if root
             .get("listeners")
             .is_some_and(|v| v.as_sequence().is_none_or(|list| !list.is_empty()))
@@ -62,7 +59,11 @@ impl RollbackPorts {
         }
         let closed = serde_yaml::to_string(&document).ok()?;
         let round_trip: Value = serde_yaml::from_str(&closed).ok()?;
-        (round_trip == document).then_some(Self { closed, ports, mode })
+        (round_trip == document).then_some(Self {
+            closed,
+            ports,
+            mode,
+        })
     }
 
     #[must_use]
@@ -212,6 +213,24 @@ fn secondary(root: &serde_yaml::Mapping, sockets: &mut Sockets) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_and_rollback_resolve_the_same_initial_mode() {
+        use crate::control::Mode;
+        for (text, mode) in [
+            ("{}", Some(Mode::Rule)),
+            ("mode: Global", Some(Mode::Global)),
+            ("<<: {mode: Direct}", Some(Mode::Direct)),
+            ("mode: [rule]", None),
+            ("mode: unknown", None),
+        ] {
+            assert_eq!(crate::mihomo::profile_mode(text), mode);
+            assert_eq!(
+                RollbackPorts::prepare(text.as_bytes()).map(|p| p.initial_mode()),
+                mode
+            );
+        }
+    }
+
     #[test]
     fn restore_does_not_admit_traffic_before_selection_and_mode_proof() -> Result<(), &'static str>
     {

@@ -14,7 +14,8 @@ use std::{
 #[derive(PartialEq, Eq)]
 pub struct BundledSelections {
     profile: String,
-    source: [u8; 32],
+    target: Arc<str>,
+    target_digest: [u8; 32],
     mode: Mode,
     choices: Arc<Choices>,
     revision: [u8; 32],
@@ -34,14 +35,26 @@ impl BundledSelections {
         if profile.is_empty() || choices.delivery() != delivery {
             return None;
         }
-        let bytes = serde_json::to_vec(&(profile, source, mode, choices.as_ref())).ok()?;
+        // A runtime mode PATCH leaves the accepted document unchanged. Bind
+        // that document first, then change only the target copy. The same
+        // copy is collected, rendered, audited and sealed for offline replay.
+        let target = target_source(effective, mode)?;
+        let target_digest: [u8; 32] = Sha256::digest(target.as_bytes()).into();
+        let bytes =
+            serde_json::to_vec(&(profile, source, target_digest, mode, choices.as_ref())).ok()?;
         Some(Self {
             profile: profile.to_owned(),
-            source,
+            target,
+            target_digest,
             mode,
             choices,
             revision: Sha256::digest(bytes).into(),
         })
+    }
+
+    #[must_use]
+    pub fn target_source(&self) -> Arc<str> {
+        Arc::clone(&self.target)
     }
 
     #[must_use]
@@ -54,7 +67,7 @@ impl BundledSelections {
     /// are authenticated by the accepted document itself.
     fn paths(&self, rules: &BoundRules) -> Option<BTreeMap<String, String>> {
         let managed = &rules.managed;
-        if self.profile != managed.profile_id() || self.source != managed.0.source_revision {
+        if self.profile != managed.profile_id() || self.target_digest != managed.0.source_revision {
             return None;
         }
         let expansion = &managed.0.expansion;
@@ -106,6 +119,21 @@ impl BundledSelections {
         }
         Some(pins)
     }
+}
+
+fn target_source(effective: &str, mode: Mode) -> Option<Arc<str>> {
+    let mut document: Value = serde_yaml::from_str(effective).ok()?;
+    let root = document.as_mapping_mut()?;
+    if crate::mihomo::configured_mode(root)? == mode {
+        return Some(Arc::from(effective));
+    }
+    root.insert(Value::from("mode"), Value::from(mode.as_str()));
+    let projected = serde_yaml::to_string(&document).ok()?;
+    let parsed = serde_yaml::from_str::<Value>(&projected).ok()?;
+    if parsed != document || crate::mihomo::configured_mode(parsed.as_mapping()?)? != mode {
+        return None;
+    }
+    Some(Arc::from(projected))
 }
 
 fn matches_proxy(node: &Value, kind: &str, dialer: &str) -> Option<bool> {

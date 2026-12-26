@@ -1577,6 +1577,26 @@ mod tests {
                     .map_err(|_audit| PathIssue::Graph)?
                     .bytes()
         );
+        assert_eq!(live.target_source().as_ref(), SOURCE);
+        for mode in [Mode::Global, Mode::Direct] {
+            let patched = bind(body, "a", mode)?;
+            assert_ne!(patched.revision(), live.revision());
+            assert!(bound(SOURCE)?.finish_bundled(&patched).is_err());
+            let target = patched.target_source();
+            assert_eq!(crate::mihomo::profile_mode(&target), Some(mode));
+            let (delivered, selected) = bound(&target)?
+                .finish_bundled(&patched)
+                .map_err(|_issue| PathIssue::Graph)?;
+            assert_eq!(delivered.modes().initial(), mode.as_str());
+            assert_eq!(selected.len(), 2);
+            assert!(
+                delivered.bytes()
+                    == bound(&target)?
+                        .finish(&selected)
+                        .map_err(|_issue| PathIssue::Graph)?
+                        .bytes()
+            );
+        }
         let changed = SOURCE.replace("b.invalid", "another.invalid");
         assert!(BundledSelections::bind("a", &changed, Mode::Rule, read(SOURCE, body)?).is_none());
         assert!(bound(&changed)?.finish_bundled(&live).is_err());
