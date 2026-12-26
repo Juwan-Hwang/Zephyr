@@ -2578,8 +2578,17 @@ pub(crate) async fn restart_core_as_root_cmd(
 /// and installs the polkit rule file.
 #[tauri::command]
 #[cfg(target_os = "linux")]
-pub async fn grant_linux_tun_permission(app: tauri::AppHandle) -> Result<(), String> {
+pub(crate) async fn grant_linux_tun_permission(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    run: crate::kernel::commands::ExpectedRun,
+) -> Result<u64, String> {
     use super::core_process::get_core_exe_path;
+    let url = window.url().map_err(|_error| "TUN_RECORD_RETIRED")?;
+    if !crate::kernel::commands::main_document(window.label(), &url) {
+        return Err("TUN_RECORD_RETIRED".to_owned());
+    }
+    let stops = super::core_process::permission_target(&app.state::<super::CoreState>(), run)?;
     let core_path = get_core_exe_path(&app)?;
     let core_path_str = core_path
         .to_str()
@@ -2588,7 +2597,7 @@ pub async fn grant_linux_tun_permission(app: tauri::AppHandle) -> Result<(), Str
     emit_info!(
         System,
         SYS_TUN_FAILED,
-        "Granting CAP_NET_ADMIN and installing polkit rule for: {core_path_str}"
+        "Granting CAP_NET_ADMIN and installing the TUN policy"
     );
 
     // `whoami` may spawn a process and pkexec waits for the user to
@@ -2607,7 +2616,7 @@ pub async fn grant_linux_tun_permission(app: tauri::AppHandle) -> Result<(), Str
             SYS_TUN_FAILED,
             "CAP_NET_ADMIN granted and polkit rule installed successfully"
         );
-        Ok(())
+        Ok(stops)
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("Request dismissed")
@@ -2616,7 +2625,7 @@ pub async fn grant_linux_tun_permission(app: tauri::AppHandle) -> Result<(), Str
         {
             Err("canceled".to_owned())
         } else {
-            Err(format!("permission grant failed: {stderr}"))
+            Err("Linux TUN permission grant failed".to_owned())
         }
     }
 }
@@ -2685,7 +2694,7 @@ fn whoami() -> Result<String, String> {
 /// On non-Linux platforms, this is a no-op
 #[tauri::command]
 #[cfg(not(target_os = "linux"))]
-pub async fn grant_linux_tun_permission(_app: tauri::AppHandle) -> Result<(), String> {
+pub(crate) async fn grant_linux_tun_permission(_app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 

@@ -2499,6 +2499,7 @@ pub async fn start_core_with(
         app,
         state,
         StartInput {
+            authorized: None,
             config_path,
             custom_args,
             secret,
@@ -2599,7 +2600,108 @@ impl StartBasis {
     }
 }
 
+const TUN_RETIRED: &str = "TUN_RECORD_RETIRED: the authorized delivery changed";
+
+/// The grant command samples the stop counter before showing the dialog.
+/// Neither a successful grant nor a frontend session read authorizes a start.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunRetry {
+    run: crate::kernel::commands::ExpectedRun,
+    stops: u64,
+}
+
+struct AuthorizedProfile {
+    run: crate::kernel::state::RunRef,
+    source: Option<std::sync::Arc<ProfileSource>>,
+}
+
+impl AuthorizedProfile {
+    fn matches(&self, profile: Option<&ProfileSource>) -> bool {
+        match (self.source.as_deref(), profile) {
+            (None, None) => true,
+            (Some(before), Some(now)) => before.name == now.name && before.original == now.original,
+            _ => false,
+        }
+    }
+}
+
+impl TunRetry {
+    fn current(&self, core: &CoreData) -> Result<crate::kernel::state::RunRef, String> {
+        let run = self.run.bundled(core).ok_or(TUN_RETIRED)?;
+        if user_stopped_since(self.stops)
+            || !core
+                .process()
+                .is_some_and(|child| child.bundled_current(run))
+        {
+            return Err(TUN_RETIRED.to_owned());
+        }
+        Ok(run)
+    }
+
+    fn input(&self, core: &CoreData) -> Result<StartInput, String> {
+        let run = self.current(core)?;
+        let source = core.applied().ok_or(TUN_RETIRED)?.text.profile.clone();
+        if source.as_ref().map(|s| s.name.as_str()) != core.last_config_path() {
+            return Err(TUN_RETIRED.to_owned());
+        }
+        Ok(StartInput {
+            config_path: core.last_config_path().unwrap_or("config.yaml").to_owned(),
+            custom_args: core.last_custom_args().ok_or(TUN_RETIRED)?.to_vec(),
+            secret: None,
+            force: Some(true),
+            authorized: Some(AuthorizedProfile { run, source }),
+        })
+    }
+
+    async fn restart(
+        self,
+        app: AppHandle,
+        state: State<'_, CoreState>,
+    ) -> Result<CoreStartResult, String> {
+        if !cfg!(target_os = "linux") {
+            return Err(TUN_RETIRED.to_owned());
+        }
+        startup::require_ordinary(&app)?;
+        let mut slot = Some(
+            wait_for_start_lock(&CORE_START_LOCK, StartLockWait::Bounded)
+                .await
+                .ok_or(CORE_ALREADY_STARTING)?,
+        );
+        let input = {
+            let core = state.0.lock().map_err(|_lock| TUN_RETIRED)?;
+            self.input(&core)?
+        };
+        let stopped = || user_stopped_since(self.stops);
+        let result = Box::pin(start_core_locked(
+            app.clone(),
+            state,
+            input,
+            StartAdmission::Ordinary(&mut slot),
+            stopped,
+        ))
+        .await;
+        stop_if_stopped_meanwhile(app, result, stopped).await
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn permission_target(
+    state: &CoreState,
+    run: crate::kernel::commands::ExpectedRun,
+) -> Result<u64, String> {
+    let retry = TunRetry {
+        run,
+        stops: user_stop_count(),
+    };
+    let core = state.0.lock().map_err(|_lock| TUN_RETIRED)?;
+    retry.current(&core)?;
+    drop(core);
+    Ok(retry.stops)
+}
+
 struct StartInput {
+    authorized: Option<AuthorizedProfile>,
     config_path: String,
     custom_args: Vec<String>,
     secret: Option<String>,
@@ -2656,12 +2758,19 @@ async fn start_core_locked(
     // recovery worker which may need that same guard to publish.
     startup::require_ordinary(&app)?;
     let StartInput {
+        authorized,
         config_path,
         custom_args,
         secret,
         force,
     } = input;
     let basis = StartBasis::capture(&state)?;
+    if authorized
+        .as_ref()
+        .is_some_and(|target| basis.run != Some(target.run) || user_stopped())
+    {
+        return Err(TUN_RETIRED.to_owned());
+    }
     let startup_stop_epoch = user_stop_count();
     let safe_custom_args = validate_custom_args(&custom_args)?;
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -3070,6 +3179,14 @@ async fn start_core_locked(
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
     basis.confirm(&state)?;
+    // A failed profile read must never make a permission retry switch to a
+    // fallback, even one with the same name and a newer subscription body.
+    if authorized
+        .as_ref()
+        .is_some_and(|target| !target.matches(profile.as_ref().map(|item| &item.source)))
+    {
+        return Err(TUN_RETIRED.to_owned());
+    }
     let same_source = match &profile {
         Some(selected) => selected.file.confirm(&paths.profiles_dir).is_ok(),
         None => {
@@ -3925,7 +4042,11 @@ pub async fn start_core(
     config_path: String,
     custom_args: Vec<String>,
     force: Option<bool>,
+    tun_retry: Option<TunRetry>,
 ) -> Result<CoreStartResult, String> {
+    if let Some(retry) = tun_retry {
+        return catch_start_panic(retry.restart(app, state)).await;
+    }
     catch_start_panic(start_core_inner(
         app,
         state,
@@ -4149,6 +4270,7 @@ async fn start_core_recorded(
             app,
             state,
             StartInput {
+                authorized: None,
                 config_path,
                 custom_args,
                 secret,
@@ -4591,6 +4713,39 @@ mod tests {
         assert!(LOCK.try_lock().is_err());
         drop(slot);
         assert!(LOCK.try_lock().is_ok());
+    }
+
+    #[test]
+    fn tun_retry_does_not_authorize_a_fallback_or_changed_profile() {
+        let source = |name: &str, original: &str| ProfileSource {
+            name: name.to_owned(),
+            original: original.to_owned(),
+        };
+        let mut core = CoreData::new();
+        core.set_started_at(Some(std::time::Instant::now()));
+        core.set_confirmed_runtime_config(Some("mode: rule".to_owned()));
+        let run = core.run_ref().unwrap();
+        let authorized = AuthorizedProfile {
+            run,
+            source: Some(std::sync::Arc::new(source("a.yaml", "rule"))),
+        };
+        assert!(authorized.matches(Some(&source("a.yaml", "rule"))));
+        assert!(!authorized.matches(Some(&source("b.yaml", "rule"))));
+        assert!(!authorized.matches(Some(&source("a.yaml", "direct"))));
+        assert!(!authorized.matches(None));
+        let retry: TunRetry =
+            serde_json::from_value(serde_json::json!({"run": run, "stops":user_stop_count()}))
+                .unwrap();
+        assert_eq!(retry.run.bundled(&core), Some(run));
+        core.set_confirmed_runtime_config(Some("mode: global".to_owned()));
+        assert!(retry.input(&core).is_err());
+        assert!(retry.run.bundled(&core).is_none());
+        core.set_started_at(None);
+        assert!(retry.input(&core).is_err());
+        core.set_started_at(Some(std::time::Instant::now()));
+        core.set_confirmed_runtime_config(Some("mode: rule".to_owned()));
+        assert!(retry.input(&core).is_err());
+        assert!(retry.run.bundled(&core).is_none());
     }
 
     #[test]

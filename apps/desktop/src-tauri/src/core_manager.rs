@@ -1,6 +1,8 @@
 #[path = "core/mod.rs"]
 pub mod core;
 
+pub(crate) use core::grant_linux_tun_permission;
+
 // Re-export all public items from core submodules
 pub use core::{
     // core_process
@@ -21,7 +23,6 @@ pub use core::{
     get_core_exe_path,
     get_core_uptime,
     get_core_version,
-    grant_linux_tun_permission,
     init_tun_mode_from_config,
     // crypto
     is_machine_key_persisted,

@@ -194,22 +194,26 @@ async function offerWindowsAdminRelaunch(t) {
  * when that file fails to load and the core falls back to another profile
  * (or the minimal config), keep and report the fallback, and run recovery
  * for the profile that actually loaded rather than the requested one.
- * @param {import('../kernel-client/session.js').RunRef} [expected] Run that requested permission.
+ * @param {{run: import('../kernel-client/session.js').RunRef, stops: number}} [retry] Authorized Linux restart.
  * @returns {Promise<any>} what restartCore returned
  */
-async function restartOnCurrentProfile(expected) {
-    const settings = await invoke(COMMANDS.GET_SETTINGS);
-    if (expected) {
-        // The authorization prompt may outlive a user stop or a new profile.
+async function restartOnCurrentProfile(retry) {
+    let requested;
+    let coreResult;
+    if (retry) {
+        // The backend rechecks this receipt under the start lock and uses
+        // only the confirmed profile. Never persist a fallback on this path.
         await refreshKernelSession({ notify: true });
-        if (!ownsWriteRun(expected)) throw new Error('TUN_RECORD_RETIRED');
+        if (!ownsWriteRun(retry.run) || !Number.isSafeInteger(retry.stops) || retry.stops < 0) throw new Error('TUN_RECORD_RETIRED');
+        coreResult = await restartCore('', [], retry);
+        requested = coreResult.active_config ?? '';
+    } else {
+        const settings = await invoke(COMMANDS.GET_SETTINGS);
+        requested = currentProfile(settings, 'config.yaml');
+        coreResult = await restartCore(requested, settings.custom_args || []);
+        const { keepFallbackProfile } = await import('./settings/subscriptions.js');
+        await keepFallbackProfile(coreResult, requested);
     }
-    const requested = currentProfile(settings, 'config.yaml');
-    const coreResult = await restartCore(requested, settings.custom_args || []);
-    // Imported lazily, as the proxies page restart does, so loading this
-    // module does not load the subscription settings with it.
-    const { keepFallbackProfile } = await import('./settings/subscriptions.js');
-    await keepFallbackProfile(coreResult, requested);
     const recovery = await postRestartRecovery(restartedProfile(coreResult, requested));
     // The restart itself worked; say what did not come back, as the other
     // restarts do.
@@ -614,8 +618,9 @@ export function initTunToggle() {
                 }
                 if (grantPermission) {
                     let permissionGranted = false;
+                    let stops;
                     try {
-                        await invoke(COMMANDS.GRANT_LINUX_PERMISSION);
+                        stops = await invoke(COMMANDS.GRANT_LINUX_PERMISSION, { run: initialRun });
                         permissionGranted = true;
                     } catch (grantErr) {
                         tunLogger.error('Linux TUN permission grant failed', grantErr);
@@ -638,7 +643,7 @@ export function initTunToggle() {
                         // or fallback restart may interrupt a surviving process.
                         tunWriteAcknowledged = false;
                         try {
-                            const started = await restartOnCurrentProfile(initialRun);
+                            const started = await restartOnCurrentProfile({ run: initialRun, stops });
                             const next = bundledWriteRun();
                             if (!next || next.session !== initialRun.session || next.instance <= initialRun.instance
                                 || next.instance !== started.run?.instance) throw new Error('TUN_RECORD_RETIRED');

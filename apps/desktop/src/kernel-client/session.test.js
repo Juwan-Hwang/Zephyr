@@ -413,6 +413,17 @@ describe('ordinary start receipt', () => {
         return result;
     }
 
+    it('carries the pre-grant run and stop count across the final Linux TUN restart IPC', async () => {
+        const live = ordinary(8);
+        const invoke = vi.fn().mockResolvedValueOnce(live).mockRejectedValueOnce('TUN_RECORD_RETIRED').mockResolvedValueOnce(ordinary(9));
+        const client = await setup(invoke);
+        await client.refreshKernelSession();
+        const tunRetry = { run: live.info.run, stops: 12 };
+        await expect(client.restartCore('stale.yaml', ['stale'], tunRetry)).rejects.toBe('TUN_RECORD_RETIRED');
+        expect(invoke).toHaveBeenNthCalledWith(2, 'start_core', { configPath: '', customArgs: [], force: true, tunRetry });
+        expect(client.currentKernelSession()?.info.run).toEqual(ordinary(9).info.run);
+    });
+
     it('reports only authorized profile data after restart and retires the old controller', async () => {
         const result = ordinary(8);
         const receipt = { run: result.info.run, active_config: 'wrong.yaml', ...first };

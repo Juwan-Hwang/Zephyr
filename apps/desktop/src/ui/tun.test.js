@@ -256,6 +256,7 @@ describe('console TUN switch follows the home toggle', () => {
                 if (outcome === 'unknown') throw new Error('TUN_UPDATE_UNCONFIRMED');
             }
             if (command === 'get_settings') return { last_config: 'a.yaml', custom_args: [] };
+            if (command === 'grant_linux_tun_permission') return 14;
             if (command === 'get_core_instance_revision') return instance;
             return null;
         });
@@ -267,7 +268,10 @@ describe('console TUN switch follows the home toggle', () => {
             const commands = mInvoke.mock.calls.map(([command]) => command);
             expect(commands).not.toContain('stop_core');
             expect(closeAllConnections).not.toHaveBeenCalled();
+            const original = { session: 'local', instance: 1, apply: 1 };
+            expect(mInvoke).toHaveBeenCalledWith('grant_linux_tun_permission', { run: original });
             expect(mRestart).toHaveBeenCalledTimes(outcome === 'stopped' ? 0 : 1);
+            if (outcome !== 'stopped') expect(mRestart).toHaveBeenCalledWith('', [], { run: original, stops: 14 });
             expect(commands.filter(command => command === 'apply_runtime_tun')).toHaveLength(['unknown', 'success'].includes(outcome) ? 2 : 1);
             if (outcome === 'success') {
                 expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 2, run: { session: 'local', instance: 2, apply: 1 } });
