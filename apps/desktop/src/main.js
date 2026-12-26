@@ -41,7 +41,7 @@ import {
   replaceControllerSession,
   setLatencyTestUrl,
 } from './api.js';
-import { connectTraffic, ownsResume, resumedSession, refreshKernelSession } from './kernel-client.js';
+import { connectTraffic, ownsResume, resumedSession, refreshKernelSession, reconcileKernelSession } from './kernel-client.js';
 import {
   translations,
   applyTranslations,
@@ -810,6 +810,11 @@ async function initApp() {
   const countRestart = () => { coreRestarts++; };
   Bus.on(Events.CORE_RESTARTED, countRestart);
   registerCleanup(() => Bus.off(Events.CORE_RESTARTED, countRestart));
+  for (const name of /** @type {const} */ (['kernel-exited', 'kernel-transition'])) {
+    listen(name, event => {
+      void reconcileKernelSession(name, event.payload).catch(() => apiLogger.warn('Kernel session refresh failed'));
+    }).then(registerCleanup).catch(() => apiLogger.warn('Kernel event listener unavailable'));
+  }
   listen('core-restarted-after-resume', async (/** @type {any} */ event) => {
     const run = event?.payload?.run;
     const session = await resumedSession(run);
@@ -895,7 +900,8 @@ async function initApp() {
   // and keeping it running simplifies the logic (no pause/resume events
   // needed, which Tauri does not emit natively for hide/show).
   const HEARTBEAT_INTERVAL_MS = 15_000;
-  const sendHeartbeat = () => invoke(COMMANDS.HEARTBEAT).catch(() => {});
+  const sendHeartbeat = () => invoke(COMMANDS.HEARTBEAT)
+    .then(hint => reconcileKernelSession('heartbeat', hint)).catch(() => {});
   void sendHeartbeat();
   const _heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
   // Send an immediate heartbeat when the window gains focus. This ensures

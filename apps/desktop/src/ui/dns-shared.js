@@ -568,13 +568,18 @@ function showDnsRecovery(error) {
     showNotification([String(error), text.requireRestart || 'Restart the core, then retry.'].join('\n'), 'warning');
 }
 
+function ownsDnsOverlay() {
+    return appStore.get('kernelControl') === 'ClashMihomo';
+}
+
 /** @param {boolean} enabled @param {any} dns */
 async function writeDnsOverlay(enabled, dns) {
+    if (!ownsDnsOverlay()) throw new SupersededDnsWrite('DNS overlay unavailable');
     if (dnsNeedsRecovery) throw new Error('DNS update requires a confirmed core configuration; reload or restart first');
     const revision = dnsConfirmationRevision;
     try {
         const generation = await readDnsPreparation(() => invoke(COMMANDS.SPEED_TEST_READY_GENERATION));
-        if (revision !== dnsConfirmationRevision) throw new SupersededDnsWrite('DNS write superseded by a confirmed reload');
+        if (!ownsDnsOverlay() || revision !== dnsConfirmationRevision) throw new SupersededDnsWrite('DNS write superseded by a confirmed reload');
         if (!Number.isSafeInteger(generation) || generation < 0) throw new Error('DNS update requires a confirmed core configuration; reload or restart first');
         await invoke(COMMANDS.APPLY_RUNTIME_DNS, { enabled, dns, generation });
     } catch (error) {
@@ -856,9 +861,32 @@ export async function initDnsRewriteToggle() {
         if (startupSynced) toggle.disabled = false;
     };
     let restartSeq = 0;
-    Bus.on(Events.CORE_RESTARTED, () => {
+    const park = () => {
+        reapply.cancelRestores();
+        restartSeq++;
+        recoveryRevision++;
+        dnsConfirmationRevision++;
+        confirmedDnsRewrite = null;
+        toggle.indeterminate = true;
+        toggle.disabled = true;
+    };
+    appStore.watchEach('kernelControl', () => {
+        if (!ownsDnsOverlay()) park();
+    });
+    Bus.on(Events.CORE_RESTARTED, (/** @type {any} */ event) => {
+        if (!ownsDnsOverlay()) { park(); return; }
         confirmedReload();
         const restart = ++restartSeq;
+        if (event?.prepared) {
+            // Recovery already verified the delivered bytes. Replaying the
+            // current preference would silently change the restored routes.
+            startupSynced = true;
+            confirmedDnsRewrite = typeof event.dnsOverlay === 'boolean' ? event.dnsOverlay : null;
+            toggle.checked = confirmedDnsRewrite === true;
+            toggle.indeterminate = confirmedDnsRewrite === null;
+            toggle.disabled = toggle.indeterminate;
+            return;
+        }
         const revision = dnsConfirmationRevision;
         // A restart inside a network change (a profile switch, TUN, a core
         // update) is followed by its recovery, whose rebuild replaces the
@@ -889,6 +917,7 @@ export async function initDnsRewriteToggle() {
         });
     });
     Bus.on(Events.DNS_RECONCILE, (/** @type {{ready: boolean}} */ data) => {
+        if (!ownsDnsOverlay()) return;
         const revision = dnsConfirmationRevision;
         const recovery = dnsRecoveryGeneration;
         // Readiness does not prove a replacement or an absent overlay. Finish
@@ -907,6 +936,7 @@ export async function initDnsRewriteToggle() {
         });
     });
     Bus.on(Events.CONFIG_UPDATED, (/** @type {any} */ data) => {
+        if (!ownsDnsOverlay()) return;
         if (!data?.reloaded && !data?.restoreRuntime) return;
         if (data.reloaded) confirmedReload();
         else {
@@ -946,6 +976,7 @@ export async function initDnsRewriteToggle() {
 
     async function syncFromCore() {
         if (startupSynced || !toggle) return;
+        if (!ownsDnsOverlay()) { park(); return; }
         const previousChoice = toggle.checked;
         const previousIndeterminate = toggle.indeterminate;
         const confirmation = dnsConfirmationRevision;
@@ -1029,7 +1060,7 @@ export async function initDnsRewriteToggle() {
     }
 
     function finishStartupSync() {
-        if (toggle) toggle.disabled = dnsNeedsRecovery;
+        if (toggle) toggle.disabled = dnsNeedsRecovery || !ownsDnsOverlay();
         startupSynced = true;
     }
 

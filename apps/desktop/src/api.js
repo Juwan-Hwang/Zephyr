@@ -21,6 +21,7 @@ const _state = Object.seal({ secret: '', readOnly: false });
 // the same port, retires every request through its last response byte.
 let requests = new AbortController();
 let sessionRead = 0;
+let pendingSessionRead = 0;
 /** @type {import('./kernel-client/session.js').RunRef|null} */
 let latestRun = null;
 /** @type {{info: any, facts: any, activeConfig: string|null}|null} Controller credentials stay private. */
@@ -381,7 +382,9 @@ export { invoke, listen, openUrl, getCurrentWindow };
 export function replaceControllerSession(controller, readOnly = false) {
   sessionRead++;
   published = null;
-  replaceTransport(validController(controller) ? controller : null, readOnly);
+  const valid = validController(controller);
+  replaceTransport(valid ? controller : null, readOnly);
+  appStore.set('kernelControl', valid && !readOnly ? 'ClashMihomo' : null);
 }
 
 /** @param {import('./kernel-client/session.js').Controller|null} controller @param {boolean} readOnly */
@@ -403,21 +406,36 @@ export function currentKernelSession() {
   return published;
 }
 
+export function readingKernelSession() {
+  return pendingSessionRead === sessionRead && pendingSessionRead !== 0;
+}
+
 function dialect() {
   return published?.info.caps?.control ?? 'ClashMihomo';
 }
 
 /** Read the authoritative session after invalidation or window reattachment.
  * A receipt can advance the minimum generation but cannot authorize a controller.
- * @param {{invalidate?: boolean, receipt?: import('./kernel-client/session.js').RunRef}} [options]
+ * @param {{invalidate?: boolean, receipt?: import('./kernel-client/session.js').RunRef, notify?: boolean}} [options]
  */
-export async function refreshKernelSession({ invalidate = false, receipt } = {}) {
+export async function refreshKernelSession({ invalidate = false, receipt, notify = false } = {}) {
   if (validRun(receipt)) {
     if (latestRun && !covers(receipt, latestRun)) return null;
     latestRun = Object.freeze({ ...receipt });
   }
+  const previous = published?.info;
   if (invalidate) replaceControllerSession(null);
   const read = ++sessionRead;
+  pendingSessionRead = read;
+  try {
+    return await readKernelSession(read, invalidate, notify, previous);
+  } finally {
+    if (pendingSessionRead === read) pendingSessionRead = 0;
+  }
+}
+
+/** @param {number} read @param {boolean} invalidate @param {boolean} notify @param {any} previous */
+async function readKernelSession(read, invalidate, notify, previous) {
   for (const delay of [0, 50, 150, 450]) {
     if (delay) await new Promise(resolve => setTimeout(resolve, delay));
     if (read !== sessionRead) return null;
@@ -433,15 +451,28 @@ export async function refreshKernelSession({ invalidate = false, receipt } = {})
     const { info, facts, controller } = response;
     const run = info.run;
     if (run && latestRun && !covers(run, latestRun)) break;
-    const previous = published?.info;
-    const unchanged = previous && previous.kind === info.kind && previous.native === info.native
-      && (run ? previous.run && covers(previous.run, run) : !previous.run)
-      && (controller ? BASE_URL === 'http://127.0.0.1:' + controller.port && _state.secret === controller.secret : !BASE_URL);
+    const control = run ? info.caps?.control ?? null : null;
+    // The first heartbeat after an ordinary startup can fill in the run
+    // metadata without interrupting a stream opened with the same credentials.
+    const sameTransport = controller ? BASE_URL === 'http://127.0.0.1:' + controller.port
+      && _state.secret === controller.secret && _state.readOnly === (control !== 'ClashMihomo') : !BASE_URL;
+    const unchanged = !invalidate && sameTransport && (previous
+      ? previous.kind === info.kind && previous.native === info.native
+        && (run ? previous.run && covers(previous.run, run) : !previous.run)
+      : control === 'ClashMihomo');
     if (run) latestRun = Object.freeze(run);
     const activeConfig = typeof response.activeConfig === 'string' ? response.activeConfig : null;
     published = Object.freeze({ info: Object.freeze(info), facts: Object.freeze(facts), activeConfig });
-    if (!unchanged) replaceTransport(controller, info.caps?.control !== 'ClashMihomo');
-    appStore.set('kernel', info.kind);
+    if (!unchanged && (controller || BASE_URL)) replaceTransport(controller, control !== 'ClashMihomo');
+    appStore.set({ kernel: info.kind, kernelControl: control });
+    if (notify && !unchanged) {
+      if (run && previous?.run?.instance !== run.instance) {
+        const dnsOverlay = control === 'ClashMihomo' && typeof response.dnsOverlay === 'boolean' ? response.dnsOverlay : null;
+        Bus.emit(Events.CORE_RESTARTED, { activeConfig, trafficUpdated: true, prepared: true, dnsOverlay });
+      } else {
+        Bus.emit(Events.DIAGNOSTICS_INVALIDATED);
+      }
+    }
     return published;
   }
   if (read === sessionRead && !invalidate) replaceControllerSession(null);

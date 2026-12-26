@@ -2426,6 +2426,11 @@ fn published_info(core: &crate::core_manager::CoreData) -> serde_json::Value {
         serde_json::json!({"state": "active", "run": value["run"]})
     };
     assert_eq!(hint, expected);
+    if value["evidence"]["level"] == "applied" {
+        assert_eq!(session["dnsOverlay"], core.dns_overlay_applied());
+    } else {
+        assert!(session["dnsOverlay"].is_null());
+    }
     let controller = &session["controller"];
     match value["evidence"]["level"].as_str() {
         Some("managed_ready") => {

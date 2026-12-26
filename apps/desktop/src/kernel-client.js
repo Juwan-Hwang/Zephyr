@@ -6,7 +6,10 @@
  */
 import { COMMANDS } from '@zephyr/shared';
 import { validRun, covers } from './kernel-client/session.js';
-import { invoke, invokeWithStartTicket, refreshKernelSession, currentKernelSession } from './api.js';
+import {
+    invoke, invokeWithStartTicket, refreshKernelSession, currentKernelSession,
+    readingKernelSession, coreReplacementInProgress,
+} from './api.js';
 
 export const transport = 'direct-clash';
 
@@ -24,6 +27,39 @@ export function ownsResume(run) {
 export async function resumedSession(run) {
     const session = await refreshKernelSession();
     return session && ownsResume(run) ? session : null;
+}
+
+/** Events identify the operation that finished. A rollback and a retry
+ * describe the retired run, never the one we should attach to. No event
+ * field is trusted as a credential, a receipt or a profile.
+ * @param {'kernel-exited'|'kernel-transition'|'heartbeat'} source
+ * @param {any} payload
+ */
+export async function reconcileKernelSession(source, payload) {
+    const previous = currentKernelSession()?.info;
+    const live = previous?.run;
+    if (source === 'heartbeat') {
+        if (!payload || readingKernelSession() || coreReplacementInProgress()) return;
+        if (payload.state === 'active') {
+            if (!validRun(payload.run) || (live && (!covers(payload.run, live) || covers(live, payload.run)))) return;
+        } else if (!['unconfirmed', 'stopped'].includes(payload.state)
+            || previous?.evidence?.level === payload.state) return;
+    } else {
+        const exit = source === 'kernel-exited';
+        if (exit && payload?.owner?.role !== 'primary') return;
+        const run = exit ? payload.owner.run : payload?.run;
+        if (!validRun(run)) {
+            // A failed cold recovery can have no published generation.
+            if (exit || live || payload?.status !== 'recovery_failed') return;
+        } else if (live && !covers(run, live)) return;
+        if (exit && live && run.instance === live.instance) {
+            // Abort the old requests before waiting for the startup lock.
+            await refreshKernelSession({ invalidate: true, notify: true });
+            return;
+        }
+        if (coreReplacementInProgress()) return;
+    }
+    await refreshKernelSession({ notify: true });
 }
 
 export function getKernelInfo() {
@@ -106,11 +142,11 @@ async function activatePlan(command, planId) {
             if ('reason' in error && error.reason && typeof error.reason === 'object'
                 && 'state' in error.reason && error.reason.state === 'rebuild_profile') return rebuildRequired();
         } else {
-            await refreshKernelSession({ invalidate: true });
+            await refreshKernelSession({ invalidate: true, notify: true });
         }
         throw error;
     }
-    await refreshKernelSession({ invalidate: true, receipt: receipt.run });
+    await refreshKernelSession({ invalidate: true, receipt: receipt.run, notify: true });
     return receipt;
 }
 

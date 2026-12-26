@@ -1133,3 +1133,34 @@ describe('DNS rewrite switch at startup', () => {
         }
     });
 });
+
+describe('DNS ownership across kernel changes', () => {
+    it.each([null, 'ClashSingBox'])('leaves the extension untouched and follows the verified overlay after rollback (%s)', async control => {
+        vi.resetModules();
+        document.body.innerHTML = '<input type="checkbox" id="dns-rewrite-toggle">';
+        const toggle = document.getElementById('dns-rewrite-toggle');
+        const { appStore } = await import('./state.js');
+        const { Bus, Events } = await import('./events.js');
+        const { initDnsRewriteToggle } = await import('./dns-shared.js');
+        appStore.set('kernelControl', control);
+        getConfig.mockClear();
+        patchConfig.mockClear();
+        getSetting.mockClear();
+        await initDnsRewriteToggle();
+        Bus.emit(Events.CORE_RESTARTED, { prepared: true });
+        Bus.emit(Events.CONFIG_UPDATED, { reloaded: true });
+        expect(toggle.disabled).toBe(true);
+        expect(toggle.indeterminate).toBe(true);
+        appStore.set('kernelControl', 'ClashMihomo');
+        for (const dnsOverlay of [true, false]) {
+            Bus.emit(Events.CORE_RESTARTED, { prepared: true, dnsOverlay });
+            expect(toggle.disabled).toBe(false);
+            expect(toggle.indeterminate).toBe(false);
+            expect(toggle.checked).toBe(dnsOverlay);
+        }
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(getConfig).not.toHaveBeenCalled();
+        expect(getSetting).not.toHaveBeenCalled();
+        expect(patchConfig).not.toHaveBeenCalled();
+    });
+});

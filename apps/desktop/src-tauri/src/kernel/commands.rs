@@ -164,6 +164,10 @@ pub(crate) struct Session {
     /// Profile metadata stays on the authorized IPC channel as well.
     #[serde(rename = "activeConfig")]
     active_config: Option<String>,
+    /// Only ordinary deliveries track Zephyr's rewrite separately from the
+    /// profile's own DNS. A restored snapshot must keep its accepted overlay.
+    #[serde(rename = "dnsOverlay")]
+    dns_overlay: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -229,11 +233,14 @@ impl Session {
                     Some(Mode::Native { .. }) => None,
                     None => core.last_config_path().map(str::to_owned),
                 });
+        let dns_overlay = (controller.is_some() && core.extension_session().is_none())
+            .then(|| core.dns_overlay_applied());
         Self {
             info,
             facts,
             controller,
             active_config,
+            dns_overlay,
         }
     }
 }

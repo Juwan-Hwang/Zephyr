@@ -302,3 +302,83 @@ describe('resume invalidation', () => {
         expect(client.currentKernelSession().info.run).toEqual(ordinary(4, 2).info.run);
     });
 });
+
+describe('host invalidations and heartbeat reconciliation', () => {
+    it('reuses an ordinary startup connection while filling in its run identity', async () => {
+        const result = snapshot();
+        const kind = 'mihomo';
+        Object.assign(result.info, { kind, caps: { kind, control: 'ClashMihomo' }, evidence: { level: 'applied' } });
+        const invoke = vi.fn().mockResolvedValue(result);
+        const client = await setup(invoke);
+        const api = await import('../api.js');
+        api.replaceControllerSession(second);
+        const pass = api.getLatencyTestSignal();
+        const hint = { state: 'active', run: result.info.run };
+        await client.reconcileKernelSession('heartbeat', hint);
+        expect(client.ownsResume(hint.run)).toBe(true);
+        await client.reconcileKernelSession('heartbeat', hint);
+        expect(invoke).toHaveBeenCalledOnce();
+        expect(pass.aborted).toBe(false);
+    });
+
+    it('ignores busy, foreign, retired, helper and unchanged hints and reads a missed apply exactly once', async () => {
+        const invoke = vi.fn().mockResolvedValueOnce(snapshot(3, 2, first)).mockResolvedValue(snapshot(3, 3));
+        const client = await setup(invoke);
+        const { info } = await client.refreshKernelSession();
+        const api = await import('../api.js');
+        const pass = api.getLatencyTestSignal();
+        for (const run of [info.run, snapshot(3, 1).info.run, { ...info.run, session: 'foreign' }, null]) {
+            await client.reconcileKernelSession('heartbeat', { state: 'active', run });
+        }
+        await client.reconcileKernelSession('heartbeat', null);
+        await client.reconcileKernelSession('kernel-exited', { owner: { role: 'helper', run: info.run } });
+        await client.reconcileKernelSession('kernel-exited', { owner: { role: 'primary', run: snapshot(2).info.run } });
+        await client.reconcileKernelSession('kernel-transition', { run: snapshot(1).info.run, status: 'rolled_back' });
+        expect(invoke).toHaveBeenCalledOnce();
+        expect(pass.aborted).toBe(false);
+        const hint = { state: 'active', run: snapshot(3, 3).info.run, controller: first };
+        await Promise.all([client.reconcileKernelSession('heartbeat', hint), client.reconcileKernelSession('heartbeat', hint)]);
+        expect(invoke).toHaveBeenCalledTimes(2);
+        expect(pass.aborted).toBe(true);
+        await client.getConnections();
+        expect(fetch.mock.calls[0][1].headers.Authorization).toBe('Bearer new-token');
+    });
+
+    it('parks on a primary exit before IPC and accepts only the verified rollback run', async () => {
+        const lost = Promise.withResolvers();
+        const restored = { ...snapshot(5), activeConfig: 'original.yaml' };
+        const invoke = vi.fn().mockResolvedValueOnce(snapshot(3, 0, first))
+            .mockReturnValueOnce(lost.promise).mockResolvedValueOnce(restored);
+        const client = await setup(invoke);
+        const { info } = await client.refreshKernelSession();
+        const { Bus, Events } = await import('../ui/events.js');
+        const restarted = vi.fn();
+        Bus.on(Events.CORE_RESTARTED, restarted);
+        const exit = client.reconcileKernelSession('kernel-exited', { owner: { role: 'primary', run: info.run } });
+        await expect(client.getConnections()).rejects.toThrow('unavailable');
+        expect(fetch).not.toHaveBeenCalled();
+        await client.reconcileKernelSession('kernel-transition', {
+            run: info.run, status: 'rolled_back', controller: first, activeConfig: 'unexpected.yaml',
+        });
+        lost.resolve(snapshot(3, 0, first));
+        await exit;
+        expect(restarted).toHaveBeenCalledExactlyOnceWith({
+            activeConfig: 'original.yaml', trafficUpdated: true, prepared: true, dnsOverlay: null,
+        });
+        expect(client.currentKernelSession().info.run).toEqual(restored.info.run);
+        await client.getConnections();
+        expect(fetch.mock.calls[0][1].headers.Authorization).toBe('Bearer new-token');
+    });
+
+    it('closes a missed stop without polling a stopped session for credentials', async () => {
+        const stopped = snapshot(3, 0, null);
+        Object.assign(stopped.info, { run: null, evidence: { level: 'stopped' } });
+        const invoke = vi.fn().mockResolvedValueOnce(snapshot()).mockResolvedValue(stopped);
+        const client = await setup(invoke);
+        await client.refreshKernelSession();
+        for (let i = 0; i < 3; i++) await client.reconcileKernelSession('heartbeat', { state: 'stopped' });
+        expect(invoke).toHaveBeenCalledTimes(2);
+        expect(client.currentKernelSession().info.run).toBeNull();
+        await expect(client.getConnections()).rejects.toThrow('unavailable');
+    });
+});
