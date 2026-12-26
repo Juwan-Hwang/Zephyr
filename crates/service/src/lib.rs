@@ -13,4 +13,5 @@ pub mod security;
 pub mod session;
 pub mod timeouts;
 #[cfg(windows)]
+#[allow(unsafe_code)]
 pub mod win;
