@@ -68,7 +68,7 @@ impl Wake {
         (!wake.secret.is_empty() && wake.current(state)).then_some(wake)
     }
 
-    fn current(&self, state: &CoreState) -> bool {
+    pub(super) fn current(&self, state: &CoreState) -> bool {
         self.network == network::revision()
             && !core_process::user_stopped_since(self.stops)
             && state.0.lock().is_ok_and(|core| {

@@ -2635,22 +2635,35 @@ struct StartInput {
 /// cancelled or failed preparation leaves its slot empty and publishes nothing.
 enum StartAdmission<'a> {
     Ordinary(&'a mut Option<tokio::sync::MutexGuard<'static, ()>>),
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    Wake(
+        &'a mut Option<tokio::sync::MutexGuard<'static, ()>>,
+        &'a super::resume::Wake,
+    ),
     Exclusive,
 }
 
 impl StartAdmission<'_> {
     fn release_for_check(&mut self) {
-        if let Self::Ordinary(slot) = self {
-            drop(slot.take());
+        match self {
+            Self::Ordinary(slot) => drop(slot.take()),
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            Self::Wake(slot, _) => drop(slot.take()),
+            Self::Exclusive => {}
         }
     }
 
-    async fn reacquire(self, lock: &'static tokio::sync::Mutex<()>) -> Result<(), String> {
-        if let Self::Ordinary(slot) = self {
-            *slot = wait_for_start_lock(lock, StartLockWait::Bounded).await;
-            if slot.is_none() {
-                return Err(CORE_ALREADY_STARTING.to_owned());
+    async fn reacquire(&mut self, lock: &'static tokio::sync::Mutex<()>) -> Result<(), String> {
+        match self {
+            Self::Ordinary(slot) => {
+                **slot = wait_for_start_lock(lock, StartLockWait::Bounded).await;
+                if slot.is_none() {
+                    return Err(CORE_ALREADY_STARTING.to_owned());
+                }
             }
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            Self::Wake(slot, _) => **slot = Some(lock.lock().await),
+            Self::Exclusive => {}
         }
         Ok(())
     }
@@ -2987,6 +3000,12 @@ async fn start_core_locked(
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
     basis.confirm(&state)?;
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    if let StartAdmission::Wake(_, wake) = admission {
+        if !Box::pin(wake.still_stalled(&state)).await {
+            return Err(CORE_START_SUPERSEDED.to_owned());
+        }
+    }
     // Serialize with mode and restore writes before draining Prism writers.
     // A cold start must be able to bring up the controller to replay a marker.
     let _mode_guard = if basis.live {
@@ -3892,18 +3911,20 @@ pub(super) async fn start_core_after_pending(
     if user_stopped_since(wake.stops) {
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
-    if !wake.still_stalled(&state).await {
+    if !wake.current(&state) {
         return Err(CORE_START_SUPERSEDED.to_owned());
     }
-    Box::pin(start_core_holding_lock(
-        app,
+    let mut slot = Some(start_guard);
+    let result = Box::pin(start_core_recorded(
+        app.clone(),
         state,
         Some(true),
         Some(Some(wake.started)),
         Some(wake.stops),
-        &start_guard,
+        StartAdmission::Wake(&mut slot, wake),
     ))
-    .await
+    .await;
+    stop_if_stopped_meanwhile(app, result, || user_stopped_since(wake.stops)).await
 }
 
 /// A start by a caller that already holds [`CORE_START_LOCK`] (the guard it
@@ -3940,6 +3961,7 @@ pub async fn start_core_holding_lock(
         force,
         expect_started_at,
         expect_user_stops,
+        StartAdmission::Exclusive,
     ))
     .await;
     stop_if_stopped_meanwhile(app_for_stop, result, user_stopped).await
@@ -4047,6 +4069,7 @@ async fn start_core_recorded(
     force: Option<bool>,
     expect_started_at: Option<Option<std::time::Instant>>,
     expect_user_stops: Option<u64>,
+    admission: StartAdmission<'_>,
 ) -> Result<CoreStartResult, String> {
     catch_start_panic(async move {
         if superseded_since(&state, expect_started_at) {
@@ -4093,7 +4116,7 @@ async fn start_core_recorded(
                 secret,
                 force,
             },
-            StartAdmission::Exclusive,
+            admission,
             move || expect_user_stops.is_some_and(user_stopped_since),
         ))
         .await
