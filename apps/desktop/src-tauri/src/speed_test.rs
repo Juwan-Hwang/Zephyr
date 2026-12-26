@@ -781,10 +781,7 @@ pub(crate) fn route_with_accepted(
         listener: injected_listener(root),
         group_owned: app_owned(root.get("proxy-groups"), SPEED_TEST_GROUP) == Some(true),
         confirmed_config,
-        dns: crate::kernel::state::EffectiveDns {
-            ranges: zephyr_core::config::FakeIpRanges::confirmed(root),
-            overlay: false,
-        },
+        dns: crate::kernel::state::EffectiveDns::read(root, false),
         revision: None,
         report: zephyr_kernel::RenderReport::default(),
     }

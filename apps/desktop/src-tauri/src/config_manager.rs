@@ -97,15 +97,21 @@ fn update_runtime_config_with_io<I: ConfigIo>(
 /// A draft is still editable, but cannot establish a recovery source.
 struct SettingsIo {
     real: RealConfigIo,
+    pool_root: std::path::PathBuf,
     accepted: Option<Arc<AcceptedText>>,
     matched: std::cell::Cell<bool>,
     written: std::cell::OnceCell<Arc<str>>,
 }
 
 impl SettingsIo {
-    const fn new(held: Option<u16>, accepted: Option<Arc<AcceptedText>>) -> Self {
+    const fn new(
+        held: Option<u16>,
+        accepted: Option<Arc<AcceptedText>>,
+        pool_root: std::path::PathBuf,
+    ) -> Self {
         Self {
             real: RealConfigIo(held),
+            pool_root,
             accepted,
             matched: std::cell::Cell::new(false),
             written: std::cell::OnceCell::new(),
@@ -151,6 +157,8 @@ impl ConfigIo for SettingsIo {
         if self.written.get().is_some() {
             return Err("Duplicate settings write".to_owned());
         }
+        let yaml = serde_yaml::from_str(content).map_err(|_parse| "Cannot verify DNS settings")?;
+        crate::kernel::state::EffectiveDns::read(&yaml, false).protect(&self.pool_root)?;
         self.real.write_file(path, content)?;
         self.written
             .set(Arc::from(content))
@@ -1028,7 +1036,11 @@ pub async fn update_config(
             let core = crate::backend_event::lock_best_effort(&core_state.0);
             (core.started_at(), core.profile_input())
         };
-        let io = SettingsIo::new(crate::speed_test::held_port(&blocking_app), accepted);
+        let io = SettingsIo::new(
+            crate::speed_test::held_port(&blocking_app),
+            accepted,
+            crate::kernel::install::root(&blocking_app)?,
+        );
         let previous_rules = fs::read_to_string(&blocking_run_config_path)
             .ok()
             .and_then(|content| serde_yaml::from_str(&content).ok())
@@ -1345,7 +1357,7 @@ mod tests {
         let patch = serde_json::json!({"mixed-port": 7891});
         let save = |base: &str, profile: &str, current: &Arc<AcceptedText>| {
             fs::write(&path, base).unwrap();
-            let io = SettingsIo::new(None, Some(Arc::clone(&input)));
+            let io = SettingsIo::new(None, Some(Arc::clone(&input)), dir.path().join("kernels"));
             update_config_core(&io, &path, &patch).unwrap();
             assert!(io.write_file(&path, "other").is_err());
             let source = edited_source(io.input(), profile, "mode: rule\nmixed-port: 7891\n");
@@ -1366,7 +1378,7 @@ mod tests {
     fn settings_failed_write_cannot_supply_a_recovery_base() {
         let dir = tempfile::TempDir::new().unwrap();
         let input = settings_input();
-        let io = SettingsIo::new(None, Some(Arc::clone(&input)));
+        let io = SettingsIo::new(None, Some(Arc::clone(&input)), dir.path().join("kernels"));
         let path = dir.path().join("run_config.yaml");
         fs::write(&path, input.base()).unwrap();
         io.read_to_string(&path).unwrap();

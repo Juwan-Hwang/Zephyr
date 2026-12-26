@@ -8,6 +8,8 @@ pub use listeners::rollback_listeners;
 pub mod dist;
 mod launch;
 mod listeners;
+mod pool;
+pub use pool::FakePool;
 
 use crate::adapter::KernelAdapter;
 use crate::caps::{

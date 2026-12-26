@@ -899,6 +899,10 @@ impl PrismHost for ZephyrPrismHost {
                     crate::speed_test::with_running_port(held, || {
                         crate::speed_test::inject_for_runtime(target);
                     });
+                    if !DEFER_RELOAD.with(Cell::get) {
+                        let root = crate::kernel::install::root(&self.app)?;
+                        crate::kernel::state::EffectiveDns::read(target, false).protect(&root)?;
+                    }
                 }
                 match serde_yaml::to_string(&value) {
                     Ok(text) => {

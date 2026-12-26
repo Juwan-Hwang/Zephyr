@@ -2431,6 +2431,8 @@ async fn apply_runtime_dns_inner(
             zephyr_kernel::Canonical::Parsed(&candidate),
         )
         .map_err(current_error)?;
+        let root = crate::kernel::install::root(&app).map_err(|e| current_error(e.to_owned()))?;
+        route.dns.protect(&root).map_err(current_error)?;
         let revision = crate::config_manager::next_reload_revision();
         route.revision = Some(revision);
         route.report = report;

@@ -105,6 +105,27 @@ pub struct AppliedConfig {
 pub(crate) struct EffectiveDns {
     pub ranges: Option<zephyr_core::config::FakeIpRanges>,
     pub overlay: bool,
+    pub pool: zephyr_kernel::mihomo::FakePool,
+}
+
+impl EffectiveDns {
+    pub(crate) fn read(yaml: &serde_yaml::Value, overlay: bool) -> Self {
+        Self {
+            ranges: zephyr_core::config::FakeIpRanges::confirmed(yaml),
+            pool: zephyr_kernel::mihomo::FakePool::read(yaml),
+            overlay,
+        }
+    }
+
+    pub(crate) fn protect(&self, root: &std::path::Path) -> Result<(), String> {
+        use zephyr_kernel::mihomo::FakePool;
+        match self.pool {
+            FakePool::Disabled => Ok(()),
+            FakePool::Unknown => Err("Cannot verify the active fake-IP range".to_owned()),
+            FakePool::Active(bytes) => zephyr_kernel_install::record_bundled_pool(root, bytes)
+                .map_err(|_error| "Cannot reserve this fake-IP pool. Check storage or choose a non-overlapping range.".to_owned()),
+        }
+    }
 }
 
 #[cfg(test)]

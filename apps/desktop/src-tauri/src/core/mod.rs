@@ -250,18 +250,15 @@ impl CoreData {
         }
     }
     pub fn set_confirmed_runtime_config(&mut self, config: Option<String>) {
-        let ranges = config.as_deref().and_then(|text| {
+        let dns = config.as_deref().and_then(|text| {
             let value = serde_yaml::from_str(text).ok()?;
-            zephyr_core::config::FakeIpRanges::confirmed(&value)
+            Some(crate::kernel::state::EffectiveDns::read(&value, false))
         });
         self.record_applied(
             config.map(AcceptedText::new),
             None,
             RenderReport::default(),
-            crate::kernel::state::EffectiveDns {
-                ranges,
-                overlay: false,
-            },
+            dns.unwrap_or_default(),
         );
     }
     pub(crate) fn record_applied(

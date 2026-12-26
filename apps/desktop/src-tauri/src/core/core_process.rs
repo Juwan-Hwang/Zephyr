@@ -3325,6 +3325,9 @@ async fn start_core_locked(
     }
     let (startup_config, startup_report) =
         crate::kernel::preflight::Preflight::startup(&final_config)?;
+    speed_test_listener
+        .dns
+        .protect(&paths.app_data_dir.join("kernels"))?;
 
     // A fresh running config is about to replace the previous core: a
     // live TUN override described that core, while this start derives

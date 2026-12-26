@@ -322,6 +322,9 @@ impl Observation {
         let Fact::Kernel(mode) = self.facts.mode else {
             return Err(stale());
         };
+        effective_dns(&saved.text, saved.overlay)?
+            .protect(root)
+            .map_err(io::Error::other)?;
         let binding = Binding {
             snapshot,
             host,
@@ -464,10 +467,7 @@ impl Fallback {
 
 fn effective_dns(text: &AcceptedText, overlay: bool) -> io::Result<EffectiveDns> {
     let yaml = serde_yaml::from_str(text.delivered()).map_err(|_parse| stale())?;
-    Ok(EffectiveDns {
-        ranges: zephyr_core::config::FakeIpRanges::confirmed(&yaml),
-        overlay,
-    })
+    Ok(EffectiveDns::read(&yaml, overlay))
 }
 
 /// Retain only revocable host authority after the first reservation. A
@@ -586,9 +586,11 @@ impl RecoveryIntent<'_> {
                     .to_owned(),
             );
         }
+        let dns = effective_dns(&text, binding.overlay)?;
+        dns.protect(self.root).map_err(io::Error::other)?;
         let standby = Standby {
             sockets: listeners(&text, &binding)?,
-            dns: effective_dns(&text, binding.overlay)?,
+            dns,
             delivery: check.bind(active)?,
             files,
             text: Arc::new(text),

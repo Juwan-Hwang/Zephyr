@@ -282,6 +282,12 @@ fn send_hot_reload(
         zephyr_kernel::Canonical::Text(config.as_deref().unwrap_or_default()),
     )
     .map_err(ReloadError::not_applied)?;
+    let root =
+        crate::kernel::install::root(app).map_err(|e| ReloadError::not_applied(e.to_owned()))?;
+    listener
+        .dns
+        .protect(&root)
+        .map_err(ReloadError::not_applied)?;
     attach_rebuild_source(&mut listener, profile_input(app).as_ref());
     listener.revision = Some(revision);
     listener.report = report;
