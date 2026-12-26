@@ -1,5 +1,6 @@
 //! Selection evidence for a bundled rollback. The exact accepted configuration
 //! and local dependencies are verified separately. Names never go into logs.
+mod route;
 use crate::control::unique;
 use crate::ClashRequest;
 use serde::{Deserialize, Serialize};
@@ -149,6 +150,47 @@ fn add_providers(
     (count == declared.map_or(0, serde_yaml::Mapping::len)).then_some(())
 }
 
+// A controller group reports member names only. An entry from a provider
+// is usable only if this delivered group actually consumes that provider.
+fn verify_sources(root: &serde_yaml::Mapping, nodes: &BTreeMap<String, Node>) -> Option<()> {
+    let Some(groups) = merged_mapping_get(root, "proxy-groups", 0) else {
+        return Some(());
+    };
+    for group in groups.as_sequence()? {
+        let map = group.as_mapping()?;
+        let name = merged_mapping_get(map, "name", 0)?.as_str()?;
+        let group_node = nodes.get(name)?;
+        let includes = |key| {
+            merged_mapping_get(map, key, 0).and_then(serde_yaml::Value::as_bool) == Some(true)
+        };
+        let sources = |key| {
+            merged_mapping_get(map, key, 0)
+                .and_then(serde_yaml::Value::as_sequence)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_yaml::Value::as_str)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let providers = sources("use");
+        let local = sources("proxies");
+        let all_local = includes("include-all-proxies");
+        let all_providers = includes("include-all-providers");
+        let all = includes("include-all");
+        for member in group_node.members.as_ref()? {
+            let origin = &nodes.get(member)?.provider;
+            let allowed = if origin.is_empty() {
+                all_local || local.contains(member.as_str())
+            } else {
+                all_providers || providers.contains(origin.as_str())
+            };
+            if !all && !allowed {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 impl Choices {
     /// Bind controller names and kinds to the delivered group declarations,
     /// including merged YAML keys. Never infer a missing selector's default.
@@ -183,6 +225,7 @@ impl Choices {
             nodes.insert(name, node);
         }
         add_providers(&mut nodes, document.as_mapping()?, providers)?;
+        verify_sources(document.as_mapping()?, &nodes)?;
         if nodes.values().any(|node| {
             (!node.dialer.is_empty() && !nodes.contains_key(&node.dialer))
                 || node

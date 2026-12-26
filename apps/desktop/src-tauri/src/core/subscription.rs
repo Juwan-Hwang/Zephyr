@@ -18,7 +18,7 @@ use super::{CoreState, MAX_RESPONSE_SIZE};
 #[allow(unused_imports)]
 use crate::emit_warn;
 use crate::kernel::{control::ClashApi, state::RunRef};
-use zephyr_kernel::{control::GlobalRoute, ClashDialect, ClashRequest};
+use zephyr_kernel::{control::GlobalRoute, mihomo::Choices, ClashDialect, ClashRequest};
 
 fn build_http_client_with_proxy(
     user_agent: Option<&str>,
@@ -209,6 +209,7 @@ pub(crate) fn core_running_from(started: bool, has_process: bool, has_port: bool
 /// The running core's controller and a client for it.
 struct CoreController {
     run: RunRef,
+    text: std::sync::Arc<crate::kernel::state::AcceptedText>,
     client: reqwest::Client,
     port: u16,
     secret: String,
@@ -238,7 +239,7 @@ impl CoreController {
 /// 获取 mihomo API 的客户端、端口和 secret。
 /// 失败时返回 None（核心未运行或端口未就绪）。
 fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
-    let (started, has_process, port, secret, run) = {
+    let (started, has_process, port, secret, run, text) = {
         let state = app.state::<CoreState>();
         let guard = state
             .0
@@ -262,6 +263,7 @@ fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
             guard.last_port(),
             guard.last_secret().to_owned(),
             run,
+            std::sync::Arc::clone(&guard.applied().filter(|a| a.run == run)?.text),
         )
     };
     if !started {
@@ -289,6 +291,7 @@ fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
         .ok()?;
     Some(CoreController {
         run,
+        text,
         client,
         port: api_port,
         secret,
@@ -347,20 +350,28 @@ async fn set_mihomo_mode(controller: &CoreController, mode: &str) -> Option<()> 
 async fn get_mihomo_active_node_and_global_now(
     controller: &CoreController,
 ) -> Option<(String, Option<String>)> {
-    let bytes = global_sample(controller).await?;
+    let (bytes, choices) = global_sample(controller).await?;
     let body: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let proxies = body.get("proxies")?.as_object()?;
     let (target, now) = select_global_candidate(proxies)?;
-    ClashDialect::Mihomo.global_route(&bytes, Some(&target))?;
+    choices.selector_route("GLOBAL", Some(&target))?;
     Some((target, now))
 }
 
-async fn global_sample(controller: &CoreController) -> Option<Vec<u8>> {
-    let mut response = controller
-        .request(&ClashRequest::proxies())
-        .send()
-        .await
-        .ok()?;
+async fn global_sample(controller: &CoreController) -> Option<(Vec<u8>, Choices)> {
+    let proxies = routing_sample(controller, &ClashRequest::proxies()).await?;
+    let providers = routing_sample(controller, &ClashRequest::proxy_providers()).await?;
+    let text = std::sync::Arc::clone(&controller.text);
+    tokio::task::spawn_blocking(move || {
+        let choices = Choices::read(text.delivered(), &proxies, &providers)?;
+        Some((proxies, choices))
+    })
+    .await
+    .ok()?
+}
+
+async fn routing_sample(controller: &CoreController, request: &ClashRequest) -> Option<Vec<u8>> {
+    let mut response = controller.request(request).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -884,7 +895,22 @@ pub(crate) fn user_switch_mode(
         return Err(STALE_WRITE.to_owned());
     }
     if mode == "global" {
-        controller.prepare_global(&client, global_target, current, notify_user_node_changed)?;
+        let text = {
+            let core = app.state::<CoreState>();
+            let guard = core.0.lock().map_err(|_lock| STALE_WRITE)?;
+            let applied = guard
+                .applied()
+                .filter(|a| Some(a.run) == guard.run_ref())
+                .ok_or(STALE_WRITE)?;
+            std::sync::Arc::clone(&applied.text)
+        };
+        controller.prepare_global(
+            &client,
+            text.delivered(),
+            global_target,
+            current,
+            notify_user_node_changed,
+        )?;
         if !current() {
             return Err(STALE_WRITE.to_owned());
         }
@@ -2498,8 +2524,7 @@ async fn try_global_mode_tier(
     if !check_core_current()
         || global_sample(&controller)
             .await
-            .as_deref()
-            .and_then(|bytes| ClashDialect::Mihomo.global_route(bytes, Some(&active_node)))
+            .and_then(|(_, choices)| choices.selector_route("GLOBAL", Some(&active_node)))
             != Some(GlobalRoute::Confirmed)
         || !check_core_current()
         || restore_guard

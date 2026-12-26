@@ -1097,6 +1097,7 @@ pub(super) mod tests {
         let root = tempfile::tempdir()?;
         let (supervisor, _events) = Supervisor::channel();
         let (mut core, previous) = start_profile(root.path(), &supervisor, 0, Some(1)).await?;
+        let text = Arc::clone(&previous.verified().capture.text);
         let port = core.last_port().ok_or_else(stale)?;
         let secret = core.last_secret().to_owned();
         tokio::task::spawn_blocking(move || -> io::Result<()> {
@@ -1111,13 +1112,23 @@ pub(super) mod tests {
             let record = || changed.set(true);
             // The implicit GLOBAL starts at DIRECT. Revocation after the
             // first GET must also leave this selector untouched.
-            assert!(api.prepare_global(&client, None, &|| true, record).is_err());
+            assert!(api
+                .prepare_global(&client, text.delivered(), None, &|| true, record)
+                .is_err());
             let revoked = std::cell::Cell::new(false);
             assert!(api
-                .prepare_global(&client, Some("Other"), &|| !revoked.replace(true), record)
+                .prepare_global(
+                    &client,
+                    text.delivered(),
+                    Some("Other"),
+                    &|| !revoked.replace(true),
+                    record
+                )
                 .is_err());
             assert!(!changed.get());
-            assert!(api.prepare_global(&client, None, &|| true, record).is_err());
+            assert!(api
+                .prepare_global(&client, text.delivered(), None, &|| true, record)
+                .is_err());
             // Another valid proxy path wins after the PUT. Even though both
             // lead to Other, a different selected group is not confirmation.
             let replaced = std::cell::Cell::new(false);
@@ -1129,12 +1140,12 @@ pub(super) mod tests {
                 );
             };
             assert!(api
-                .prepare_global(&client, Some("Other"), &|| true, replace)
+                .prepare_global(&client, text.delivered(), Some("Other"), &|| true, replace)
                 .is_err());
             assert!(replaced.get());
-            api.prepare_global(&client, None, &|| true, record)
+            api.prepare_global(&client, text.delivered(), None, &|| true, record)
                 .map_err(io::Error::other)?;
-            api.prepare_global(&client, Some("Other"), &|| true, record)
+            api.prepare_global(&client, text.delivered(), Some("Other"), &|| true, record)
                 .map_err(io::Error::other)?;
             Ok(())
         })

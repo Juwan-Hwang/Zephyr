@@ -2,18 +2,15 @@
 use super::ClashApi;
 use reqwest::blocking::Client;
 use std::io::Read as _;
-use zephyr_kernel::{control::GlobalRoute, ClashDialect, ClashRequest};
+use zephyr_kernel::{control::GlobalRoute, mihomo::Choices, ClashRequest};
 
 const UNAVAILABLE: &str = "Cannot verify the GLOBAL proxy route. Select a proxy and try again";
 const UNCONFIRMED: &str = "GLOBAL selection is unconfirmed. Mode change cancelled";
 
 impl ClashApi<'_> {
-    fn global_route(self, client: &Client, target: Option<&str>) -> Option<GlobalRoute> {
+    fn routing_sample(self, client: &Client, request: &ClashRequest) -> Option<Vec<u8>> {
         const LIMIT: u64 = 16 * 1024 * 1024;
-        let response = self
-            .request_blocking(client, &ClashRequest::proxies())
-            .send()
-            .ok()?;
+        let response = self.request_blocking(client, request).send().ok()?;
         if !response.status().is_success() || response.content_length().is_some_and(|n| n > LIMIT) {
             return None;
         }
@@ -22,7 +19,7 @@ impl ClashApi<'_> {
         if response.take(LIMIT + 1).read_to_end(&mut bytes).ok()? > usize::try_from(LIMIT).ok()? {
             return None;
         }
-        ClashDialect::Mihomo.global_route(&bytes, target)
+        Some(bytes)
     }
 
     /// The caller holds the start, mode and config guards through the PATCH.
@@ -30,14 +27,19 @@ impl ClashApi<'_> {
     pub(crate) fn prepare_global(
         self,
         client: &Client,
+        delivered: &str,
         target: Option<&str>,
         current: &dyn Fn() -> bool,
         changed: impl FnOnce(),
     ) -> Result<(), &'static str> {
-        if !current() {
-            return Err(UNAVAILABLE);
-        }
-        let route = self.global_route(client, target).ok_or(UNAVAILABLE)?;
+        let read = || {
+            current().then_some(())?;
+            let proxies = self.routing_sample(client, &ClashRequest::proxies())?;
+            current().then_some(())?;
+            let providers = self.routing_sample(client, &ClashRequest::proxy_providers())?;
+            Choices::read(delivered, &proxies, &providers)?.selector_route("GLOBAL", target)
+        };
+        let route = read().ok_or(UNAVAILABLE)?;
         if !current() {
             return Err(UNAVAILABLE);
         }
@@ -56,10 +58,7 @@ impl ClashApi<'_> {
             }
             _ => return Err(UNAVAILABLE),
         }
-        if !current()
-            || self.global_route(client, target) != Some(GlobalRoute::Confirmed)
-            || !current()
-        {
+        if read() != Some(GlobalRoute::Confirmed) || !current() {
             return Err(UNCONFIRMED);
         }
         Ok(())
