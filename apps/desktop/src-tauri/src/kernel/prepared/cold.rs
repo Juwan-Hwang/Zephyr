@@ -175,20 +175,28 @@ struct OrdinaryHost {
 }
 
 impl OrdinaryHost {
-    fn read(app: &AppHandle, active: &dyn Fn() -> bool) -> io::Result<(Self, String)> {
+    fn read(app: &AppHandle, active: &dyn Fn() -> bool) -> Result<(Self, String), Issue> {
         let settings = Arc::clone(&app.state::<SettingsState>().0);
         let (profile, host, mode) = {
-            let guard = settings.lock().map_err(|_lock| denied())?;
-            let profile = guard.last_config.clone().ok_or_else(denied)?;
-            let host = host_revision(&guard, &profile, KernelKind::Mihomo).ok_or_else(denied)?;
-            let mode = Mode::parse(guard.mode.as_deref().unwrap_or("rule")).ok_or_else(denied)?;
+            let guard = settings.lock().map_err(|_lock| Issue::Unavailable)?;
+            let profile = guard.last_config.clone().ok_or(Issue::RebuildProfile)?;
+            let host =
+                host_revision(&guard, &profile, KernelKind::Mihomo).ok_or(Issue::Unconfirmed)?;
+            let mode =
+                Mode::parse(guard.mode.as_deref().unwrap_or("rule")).ok_or(Issue::Unconfirmed)?;
             drop(guard);
             (profile, host, mode)
         };
         let profiles = resolve_app_paths(app)
-            .map_err(|_paths| denied())?
+            .map_err(|_paths| Issue::Unavailable)?
             .profiles_dir;
-        let (original, file) = read_profile(&profiles, &profile, active)?;
+        let (original, file) = read_profile(&profiles, &profile, active).map_err(|_error| {
+            if active() {
+                Issue::RebuildProfile
+            } else {
+                Issue::Stale
+            }
+        })?;
         Ok((
             Self {
                 profile,
@@ -234,7 +242,7 @@ pub(super) fn reopen(
     active: &dyn Fn() -> bool,
 ) -> io::Result<(bundled::Standby, Arc<bundled::Access>)> {
     super::native::eligible(app).map_err(|_guard| denied())?;
-    let (host, original) = OrdinaryHost::read(app, active)?;
+    let (host, original) = OrdinaryHost::read(app, active).map_err(|_host| denied())?;
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
     let exe = get_core_exe_path(app).map_err(|_paths| denied())?;
     let standby = bundled::RecoveryIntent {
@@ -263,8 +271,7 @@ pub(super) fn ordinary(
         !user_stopped_since(base.stop_epoch)
             && crate::kernel::supervisor::network::revision() == base.network
     };
-    let (host, original) =
-        OrdinaryHost::read(app, &active).map_err(|_source| Issue::RebuildProfile)?;
+    let (host, original) = OrdinaryHost::read(app, &active)?;
     if host.profile != capture.profile().name || original != capture.profile().original {
         return Err(Issue::RebuildProfile);
     }

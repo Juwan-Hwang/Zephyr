@@ -90,6 +90,37 @@ describe('direct Clash controller', () => {
         ]);
     });
 
+    it('requires the issued plan and preserves the actual rollback generation', async () => {
+        const run = { session: 'local', instance: 42, apply: 0 };
+        const restored = { status: 'rolled_back', run };
+        const failed = { status: 'recovery_failed' };
+        const invoke = vi.fn().mockResolvedValueOnce(restored).mockRejectedValueOnce(failed);
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const { activateNativeKernel } = await import('../kernel-client.js');
+        await expect(activateNativeKernel({ path: 'not-a-ticket' })).rejects.toThrow();
+        expect(invoke).not.toHaveBeenCalled();
+        expect(await activateNativeKernel('ticket', { args: ['ignored'] })).toBe(restored);
+        expect(invoke.mock.calls).toEqual([['activate_native_kernel', { planId: 'ticket' }]]);
+        await expect(activateNativeKernel('later')).rejects.toBe(failed);
+    });
+
+    it('offers a local repair without sending a second command or echoing file details', async () => {
+        const invoke = vi.fn().mockRejectedValue({ status: 'blocked', reason: {
+            state: 'rebuild_profile', path: 'private.yaml',
+        } });
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const { activateNativeKernel } = await import('../kernel-client.js');
+        const i18n = await import('../i18n.js');
+        const failure = await activateNativeKernel('ticket').catch(error => error);
+        expect(failure.message).toBe(i18n.t('kernelReapplyProfile'));
+        expect(failure.reason).toEqual({ state: 'rebuild_profile' });
+        expect(JSON.stringify(failure)).not.toContain('private.yaml');
+        expect(invoke).toHaveBeenCalledTimes(1);
+        for (const locale of locales) expect(translations[locale].kernelReapplyProfile).toBeTruthy();
+    });
+
     it('keeps both streams unwrapped and touches no frame fields', () => {
         expect(client.getConnections).toBe(api.getConnections);
         expect(client.connectTraffic).toBe(traffic.connectTraffic);

@@ -44,7 +44,13 @@ impl Origin {
             let state = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
             base.require(Base::capture(&state)?)?;
             if state.extension_session().is_none() {
-                let capture = bundled::Capture::read(&state).ok_or(Issue::RebuildProfile)?;
+                let capture = bundled::Capture::read(&state).ok_or_else(|| {
+                    if state.profile_input().is_none() {
+                        Issue::RebuildProfile
+                    } else {
+                        Issue::Unconfirmed
+                    }
+                })?;
                 drop(state);
                 let (observation, source, sealed) =
                     super::cold::ordinary(app, base, root, key, capture)?;

@@ -217,13 +217,14 @@ impl ManagedPlan {
         let change = applying.change();
         let standby = applying.take_standby();
         if let Ok(live) = applying.launch(&mut store, supervisor, &mut host) {
+            let run = live.owner.run;
             if let Some(window) = StabilityWindow::managed(&live)
                 .filter(|_| host.publish_replacing(live, access, fallback).is_ok())
             {
                 drop(store);
                 drop(lifecycle);
                 observe::schedule(app.clone(), window, base.stop_epoch, standby);
-                return Ok(HandoffResult::Observing);
+                return Ok(HandoffResult::Observing { run });
             }
         }
         let journal = store.read().map_err(|_disk| Failure::Frozen)?;
@@ -246,13 +247,14 @@ impl ManagedPlan {
             .instance
             .checked_add(1)
             .ok_or(Failure::Frozen)?;
+        let owner = ProcessOwner {
+            operation: change.operation,
+            ..ProcessOwner::primary(instance)
+        };
         let claim = Rollback {
             store: &mut store,
             expected: &journal,
-            owner: ProcessOwner {
-                operation: change.operation,
-                ..ProcessOwner::primary(instance)
-            },
+            owner,
             supervisor,
         }
         .claim(&mut host, false)?;
@@ -260,6 +262,6 @@ impl ManagedPlan {
         startup::released(app, &mut store, restored)?;
         drop(store);
         drop(lifecycle);
-        Ok(HandoffResult::RolledBack)
+        Ok(HandoffResult::RolledBack { run: owner.run })
     }
 }

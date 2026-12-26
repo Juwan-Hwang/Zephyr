@@ -60,6 +60,27 @@ export function preflightNativeKernel(operationId) {
     return invoke(COMMANDS.PREFLIGHT_NATIVE_KERNEL, { operationId });
 }
 
+/** Request a separate host confirmation for a checked, local document.
+ * Only the backend can supply the published generation. A failed restoration
+ * is an error and must never look like a successful rollback.
+ * @param {string} planId
+ */
+export async function activateNativeKernel(planId) {
+    if (typeof planId !== 'string' || !planId) throw new TypeError('Missing kernel plan');
+    try {
+        return await invoke(COMMANDS.ACTIVATE_NATIVE_KERNEL, { planId });
+    } catch (error) {
+        if (!error || typeof error !== 'object' || !('status' in error) || error.status !== 'blocked'
+            || !('reason' in error) || !error.reason || typeof error.reason !== 'object'
+            || !('state' in error.reason) || error.reason.state !== 'rebuild_profile') throw error;
+        // No automatic reload. The profile on disk may have changed.
+        const { t } = await import('./i18n.js');
+        throw Object.assign(new Error(t('kernelReapplyProfile')), {
+            status: 'blocked', reason: { state: 'rebuild_profile' },
+        });
+    }
+}
+
 /** @param {string} id The pending operation ID or its completed plan ID. */
 export function cancelKernelPreflight(id) {
     return invoke(COMMANDS.CANCEL_KERNEL_PREFLIGHT, { id });

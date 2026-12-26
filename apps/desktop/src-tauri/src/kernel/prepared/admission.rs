@@ -17,9 +17,13 @@ pub struct Lifecycle {
     files: &'static Mutex<()>,
 }
 
+/// The receipt names the run published by this operation. A later read of
+/// the foreground slot could already belong to a different operation.
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum HandoffResult {
-    Observing,
-    RolledBack,
+    Observing { run: super::RunRef },
+    RolledBack { run: super::RunRef },
 }
 
 /// Admission has no effects on the live process. After the journal reaches

@@ -256,11 +256,12 @@ impl NativePlan {
         let standby = applying.take_standby();
         let attempted = applying.launch(&mut store, supervisor, &mut host);
         if let Ok(live) = attempted {
+            let run = live.owner.run;
             let window = StabilityWindow::native(&live)
                 .filter(|_window| host.publish_replacing(live, (), fallback).is_ok());
             if let Some(verified) = window {
                 observe::schedule(app.clone(), verified, base.stop_epoch, standby);
-                return Ok(HandoffResult::Observing);
+                return Ok(HandoffResult::Observing { run });
             }
         }
         let journal = store.read().map_err(|_error| Failure::Frozen)?;
@@ -283,19 +284,20 @@ impl NativePlan {
             .instance
             .checked_add(1)
             .ok_or(Failure::Frozen)?;
+        let owner = ProcessOwner {
+            operation: change.operation,
+            ..ProcessOwner::primary(instance)
+        };
         let claim = Rollback {
             store: &mut store,
             expected: &journal,
-            owner: ProcessOwner {
-                operation: change.operation,
-                ..ProcessOwner::primary(instance)
-            },
+            owner,
             supervisor,
         }
         .claim(&mut host, false)?;
         let restored = restore(app, standby, claim, host)?;
         startup::released(app, &mut store, restored)?;
-        Ok(HandoffResult::RolledBack)
+        Ok(HandoffResult::RolledBack { run: owner.run })
     }
 }
 
@@ -314,9 +316,95 @@ pub(super) fn restore<R: crate::core_manager::core::session::ForegroundRun>(
     )
 }
 
+/// The webview can request delivery only by the opaque ID returned after
+/// self-check. No path, settings, controller or grant crosses this boundary.
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum ActivationFailure {
+    Blocked { reason: super::check::Blocked },
+    Stopped,
+    StartFailed,
+    RecoveryFailed,
+    Frozen,
+}
+
+impl From<HandoffError> for ActivationFailure {
+    fn from(error: HandoffError) -> Self {
+        let reason = match error {
+            HandoffError::Admission(problem) => problem.into(),
+            HandoffError::Transition(failure) => match failure {
+                Failure::Busy => Issue::Busy.into(),
+                Failure::Stale => Issue::Stale.into(),
+                Failure::Stopped => return Self::Stopped,
+                Failure::StartFailed => return Self::StartFailed,
+                Failure::RecoveryFailed => return Self::RecoveryFailed,
+                Failure::Frozen => return Self::Frozen,
+            },
+        };
+        Self::Blocked { reason }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn activate_native_kernel(
+    app: AppHandle,
+    plan_id: String,
+) -> Result<HandoffResult, ActivationFailure> {
+    let id = Uuid::parse_str(&plan_id).map_err(|_invalid| ActivationFailure::Blocked {
+        reason: Issue::Stale.into(),
+    })?;
+    // A cancelled caller waiting for the host confirmation cannot leave a
+    // detached dialog worker with permission to begin a handoff.
+    let handle = app.clone();
+    let plan = tokio::task::spawn_blocking(move || NativePlan::prepare(&handle, id))
+        .await
+        .map_err(|_worker| ActivationFailure::Blocked {
+            reason: Issue::Unavailable.into(),
+        })?
+        .map_err(HandoffError::Admission)?;
+    // Once handed to this worker the ticket remains explicitly cancellable
+    // until admission. After that the worker owns reconciliation to completion.
+    tokio::task::spawn_blocking(move || plan.run(&app))
+        .await
+        .map_err(|_worker| ActivationFailure::Frozen)?
+        .map_err(Into::into)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_receipts_distinguish_repair_from_verified_rollback(
+    ) -> Result<(), serde_json::Error> {
+        use serde_json::{json, to_value};
+        let blocked = HandoffError::Admission(Issue::RebuildProfile.into());
+        assert_eq!(
+            to_value(ActivationFailure::from(blocked))?,
+            json!({"status":"blocked", "reason":{"state":"rebuild_profile"}})
+        );
+        for (issue, status) in [
+            (Failure::RecoveryFailed, "recovery_failed"),
+            (Failure::StartFailed, "start_failed"),
+            (Failure::Frozen, "frozen"),
+            (Failure::Stopped, "stopped"),
+        ] {
+            assert_eq!(
+                to_value(ActivationFailure::from(HandoffError::Transition(issue)))?,
+                json!({"status":status})
+            );
+        }
+        let run = crate::kernel::state::RunRef::new(94, 0);
+        assert_eq!(
+            to_value(HandoffResult::RolledBack { run })?,
+            json!({"status":"rolled_back", "run":run})
+        );
+        assert_eq!(
+            to_value(HandoffResult::Observing { run })?,
+            json!({"status":"observing", "run":run})
+        );
+        Ok(())
+    }
 
     #[test]
     fn launch_notice_distinguishes_first_start_from_replacement() {

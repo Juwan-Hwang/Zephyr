@@ -231,6 +231,7 @@ export const translations = {
         backupImportBtn: "Import and restart",
         copyFailed: "Copy failed",
         dnsConfigSaveFailed: "Failed to save DNS configuration",
+        kernelReapplyProfile: "Zephyr couldn’t verify which profile produced the running configuration. Reapply the active profile, then run the check again.",
         dnsServersApplyFailed: "DNS servers saved, but the core couldn’t switch to them. Turn DNS Leak Protection off and on to try again.",
         encryptConfigsDesc: "Encrypt config files with machine key, preventing use on other devices",
         encryptConfigsConfirmEnable: "Enabling encryption will immediately encrypt all existing config files. You will not be able to edit config files with an external editor. Continue?",
@@ -1609,6 +1610,7 @@ export const translations = {
         backupImportBtn: "导入并重启",
         copyFailed: "复制失败",
         dnsConfigSaveFailed: "DNS 配置保存失败",
+        kernelReapplyProfile: "无法确认当前运行配置的来源。请重新应用当前配置文件，再重新预检。",
         dnsServersApplyFailed: "DNS 服务器已保存，但内核没能切换过去。可以把 DNS 防泄漏关掉再打开重试。",
         encryptConfigsDesc: "使用机器密钥加密配置文件，防止在其他设备上使用",
         encryptConfigsConfirmEnable: "启用加密将立即加密所有现有配置文件，加密后无法使用外部编辑器编辑配置文件。是否继续？",
@@ -4117,6 +4119,7 @@ export const translations = {
         backupImportBtn: "インポートして再起動",
         copyFailed: "コピーに失敗しました",
         dnsConfigSaveFailed: "DNS 設定を保存できませんでした",
+        kernelReapplyProfile: "実行中の設定の元になったプロファイルを確認できません。現在のプロファイルを再適用し、もう一度チェックしてください。",
         dnsServersApplyFailed: "DNS サーバーは保存しましたが、コアを切り替えられませんでした。DNS 漏洩防止をオフにしてから再度オンにしてください。",
     },
 
@@ -5449,6 +5452,7 @@ export const translations = {
         backupImportBtn: "가져오고 다시 시작",
         copyFailed: "복사 실패",
         dnsConfigSaveFailed: "DNS 설정을 저장하지 못했습니다",
+        kernelReapplyProfile: "실행 중인 설정의 원본 프로필을 확인할 수 없습니다. 현재 프로필을 다시 적용한 후 다시 검사하세요.",
         dnsServersApplyFailed: "DNS 서버는 저장했지만 코어에 적용하지 못했습니다. DNS 누출 방지를 껐다가 다시 켜서 다시 시도하세요.",
     },
     ru: {
@@ -6776,6 +6780,7 @@ export const translations = {
         backupImportBtn: "Импортировать и перезапустить",
         copyFailed: "Не удалось скопировать",
         dnsConfigSaveFailed: "Не удалось сохранить настройки DNS",
+        kernelReapplyProfile: "Не удалось подтвердить источник текущей конфигурации. Заново примените активный профиль и повторите проверку.",
         dnsServersApplyFailed: "DNS-серверы сохранены, но ядро не переключилось на них. Выключите и снова включите защиту от утечки DNS.",
     },
     es: {
@@ -8103,6 +8108,7 @@ export const translations = {
         backupImportBtn: "Importar y reiniciar",
         copyFailed: "Error al copiar",
         dnsConfigSaveFailed: "No se pudo guardar la configuración DNS",
+        kernelReapplyProfile: "No se pudo verificar el origen de la configuración en uso. Vuelve a aplicar el perfil activo y repite la comprobación.",
         dnsServersApplyFailed: "Los servidores DNS se guardaron, pero el núcleo no pudo usarlos. Desactiva y vuelve a activar la protección contra fugas de DNS.",
     },
     fa: {
@@ -9430,6 +9436,7 @@ export const translations = {
         backupImportBtn: "وارد کردن و راه‌اندازی مجدد",
         copyFailed: "کپی ناموفق بود",
         dnsConfigSaveFailed: "ذخیره پیکربندی DNS ناموفق بود",
+        kernelReapplyProfile: "منبع پیکربندی در حال اجرا تأیید نشد. نمایهٔ فعال را دوباره اعمال کنید و بررسی را تکرار کنید.",
         dnsServersApplyFailed: "سرورهای DNS ذخیره شدند، اما هسته نتوانست به آن‌ها تغییر کند. محافظت از نشت DNS را خاموش و دوباره روشن کنید.",
     },
     tk: {
@@ -10757,6 +10764,7 @@ export const translations = {
         backupImportBtn: "Import et we täzeden başlat",
         copyFailed: "Göçürip bolmady",
         dnsConfigSaveFailed: "DNS sazlamasyny saklap bolmady",
+        kernelReapplyProfile: "Işleýän sazlamanyň çeşmesini tassyklap bolmady. Işjeň profili täzeden ulanyň we barlagy gaýtalaň.",
         dnsServersApplyFailed: "DNS serwerleri saklandy, emma ýadro olara geçip bilmedi. DNS syzmagyndan goragy öçürip, täzeden ýakyň.",
     },
     my: {
@@ -12084,6 +12092,7 @@ export const translations = {
         backupImportBtn: "တင်သွင်းပြီး ပြန်စမည်",
         copyFailed: "ကူးယူ၍ မရပါ",
         dnsConfigSaveFailed: "DNS ဖွဲ့စည်းပုံ သိမ်း၍ မရပါ",
+        kernelReapplyProfile: "လက်ရှိအသုံးပြုနေသော ဆက်တင်၏ မူရင်းပရိုဖိုင်ကို အတည်မပြုနိုင်ပါ။ လက်ရှိပရိုဖိုင်ကို ပြန်လည်အသုံးပြုပြီး ထပ်မံစစ်ဆေးပါ။",
         dnsServersApplyFailed: "DNS ဆာဗာများကို သိမ်းပြီးပါပြီ၊ သို့သော် core က ၎င်းတို့ထံ မပြောင်းနိုင်ပါ။ DNS ယိုစိမ့်မှု ကာကွယ်ရေးကို ပိတ်ပြီး ပြန်ဖွင့်ပါ။",
     },
     ar: {
@@ -13411,6 +13420,7 @@ export const translations = {
         backupImportBtn: "استيراد وإعادة التشغيل",
         copyFailed: "فشل النسخ",
         dnsConfigSaveFailed: "تعذّر حفظ إعدادات DNS",
+        kernelReapplyProfile: "تعذّر التحقق من مصدر الإعدادات قيد التشغيل. أعِد تطبيق الملف الشخصي النشط ثم كرّر الفحص.",
         dnsServersApplyFailed: "حُفظت خوادم DNS، لكن تعذّر على النواة التبديل إليها. أوقف حماية تسرّب DNS ثم شغّلها مجددًا.",
     },
     ur: {
@@ -14738,6 +14748,7 @@ export const translations = {
         backupImportBtn: "درآمد کریں اور دوبارہ شروع کریں",
         copyFailed: "کاپی ناکام",
         dnsConfigSaveFailed: "DNS کنفیگریشن محفوظ نہیں ہو سکی",
+        kernelReapplyProfile: "موجودہ ترتیبات کے ماخذ کی تصدیق نہیں ہو سکی۔ فعال پروفائل دوبارہ لاگو کریں اور پھر جانچ کریں۔",
         dnsServersApplyFailed: "DNS سرورز محفوظ ہو گئے، لیکن کور ان پر منتقل نہیں ہو سکا۔ DNS لیک پروٹیکشن بند کر کے دوبارہ آن کریں۔",
     },
 
@@ -16115,6 +16126,7 @@ export const translations = {
         backupImportBtn: "Ingiza na uanze upya",
         copyFailed: "Imeshindwa kunakili",
         dnsConfigSaveFailed: "Imeshindwa kuhifadhi usanidi wa DNS",
+        kernelReapplyProfile: "Chanzo cha usanidi unaotumika hakikuweza kuthibitishwa. Tumia tena wasifu unaotumika kisha urudie ukaguzi.",
         dnsServersApplyFailed: "Seva za DNS zimehifadhiwa, lakini kiini hakikuweza kuzitumia. Zima kisha uwashe tena ulinzi wa uvujaji wa DNS.",
     },
 
@@ -17492,6 +17504,7 @@ export const translations = {
         backupImportBtn: "İçe aktar ve yeniden başlat",
         copyFailed: "Kopyalanamadı",
         dnsConfigSaveFailed: "DNS yapılandırması kaydedilemedi",
+        kernelReapplyProfile: "Çalışan yapılandırmanın kaynağı doğrulanamadı. Etkin profili yeniden uygulayıp denetimi tekrarlayın.",
         dnsServersApplyFailed: "DNS sunucuları kaydedildi ancak çekirdek bunlara geçemedi. DNS sızıntı korumasını kapatıp yeniden açın.",
     },
 
@@ -18869,6 +18882,7 @@ export const translations = {
         backupImportBtn: "Nhập và khởi động lại",
         copyFailed: "Sao chép thất bại",
         dnsConfigSaveFailed: "Không lưu được cấu hình DNS",
+        kernelReapplyProfile: "Không xác minh được nguồn của cấu hình đang chạy. Hãy áp dụng lại hồ sơ đang dùng rồi kiểm tra lại.",
         dnsServersApplyFailed: "Đã lưu máy chủ DNS nhưng lõi chưa chuyển sang được. Hãy tắt rồi bật lại tính năng chống rò rỉ DNS.",
     },
 
