@@ -2601,3 +2601,154 @@ async fn official_bundled_native_managed_chain_restores_only_stable() -> TestRes
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with both pinned builds"]
+async fn official_bundled_selection_survives_managed_handoff() -> TestResult {
+    use super::{
+        bundled::tests::{prior, select, start_profile},
+        recovery::managed::ManagedCandidate,
+    };
+    use crate::{
+        core_manager::core::session::ManagedAccess,
+        kernel::providers::{self, recovery::Saved},
+    };
+    use sha2::{Digest as _, Sha256};
+    use zephyr_kernel::{control::Mode, recovery::Journal};
+    use zephyr_kernel_install::{recovery::Store, VerifiedBuild};
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let (supervisor, _events) = Supervisor::channel();
+    let protected = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let control = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let (core, previous) = start_profile(
+        home.path(),
+        &supervisor,
+        0,
+        Some(protected.local_addr()?.port()),
+    )
+    .await?;
+    let mixed = core.last_proxy_endpoint().unwrap().port;
+    let verified = previous.verified();
+    select(verified, "DIRECT", deadline()).await?;
+    let observation = verified
+        .observe(Mode::Rule, deadline())
+        .await
+        .ok_or("readback")?;
+    let choices = observation.selections().ok_or("selection proof")?;
+    let revision = choices.revision();
+    assert_ne!(previous.selections().unwrap().revision(), revision);
+    let tunnel = preserved_stream(mixed).await?;
+    let kind = KernelKind::SingBox;
+    let plan = pinned_plan(kind)?;
+    let filename = plan.url.path().rsplit('/').next().ok_or("archive")?;
+    let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+    let archive = fs::read(Path::new(&releases).join(filename))?;
+    let build = StagedBuild::pinned(root.path(), kind, &archive)?.install()?;
+    let text = &core.applied().unwrap().text;
+    let original = text.profile.as_ref().unwrap().original.as_bytes();
+    let checked = providers::Store::default()
+        .check(
+            Arc::new(providers::Policy::local_fixture(
+                home.path().to_owned(),
+                "local.yaml".to_owned(),
+            )),
+            Arc::new(providers::Input {
+                source: text.effective().into(),
+                controller_port: core.last_port().unwrap(),
+                secret: core.last_secret().to_owned(),
+                launch: providers::Launch::default(),
+                approved_native_revision: None,
+                speed: None,
+                selections: providers::Selections::Bundled(Arc::new(choices)),
+            }),
+            build,
+            Arc::new(|| true),
+        )
+        .await
+        .map_err(|issue| std::io::Error::other(format!("audit {issue:?}")))?;
+    let next = ProcessOwner::primary(core.instance_revision() + 2);
+    let key = [28; 32];
+    let binding = checked.binding(
+        Sha256::digest(original).into(),
+        Some(revision),
+        next.operation,
+    );
+    let mut wrong = binding.clone();
+    wrong.selection_revision = None;
+    assert!(checked.seal(original, &wrong, &key, [4; 16]).is_err());
+    let target = ManagedCandidate::prepare(original, checked, &key, next, binding.clone())?;
+    let (fallback, sealed) = prior(&observation, root.path(), &key)?;
+    select(verified, "Other", deadline()).await?;
+    assert!(!observation.reconfirm(deadline()).await);
+    select(verified, "DIRECT", deadline()).await?;
+    prove_stream(tunnel).await?;
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let runtime = tokio::runtime::Handle::current();
+        let retiring = core.process().and_then(ManagedChild::identity);
+        let state = std::sync::Mutex::new(core);
+        let mut host = ManagedSlot::capture_bundled(
+            &state,
+            observation.verified(),
+            fallback.snapshot,
+            &|| false,
+            &|_| Ok(()),
+        )?;
+        let mut store = Store::acquire(root.path())?;
+        let ready = target
+            .reserve(
+                &mut store,
+                &Journal::default(),
+                Some(fallback.snapshot),
+                Some(sealed),
+            )?
+            .preflight(
+                &mut store,
+                &FallbackCheck {
+                    root: root.path(),
+                    key: &key,
+                    source: Some(&fallback),
+                    authorize: &|_| panic!("unexpected native fallback"),
+                },
+                false,
+            )?;
+        assert!(runtime.block_on(observation.reconfirm(deadline())));
+        let live =
+            ready
+                .begin(&mut store, retiring, false)?
+                .launch(&mut store, &supervisor, &mut host)?;
+        let saved = Saved::open(&store, &key, live.snapshot.id)?;
+        let prior_identity = Arc::clone(&live.effective);
+        host.publish_replacing(
+            live,
+            ManagedAccess {
+                authorize: Arc::new(|_| Ok(())),
+                resolve: Arc::new(|_| panic!("unexpected resolution")),
+            },
+            Some(fallback),
+        )?;
+        let current =
+            super::foreground::Capture::read(&state.lock().unwrap(), super::network::revision())
+                .unwrap();
+        assert!(current
+            .delivered(deadline())
+            .unwrap()
+            .iter()
+            .any(|choice| choice.pair().group == "Route" && choice.pair().member == "DIRECT"));
+        runtime.block_on(check_destination(mixed, &control, true))?;
+        runtime.block_on(check_destination(mixed, &protected, false))?;
+        let stop = state
+            .lock()
+            .unwrap()
+            .extension_session()
+            .unwrap()
+            .stop_request();
+        stop.execute(&mut store, &state)?;
+        store.require_retired()?;
+        let replay = saved.replay(VerifiedBuild::open(root.path(), kind)?, &binding, &|| true)?;
+        assert!(replay.effective == prior_identity);
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}

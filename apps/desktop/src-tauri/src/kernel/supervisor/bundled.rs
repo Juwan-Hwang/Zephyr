@@ -821,7 +821,11 @@ pub(super) mod tests {
     use std::{fs, net::TcpListener, path::PathBuf, process::Stdio, time::Duration};
     use zephyr_kernel::Platform;
 
-    async fn select(verified: &Verified, member: &str, until: Instant) -> io::Result<()> {
+    pub(in crate::kernel::supervisor) async fn select(
+        verified: &Verified,
+        member: &str,
+        until: Instant,
+    ) -> io::Result<()> {
         let capture = &verified.capture;
         ready::write_primary(
             &capture.peer,
@@ -894,6 +898,15 @@ pub(super) mod tests {
         supervisor: &Supervisor,
         mixed_port: u16,
     ) -> io::Result<(CoreData, Observation)> {
+        start_profile(home, supervisor, mixed_port, None).await
+    }
+
+    pub(in crate::kernel::supervisor) async fn start_profile(
+        home: &Path,
+        supervisor: &Supervisor,
+        mixed_port: u16,
+        protected: Option<u16>,
+    ) -> io::Result<(CoreData, Observation)> {
         let descriptor = Kernel::default().descriptor();
         let name = descriptor.primary_binary_name(Platform::current());
         let exe = home.join(name);
@@ -908,10 +921,17 @@ pub(super) mod tests {
         let local = home.join("local.yaml");
         fs::write(&local, rules)?;
         let pins = BTreeMap::from([("local.yaml".to_owned(), Sha256::digest(rules).into())]);
-        let config = format!(
+        let (profile, secret, config) = if let Some(blocked) = protected {
+            let secret = "abcdefghijklmnopqrstuvwxyz012345";
+            let text = format!("external-controller: 127.0.0.1:{port}\nsecret: {secret}\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nproxies: [{{name: Other, type: http, server: 127.0.0.1, port: 1}}]\nproxy-groups: [{{name: Route, type: select, proxies: [Other,DIRECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: ./local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','DST-PORT,{blocked},REJECT','NETWORK,UDP,REJECT','MATCH,Route']\n", proxy.port);
+            ("test", secret, text)
+        } else {
+            let config = format!(
             "external-controller: 127.0.0.1:{port}\nsecret: fixture\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nhosts: {{blocked.invalid: 127.0.0.1, allowed.invalid: 127.0.0.1}}\nproxy-providers: {{P: {{type: inline, payload: [{{name: Local, type: http, server: 127.0.0.1, port: 1}}]}}}}\nproxy-groups: [{{name: Route, type: select, use: [P], proxies: [REJECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: ./local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','MATCH,DIRECT']\n",
             proxy.port
         );
+            ("sample", "fixture", config)
+        };
         fs::write(&launch.paths().rendered, &config)?;
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&launch.paths().rendered, fs::Permissions::from_mode(0o600))?;
@@ -931,16 +951,16 @@ pub(super) mod tests {
             None,
         );
         core.set_process(Some(child));
-        core.set_last_secret("fixture".to_owned());
+        core.set_last_secret(secret.to_owned());
         core.set_last_custom_args(Some(Vec::new()));
-        core.set_last_config_path(Some("sample".to_owned()));
+        core.set_last_config_path(Some(profile.to_owned()));
         core.set_last_port(Some(port));
         core.set_last_proxy_endpoint(Some(proxy));
         core.set_confirmed_runtime_config(Some(config.clone()));
         assert!(Capture::read(&core).is_none());
         let mut text = AcceptedText::new(config.as_str());
         text.profile = Some(Arc::new(ProfileSource {
-            name: "sample".to_owned(),
+            name: profile.to_owned(),
             original: "# preserved\r\nmode: rule\r\n".to_owned(),
         }));
         core.record_applied(
@@ -951,7 +971,7 @@ pub(super) mod tests {
         );
         core.set_last_config_path(Some("changed".to_owned()));
         assert!(Capture::read(&core).is_none());
-        core.set_last_config_path(Some("sample".to_owned()));
+        core.set_last_config_path(Some(profile.to_owned()));
         let verified = Capture::read(&core)
             .ok_or_else(stale)?
             .verify(home, &exe, &|| true)?;
