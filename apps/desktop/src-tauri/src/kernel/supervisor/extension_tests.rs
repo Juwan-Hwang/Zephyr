@@ -1301,18 +1301,29 @@ fn check_managed_cold_plan(
     Ok(())
 }
 
+pub(in crate::kernel) fn crash_extension(
+    state: &std::sync::Mutex<crate::core_manager::CoreData>,
+    run: RunRef,
+) -> std::io::Result<()> {
+    let slot = state.lock().unwrap();
+    assert_eq!(slot.extension_session().unwrap().owner.run, run);
+    assert_eq!(slot.run_ref(), Some(run));
+    let child = Arc::clone(&slot.process().unwrap().0);
+    drop(slot);
+    let mut process = super::lock(&child);
+    process.child.kill()
+}
+
 fn crash_primary(
     state: &std::sync::Mutex<crate::core_manager::CoreData>,
     exits: &mut tokio::sync::mpsc::UnboundedReceiver<super::PendingExit>,
     owner: ProcessOwner,
 ) -> std::io::Result<super::ExitReport> {
-    {
-        let slot = state.lock().unwrap();
-        assert_eq!(slot.extension_session().unwrap().owner, owner);
-        let child = Arc::clone(&slot.process().unwrap().0);
-        drop(slot);
-        super::lock(&child).child.kill()?;
-    }
+    assert_eq!(
+        state.lock().unwrap().extension_session().unwrap().owner,
+        owner
+    );
+    crash_extension(state, owner.run)?;
     let exit = tokio::runtime::Handle::current().block_on(async {
         let limit = Instant::now() + Duration::from_secs(5);
         loop {

@@ -1057,6 +1057,18 @@ pub(crate) mod tests {
         );
             ("sample", "fixture", config)
         };
+        let original = config;
+        let config = if switch_local_rule.is_some() {
+            let (runtime, controller, endpoint) =
+                crate::core_manager::core::core_process::prepare_runtime_config(
+                    &original, secret, None,
+                )
+                .ok_or_else(stale)?;
+            assert_eq!((controller, endpoint), (port, Some(proxy)));
+            runtime
+        } else {
+            original.clone()
+        };
         fs::write(&launch.paths().rendered, &config)?;
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&launch.paths().rendered, fs::Permissions::from_mode(0o600))?;
@@ -1083,11 +1095,19 @@ pub(crate) mod tests {
         core.set_last_proxy_endpoint(Some(proxy));
         core.set_confirmed_runtime_config(Some(config.clone()));
         assert!(Capture::read(&core).is_none());
-        let mut text = AcceptedText::new(config.as_str());
+        let mut text = if switch_local_rule.is_some() {
+            let route = crate::speed_test::route_from_config(&config);
+            assert!(route.group_owned && route.listener.is_some());
+            core.set_speed_test_listener(route.listener);
+            core.set_speed_test_group_owned(Some(route.group_owned));
+            route.confirmed_config.ok_or_else(stale)?
+        } else {
+            AcceptedText::new(config.as_str())
+        };
         text.profile = Some(Arc::new(ProfileSource {
             name: profile.to_owned(),
             original: if switch_local_rule.is_some() {
-                config.clone()
+                original
             } else {
                 "# preserved\r\nmode: rule\r\n".to_owned()
             },

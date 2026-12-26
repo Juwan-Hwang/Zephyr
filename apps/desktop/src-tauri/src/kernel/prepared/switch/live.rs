@@ -1,15 +1,18 @@
 //! The production preflight and claim with the native consent dialog supplied
 //! by the test. Neither the webview nor this test grants access to local files.
-use super::{check, CoreState, Previews, Switch, Uuid, NATIVE};
+use super::{
+    super::native::startup, check, CoreState, HandoffResult, Previews, Switch, Uuid, NATIVE,
+};
 use crate::{
     core_manager::{resolve_app_paths, CoreData},
     kernel::supervisor::{
         bundled::tests::switch_fixture,
-        extension_tests::{check_destination, preserved_stream, prove_stream},
+        extension_tests::{check_destination, crash_extension, preserved_stream, prove_stream},
+        Supervisor,
     },
     Settings, SettingsState,
 };
-use std::{fs, io, path::Path, sync::Mutex};
+use std::{fs, io, path::Path, sync::Mutex, time::Duration};
 use tauri::Manager as _;
 use zephyr_kernel::extension::pinned_plan;
 use zephyr_kernel_install::StagedBuild;
@@ -30,6 +33,8 @@ async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
     let blocked = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let allowed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let core = switch_fixture(&paths.core_dir, blocked.local_addr()?.port(), local).await?;
+    let diagnostic = core.speed_test_listener().ok_or("no speed listener")?.port;
+    drop(tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, diagnostic)).await?);
     let profile = core.profile_input().ok_or("unconfirmed source")?;
     let source = profile.profile.as_ref().ok_or("missing profile")?;
     fs::write(
@@ -47,11 +52,12 @@ async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
         tauri::ipc::Channel::new(|_| Ok(())),
     )
     .await;
-    if local {
+    let plan = if local {
         let Err(blocked) = outcome else {
             panic!("ungranted rule file was accepted")
         };
         assert_eq!(serde_json::to_value(blocked)?, "missing_permission");
+        None
     } else {
         let ready =
             outcome.map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
@@ -61,15 +67,50 @@ async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
             let plan = Switch::prepare(&host, id, |_| true)
                 .map_err(|issue| io::Error::other(format!("{issue:?}")))?;
             assert!(Switch::prepare(&host, id, |_| panic!("second consent")).is_err());
-            drop(plan);
-            Ok::<_, io::Error>(())
+            Ok::<_, io::Error>(Some(plan))
         })
-        .await??;
-    }
+        .await??
+    };
     assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
     prove_stream(tunnel).await?;
     check_destination(mixed, &allowed, true).await?;
     check_destination(mixed, &blocked, false).await?;
+    if let Some(plan) = plan {
+        let host = app.clone();
+        let receipt = tokio::task::spawn_blocking(move || plan.run(&host))
+            .await?
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        let HandoffResult::Observing { run: trial } = receipt else {
+            panic!("managed kernel failed to start");
+        };
+        assert_ne!(run, trial);
+        check_destination(mixed, &allowed, true).await?;
+        check_destination(mixed, &blocked, false).await?;
+        crash_extension(&state.0, trial)?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while startup::require_ordinary(app).is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await?;
+        {
+            let restored = state.0.lock().unwrap();
+            assert!(restored
+                .run_ref()
+                .is_some_and(|r| r.instance > trial.instance));
+            assert!(restored.extension_session().is_none());
+            assert_eq!(restored.last_proxy_endpoint().unwrap().port, mixed);
+            assert_eq!(restored.speed_test_group_owned(), Some(true));
+            assert!(restored.speed_test_listener().is_none());
+        }
+        assert!(
+            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, diagnostic))
+                .await
+                .is_err()
+        );
+        check_destination(mixed, &blocked, false).await?;
+        check_destination(mixed, &allowed, true).await?;
+    }
     let child = state.0.lock().unwrap().take_process().ok_or("retired")?;
     child.terminate()?;
     Ok(())
@@ -99,13 +140,17 @@ async fn official_switch_preview_enforces_frontend_grants() -> TestResult {
         .manage(CoreState(Mutex::new(CoreData::new())))
         .manage(SettingsState(Mutex::new(settings).into()))
         .manage(Previews::default())
+        .manage(startup::Startup::default())
         .build(context)?;
     let paths = resolve_app_paths(app.handle())?;
     assert_eq!(paths.app_data_dir, dir.path());
     fs::create_dir_all(&paths.core_dir)?;
     fs::create_dir_all(&paths.profiles_dir)?;
     install(&dir.path().join("kernels"))?;
-    preview(app.handle(), false).await?;
+    Supervisor::install(app.handle());
+    startup::begin(app.handle(), true);
+    startup::wait_for_ordinary(app.handle()).await?;
     preview(app.handle(), true).await?;
+    preview(app.handle(), false).await?;
     Ok(())
 }
