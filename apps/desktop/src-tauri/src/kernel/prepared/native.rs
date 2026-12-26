@@ -5,8 +5,9 @@ pub(super) mod observe;
 pub(crate) mod startup;
 use super::{
     admission::{HandoffError, HandoffResult, Lifecycle},
-    install, managed, AppHandle, Base, Delivery, Issue, NativeDraft, PreparedChange, Previews,
-    Uuid,
+    install, managed,
+    previous::{Origin, Previous},
+    AppHandle, Base, Delivery, Issue, NativeDraft, PreparedChange, Previews, Uuid,
 };
 use crate::{
     core_manager::{
@@ -134,17 +135,12 @@ impl NativePlan {
     /// Ordinary primaries still require their own verified base image.
     fn current(
         app: &AppHandle,
-        base: Base,
+        origin: &Origin,
         sockets: &BTreeSet<(SocketAddr, NativeTransport)>,
     ) -> Result<(Option<Snapshot>, Option<OwnedPid>), Issue> {
         let slot = app.state::<CoreState>();
         let state = slot.0.lock().map_err(|_poison| Issue::Unavailable)?;
-        base.require(Base::capture(&state)?)?;
-        let active = state.extension_session();
-        if active.is_some() != base.run.is_some() || state.process().is_some() != active.is_some() {
-            return Err(Issue::Unconfirmed);
-        }
-        let snapshot = active.map(|session| session.snapshot);
+        let snapshot = origin.current(&state)?;
         #[cfg(target_os = "linux")]
         let retiring = state
             .process()
@@ -162,16 +158,19 @@ impl NativePlan {
         self,
         app: &AppHandle,
         store: &mut Store,
-        check: &FallbackCheck<'_>,
+        prior: Previous<'_>,
     ) -> Result<(Lifecycle, NativeApplying), managed::Error> {
         let Self {
             ticket,
-            base,
+            base: _,
             candidate,
             sockets,
         } = self;
         ticket.check().map_err(Issue::from)?;
-        let (previous, retiring) = Self::current(app, base, &sockets)?;
+        let (previous, retiring) = Self::current(app, prior.origin, &sockets)?;
+        if previous != prior.snapshot {
+            return Err(Issue::Stale.into());
+        }
         let journal = if previous.is_none() {
             store.reconcile_stop()
         } else {
@@ -180,15 +179,16 @@ impl NativePlan {
         .map_err(|_error| Issue::Recovery)?;
         let mut pending = Some(
             candidate
-                .reserve(store, &journal, previous, None)
-                .and_then(|pending| pending.preflight(store, check))
+                .reserve(store, &journal, previous, prior.sealed)
+                .and_then(|pending| pending.preflight(store, &prior.check))
                 .map_err(|_error| Issue::Recovery)?,
         );
         let result = (|| {
             let lifecycle = tokio::runtime::Handle::current().block_on(Lifecycle::acquire(app))?;
             eligible(app)?;
+            prior.origin.reconfirm()?;
             let applying = lifecycle.with_config(|| {
-                if Self::current(app, base, &sockets)? != (previous, retiring) {
+                if Self::current(app, prior.origin, &sockets)? != (previous, retiring) {
                     return Err(Issue::Stale.into());
                 }
                 ticket.admit().map_err(Issue::from)?;
@@ -223,27 +223,31 @@ impl NativePlan {
         let state = app.state::<CoreState>();
         let stopping = || user_stopped_since(base.stop_epoch);
         let allowed = |binding: &NativeBinding| authorize(app, binding);
+        let (origin, sealed) = Origin::prepare(app, base, &home, &key)
+            .map_err(|issue| HandoffError::Admission(issue.into()))?;
         let mut store = Store::acquire(&home).map_err(|_error| Failure::Frozen)?;
         let journal_before = store.read().map_err(|_disk| Failure::Frozen)?;
-        let replacing = journal_before
-            .active()
-            .and_then(zephyr_kernel::recovery::Transition::current)
-            .filter(|_| base.run.is_some());
-        let mut host =
-            NativeOwner::capture_for(&state.0, base.instance, &stopping, &allowed, replacing)
-                .map_err(|_error| Failure::Stale)?;
-        let fallback = host
-            .stable(&journal_before)
-            .map_err(|_old| Failure::Stale)?;
+        let (mut host, fallback) = origin
+            .capture::<crate::kernel::supervisor::recovery::NativeRun>(
+                &state.0,
+                &stopping,
+                &allowed,
+                &journal_before,
+            )?;
         let (_lifecycle, mut applying) = self
             .enter(
                 app,
                 &mut store,
-                &FallbackCheck {
-                    root: &home,
-                    key: &key,
-                    source: fallback.as_deref(),
-                    authorize: &allowed,
+                Previous {
+                    origin: &origin,
+                    snapshot: host.snapshot(),
+                    sealed,
+                    check: FallbackCheck {
+                        root: &home,
+                        key: &key,
+                        source: fallback.as_deref(),
+                        authorize: &allowed,
+                    },
                 },
             )
             .map_err(HandoffError::Admission)?;

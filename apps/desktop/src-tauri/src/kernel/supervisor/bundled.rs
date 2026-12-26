@@ -119,14 +119,15 @@ impl Capture {
             return Err(stale());
         }
         Ok(Verified {
-            capture: self,
+            capture: Arc::new(self),
             launch: Arc::new(launch),
         })
     }
 }
 
+#[derive(Clone)]
 pub struct Verified {
-    capture: Capture,
+    capture: Arc<Capture>,
     launch: Arc<BundledLaunch>,
 }
 
@@ -169,13 +170,13 @@ impl Verified {
 
     /// This path is restricted to ordinary non-TUN launches. The host must
     /// recheck the observations, intent and ownership at admission.
-    pub async fn observe(&self, mode: Mode, deadline: Instant) -> Option<Observation<'_>> {
+    pub async fn observe(&self, mode: Mode, deadline: Instant) -> Option<Observation> {
         self.sample(deadline)
             .await
             .filter(|sample| sample.facts.mode == Fact::Kernel(mode))
     }
 
-    async fn sample(&self, deadline: Instant) -> Option<Observation<'_>> {
+    async fn sample(&self, deadline: Instant) -> Option<Observation> {
         let capture = &self.capture;
         let peer = &capture.peer;
         if capture.network != super::network::revision() {
@@ -227,7 +228,7 @@ impl Verified {
                 && capture.network == super::network::revision()
                 && Instant::now() < deadline)
                 .then_some(Observation {
-                    verified: self,
+                    verified: self.clone(),
                     facts,
                     choices,
                 })
@@ -258,13 +259,18 @@ impl Verified {
     }
 }
 
-pub struct Observation<'a> {
-    verified: &'a Verified,
+pub struct Observation {
+    verified: Verified,
     facts: RuntimeFacts,
     choices: Choices,
 }
 
-impl Observation<'_> {
+impl Observation {
+    #[must_use]
+    pub const fn verified(&self) -> &Verified {
+        &self.verified
+    }
+
     /// Re-sample under mode ownership before irreversible handoff. A
     /// successful authorization at an earlier preview is insufficient.
     pub async fn reconfirm(&self, deadline: Instant) -> bool {
@@ -700,7 +706,7 @@ impl Standby {
             return Err(stale());
         }
         let verified = Verified {
-            capture,
+            capture: Arc::new(capture),
             launch: Arc::clone(launch),
         };
         let deadline = Instant::now() + std::time::Duration::from_secs(10);

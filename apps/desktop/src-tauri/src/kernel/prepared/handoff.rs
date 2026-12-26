@@ -5,15 +5,12 @@ use super::{
     install,
     managed::{Error, Request},
     native::{self, eligible, observe, startup},
+    previous::{Origin, Previous},
     providers::{recovery::Binding, Decision},
     AppHandle, Base, CoreState, Delivery, Issue, NativeDraft, PreparedChange, ProviderFile, Uuid,
 };
 use crate::{
-    core_manager::core::{
-        core_process::user_stopped_since,
-        crypto,
-        session::{ManagedAccess, SessionOwner},
-    },
+    core_manager::core::{core_process::user_stopped_since, crypto, session::ManagedAccess},
     kernel::supervisor::{
         observe::StabilityWindow,
         recovery::{
@@ -26,7 +23,7 @@ use crate::{
 };
 use std::{io, sync::Arc};
 use tauri::Manager as _;
-use zephyr_kernel::recovery::{Journal, Resume, Snapshot};
+use zephyr_kernel::recovery::{Journal, Resume};
 use zephyr_kernel_install::{plans::AdmissionTicket, recovery::Store};
 
 pub struct ManagedPlan {
@@ -97,8 +94,7 @@ impl ManagedPlan {
         self,
         app: &AppHandle,
         store: &mut Store,
-        previous: Option<Snapshot>,
-        check: &FallbackCheck<'_>,
+        prior: Previous<'_>,
         authorize: &dyn Fn(&Binding) -> io::Result<()>,
         read: impl FnOnce() -> Result<Arc<Request>, Issue>,
     ) -> Result<(Lifecycle, ManagedApplying), Error> {
@@ -113,6 +109,7 @@ impl ManagedPlan {
         } = self;
         ticket.check().map_err(Issue::from)?;
         base.require(Base::read(app)?)?;
+        let previous = prior.snapshot;
         let journal = if previous.is_some() {
             store.read()
         } else {
@@ -121,20 +118,20 @@ impl ManagedPlan {
         .map_err(|_disk| Issue::Recovery)?;
         let mut reserved = Some(
             candidate
-                .reserve(store, &journal, previous, None)
-                .and_then(|pending| pending.preflight(store, check, accepted_stale))
+                .reserve(store, &journal, previous, prior.sealed)
+                .and_then(|pending| pending.preflight(store, &prior.check, accepted_stale))
                 .map_err(|_disk| Issue::Recovery)?,
         );
         let result = (|| {
             let lifecycle = tokio::runtime::Handle::current().block_on(Lifecycle::acquire(app))?;
             authorize(&binding).map_err(|_denied| Issue::Privilege)?;
+            prior.origin.reconfirm()?;
             let applying = lifecycle.with_config(|| {
                 request.require(read()?.as_ref())?;
                 ProviderFile::confirm_batch(&files, &request.home).map_err(|_file| Issue::Stale)?;
                 let slot = app.state::<CoreState>();
                 let state = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
-                base.require(Base::capture(&state)?)?;
-                if state.extension_session().map(|session| session.snapshot) != previous {
+                if prior.origin.current(&state)? != previous {
                     return Err(Issue::Stale.into());
                 }
                 let retiring = state
@@ -191,33 +188,26 @@ impl ManagedPlan {
             eligible(app).map_err(|_guard| io::ErrorKind::PermissionDenied)?;
             authorize(binding)
         };
+        let (origin, sealed) = Origin::prepare(app, base, &home, &key)
+            .map_err(|issue| HandoffError::Admission(issue.into()))?;
         let mut store = Store::acquire(&home).map_err(|_disk| Failure::Frozen)?;
         let journal_before = store.read().map_err(|_disk| Failure::Frozen)?;
-        let replacing = journal_before
-            .active()
-            .and_then(zephyr_kernel::recovery::Transition::current)
-            .filter(|_| base.run.is_some());
-        let mut host = SessionOwner::<ManagedRun>::capture_for(
-            &state.0,
-            base.instance,
-            &stopping,
-            &allowed,
-            replacing,
-        )
-        .map_err(|_owner| Failure::Stale)?;
-        let fallback = host
-            .stable(&journal_before)
-            .map_err(|_old| Failure::Stale)?;
+        let (mut host, fallback) =
+            origin.capture::<ManagedRun>(&state.0, &stopping, &allowed, &journal_before)?;
         let (lifecycle, mut applying) = self
             .enter(
                 app,
                 &mut store,
-                host.snapshot(),
-                &FallbackCheck {
-                    key: &key,
-                    root: &home,
-                    source: fallback.as_deref(),
-                    authorize: &|old| native::authorize(app, old),
+                Previous {
+                    origin: &origin,
+                    snapshot: host.snapshot(),
+                    sealed,
+                    check: FallbackCheck {
+                        key: &key,
+                        root: &home,
+                        source: fallback.as_deref(),
+                        authorize: &|old| native::authorize(app, old),
+                    },
                 },
                 &allowed,
                 read,

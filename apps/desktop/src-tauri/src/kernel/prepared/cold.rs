@@ -1,6 +1,13 @@
 //! A sealed delivery proves what ran. To resume it the host must still
 //! authorize the same profile, preferences and unprivileged installation.
-use super::{managed::Request, providers::recovery::Binding, AppHandle, NATIVE};
+use super::{managed::Request, providers::recovery::Binding, AppHandle, Base, Issue, NATIVE};
+use crate::{
+    core_manager::core::{
+        core_process::{get_core_exe_path, user_stopped_since},
+        session::{RecoveryAccess, RecoverySource},
+    },
+    kernel::{state::ProfileSource, supervisor::bundled},
+};
 use crate::{
     core_manager::{
         core::{crypto, session::ManagedAccess},
@@ -12,23 +19,30 @@ use sha2::{Digest as _, Sha256};
 use std::{io, path::Path, sync::Arc};
 use tauri::Manager as _;
 use zephyr_core::config::sanitizer::sanitize_config_file_name;
+use zephyr_kernel::{control::Mode, recovery::Snapshot, KernelKind};
+use zephyr_kernel_install::recovery::{BundledLaunch, SealedSnapshot, Store};
 use zephyr_kernel_install::{read_provider_file, ProviderFile, VerifiedBuild};
 
 type Revision = [u8; 32];
 
 fn fingerprint(settings: &Settings, profile: &str) -> Option<Revision> {
+    host_revision(settings, profile, NATIVE)
+}
+
+fn host_revision(settings: &Settings, profile: &str, kind: KernelKind) -> Option<Revision> {
     if settings.last_config.as_deref() != Some(profile)
-        || settings.kernel.kind != NATIVE
+        || settings.kernel.kind != kind
+        || (kind == KernelKind::Mihomo && !settings.custom_args.is_empty())
         || settings.kernel.flavor != zephyr_kernel::Flavor::Release
         || settings.tun_enabled == Some(true)
         || settings.protect_during_disconnect
         || settings
             .kernel_args
-            .get(&NATIVE)
+            .get(&kind)
             .is_some_and(|args| !args.is_empty())
         || settings
             .kernel_channel
-            .get(&NATIVE)
+            .get(&kind)
             .copied()
             .unwrap_or_default()
             != KernelChannel::Pinned
@@ -90,6 +104,18 @@ fn source(
     expected: Revision,
     active: &dyn Fn() -> bool,
 ) -> io::Result<ProviderFile> {
+    let (text, file) = read_profile(home, profile, active)?;
+    if Revision::from(Sha256::digest(text.as_bytes())) != expected {
+        return Err(denied());
+    }
+    Ok(file)
+}
+
+fn read_profile(
+    home: &Path,
+    profile: &str,
+    active: &dyn Fn() -> bool,
+) -> io::Result<(String, ProviderFile)> {
     let name = sanitize_config_file_name(profile.to_owned()).map_err(|_name| denied())?;
     if name != profile || name == "run_config.yaml" {
         return Err(denied());
@@ -98,10 +124,7 @@ fn source(
     let stored = Sha256::digest(&bytes).into();
     let text = crypto::decode_profile(String::from_utf8(bytes).map_err(|_utf8| denied())?)
         .map_err(|_crypto| denied())?;
-    if Revision::from(Sha256::digest(text.as_bytes())) != expected {
-        return Err(denied());
-    }
-    ProviderFile::verify(home, &name, stored, active)
+    Ok((text, ProviderFile::verify(home, &name, stored, active)?))
 }
 
 pub(super) fn access(
@@ -138,6 +161,134 @@ pub(super) fn access(
     };
     (access.authorize)(binding)?;
     Ok(access)
+}
+
+/// Resolve executable, settings and source from the current host. No path
+/// or launch argument from the encrypted image can grant authority.
+struct OrdinaryHost {
+    profile: String,
+    host: Revision,
+    mode: Mode,
+    file: ProviderFile,
+    profiles: std::path::PathBuf,
+    settings: Arc<std::sync::Mutex<Settings>>,
+}
+
+impl OrdinaryHost {
+    fn read(app: &AppHandle, active: &dyn Fn() -> bool) -> io::Result<(Self, String)> {
+        let settings = Arc::clone(&app.state::<SettingsState>().0);
+        let (profile, host, mode) = {
+            let guard = settings.lock().map_err(|_lock| denied())?;
+            let profile = guard.last_config.clone().ok_or_else(denied)?;
+            let host = host_revision(&guard, &profile, KernelKind::Mihomo).ok_or_else(denied)?;
+            let mode = Mode::parse(guard.mode.as_deref().unwrap_or("rule")).ok_or_else(denied)?;
+            (profile, host, mode)
+        };
+        let profiles = resolve_app_paths(app)
+            .map_err(|_paths| denied())?
+            .profiles_dir;
+        let (original, file) = read_profile(&profiles, &profile, active)?;
+        Ok((
+            Self {
+                profile,
+                host,
+                mode,
+                file,
+                profiles,
+                settings,
+            },
+            original,
+        ))
+    }
+
+    fn confirm(&self, binding: &bundled::Binding) -> io::Result<()> {
+        let settings = self.settings.lock().map_err(|_lock| denied())?;
+        let current = host_revision(&settings, &self.profile, KernelKind::Mihomo);
+        drop(settings);
+        if binding.host != self.host || current != Some(self.host) {
+            return Err(denied());
+        }
+        ProviderFile::confirm_batch(std::slice::from_ref(&self.file), &self.profiles)
+    }
+
+    fn policy(self, app: &AppHandle, first: Option<bundled::Fallback>) -> Arc<bundled::Access> {
+        let handle = app.clone();
+        Arc::new(bundled::Access {
+            first: std::sync::Mutex::new(first),
+            authorize: Arc::new(move |binding| self.confirm(binding)),
+            reopen: Arc::new(move |store, key, snapshot| {
+                let active = || matches!(store.stop_requested(), Ok(false));
+                let (standby, _) = reopen(&handle, store, key, snapshot, &active)?;
+                Ok(standby)
+            }),
+        })
+    }
+}
+
+pub(super) fn reopen(
+    app: &AppHandle,
+    store: &Store,
+    key: &[u8; 32],
+    snapshot: Snapshot,
+    active: &dyn Fn() -> bool,
+) -> io::Result<(bundled::Standby, Arc<bundled::Access>)> {
+    super::native::eligible(app).map_err(|_guard| denied())?;
+    let (host, original) = OrdinaryHost::read(app, active)?;
+    let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
+    let exe = get_core_exe_path(app).map_err(|_paths| denied())?;
+    let standby = bundled::RecoveryIntent {
+        root: &paths.app_data_dir.join("kernels"),
+        launch: Arc::new(BundledLaunch::verify(&paths.core_dir, &exe, &[], active)?),
+        profile: Arc::new(ProfileSource {
+            name: host.profile.clone(),
+            original,
+        }),
+        host: host.host,
+        snapshot,
+    }
+    .reopen(store, key, active)?;
+    Ok((standby, host.policy(app, None)))
+}
+
+pub(super) fn ordinary(
+    app: &AppHandle,
+    base: Base,
+    root: &Path,
+    key: &[u8; 32],
+    capture: bundled::Capture,
+) -> Result<(bundled::Observation, Arc<RecoverySource>, SealedSnapshot), Issue> {
+    super::native::eligible(app)?;
+    let active = || {
+        !user_stopped_since(base.stop_epoch)
+            && crate::kernel::supervisor::network::revision() == base.network
+    };
+    let (host, original) =
+        OrdinaryHost::read(app, &active).map_err(|_source| Issue::RebuildProfile)?;
+    if host.profile != capture.profile().name || original != capture.profile().original {
+        return Err(Issue::RebuildProfile);
+    }
+    drop(original);
+    let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
+    let exe = get_core_exe_path(app).map_err(|_paths| Issue::Unavailable)?;
+    let verified = capture
+        .verify(&paths.core_dir, &exe, &active)
+        .map_err(|_build| Issue::Build)?;
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let observation = tokio::runtime::Handle::current()
+        .block_on(verified.observe(host.mode, until))
+        .ok_or(Issue::Unconfirmed)?;
+    let files = verified
+        .dependencies(&active)
+        .map_err(|_files| Issue::Recovery)?;
+    let id = uuid::Uuid::new_v4().into_bytes();
+    let (first, sealed) = observation
+        .prepare(root, host.host, &files, key, id, &active)
+        .map_err(|_check| Issue::Recovery)?;
+    let source = RecoverySource {
+        snapshot: first.snapshot(),
+        access: RecoveryAccess::Bundled(host.policy(app, Some(first))),
+    };
+    Ok((observation, Arc::new(source), sealed))
 }
 
 #[cfg(test)]

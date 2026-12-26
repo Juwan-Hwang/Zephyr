@@ -8,6 +8,7 @@ mod cold;
 pub mod handoff;
 pub mod managed;
 pub mod native;
+mod previous;
 use super::{install, providers, state::RunRef};
 use crate::core_manager::{CoreData, CoreState};
 use serde::Serialize;
@@ -41,6 +42,7 @@ pub enum Issue {
     CheckOnly,
     Expired,
     Unconfirmed,
+    RebuildProfile,
     Occupied,
     Recovery,
 }
