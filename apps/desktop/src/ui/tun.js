@@ -44,7 +44,9 @@ async function recordCurrentTun(enable, onInstance) {
     const expectedInstance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION);
     if (!Number.isSafeInteger(expectedInstance)) throw new Error('TUN_RECORD_RETIRED: core identity unavailable');
     onInstance?.(expectedInstance);
-    await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true, expectedInstance });
+    const run = bundledWriteRun();
+    if (!run || run.instance !== expectedInstance) throw new Error('TUN_RECORD_RETIRED');
+    await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true, expectedInstance, run });
 }
 
 /** Re-syncs every mirrored TUN switch from the home toggle (see `mirrorTunToggle`). */
@@ -340,7 +342,7 @@ export function initTunToggle() {
             // the toggle would make it disagree with the running core. Same
             // handling as the macOS branch.
             try {
-                await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true, expectedInstance: observation.instance });
+                await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true, expectedInstance: observation.instance, run });
             } catch (recordErr) {
                 tunRuntimeUnconfirmed = String(recordErr).includes('TUN_UPDATE_UNCONFIRMED');
                 if (tunRuntimeUnconfirmed) throw recordErr;
@@ -546,7 +548,7 @@ export function initTunToggle() {
                         return;
                     }
                     try {
-                        await invoke(RECORD_TUN_ENABLED, { enable: actual, alreadyApplied: true, expectedInstance: observation?.instance });
+                        await invoke(RECORD_TUN_ENABLED, { enable: actual, alreadyApplied: true, expectedInstance: observation?.instance, run: initialRun });
                     } catch (recordErr) {
                         tunLogger.error('failed to record TUN after follow-up confirmation', recordErr);
                         if (coreReplacementInProgress() || coreReplacements() !== coreAtRead) {

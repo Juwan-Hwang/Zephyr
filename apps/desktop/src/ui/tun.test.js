@@ -270,7 +270,7 @@ describe('console TUN switch follows the home toggle', () => {
             expect(mRestart).toHaveBeenCalledTimes(outcome === 'stopped' ? 0 : 1);
             expect(commands.filter(command => command === 'apply_runtime_tun')).toHaveLength(['unknown', 'success'].includes(outcome) ? 2 : 1);
             if (outcome === 'success') {
-                expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 2 });
+                expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 2, run: { session: 'local', instance: 2, apply: 1 } });
                 expect(home.checked).toBe(true);
             } else {
                 expect(commands).not.toContain('record_tun_enabled');
@@ -491,7 +491,7 @@ describe('console TUN switch follows the home toggle', () => {
         expect(mirror.checked).toBe(true);
         expect(mInvoke).toHaveBeenCalledWith('apply_runtime_tun', { enable: true, run: { session: 'local', instance: 1, apply: 1 } });
         expect(patchConfig).not.toHaveBeenCalled();
-        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 1 });
+        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 1, run: { session: 'local', instance: 1, apply: 1 } });
     });
 
     it('does not record TUN when the serialized runtime command is refused', async () => {
@@ -689,10 +689,11 @@ describe('recovery restart after a failed root TUN start', () => {
             if (command === 'record_tun_enabled') throw new Error('TUN_UPDATE_UNCONFIRMED');
             return null;
         });
+        vi.mocked(bundledWriteRun).mockReturnValueOnce({ session: 'local', instance: 7, apply: 1 });
         const { home, mirror } = mount();
         click(home);
         await settle();
-        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 7 });
+        expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 7, run: { session: 'local', instance: 7, apply: 1 } });
         expect(home.dataset.tunUnconfirmedInstance).toBe('7');
         expect(home.indeterminate).toBe(true);
         expect(mirror.indeterminate).toBe(true);

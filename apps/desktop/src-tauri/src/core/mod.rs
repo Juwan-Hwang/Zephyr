@@ -517,8 +517,8 @@ pub use subscription::{download_sub, download_sub_batch, fetch_text};
 pub use tun_manager::{
     disable_tun_cmd, grant_linux_tun_permission, init_tun_mode_from_config, is_tun_mode,
     is_tun_toggling, kill_all_mihomo_as_root_cmd, kill_managed_root_mihomo_as_root,
-    last_root_core_exe, record_root_core_exe, record_tun_enabled, release_tun_toggle,
-    restart_core_as_root_cmd, set_tun_enabled, set_tun_mode, try_acquire_tun_toggle,
+    last_root_core_exe, record_root_core_exe, release_tun_toggle, restart_core_as_root_cmd,
+    set_tun_enabled, set_tun_mode, try_acquire_tun_toggle,
 };
 
 #[cfg(test)]

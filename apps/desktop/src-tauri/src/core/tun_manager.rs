@@ -88,8 +88,8 @@ pub(crate) async fn apply_runtime_tun(
     let request = zephyr_kernel::ClashDialect::Mihomo
         .patch_tun(enable)
         .ok_or(RETIRED)?;
-    commands::write_bundled(app, window, run, UNKNOWN, move |app, writer| {
-        let state = app.state::<super::CoreState>();
+    commands::write_bundled(app, window, run, UNKNOWN, move |host, writer| {
+        let state = host.state::<super::CoreState>();
         let expected = crate::backend_event::lock_best_effort(&state.0)
             .run_ref()
             .ok_or(RETIRED)?;
@@ -106,7 +106,7 @@ pub(crate) async fn apply_runtime_tun(
                 drop(core);
                 crate::speed_test::speed_test_cancel(None);
                 crate::speed_test::lookup_exit_ip_cancel();
-                crate::speed_test::notify_reloaded(app);
+                crate::speed_test::notify_reloaded(host);
                 Err(UNKNOWN.to_owned())
             }
         }
@@ -995,6 +995,23 @@ mod tests {
         restore_run_config(&path, "stale", epoch.wrapping_sub(1), Some(&candidate));
         assert_eq!(*candidate.lock().unwrap(), b"original");
         assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+    }
+
+    #[test]
+    fn tun_evidence_requires_the_exact_boolean_in_a_complete_response() {
+        let enabled = br#"{"tun":{"enable":true}}"#;
+        assert!(confirmed_tun_value(enabled, true));
+        assert!(!confirmed_tun_value(enabled, false));
+        assert!(confirmed_tun_value(br#"{"tun":{"enable":false}}"#, false));
+        for invalid in [
+            "{}",
+            r#"{"tun":{"enable":"true"}}"#,
+            r#"{"tun":{"enable":true}"#,
+        ] {
+            for target in [true, false] {
+                assert!(!confirmed_tun_value(invalid.as_bytes(), target));
+            }
+        }
     }
 
     #[test]
@@ -1922,135 +1939,110 @@ pub async fn set_tun_enabled(app: tauri::AppHandle, enable: bool) -> Result<(), 
         .map_err(|error| format!("TUN config task failed: {error}"))?
 }
 
-/// Record the TUN preference for a state a caller has applied — or, with
-/// `already_applied: false`, is about to apply.
-///
-/// [`set_tun_enabled`] is the command for "make the core like this"; this one
-/// is for the flows that handle the core themselves — the privileged macOS
-/// restart, the non-macOS config patch, the Linux permission-gated restart —
-/// and need the setting recorded. A confirmed live value also updates only
-/// `tun.enable` in `run_config.yaml`, so unrelated path reloads retain it.
-///
-/// It exists so `patch_settings` can reject a non-null `tun_enabled`: a generic
-/// settings write is not aware that the flag describes the *running* core, and a
-/// stale or racing one could persist a value that disagrees with it. macOS
-/// startup reads this flag to choose the TUN path.
-///
-/// `already_applied` decides what a failed `settings.json` write leaves
-/// behind. When the core is already in the recorded state, the in-memory
-/// preference is updated even then: the error only tells the caller to warn
-/// that the saved preference is stale, so the next launch could pick the
-/// wrong path. The Linux permission-grant flow is the one caller that
-/// records *before* its restart, and it aborts on a failed write precisely
-/// so the state stays exactly as it was — for it a failed write must leave
-/// memory unchanged too, or the next core start would bring TUN up on a
-/// preference the user was just told did not take effect.
+/// Live changes require the same confirmed delivery as the original PATCH.
+/// Only a stopped startup retry can restore a preference without a run.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub async fn record_tun_enabled(
-    app: tauri::AppHandle,
+pub(crate) async fn record_tun_enabled(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
     enable: bool,
     already_applied: bool,
     expected_instance: Option<u64>,
+    run: Option<crate::kernel::commands::ExpectedRun>,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    use crate::kernel::commands;
+    const RETIRED: &str = "TUN_RECORD_RETIRED: the observed core is no longer current";
+    const UNKNOWN: &str = "TUN_RECORD_UNCONFIRMED: controller state unavailable";
+    if let Some(expected) = run {
         if !already_applied {
-            return sync_tun_settings(&app, enable);
+            return Err(RETIRED.to_owned());
         }
-        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
-            .map_err(|error| tun_config_lock_error(&error))?;
-        let state = app.state::<super::CoreState>();
-        let (port, secret, instance, launch_config) = {
+        return commands::write_bundled(app, window, expected, UNKNOWN, move |host, writer| {
+            let (status, bytes) = writer
+                .send(
+                    &zephyr_kernel::ClashRequest::get_configs(),
+                    Duration::from_secs(5),
+                )
+                .map_err(|_dispatch| UNKNOWN)?;
+            if !status.is_success() || !confirmed_tun_value(&bytes, enable) {
+                return Err(UNKNOWN.to_owned());
+            }
+            let _cleanup = super::core_process::RUN_CONFIG_CLEANUP_LOCK
+                .lock()
+                .map_err(|_lock| UNKNOWN)?;
+            if !writer.current() {
+                return Err(RETIRED.to_owned());
+            }
+            let state = host.state::<super::CoreState>();
             let core = crate::backend_event::lock_best_effort(&state.0);
             require_current_tun_record(&core, expected_instance, enable)?;
-            (
-                core.last_port(),
-                core.last_secret().to_owned(),
-                core.started_at(),
-                core.confirmed_runtime_config()
-                    .filter(|_| {
-                        core.last_port() == Some(0) && core.process().is_none() && is_tun_mode()
-                    })
-                    .map(str::to_owned),
-            )
-        };
-        if crate::prism::pipeline::core_start_in_progress() {
-            return Err("TUN_RECORD_RETIRED: core configuration is changing".to_owned());
-        }
-        if port == Some(0)
-            && !(cfg!(target_os = "macos")
-                && instance.is_some()
-                && launch_config
-                    .as_deref()
-                    .is_some_and(|source| extract_tun_enabled_from_yaml(source) == enable))
-        {
-            return Err(
-                "TUN_RECORD_UNCONFIRMED: no confirmed controller-disabled launch".to_owned(),
-            );
-        }
-        if let Some(controller_port) = port.filter(|value| *value != 0) {
-            let client = reqwest::blocking::Client::builder()
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(1))
-                .timeout(Duration::from_secs(5))
-                .build()
-                .map_err(|error| error.to_string())?;
-            let live = crate::kernel::control::ClashApi::new(controller_port, &secret)
-                .request_blocking(&client, &zephyr_kernel::ClashRequest::get_configs())
-                .send()
-                .and_then(reqwest::blocking::Response::error_for_status)
-                .and_then(reqwest::blocking::Response::json::<serde_json::Value>)
-                .map_err(|error| format!("TUN_RECORD_UNCONFIRMED: {}", error.without_url()))?;
-            if zephyr_kernel::ClashDialect::Mihomo.config_tun_enabled(&live) != Some(enable) {
-                return Err(
-                    "TUN_RECORD_UNCONFIRMED: the running core has a different TUN state".to_owned(),
-                );
+            if core.run_ref().is_none() || core.last_port().is_none() {
+                return Err(RETIRED.to_owned());
             }
-        }
-        let _cleanup = super::core_process::RUN_CONFIG_CLEANUP_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Revalidate after I/O, then keep identity stable through publication.
-        let core = crate::backend_event::lock_best_effort(&state.0);
-        require_current_tun_record(&core, expected_instance, enable)?;
-        if core.last_port() != port
-            || core.last_secret() != secret
-            || core.started_at() != instance
-            || crate::prism::pipeline::core_start_in_progress()
-        {
-            return Err("TUN_RECORD_RETIRED: the observed core is no longer current".to_owned());
-        }
-        let runtime_saved = if port.is_some() {
-            resolve_app_paths(&app).and_then(|paths| {
+            let runtime_saved = resolve_app_paths(host).and_then(|paths| {
                 let path = paths.core_dir.join("run_config.yaml");
                 let source = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
                 let updated = record_tun_in_yaml(&source, enable)?;
-                write_file_secure(&path, &updated)?;
+                super::secure_io::write_file_secure_atomic(&path, &updated)?;
                 crate::prism::host::invalidate_rule_insert_cache();
                 Ok(())
-            })
-        } else {
+            });
+            let saved = if enable {
+                record_tun_started(host)
+            } else {
+                record_tun_disabled(host)
+            };
+            drop(core);
+            if runtime_saved.is_err() || !saved {
+                return Err("TUN_RECORD_APPLIED: saving the confirmed preference failed".to_owned());
+            }
             Ok(())
-        };
-        let saved = if enable {
-            record_tun_started(&app)
-        } else {
-            record_tun_disabled(&app)
-        };
-        drop(core);
-        runtime_saved.map_err(|error| {
-            format!(
-                "TUN_RECORD_APPLIED: TUN was applied, but saving the runtime configuration failed: {error}"
-            )
-        })?;
-        if saved {
-            Ok(())
-        } else {
-            Err("TUN_RECORD_APPLIED: TUN was applied, but saving that preference failed".to_owned())
+        })
+        .await
+        .map_err(|error| {
+            if error.starts_with("TUN_") {
+                error
+            } else if error == commands::STALE_WRITE {
+                RETIRED.to_owned()
+            } else {
+                UNKNOWN.to_owned()
+            }
+        });
+    }
+    let start = super::CORE_START_LOCK.try_lock().map_err(|_busy| RETIRED)?;
+    tokio::task::spawn_blocking(move || {
+        let _start = start;
+        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
+            .map_err(|error| tun_config_lock_error(&error))?;
+        let state = app.state::<super::CoreState>();
+        let core = crate::backend_event::lock_best_effort(&state.0);
+        if core.started_at().is_some()
+            || core.last_port().is_some()
+            || core.process().is_some()
+            || core.extension_session().is_some()
+            || crate::prism::pipeline::core_start_in_progress()
+        {
+            return Err(RETIRED.to_owned());
         }
+        if already_applied {
+            require_current_tun_record(&core, expected_instance, enable)?;
+            if !record_tun_disabled(&app) {
+                return Err("TUN_RECORD_APPLIED: saving the disabled preference failed".to_owned());
+            }
+        } else {
+            sync_tun_settings(&app, enable)?;
+        }
+        drop(core);
+        Ok(())
     })
     .await
-    .map_err(|error| format!("TUN preference save task failed: {error}"))?
+    .map_err(|_join| UNKNOWN.to_owned())?
+}
+
+fn confirmed_tun_value(bytes: &[u8], enable: bool) -> bool {
+    serde_json::from_slice(bytes).is_ok_and(|live| {
+        zephyr_kernel::ClashDialect::Mihomo.config_tun_enabled(&live) == Some(enable)
+    })
 }
 
 /// Reconcile the live TUN state with the `tun.enable` the running core

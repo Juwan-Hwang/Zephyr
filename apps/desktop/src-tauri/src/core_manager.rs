@@ -36,7 +36,6 @@ pub use core::{
     // core_log
     read_core_log,
     read_profile_file,
-    record_tun_enabled,
     release_tun_toggle,
     rename_config,
     resolve_app_paths,
