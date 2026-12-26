@@ -3,6 +3,7 @@ import {
     ConnectionState,
     setWsSecret,
     setWsBaseUrl,
+    replaceTrafficSession,
     onConnectionLost,
     forceReconnect,
     isTrafficConnected,
@@ -154,7 +155,12 @@ describe('connectTraffic', () => {
     /** @type {any} */
     let handle;
 
+    beforeEach(() => {
+        vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
+    });
+
     afterEach(() => {
+        vi.unstubAllGlobals();
         if (handle) {
             handle.close();
             handle = null;
@@ -278,6 +284,29 @@ describe('traffic session isolation', () => {
         expect(request.headers.Authorization).toBe('Bearer second');
         expect(request.signal.aborted).toBe(false);
         expect(getConnectionState()).toBe(ConnectionState.CONNECTED);
+    });
+
+    it('parks a subscription without a controller and resumes only on the replacement', async () => {
+        const pending = Promise.withResolvers();
+        const fetcher = vi.fn().mockResolvedValue({ ok: true, body: { getReader: () => ({ read: () => pending.promise }) } });
+        vi.stubGlobal('fetch', fetcher);
+        handle = connectTraffic(vi.fn());
+        await vi.advanceTimersByTimeAsync(0);
+        replaceTrafficSession(null);
+        handle.reconnect();
+        forceReconnect();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        expect(fetcher.mock.calls[0][1].signal.aborted).toBe(true);
+        expect(isTrafficConnected()).toBe(false);
+        expect(getConnectionState()).toBe(ConnectionState.DISCONNECTED);
+        replaceTrafficSession({ port: 9105, secret: 'rotated' });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(fetcher).toHaveBeenCalledTimes(2);
+        const [url, request] = fetcher.mock.calls.at(-1);
+        expect(url).toBe('http://127.0.0.1:9105/traffic');
+        expect(request.headers.Authorization).toBe('Bearer rotated');
+        expect(isTrafficConnected()).toBe(true);
     });
 
     it('retires a late read and a stale handle without closing the new session', async () => {
