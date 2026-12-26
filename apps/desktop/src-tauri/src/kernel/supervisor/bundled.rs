@@ -433,6 +433,7 @@ impl Fallback {
     ) -> io::Result<Standby> {
         let files = self.verify_reserved(store, key)?;
         let standby = Standby {
+            sockets: listeners(&self.text, &self.binding)?,
             dns: effective_dns(&self.text, self.binding.overlay)?,
             delivery: self.check.bind(active)?,
             files,
@@ -489,7 +490,20 @@ impl Access {
     }
 }
 
+type Sockets = std::collections::BTreeSet<(std::net::SocketAddr, zephyr_kernel::NativeTransport)>;
+
+fn listeners(text: &AcceptedText, binding: &Binding) -> io::Result<Sockets> {
+    zephyr_kernel::mihomo::rollback_listeners(
+        text.delivered(),
+        binding.port,
+        &binding.secret,
+        binding.proxy,
+    )
+    .ok_or_else(stale)
+}
+
 pub struct Standby {
+    sockets: Sockets,
     dns: EffectiveDns,
     delivery: BundledDelivery,
     files: AdmissionFiles,
@@ -558,6 +572,7 @@ impl RecoveryIntent<'_> {
             );
         }
         let standby = Standby {
+            sockets: listeners(&text, &binding)?,
             dns: effective_dns(&text, binding.overlay)?,
             delivery: check.bind(active)?,
             files,
@@ -594,6 +609,11 @@ impl Restored {
 }
 
 impl Standby {
+    pub(super) fn admit(&self, retiring: Option<super::OwnedPid>) -> io::Result<()> {
+        super::native::check_listeners(&self.sockets, retiring)?;
+        self.confirm()
+    }
+
     pub fn confirm(&self) -> io::Result<()> {
         if self.network != network::revision() {
             return Err(stale());
@@ -671,7 +691,7 @@ impl Standby {
         active: &dyn Fn() -> bool,
     ) -> io::Result<Restored> {
         use std::process::Stdio;
-        self.confirm()?;
+        self.admit(None)?;
         let lease = store.bundled_input()?;
         self.delivery.install(active)?;
         let launch = self.delivery.installed()?;
@@ -713,7 +733,11 @@ impl Standby {
         let permitted = || matches!(store.stop_requested(), Ok(false));
         let facts = runtime.block_on(self.replay(&verified, &permitted, deadline))?;
         self.confirm()?;
-        if !verified.capture.matches(launch) || !active() {
+        let owner_pid = child.identity().ok_or_else(stale)?;
+        if !linux::owns_listeners(owner_pid, &self.sockets)
+            || !verified.capture.matches(launch)
+            || !active()
+        {
             return Err(stale());
         }
         runtime.spawn(super::monitor(Arc::downgrade(&child.0)));
@@ -1000,6 +1024,8 @@ mod tests {
         );
         fs::remove_file(&launch.paths().rendered)?;
         let mut standby = fallback.bind(&store, &[2; 32], &|| true)?;
+        assert!(standby.admit(None).is_err());
+        standby.admit(core.process().and_then(ManagedChild::identity))?;
         for change in 0..3 {
             match change {
                 0 => fs::write(&local, b"payload: []")?,
@@ -1042,6 +1068,13 @@ mod tests {
             .map_err(|_lock| stale())?
             .process()
             .is_none());
+        standby.admit(None)?;
+        let conflict = std::net::UdpSocket::bind(("127.0.0.1", proxy.port))?;
+        assert_eq!(
+            standby.admit(None).err().map(|e| e.kind()),
+            Some(io::ErrorKind::AddrInUse)
+        );
+        drop(conflict);
         assert!(seal().is_err());
         assert!(select(&verified, "Local", until).await.is_err());
         assert!(verified.observe(Mode::Rule, until).await.is_none());

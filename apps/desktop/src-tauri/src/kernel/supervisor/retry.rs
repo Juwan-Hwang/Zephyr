@@ -666,7 +666,7 @@ impl Standby {
             #[cfg(target_os = "linux")]
             StandbyDelivery::Bundled(plan, access) => {
                 (access.authorize)(&plan.binding)?;
-                return plan.confirm();
+                return plan.admit(retiring);
             }
             StandbyDelivery::Native(plan) => (&plan.files, &plan.sockets),
             #[cfg(target_os = "linux")]
