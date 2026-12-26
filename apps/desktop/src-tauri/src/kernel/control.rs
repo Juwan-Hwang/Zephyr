@@ -5,6 +5,7 @@
 //! request description into a request on that client, so every controller
 //! URL and body in the app is built in one place.
 
+mod global;
 #[cfg(target_os = "linux")]
 pub mod ready;
 

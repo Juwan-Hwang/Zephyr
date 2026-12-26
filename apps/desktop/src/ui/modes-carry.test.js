@@ -55,7 +55,11 @@ describe('carrying the node over on a mode switch', () => {
 
     it('binds the mode command to the run at click and keeps existing connections', async () => {
         await expect(applyMode('rule')).resolves.toBe('ok');
-        expect(api.invoke).toHaveBeenCalledWith('switch_mode', { mode: 'rule', run: api.bundledWriteRun() });
+        expect(api.invoke).toHaveBeenCalledWith('switch_mode', {
+            mode: 'rule',
+            run: api.bundledWriteRun(),
+            globalTarget: null,
+        });
         expect(api.closeAllConnections).not.toHaveBeenCalled();
     });
 
@@ -99,7 +103,43 @@ describe('carrying the node over on a mode switch', () => {
         groups.fetchProxyGroups.mockReset();
         groups.fetchProxyGroups.mockResolvedValueOnce({ current, uiGroupName: 'Proxy', proxies: [] });
         await expect(applyMode('global', { silent: true })).resolves.toBe('ok');
+        expect(api.invoke).toHaveBeenCalledWith('switch_mode', { mode: 'global', run: api.bundledWriteRun(), globalTarget: null });
         expect(appStore.get('uiGroupName')).toBe('GLOBAL');
+        expect(api.switchProxy).not.toHaveBeenCalled();
+    });
+
+    it('passes the currently selected node so GLOBAL can pin it before mode activation', async () => {
+        groups.fetchProxyGroups.mockReset()
+            .mockResolvedValueOnce({ current: 'node-b.example.com', uiGroupName: 'Proxy', proxies: [] })
+            .mockResolvedValueOnce({ current: 'node-b.example.com', uiGroupName: 'GLOBAL', proxies: ['node-b.example.com'] });
+        await expect(applyMode('global', { silent: true })).resolves.toBe('ok');
+        expect(api.invoke).toHaveBeenCalledWith('switch_mode', {
+            mode: 'global',
+            run: api.bundledWriteRun(),
+            globalTarget: 'node-b.example.com',
+        });
+        expect(api.switchProxy).not.toHaveBeenCalled();
+        expect(knownSelection('a.yaml', 'GLOBAL')?.node).toBe('node-b.example.com');
+    });
+
+    it.each(['selection', 'profile', 'run'])('cancels a stale GLOBAL carry after a newer %s', async change => {
+        api.settleProxySwitches.mockImplementationOnce(async () => {
+            if (change === 'selection') api.proxySwitchedSince.mockReturnValue(true);
+            if (change === 'run') api.ownsWriteRun.mockReturnValue(false);
+            if (change === 'profile') api.invoke.mockResolvedValue({ last_config: 'b.yaml' });
+        });
+        await expect(applyMode('global')).resolves.toBe(false);
+        expect(api.invoke.mock.calls.map(([cmd]) => cmd)).not.toContain('switch_mode');
+        expect(api.switchProxy).not.toHaveBeenCalled();
+    });
+
+    it('does not overwrite a later choice after the GLOBAL acknowledgement', async () => {
+        api.invoke.mockImplementation(async cmd => {
+            if (cmd === 'switch_mode') api.proxySwitchedSince.mockReturnValue(true);
+            return { last_config: 'a.yaml' };
+        });
+        await expect(applyMode('global')).resolves.toBe('ok');
+        expect(api.invoke.mock.calls.map(([cmd]) => cmd)).not.toContain('update_proxy_selection');
         expect(api.switchProxy).not.toHaveBeenCalled();
     });
 
@@ -243,8 +283,11 @@ describe('carrying the node over on a mode switch', () => {
             return { current: 'node-a.example.com', uiGroupName: preferredGroupName, proxies: ['node-b.example.com'] };
         });
         await applyMode('global', { silent: true });
-        expect(groups.fetchProxyGroups.mock.calls[1][0]).toEqual({ preferredGroupName: 'GLOBAL' });
-        expect(api.switchProxy).toHaveBeenCalledWith('GLOBAL', 'node-b.example.com');
+        expect(groups.fetchProxyGroups).toHaveBeenCalledTimes(1);
+        expect(api.invoke).toHaveBeenCalledWith('switch_mode', {
+            mode: 'global', run: api.bundledWriteRun(), globalTarget: 'node-b.example.com',
+        });
+        expect(api.switchProxy).not.toHaveBeenCalled();
         expect(appStore.get('uiGroupName')).toBe('Streaming');
     });
 

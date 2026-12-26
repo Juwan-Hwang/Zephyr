@@ -2831,6 +2831,7 @@ async fn switch_mode(
     window: tauri::WebviewWindow,
     run: kernel::commands::ExpectedRun,
     mode: Option<String>,
+    global_target: Option<String>,
     clear_preference: Option<bool>,
 ) -> Result<String, String> {
     use core_manager::core::subscription::{profile_default_mode, user_switch_mode};
@@ -2846,7 +2847,14 @@ async fn switch_mode(
         run,
         "Mode switch outcome is unconfirmed",
         move |owner, controller, current| {
-            user_switch_mode(owner, controller, &target, clear, current)?;
+            user_switch_mode(
+                owner,
+                controller,
+                &target,
+                global_target.as_deref(),
+                clear,
+                current,
+            )?;
             Ok(target)
         },
     )

@@ -89,14 +89,27 @@ export async function applyMode(mode, { silent = false } = {}) {
             }
         } catch (e) { modesLogger.warn("Failed to capture node for inheritance", e); }
 
-        // 2. Switch mode (hot-reload via REST API — instant)
+        // GLOBAL must already point to a verified exit when the mode changes.
+        // An automatic carry never asks for a built-in (especially DIRECT).
+        const globalTarget = mode === 'global' && typeof nodeToInherit === 'string'
+            && nodeToInherit && !SPECIAL_PROXY_NAMES.has(nodeToInherit.toUpperCase())
+            ? nodeToInherit : null;
+        const newerSelection = () => proxySwitchedSince(switchMark, 0, { landedOnly: true })
+            || Boolean(profileBefore && globalTarget && newerChoiceSince(revisionBefore, profileBefore, globalTarget));
+        if (globalTarget) {
+            if (!currentRun() || profileBefore === null) return false;
+            await settleProxySwitches(3000);
+            if (!currentRun() || await readRunningProfile() !== profileBefore || newerSelection()) return false;
+        }
+
+        // 2. Request a guarded mode change.
         // Routed through the backend so the user-mode generation bump
         // happens under the restore lock; otherwise an in-flight
         // fallback restore could overwrite the user's choice. The
         // backend persists the accepted mode to settings.json itself.
         if (!currentRun()) return false;
         try {
-            await invoke(COMMANDS.SWITCH_MODE, { mode, run });
+            await invoke(COMMANDS.SWITCH_MODE, { mode, run, globalTarget });
         } catch (err) {
             if (!currentRun()) return false;
             // The backend can apply the mode to the core and still fail
@@ -126,7 +139,20 @@ export async function applyMode(mode, { silent = false } = {}) {
         // 3. Existing connections keep their route. Carry the selection for
         // new connections only. The mode switch already succeeded,
         // so a failed inheritance must not fail the whole action.
-        const inherited = await carryNodeOver(nodeToInherit, mode, { revisionBefore, switchMark, groupBefore, profileBefore, currentRun });
+        let inherited = true;
+        if (mode === 'global') {
+            // The guarded command already confirmed this selection. A second
+            // PUT here could replace a choice made while the reply was in flight.
+            if (appStore.get('uiGroupName') === groupBefore) appStore.set('uiGroupName', 'GLOBAL');
+            if (globalTarget && profileBefore && !newerSelection()) {
+                const { saveProxySelection } = await import('./proxy-memory.js');
+                if (currentRun() && await readRunningProfile() === profileBefore && currentRun() && !newerSelection()) {
+                    await saveProxySelection(profileBefore, { group: 'GLOBAL', node: globalTarget });
+                }
+            }
+        } else if (mode === 'rule') {
+            inherited = await carryNodeOver(nodeToInherit, { revisionBefore, switchMark, groupBefore, profileBefore, currentRun });
+        }
         if (!currentRun()) return false;
 
         import('./proxies.js').then(m => m.refreshProxies()).catch(() => {});
@@ -145,25 +171,17 @@ export async function applyMode(mode, { silent = false } = {}) {
 }
 
 /**
- * Carry the previously selected node into the group the new mode exposes.
+ * Carry the previously selected node into the rule group.
  * @param {string|null} nodeToInherit
- * @param {string} mode
  * @param {{ revisionBefore: number, switchMark: number, groupBefore: any, profileBefore: string|null, currentRun: () => boolean }} marks
  *   knownSelectionRevision(), proxySwitchMark(), the open group and the
  *   running profile, all taken before the node was read
  * @returns {Promise<boolean>} false when the node could not be carried over
  */
-async function carryNodeOver(nodeToInherit, mode, { revisionBefore, switchMark, groupBefore, profileBefore, currentRun }) {
+async function carryNodeOver(nodeToInherit, { revisionBefore, switchMark, groupBefore, profileBefore, currentRun }) {
     // A built-in selection (GLOBAL's default DIRECT, say) is not a node the
     // user picked, so there is nothing to carry over or to report as lost.
-    if (!nodeToInherit || mode === 'direct'
-        || SPECIAL_PROXY_NAMES.has(String(nodeToInherit).toUpperCase())) {
-        if (mode === 'global' && appStore.get('currentOutboundMode') === mode
-            && appStore.get('uiGroupName') === groupBefore && currentRun()) {
-            appStore.set('uiGroupName', 'GLOBAL');
-        }
-        return true;
-    }
+    if (!nodeToInherit || SPECIAL_PROXY_NAMES.has(String(nodeToInherit).toUpperCase())) return true;
     try {
         const preferredGroupName = groupBefore || null;
         const resultAfter = await fetchProxyGroups({ preferredGroupName });

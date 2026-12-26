@@ -839,6 +839,7 @@ pub(crate) fn user_switch_mode(
     app: &AppHandle,
     controller: ClashApi<'_>,
     mode: &str,
+    global_target: Option<&str>,
     clear_preference: bool,
     current: &dyn Fn() -> bool,
 ) -> Result<(), String> {
@@ -855,6 +856,12 @@ pub(crate) fn user_switch_mode(
         .map_err(|_error| "Core controller is unavailable")?;
     if !current() {
         return Err(STALE_WRITE.to_owned());
+    }
+    if mode == "global" {
+        controller.prepare_global(&client, global_target, current, notify_user_node_changed)?;
+        if !current() {
+            return Err(STALE_WRITE.to_owned());
+        }
     }
     match controller
         .request_blocking(&client, &ClashRequest::patch_mode(mode))
