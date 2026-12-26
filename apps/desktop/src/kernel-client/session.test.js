@@ -217,3 +217,55 @@ describe('authorized session readback', () => {
         expect(fetch).not.toHaveBeenCalled();
     });
 });
+
+describe('managed controller fixtures shared with Rust', () => {
+    it('omits compatibility listener values while keeping separately observed facts', async () => {
+        const { default: configs } = await import('../../../../crates/kernel/tests/control/sing-box/configs.json');
+        const current = snapshot();
+        current.facts.endpoint = { source: 'observed', value: { port: 1080, scheme: 'socks5h' } };
+        const client = await setup(vi.fn().mockResolvedValueOnce(current));
+        await client.refreshKernelSession();
+        const response = { ...configs, mode: 'Global' };
+        fetch.mockResolvedValueOnce({ ok: true, json: async () => response });
+        const data = await client.getConfig();
+        expect(data.mode).toBe('global');
+        for (const field of ['port', 'mixed-port', 'socks-port', 'tun', 'allow-lan']) expect(data).not.toHaveProperty(field);
+        expect(response['mixed-port']).toBe(0);
+        expect(response.mode).toBe('Global');
+        expect(client.currentKernelSession().facts.endpoint).toEqual(current.facts.endpoint);
+        fetch.mockResolvedValueOnce({ ok: true, json: async () => ({ mode: 'Other' }) });
+        expect(await client.getConfig()).not.toHaveProperty('mode');
+    });
+
+    it('excludes synthetic or invalid GLOBAL without changing a real manual group', async () => {
+        const { default: synthetic } = await import('../../../../crates/kernel/tests/control/sing-box/synthetic_global.json');
+        const { default: real } = await import('../../../../crates/kernel/tests/control/sing-box/proxy_global.json');
+        const client = await setup(vi.fn().mockResolvedValueOnce(snapshot()).mockResolvedValue(1));
+        await client.refreshKernelSession();
+        for (const group of [synthetic, { ...real, all: ['DIRECT'] }, real]) {
+            const proxies = { GLOBAL: group, leaf: {} };
+            fetch.mockResolvedValueOnce({ ok: true, json: async () => ({ proxies }) });
+            const data = await client.getProxies();
+            expect(data.proxies.leaf).toBe(proxies.leaf);
+            expect(data.proxies.GLOBAL).toBe(group === real ? real : undefined);
+            expect(proxies.GLOBAL).toBe(group);
+            fetch.mockResolvedValueOnce({ ok: true, json: async () => group });
+            const record = client.getProxyRecord('GLOBAL');
+            if (group === real) await expect(record).resolves.toBe(real);
+            else await expect(record).rejects.toMatchObject({ status: 404 });
+        }
+    });
+
+    it('never queries unsupported provider routes or measures a different latency URL', async () => {
+        const client = await setup(vi.fn().mockResolvedValueOnce(snapshot()).mockResolvedValue(1));
+        await client.refreshKernelSession();
+        expect(await client.getProxyProviders()).toEqual({ providers: {} });
+        const probe = url => client.testProxy('A', 1000, undefined, { url });
+        expect(await probe('http://local.invalid')).toBe(-1);
+        expect(fetch).not.toHaveBeenCalled();
+        fetch.mockResolvedValueOnce(new Response('', { status: 404 }));
+        expect(await probe('https://local.invalid')).toBe(-1);
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(new URL(fetch.mock.calls[0][0]).searchParams.get('url')).toBe('https://local.invalid');
+    });
+});

@@ -4,7 +4,7 @@ import { replaceTrafficSession } from './websocket.js';
 import { COMMANDS } from '@zephyr/shared';
 import { apiLogger } from './utils/logger.js';
 import { appStore } from './ui/state.js';
-import { normalize } from './kernel-client/normalize.js';
+import { hasGlobalSelector, normalize } from './kernel-client/normalize.js';
 import { covers, validController, validRun, validSession } from './kernel-client/session.js';
 import { Bus, Events } from './ui/events.js';
 
@@ -403,6 +403,10 @@ export function currentKernelSession() {
   return published;
 }
 
+function dialect() {
+  return published?.info.caps?.control ?? 'ClashMihomo';
+}
+
 /** Read the authoritative session after invalidation or window reattachment.
  * A receipt can advance the minimum generation but cannot authorize a controller.
  * @param {{invalidate?: boolean, receipt?: import('./kernel-client/session.js').RunRef}} [options]
@@ -543,7 +547,7 @@ export async function getProxies() {
     if (desktop && nativeBefore === null) continue;
     let data;
     try {
-      data = normalize(await apiJson('/proxies'));
+      data = normalize(await apiJson('/proxies'), dialect(), 'proxies');
     } catch (error) {
       if (session.aborted) throw new ProxyConfigurationPending();
       const nativeAfter = desktop ? await speedTestReadyGeneration().catch(() => null) : null;
@@ -617,7 +621,8 @@ export function stripSpeedTestGroup(data, owned = false) {
  * @throws {ApiError}
  */
 export async function getProxyProviders() {
-  return normalize(await apiJson('/providers/proxies'));
+  if (dialect() === 'ClashSingBox') return normalize({}, dialect(), 'providers');
+  return apiJson('/providers/proxies');
 }
 
 /** @param {unknown} err */
@@ -700,6 +705,7 @@ function loadNodeProviders() {
  * @returns {Promise<string | null>}
  */
 async function providerOfNode(name, refresh = false, verify = false) {
+  if (dialect() === 'ClashSingBox') return null;
   const generation = _providerGen;
   const current = () => (_nodeProviders && _nodeProviders.gen === _providerGen ? _nodeProviders : null);
   const age = () => performance.now() - (current()?.ts ?? 0);
@@ -1368,7 +1374,10 @@ export async function switchProxy(group, name) {
  * @throws {ApiError} 请求失败时抛出
  */
 export async function getConfig() {
-  return normalize(await apiJson('/configs'));
+  const session = requests.signal;
+  const data = await apiJson('/configs');
+  if (session.aborted) throw new ProxyConfigurationPending();
+  return normalize(data, dialect(), 'configs');
 }
 
 /**
@@ -1539,6 +1548,8 @@ export function getLatencyTestUrl() {
  * @returns {Promise<number>} 延迟（ms），失败或中止时返回 -1
  */
 export async function testProxy(name, customTimeout = 5000, signal = undefined, { shared = true, url = _latencyTestUrl } = {}) {
+  // Ignoring a user-specified HTTP destination would measure a different URL.
+  if (dialect() === 'ClashSingBox' && !url.toLowerCase().startsWith('https://')) return -1;
   const generation = _providerGen;
   const localController = new AbortController();
   const timeout = setTimeout(() => localController.abort(), customTimeout + 1000);
@@ -1916,6 +1927,7 @@ function controllerPathSegment(name) {
 
 /** @param {string} name @param {AbortSignal} [signal] */
 async function providerRecordFromCollection(name, signal) {
+  if (dialect() === 'ClashSingBox') throw new ApiError('Proxy not found', { status: 404 });
   const data = await apiJson('/providers/proxies', signal);
   const matches = Object.values(data?.providers || {}).flatMap((/** @type {any} */ provider) =>
     Array.isArray(provider?.proxies) ? provider.proxies.filter((/** @type {any} */ proxy) => proxy?.name === name) : []);
@@ -1965,6 +1977,9 @@ async function readProxyRecord(name, signal) {
     }
     const data = await apiJson(`/proxies/${controllerPathSegment(name)}`, signal);
     requireCurrent();
+    if (dialect() === 'ClashSingBox' && name === 'GLOBAL' && !hasGlobalSelector(data)) {
+      throw new ApiError('No manual GLOBAL selector', { status: 404 });
+    }
     return data;
   } catch (err) {
     // `/proxies/:name` only knows the profile's own nodes and groups; a node
