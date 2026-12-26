@@ -2403,6 +2403,8 @@ async fn prove_stream((mut client, mut peer): StreamPair) -> std::io::Result<()>
 }
 
 fn published_info(core: &crate::core_manager::CoreData) -> serde_json::Value {
+    use crate::kernel::commands::SessionHint;
+
     let info =
         crate::kernel::commands::KernelInfo::snapshot(core, zephyr_kernel::KernelSelection::MIHOMO);
     let value = serde_json::to_value(info).unwrap();
@@ -2410,25 +2412,43 @@ fn published_info(core: &crate::core_manager::CoreData) -> serde_json::Value {
         crate::kernel::commands::Session::snapshot(core, zephyr_kernel::KernelSelection::MIHOMO);
     let session = serde_json::to_value(live).unwrap();
     assert_eq!(session["info"], value);
+    let limit = deadline();
+    let hint = loop {
+        if let Some(hint) = SessionHint::sample(core) {
+            break serde_json::to_value(hint).unwrap();
+        }
+        assert!(Instant::now() < limit);
+        std::thread::yield_now();
+    };
+    let expected = if value["run"].is_null() {
+        serde_json::json!({"state": "unconfirmed"})
+    } else {
+        serde_json::json!({"state": "active", "run": value["run"]})
+    };
+    assert_eq!(hint, expected);
     let controller = &session["controller"];
     match value["evidence"]["level"].as_str() {
         Some("managed_ready") => {
-            let crate::core_manager::core::session::Mode::Managed { audited, .. } =
-                &core.extension_session().unwrap().mode
+            let crate::core_manager::core::session::Mode::Managed {
+                audited, binding, ..
+            } = &core.extension_session().unwrap().mode
             else {
                 panic!("missing managed delivery")
             };
             let host = audited.host().unwrap();
+            assert_eq!(session["activeConfig"], binding.profile);
             assert_eq!(controller["port"], host.controller_port);
             assert!(controller["secret"].as_str() == Some(host.secret));
             assert!(host.secret != "abcdefghijklmnopqrstuvwxyz012345");
             assert_eq!(session["facts"]["endpoint"]["source"], "observed");
         }
         Some("applied") => {
+            assert_eq!(session["activeConfig"].as_str(), core.last_config_path());
             assert_eq!(controller["port"].as_u64(), core.last_port().map(u64::from));
             assert!(controller["secret"].as_str() == Some(core.last_secret()));
         }
         _ => {
+            assert!(session["activeConfig"].is_null());
             assert!(controller.is_null());
             assert_eq!(session["facts"]["endpoint"]["source"], "unknown");
         }

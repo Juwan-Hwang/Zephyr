@@ -2538,14 +2538,20 @@ pub(crate) fn persist_settings(app: &tauri::AppHandle, settings: &Settings) -> R
 /// missed = 45 s), `is_webview_alive` returns `false` and the next
 /// `show_main_window` / tray click will recreate the window.
 ///
-/// Implementation: a single `AtomicI64` store — no lock, no allocation,
-/// nanosecond-level cost.
+/// Record liveness first. Sample the public run identifier without waiting
+/// on lifecycle work. A busy slot skips the hint for this heartbeat.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-fn heartbeat(state: tauri::State<WebviewHealth>) {
+fn heartbeat(
+    state: tauri::State<WebviewHealth>,
+    core: tauri::State<CoreState>,
+) -> Option<kernel::commands::SessionHint> {
     state
         .last_heartbeat_ms
         .store(monotonic_ms(), Ordering::Relaxed);
+    let _start = core_manager::core::CORE_START_LOCK.try_lock().ok()?;
+    let slot = core.0.try_lock().ok()?;
+    kernel::commands::SessionHint::sample(&slot)
 }
 
 #[tauri::command]

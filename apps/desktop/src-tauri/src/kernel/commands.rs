@@ -6,6 +6,45 @@ use crate::core_manager::{CoreData, CoreState};
 use serde::Serialize;
 use zephyr_kernel::{Kernel, KernelCaps, KernelKind, KernelSelection};
 
+/// Small enough to piggyback on the existing heartbeat. A missed event can
+/// prompt a fresh authorized read, without polling credentials or profiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum SessionHint {
+    Stopped,
+    Unconfirmed,
+    Active { run: RunRef },
+}
+
+impl SessionHint {
+    pub(crate) fn sample(core: &CoreData) -> Option<Self> {
+        if core.runtime_reload_unconfirmed() {
+            return Some(Self::Unconfirmed);
+        }
+        let Some(run) = core.run_ref() else {
+            return Some(if core.started_at().is_none() && core.process().is_none() {
+                Self::Stopped
+            } else {
+                Self::Unconfirmed
+            });
+        };
+        if core.started_at().is_none() || core.instance_revision() != run.instance {
+            return Some(Self::Unconfirmed);
+        }
+        let registered = match core.process() {
+            Some(child) => child.primary_registered(run)?,
+            // Privileged macOS processes have a separate receipt. Only the
+            // authorized reader can verify it with a controller challenge.
+            None => cfg!(target_os = "macos") && core.extension_session().is_none(),
+        };
+        Some(if registered {
+            Self::Active { run }
+        } else {
+            Self::Unconfirmed
+        })
+    }
+}
+
 /// A local handshake says nothing about external connectivity. A missing
 /// receipt on an extension must never restore the default controller surface.
 #[derive(Serialize, PartialEq, Eq, Debug)]
@@ -351,6 +390,7 @@ mod tests {
     #[test]
     fn info_only_includes_confirmed_metadata() -> Result<(), serde_json::Error> {
         let mut core = CoreData::new();
+        assert_eq!(SessionHint::sample(&core), Some(SessionHint::Stopped));
         let initial = KernelInfo::snapshot(&core, KernelSelection::MIHOMO);
         assert_eq!(initial.kind, KernelKind::Mihomo);
         assert_eq!(
@@ -370,6 +410,7 @@ mod tests {
         assert!(initial.run.is_none());
         assert_eq!(initial.evidence, Evidence::Stopped);
         core.set_started_at(Some(std::time::Instant::now()));
+        assert_eq!(SessionHint::sample(&core), Some(SessionHint::Unconfirmed));
         core.set_last_secret("private-token".to_owned());
         core.set_confirmed_runtime_config(Some("private-config".to_owned()));
         let live = KernelInfo::snapshot(&core, KernelSelection::MIHOMO);

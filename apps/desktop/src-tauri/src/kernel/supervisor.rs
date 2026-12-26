@@ -246,6 +246,22 @@ impl PrimaryPeer {
 }
 
 impl ManagedChild {
+    /// Nonblocking invalidation hint for the webview heartbeat. The monitor
+    /// removes the registration on exit. Only a session read may authorize I/O.
+    pub(crate) fn primary_registered(&self, run: RunRef) -> Option<bool> {
+        let process = self.0.try_lock().ok()?;
+        #[cfg(target_os = "linux")]
+        if process.delivery.frozen() {
+            return Some(false);
+        }
+        Some(
+            !process.requested
+                && process.registration.as_ref().is_some_and(|registration| {
+                    registration.owner.role == ProcessRole::Primary && registration.owner.run == run
+                }),
+        )
+    }
+
     /// A live handle for the exact published primary. Do not infer ownership
     /// from the last port, a previous PID or an auxiliary process.
     pub(crate) fn bundled_current(&self, run: RunRef) -> bool {
@@ -681,15 +697,25 @@ mod tests {
         let owner = ProcessOwner::primary(8);
         let peer = child.primary_peer(owner.run);
         assert!(!peer.current());
+        assert_eq!(child.primary_registered(owner.run), Some(false));
         supervisor.register(&child, owner, Kernel::default(), None);
         assert!(peer.current());
+        assert_eq!(child.primary_registered(owner.run), Some(true));
+        {
+            let _busy = lock(&child.0);
+            assert_eq!(child.primary_registered(owner.run), None);
+        }
         let next = RunRef::new(8, 2);
         child.update_run(next);
         assert!(!peer.current());
+        assert_eq!(child.primary_registered(owner.run), Some(false));
+        assert_eq!(child.primary_registered(next), Some(true));
         let live = child.primary_peer(next);
         assert!(live.current());
-        child.terminate().unwrap();
+        lock(&child.0).stop(false).unwrap();
+        assert_eq!(child.primary_registered(next), Some(false));
         assert!(!live.current());
+        child.terminate().unwrap();
     }
 
     #[tokio::test]
