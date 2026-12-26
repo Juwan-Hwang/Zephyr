@@ -998,10 +998,17 @@ pub(crate) mod tests {
         home: &Path,
         blocked: u16,
         local_rule: bool,
+        proxy_port: u16,
     ) -> io::Result<CoreData> {
         let (supervisor, _events) = Supervisor::channel();
-        let (core, previous) =
-            start_fixture(home, &supervisor, 0, Some(blocked), Some(local_rule)).await?;
+        let (core, previous) = start_fixture(
+            home,
+            &supervisor,
+            0,
+            Some(blocked),
+            Some((local_rule, proxy_port)),
+        )
+        .await?;
         let until = Instant::now() + Duration::from_secs(5);
         select(previous.verified(), "DIRECT", until).await?;
         Ok(core)
@@ -1012,7 +1019,7 @@ pub(crate) mod tests {
         supervisor: &Supervisor,
         mixed_port: u16,
         protected: Option<u16>,
-        switch_local_rule: Option<bool>,
+        switch: Option<(bool, u16)>,
     ) -> io::Result<(CoreData, Observation)> {
         let descriptor = Kernel::default().descriptor();
         let name = descriptor.primary_binary_name(Platform::current());
@@ -1026,6 +1033,8 @@ pub(crate) mod tests {
         let proxy = ProxyEndpoint::http(mixed.local_addr()?.port());
         let rules = RULES;
         let local = home.join("local.yaml");
+        let switch_local_rule = switch.map(|(local, _)| local);
+        let other = switch.map_or(1, |(_, port)| port);
         let pins = if switch_local_rule == Some(false) {
             BTreeMap::new()
         } else {
@@ -1034,7 +1043,7 @@ pub(crate) mod tests {
         };
         let (profile, secret, config) = if let Some(blocked) = protected {
             let secret = "abcdefghijklmnopqrstuvwxyz012345";
-            let text = format!("external-controller: 127.0.0.1:{port}\nsecret: {secret}\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nproxies: [{{name: Other, type: http, server: 127.0.0.1, port: 1}}]\nproxy-groups: [{{name: Route, type: select, proxies: [Other,DIRECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: ./local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','DST-PORT,{blocked},REJECT','NETWORK,UDP,REJECT','MATCH,Route']\n", proxy.port);
+            let text = format!("external-controller: 127.0.0.1:{port}\nsecret: {secret}\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nproxies: [{{name: Other, type: http, server: 127.0.0.1, port: {other}}}]\nproxy-groups: [{{name: Route, type: select, proxies: [Other,DIRECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: ./local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','DST-PORT,{blocked},REJECT','NETWORK,UDP,REJECT','MATCH,Route']\n", proxy.port);
             let profile = if switch_local_rule.is_some() {
                 "test.yaml"
             } else {

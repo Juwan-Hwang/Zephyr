@@ -4926,6 +4926,9 @@ pub async fn fetch_text(app: AppHandle, url: String) -> Result<String, String> {
     })
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod restore_live;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

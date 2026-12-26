@@ -278,7 +278,7 @@ mod tests {
         use crate::kernel::supervisor::bundled::tests::switch_fixture;
         use tokio::io::AsyncReadExt as _;
         let home = tempfile::tempdir()?;
-        let core = switch_fixture(home.path(), 1, false).await?;
+        let core = switch_fixture(home.path(), 1, false, 1).await?;
         let state = CoreState(std::sync::Mutex::new(core));
         let revision = network::revision();
         let wake = Wake::capture(&state, revision).unwrap();

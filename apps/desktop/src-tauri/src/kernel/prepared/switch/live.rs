@@ -32,7 +32,14 @@ async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
     let paths = resolve_app_paths(app)?;
     let blocked = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let allowed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let core = switch_fixture(&paths.core_dir, blocked.local_addr()?.port(), local).await?;
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let core = switch_fixture(
+        &paths.core_dir,
+        blocked.local_addr()?.port(),
+        local,
+        proxy.local_addr()?.port(),
+    )
+    .await?;
     let diagnostic = core.speed_test_listener().ok_or("no speed listener")?.port;
     drop(tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, diagnostic)).await?);
     let profile = core.profile_input().ok_or("unconfirmed source")?;
@@ -75,44 +82,65 @@ async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
     prove_stream(tunnel).await?;
     check_destination(mixed, &allowed, true).await?;
     check_destination(mixed, &blocked, false).await?;
-    if let Some(plan) = plan {
-        let host = app.clone();
-        let receipt = tokio::task::spawn_blocking(move || plan.run(&host))
-            .await?
-            .map_err(|error| io::Error::other(format!("{error:?}")))?;
-        let HandoffResult::Observing { run: trial } = receipt else {
-            panic!("managed kernel failed to start");
-        };
-        assert_ne!(run, trial);
-        check_destination(mixed, &allowed, true).await?;
-        check_destination(mixed, &blocked, false).await?;
-        crash_extension(&state.0, trial)?;
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while startup::require_ordinary(app).is_err() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
+    if let Some(change) = plan {
+        verify_rollback(app, change, run, mixed, diagnostic, &allowed, &blocked).await?;
+    }
+    if local {
+        crate::core_manager::core::subscription::restore_live::adoption(
+            app, mixed, &proxy, &allowed,
+        )
         .await?;
-        {
-            let restored = state.0.lock().unwrap();
-            assert!(restored
-                .run_ref()
-                .is_some_and(|r| r.instance > trial.instance));
-            assert!(restored.extension_session().is_none());
-            assert_eq!(restored.last_proxy_endpoint().unwrap().port, mixed);
-            assert_eq!(restored.speed_test_group_owned(), Some(true));
-            assert!(restored.speed_test_listener().is_none());
-        }
-        assert!(
-            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, diagnostic))
-                .await
-                .is_err()
-        );
-        check_destination(mixed, &blocked, false).await?;
-        check_destination(mixed, &allowed, true).await?;
     }
     let child = state.0.lock().unwrap().take_process().ok_or("retired")?;
     child.terminate()?;
+    Ok(())
+}
+
+async fn verify_rollback(
+    app: &tauri::AppHandle,
+    plan: Switch,
+    run: crate::kernel::state::RunRef,
+    mixed: u16,
+    diagnostic: u16,
+    allowed: &tokio::net::TcpListener,
+    blocked: &tokio::net::TcpListener,
+) -> TestResult {
+    let host = app.clone();
+    let receipt = tokio::task::spawn_blocking(move || plan.run(&host))
+        .await?
+        .map_err(|error| io::Error::other(format!("{error:?}")))?;
+    let HandoffResult::Observing { run: trial } = receipt else {
+        panic!("managed kernel failed to start");
+    };
+    assert_ne!(run, trial);
+    check_destination(mixed, allowed, true).await?;
+    check_destination(mixed, blocked, false).await?;
+    crash_extension(&app.state::<CoreState>().0, trial)?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while startup::require_ordinary(app).is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    {
+        let state = app.state::<CoreState>();
+        let restored = state.0.lock().unwrap();
+        assert!(restored
+            .run_ref()
+            .is_some_and(|r| r.instance > trial.instance));
+        assert!(restored.extension_session().is_none());
+        assert_eq!(restored.last_proxy_endpoint().unwrap().port, mixed);
+        assert_eq!(restored.speed_test_group_owned(), Some(true));
+        assert!(restored.speed_test_listener().is_none());
+        drop(restored);
+    }
+    assert!(
+        tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, diagnostic))
+            .await
+            .is_err()
+    );
+    check_destination(mixed, blocked, false).await?;
+    check_destination(mixed, allowed, true).await?;
     Ok(())
 }
 
