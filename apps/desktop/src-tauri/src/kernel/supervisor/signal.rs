@@ -155,17 +155,28 @@ impl ManagedChild {
                 process.checked.clone()
             })
             .await?;
-        let verified = timeout_at(
+        let (verified, receipt) = timeout_at(
             deadline,
             tokio::task::spawn_blocking(move || {
-                receipt.verify_runtime_cache().ok()?;
-                receipt.checked_managed(&config).then_some(config)
+                receipt.checked_managed(&config).then_some((config, receipt))
             }),
         )
         .await
         .ok()?
         .ok()??;
         let facts = self.sample(&verified, None, deadline).await?;
+        // A new cache is empty until the child initializes its database.
+        // Require live writer evidence after readiness, before publication.
+        if verified.fake_ip_database().is_some() {
+            timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || receipt.verify_runtime_cache()),
+            )
+            .await
+            .ok()?
+            .ok()?
+            .ok()?;
+        }
         self.with_process(deadline, |process| {
             if !process.accepts(owner) || process.delivery.confirmed.is_some() {
                 return None;
