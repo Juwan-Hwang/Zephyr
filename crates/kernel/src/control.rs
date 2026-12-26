@@ -7,7 +7,9 @@
 //! Clash-compatible API) be added without touching the call sites.
 
 mod facts;
+mod global;
 pub use facts::{Fact, Mode, ProxyEndpoint, ProxyScheme, RuntimeFacts};
+pub use global::GlobalRoute;
 
 use serde_json::Value;
 
