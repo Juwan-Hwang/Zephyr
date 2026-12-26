@@ -117,10 +117,12 @@ mod tests {
         let script = crate::core_manager::core::tun_manager::privileged_script(
             "",
             &root,
-            "/Library/Logs/Zephyr/test.log",
             501,
             Path::new("/Applications/Zephyr.app/Contents/MacOS/Zephyr"),
         )?;
+        assert!(script.contains("</dev/null 2>&1 | ( /usr/bin/sudo -n -u '#501' -- "));
+        assert!(script.contains("--kernel-filter-output; /bin/cat ) >/dev/null 2>&1"));
+        assert!(!script.contains(">>"));
         commands.push_str(&script);
         insta::assert_snapshot!(commands);
         Ok(())

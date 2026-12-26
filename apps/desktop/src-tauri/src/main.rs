@@ -5,7 +5,12 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         let mut args = std::env::args_os().skip(1);
-        if args.next().as_deref() == Some(std::ffi::OsStr::new("--kernel-process-time")) {
+        let action = args.next();
+        if action.as_deref() == Some(std::ffi::OsStr::new("--kernel-filter-output")) {
+            my_clash_gui_lib::kernel::supervisor::macos_root::filter_output();
+            return;
+        }
+        if action.as_deref() == Some(std::ffi::OsStr::new("--kernel-process-time")) {
             let token = args
                 .next()
                 .and_then(|arg| arg.to_str()?.parse::<u32>().ok())

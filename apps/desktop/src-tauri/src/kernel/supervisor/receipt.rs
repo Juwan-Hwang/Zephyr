@@ -22,6 +22,12 @@ pub(crate) fn receipt_path(uid: u32) -> String {
     format!("/private/var/run/zephyr-{uid}.kernel")
 }
 
+// The system run directory prevents an unprivileged caller from redirecting
+// the launcher's output file. Each user has an independent filtered log.
+pub(crate) fn log_path(uid: u32) -> String {
+    format!("/private/var/run/zephyr-{uid}.log")
+}
+
 pub(crate) fn parse(text: &str) -> Option<OwnedPid> {
     let mut fields = text.split_ascii_whitespace();
     let id = OwnedPid {

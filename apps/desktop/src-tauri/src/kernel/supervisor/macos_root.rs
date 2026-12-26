@@ -48,6 +48,26 @@ pub(crate) fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// The privileged launcher invokes this mode as the GUI user. No caller
+/// supplies a path. Failed log setup must still drain the kernel's pipe.
+pub fn filter_output() {
+    use std::os::unix::fs::MetadataExt as _;
+    let user = uid();
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let effective = unsafe { libc::geteuid() };
+    if user == 0 || user != effective {
+        return;
+    }
+    let path = super::receipt::log_path(user);
+    let file = crate::core_manager::core::core_process::open_log_file_for_append(Path::new(&path))
+        .ok()
+        .filter(|file| {
+            file.metadata()
+                .is_ok_and(|m| m.uid() == user && m.mode() & 0o077 == 0 && m.nlink() == 1)
+        });
+    let _ = super::output::drain(std::io::stdin().lock(), file);
+}
+
 fn image(pid: u32) -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt as _;
     let target = i32::try_from(pid).ok()?;

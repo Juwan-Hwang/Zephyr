@@ -49,7 +49,10 @@ fn attach_pipe(
     Ok(())
 }
 
-fn drain(mut input: impl BufRead, mut sink: Option<impl Write>) -> io::Result<ExitClass> {
+pub(super) fn drain(
+    mut input: impl BufRead,
+    mut sink: Option<impl Write>,
+) -> io::Result<ExitClass> {
     const LIMIT: u64 = 16 * 1024;
     let mut class = ExitClass::Unknown;
     let mut bytes = Vec::new();

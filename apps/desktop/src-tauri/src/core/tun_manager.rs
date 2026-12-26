@@ -274,7 +274,7 @@ fn update_tun_in_yaml(content: &str, enable: bool) -> Result<String, String> {
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn get_tun_log_path() -> String {
-    "/Library/Logs/Zephyr/tun.log".to_string()
+    receipt::log_path(macos_root::uid())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -629,8 +629,7 @@ async fn restart_core_as_root_with_config(
     for target in previous.into_iter().chain(tracked) {
         prefix.push_str(&stop_command(target, &core_path, uid, &helper)?);
     }
-    let log_path = get_tun_log_path();
-    let script = privileged_script(&prefix, &launch_paths, &log_path, uid, &helper)?;
+    let script = privileged_script(&prefix, &launch_paths, uid, &helper)?;
 
     let reservation = crate::kernel::supervisor::pool::PrivilegedPool::prepare(
         &paths.app_data_dir.join("kernels"),
@@ -1499,7 +1498,6 @@ fn shell_escape_single(value: &str) -> String {
 pub(crate) fn privileged_script(
     kill_prefix: &str,
     paths: &zephyr_kernel::KernelPaths,
-    log_path: &str,
     uid: u32,
     helper: &std::path::Path,
 ) -> Result<String, String> {
@@ -1519,7 +1517,8 @@ pub(crate) fn privileged_script(
             .as_os_str(),
     )?;
     let escaped_core_path = text(spec.program.as_os_str())?;
-    let escaped_log_path = shell_escape_single(log_path);
+    let log = receipt::log_path(uid);
+    let binary = supervisor_path(uid, helper)?;
     let mut args = Vec::with_capacity(spec.args.len());
     for arg in &spec.args {
         // These literal switches were historically unquoted. All values
@@ -1534,7 +1533,9 @@ pub(crate) fn privileged_script(
     let script = format!(
         // nosemgrep: rust-osascript-privilege-escalation — paths are shell-escaped via replace("'", "'\\''")
         // nosemgrep: rust-osascript-command-pattern — escaped values prevent injection
-        r#"do shell script "{kill_prefix}sleep 0.3; [ -L '/Library/Logs/Zephyr' ] && rm -f '/Library/Logs/Zephyr'; mkdir -p -m 0755 '/Library/Logs/Zephyr'; chown root:wheel '/Library/Logs/Zephyr' 2>/dev/null; chmod 0755 '/Library/Logs/Zephyr'; rm -f '{escaped_log_path}'; : > '{escaped_log_path}'; chown {uid} '{escaped_log_path}'; chmod 600 '{escaped_log_path}'; cd '{escaped_config_dir}' && {wrapper} '{escaped_core_path}' {arguments} >> '{escaped_log_path}' 2>&1 &" with administrator privileges"#,
+        // The log is recreated inside a root-controlled directory. Only the
+        // unprivileged classifier can append. If it exits early, keep draining.
+        r#"do shell script "{kill_prefix}sleep 0.3; (umask 077; /bin/rm -f '{log}' && : > '{log}' && /usr/sbin/chown {uid} '{log}') 2>/dev/null; cd '{escaped_config_dir}' && {wrapper} '{escaped_core_path}' {arguments} </dev/null 2>&1 | ( /usr/bin/sudo -n -u '#{uid}' -- '{binary}' --kernel-filter-output; /bin/cat ) >/dev/null 2>&1 &" with administrator privileges"#,
     );
 
     Ok(script)
