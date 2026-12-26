@@ -1233,8 +1233,8 @@ pub(crate) fn build_minimal_runtime_config(secret: &str) -> (String, u16, Option
 
 fn no_profiles(paths: &AppPaths) -> bool {
     fs::read_dir(&paths.profiles_dir).is_ok_and(|mut entries| {
-        entries.all(|entry| {
-            entry.is_ok_and(|entry| {
+        entries.all(|result| {
+            result.is_ok_and(|entry| {
                 let path = entry.path();
                 path.extension().is_none_or(|ext| {
                     !ext.eq_ignore_ascii_case("yaml") && !ext.eq_ignore_ascii_case("yml")
@@ -2907,13 +2907,15 @@ async fn start_core_locked(
             && core
                 .process()
                 .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-        reusable.then(|| {
+        let snapshot = reusable.then(|| {
             (
                 core.last_config_path().map(str::to_owned),
                 core.instance_revision(),
                 core.runtime_reload_unconfirmed(),
             )
-        })
+        });
+        drop(core);
+        snapshot
     };
     if let Some((active_config, core_rev, reload_unconfirmed)) = reuse {
         let prism_already_applied = is_prism_confirmed_and_rule_files_unchanged(
@@ -2967,9 +2969,9 @@ async fn start_core_locked(
     let checked = tokio::task::spawn_blocking({
         let caller = intent.id();
         let exe = exe_path.clone();
-        let paths = paths.clone();
+        let worker_paths = paths.clone();
         let custom = safe_custom_args.clone();
-        let global_prefs = global_prefs.clone();
+        let worker_prefs = global_prefs.clone();
         move || {
             let _permit = permit;
             let active = || {
@@ -2981,10 +2983,10 @@ async fn start_core_locked(
                 return Err(CORE_START_SUPERSEDED.to_owned());
             }
             let (profile, final_config, config_port, proxy_port) = select_runtime_config(
-                &paths,
+                &worker_paths,
                 &resolved_config_name,
                 &resolved_secret,
-                global_prefs.as_ref(),
+                worker_prefs.as_ref(),
                 &active,
             )?;
             let mut speed_test_listener = crate::speed_test::route_from_config(&final_config);
@@ -3006,7 +3008,7 @@ async fn start_core_locked(
                 };
             crate::kernel::launch::check_candidate(
                 &exe,
-                &paths.core_dir,
+                &worker_paths.core_dir,
                 &custom,
                 config_to_write.as_bytes(),
                 active,
@@ -3015,12 +3017,12 @@ async fn start_core_locked(
                 if !active() {
                     return CORE_START_SUPERSEDED.to_owned();
                 }
-                let message = match error.kind() {
-                    std::io::ErrorKind::InvalidData => {
-                        "Kernel rejected the candidate configuration"
-                    }
-                    std::io::ErrorKind::TimedOut => "Kernel configuration check timed out",
-                    _ => "Kernel configuration could not be checked",
+                let message = if error.kind() == std::io::ErrorKind::InvalidData {
+                    "Kernel rejected the candidate configuration"
+                } else if error.kind() == std::io::ErrorKind::TimedOut {
+                    "Kernel configuration check timed out"
+                } else {
+                    "Kernel configuration could not be checked"
                 };
                 emit_error!(Config, CONFIG_PARSE_FAILED, "{message}");
                 message.to_owned()
@@ -3970,14 +3972,13 @@ pub(super) async fn start_core_after_pending(
     wake: &super::resume::Wake,
 ) -> Result<CoreStartResult, String> {
     startup::wait_for_ordinary(&app).await?;
-    let start_guard = CORE_START_LOCK.lock().await;
+    let mut slot = Some(CORE_START_LOCK.lock().await);
     if user_stopped_since(wake.stops) {
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
     if !wake.current(&state) {
         return Err(CORE_START_SUPERSEDED.to_owned());
     }
-    let mut slot = Some(start_guard);
     let result = Box::pin(start_core_recorded(
         app.clone(),
         state,
