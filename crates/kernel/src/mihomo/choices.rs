@@ -1,11 +1,9 @@
 //! Selection evidence for a bundled rollback. The exact accepted configuration
 //! and local dependencies are verified separately. Names never go into logs.
+use crate::control::unique;
 use crate::ClashRequest;
-use serde::{
-    de::{self, MapAccess, Visitor},
-    Deserialize, Deserializer, Serialize,
-};
-use std::{collections::BTreeMap, fmt};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use zephyr_core::config::sanitizer::merged_mapping_get;
 
 #[derive(Deserialize)]
@@ -40,28 +38,6 @@ struct Entry {
     all: Option<Vec<String>>,
     now: Option<String>,
     fixed: Option<String>,
-}
-
-fn unique<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    d: D,
-) -> Result<BTreeMap<String, T>, D::Error> {
-    struct Entries<T>(std::marker::PhantomData<T>);
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Entries<T> {
-        type Value = BTreeMap<String, T>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("unique proxy entries")
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut items = BTreeMap::new();
-            while let Some((name, entry)) = map.next_entry::<String, T>()? {
-                if name.is_empty() || items.insert(name, entry).is_some() {
-                    return Err(de::Error::custom("ambiguous proxy entry"));
-                }
-            }
-            Ok(items)
-        }
-    }
-    d.deserialize_map(Entries(std::marker::PhantomData))
 }
 
 #[derive(PartialEq, Eq, Serialize)]

@@ -36,6 +36,7 @@ struct Node {
     members: BTreeSet<String>,
     next: Option<String>,
     automatic: bool,
+    diagnostic: bool,
 }
 
 pub(super) struct Graph(BTreeMap<String, Node>);
@@ -131,6 +132,7 @@ impl Graph {
                     identity,
                     next,
                     automatic: !selectable && !members.is_empty(),
+                    diagnostic: managed.2.is_some() && tag == super::speed::GROUP,
                     members,
                 },
             );
@@ -190,7 +192,7 @@ impl Graph {
                 break *known;
             }
             let node = self.0.get(tag)?;
-            if node.automatic || stack.len() >= self.0.len() {
+            if node.automatic || node.diagnostic || stack.len() >= self.0.len() {
                 return None;
             }
             stack.push((tag, node.identity));
@@ -235,6 +237,7 @@ pub struct SelectorComparison {
 
 #[derive(serde::Deserialize)]
 struct Readback {
+    #[serde(deserialize_with = "crate::control::unique")]
     proxies: BTreeMap<String, Entry>,
 }
 #[derive(serde::Deserialize)]
@@ -248,36 +251,66 @@ struct Entry {
 }
 
 impl Graph {
-    // A synthetic GLOBAL, missing group, different membership or a cached
-    // selector overriding our audited default cannot prove readiness.
-    pub(super) fn confirms_initial_groups(&self, body: &[u8]) -> bool {
-        let Ok(live) = serde_json::from_slice::<Readback>(body) else {
-            return false;
-        };
-        self.0.iter().all(|(tag, node)| {
+    // Initial confirmation requires the delivered defaults. Subsequent
+    // authenticated reads may reflect a manual selection. Both must prove
+    // the same complete membership, including GLOBAL and nested selectors.
+    fn read_groups(&self, body: &[u8], initial: bool) -> Option<Readback> {
+        let live: Readback = serde_json::from_slice(body).ok()?;
+        for (tag, node) in &self.0 {
             if node.members.is_empty() {
-                return true;
+                continue;
             }
-            let Some(item) = live.proxies.get(tag) else {
-                return false;
+            let item = live.proxies.get(tag)?;
+            let current = item.now.as_ref()?;
+            let members = item.all.as_ref()?;
+            let kind = if node.automatic {
+                "URLTest"
+            } else {
+                "Selector"
             };
-            let (Some(current), Some(members)) = (&item.now, &item.all) else {
-                return false;
-            };
-            item.name == *tag
-                && members.len() == node.members.len()
-                && members
+            if item.name != *tag
+                || item.kind != kind
+                || members.len() != node.members.len()
+                || !node.members.contains(current)
+                || (initial && !node.automatic && node.next.as_ref() != Some(current))
+                || !members
                     .iter()
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .eq(node.members.iter())
-                && node.members.contains(current)
-                && if node.automatic {
-                    item.kind == "URLTest"
-                } else {
-                    item.kind == "Selector" && node.next.as_ref() == Some(current)
-                }
-        })
+            {
+                return None;
+            }
+        }
+        Some(live)
+    }
+
+    pub(super) fn confirms_initial_groups(&self, body: &[u8]) -> bool {
+        self.read_groups(body, true).is_some()
+    }
+
+    pub(super) fn read_selections(&self, body: &[u8]) -> Result<Vec<VerifiedSelection>, PathIssue> {
+        let live = self.read_groups(body, false).ok_or(PathIssue::Graph)?;
+        let mut pairs = Vec::new();
+        for (tag, node) in &self.0 {
+            if node.members.is_empty() {
+                continue;
+            }
+            let item = live.proxies.get(tag).ok_or(PathIssue::Graph)?;
+            // A dynamic winner is not a manual pin. Refuse an explicit pin
+            // we cannot reproduce, and never keep a transient winner alive.
+            if item.fixed.as_ref().is_some_and(|pin| !pin.is_empty()) {
+                return Err(PathIssue::Graph);
+            }
+            if !node.automatic && !node.diagnostic {
+                pairs.push(Selection {
+                    group: tag,
+                    member: item.now.as_deref().ok_or(PathIssue::Graph)?,
+                    origin: SelectionOrigin::Manual,
+                });
+            }
+        }
+        self.record(&pairs)
     }
 
     pub(super) fn compare(&self, body: &[u8]) -> Option<SelectorComparison> {

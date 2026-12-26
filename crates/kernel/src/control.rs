@@ -13,6 +13,32 @@ use serde_json::Value;
 
 use crate::reload::ReloadSource;
 
+/// A repeated or empty entry cannot identify one controller object. Reject
+/// it during deserialization, before a map can overwrite the earlier value.
+pub(crate) fn unique<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    d: D,
+) -> Result<std::collections::BTreeMap<String, T>, D::Error> {
+    use serde::de::{self, MapAccess, Visitor};
+    use std::{collections::BTreeMap, fmt};
+    struct Entries<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> Visitor<'de> for Entries<T> {
+        type Value = BTreeMap<String, T>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("unique proxy entries")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut items = BTreeMap::new();
+            while let Some((name, entry)) = map.next_entry::<String, T>()? {
+                if name.is_empty() || items.insert(name, entry).is_some() {
+                    return Err(de::Error::custom("ambiguous proxy entry"));
+                }
+            }
+            Ok(items)
+        }
+    }
+    d.deserialize_map(Entries(std::marker::PhantomData))
+}
+
 /// The HTTP methods the Clash API uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {

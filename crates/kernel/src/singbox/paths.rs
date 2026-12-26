@@ -726,7 +726,7 @@ impl BoundRules {
             }
             if selection.requires_restore() {
                 if (selection.origin == SelectionOrigin::Remembered && !remember)
-                    || (self.managed.2.is_some() && selection.group == "ZEPHYR-SPEED-TEST")
+                    || (self.managed.2.is_some() && selection.group == super::speed::GROUP)
                     || node.get("type").and_then(Json::as_str) != Some("selector")
                     || !pending.insert(selection.group)
                 {
@@ -1539,6 +1539,61 @@ mod tests {
             .pointer_mut("/experimental/clash_api/external_controller")
             .ok_or(PathIssue::Graph)? = json!("127.0.0.1:19091");
         assert!(changed.finish(&[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn authenticated_manual_choices_bind_the_complete_current_path() -> Result<(), PathIssue> {
+        let audit = bound(SOURCE)?
+            .finish(&[])
+            .map_err(|_issue| PathIssue::Graph)?;
+        let output: Json =
+            serde_json::from_slice(audit.bytes()).map_err(|_json| PathIssue::Graph)?;
+        let mut groups = serde_json::Map::new();
+        for (tag, now) in [("GLOBAL", "G"), ("G", "A")] {
+            let node = output
+                .get("outbounds")
+                .and_then(Json::as_array)
+                .ok_or(PathIssue::Graph)?
+                .iter()
+                .find(|n| n.get("tag").and_then(Json::as_str) == Some(tag))
+                .ok_or(PathIssue::Graph)?;
+            groups.insert(
+                tag.to_owned(),
+                json!({"type":"Selector","name":tag,"now":now,"all":node.get("outbounds")}),
+            );
+        }
+        let live = json!({"proxies":groups});
+        let body = live.to_string();
+        assert!(!audit.confirms_initial_groups(body.as_bytes()));
+        let choices = audit.read_selections(body.as_bytes())?;
+        assert_eq!(choices.len(), 2);
+        let restored = bound(SOURCE)?
+            .finish(&choices)
+            .map_err(|_issue| PathIssue::Graph)?;
+        assert!(restored.confirms_initial_groups(body.as_bytes()));
+        assert!(bound(&SOURCE.replace("b.invalid", "changed.invalid"))?
+            .finish(&choices)
+            .is_err());
+        for (path, value) in [
+            ("/proxies/G/now", json!("unknown")),
+            ("/proxies/G/all", json!(["A", "A"])),
+            ("/proxies/GLOBAL", Json::Null),
+        ] {
+            let mut changed = live.clone();
+            *changed.pointer_mut(path).ok_or(PathIssue::Graph)? = value;
+            assert!(audit
+                .read_selections(changed.to_string().as_bytes())
+                .is_err());
+        }
+        let duplicate = body.replacen(
+            r#""G":{"#,
+            r#""\u0047":{"type":"Selector","name":"G"},"G":{"#,
+            1,
+        );
+        assert_ne!(duplicate, body);
+        assert!(restored.read_selections(duplicate.as_bytes()).is_err());
+        assert!(!restored.confirms_initial_groups(duplicate.as_bytes()));
         Ok(())
     }
 

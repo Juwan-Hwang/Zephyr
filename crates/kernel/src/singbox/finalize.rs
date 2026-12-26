@@ -95,6 +95,13 @@ impl AuditedConfig {
         self.audit.graph.compare(body)
     }
 
+    /// Only for authenticated reads from this exact managed generation.
+    /// Verify the entire group sample before tracing the chosen paths against
+    /// the accepted delivery, including nested choices and provider origins.
+    pub fn read_selections(&self, body: &[u8]) -> Result<Vec<VerifiedSelection>, PathIssue> {
+        self.audit.graph.read_selections(body)
+    }
+
     /// Record the complete set of controller choices from this generation.
     /// Callers must bind the readback to the confirmed running instance.
     pub fn record_selections(

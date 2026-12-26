@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 use std::collections::BTreeMap;
 
-const GROUP: &str = "ZEPHYR-SPEED-TEST";
+pub(super) const GROUP: &str = "ZEPHYR-SPEED-TEST";
 const LISTENER: &str = "zephyr-speed-test";
 const INVALID: HostIssue = HostIssue::Protection;
 
@@ -212,6 +212,42 @@ mod tests {
             controller_port: 19090,
             secret: "abcdefghijklmnopqrstuvwxyz012345",
         })
+    }
+
+    #[test]
+    fn checked_diagnostic_choices_are_never_restored_as_user_pins() -> Result<(), HostIssue> {
+        let audit = managed(CONFIG)?
+            .with_speed_test(&PROOF)?
+            .collect_rules([0; 32])
+            .and_then(|pending| pending.bind(BTreeMap::new()))
+            .map_err(|_issue| INVALID)?
+            .finish(&[])
+            .map_err(|_issue| INVALID)?;
+        let output: Value = serde_json::from_slice(audit.bytes()).map_err(|_json| INVALID)?;
+        let mut proxies = serde_json::Map::new();
+        for entry in output
+            .get("outbounds")
+            .and_then(Value::as_array)
+            .ok_or(INVALID)?
+        {
+            if entry.get("type").and_then(Value::as_str) == Some("selector") {
+                let tag = entry.get("tag").and_then(Value::as_str).ok_or(INVALID)?;
+                let now = if tag == GROUP { "E" } else { "DIRECT" };
+                proxies.insert(
+                    tag.to_owned(),
+                    json!({"type":"Selector","name":tag,"now":now,"all":entry.get("outbounds")}),
+                );
+            }
+        }
+        let mut live = json!({"proxies":proxies});
+        let choices = audit
+            .read_selections(live.to_string().as_bytes())
+            .map_err(|_issue| INVALID)?;
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices.first().ok_or(INVALID)?.pair().group, "GLOBAL");
+        *live.pointer_mut("/proxies/GLOBAL/now").ok_or(INVALID)? = json!(GROUP);
+        assert!(audit.read_selections(live.to_string().as_bytes()).is_err());
+        Ok(())
     }
 
     #[test]
