@@ -8,6 +8,16 @@ pub(crate) fn confirms(expected: Option<OwnedPid>, observed: Option<OwnedPid>) -
     expected.is_some() && expected == observed
 }
 
+/// A predecessor may still own the old configuration. Missing evidence of
+/// that process must never authorize a kill or adoption of its successor.
+pub(crate) fn replacement(
+    previously_privileged: bool,
+    previous: Option<OwnedPid>,
+    observed: Option<OwnedPid>,
+) -> bool {
+    observed.is_some() && (!previously_privileged || previous.is_some()) && observed != previous
+}
+
 pub(crate) fn receipt_path(uid: u32) -> String {
     format!("/private/var/run/zephyr-{uid}.kernel")
 }
@@ -34,6 +44,19 @@ mod tests {
             assert!(!confirms(first, evidence));
             assert!(!confirms(None, evidence));
         }
+    }
+
+    #[test]
+    fn failed_start_cleanup_never_targets_the_predecessor_or_unknown_launch() {
+        let prior = parse("40 123");
+        let next = parse("40 124");
+        assert!(!replacement(true, prior, prior));
+        assert!(!replacement(true, None, next));
+        assert!(!replacement(true, prior, None));
+        assert!(!replacement(false, None, None));
+        assert!(replacement(true, prior, next));
+        assert!(replacement(false, None, next));
+        assert!(!confirms(next, parse("40 125")));
     }
 
     #[test]

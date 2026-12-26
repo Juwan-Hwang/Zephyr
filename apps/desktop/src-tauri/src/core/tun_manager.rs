@@ -706,7 +706,7 @@ async fn restart_core_as_root_with_config(
     const ROOT_START_POST_SCRIPT_POLL_LIMIT: u8 = 4;
 
     // Wait for osascript to finish and root mihomo to appear (poll for up to 30 seconds to allow time for password entry)
-    let mut started = false;
+    let mut started = None;
     let mut script_finished = false;
     // Consecutive polls that saw a finished script and no new root process.
     let mut polls_after_script_finished = 0_u8;
@@ -735,20 +735,6 @@ async fn restart_core_as_root_with_config(
             }
         }
 
-        // Authenticated, not a bare TCP connect: the probe has to tell our own core
-        // apart from whatever else happens to be listening on `api_port`. An
-        // unauthenticated connect is satisfied by any listener, so a core that
-        // failed to bind its own API would be reported as a successful start.
-        let is_ready = if api_port > 0 {
-            super::core_process::authenticated_health_check_once(
-                api_port,
-                &secret,
-                std::time::Duration::from_millis(500),
-            )
-            .await
-        } else {
-            true
-        };
         // Receipt publication precedes exec. While osascript is pending a
         // transient image mismatch is neither readiness nor evidence of exit.
         let Ok(current) = managed_root(&core_path).await else {
@@ -756,9 +742,21 @@ async fn restart_core_as_root_with_config(
             continue;
         };
         let new_root_running = current.is_some() && current != previous;
-        let ready_now = new_root_running && is_ready;
+        // Do not send the new secret to a listener left over from a previous
+        // launch. Receipt publication alone cannot identify the accepted TCP
+        // connection. Recheck the same owner after both challenges.
+        let ready_now = new_root_running
+            && (api_port == 0
+                || crate::kernel::control::ready::root_health(
+                    current,
+                    api_port,
+                    &secret,
+                    Duration::from_millis(500),
+                )
+                .await)
+            && managed_root(&core_path).await.as_ref() == Ok(&current);
         if ready_now {
-            started = true;
+            started = current;
             break;
         }
 
@@ -781,7 +779,7 @@ async fn restart_core_as_root_with_config(
         }
     }
 
-    if started {
+    if started.is_some() {
         if script_finished {
             drop(pending_script);
         } else {
@@ -818,14 +816,11 @@ async fn restart_core_as_root_with_config(
         let new_root_present = current.is_some() && current != previous;
 
         if new_root_present {
-            // New root mihomo started right at the deadline; proceed to verify port
+            // The new launch appeared at the deadline. Pin that exact receipt.
+            started = current;
         } else if script_finished {
-            let core_path_for_kill = core_path.clone();
-            let kill_res = tokio::task::spawn_blocking(move || {
-                kill_managed_root_mihomo_as_root_verified(Some(&core_path_for_kill))
-            })
-            .await;
-            if kill_res.ok().and_then(Result::ok).is_some() {
+            // Never terminate a predecessor or a later arrival on this path.
+            if current.is_none() {
                 set_tun_mode(false);
             }
             return Err(RootStartError::ScriptRanStartTimeout(
@@ -852,26 +847,25 @@ async fn restart_core_as_root_with_config(
             // of a previously running PID is therefore treated as "the script
             // ran" too, so the caller does not restore the previous run state
             // on top of a core that is already gone.
-            let mut script_actually_ran = false;
+            let mut transition = None;
             for _ in 0..6 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if managed_root(&core_path)
+                let observed = managed_root(&core_path)
                     .await
-                    .map_err(RootStartError::ScriptRanStartTimeout)?
-                    != previous
-                {
+                    .map_err(RootStartError::ScriptRanStartTimeout)?;
+                if observed != previous {
                     // A new PID or a departed predecessor proves a transition.
-                    script_actually_ran = true;
+                    transition = Some(observed);
                     break;
                 }
             }
-            if script_actually_ran {
+            if let Some(observed) = transition {
                 // The script ran: treat it as the start-timeout path so the
                 // caller does not restore the previous run config while a root
                 // core with the new config is running.
                 let core_path_for_kill = core_path.clone();
                 let kill_res = tokio::task::spawn_blocking(move || {
-                    kill_managed_root_mihomo_as_root_verified(Some(&core_path_for_kill))
+                    stop_failed_launch(&core_path_for_kill, observed)
                 })
                 .await;
                 if kill_res.ok().and_then(Result::ok).is_some() {
@@ -902,11 +896,12 @@ async fn restart_core_as_root_with_config(
         let before = managed_root(&core_path)
             .await
             .map_err(RootStartError::ScriptRanPortBindTimeout)?;
-        if before.is_none() || before == previous {
+        if !receipt::confirms(started, before) {
             break;
         }
         if api_port == 0
-            || super::core_process::authenticated_health_check_once(
+            || crate::kernel::control::ready::root_health(
+                before,
                 api_port,
                 &secret,
                 std::time::Duration::from_millis(500),
@@ -925,10 +920,9 @@ async fn restart_core_as_root_with_config(
     }
     let Some(owner) = bound else {
         let core_path_for_kill = core_path.clone();
-        let kill_res = tokio::task::spawn_blocking(move || {
-            kill_managed_root_mihomo_as_root_verified(Some(&core_path_for_kill))
-        })
-        .await;
+        let kill_res =
+            tokio::task::spawn_blocking(move || stop_failed_launch(&core_path_for_kill, started))
+                .await;
         if kill_res.ok().and_then(Result::ok).is_some() {
             set_tun_mode(false);
         }
@@ -1580,6 +1574,27 @@ pub fn kill_managed_root_mihomo_as_root(
     let Some(owned) = macos_root::recorded(exe)? else {
         return Ok(());
     };
+    stop_owned_root(exe, owned)
+}
+
+/// Late startup failures can only clean up the launch they actually saw.
+/// A replacement may now own the same executable and controller port.
+#[cfg(target_os = "macos")]
+pub(super) fn stop_failed_launch(
+    exe: &std::path::Path,
+    expected: Option<OwnedPid>,
+) -> Result<(), String> {
+    if let Some(observed) = macos_root::recorded(exe)? {
+        if !receipt::confirms(expected, Some(observed)) {
+            return Err("Privileged launch changed during cleanup".to_owned());
+        }
+        stop_owned_root(exe, observed)?;
+    }
+    wait_for_confirmed_root_exit(Some(exe))
+}
+
+#[cfg(target_os = "macos")]
+fn stop_owned_root(exe: &std::path::Path, owned: OwnedPid) -> Result<(), String> {
     let helper = std::env::current_exe().map_err(|error| error.to_string())?;
     let body = stop_command(owned, exe, macos_root::uid(), &helper)?;
     let script = format!(

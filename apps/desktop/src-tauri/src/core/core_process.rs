@@ -2351,6 +2351,42 @@ async fn authenticated_health_check(port: u16, secret: &str) -> Result<(), Strin
     )
 }
 
+/// Keep the authorized executable and original receipt throughout startup.
+/// A slow controller can retry. A different process ends this operation.
+#[cfg(target_os = "macos")]
+async fn privileged_health_check(
+    exe: &std::path::Path,
+    expected: Option<crate::kernel::supervisor::OwnedPid>,
+    port: u16,
+    secret: &str,
+) -> Result<(), String> {
+    use super::tun_manager::managed_root;
+    use std::time::Duration;
+    let mut interval = Duration::from_millis(HEALTH_CHECK_INITIAL_INTERVAL_MS);
+    let max_interval = Duration::from_millis(HEALTH_CHECK_MAX_INTERVAL_MS);
+    for _ in 0..HEALTH_CHECK_MAX_RETRIES {
+        if expected.is_none() || managed_root(exe).await.as_ref() != Ok(&expected) {
+            break;
+        }
+        let healthy = crate::kernel::control::ready::root_health(
+            expected,
+            port,
+            secret,
+            Duration::from_millis(500),
+        )
+        .await;
+        if managed_root(exe).await.as_ref() != Ok(&expected) {
+            break;
+        }
+        if healthy {
+            return Ok(());
+        }
+        tokio::time::sleep(interval).await;
+        interval = (interval * 2).min(max_interval);
+    }
+    Err("Cannot verify the privileged controller for this launch".to_owned())
+}
+
 async fn confirm_started_listener(app: &AppHandle, listener: crate::speed_test::DiagnosticRoute) {
     let expected = started_listener_identity(app);
     let app_for_listener = app.clone();
@@ -2999,6 +3035,7 @@ async fn start_core_locked(
                         lock.last_config_path().map(std::borrow::ToOwned::to_owned),
                         lock.instance_revision(),
                         lock.runtime_reload_unconfirmed(),
+                        lock.privileged_owner(),
                     )
                 })
             } else {
@@ -3007,14 +3044,19 @@ async fn start_core_locked(
             drop(lock);
             info
         };
-        if let Some((port, recorded_secret, active_config, core_rev, reload_unconfirmed)) = recorded
+        if let Some((port, recorded_secret, active_config, core_rev, reload_unconfirmed, owner)) =
+            recorded
         {
-            if authenticated_health_check_once(
-                port,
-                &recorded_secret,
-                std::time::Duration::from_secs(2),
-            )
-            .await
+            if owner.is_some()
+                && super::tun_manager::current_root().await == owner
+                && crate::kernel::control::ready::root_health(
+                    owner,
+                    port,
+                    &recorded_secret,
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+                && super::tun_manager::current_root().await == owner
             {
                 let prism_already_applied = is_prism_confirmed_and_rule_files_unchanged(
                     &app,
@@ -3578,16 +3620,19 @@ async fn start_core_locked(
         state: &CoreState,
         secret: &str,
         active_config_name: &Option<String>,
-        config_port: u16,
+        controller: (u16, Option<crate::kernel::supervisor::OwnedPid>),
         proxy_endpoint: Option<ProxyEndpoint>,
         mut listener: crate::speed_test::DiagnosticRoute,
     ) -> Result<(), String> {
+        let (config_port, expected) = controller;
         let exe = get_core_exe_path(app)?;
         let recorded = crate::kernel::supervisor::macos_root::recorded(&exe)?;
         if recorded.is_none()
+            || recorded != expected
             || config_port == 0
             || secret.is_empty()
-            || !authenticated_health_check_once(
+            || !crate::kernel::control::ready::root_health(
+                recorded,
                 config_port,
                 secret,
                 std::time::Duration::from_secs(1),
@@ -3808,36 +3853,39 @@ async fn start_core_locked(
                     .await
                     .inspect_err(|_err| run_config_guard.disarm())?;
                 let has_root = observed.is_some();
+                // A delayed reload may read new credentials in the old process.
+                let replacement_confirmed = crate::kernel::supervisor::receipt::replacement(
+                    previous_root_mode,
+                    previous_root,
+                    observed,
+                );
+                if has_root && !replacement_confirmed {
+                    // The recorded process may still serve the prior
+                    // profile. Keep its identity and refuse a start-success
+                    // result for the requested replacement.
+                    run_config_guard.disarm();
+                    record_running_root_core_exe(&app);
+                    set_tun_mode(true);
+                    {
+                        let mut core = crate::backend_event::lock_best_effort(&state.0);
+                        core.set_speed_test_listener(None);
+                        core.set_speed_test_group_owned(None);
+                        core.set_confirmed_runtime_config(None);
+                        core.mark_runtime_reload_unconfirmed();
+                    }
+                    crate::speed_test::notify_reloaded(&app);
+                    return Err(adopted_root_tun_core_error(&e));
+                }
                 if has_root
                     && config_port > 0
                     && !resolved_secret.is_empty()
-                    && authenticated_health_check(config_port, &resolved_secret)
+                    && privileged_health_check(&exe_path, observed, config_port, &resolved_secret)
                         .await
                         .is_ok()
                 {
                     if super::tun_manager::managed_root(&exe_path).await.as_ref() != Ok(&observed) {
                         run_config_guard.disarm();
                         return Err("Privileged kernel changed during authentication".to_owned());
-                    }
-                    // A delayed reload may read new credentials in the old process.
-                    let replacement_confirmed = (!previous_root_mode || previous_root.is_some())
-                        && observed != previous_root;
-                    if !replacement_confirmed {
-                        // The authenticated process may still serve the prior
-                        // profile. Keep its identity and refuse a start-success
-                        // result for the requested replacement.
-                        run_config_guard.disarm();
-                        record_running_root_core_exe(&app);
-                        set_tun_mode(true);
-                        {
-                            let mut core = crate::backend_event::lock_best_effort(&state.0);
-                            core.set_speed_test_listener(None);
-                            core.set_speed_test_group_owned(None);
-                            core.set_confirmed_runtime_config(None);
-                            core.mark_runtime_reload_unconfirmed();
-                        }
-                        crate::speed_test::notify_reloaded(&app);
-                        return Err(adopted_root_tun_core_error(&e));
                     }
                     // Newly started root core is actually running and responding; disarm guard and sync state.
                     // The script already terminated any tracked child; reap it before
@@ -3892,13 +3940,10 @@ async fn start_core_locked(
                     return Ok(CoreStartResult::published(&state));
                 } else if has_root {
                     // Script ran (old root was killed), so the surviving root uses the new config.
-                    // Scope the privileged kill to this app's managed core so an
-                    // unrelated root mihomo service is never terminated.
-                    // Prefer the recorded root-core executable (survives binary
-                    // replacement/removal), falling back to the current managed path.
-                    let managed_exe = managed_core_exe_path(&app);
+                    // Cleanup is bound to the failed launch, even if the receipt changes.
+                    let managed_exe = exe_path.clone();
                     let kill_res = tokio::task::spawn_blocking(move || {
-                        kill_managed_root_mihomo_as_root_verified(managed_exe.as_deref())
+                        super::tun_manager::stop_failed_launch(&managed_exe, observed)
                     })
                     .await;
                     let killed = matches!(&kill_res, Ok(Ok(())));
@@ -3915,7 +3960,7 @@ async fn start_core_locked(
                         &state,
                         &resolved_secret,
                         &active_config_name,
-                        config_port,
+                        (config_port, observed),
                         proxy_port,
                         speed_test_listener,
                     )
@@ -3943,14 +3988,13 @@ async fn start_core_locked(
         super::tun_manager::clear_live_tun_override();
 
         if config_port > 0 {
-            if let Err(e) = authenticated_health_check(config_port, &secret).await {
-                // Scope the privileged kill to this app's managed core so an
-                // unrelated root mihomo service is never terminated.
-                // Prefer the recorded root-core executable (survives binary
-                // replacement/removal), falling back to the current managed path.
-                let managed_exe = managed_core_exe_path(&app);
+            if let Err(e) =
+                privileged_health_check(&exe_path, Some(owner), config_port, &secret).await
+            {
+                // Cleanup is bound to the failed launch, even if the receipt changes.
+                let managed_exe = exe_path.clone();
                 let kill_res = tokio::task::spawn_blocking(move || {
-                    kill_managed_root_mihomo_as_root_verified(managed_exe.as_deref())
+                    super::tun_manager::stop_failed_launch(&managed_exe, Some(owner))
                 })
                 .await;
                 let killed = matches!(&kill_res, Ok(Ok(())));
@@ -3969,7 +4013,7 @@ async fn start_core_locked(
                         &state,
                         &secret,
                         &active_config_name,
-                        config_port,
+                        (config_port, Some(owner)),
                         proxy_port,
                         speed_test_listener,
                     )
