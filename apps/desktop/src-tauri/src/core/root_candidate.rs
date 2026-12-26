@@ -9,7 +9,7 @@ pub(crate) fn prepare(content: &str, secret: &str) -> Result<String, &'static st
     }
     let enabled = update_tun_in_yaml(content, true).map_err(|_yaml| REJECTED)?;
     let updated = set_secret_in_yaml(&enabled, secret).map_err(|_yaml| REJECTED)?;
-    if extract_secret_from_yaml(if credential(&updated, updated.as_bytes())? != secret {updated).as_deref() != Some(secret) {
+    if extract_secret_from_yaml(&updated).as_deref() != Some(secret) {
         return Err(REJECTED);
     }
     Ok(updated)
