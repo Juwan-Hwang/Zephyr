@@ -2,6 +2,7 @@
 //! database never participates in self-check and lives outside both the
 //! disposable candidate and the removable version directory.
 mod guard;
+mod history;
 pub(crate) use guard::CacheGuard;
 #[cfg(any(windows, test))]
 mod hardlink;
@@ -93,6 +94,7 @@ pub(super) fn compatible(home: &Path, bytes: [u8; 5], name: Option<&str>) -> io:
             return Err(invalid());
         }
     }
+    history::check(home, pool, name)?;
     let dir = home.join(".fake-ip");
     match dir.symlink_metadata() {
         Ok(meta) if meta.is_dir() && !meta.is_symlink() => pool.check(&dir, name),
@@ -118,7 +120,7 @@ pub(super) fn transient(home: &Path, bytes: [u8; 5]) -> io::Result<()> {
     #[cfg(windows)]
     let dir = protected.path();
     let _guard = allocating(dir)?;
-    Pool::from_bytes(bytes)?.check(dir, None)?;
+    compatible(home, bytes, None)?;
     crate::write_new_private_file(&dir.join(format!("transient-{}", hex::encode(bytes))), &[])?;
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
@@ -150,6 +152,7 @@ impl Binding {
         // until exec. Unlock explicitly even on a rejected pool or mount.
         let lease = RuntimeLease(Some(lock));
         let _guard = allocating(dir)?;
+        history::check(home, range, Some(name))?;
         range.check(dir, Some(name))?;
         let path = dir.join(name);
         let link = work.join(name);
@@ -170,6 +173,7 @@ impl Binding {
             path,
             link,
         };
+        history::bind(home, name)?;
         binding.verify()?;
         Ok((binding, lease))
     }
@@ -183,7 +187,17 @@ impl Binding {
         {
             return Err(invalid());
         }
-        Ok(())
+        let home = self
+            .path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(invalid)?;
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(invalid)?;
+        history::verify(home, name)
     }
 }
 

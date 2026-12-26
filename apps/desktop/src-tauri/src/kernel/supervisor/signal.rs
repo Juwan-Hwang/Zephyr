@@ -101,12 +101,21 @@ impl ManagedChild {
         let Ok(mut process) = self.0.lock() else {
             return false;
         };
-        process.accepts(owner)
-            && process
+        if !process.accepts(owner)
+            || !process
                 .delivery
                 .confirmed
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, config))
+        {
+            return false;
+        }
+        if config.fake_ip_database().is_none() {
+            return true;
+        }
+        let receipt = process.checked.clone();
+        drop(process);
+        receipt.is_some_and(|checked| checked.verify_runtime_cache().is_ok())
     }
 
     // The monitor briefly locks the same child to open its pidfd. Wait for

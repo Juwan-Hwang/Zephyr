@@ -12,7 +12,7 @@ use std::{
 };
 
 struct Held {
-    _handle: File,
+    handle: File,
     id: (u64, u64),
 }
 
@@ -32,7 +32,7 @@ impl Held {
         let file = open_private(path)?;
         Ok(Self {
             id: identity(&file)?,
-            _handle: file,
+            handle: file,
         })
     }
 
@@ -48,7 +48,7 @@ impl Held {
         }
         Ok(Self {
             id: identity(&file)?,
-            _handle: file,
+            handle: file,
         })
     }
 
@@ -57,7 +57,7 @@ impl Held {
         let file = crate::windows::PrivateDirectory::existing(path)?;
         Ok(Self {
             id: crate::windows::directory_identity(&file)?,
-            _handle: file,
+            handle: file,
         })
     }
 
@@ -65,9 +65,21 @@ impl Held {
     fn database(path: &Path) -> io::Result<Self> {
         Self::private(path).or_else(|_single| {
             let (file, id) = super::hardlink::inspect(path)?;
-            Ok(Self { id, _handle: file })
+            Ok(Self { id, handle: file })
         })
     }
+}
+
+pub(super) fn private_directory_exists(path: &Path) -> io::Result<bool> {
+    Ok(Held::optional(path, Held::directory)?.is_some())
+}
+
+pub(super) fn database(path: &Path) -> io::Result<(File, (u64, u64))> {
+    #[cfg(unix)]
+    let file = Held::private(path)?;
+    #[cfg(windows)]
+    let file = Held::database(path)?;
+    Ok((file.handle, file.id))
 }
 
 pub(crate) struct CacheGuard {
@@ -132,6 +144,40 @@ impl CacheGuard {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    #[test]
+    fn lost_cache_cannot_be_first_use_again_even_after_restart() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let work = tempfile::tempdir_in(home)?;
+        let next = tempfile::tempdir_in(home)?;
+        let name = format!("fakeip-{}-c612000110.db", "a".repeat(64));
+        let pool = [198, 18, 0, 1, 16];
+        let capture = || CacheGuard::capture(home, pool, Some(&name));
+        let attach = |dir: &Path| super::super::Binding::attach(home, dir, &name);
+        capture()?.confirm()?;
+        let (running, writer) = attach(work.path())?;
+        fs::write(&running.link, b"assigned")?;
+        let db = home.join(".fake-ip").join(&name);
+        let saved = home.join("original");
+        fs::rename(&db, &saved)?;
+        assert!(running.verify().is_err());
+        assert!(capture().is_err());
+        drop((writer, running));
+        assert!(attach(next.path()).is_err());
+        assert!(!db.exists());
+        crate::write_new_private_file(&db, b"assigned")?;
+        assert!(capture().is_err());
+        assert!(attach(next.path()).is_err());
+        fs::rename(&saved, &db)?;
+        capture()?.confirm()?;
+        drop(attach(next.path())?);
+        fs::remove_dir_all(home.join(".fake-ip"))?;
+        assert!(capture().is_err());
+        assert!(compatible(home, pool, None).is_err());
+        assert!(super::super::transient(home, [198, 18, 128, 1, 17]).is_err());
+        compatible(home, [198, 19, 0, 1, 16], None)
+    }
 
     #[test]
     fn admission_tracks_permissions_and_replacements_without_disturbing_the_writer(
