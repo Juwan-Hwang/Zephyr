@@ -340,8 +340,8 @@ impl Observation {
         let Fact::Kernel(mode) = self.facts.mode else {
             return Err(stale());
         };
-        effective_dns(&saved.text, saved.overlay)?
-            .protect(root)
+        let pool = effective_dns(&saved.text, saved.overlay)?
+            .checked_pool(root, &launch.paths().home)
             .map_err(io::Error::other)?;
         let binding = Binding {
             snapshot,
@@ -379,6 +379,7 @@ impl Observation {
         }
         Ok((
             Fallback {
+                pool,
                 binding,
                 check,
                 text: Arc::clone(&saved.text),
@@ -438,6 +439,7 @@ impl Binding {
 
 /// The receipt is separate from the ciphertext consumed by reservation.
 pub struct Fallback {
+    pool: Option<zephyr_kernel_install::BundledPool>,
     binding: Binding,
     check: BundledCheck,
     text: Arc<AcceptedText>,
@@ -479,6 +481,7 @@ impl Fallback {
     ) -> io::Result<Standby> {
         let files = self.verify_reserved(store, key)?;
         let standby = Standby {
+            pool: self.pool,
             sockets: listeners(&self.text, &self.binding)?,
             dns: effective_dns(&self.text, self.binding.overlay)?,
             delivery: self.check.bind(active)?,
@@ -558,6 +561,7 @@ fn listeners(text: &AcceptedText, binding: &Binding) -> io::Result<Sockets> {
 }
 
 pub struct Standby {
+    pool: Option<zephyr_kernel_install::BundledPool>,
     sockets: Sockets,
     dns: EffectiveDns,
     delivery: BundledDelivery,
@@ -628,8 +632,11 @@ impl RecoveryIntent<'_> {
             );
         }
         let dns = effective_dns(&text, binding.overlay)?;
-        dns.protect(self.root).map_err(io::Error::other)?;
+        let pool = dns
+            .checked_pool(self.root, &check.launch().paths().home)
+            .map_err(io::Error::other)?;
         let standby = Standby {
+            pool,
             sockets: listeners(&text, &binding)?,
             dns,
             delivery: check.bind(active)?,
@@ -675,6 +682,9 @@ impl Standby {
     pub fn confirm(&self) -> io::Result<()> {
         if self.network != network::revision() {
             return Err(stale());
+        }
+        if let Some(pool) = &self.pool {
+            pool.check()?;
         }
         self.files.confirm()?;
         self.delivery.confirm()
@@ -796,7 +806,13 @@ impl Standby {
             return Err(stale());
         }
         closed.confirm()?;
-        let child = Supervisor::launch(command, None)?;
+        let reservation = super::UnsentPool(
+            self.pool
+                .as_ref()
+                .map(zephyr_kernel_install::BundledPool::reserve)
+                .transpose()?,
+        );
+        let child = Supervisor::launch(command, None, reservation)?;
         super::lock(&child.0).recovery_file = Some(filename);
         let started_at = std::time::Instant::now();
         supervisor.track(&child);

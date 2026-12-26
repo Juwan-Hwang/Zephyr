@@ -3,8 +3,8 @@
 //! disposable candidate and the removable version directory.
 mod guard;
 mod history;
-pub use history::bundled::{BundledPool, BundledWriter};
 pub(crate) use guard::CacheGuard;
+pub use history::bundled::{BundledPool, BundledWriter};
 #[cfg(any(windows, test))]
 mod hardlink;
 use super::RuntimeLease;
@@ -113,27 +113,6 @@ fn allocating(dir: &Path) -> io::Result<RuntimeLease> {
     let file = create_or_open(&dir.join("allocation.lock"))?;
     file.try_lock()?;
     Ok(RuntimeLease(Some(Arc::new(file))))
-}
-
-/// The ordinary core owns a separate allocator. Even identical profile
-/// bytes and DNS ports cannot transfer its assignments to an extension.
-/// Share the allocation lock with both managed launch paths. No domain
-/// names, profile identifiers or user data are retained in this marker.
-pub fn record_bundled_pool(home: &Path, bytes: [u8; 5]) -> io::Result<()> {
-    let pool = Pool::from_bytes(bytes)?;
-    std::fs::create_dir_all(home)?;
-    if !home.symlink_metadata()?.is_dir() {
-        return Err(invalid());
-    }
-    #[cfg(unix)]
-    let dir = &private_directory(home, ".fake-ip")?;
-    #[cfg(windows)]
-    let protected = crate::windows::PrivateDirectory::persistent(home, ".fake-ip")?;
-    #[cfg(windows)]
-    let dir = protected.path();
-    let _guard = allocating(dir)?;
-    pool.check(dir, None)?;
-    history::bundled(home, pool, bytes)
 }
 
 // A transient allocator cannot be recovered. Preserve only its range, never
@@ -292,14 +271,20 @@ mod tests {
         fs::create_dir(&previous)?;
         let pool = [198, 18, 0, 1, 16];
         transient(&previous, pool)?;
-        assert!(record_bundled_pool(root.path(), pool).is_err());
+        assert!(BundledPool::new(root.path(), root.path(), pool, false)
+            .reserve()
+            .is_err());
         assert!(super::compatible(root.path(), pool, None).is_err());
         let name = format!("fakeip-{}-c613000110.db", "b".repeat(64));
         let work = tempfile::tempdir_in(&previous)?;
         drop(Binding::attach(&previous, work.path(), &name)?);
         fs::remove_dir_all(previous.join(".fake-ip"))?;
         let persistent = [198, 19, 0, 1, 16];
-        assert!(record_bundled_pool(root.path(), persistent).is_err());
+        assert!(
+            BundledPool::new(root.path(), root.path(), persistent, false)
+                .reserve()
+                .is_err()
+        );
         assert!(super::compatible(root.path(), persistent, Some(&name)).is_err());
         super::compatible(root.path(), [198, 20, 0, 1, 16], None)
     }
@@ -352,8 +337,9 @@ mod tests {
         let home = root.path();
         let work = tempfile::tempdir_in(home)?;
         let original = [198, 18, 0, 1, 16];
-        record_bundled_pool(home, original)?;
-        record_bundled_pool(home, original)?;
+        let bundled = BundledPool::new(home, home, original, false);
+        bundled.reserve()?.finish()?;
+        assert!(bundled.reserve().is_err());
         for bytes in [original, [198, 18, 128, 1, 17], [198, 19, 0, 1, 15]] {
             let name = format!("fakeip-{}-{}.db", "a".repeat(64), hex::encode(bytes));
             assert!(compatible(home, &name).is_err());
@@ -362,10 +348,15 @@ mod tests {
         }
         let managed = format!("fakeip-{}-c613000110.db", "b".repeat(64));
         drop(Binding::attach(home, work.path(), &managed)?);
-        assert!(record_bundled_pool(home, [198, 19, 0, 1, 16]).is_err());
+        assert!(BundledPool::new(home, home, [198, 19, 0, 1, 16], false)
+            .reserve()
+            .is_err());
         transient(home, [198, 20, 0, 1, 16])?;
-        assert!(record_bundled_pool(home, [198, 20, 0, 1, 17]).is_err());
-        record_bundled_pool(home, original)
+        assert!(BundledPool::new(home, home, [198, 20, 0, 1, 17], false)
+            .reserve()
+            .is_err());
+        assert!(bundled.check().is_err());
+        Ok(())
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use zephyr_kernel::{ExitClass, Kernel, KernelKind};
-use zephyr_kernel_install::{CheckedConfig, RuntimeLease};
+use zephyr_kernel_install::{BundledPool, BundledWriter, CheckedConfig, RuntimeLease};
 
 #[cfg(target_os = "linux")]
 pub mod bundled;
@@ -27,6 +27,7 @@ pub mod macos_root;
 pub mod native;
 pub(crate) mod network;
 pub mod observe;
+pub(crate) mod pool;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod receipt;
 pub mod recovery;
@@ -99,6 +100,19 @@ struct Registration {
 
 type Extension = (Registration, CheckedConfig, RuntimeLease);
 
+// A dropped queue entry never reached Command::spawn. Once a child exists
+// the reservation follows its handle even if the reply channel is gone.
+#[derive(Default)]
+struct UnsentPool(Option<BundledWriter>);
+
+impl Drop for UnsentPool {
+    fn drop(&mut self) {
+        if let Some(writer) = self.0.take() {
+            let _ = writer.unsent();
+        }
+    }
+}
+
 struct Process {
     child: Child,
     identity: Option<OwnedPid>,
@@ -107,6 +121,7 @@ struct Process {
     // even if start was cancelled while the monitor held the process lock.
     checked: Option<Arc<CheckedConfig>>,
     writer: Option<RuntimeLease>,
+    pool: Option<BundledWriter>,
     // Only the rollback launcher may replace the fixed final -f operand.
     // Keep that exact argument for later ownership checks after cleanup.
     #[cfg(target_os = "linux")]
@@ -125,6 +140,13 @@ impl Process {
             // The durable active marker blocks reuse if sealing fails. An
             // abnormal exit cannot attest that the last mappings were flushed.
             let _ = checked.finish_runtime_cache(writer);
+        }
+        if let Some(writer) = self.pool.take() {
+            if status.success() {
+                // The kernel flushes the mapping database on normal shutdown.
+                // A failed seal keeps the original active receipt in place.
+                let _ = writer.finish();
+            }
         }
         // Release the Windows deny-delete handle and its candidate link
         // before the profile writer is available to a replacement process.
@@ -210,6 +232,7 @@ impl From<Child> for ManagedChild {
             registration: None,
             checked: None,
             writer: None,
+            pool: None,
             #[cfg(target_os = "linux")]
             recovery_file: None,
             #[cfg(target_os = "linux")]
@@ -501,15 +524,18 @@ impl Supervisor {
     fn create_child(
         mut command: Command,
         extension: Option<Extension>,
+        mut reservation: UnsentPool,
     ) -> std::io::Result<ManagedChild> {
         Self::configure(&mut command);
         let child = match &extension {
             Some((_, checked, _)) => checked.spawn_prepared(&mut command)?,
             None => command.spawn()?,
         };
+        let pool = reservation.0.take();
         #[cfg(target_os = "windows")]
         crate::core_manager::core::core_process::assign_core_to_job(&child);
         let managed = ManagedChild::from(child);
+        lock(&managed.0).pool = pool;
         if let Some((registration, mut checked, writer)) = extension {
             checked.release_launch_files();
             let mut process = lock(&managed.0);
@@ -520,19 +546,31 @@ impl Supervisor {
         Ok(managed)
     }
 
-    fn launch(command: Command, extension: Option<Extension>) -> std::io::Result<ManagedChild> {
+    fn launch(
+        command: Command,
+        extension: Option<Extension>,
+        reservation: UnsentPool,
+    ) -> std::io::Result<ManagedChild> {
         #[cfg(target_os = "linux")]
         {
-            linux::launch(command, extension)
+            linux::launch(command, extension, reservation)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Self::create_child(command, extension)
+            Self::create_child(command, extension, reservation)
         }
     }
 
     pub(crate) fn spawn(command: Command) -> std::io::Result<ManagedChild> {
-        let managed = Self::launch(command, None)?;
+        Self::spawn_bundled(command, None)
+    }
+
+    pub(crate) fn spawn_bundled(
+        command: Command,
+        pool: Option<&BundledPool>,
+    ) -> std::io::Result<ManagedChild> {
+        let reservation = UnsentPool(pool.map(BundledPool::reserve).transpose()?);
+        let managed = Self::launch(command, None, reservation)?;
         if let Some(supervisor) = SUPERVISOR.get() {
             supervisor.track(&managed);
         }
@@ -581,7 +619,11 @@ impl Supervisor {
             log: None,
             exits: self.exits.clone(),
         };
-        let child = Self::launch(command, Some((registration, checked, writer)))?;
+        let child = Self::launch(
+            command,
+            Some((registration, checked, writer)),
+            UnsentPool::default(),
+        )?;
         self.track(&child);
         Ok(child)
     }
@@ -739,7 +781,7 @@ mod tests {
 
     // Release the child by closing its input. No timing dependency on the
     // scheduler, or on the number of concurrent tests in the workspace.
-    fn waiting_child() -> (ManagedChild, ChildStdin) {
+    pub(super) fn waiting_child() -> (ManagedChild, ChildStdin) {
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", "read line || exit 42"])
@@ -759,7 +801,7 @@ mod tests {
             command
                 .args(["-c", "read line && exit 24"])
                 .stdin(Stdio::piped());
-            Supervisor::launch(command, None).unwrap()
+            Supervisor::launch(command, None, UnsentPool::default()).unwrap()
         })
         .join()
         .unwrap();

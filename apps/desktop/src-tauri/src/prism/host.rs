@@ -830,6 +830,7 @@ impl PrismHost for ZephyrPrismHost {
         // means no core is running: the file is still written, but
         // without the injection and without a reload (see below).
         let endpoint: Option<(u16, String)>;
+        let dns;
         let config_to_write: &str = match serde_yaml::from_str::<serde_yaml::Value>(config) {
             Ok(mut value) => {
                 // The full import sanitizer, not just the control-plane
@@ -899,11 +900,8 @@ impl PrismHost for ZephyrPrismHost {
                     crate::speed_test::with_running_port(held, || {
                         crate::speed_test::inject_for_runtime(target);
                     });
-                    if !DEFER_RELOAD.with(Cell::get) {
-                        let root = crate::kernel::install::root(&self.app)?;
-                        crate::kernel::state::EffectiveDns::read(target, false).protect(&root)?;
-                    }
                 }
+                dns = crate::kernel::state::EffectiveDns::read(target, false);
                 match serde_yaml::to_string(&value) {
                     Ok(text) => {
                         filtered = text;
@@ -947,6 +945,8 @@ impl PrismHost for ZephyrPrismHost {
                         zephyr_kernel::Canonical::Text(config_to_write),
                     )?;
                     let executor = crate::kernel::reload::ReloadExecutor::prepare(
+                        &self.app,
+                        &dns,
                         *port,
                         secret,
                         zephyr_kernel::ReloadCause::Prism,

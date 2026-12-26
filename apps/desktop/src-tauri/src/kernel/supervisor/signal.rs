@@ -155,10 +155,12 @@ impl ManagedChild {
                 process.checked.clone()
             })
             .await?;
-        let (verified, receipt) = timeout_at(
+        let (verified, checked_receipt) = timeout_at(
             deadline,
             tokio::task::spawn_blocking(move || {
-                receipt.checked_managed(&config).then_some((config, receipt))
+                receipt
+                    .checked_managed(&config)
+                    .then_some((config, receipt))
             }),
         )
         .await
@@ -170,7 +172,7 @@ impl ManagedChild {
         if verified.fake_ip_database().is_some() {
             timeout_at(
                 deadline,
-                tokio::task::spawn_blocking(move || receipt.verify_runtime_cache()),
+                tokio::task::spawn_blocking(move || checked_receipt.verify_runtime_cache()),
             )
             .await
             .ok()?

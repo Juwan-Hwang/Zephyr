@@ -158,7 +158,10 @@ impl ConfigIo for SettingsIo {
             return Err("Duplicate settings write".to_owned());
         }
         let yaml = serde_yaml::from_str(content).map_err(|_parse| "Cannot verify DNS settings")?;
-        crate::kernel::state::EffectiveDns::read(&yaml, false).protect(&self.pool_root)?;
+        crate::kernel::state::EffectiveDns::read(&yaml, false).checked_pool(
+            &self.pool_root,
+            path.parent().ok_or("Missing runtime directory")?,
+        )?;
         self.real.write_file(path, content)?;
         self.written
             .set(Arc::from(content))
@@ -1182,6 +1185,8 @@ pub async fn update_config(
         zephyr_kernel::Canonical::Parsed(&current_yaml),
     )?;
     let executor = crate::kernel::reload::ReloadExecutor::prepare(
+        &app,
+        &crate::kernel::state::EffectiveDns::read(&current_yaml, false),
         actual_port,
         &secret,
         zephyr_kernel::ReloadCause::ConfigSave,
@@ -1372,6 +1377,22 @@ mod tests {
         assert!(save("mixed-port: 7890\n", "mode: rule\n", &input).is_none());
         assert!(save(input.base(), "mode: rule \n", &input).is_none());
         assert!(save(input.base(), "mode: rule\n", &settings_input()).is_none());
+    }
+
+    #[test]
+    fn bundled_pool_drafts_and_failed_writes_leave_overlapping_ranges_available() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("kernels");
+        let io = SettingsIo::new(None, None, root.clone());
+        let config = "dns: {enable: true, enhanced-mode: fake-ip}";
+        assert!(io.write_file(dir.path(), config).is_err());
+        let shorter =
+            zephyr_kernel_install::BundledPool::new(&root, dir.path(), [198, 18, 0, 1, 17], false);
+        shorter.check().unwrap();
+        io.write_file(&dir.path().join("run_config.yaml"), config)
+            .unwrap();
+        assert!(!root.exists());
+        shorter.reserve().unwrap().unsent().unwrap();
     }
 
     #[test]

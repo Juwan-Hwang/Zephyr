@@ -122,18 +122,20 @@ impl EffectiveDns {
         }
     }
 
-    pub(crate) fn protect(&self, root: &std::path::Path) -> Result<(), String> {
+    pub(crate) fn checked_pool(
+        &self,
+        root: &std::path::Path,
+        home: &std::path::Path,
+    ) -> Result<Option<zephyr_kernel_install::BundledPool>, String> {
         use zephyr_kernel::mihomo::FakePool;
         match self.pool {
-            FakePool::Disabled => Ok(()),
+            FakePool::Disabled => Ok(None),
             FakePool::Unknown => Err("Cannot verify the active fake-IP range".to_owned()),
-            FakePool::Active { range: bytes, .. } => zephyr_kernel_install::record_bundled_pool(
-                root, bytes,
-            )
-            .map_err(|_error| {
-                "Cannot reserve this fake-IP pool. Check storage or choose a non-overlapping range."
-                    .to_owned()
-            }),
+            FakePool::Active { range, persistent } => {
+                let pool = zephyr_kernel_install::BundledPool::new(root, home, range, persistent);
+                pool.check().map_err(|_error| "Cannot verify fake-IP mappings. Check storage or choose a non-overlapping range.")?;
+                Ok(Some(pool))
+            }
         }
     }
 }

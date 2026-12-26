@@ -1,5 +1,6 @@
 //! One adapter-driven reload path. The caller keeps its locks, timeouts,
 //! listener confirmation and rollback policy across the transport operation.
+use super::supervisor::pool::PendingPool;
 use super::{control::ClashApi, preflight::CheckedConfig};
 use zephyr_kernel::{ClashRequest, Kernel, Platform, ReloadCause, ReloadPlan};
 
@@ -9,12 +10,31 @@ use zephyr_kernel::{ClashRequest, Kernel, Platform, ReloadCause, ReloadPlan};
 pub(crate) struct ReloadExecutor<'a> {
     api: ClashApi<'a>,
     request: ClashRequest,
+    pool: PendingPool,
 }
 
 impl<'a> ReloadExecutor<'a> {
     const MAX_HTTP_STATUS_LINE: usize = 8192;
 
     pub(crate) fn prepare(
+        app: &tauri::AppHandle,
+        dns: &super::state::EffectiveDns,
+        port: u16,
+        secret: &'a str,
+        cause: ReloadCause,
+        config: &CheckedConfig<'_>,
+    ) -> Result<Self, String> {
+        let mut executor = Self::request(port, secret, cause, config)?;
+        executor.pool = PendingPool::prepare(
+            app,
+            port,
+            secret,
+            config.projected_dns()?.as_ref().unwrap_or(dns),
+        )?;
+        Ok(executor)
+    }
+
+    fn request(
         port: u16,
         secret: &'a str,
         cause: ReloadCause,
@@ -29,6 +49,7 @@ impl<'a> ReloadExecutor<'a> {
                 .ok_or_else(|| format!("Kernel does not support {cause:?} reload"))?,
         };
         Ok(Self {
+            pool: PendingPool::default(),
             api: ClashApi::new(port, secret),
             request,
         })
@@ -38,14 +59,30 @@ impl<'a> ReloadExecutor<'a> {
         self,
         client: &reqwest::Client,
     ) -> reqwest::Result<reqwest::Response> {
-        self.api.request(client, &self.request).send().await
+        let pool = self.pool.dispatch();
+        let result = self.api.request(client, &self.request).send().await;
+        pool.resolve(
+            result.as_ref().is_ok_and(|r| r.status().is_success()),
+            result
+                .as_ref()
+                .is_err_and(|e| !crate::config_manager::reload_may_still_land(e)),
+        );
+        result
     }
 
     pub(crate) fn reload_sync(
         self,
         client: &reqwest::blocking::Client,
     ) -> reqwest::Result<reqwest::blocking::Response> {
-        self.api.request_blocking(client, &self.request).send()
+        let pool = self.pool.dispatch();
+        let result = self.api.request_blocking(client, &self.request).send();
+        pool.resolve(
+            result.as_ref().is_ok_and(|r| r.status().is_success()),
+            result
+                .as_ref()
+                .is_err_and(|e| !crate::config_manager::reload_may_still_land(e)),
+        );
+        result
     }
 
     /// Establish the connection before publishing a candidate, without sending it.
@@ -87,6 +124,7 @@ impl<'a> ReloadExecutor<'a> {
             body.len()
         );
 
+        let pool = self.pool.dispatch();
         if stream.write_all(request.as_bytes()).is_err() {
             return None;
         }
@@ -111,7 +149,12 @@ impl<'a> ReloadExecutor<'a> {
             }
         }
 
-        Self::parse_http_status(&response)
+        let status = Self::parse_http_status(&response);
+        pool.resolve(
+            status.is_some_and(crate::network_coordinator::is_http_success),
+            false,
+        );
+        status
     }
 
     fn parse_http_status(response: &[u8]) -> Option<u16> {
@@ -192,7 +235,7 @@ mod tests {
             let port = listener.local_addr()?.port();
             let source = ReloadSource::File(std::path::Path::new("core/run_config.yaml"));
             let (candidate, _) = Preflight::run(source, Canonical::Text("mode: rule"))?;
-            let request = ReloadExecutor::prepare(port, secret, ReloadCause::Prism, &candidate)?;
+            let request = ReloadExecutor::request(port, secret, ReloadCause::Prism, &candidate)?;
             let stream = ReloadExecutor::connect_reload(port)?;
             let (mut peer, _) = listener.accept()?;
             peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;

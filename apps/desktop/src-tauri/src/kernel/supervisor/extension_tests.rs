@@ -380,7 +380,14 @@ async fn official_fake_addresses_follow_profile_across_checked_restarts() -> Tes
     assert_eq!(&a[..2], &[198, 18]);
     verify_old_address(mixed, &receiver, a, false).await?;
     verify_old_address(mixed, &receiver, b, true).await?;
-    assert!(zephyr_kernel_install::record_bundled_pool(root.path(), [198, 18, 0, 1, 16]).is_err());
+    assert!(zephyr_kernel_install::BundledPool::new(
+        root.path(),
+        root.path(),
+        [198, 18, 0, 1, 16],
+        false
+    )
+    .reserve()
+    .is_err());
     verify_old_address(mixed, &receiver, a, false).await?;
     let other = make("other", true, 3)?;
     let transient = make("primary", false, 5)?;
@@ -2877,5 +2884,83 @@ async fn bundled_handoff(mode: zephyr_kernel::control::Mode) -> TestResult {
         Ok(())
     })
     .await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with the official unpacked baseline"]
+async fn official_bundled_pool_restart_never_reassigns_a_denied_address() -> TestResult {
+    use std::process::Stdio;
+    use zephyr_kernel::{Kernel, Platform};
+    use zephyr_kernel_install::recovery::BundledLaunch;
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("kernels");
+    let home = dir.path().join("core");
+    fs::create_dir(&home)?;
+    let descriptor = Kernel::default().descriptor();
+    let exe = home.join(descriptor.primary_binary_name(Platform::current()));
+    let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+    fs::copy(Path::new(&releases).join(descriptor.kind.id()), &exe)?;
+    let launch = BundledLaunch::verify(&home, &exe, &[], &|| true)?;
+    let receiver = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let outbound = receiver.local_addr()?.port();
+    let controller = TcpListener::bind("127.0.0.1:0")?;
+    let proxy = TcpListener::bind("127.0.0.1:0")?;
+    let dns = UdpSocket::bind("127.0.0.1:0").await?;
+    let port = controller.local_addr()?.port();
+    let mixed = proxy.local_addr()?.port();
+    let listen = dns.local_addr()?.port();
+    drop((controller, proxy, dns));
+    for (persistent, subnet) in [(true, 18), (false, 19)] {
+        let text = format!("mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{port}\nsecret: fixture\nproxies: [{{name: E, type: http, server: 127.0.0.1, port: {outbound}}}]\nrules: ['DOMAIN,a.invalid,REJECT','DOMAIN,b.invalid,E','MATCH,REJECT']\nprofile: {{store-fake-ip: {persistent}}}\ndns: {{enable: true, enhanced-mode: fake-ip, fake-ip-range: '198.{subnet}.0.1/16', listen: '127.0.0.1:{listen}', nameserver: ['127.0.0.1:9']}}\n");
+        fs::write(&launch.paths().rendered, &text)?;
+        let facts = crate::speed_test::route_from_config(&text).dns;
+        let pool = facts
+            .checked_pool(&root, &home)?
+            .ok_or("missing allocator")?;
+        let start = || async {
+            launch.confirm()?;
+            let mut command = crate::kernel::launch::command(launch.run());
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let child = Supervisor::spawn_bundled(command, Some(&pool))?;
+            let until = deadline();
+            while !crate::kernel::control::ready::child_health(
+                &child,
+                port,
+                "fixture",
+                Duration::from_secs(2),
+            )
+            .await
+            {
+                assert!(child.try_wait()?.is_none() && Instant::now() < until);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            Ok::<_, std::io::Error>(child)
+        };
+        let child = start().await?;
+        let a = fake_address(listen, b'a').await?;
+        let b = fake_address(listen, b'b').await?;
+        assert_ne!(a, b);
+        assert_eq!(facts.checked_pool(&root, &home).is_ok(), persistent);
+        assert!(pool.reserve().is_err());
+        verify_old_address(mixed, &receiver, a, false).await?;
+        verify_old_address(mixed, &receiver, b, true).await?;
+        child.terminate()?;
+        if persistent {
+            let replacement = start().await?;
+            assert_eq!(fake_address(listen, b'b').await?, b);
+            assert_eq!(fake_address(listen, b'a').await?, a);
+            verify_old_address(mixed, &receiver, a, false).await?;
+            verify_old_address(mixed, &receiver, b, true).await?;
+            replacement.terminate()?;
+        } else {
+            assert!(facts.checked_pool(&root, &home).is_err());
+            assert!(start().await.is_err());
+        }
+    }
     Ok(())
 }

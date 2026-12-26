@@ -3,9 +3,9 @@
 #[cfg(feature = "singbox")]
 mod cache;
 #[cfg(feature = "singbox")]
-pub use cache::{record_bundled_pool, BundledPool, BundledWriter};
-#[cfg(feature = "singbox")]
 pub(crate) use cache::CacheGuard;
+#[cfg(feature = "singbox")]
+pub use cache::{BundledPool, BundledWriter};
 #[cfg(all(target_os = "linux", feature = "singbox"))]
 pub(super) mod signal;
 use super::{check_active, permissions_with, run, ProbedBuild, PROBE_TIMEOUT};
@@ -862,7 +862,9 @@ mod tests {
         // Use the public installation path, including the real version
         // slot. A bundled allocation must be visible when reopening the
         // extension as well as on the initial install path.
-        crate::record_bundled_pool(home.path(), pool)?;
+        crate::BundledPool::new(home.path(), home.path(), pool, false)
+            .reserve()?
+            .finish()?;
         let reopened = crate::VerifiedBuild::open(home.path(), kind)?.probe()?;
         let rejected = reopened
             .check_managed(&config, &|| true)

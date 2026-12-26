@@ -17,6 +17,17 @@ impl CheckedConfig<'_> {
         self.rendered
     }
 
+    pub(super) fn projected_dns(&self) -> Result<Option<super::state::EffectiveDns>, String> {
+        self.rendered
+            .as_deref()
+            .map(|text| {
+                let yaml = serde_yaml::from_str(text)
+                    .map_err(|_parse| "Cannot verify projected DNS settings")?;
+                Ok(super::state::EffectiveDns::read(&yaml, false))
+            })
+            .transpose()
+    }
+
     pub(super) fn source(&self) -> ReloadSource<'_> {
         self.rendered
             .as_deref()

@@ -212,12 +212,13 @@ impl BundledWriter {
         Ok(())
     }
 
-    /// Only valid for an uninterrupted reload on the original process.
+    /// A full PUT resets a transient pool even on the same process. Only
+    /// the original persistent writer can continue through that reload.
     #[must_use]
     pub fn continues(&self, pool: &BundledPool) -> bool {
         self.pool == *pool
             && self.confirm().is_ok()
-            && self.active.is_none_or(|active| {
+            && self.active.is_some_and(|active| {
                 self.pool.database().is_ok_and(|(file, id)| {
                     id == active.identity && file.metadata().is_ok_and(|m| m.len() > 0)
                 })
@@ -277,14 +278,14 @@ mod tests {
         assert!(!pool.marker().exists());
         other.check()?;
         let first = pool.reserve()?;
-        assert!(first.continues(&pool));
+        assert!(!first.continues(&pool));
         assert!(!first.continues(&other));
         assert!(other.check().is_err());
         assert!(pool.reserve().is_err());
         first.unsent()?;
         other.reserve()?.unsent()?;
         let second = pool.reserve()?;
-        assert!(second.continues(&pool));
+        assert!(!second.continues(&pool));
         second.finish()?;
         assert!(pool.reserve().is_err());
         assert!(other.check().is_err());

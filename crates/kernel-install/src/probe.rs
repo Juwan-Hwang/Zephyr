@@ -3,10 +3,10 @@
 pub use check::signal::{SignalWrite, StagedSignal};
 mod check;
 #[cfg(feature = "singbox")]
-pub use check::{record_bundled_pool, BundledPool, BundledWriter};
-#[cfg(feature = "singbox")]
 pub(crate) use check::CacheGuard;
 pub use check::{check_native_privileges, CheckedConfig, LaunchCheck, RuntimeLease};
+#[cfg(feature = "singbox")]
+pub use check::{BundledPool, BundledWriter};
 pub(crate) use check::{MAX_DEPENDENCIES, MAX_TOTAL};
 
 use crate::{invalid, StagedBuild, VerifiedBuild};

@@ -1998,8 +1998,9 @@ async fn retry_spawn_after_cache_lock(
     retry_cmd: Command,
     retry_log_path: Option<PathBuf>,
     attempted_log: &mut Option<PathBuf>,
+    pool: Option<&zephyr_kernel_install::BundledPool>,
 ) -> Result<(ManagedChild, Option<PathBuf>), String> {
-    let retry_child = Supervisor::spawn(retry_cmd)
+    let retry_child = Supervisor::spawn_bundled(retry_cmd, pool)
         .map_err(|e| format!("Failed to spawn mihomo on retry: {e}"))?;
     // Only replace `attempted_log` when the retry actually opened a log;
     // otherwise keep the first attempt's existing diagnostic log path.
@@ -2030,6 +2031,7 @@ async fn spawn_with_cache_retry(
     core_dir: &Path,
     app_data_dir: &Path,
     attempted_log: &mut Option<PathBuf>,
+    pool: Option<&zephyr_kernel_install::BundledPool>,
 ) -> Result<(ManagedChild, Option<PathBuf>), String> {
     let kernel = Kernel::default();
     let spec = kernel
@@ -2061,7 +2063,8 @@ async fn spawn_with_cache_retry(
     let (cmd, log_path) = attach_log(spawn_cmd(), "run").await?;
     attempted_log.clone_from(&log_path);
 
-    let mut child = Supervisor::spawn(cmd).map_err(|e| format!("Failed to spawn mihomo: {e}"))?;
+    let mut child =
+        Supervisor::spawn_bundled(cmd, pool).map_err(|e| format!("Failed to spawn mihomo: {e}"))?;
 
     // Track the actual log file path (may change on retry)
     let mut actual_log_path = log_path.clone();
@@ -2092,7 +2095,8 @@ async fn spawn_with_cache_retry(
 
             let (retry_cmd, retry_log_path) = attach_log(spawn_cmd(), "retry").await?;
             let (retry_child, retry_actual_path) =
-                retry_spawn_after_cache_lock(retry_cmd, retry_log_path, attempted_log).await?;
+                retry_spawn_after_cache_lock(retry_cmd, retry_log_path, attempted_log, pool)
+                    .await?;
             child = retry_child;
             actual_log_path = retry_actual_path;
         }
@@ -2966,6 +2970,10 @@ async fn start_core_locked(
                 std::borrow::Cow::Borrowed(_) => prepared_config,
                 std::borrow::Cow::Owned(derived) => derived,
             };
+            if projected {
+                speed_test_listener.dns =
+                    crate::speed_test::route_from_config(&config_to_write).dns;
+            }
             speed_test_listener.report = startup_report;
             #[cfg(target_os = "macos")]
             let custom =
@@ -3086,9 +3094,9 @@ async fn start_core_locked(
     if let Some(text) = &mut speed_test_listener.confirmed_config {
         text.profile = profile.map(|selected| std::sync::Arc::new(selected.source));
     }
-    speed_test_listener
+    let pool = speed_test_listener
         .dns
-        .protect(&paths.app_data_dir.join("kernels"))?;
+        .checked_pool(&paths.app_data_dir.join("kernels"), &paths.core_dir)?;
 
     basis.confirm(&state)?;
     // In macOS TUN mode, the running mihomo is root-owned and cannot be killed by
@@ -3818,6 +3826,7 @@ async fn start_core_locked(
         &paths.core_dir,
         &paths.app_data_dir,
         &mut attempted_log,
+        pool.as_ref(),
     )
     .await;
     let (child, log_path) = match spawn_result {

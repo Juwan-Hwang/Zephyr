@@ -11,6 +11,7 @@ use std::path::Path;
 struct Launch {
     command: std::process::Command,
     extension: Option<super::Extension>,
+    reservation: super::UnsentPool,
     reply: std::sync::mpsc::SyncSender<std::io::Result<super::ManagedChild>>,
 }
 
@@ -20,7 +21,11 @@ fn creator() -> std::io::Result<std::sync::mpsc::SyncSender<Launch>> {
         .name("kernel-launch".to_owned())
         .spawn(move || {
             for request in rx {
-                let child = super::Supervisor::create_child(request.command, request.extension);
+                let child = super::Supervisor::create_child(
+                    request.command,
+                    request.extension,
+                    request.reservation,
+                );
                 // Dropping an unclaimed result reaps a cancelled start.
                 let _ = request.reply.send(child);
             }
@@ -31,6 +36,7 @@ fn creator() -> std::io::Result<std::sync::mpsc::SyncSender<Launch>> {
 pub(super) fn launch(
     command: std::process::Command,
     extension: Option<super::Extension>,
+    reservation: super::UnsentPool,
 ) -> std::io::Result<super::ManagedChild> {
     static CREATOR: std::sync::LazyLock<std::io::Result<std::sync::mpsc::SyncSender<Launch>>> =
         std::sync::LazyLock::new(creator);
@@ -41,6 +47,7 @@ pub(super) fn launch(
         .send(Launch {
             command,
             extension,
+            reservation,
             reply,
         })
         .map_err(|_error| unavailable())?;
