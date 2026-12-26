@@ -122,6 +122,9 @@ pub(crate) struct Session {
     info: KernelInfo,
     facts: zephyr_kernel::control::RuntimeFacts,
     controller: Option<Controller>,
+    /// Profile metadata stays on the authorized IPC channel as well.
+    #[serde(rename = "activeConfig")]
+    active_config: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -162,8 +165,12 @@ impl Controller {
 
 impl Session {
     pub(super) fn snapshot(core: &CoreData, default: KernelSelection) -> Self {
-        let mut info = KernelInfo::snapshot(core, default);
+        let info = KernelInfo::snapshot(core, default);
         let controller = Controller::read(core, &info);
+        Self::compose(core, info, controller)
+    }
+
+    fn compose(core: &CoreData, mut info: KernelInfo, controller: Option<Controller>) -> Self {
         if info.run.is_some() && !info.native && controller.is_none() {
             info.run = None;
             info.caps = None;
@@ -175,10 +182,14 @@ impl Session {
         } else {
             zephyr_kernel::control::RuntimeFacts::UNKNOWN
         };
+        let active_config = info
+            .run
+            .and_then(|_| core.last_config_path().map(str::to_owned));
         Self {
             info,
             facts,
             controller,
+            active_config,
         }
     }
 }
@@ -193,6 +204,49 @@ fn main_document(label: &str, url: &url::Url) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
         && matches!(url.path(), "/" | "/index.html")
+}
+
+// The macOS privileged primary has no child handle. Verify the root-owned
+// launch receipt, authenticated controller and same receipt again without
+// holding the state mutex or blocking a concurrent ordinary launch.
+#[cfg(target_os = "macos")]
+async fn privileged(state: &CoreState) -> Result<Option<(RunRef, Controller)>, &'static str> {
+    use crate::core_manager::core::{core_process, tun_manager};
+    use crate::kernel::supervisor::macos_root;
+    let (run, controller) = {
+        let core = state.0.lock().map_err(|_lock| "unavailable")?;
+        if core.process().is_some()
+            || core.extension_session().is_some()
+            || core.started_at().is_none()
+            || !tun_manager::is_tun_mode()
+        {
+            return Ok(None);
+        }
+        let port = core.last_port().ok_or("unavailable")?;
+        (
+            core.run_ref().ok_or("unavailable")?,
+            Controller::new(port, core.last_secret()).ok_or("unavailable")?,
+        )
+    };
+    let exe = tun_manager::last_root_core_exe().ok_or("unavailable")?;
+    let receipt = || {
+        macos_root::recorded(&exe)
+            .ok()
+            .flatten()
+            .ok_or("unavailable")
+    };
+    let before = receipt()?;
+    if !core_process::authenticated_health_check_once(
+        controller.port,
+        &controller.secret,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+        || before != receipt()?
+    {
+        return Err("unavailable");
+    }
+    Ok(Some((run, controller)))
 }
 
 #[tauri::command]
@@ -210,11 +264,32 @@ pub(crate) async fn get_kernel_session(
         return Err("denied");
     }
     let stop = user_stop_count();
+    #[cfg(target_os = "macos")]
+    let root = privileged(&state).await?;
     let _start = CORE_START_LOCK.try_lock().map_err(|_busy| "busy")?;
     let default = settings.0.lock().map_err(|_lock| "unavailable")?.kernel;
-    let core = state.0.lock().map_err(|_lock| "unavailable")?;
-    let session = Session::snapshot(&core, default);
-    drop(core);
+    let session = {
+        let core = state.0.lock().map_err(|_lock| "unavailable")?;
+        #[cfg(target_os = "macos")]
+        let session = if let Some((run, controller)) = root {
+            let info = KernelInfo::snapshot(&core, default);
+            if info.run != Some(run)
+                || info.kind != KernelKind::Mihomo
+                || core.process().is_some()
+                || core.last_port() != Some(controller.port)
+                || core.last_secret() != controller.secret
+                || !crate::core_manager::core::tun_manager::is_tun_mode()
+            {
+                return Err("unavailable");
+            }
+            Session::compose(&core, info, Some(controller))
+        } else {
+            Session::snapshot(&core, default)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let session = Session::snapshot(&core, default);
+        session
+    };
     if user_stopped_since(stop) && session.info.run.is_some() {
         return Err("stopped");
     }
