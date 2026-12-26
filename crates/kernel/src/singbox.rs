@@ -19,6 +19,9 @@ mod guards;
 #[cfg(feature = "singbox")]
 pub mod listeners;
 mod native;
+pub(crate) fn private_tun(bytes: &[u8]) -> bool {
+    native::private_tun(bytes).is_some()
+}
 mod outbound;
 #[cfg(feature = "singbox")]
 pub mod paths;

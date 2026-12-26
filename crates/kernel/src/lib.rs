@@ -24,6 +24,7 @@ pub mod exit;
 pub mod extension;
 pub mod kind;
 pub mod launch;
+mod launch_policy;
 #[cfg(feature = "singbox")]
 pub mod managed;
 pub mod manifest;

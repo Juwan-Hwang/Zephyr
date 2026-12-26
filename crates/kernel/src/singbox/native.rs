@@ -394,6 +394,44 @@ fn inspect_list(items: &Value, section: Section) -> Result<(), NativeIssue> {
     Ok(())
 }
 
+/// Reuse the resource audit for a host-created managed TUN with no external
+/// files. Only the TUN inbound may ask for automatic route creation.
+pub(super) fn private_tun(bytes: &[u8]) -> Option<()> {
+    let mut view = document::parse(bytes)?;
+    let controller = view.pointer("/experimental/clash_api")?;
+    if !crate::launch_policy::controller(
+        controller.get("external_controller")?.as_str()?,
+        controller.get("secret")?.as_str()?,
+    ) {
+        return None;
+    }
+    let mut tun = false;
+    for inbound in view.get_mut("inbounds")?.as_array_mut()? {
+        if inbound.get("type")?.as_str()? == "tun" {
+            if tun {
+                return None;
+            }
+            tun = true;
+            let map = inbound.as_object_mut()?;
+            if map.remove("auto_route").is_some_and(|v| !v.is_boolean()) {
+                return None;
+            }
+        } else {
+            listener(inbound)?;
+        }
+    }
+    if !tun {
+        return None;
+    }
+    if let Some(sets) = view.pointer("/route/rule_set") {
+        if !sets.as_array()?.iter().all(is_inline) {
+            return None;
+        }
+    }
+    remove_inert_options(&mut view);
+    inspect_resources(&view, Section::Root).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
