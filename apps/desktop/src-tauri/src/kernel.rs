@@ -12,6 +12,7 @@ pub(crate) mod preflight;
 pub mod prepared;
 pub mod providers;
 pub(crate) mod reload;
+pub(crate) mod start_intent;
 pub mod state;
 pub mod supervisor;
 pub(crate) mod version_cache;

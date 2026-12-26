@@ -5,6 +5,7 @@ use std::process::Command;
 use tauri::{AppHandle, Manager as _, State};
 
 use crate::kernel::prepared::native::startup;
+use crate::kernel::start_intent::STARTS;
 use crate::kernel::state::ProfileSource;
 pub use crate::kernel::supervisor::ensure_executable;
 use crate::kernel::supervisor::{ManagedChild, ProcessOwner, Supervisor};
@@ -2689,6 +2690,11 @@ async fn start_core_locked(
     let basis = StartBasis::capture(&state)?;
     let startup_stop_epoch = user_stop_count();
     let safe_custom_args = validate_custom_args(&custom_args)?;
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    let background = matches!(admission, StartAdmission::Wake(..));
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    let background = false;
+    let intent = STARTS.begin(background).ok_or(CORE_START_SUPERSEDED)?;
     // Repeated starts may reuse the built-in profile on an empty installation.
     let resolved_profile = resolve_app_paths(&app)
         .ok()
@@ -2946,17 +2952,18 @@ async fn start_core_locked(
 
     // The blocking worker owns the only delivery buffer. A cancelled caller
     // drops its interest and the worker will reap its own check process.
-    let interest = std::sync::Arc::new(());
+    let permit = intent.permit().await.ok_or(CORE_START_SUPERSEDED)?;
     let checked = tokio::task::spawn_blocking({
-        let caller = std::sync::Arc::downgrade(&interest);
+        let caller = intent.id();
         let exe = exe_path.clone();
         let paths = paths.clone();
         let custom = safe_custom_args.clone();
         let resolved_config_path = resolved_config_path.clone();
         let global_prefs = global_prefs.clone();
         move || {
+            let _permit = permit;
             let active = || {
-                caller.strong_count() != 0
+                STARTS.active(&caller)
                     && basis.network == crate::kernel::supervisor::network::revision()
                     && !user_stopped_since(startup_stop_epoch)
             };
@@ -3020,7 +3027,9 @@ async fn start_core_locked(
         }
     })
     .await;
-    drop(interest);
+    if !intent.current() {
+        return Err(CORE_START_SUPERSEDED.to_owned());
+    }
     if user_stopped() || user_stopped_since(startup_stop_epoch) {
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
@@ -3036,6 +3045,9 @@ async fn start_core_locked(
     let active_config_name = profile.as_ref().map(|source| source.name.clone());
 
     admission.reacquire(&CORE_START_LOCK).await?;
+    if !intent.current() {
+        return Err(CORE_START_SUPERSEDED.to_owned());
+    }
     startup::require_ordinary(&app)?;
     if user_stopped() || user_stopped_since(startup_stop_epoch) {
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
