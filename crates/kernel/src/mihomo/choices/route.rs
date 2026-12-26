@@ -197,12 +197,20 @@ mod tests {
     }
 
     #[test]
-    fn private_route_requires_an_isolated_selector_and_the_same_remote_chain() {
+    fn private_route_requires_an_isolated_selector_and_the_same_remote_chain(
+    ) -> Result<(), &'static str> {
         let mut body = sample();
-        body["proxies"]["private"] = json!({
-            "name":"private", "type":"Selector", "provider-name":"", "dialer-proxy":"",
-            "all":["REJECT","A","B"], "now":"REJECT"
-        });
+        let proxies = body
+            .get_mut("proxies")
+            .and_then(Value::as_object_mut)
+            .ok_or("missing proxies")?;
+        proxies.insert(
+            "private".to_owned(),
+            json!({
+                "name":"private", "type":"Selector", "provider-name":"", "dialer-proxy":"",
+                "all":["REJECT","A","B"], "now":"REJECT"
+            }),
+        );
         let read = |body: &Value, group: &str| {
             let config = format!(
                 "proxy-groups: [{{name: G, type: {group}, include-all: true}}, {{name: private, type: select, include-all: true}}]"
@@ -214,7 +222,7 @@ mod tests {
             Some(route)
         };
         assert_eq!(read(&body, "select"), Some(GlobalRoute::Select));
-        body["proxies"]["private"]["now"] = json!("A");
+        let _ = set_field(&mut body, "private", "now", json!("A"));
         assert_eq!(read(&body, "select"), Some(GlobalRoute::Confirmed));
         for (name, key, value) in [
             ("G", "now", json!("DIRECT")),
@@ -225,17 +233,23 @@ mod tests {
             ("private", "all", json!(["A", "A"])),
         ] {
             let mut rejected = body.clone();
-            rejected["proxies"][name][key] = value;
+            let _ = set_field(&mut rejected, name, key, value);
             assert_eq!(read(&rejected, "select"), None);
         }
-        body["proxies"]["GLOBAL"]["all"] = json!(["DIRECT", "G", "private"]);
-        body["proxies"]["GLOBAL"]["now"] = json!("private");
+        let _ = set_field(
+            &mut body,
+            "GLOBAL",
+            "all",
+            json!(["DIRECT", "G", "private"]),
+        );
+        let _ = set_field(&mut body, "GLOBAL", "now", json!("private"));
         assert_eq!(read(&body, "select"), None);
-        body["proxies"]["GLOBAL"]["now"] = json!("DIRECT");
-        body["proxies"]["G"]["all"] = json!(["A", "B"]);
-        body["proxies"]["G"]["type"] = json!("Fallback");
-        body["proxies"]["G"]["fixed"] = json!("");
+        let _ = set_field(&mut body, "GLOBAL", "now", json!("DIRECT"));
+        let _ = set_field(&mut body, "G", "all", json!(["A", "B"]));
+        let _ = set_field(&mut body, "G", "type", json!("Fallback"));
+        let _ = set_field(&mut body, "G", "fixed", json!(""));
         assert_eq!(read(&body, "fallback"), None);
+        Ok(())
     }
 
     #[test]
