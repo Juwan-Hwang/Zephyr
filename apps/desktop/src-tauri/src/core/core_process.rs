@@ -1791,30 +1791,34 @@ fn open_log_file(
         }
     }
 
+    let file = options.open(log_path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+    }
     #[cfg(target_os = "windows")]
     {
-        let file = options.open(log_path)?;
-        let meta = file.metadata()?;
-        if is_redirecting_file_handle(&file, &meta) || !meta.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Refusing to open symlink, reparse point, or non-regular file as core log",
-            ));
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file owns a live handle and info has the expected layout.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0
+            || info.nNumberOfLinks != 1
+            || is_redirecting_file_handle(&file, &meta)
+        {
+            return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        Ok(file)
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let file = options.open(log_path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Refusing to open non-regular file as core log",
-            ));
-        }
-        Ok(file)
-    }
+    Ok(file)
 }
 
 /// Exclusively create a fresh ephemeral core log file (`create_new(true)`) so

@@ -21,11 +21,11 @@ static APP_LOG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Initialize the app log writer. Call when `log_app_enabled` is toggled on
 /// or at startup if already enabled.
-pub fn init_app_log_writer(log_dir: PathBuf, max_file_mb: u32) {
+pub fn init_app_log_writer(app_data: PathBuf, max_file_mb: u32) {
     if let Some(writer) = APP_LOG_WRITER.get() {
         writer.set_max_file_mb(max_file_mb);
     } else {
-        let writer = LogWriter::new(log_dir, max_file_mb);
+        let writer = LogWriter::new(app_data, max_file_mb);
         let _ = APP_LOG_WRITER.set(writer);
     }
     APP_LOG_ACTIVE.store(true, Ordering::Relaxed);

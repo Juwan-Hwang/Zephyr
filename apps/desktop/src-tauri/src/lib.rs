@@ -2227,14 +2227,11 @@ fn patch_settings_blocking(
     // below — leaving the app logging under the old limits while the settings
     // say otherwise. Resolving here makes the only remaining failure mode the
     // one that has not happened yet.
-    let resolved_app_log_dir = if patch.get("log_app_enabled").is_some() && snapshot.log_app_enabled
-    {
+    let resolved_log_root = if patch.get("log_app_enabled").is_some() && snapshot.log_app_enabled {
         Some(
             core_manager::resolve_app_paths(app)
                 .map_err(|e| format!("Failed to resolve app paths: {e}"))?
-                .app_data_dir
-                .join("logs")
-                .join("app"),
+                .app_data_dir,
         )
     } else {
         None
@@ -2350,7 +2347,7 @@ fn patch_settings_blocking(
                 // is the same condition, so this cannot be `None` here. Handled
                 // rather than unwrapped so a future divergence skips only the
                 // writer instead of aborting the remaining side effects.
-                let Some(app_log_dir) = resolved_app_log_dir else {
+                let Some(log_root) = resolved_log_root else {
                     emit_warn!(
                         Core,
                         CORE_START_FAILED,
@@ -2359,7 +2356,7 @@ fn patch_settings_blocking(
                     break 'app_log;
                 };
                 if !backend_event::is_app_log_active() {
-                    backend_event::init_app_log_writer(app_log_dir, snapshot.log_max_file_mb);
+                    backend_event::init_app_log_writer(log_root, snapshot.log_max_file_mb);
                 } else {
                     backend_event::set_app_log_active(true);
                 }
@@ -3159,39 +3156,21 @@ pub fn run() {
 
             // Initialize app log writer if log persistence is enabled
             {
+                use core_manager::core::log_writer::{cleanup_old_logs, LogSource};
                 let settings_state = app.state::<SettingsState>();
                 let guard = settings_state
                     .0
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let retention_days = guard.log_retention_days;
                 if guard.log_app_enabled {
-                    let app_log_dir = config_dir.join("logs").join("app");
-                    let app_log_dir_clone = app_log_dir.clone();
-                    let retention_days = guard.log_retention_days;
-                    std::thread::spawn(move || {
-                        core_manager::core::log_writer::cleanup_old_logs(
-                            &app_log_dir_clone,
-                            retention_days,
-                        );
-                    });
-                    backend_event::init_app_log_writer(app_log_dir, guard.log_max_file_mb);
+                    let root = config_dir.clone();
+                    std::thread::spawn(move || cleanup_old_logs(&root, LogSource::App, retention_days));
+                    backend_event::init_app_log_writer(config_dir.clone(), guard.log_max_file_mb);
                 }
                 if guard.log_core_enabled {
-                    let retention_days = guard.log_retention_days;
-                    if let Some(core_log_dir) =
-                        core_manager::core::core_process::resolve_safe_logs_subdir(
-                            &config_dir,
-                            &["logs", "core"],
-                            true,
-                        )
-                    {
-                        std::thread::spawn(move || {
-                            core_manager::core::log_writer::cleanup_old_logs(
-                                &core_log_dir,
-                                retention_days,
-                            );
-                        });
-                    }
+                    let root = config_dir.clone();
+                    std::thread::spawn(move || cleanup_old_logs(&root, LogSource::Core, retention_days));
                     core_manager::core::LOG_CORE_ENABLED
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
