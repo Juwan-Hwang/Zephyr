@@ -159,14 +159,14 @@ impl Summary {
             let Some(dir) = resolve_safe_logs_subdir(base, &["logs", name], false) else {
                 continue;
             };
-            for entry in fs::read_dir(dir).map_err(|_| "Cannot list log files")? {
-                let path = entry.map_err(|_| "Cannot inspect log file")?.path();
+            for entry in fs::read_dir(dir).map_err(|_error| "Cannot list log files")? {
+                let path = entry.map_err(|_error| "Cannot inspect log file")?.path();
                 if log_date(&path).is_some_and(|day| range.contains(&day)) {
-                    let file =
-                        open_log_file_for_read(&path).map_err(|_| "Cannot safely open log file")?;
+                    let file = open_log_file_for_read(&path)
+                        .map_err(|_error| "Cannot safely open log file")?;
                     summary
                         .add(file, name == "app", minimum)
-                        .map_err(|_| "Cannot read log file")?;
+                        .map_err(|_error| "Cannot read log file")?;
                 }
             }
         }

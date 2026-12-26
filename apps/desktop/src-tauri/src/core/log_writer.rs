@@ -20,7 +20,7 @@ struct CurrentFile {
 
 impl LogWriter {
     #[must_use]
-    pub fn new(app_data: PathBuf, max_file_mb: u32) -> Self {
+    pub const fn new(app_data: PathBuf, max_file_mb: u32) -> Self {
         Self {
             app_data,
             max_file_bytes: AtomicU64::new(max_file_mb as u64 * 1024 * 1024),
@@ -87,10 +87,10 @@ impl LogWriter {
                 dir.join(format!("{date}-{seq}.log"))
             };
             let file =
-                open_log_file_for_append(&path).map_err(|_| "Cannot open application log")?;
+                open_log_file_for_append(&path).map_err(|_error| "Cannot open application log")?;
             let len = file
                 .metadata()
-                .map_err(|_| "Cannot inspect application log")?
+                .map_err(|_error| "Cannot inspect application log")?
                 .len();
             if len < max_bytes {
                 return Ok((file, len));

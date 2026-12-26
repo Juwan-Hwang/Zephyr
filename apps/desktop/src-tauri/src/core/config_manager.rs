@@ -2490,7 +2490,7 @@ pub async fn export_logs(
         )
     })
     .await
-    .map_err(|_| "Log summary task failed")??;
+    .map_err(|_error| "Log summary task failed")??;
 
     // Use dialog to pick save location (async via oneshot channel)
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -2513,6 +2513,6 @@ pub async fn export_logs(
 
     tokio::task::spawn_blocking(move || summary.save(&save_path))
         .await
-        .map_err(|_| "Log export task failed")?
-        .map_err(|_| "Could not save diagnostic summary".to_owned())
+        .map_err(|_error| "Log export task failed")?
+        .map_err(|_error| "Could not save diagnostic summary".to_owned())
 }
