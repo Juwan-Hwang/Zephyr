@@ -258,8 +258,21 @@ async fn fake_address(listen: u16, label: u8) -> Result<[u8; 4], Box<dyn std::er
     Ok(packet[answer + 10..answer + 14].try_into()?)
 }
 
-// Both paths can return 502. Only the independent receiver distinguishes
-// rejection from a request sent to the wrong domain after a pool rollback.
+// Accept the permitted CONNECT rather than triggering a kernel's retry policy.
+// The receiver and client verify the actual domain and end-to-end response.
+async fn read_headers(
+    stream: &mut tokio::net::TcpStream,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use tokio::io::AsyncReadExt as _;
+    let mut bytes = Vec::new();
+    let until = Instant::now() + Duration::from_secs(4);
+    while !bytes.ends_with(b"\r\n\r\n") {
+        assert!(bytes.len() < 8192);
+        bytes.push(tokio::time::timeout_at(until, stream.read_u8()).await??);
+    }
+    Ok(bytes)
+}
+
 async fn verify_old_address(
     mixed: u16,
     receiver: &tokio::net::TcpListener,
@@ -276,16 +289,29 @@ async fn verify_old_address(
         .await?;
     if forwarded {
         let (mut upstream, _) = timeout(Duration::from_secs(4), receiver.accept()).await??;
-        let mut request = [0; 22];
-        timeout(Duration::from_secs(4), upstream.read_exact(&mut request)).await??;
-        assert_eq!(&request, b"CONNECT b.invalid:8080");
+        assert!(read_headers(&mut upstream)
+            .await?
+            .starts_with(b"CONNECT b.invalid:8080 HTTP/"));
         upstream
-            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        assert!(read_headers(&mut upstream)
+            .await?
+            .starts_with(b"GET / HTTP/"));
+        upstream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await?;
     }
     let mut status = [0; 12];
     timeout(Duration::from_secs(5), client.read_exact(&mut status)).await??;
-    assert_eq!(&status, b"HTTP/1.1 502");
+    assert_eq!(
+        &status,
+        if forwarded {
+            b"HTTP/1.1 200"
+        } else {
+            b"HTTP/1.1 502"
+        }
+    );
     assert!(timeout(Duration::from_millis(150), receiver.accept())
         .await
         .is_err());
