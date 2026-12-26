@@ -4,8 +4,8 @@
  * Extracted from ui.js for modularity.
  */
 
-import { invoke, attachStartedCore, getCurrentWindow, whileCoreReplaced, coreReplacements, coreReplacementInProgress } from '../api.js';
-import { closeAllConnections, restartCore, getConfig } from '../kernel-client.js';
+import { invoke, attachStartedCore, getCurrentWindow, whileCoreReplaced, coreReplacements, coreReplacementInProgress, bundledWriteRun, ownsWriteRun, refreshKernelSession } from '../api.js';
+import { restartCore, getConfig } from '../kernel-client.js';
 import { tunLogger } from '../utils/logger.js';
 import { showNotification, showConfirmModal } from './notifications.js';
 import { translations, currentLang } from '../i18n.js';
@@ -202,10 +202,16 @@ async function offerWindowsAdminRelaunch(t) {
  * when that file fails to load and the core falls back to another profile
  * (or the minimal config), keep and report the fallback, and run recovery
  * for the profile that actually loaded rather than the requested one.
+ * @param {import('../kernel-client/session.js').RunRef} [expected] Run that requested permission.
  * @returns {Promise<any>} what restartCore returned
  */
-async function restartOnCurrentProfile() {
+async function restartOnCurrentProfile(expected) {
     const settings = await invoke(COMMANDS.GET_SETTINGS);
+    if (expected) {
+        // The authorization prompt may outlive a user stop or a new profile.
+        await refreshKernelSession({ notify: true });
+        if (!ownsWriteRun(expected)) throw new Error('TUN_RECORD_RETIRED');
+    }
     const requested = currentProfile(settings, 'config.yaml');
     const coreResult = await restartCore(requested, settings.custom_args || []);
     // Imported lazily, as the proxies page restart does, so loading this
@@ -292,6 +298,61 @@ export function initTunToggle() {
         let tunWriteInstance = null;
         const currentTunWrite = () => tunWriteGeneration === null
             || (tunWriteGeneration === coreReplacements() && !coreReplacementInProgress());
+
+        const initialRun = isMac ? null : bundledWriteRun();
+        /** @param {number|null} [requiredInstance] */
+        const applyLiveTun = async (requiredInstance = null) => {
+            // Share the native config lock with full DNS overlay reloads.
+            tunWriteGeneration = coreReplacements();
+            const instance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => {
+                throw new Error('TUN_RECORD_UNCONFIRMED: core identity unavailable');
+            });
+            if (!Number.isSafeInteger(instance)) throw new Error('TUN_RECORD_UNCONFIRMED: core identity unavailable');
+            if (requiredInstance !== null && requiredInstance !== instance) throw new Error('TUN_RECORD_RETIRED');
+            tunWriteInstance = instance;
+            if (!currentTunWrite()) throw new Error('TUN_RECORD_RETIRED');
+            await invoke(COMMANDS.APPLY_RUNTIME_TUN, { enable, expectedInstance: tunWriteInstance });
+            tunWriteAcknowledged = true;
+
+            const observation = await readTunObservation().catch((error) => {
+                if (String(error).includes('TUN_RECORD_RETIRED')) throw error;
+                throw new Error('TUN_UPDATE_UNCONFIRMED: the applied state could not be read');
+            });
+            if (!currentTunWrite()) throw new Error('TUN_RECORD_RETIRED');
+            if (observation.instance !== instance) throw new Error('TUN_RECORD_RETIRED');
+            /** @type {{tun?: {enable?: boolean}}} */
+            const typedConfig = /** @type {{tun?: {enable?: boolean}}} */ (observation.config);
+            if (typeof typedConfig?.tun?.enable !== 'boolean') {
+                throw new Error('TUN_UPDATE_UNCONFIRMED: the applied state could not be read');
+            }
+            if (typedConfig?.tun?.enable !== enable) {
+                throw new Error(t.tunRejected || "Core rejected TUN mode change");
+            }
+            // Recorded only now that the core has confirmed the change.
+            // Writing it earlier would leave `settings.json` holding a value
+            // the core refused, and `start_core_inner` injects that flag into
+            // every later `run_config.yaml` — so each start would try to bring
+            // TUN up again, on a platform where the user may have declined the
+            // permission prompt or where the core lacks the rights.
+            //
+            // A preference-write failure at this point must not roll the UI
+            // back either: the core has already made the change, so reverting
+            // the toggle would make it disagree with the running core. Same
+            // handling as the macOS branch.
+            try {
+                await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true, expectedInstance: observation.instance });
+            } catch (recordErr) {
+                tunRuntimeUnconfirmed = String(recordErr).includes('TUN_UPDATE_UNCONFIRMED');
+                if (tunRuntimeUnconfirmed) throw recordErr;
+                if (/TUN_RECORD_RETIRED|TUN_RECORD_UNCONFIRMED/.test(String(recordErr))) throw recordErr;
+                tunLogger.error('failed to record tun_enabled after core confirmed TUN', recordErr);
+                committedWithLaterFailure = true;
+                showNotification(
+                    enable ? t.tunPrefSaveFailed : t.tunPrefSaveFailedOff,
+                    'warning'
+                );
+            }
+        };
 
         try {
             // On macOS, handle TUN mode with root privileges
@@ -406,77 +467,13 @@ export function initTunToggle() {
                     }
                 }
             } else {
-                // Share the native config lock with full DNS overlay reloads.
-                tunWriteGeneration = coreReplacements();
-                const instance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => {
-                    throw new Error('TUN_RECORD_UNCONFIRMED: core identity unavailable');
-                });
-                if (!Number.isSafeInteger(instance)) throw new Error('TUN_RECORD_UNCONFIRMED: core identity unavailable');
-                tunWriteInstance = instance;
-                if (!currentTunWrite()) {
-                    if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
-                    return;
-                }
-                await invoke(COMMANDS.APPLY_RUNTIME_TUN, { enable, expectedInstance: tunWriteInstance });
-                tunWriteAcknowledged = true;
-
-                const observation = await readTunObservation().catch((error) => {
-                    if (String(error).includes('TUN_RECORD_RETIRED')) throw error;
-                    throw new Error('TUN_UPDATE_UNCONFIRMED: the applied state could not be read');
-                });
-                if (!currentTunWrite()) {
-                    if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
-                    return;
-                }
-                /** @type {{tun?: {enable?: boolean}}} */
-                const typedConfig = /** @type {{tun?: {enable?: boolean}}} */ (observation.config);
-                if (typeof typedConfig?.tun?.enable !== 'boolean') {
-                    throw new Error('TUN_UPDATE_UNCONFIRMED: the applied state could not be read');
-                }
-                if (typedConfig?.tun?.enable !== enable) {
-                    throw new Error(t.tunRejected || "Core rejected TUN mode change");
-                }
-                // Recorded only now that the core has confirmed the change.
-                // Writing it earlier would leave `settings.json` holding a value
-                // the core refused, and `start_core_inner` injects that flag into
-                // every later `run_config.yaml` — so each start would try to bring
-                // TUN up again, on a platform where the user may have declined the
-                // permission prompt or where the core lacks the rights.
-                //
-                // A preference-write failure at this point must not roll the UI
-                // back either: the core has already made the change, so reverting
-                // the toggle would make it disagree with the running core. Same
-                // handling as the macOS branch.
-                try {
-                    await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true, expectedInstance: observation.instance });
-                } catch (recordErr) {
-                    tunRuntimeUnconfirmed = String(recordErr).includes('TUN_UPDATE_UNCONFIRMED');
-                    if (tunRuntimeUnconfirmed) throw recordErr;
-                    if (/TUN_RECORD_RETIRED|TUN_RECORD_UNCONFIRMED/.test(String(recordErr))) throw recordErr;
-                    tunLogger.error('failed to record tun_enabled after core confirmed TUN', recordErr);
-                    committedWithLaterFailure = true;
-                    showNotification(
-                        enable ? t.tunPrefSaveFailed : t.tunPrefSaveFailedOff,
-                        'warning'
-                    );
-                }
+                await applyLiveTun();
             }
 
             if (!currentTunWrite()) {
-                    if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
-                    return;
-                }
-            // Best-effort: TUN is committed by now, and the core may be down
-            // after a committed disable whose restart failed. A rejection here
-            // must not reach the outer catch, which would revert the toggle.
-            await closeAllConnections().catch((e) =>
-                tunLogger.warn('closeAllConnections failed after TUN change', e)
-            );
-
-            if (!currentTunWrite()) {
-                    if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
-                    return;
-                }
+                if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
+                return;
+            }
             appStore.set('isTunEnabled', enable);
 
             if (!committedWithLaterFailure) {
@@ -630,76 +627,35 @@ export function initTunToggle() {
                     }
 
                     if (permissionGranted) {
-                        try {
-                            // Recorded *before* anything is restarted, and a
-                            // failure here ends the flow rather than continuing.
-                            //
-                            // The restart regenerates `run_config.yaml` from the
-                            // stored preference, and `prepare_runtime_config`
-                            // lets `tun_enabled` override whatever the live patch
-                            // wrote. So with this write failed, restarting would
-                            // set `tun.enable: false` and bring the core up
-                            // without TUN — the restart would undo the change it
-                            // was meant to apply, and the toggle would then claim
-                            // TUN is on while the running core has no TUN.
-                            //
-                            // Letting it throw is not an option either:
-                            // `catch (retryErr)` would record `false` (correct),
-                            // but it also runs a fallback restart — and the core
-                            // was never stopped in this path, so that restarts a
-                            // healthy core and blames it for a settings write.
-                            // Leaving the core as it is keeps the state exactly
-                            // as it was before the permission grant.
-                            await invoke(RECORD_TUN_ENABLED, { enable: true, alreadyApplied: false });
-                        } catch (recordErr) {
-                            tunLogger.error('failed to record tun_enabled after permission grant', recordErr);
-                            showNotification(
-                                t.tunPrefSaveFailedNotEnabled,
-                                'warning'
-                            );
+                        if (!initialRun || initialRun.instance !== tunWriteInstance || !currentTunWrite()) {
+                            showUnknown();
                             return;
                         }
                         showNotification(t.tunLinuxPermissionGranted || 'Permission granted. Restarting core...', 'success');
+                        // Linux picks up file capabilities on exec. Keep the old
+                        // preference through admission and enable TUN on the new
+                        // process only after confirming ownership. No extra stop
+                        // or fallback restart may interrupt a surviving process.
+                        tunWriteAcknowledged = false;
                         try {
-                            try { await invoke(COMMANDS.STOP_CORE); } catch (_) {}
-                            await restartOnCurrentProfile();
-                            // Best-effort, as on the normal TUN path: the core
-                            // is up with TUN by now, so a rejection here must
-                            // not reach the retry-failure handling below.
-                            await closeAllConnections().catch((e) =>
-                                tunLogger.warn('closeAllConnections failed after TUN retry', e)
-                            );
-
+                            const started = await restartOnCurrentProfile(initialRun);
+                            const next = bundledWriteRun();
+                            if (!next || next.session !== initialRun.session || next.instance <= initialRun.instance
+                                || next.instance !== started.run?.instance) throw new Error('TUN_RECORD_RETIRED');
+                            await applyLiveTun(next.instance);
+                            if (!currentTunWrite()) throw new Error('TUN_RECORD_RETIRED');
                             appStore.set('isTunEnabled', true);
                             toggle.checked = true;
                             toggle.indeterminate = false;
                             delete toggle.dataset.tunUnknown;
                             renderTunStatus(statusText, true);
-                            showNotification(t.tunEnabled, 'success');
-                            return;
+                            if (!committedWithLaterFailure) showNotification(t.tunEnabled, 'success');
                         } catch (retryErr) {
-                            tunLogger.error('TUN retry failed after permission grant', retryErr);
-                            // The retry did not bring TUN up, so record the
-                            // preference as off rather than leaving it at the
-                            // value written before the attempt.
-                            //
-                            try {
-                                await recordCurrentTun(false);
-                            } catch (recordErr) {
-                                tunLogger.error('failed to record tun_enabled=false after retry failure', recordErr);
-                                showNotification(t.tunPrefSaveFailedOff, 'warning');
-                                // Only the native applied marker proves the
-                                // in-memory preference is off despite a disk failure.
-                                if (!String(recordErr).includes('TUN_RECORD_APPLIED:')) {
-                                    showUnknown();
-                                    return;
-                                }
+                            const message = String(retryErr);
+                            if (message.includes('TUN_UPDATE_UNCONFIRMED') && (!tunWriteAcknowledged || tunRuntimeUnconfirmed)) {
+                                toggle.dataset.tunUnconfirmedInstance = String(tunWriteInstance);
                             }
-                            try {
-                                await restartOnCurrentProfile();
-                            } catch (restartErr) {
-                                tunLogger.error('Core restart without TUN also failed', restartErr);
-                            }
+                            if (!ownsWriteRun(initialRun) || /TUN_RECORD_RETIRED|UNCONFIRMED/.test(message)) showUnknown();
                             showNotification(t.tunFailed || 'TUN mode failed after permission grant', 'error');
                         }
                     }

@@ -11,6 +11,9 @@ vi.mock('../api.js', () => ({
     restartCore: vi.fn().mockResolvedValue({}),
     whileCoreReplaced: vi.fn((/** @type {() => Promise<any>} */ replace) => replace()),
     coreReplacements: vi.fn(() => 0),
+    bundledWriteRun: vi.fn(() => ({ session: 'local', instance: 1, apply: 1 })),
+    ownsWriteRun: vi.fn(() => true),
+    refreshKernelSession: vi.fn(async () => null),
     coreReplacementInProgress: vi.fn(() => false),
     attachStartedCore: vi.fn(async () => ({ active_config: 'live.yaml' })),
     getConfig: vi.fn(),
@@ -32,7 +35,7 @@ vi.mock('./lifecycle.js', () => ({
 }));
 vi.mock('./settings/subscriptions.js', () => ({ keepFallbackProfile: vi.fn().mockResolvedValue(true) }));
 
-import { invoke, getConfig, patchConfig, restartCore, attachStartedCore, coreReplacements, coreReplacementInProgress, closeAllConnections } from '../api.js';
+import { invoke, bundledWriteRun, ownsWriteRun, getConfig, patchConfig, restartCore, attachStartedCore, coreReplacements, coreReplacementInProgress, closeAllConnections } from '../api.js';
 import { Bus, Events } from './events.js';
 import { noteRunningProfile } from './active-profile.js';
 import { postRestartRecovery } from './lifecycle.js';
@@ -234,30 +237,52 @@ describe('console TUN switch follows the home toggle', () => {
         } finally { rejectRecord?.(new Error(recordError)); await settle(); }
     });
 
-    it.each(['identity', 'TUN_RECORD_RETIRED', 'TUN_UPDATE_UNCONFIRMED', 'preference save failed', 'TUN_RECORD_APPLIED: disk full'])('restarts Linux fallback only when native confirms the off rollback: %s', async (failure) => {
+    it.each(['stopped', 'refused', 'changed', 'unknown', 'success'])('grants Linux TUN without preempting the running profile (%s)', async (outcome) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        mShow.mockResolvedValue(undefined);
         mConfirm.mockResolvedValue(true);
+        let instance = 1;
+        const run = () => ({ session: 'local', instance, apply: 1 });
+        vi.mocked(bundledWriteRun).mockImplementation(run);
+        vi.mocked(ownsWriteRun).mockImplementation(expected => outcome !== 'stopped' && expected.instance === instance);
         const mRestart = vi.mocked(restartCore);
-        mRestart.mockReset().mockRejectedValueOnce(new Error('TUN restart failed')).mockResolvedValue({});
-        mInvoke.mockImplementation(async (command, args) => {
-            if (command === 'apply_runtime_tun') throw new Error('permission denied');
+        mRestart.mockImplementation(async () => {
+            if (outcome === 'refused') throw new Error('candidate rejected');
+            instance = outcome === 'changed' ? 3 : 2;
+            return { run: { ...run(), instance: 2 }, active_config: 'a.yaml' };
+        });
+        mInvoke.mockImplementation(async (command) => {
+            if (command === 'apply_runtime_tun') {
+                if (instance === 1) throw new Error('permission denied');
+                if (outcome === 'unknown') throw new Error('TUN_UPDATE_UNCONFIRMED');
+            }
             if (command === 'get_settings') return { last_config: 'a.yaml', custom_args: [] };
-            if (command === 'get_core_instance_revision') return failure === 'identity' && mRestart.mock.calls.length > 0 ? null : 1;
-            if (command === 'record_tun_enabled' && args.enable === false) throw new Error(failure);
+            if (command === 'get_core_instance_revision') return instance;
             return null;
         });
+        mGetConfig.mockResolvedValue({ tun: { enable: true } });
         const { home } = mount();
         click(home);
         try {
             await settle();
-            expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: false });
-            const applied = failure.startsWith('TUN_RECORD_APPLIED:');
-            expect(mRestart).toHaveBeenCalledTimes(applied ? 2 : 1);
-            expect(mRestart).toHaveBeenLastCalledWith('a.yaml', []);
-            expect(home.indeterminate).toBe(!applied);
-            expect(mNotify).toHaveBeenCalledWith(t.tunPrefSaveFailedOff, 'warning');
-        } finally { mRestart.mockReset().mockResolvedValue({}); mConfirm.mockReset(); }
+            const commands = mInvoke.mock.calls.map(([command]) => command);
+            expect(commands).not.toContain('stop_core');
+            expect(closeAllConnections).not.toHaveBeenCalled();
+            expect(mRestart).toHaveBeenCalledTimes(outcome === 'stopped' ? 0 : 1);
+            expect(commands.filter(command => command === 'apply_runtime_tun')).toHaveLength(['unknown', 'success'].includes(outcome) ? 2 : 1);
+            if (outcome === 'success') {
+                expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 2 });
+                expect(home.checked).toBe(true);
+            } else {
+                expect(commands).not.toContain('record_tun_enabled');
+                expect(home.indeterminate).toBe(outcome !== 'refused');
+            }
+            if (outcome === 'unknown') expect(home.dataset.tunUnconfirmedInstance).toBe('2');
+        } finally {
+            vi.mocked(bundledWriteRun).mockReturnValue({ session: 'local', instance: 1, apply: 1 });
+            vi.mocked(ownsWriteRun).mockReturnValue(true);
+            mRestart.mockReset().mockResolvedValue({});
+            mConfirm.mockReset();
+        }
     });
 
     it('does not persist a TUN observation across native instance replacement', async () => {
@@ -271,11 +296,15 @@ describe('console TUN switch follows the home toggle', () => {
         expect(mInvoke.mock.calls.some(([command]) => command === 'record_tun_enabled')).toBe(false);
         expect(home.indeterminate).toBe(true);
     });
-    it('keeps a replacement confirmation when an old connection cleanup completes', async () => {
+    it('keeps a replacement confirmation when an old preference write completes', async () => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
         mGetConfig.mockResolvedValue({ tun: { enable: true } });
         let finish;
-        vi.mocked(closeAllConnections).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+        mInvoke.mockImplementation(async command => {
+            if (command === 'get_core_instance_revision') return 1;
+            if (command === 'record_tun_enabled') return new Promise(resolve => { finish = resolve; });
+            return null;
+        });
         const { home } = mount();
         click(home);
         try {
@@ -285,6 +314,7 @@ describe('console TUN switch follows the home toggle', () => {
             home.indeterminate = false;
             document.getElementById('tun-status-text').dataset.i18n = 'stateOff';
             appStore.set('isTunEnabled', false);
+            expect(closeAllConnections).not.toHaveBeenCalled();
             finish(true);
             await settle();
             expect(home.indeterminate).toBe(false);
