@@ -12,6 +12,75 @@ use std::{
 
 type Sockets = BTreeSet<(SocketAddr, NativeTransport)>;
 
+/// A rollback starts with its authenticated controller alone. Only the
+/// pinned primary's three independently patchable ports can be reopened
+/// without reloading the document and losing the restored choices.
+pub struct RollbackPorts {
+    closed: String,
+    ports: [u16; 3],
+}
+
+impl RollbackPorts {
+    const KEYS: [&'static str; 3] = ["port", "socks-port", "mixed-port"];
+
+    #[must_use]
+    pub fn prepare(delivered: &[u8]) -> Option<Self> {
+        let mut document: Value = serde_yaml::from_slice(delivered).ok()?;
+        document.apply_merge().ok()?;
+        let root = document.as_mapping_mut()?;
+        if root
+            .get("listeners")
+            .is_some_and(|v| v.as_sequence().is_none_or(|list| !list.is_empty()))
+            || root.get("dns").is_some_and(|dns| {
+                dns.get("listen").is_some()
+                    && dns.get("enable").and_then(Value::as_bool) != Some(false)
+            })
+            || ["tunnels", "ss-config", "vmess-config"]
+                .iter()
+                .any(|key| root.contains_key(*key))
+            || ["tun", "tuic-server"].iter().any(|key| {
+                root.get(*key)
+                    .is_some_and(|v| v.get("enable").and_then(Value::as_bool) != Some(false))
+            })
+            || ["redir-port", "tproxy-port"]
+                .iter()
+                .any(|key| root.get(*key).is_some_and(|v| port(v) != Some(0)))
+        {
+            return None;
+        }
+        let mut ports = [0; 3];
+        for (key, recorded) in Self::KEYS.into_iter().zip(&mut ports) {
+            if let Some(value) = root.get_mut(key) {
+                *recorded = port(value)?;
+                *value = Value::from(0);
+            }
+        }
+        let closed = serde_yaml::to_string(&document).ok()?;
+        let round_trip: Value = serde_yaml::from_str(&closed).ok()?;
+        (round_trip == document).then_some(Self { closed, ports })
+    }
+
+    #[must_use]
+    pub const fn closed(&self) -> &[u8] {
+        self.closed.as_bytes()
+    }
+
+    #[must_use]
+    pub fn open(&self) -> crate::ClashRequest {
+        let body = Self::KEYS
+            .into_iter()
+            .zip(self.ports)
+            .map(|(key, number)| (key.to_owned(), serde_json::Value::from(number)))
+            .collect();
+        crate::ClashRequest {
+            method: crate::HttpMethod::Patch,
+            path: "/configs".to_owned(),
+            query: Vec::new(),
+            body: Some(serde_json::Value::Object(body)),
+        }
+    }
+}
+
 fn port(value: &Value) -> Option<u16> {
     if let Some(number) = value.as_u64() {
         return u16::try_from(number).ok();
@@ -133,6 +202,31 @@ fn secondary(root: &serde_yaml::Mapping, sockets: &mut Sockets) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restore_does_not_admit_traffic_before_selection_and_mode_proof() -> Result<(), &'static str>
+    {
+        let config = format!("{BASE}mode: direct\n<<: {{port: 8111, socks-port: 8222}}\nproxy-groups: [{{name: G, type: select, proxies: [DIRECT, REJECT]}}]\nrules: ['MATCH,G']\n");
+        let plan = RollbackPorts::prepare(config.as_bytes()).ok_or("closed")?;
+        let closed: Value = serde_yaml::from_slice(plan.closed()).map_err(|_yaml| "document")?;
+        for name in RollbackPorts::KEYS {
+            assert_eq!(closed.get(name).and_then(Value::as_u64), Some(0));
+        }
+        assert_eq!(closed.get("mode").and_then(Value::as_str), Some("direct"));
+        assert_eq!(
+            plan.open().body,
+            Some(serde_json::json!({"port":8111,"socks-port":8222,"mixed-port":7890}))
+        );
+        for extra in [
+            "listeners: [{type: mixed, port: 7899}]",
+            "dns: {enable: true, listen: '127.0.0.1:1053'}",
+            "tun: {enable: true}",
+            "tproxy-port: 7891",
+            "port: bad",
+        ] {
+            assert!(RollbackPorts::prepare(format!("{BASE}{extra}").as_bytes()).is_none());
+        }
+        Ok(())
+    }
     const BASE: &str = "secret: test\nexternal-controller: 127.0.0.1:9090\nmixed-port: 7890\n";
     #[test]
     fn rollback_counts_dns_udp_and_secondary_loopback_ports() -> Result<(), &'static str> {

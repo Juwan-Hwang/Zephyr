@@ -4,7 +4,7 @@ mod choices;
 mod dependencies;
 pub use choices::Choices;
 pub use dependencies::{rollback_files, rollback_rule_files_valid};
-pub use listeners::rollback_listeners;
+pub use listeners::{rollback_listeners, RollbackPorts};
 pub mod dist;
 mod launch;
 mod listeners;

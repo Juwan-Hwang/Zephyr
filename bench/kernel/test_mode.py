@@ -5,7 +5,10 @@ import json
 import os
 from pathlib import Path
 import platform
+import subprocess
 import tempfile
+import threading
+import time
 import tomllib
 import unittest
 
@@ -26,6 +29,71 @@ def change(port, method, path, body):
 
 @unittest.skipUnless(os.environ.get('ZEPHYR_RELEASE_DIR'), 'requires pinned Linux archive')
 class Mode(unittest.TestCase):
+    def test_rollback_first_flow_waits_for_verified_mode_and_choice(self):
+        with tempfile.TemporaryDirectory() as home, receiver(b'D') as direct, \
+                receiver(b'A', direct.port) as a, receiver(b'B', direct.port) as b:
+            binary = Path(home) / 'mihomo'
+            pin = tomllib.loads(MANIFEST.read_text())['mihomo']
+            asset = pin['assets']['linux-' + platform.machine()]
+            archive = Path(os.environ['ZEPHYR_RELEASE_DIR']) / asset['name'].format(ver=pin['version'])
+            unpack(archive, asset, binary)
+            for mode, group, target in [('rule', 'choice', 'B'), ('global', 'GLOBAL', 'A')]:
+                mixed, control = ports(2)
+                source = json.loads(config(mixed, control, SECRET, [a, b], 'choice'))
+                source['mode'] = 'direct'
+                source['socks-port'] = 0
+                source['profile'] = {'store-selected': False}
+                source['proxy-groups'] = [{'name': 'choice', 'type': 'select', 'proxies': ['DIRECT', 'A', 'B']}]
+                path = Path(home) / 'closed.yaml'
+                path.write_text(json.dumps(source))
+                first = []
+                stop = threading.Event()
+
+                def first_flow():
+                    while not stop.is_set():
+                        try:
+                            with tunnel(mixed, direct.port) as fresh:
+                                first.append(request(fresh))
+                            return
+                        except ConnectionRefusedError:
+                            stop.wait(.002)
+                        except (OSError, EOFError, ValueError):
+                            first.append('failed')
+                            return
+
+                with subprocess.Popen([binary, '-d', '.', '-f', path.name], cwd=home, env={},
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+                    worker = threading.Thread(target=first_flow)
+                    worker.start()
+                    try:
+                        deadline = time.monotonic() + 45
+                        while process.poll() is None and time.monotonic() < deadline:
+                            try:
+                                if 'choice' in controller(control, '/proxies')['proxies']:
+                                    break
+                            except OSError:
+                                pass
+                            time.sleep(.01)
+                        else:
+                            self.fail('controller-only startup failed')
+                        self.assertEqual(controller(control, '/configs')['mode'], 'direct')
+                        self.assertEqual(controller(control, '/configs')['mixed-port'], 0)
+                        change(control, 'PUT', '/proxies/' + group, {'name': target})
+                        change(control, 'PATCH', '/configs', {'mode': mode})
+                        self.assertEqual(controller(control, '/proxies/' + group)['now'], target)
+                        self.assertEqual(controller(control, '/configs')['mode'], mode)
+                        self.assertEqual(first, [])
+                        change(control, 'PATCH', '/configs', {'mixed-port': mixed, 'socks-port': 0, 'port': 0})
+                        worker.join(TIMEOUT * 2)
+                        self.assertEqual(first, [target])
+                        with tunnel(mixed, direct.port) as fresh:
+                            self.assertEqual(request(fresh), target)
+                        self.assertEqual(direct.connections, 0)
+                    finally:
+                        stop.set()
+                        process.terminate()
+                        worker.join()
+
     def test_pinned_mode_and_selection_keep_established_flow(self):
         with tempfile.TemporaryDirectory() as home, receiver(b'D') as direct, \
                 receiver(b'A', direct.port) as a, receiver(b'B', direct.port) as b:
