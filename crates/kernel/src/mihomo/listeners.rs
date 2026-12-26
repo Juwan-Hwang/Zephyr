@@ -135,12 +135,11 @@ mod tests {
     use super::*;
     const BASE: &str = "secret: test\nexternal-controller: 127.0.0.1:9090\nmixed-port: 7890\n";
     #[test]
-    fn rollback_counts_dns_udp_and_secondary_loopback_ports() {
+    fn rollback_counts_dns_udp_and_secondary_loopback_ports() -> Result<(), &'static str> {
         let config = format!("{BASE}dns: {{enable: true, listen: '127.0.0.1:1053'}}\nlisteners: [{{type: mixed, listen: '127.0.0.1', port: 1234, udp: false}}]\n");
         let proxy = ProxyEndpoint::http(7890);
-        let Some(sockets) = rollback_listeners(&config, 9090, "test", proxy) else {
-            panic!("missing listeners")
-        };
+        let sockets =
+            rollback_listeners(&config, 9090, "test", proxy).ok_or("missing listeners")?;
         assert_eq!(sockets.len(), 6);
         for number in [1053, 7890] {
             assert!(sockets.contains(&(
@@ -161,5 +160,7 @@ mod tests {
         ] {
             assert!(rollback_listeners(&format!("{BASE}{extra}"), 9090, "test", proxy).is_none());
         }
+
+        Ok(())
     }
 }
