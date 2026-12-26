@@ -300,18 +300,18 @@ export function initTunToggle() {
             || (tunWriteGeneration === coreReplacements() && !coreReplacementInProgress());
 
         const initialRun = isMac ? null : bundledWriteRun();
-        /** @param {number|null} [requiredInstance] */
-        const applyLiveTun = async (requiredInstance = null) => {
+        /** @param {import('../kernel-client/session.js').RunRef|null} run */
+        const applyLiveTun = async run => {
             // Share the native config lock with full DNS overlay reloads.
             tunWriteGeneration = coreReplacements();
             const instance = await invoke(COMMANDS.GET_CORE_INSTANCE_REVISION).catch(() => {
                 throw new Error('TUN_RECORD_UNCONFIRMED: core identity unavailable');
             });
             if (!Number.isSafeInteger(instance)) throw new Error('TUN_RECORD_UNCONFIRMED: core identity unavailable');
-            if (requiredInstance !== null && requiredInstance !== instance) throw new Error('TUN_RECORD_RETIRED');
+            if (!run || run.instance !== instance) throw new Error('TUN_RECORD_RETIRED');
             tunWriteInstance = instance;
             if (!currentTunWrite()) throw new Error('TUN_RECORD_RETIRED');
-            await invoke(COMMANDS.APPLY_RUNTIME_TUN, { enable, expectedInstance: tunWriteInstance });
+            await invoke(COMMANDS.APPLY_RUNTIME_TUN, { enable, run });
             tunWriteAcknowledged = true;
 
             const observation = await readTunObservation().catch((error) => {
@@ -467,7 +467,7 @@ export function initTunToggle() {
                     }
                 }
             } else {
-                await applyLiveTun();
+                await applyLiveTun(initialRun);
             }
 
             if (!currentTunWrite()) {
@@ -642,7 +642,7 @@ export function initTunToggle() {
                             const next = bundledWriteRun();
                             if (!next || next.session !== initialRun.session || next.instance <= initialRun.instance
                                 || next.instance !== started.run?.instance) throw new Error('TUN_RECORD_RETIRED');
-                            await applyLiveTun(next.instance);
+                            await applyLiveTun(next);
                             if (!currentTunWrite()) throw new Error('TUN_RECORD_RETIRED');
                             appStore.set('isTunEnabled', true);
                             toggle.checked = true;

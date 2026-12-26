@@ -72,77 +72,51 @@ fn tun_config_lock_error(error: &str) -> String {
     format!("{marker}: {error}")
 }
 
-/// Apply only the live TUN value, serialized with full runtime DNS reloads.
-/// The caller confirms it through the controller before recording a preference.
+/// Serialize with handoff, mode recovery and config writes. A timed-out
+/// PATCH may still land, so revoke the affected delivery before unlocking.
 #[tauri::command]
-pub async fn apply_runtime_tun(
+pub(crate) async fn apply_runtime_tun(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     enable: bool,
-    expected_instance: Option<u64>,
+    run: crate::kernel::commands::ExpectedRun,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
-            .map_err(|error| tun_config_lock_error(&error))?;
-        if crate::prism::pipeline::core_start_in_progress() {
-            return Err("TUN_UPDATE_BUSY: core startup or reload is in progress".to_owned());
-        }
+    use crate::kernel::{commands, control::DispatchError};
+    const UNKNOWN: &str = "TUN_UPDATE_UNCONFIRMED: controller did not confirm the change";
+    const REFUSED: &str = "Core rejected TUN mode change";
+    const RETIRED: &str = "TUN_RECORD_RETIRED: the observed core is no longer current";
+    let request = zephyr_kernel::ClashDialect::Mihomo
+        .patch_tun(enable)
+        .ok_or(RETIRED)?;
+    commands::write_bundled(app, window, run, UNKNOWN, move |app, writer| {
         let state = app.state::<super::CoreState>();
-        let (port, secret, instance) = {
-            let core = crate::backend_event::lock_best_effort(&state.0);
-            if expected_instance.is_some_and(|expected| expected != core.instance_revision()) {
-                return Err("TUN_RECORD_RETIRED: the observed core is no longer current".to_owned());
-            }
-            require_confirmed_tun_runtime(&core)?;
-            (
-                core.last_port().ok_or("Core is stopped")?,
-                core.last_secret().to_owned(),
-                core.started_at(),
-            )
-        };
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(1))
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|error| error.to_string())?;
-        crate::kernel::control::ClashApi::new(port, &secret)
-            .patch_tun(&client, enable)?
-            .send()
-            .map_err(|error| {
-                if crate::config_manager::reload_may_still_land(&error) {
-                    let mut core = crate::backend_event::lock_best_effort(&state.0);
-                    let same_instance = core.last_port() == Some(port)
-                        && core.last_secret() == secret
-                        && core.started_at() == instance;
-                    if same_instance {
-                        core.mark_runtime_reload_unconfirmed();
-                    }
-                    drop(core);
-                    if same_instance {
-                        crate::speed_test::speed_test_cancel(None);
-                        crate::speed_test::lookup_exit_ip_cancel();
-                        crate::speed_test::notify_reloaded(&app);
-                    }
-                    format!("TUN_UPDATE_UNCONFIRMED: {}", error.without_url())
-                } else {
-                    error.without_url().to_string()
+        let expected = crate::backend_event::lock_best_effort(&state.0)
+            .run_ref()
+            .ok_or(RETIRED)?;
+        match writer.send(&request, Duration::from_secs(5)) {
+            Ok((status, _body)) if status.is_success() => Ok(()),
+            Ok((_status, _body)) => Err(REFUSED.to_owned()),
+            Err(DispatchError::Unsent) => Err(RETIRED.to_owned()),
+            Err(DispatchError::Unconfirmed) => {
+                let mut core = crate::backend_event::lock_best_effort(&state.0);
+                if core.run_ref() != Some(expected) {
+                    return Err(RETIRED.to_owned());
                 }
-            })?
-            .error_for_status()
-            .map_err(|error| error.without_url().to_string())?;
-        let core = crate::backend_event::lock_best_effort(&state.0);
-        if core.last_port() != Some(port)
-            || core.last_secret() != secret
-            || core.started_at() != instance
-            || crate::prism::pipeline::core_start_in_progress()
-        {
-            return Err("TUN_UPDATE_UNCONFIRMED: core changed during TUN update".to_owned());
+                core.mark_runtime_reload_unconfirmed();
+                drop(core);
+                crate::speed_test::speed_test_cancel(None);
+                crate::speed_test::lookup_exit_ip_cancel();
+                crate::speed_test::notify_reloaded(app);
+                Err(UNKNOWN.to_owned())
+            }
         }
-        drop(core);
-        Ok(())
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| match error.as_str() {
+        UNKNOWN | REFUSED | RETIRED => error,
+        commands::STALE_WRITE => RETIRED.to_owned(),
+        _ => tun_config_lock_error(&error),
+    })
 }
 
 /// TUN state the running core has confirmed after an override hot-reload,

@@ -468,6 +468,16 @@ describe('console TUN switch follows the home toggle', () => {
         expect(mirror.checked).toBe(true);
     });
 
+    it.each([null, { session: 'local', instance: 4, apply: 1 }])('refuses TUN for a missing or retired run %j', async run => {
+        vi.mocked(bundledWriteRun).mockReturnValueOnce(run);
+        const { home } = mount();
+        click(home);
+        await settle();
+        expect(home.indeterminate).toBe(true);
+        expect(mInvoke).not.toHaveBeenCalledWith('apply_runtime_tun', expect.anything());
+        expect(mConfirm).not.toHaveBeenCalled();
+    });
+
     it('stays on when the core accepts TUN', async () => {
         setPlatform('Mozilla/5.0 (X11; FreeBSD amd64)', 'FreeBSD amd64');
         mGetConfig.mockResolvedValue({ tun: { enable: true } });
@@ -479,7 +489,7 @@ describe('console TUN switch follows the home toggle', () => {
         expect(appStore.get('isTunEnabled')).toBe(true);
         expect(home.checked).toBe(true);
         expect(mirror.checked).toBe(true);
-        expect(mInvoke).toHaveBeenCalledWith('apply_runtime_tun', { enable: true, expectedInstance: 1 });
+        expect(mInvoke).toHaveBeenCalledWith('apply_runtime_tun', { enable: true, run: { session: 'local', instance: 1, apply: 1 } });
         expect(patchConfig).not.toHaveBeenCalled();
         expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 1 });
     });
