@@ -1540,7 +1540,7 @@ fn verify_stability(
 
 // Use real, distinct sockets for the protected route and the positive
 // control. A failed listener must never count as a successful rejection.
-async fn check_destination(
+pub(in crate::kernel) async fn check_destination(
     mixed: u16,
     receiver: &tokio::net::TcpListener,
     allowed: bool,
@@ -2362,7 +2362,7 @@ async fn official_cold_retry_reauthorizes_previous_snapshot_at_limit() -> TestRe
 
 type StreamPair = (tokio::net::TcpStream, tokio::net::TcpStream);
 
-async fn preserved_stream(mixed: u16) -> std::io::Result<StreamPair> {
+pub(in crate::kernel) async fn preserved_stream(mixed: u16) -> std::io::Result<StreamPair> {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     let receiver = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let target = receiver.local_addr()?;
@@ -2387,7 +2387,9 @@ async fn preserved_stream(mixed: u16) -> std::io::Result<StreamPair> {
     .await?
 }
 
-async fn prove_stream((mut client, mut peer): StreamPair) -> std::io::Result<()> {
+pub(in crate::kernel) async fn prove_stream(
+    (mut client, mut peer): StreamPair,
+) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     timeout(Duration::from_secs(5), async {
         client.write_all(b"after").await?;

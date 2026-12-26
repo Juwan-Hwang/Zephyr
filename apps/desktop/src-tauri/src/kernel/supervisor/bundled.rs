@@ -868,7 +868,7 @@ impl ClaimedRollback<'_> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::kernel) mod tests {
     use super::*;
     use std::{fs, net::TcpListener, path::PathBuf, process::Stdio, time::Duration};
     use zephyr_kernel::Platform;
@@ -967,6 +967,29 @@ pub(super) mod tests {
         mixed_port: u16,
         protected: Option<u16>,
     ) -> io::Result<(CoreData, Observation)> {
+        start_fixture(home, supervisor, mixed_port, protected, None).await
+    }
+
+    pub(in crate::kernel) async fn switch_fixture(
+        home: &Path,
+        blocked: u16,
+        local_rule: bool,
+    ) -> io::Result<CoreData> {
+        let (supervisor, _events) = Supervisor::channel();
+        let (core, previous) =
+            start_fixture(home, &supervisor, 0, Some(blocked), Some(local_rule)).await?;
+        let until = Instant::now() + Duration::from_secs(5);
+        select(previous.verified(), "DIRECT", until).await?;
+        Ok(core)
+    }
+
+    async fn start_fixture(
+        home: &Path,
+        supervisor: &Supervisor,
+        mixed_port: u16,
+        protected: Option<u16>,
+        switch_local_rule: Option<bool>,
+    ) -> io::Result<(CoreData, Observation)> {
         let descriptor = Kernel::default().descriptor();
         let name = descriptor.primary_binary_name(Platform::current());
         let exe = home.join(name);
@@ -979,12 +1002,30 @@ pub(super) mod tests {
         let proxy = ProxyEndpoint::http(mixed.local_addr()?.port());
         let rules = RULES;
         let local = home.join("local.yaml");
-        fs::write(&local, rules)?;
-        let pins = BTreeMap::from([("local.yaml".to_owned(), Sha256::digest(rules).into())]);
+        let pins = if switch_local_rule == Some(false) {
+            BTreeMap::new()
+        } else {
+            fs::write(&local, rules)?;
+            BTreeMap::from([("local.yaml".to_owned(), Sha256::digest(rules).into())])
+        };
         let (profile, secret, config) = if let Some(blocked) = protected {
             let secret = "abcdefghijklmnopqrstuvwxyz012345";
             let text = format!("external-controller: 127.0.0.1:{port}\nsecret: {secret}\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nproxies: [{{name: Other, type: http, server: 127.0.0.1, port: 1}}]\nproxy-groups: [{{name: Route, type: select, proxies: [Other,DIRECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: ./local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','DST-PORT,{blocked},REJECT','NETWORK,UDP,REJECT','MATCH,Route']\n", proxy.port);
-            ("test", secret, text)
+            let profile = if switch_local_rule.is_some() {
+                "test.yaml"
+            } else {
+                "test"
+            };
+            let text = if switch_local_rule == Some(false) {
+                text.lines()
+                    .filter(|line| !line.starts_with("rule-providers:"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .replace("'RULE-SET,local,REJECT',", "")
+            } else {
+                text
+            };
+            (profile, secret, text)
         } else {
             let config = format!(
             "external-controller: 127.0.0.1:{port}\nsecret: fixture\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nhosts: {{blocked.invalid: 127.0.0.1, allowed.invalid: 127.0.0.1}}\nproxy-providers: {{P: {{type: inline, payload: [{{name: Local, type: http, server: 127.0.0.1, port: 1}}]}}}}\nproxy-groups: [{{name: Route, type: select, use: [P], proxies: [REJECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: ./local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','MATCH,DIRECT']\n",
@@ -1021,7 +1062,11 @@ pub(super) mod tests {
         let mut text = AcceptedText::new(config.as_str());
         text.profile = Some(Arc::new(ProfileSource {
             name: profile.to_owned(),
-            original: "# preserved\r\nmode: rule\r\n".to_owned(),
+            original: if switch_local_rule.is_some() {
+                config.clone()
+            } else {
+                "# preserved\r\nmode: rule\r\n".to_owned()
+            },
         }));
         core.record_applied(
             Some(text),
@@ -1040,11 +1085,12 @@ pub(super) mod tests {
         // A reload of identical bytes on this process still invalidates an
         // observation. Reacquire authority before exercising retirement.
         let text = core.applied().ok_or_else(stale)?.text.as_ref().clone();
+        let yaml = serde_yaml::from_str(&config).map_err(io::Error::other)?;
         core.record_applied(
             Some(text),
             None,
             zephyr_kernel::RenderReport::default(),
-            EffectiveDns::default(),
+            EffectiveDns::read(&yaml, false),
         );
         assert!(!verified.current(&core));
         let verified = Capture::read(&core)

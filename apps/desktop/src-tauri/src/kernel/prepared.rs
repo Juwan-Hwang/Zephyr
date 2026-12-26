@@ -488,7 +488,7 @@ pub(crate) async fn switch_kernel(
 ) -> Result<admission::HandoffResult, native::ActivationFailure> {
     #[cfg(target_os = "linux")]
     {
-        native::activate(app, &plan_id, switch::Switch::prepare, switch::Switch::run).await
+        native::activate(app, &plan_id, switch::Switch::prompt, switch::Switch::run).await
     }
     #[cfg(not(target_os = "linux"))]
     {

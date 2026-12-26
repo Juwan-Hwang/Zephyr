@@ -48,7 +48,17 @@ This will stop the current process and interrupt its connections. Zephyr will ke
 }
 
 impl Switch {
-    pub(super) fn prepare(app: &AppHandle, id: Uuid) -> Result<Self, Error> {
+    pub(super) fn prompt(app: &AppHandle, id: Uuid) -> Result<Self, Error> {
+        Self::prepare(app, id, |message| {
+            app.dialog()
+                .message(message)
+                .title(format!("Zephyr · {}", NATIVE.id()))
+                .buttons(MessageDialogButtons::OkCancel)
+                .blocking_show()
+        })
+    }
+
+    fn prepare(app: &AppHandle, id: Uuid, ask: impl Fn(String) -> bool) -> Result<Self, Error> {
         install::developer_access().map_err(|_disabled| Issue::Unavailable)?;
         eligible(app)?;
         let previews = app.state::<Previews>();
@@ -82,13 +92,7 @@ impl Switch {
                 claim.check().map_err(Issue::from)?;
                 base.require(Base::read(app)?)
             },
-            |message| {
-                app.dialog()
-                    .message(message)
-                    .title(format!("Zephyr · {}", NATIVE.id()))
-                    .buttons(MessageDialogButtons::OkCancel)
-                    .blocking_show()
-            },
+            ask,
         )?;
         drop(dialog);
         let admission = PreparedChange::verify_claim(app, claim, Some(&current), accepted_stale)?;
@@ -176,3 +180,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod live;

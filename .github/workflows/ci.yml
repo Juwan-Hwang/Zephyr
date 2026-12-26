@@ -205,7 +205,7 @@ jobs:
         run: |
           success=0
           for i in 1 2 3; do
-            if sudo apt-get update -y && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils; then
+            if sudo apt-get update -y && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils xvfb xauth; then
               success=1
               break
             elif [ "$i" -lt 3 ]; then
@@ -237,13 +237,19 @@ jobs:
           python3 scripts/kernel_manifest.py fetch-host-mihomo "$ZEPHYR_RELEASE_DIR"
           gzip -dc "$ZEPHYR_RELEASE_DIR"/mihomo-linux-*.gz > "$ZEPHYR_RELEASE_DIR/mihomo"
           chmod 700 "$ZEPHYR_RELEASE_DIR/mihomo"
-          cargo llvm-cov --workspace --locked --no-report --lib -j 2 -- \
+          export XDG_DATA_HOME="$RUNNER_TEMP/zephyr-test-data"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/zephyr-test-settings"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/zephyr-test-cache"
+          mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+          xvfb-run -a cargo llvm-cov --workspace --locked --no-report --lib -j 2 -- \
             --ignored --exact --color never --test-threads=1 \
             kernel::providers::tests::official_managed_dependencies_are_pinned_before_check \
             kernel::supervisor::bundled::tests::official_global_requires_the_requested_proxy_before_activation \
             kernel::supervisor::bundled::tests::official_primary_requires_exact_accepted_generation \
             kernel::supervisor::recovery::tests::official_abandoned_admission_removes_plaintext \
             kernel::supervisor::extension_tests::official_bundled_selection_survives_managed_handoff \
+            kernel::supervisor::extension_tests::official_bundled_selection_with_runtime_mode_change \
+            kernel::prepared::switch::live::official_switch_preview_enforces_frontend_grants \
             kernel::supervisor::extension_tests::official_bundled_native_managed_chain_restores_only_stable \
             kernel::supervisor::extension_tests::official_native_recovery \
             kernel::supervisor::extension_tests::official_cold_recovery_stop_during_last_authorization \
@@ -253,7 +259,7 @@ jobs:
             kernel::supervisor::extension_tests::official_checked_child_retains_lease_until_exit \
             kernel::supervisor::extension_tests::official_fake_addresses_follow_profile_across_checked_restarts \
             | tee "$RUNNER_TEMP/desktop-kernel-check.log"
-          grep -F 'test result: ok. 13 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/desktop-kernel-check.log"
+          grep -F 'test result: ok. 15 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/desktop-kernel-check.log"
 
       - name: Run Rust tests (debug, with coverage)
         # cargo-llvm-cov runs the same test suite under coverage

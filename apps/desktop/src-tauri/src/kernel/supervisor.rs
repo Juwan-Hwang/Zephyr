@@ -13,7 +13,7 @@ use zephyr_kernel_install::{CheckedConfig, RuntimeLease};
 #[cfg(target_os = "linux")]
 pub mod bundled;
 #[cfg(all(test, target_os = "linux"))]
-mod extension_tests;
+pub(crate) mod extension_tests;
 #[cfg(target_os = "linux")]
 pub(crate) mod foreground;
 #[cfg(target_os = "linux")]

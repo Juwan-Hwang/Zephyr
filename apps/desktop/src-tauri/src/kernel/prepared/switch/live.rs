@@ -1,0 +1,111 @@
+//! The production preflight and claim with the native consent dialog supplied
+//! by the test. Neither the webview nor this test grants access to local files.
+use super::{check, CoreState, Previews, Switch, Uuid, NATIVE};
+use crate::{
+    core_manager::{resolve_app_paths, CoreData},
+    kernel::supervisor::{
+        bundled::tests::switch_fixture,
+        extension_tests::{check_destination, preserved_stream, prove_stream},
+    },
+    Settings, SettingsState,
+};
+use std::{fs, io, path::Path, sync::Mutex};
+use tauri::Manager as _;
+use zephyr_kernel::extension::pinned_plan;
+use zephyr_kernel_install::StagedBuild;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn install(root: &Path) -> TestResult {
+    let plan = pinned_plan(NATIVE)?;
+    let filename = plan.url.path().rsplit('/').next().ok_or("archive")?;
+    let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+    let archive = fs::read(Path::new(&releases).join(filename))?;
+    StagedBuild::pinned(root, NATIVE, &archive)?.install()?;
+    Ok(())
+}
+
+async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
+    let paths = resolve_app_paths(app)?;
+    let blocked = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let allowed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let core = switch_fixture(&paths.core_dir, blocked.local_addr()?.port(), local).await?;
+    let profile = core.profile_input().ok_or("unconfirmed source")?;
+    let source = profile.profile.as_ref().ok_or("missing profile")?;
+    fs::write(
+        paths.profiles_dir.join(&source.name),
+        source.original.as_bytes(),
+    )?;
+    let run = core.run_ref().ok_or("missing run")?;
+    let mixed = core.last_proxy_endpoint().ok_or("missing endpoint")?.port;
+    let state = app.state::<CoreState>();
+    *state.0.lock().unwrap() = core;
+    let tunnel = preserved_stream(mixed).await?;
+    let ready = check::preflight_kernel(
+        app.clone(),
+        check::Intent::Switch { kind: NATIVE },
+        tauri::ipc::Channel::new(|_| Ok(())),
+    )
+    .await;
+    if local {
+        let Err(blocked) = ready else {
+            panic!("ungranted rule file was accepted")
+        };
+        assert_eq!(serde_json::to_value(blocked)?, "missing_permission");
+    } else {
+        let ready =
+            ready.map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+        let id = Uuid::parse_str(&ready.plan_id)?;
+        let host = app.clone();
+        tokio::task::spawn_blocking(move || {
+            let plan = Switch::prepare(&host, id, |_| true)
+                .map_err(|issue| io::Error::other(format!("{issue:?}")))?;
+            assert!(Switch::prepare(&host, id, |_| panic!("second consent")).is_err());
+            drop(plan);
+            Ok::<_, io::Error>(())
+        })
+        .await??;
+    }
+    assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+    prove_stream(tunnel).await?;
+    check_destination(mixed, &allowed, true).await?;
+    check_destination(mixed, &blocked, false).await?;
+    let child = state.0.lock().unwrap().take_process().ok_or("retired")?;
+    child.terminate()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and both pinned Linux release builds"]
+async fn official_switch_preview_enforces_frontend_grants() -> TestResult {
+    let data = std::env::var_os("XDG_DATA_HOME").ok_or("isolated data home")?;
+    let dir = tempfile::Builder::new()
+        .prefix("org.zephyr.test.")
+        .tempdir_in(data)?;
+    let mut context = tauri::generate_context!();
+    context.config_mut().identifier = dir
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    context.config_mut().app.windows.clear();
+    let settings = Settings {
+        last_config: Some("test.yaml".to_owned()),
+        ..Settings::default()
+    };
+    let app = tauri::Builder::default()
+        .any_thread()
+        .manage(CoreState(Mutex::new(CoreData::new())))
+        .manage(SettingsState(Mutex::new(settings).into()))
+        .manage(Previews::default())
+        .build(context)?;
+    let paths = resolve_app_paths(app.handle())?;
+    assert_eq!(paths.app_data_dir, dir.path());
+    fs::create_dir_all(&paths.core_dir)?;
+    fs::create_dir_all(&paths.profiles_dir)?;
+    install(&dir.path().join("kernels"))?;
+    preview(app.handle(), false).await?;
+    preview(app.handle(), true).await?;
+    Ok(())
+}
