@@ -102,6 +102,8 @@ pub mod session;
 pub struct CoreData {
     extension: Option<session::ExtensionSession>,
     process: Option<ManagedChild>,
+    #[cfg(any(test, target_os = "macos"))]
+    privileged: Option<crate::kernel::supervisor::OwnedPid>,
     last_secret: String,
     last_config_path: Option<String>,
     last_custom_args: Option<Vec<String>>,
@@ -130,6 +132,8 @@ impl CoreData {
         Self {
             extension: None,
             process: None,
+            #[cfg(any(test, target_os = "macos"))]
+            privileged: None,
             last_secret: String::new(),
             last_config_path: None,
             last_custom_args: None,
@@ -150,6 +154,24 @@ impl CoreData {
     pub const fn process(&self) -> Option<&ManagedChild> {
         self.process.as_ref()
     }
+    /// Only the privileged launch or verified adoption can bind an owner.
+    /// A live receipt read later cannot establish a new owner's authority.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) const fn privileged_owner(&self) -> Option<crate::kernel::supervisor::OwnedPid> {
+        self.privileged
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) const fn bind_privileged(&mut self, owner: crate::kernel::supervisor::OwnedPid) {
+        if self.privileged.is_none()
+            && self.extension.is_none()
+            && self.process.is_none()
+            && self.started_at.is_some()
+        {
+            self.privileged = Some(owner);
+        }
+    }
+
     #[must_use]
     pub const fn take_process(&mut self) -> Option<ManagedChild> {
         if self.extension.is_some() {
@@ -313,6 +335,10 @@ impl CoreData {
 
     pub fn set_process(&mut self, p: Option<ManagedChild>) {
         if self.extension.is_none() {
+            #[cfg(any(test, target_os = "macos"))]
+            if p.is_some() {
+                self.privileged = None;
+            }
             self.process = p;
         }
     }
@@ -381,6 +407,10 @@ impl CoreData {
             return;
         }
         if self.started_at != t {
+            #[cfg(any(test, target_os = "macos"))]
+            {
+                self.privileged = None;
+            }
             self.applied = None;
             self.instance_revision = self.instance_revision.wrapping_add(1);
             self.runtime_reload_unconfirmed = false;

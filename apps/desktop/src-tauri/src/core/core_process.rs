@@ -3530,6 +3530,7 @@ async fn start_core_locked(
         active_config_name: Option<String>,
         port: u16,
         proxy_endpoint: Option<ProxyEndpoint>,
+        owner: crate::kernel::supervisor::OwnedPid,
         replacement_confirmed: bool,
     ) {
         let previous_started_at = lock.started_at();
@@ -3541,12 +3542,13 @@ async fn start_core_locked(
         lock.set_last_port(Some(port));
         lock.set_last_proxy_endpoint(proxy_endpoint);
         lock.set_last_log_path(Some(get_tun_log_path()));
-        let started_at = if replacement_confirmed {
+        let started_at = if replacement_confirmed || lock.privileged_owner() != Some(owner) {
             Some(std::time::Instant::now())
         } else {
             previous_started_at.or_else(|| Some(std::time::Instant::now()))
         };
         lock.set_started_at(started_at);
+        lock.bind_privileged(owner);
         if preserve_unknown {
             lock.mark_runtime_reload_unconfirmed();
         }
@@ -3615,6 +3617,7 @@ async fn start_core_locked(
                 active_config_name.clone(),
                 config_port,
                 proxy_endpoint,
+                recorded.ok_or("Privileged launch receipt unavailable")?,
                 false,
             );
         }
@@ -3751,7 +3754,7 @@ async fn start_core_locked(
         if user_stopped() {
             return Err(CORE_STOPPED_BEFORE_START.to_owned());
         }
-        let secret = match restart_core_as_root(
+        let (secret, owner) = match restart_core_as_root(
             &app,
             true,
             startup_stop_epoch,
@@ -3861,6 +3864,7 @@ async fn start_core_locked(
                             active_config_name.clone(),
                             config_port,
                             proxy_port,
+                            observed.ok_or("Privileged launch receipt unavailable")?,
                             replacement_confirmed,
                         );
                     }
@@ -4002,6 +4006,7 @@ async fn start_core_locked(
                 active_config_name.clone(),
                 config_port,
                 proxy_port,
+                owner,
                 true,
             );
         }

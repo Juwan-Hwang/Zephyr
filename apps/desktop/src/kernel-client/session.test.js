@@ -370,6 +370,27 @@ describe('host invalidations and heartbeat reconciliation', () => {
         expect(fetch.mock.calls[0][1].headers.Authorization).toBe('Bearer new-token');
     });
 
+    it('revokes a lost privileged owner before rereading and ignores a delayed revocation on a reused port', async () => {
+        const pending = Promise.withResolvers();
+        const invoke = vi.fn().mockResolvedValueOnce(snapshot(3, 1, first)).mockReturnValueOnce(pending.promise);
+        const client = await setup(invoke);
+        const { info } = await client.refreshKernelSession();
+        const api = await import('../api.js');
+        const pass = api.getLatencyTestSignal();
+        const hint = { state: 'revoked', run: info.run };
+        const refresh = client.reconcileKernelSession('heartbeat', hint);
+        expect(pass.aborted).toBe(true);
+        await expect(client.getConnections()).rejects.toThrow('unavailable');
+        expect(fetch).not.toHaveBeenCalled();
+        pending.resolve(snapshot(4, 1, second));
+        await refresh;
+        await client.reconcileKernelSession('heartbeat', hint);
+        await client.reconcileKernelSession('heartbeat', { state: 'revoked', run: snapshot(4, 0).info.run });
+        expect(invoke).toHaveBeenCalledTimes(2);
+        await client.getConnections();
+        expect(fetch.mock.calls[0][1].headers.Authorization).toBe('Bearer new-token');
+    });
+
     it('closes a missed stop without polling a stopped session for credentials', async () => {
         const stopped = snapshot(3, 0, null);
         Object.assign(stopped.info, { run: null, evidence: { level: 'stopped' } });

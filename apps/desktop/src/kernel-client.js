@@ -40,6 +40,14 @@ export async function reconcileKernelSession(source, payload) {
     const previous = currentKernelSession()?.info;
     const live = previous?.run;
     if (source === 'heartbeat') {
+        if (payload?.state === 'revoked') {
+            // Only invalidate the exact generation the host inspected. A late
+            // result cannot close a replacement on the same controller port.
+            if (!validRun(payload.run) || !live || !covers(live, payload.run) || !covers(payload.run, live)) return;
+            if (coreReplacementInProgress()) return replaceControllerSession(null);
+            await refreshKernelSession({ invalidate: true, notify: true });
+            return;
+        }
         if (!payload || readingKernelSession() || coreReplacementInProgress()) return;
         if (payload.state === 'active') {
             if (!validRun(payload.run) || (live && (!covers(payload.run, live) || covers(live, payload.run)))) return;

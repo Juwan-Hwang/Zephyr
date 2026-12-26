@@ -391,6 +391,18 @@ pub(super) async fn managed_root(core_path: &std::path::Path) -> Result<Option<O
         .map_err(|err| format!("Cannot inspect kernel launch record: {err}"))?
 }
 
+/// A heartbeat must not block the webview or hold lifecycle locks across
+/// receipt I/O. An unavailable, late or malformed record grants no access.
+#[cfg(target_os = "macos")]
+pub(crate) async fn current_root() -> Option<OwnedPid> {
+    let exe = last_root_core_exe()?;
+    let owner = tokio::time::timeout(Duration::from_secs(1), managed_root(&exe))
+        .await
+        .ok()?
+        .ok()??;
+    is_tun_mode().then_some(owner)
+}
+
 /// Write back the run config the still-running core was started with, after a
 /// privileged restart failed without the script having run.
 #[cfg(target_os = "macos")]
@@ -529,17 +541,17 @@ pub fn cancel_pending_root_start() {
 
 /// Restart mihomo core with root privileges on macOS for TUN mode
 /// This is required because creating /dev/utun devices needs root access
-/// Returns the secret for frontend to update
+/// Return the controller credential and the owner verified at launch to the host.
 #[cfg(target_os = "macos")]
 pub async fn restart_core_as_root(
     app: &AppHandle,
     enable_tun: bool,
     stop_epoch: u64,
     staged_candidate: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-) -> Result<String, RootStartError> {
+) -> Result<(String, OwnedPid), RootStartError> {
     restart_core_as_root_with_config(app, enable_tun, stop_epoch, Some(staged_candidate))
         .await
-        .map(|(secret, _)| secret)
+        .map(|(secret, _, owner)| (secret, owner))
 }
 
 #[cfg(target_os = "macos")]
@@ -548,7 +560,7 @@ async fn restart_core_as_root_with_config(
     enable_tun: bool,
     stop_epoch: u64,
     staged_candidate: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
-) -> Result<(String, String), RootStartError> {
+) -> Result<(String, String, OwnedPid), RootStartError> {
     let paths = resolve_app_paths(app)?;
     let core_path = get_core_exe_path(app)?;
     ensure_executable(&core_path)?;
@@ -884,7 +896,7 @@ async fn restart_core_as_root_with_config(
 
     // Bind the final readiness check to the same new process on both sides
     // of authentication. Never trust a replacement that arrived mid-probe.
-    let mut bound = false;
+    let mut bound = None;
     for _ in 0..10 {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let before = managed_root(&core_path)
@@ -901,14 +913,17 @@ async fn restart_core_as_root_with_config(
             )
             .await
         {
-            bound = before
+            if before
                 == managed_root(&core_path)
                     .await
-                    .map_err(RootStartError::ScriptRanPortBindTimeout)?;
+                    .map_err(RootStartError::ScriptRanPortBindTimeout)?
+            {
+                bound = before;
+            }
             break;
         }
     }
-    if !bound {
+    let Some(owner) = bound else {
         let core_path_for_kill = core_path.clone();
         let kill_res = tokio::task::spawn_blocking(move || {
             kill_managed_root_mihomo_as_root_verified(Some(&core_path_for_kill))
@@ -920,7 +935,7 @@ async fn restart_core_as_root_with_config(
         return Err(RootStartError::ScriptRanPortBindTimeout(
             "Root mihomo started but its controller did not answer in time".to_owned(),
         ));
-    }
+    };
 
     // Mark TUN mode as active
     set_tun_mode(true);
@@ -928,7 +943,7 @@ async fn restart_core_as_root_with_config(
     // still identify it if the binary is replaced or removed.
     record_root_core_exe(&core_path);
 
-    Ok((secret, updated))
+    Ok((secret, updated, owner))
 }
 
 /// On non-macOS platforms, this is a no-op
@@ -2252,7 +2267,7 @@ pub fn init_tun_mode_from_config(app: &AppHandle) -> Result<(), String> {
 }
 
 /// Tauri command to restart mihomo core with root privileges on macOS for TUN mode
-/// Returns the secret for frontend to update
+/// Only return the published generation to the frontend.
 #[tauri::command]
 #[cfg(target_os = "macos")]
 pub async fn restart_core_as_root_cmd(
@@ -2317,13 +2332,13 @@ pub async fn restart_core_as_root_cmd(
     // restart is not recovered (that would start the core they stopped),
     // and a root core it brought up is adopted only to be stopped again.
     if user_stopped() {
-        if let Ok((secret, launch_content)) = &restarted {
-            adopt_toggled_root_core(&app, secret, launch_content).await;
+        if let Ok((secret, launch_content, owner)) = &restarted {
+            adopt_toggled_root_core(&app, secret, launch_content, *owner).await;
             return stop_root_core_after_user_stop(&app).await;
         }
         return Err(super::core_process::CORE_STOPPED_MEANWHILE.to_owned());
     }
-    let (secret, launch_content) = restarted.map_err(|e| {
+    let (secret, launch_content, owner) = restarted.map_err(|e| {
         // Preserve the "script ran" classification across the string boundary.
         // `root_start_failed` is what makes the frontend run its recovery: for
         // these variants the script already killed the user's core, so reporting
@@ -2335,7 +2350,7 @@ pub async fn restart_core_as_root_cmd(
             e.to_string()
         }
     })?;
-    adopt_toggled_root_core(&app, &secret, &launch_content).await;
+    adopt_toggled_root_core(&app, &secret, &launch_content, owner).await;
     // A stop that ran while the adoption awaited the old child's exit found
     // no root core to stop yet, and the adoption then marked it running:
     // stop it now, as when the stop came during the authorization.
@@ -2397,7 +2412,12 @@ async fn stop_root_core_after_user_stop(app: &AppHandle) -> Result<super::CoreSt
 /// stopped, the next non-forced start cannot reuse the root core (and prompts
 /// for administrator rights again), and the system proxy has no endpoint.
 #[cfg(target_os = "macos")]
-async fn adopt_toggled_root_core(app: &AppHandle, secret: &str, launch_content: &str) {
+async fn adopt_toggled_root_core(
+    app: &AppHandle,
+    secret: &str,
+    launch_content: &str,
+    owner: OwnedPid,
+) {
     let tracked = {
         let state = app.state::<super::CoreState>();
         let mut guard = crate::backend_event::lock_best_effort(&state.0);
@@ -2425,6 +2445,7 @@ async fn adopt_toggled_root_core(app: &AppHandle, secret: &str, launch_content: 
         guard.set_last_custom_args(None);
         guard.set_last_log_path(Some(get_tun_log_path()));
         guard.set_started_at(Some(std::time::Instant::now()));
+        guard.bind_privileged(owner);
         (guard.last_port(), guard.started_at())
     };
     let app_for_listener = app.clone();

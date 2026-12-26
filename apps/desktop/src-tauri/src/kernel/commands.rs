@@ -38,10 +38,62 @@ impl ExpectedRun {
 pub(crate) enum SessionHint {
     Stopped,
     Unconfirmed,
-    Active { run: RunRef },
+    Active {
+        run: RunRef,
+    },
+    #[cfg(any(test, target_os = "macos"))]
+    Revoked {
+        run: RunRef,
+    },
 }
 
 impl SessionHint {
+    #[cfg(any(test, target_os = "macos"))]
+    fn after_receipt(
+        core: &CoreData,
+        run: RunRef,
+        observed: Option<super::supervisor::OwnedPid>,
+    ) -> Option<Self> {
+        if core.run_ref() != Some(run)
+            || core.process().is_some()
+            || core.extension_session().is_some()
+        {
+            return None;
+        }
+        Some(
+            if observed.is_some()
+                && observed == core.privileged_owner()
+                && !core.runtime_reload_unconfirmed()
+                && core.started_at().is_some()
+                && core.instance_revision() == run.instance
+            {
+                Self::Active { run }
+            } else {
+                Self::Revoked { run }
+            },
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn heartbeat(state: &CoreState) -> Option<Self> {
+        use crate::core_manager::core::{tun_manager, CORE_START_LOCK};
+        let run = {
+            let _start = CORE_START_LOCK.try_lock().ok()?;
+            let core = state.0.try_lock().ok()?;
+            if core.process().is_some()
+                || core.extension_session().is_some()
+                || core.run_ref().is_none()
+            {
+                return Self::sample(&core);
+            }
+            core.run_ref()?
+        };
+        let observed = tun_manager::current_root().await;
+        let _start = CORE_START_LOCK.try_lock().ok()?;
+        let core = state.0.try_lock().ok()?;
+        Self::after_receipt(&core, run, observed)
+    }
+
     pub(crate) fn sample(core: &CoreData) -> Option<Self> {
         if core.runtime_reload_unconfirmed() {
             return Some(Self::Unconfirmed);
@@ -58,9 +110,8 @@ impl SessionHint {
         }
         let registered = match core.process() {
             Some(child) => child.primary_registered(run)?,
-            // Privileged macOS processes have a separate receipt. Only the
-            // authorized reader can verify it with a controller challenge.
-            None => cfg!(target_os = "macos") && core.extension_session().is_none(),
+            // A childless process needs independent proof from its launch.
+            None => false,
         };
         Some(if registered {
             Self::Active { run }
@@ -286,10 +337,11 @@ fn main_document(label: &str, url: &url::Url) -> bool {
 // launch receipt, authenticated controller and same receipt again without
 // holding the state mutex or blocking a concurrent ordinary launch.
 #[cfg(target_os = "macos")]
-async fn privileged(state: &CoreState) -> Result<Option<(RunRef, Controller)>, &'static str> {
+async fn privileged(
+    state: &CoreState,
+) -> Result<Option<(RunRef, super::supervisor::OwnedPid, Controller)>, &'static str> {
     use crate::core_manager::core::{core_process, tun_manager};
-    use crate::kernel::supervisor::macos_root;
-    let (run, controller) = {
+    let (run, owner, controller) = {
         let core = state.0.lock().map_err(|_lock| "unavailable")?;
         if core.process().is_some()
             || core.extension_session().is_some()
@@ -301,28 +353,24 @@ async fn privileged(state: &CoreState) -> Result<Option<(RunRef, Controller)>, &
         let port = core.last_port().ok_or("unavailable")?;
         (
             core.run_ref().ok_or("unavailable")?,
+            core.privileged_owner().ok_or("unavailable")?,
             Controller::new(port, core.last_secret()).ok_or("unavailable")?,
         )
     };
-    let exe = tun_manager::last_root_core_exe().ok_or("unavailable")?;
-    let receipt = || {
-        macos_root::recorded(&exe)
-            .ok()
-            .flatten()
-            .ok_or("unavailable")
-    };
-    let before = receipt()?;
+    if tun_manager::current_root().await != Some(owner) {
+        return Err("unavailable");
+    }
     if !core_process::authenticated_health_check_once(
         controller.port,
         &controller.secret,
         std::time::Duration::from_secs(2),
     )
     .await
-        || before != receipt()?
+        || tun_manager::current_root().await != Some(owner)
     {
         return Err("unavailable");
     }
-    Ok(Some((run, controller)))
+    Ok(Some((run, owner, controller)))
 }
 
 #[tauri::command]
@@ -347,9 +395,10 @@ pub(crate) async fn get_kernel_session(
     let session = {
         let core = state.0.lock().map_err(|_lock| "unavailable")?;
         #[cfg(target_os = "macos")]
-        let session = if let Some((run, controller)) = root {
+        let session = if let Some((run, owner, controller)) = root {
             let info = KernelInfo::snapshot(&core, default);
             if info.run != Some(run)
+                || core.privileged_owner() != Some(owner)
                 || info.kind != KernelKind::Mihomo
                 || core.process().is_some()
                 || core.last_port() != Some(controller.port)
@@ -421,8 +470,9 @@ pub(crate) async fn write_bundled<T: Send + 'static>(
                 return false;
             }
             #[cfg(target_os = "macos")]
-            if let Some((verified, controller)) = &root {
+            if let Some((verified, owner, controller)) = &root {
                 return run == *verified
+                    && core.privileged_owner() == Some(*owner)
                     && core.process().is_none()
                     && core.last_port() == Some(controller.port)
                     && core.last_secret() == controller.secret
@@ -483,6 +533,48 @@ pub(crate) fn get_kernel_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privileged_heartbeat_cannot_adopt_a_reused_pid_or_revoke_a_later_run() {
+        use crate::kernel::supervisor::OwnedPid;
+        let mut core = CoreData::new();
+        let owner = OwnedPid {
+            pid: 4242,
+            started_at: 12,
+        };
+        let replacement = OwnedPid {
+            started_at: 13,
+            ..owner
+        };
+        let start = std::time::Instant::now();
+        core.set_started_at(Some(start));
+        core.bind_privileged(owner);
+        core.bind_privileged(replacement);
+        assert_eq!(core.privileged_owner(), Some(owner));
+        core.set_confirmed_runtime_config(Some("mode: rule".to_owned()));
+        let run = core.run_ref().unwrap();
+        assert_eq!(SessionHint::sample(&core), Some(SessionHint::Unconfirmed));
+        assert_eq!(
+            SessionHint::after_receipt(&core, run, Some(owner)),
+            Some(SessionHint::Active { run })
+        );
+        for observed in [None, Some(replacement)] {
+            assert_eq!(
+                SessionHint::after_receipt(&core, run, observed),
+                Some(SessionHint::Revoked { run })
+            );
+        }
+        core.set_confirmed_runtime_config(Some("mode: global".to_owned()));
+        assert_eq!(core.privileged_owner(), Some(owner));
+        assert_eq!(SessionHint::after_receipt(&core, run, None), None);
+        core.set_started_at(Some(start + std::time::Duration::from_secs(1)));
+        assert!(core.privileged_owner().is_none());
+        core.bind_privileged(replacement);
+        core.set_confirmed_runtime_config(Some("mode: rule".to_owned()));
+        assert_eq!(SessionHint::after_receipt(&core, run, Some(owner)), None);
+        core.set_started_at(None);
+        assert!(core.privileged_owner().is_none());
+    }
 
     #[test]
     fn writes_bind_the_exact_session_process_and_apply_even_on_a_reused_port(

@@ -2540,6 +2540,7 @@ pub(crate) fn persist_settings(app: &tauri::AppHandle, settings: &Settings) -> R
 ///
 /// Record liveness first. Sample the public run identifier without waiting
 /// on lifecycle work. A busy slot skips the hint for this heartbeat.
+#[cfg(not(target_os = "macos"))]
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 fn heartbeat(
@@ -2552,6 +2553,15 @@ fn heartbeat(
     let _start = core_manager::core::CORE_START_LOCK.try_lock().ok()?;
     let slot = core.0.try_lock().ok()?;
     kernel::commands::SessionHint::sample(&slot)
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn heartbeat(app: tauri::AppHandle) -> Option<kernel::commands::SessionHint> {
+    app.state::<WebviewHealth>()
+        .last_heartbeat_ms
+        .store(monotonic_ms(), Ordering::Relaxed);
+    kernel::commands::SessionHint::heartbeat(&app.state::<CoreState>()).await
 }
 
 #[tauri::command]
