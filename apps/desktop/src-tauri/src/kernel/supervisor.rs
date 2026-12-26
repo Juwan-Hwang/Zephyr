@@ -699,6 +699,53 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn replacement_listener_receives_neither_credentials_nor_writes() -> std::io::Result<()> {
+        use crate::kernel::control::ready::{interactive, DispatchError};
+        use tokio::{io::AsyncReadExt as _, net::TcpListener, time::Instant};
+        use zephyr_kernel::ClashRequest;
+        let (supervisor, _rx) = Supervisor::channel();
+        let (child, _input) = waiting_child();
+        let owner = ProcessOwner::primary(8);
+        supervisor.register(&child, owner, Kernel::default(), None);
+        let peer = child.primary_peer(owner.run);
+        assert!(peer.current());
+        // An unrelated local process now owns the controller address.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        for request in [
+            ClashRequest::get_configs(),
+            ClashRequest::patch_mode("rule"),
+            ClashRequest::select("GLOBAL", "choice"),
+        ] {
+            let until = Instant::now() + Duration::from_secs(3);
+            let receive = async {
+                let (mut socket, _) = listener.accept().await?;
+                socket.read_to_end(&mut Vec::new()).await
+            };
+            let (result, read) = tokio::join!(
+                interactive(&peer, port, "sample", &request, 1024, until, || true),
+                tokio::time::timeout_at(until, receive),
+            );
+            assert_eq!(result, Err(DispatchError::Unsent));
+            assert_eq!(read??, 0);
+        }
+        child.terminate()?;
+        let request = ClashRequest::select("group", "choice");
+        let until = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            interactive(&peer, port, "sample", &request, 1024, until, || true).await,
+            Err(DispatchError::Unsent)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn primary_read_permission_expires_on_apply_and_exit() {
         let (supervisor, _rx) = Supervisor::channel();

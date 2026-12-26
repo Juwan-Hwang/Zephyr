@@ -212,7 +212,10 @@ struct CoreController {
     app: AppHandle,
     run: RunRef,
     text: std::sync::Arc<crate::kernel::state::AcceptedText>,
+    #[cfg(not(target_os = "linux"))]
     client: reqwest::Client,
+    #[cfg(target_os = "linux")]
+    peer: crate::kernel::supervisor::PrimaryPeer,
     port: u16,
     secret: String,
     #[cfg(target_os = "macos")]
@@ -244,6 +247,36 @@ impl CoreController {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    async fn send(
+        &self,
+        request: &ClashRequest,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, GroupSwitchFailure> {
+        use crate::kernel::control::ready::{interactive, DispatchError};
+        let (status, bytes) = interactive(
+            &self.peer,
+            self.port,
+            &self.secret,
+            request,
+            MAX_RESPONSE_SIZE,
+            tokio::time::Instant::now() + timeout,
+            || self.current(),
+        )
+        .await
+        .map_err(|failure| match failure {
+            DispatchError::Unsent => GroupSwitchFailure::NotApplied,
+            DispatchError::Unconfirmed => GroupSwitchFailure::Unconfirmed,
+        })?;
+        // Reuse the status and body parsers without opening another socket.
+        let response = hyper::Response::builder()
+            .status(status)
+            .body(bytes)
+            .map_err(|_response| GroupSwitchFailure::Unconfirmed)?;
+        Ok(response.into())
+    }
+
+    #[cfg(not(target_os = "linux"))]
     /// Never query a missing or replaced privileged controller, including
     /// the first GET of a recovery. Keep the marker on inconclusive reads.
     async fn send(
@@ -291,6 +324,7 @@ impl CoreController {
 }
 
 fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
+    #[cfg(not(target_os = "linux"))]
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -307,7 +341,10 @@ fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
         app: app.clone(),
         run,
         text: std::sync::Arc::clone(&core.applied().filter(|a| a.run == run)?.text),
+        #[cfg(not(target_os = "linux"))]
         client,
+        #[cfg(target_os = "linux")]
+        peer: core.process()?.primary_peer(run),
         port: core.last_port().filter(|port| *port != 0)?,
         secret: core.last_secret().to_owned(),
         #[cfg(target_os = "macos")]

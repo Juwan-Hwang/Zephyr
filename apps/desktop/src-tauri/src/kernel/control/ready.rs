@@ -39,6 +39,65 @@ async fn exchange(
     limit: usize,
     current: impl Fn() -> bool + Send + Sync,
 ) -> Option<Bytes> {
+    let (_, bytes) = submit(stream, secret, request, Some(status), limit, current).await?;
+    Some(bytes)
+}
+
+/// An interactive operation may distinguish an explicit rejection from a
+/// lost acknowledgement. Never expose the request, reply or transport error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchError {
+    Unsent,
+    Unconfirmed,
+}
+
+pub(crate) async fn interactive(
+    peer: &crate::kernel::supervisor::PrimaryPeer,
+    port: u16,
+    secret: &str,
+    request: &ClashRequest,
+    limit: usize,
+    deadline: Instant,
+    active: impl Fn() -> bool + Send + Sync,
+) -> Result<(StatusCode, Bytes), DispatchError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if secret.is_empty() || !active() || !peer.current() {
+        return Err(DispatchError::Unsent);
+    }
+    let sent = AtomicBool::new(false);
+    timeout_at(deadline, async {
+        let stream = peer.connect(port, deadline).await?;
+        let current = || active() && peer.current() && Instant::now() < deadline;
+        let result = submit(stream, secret, request, None, limit, || {
+            if !current() {
+                return false;
+            }
+            sent.store(true, Ordering::Relaxed);
+            true
+        })
+        .await?;
+        current().then_some(result)
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or_else(|| {
+        if sent.load(Ordering::Relaxed) {
+            DispatchError::Unconfirmed
+        } else {
+            DispatchError::Unsent
+        }
+    })
+}
+
+async fn submit(
+    stream: TcpStream,
+    secret: &str,
+    request: &ClashRequest,
+    expected: Option<StatusCode>,
+    limit: usize,
+    current: impl Fn() -> bool + Send + Sync,
+) -> Option<(StatusCode, Bytes)> {
     let host = stream.peer_addr().ok()?;
     let mut bearer = header::HeaderValue::from_str(&format!("Bearer {secret}")).ok()?;
     bearer.set_sensitive(true);
@@ -65,16 +124,16 @@ async fn exchange(
             return None;
         }
         let response = sender.send_request(message).await.ok()?;
-        if response.status() != status {
+        let status = response.status();
+        if expected.is_some_and(|code| code != status) {
             return None;
         }
-        Some(
-            Limited::new(response.into_body(), limit)
-                .collect()
-                .await
-                .ok()?
-                .to_bytes(),
-        )
+        let body = Limited::new(response.into_body(), limit)
+            .collect()
+            .await
+            .ok()?
+            .to_bytes();
+        Some((status, body))
     };
     // Poll both halves in this future. Cancellation drops the verified socket
     // even while waiting for a response from a stalled controller.
