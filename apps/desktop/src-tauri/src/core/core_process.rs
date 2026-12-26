@@ -2749,7 +2749,7 @@ pub async fn start_core_with(
     if !wait_for_running_stops().await {
         return Err(CORE_STILL_STOPPING.to_owned());
     }
-    if superseded_since(&state, expect_started_at).await {
+    if superseded_since(&state, expect_started_at) {
         return Err(CORE_START_SUPERSEDED.to_owned());
     }
     if user_stopped() {
@@ -2770,71 +2770,32 @@ pub async fn start_core_with(
     stop_if_stopped_meanwhile(app_for_stop, result, user_stopped).await
 }
 
-/// Whether another start replaced the core that started at `expected` (the
-/// outer `None`: the caller expects nothing). Only a different start time of
-/// a core still running is another start; none means the core stopped or
-/// exited meanwhile and still needs restarting. A replacement that already
-/// exited keeps its start time until the uptime poll notices, so it is
-/// checked here and its state cleared the way that poll would: through its
-/// process, or, for one with no process handle (a macOS root TUN core),
-/// through its API. Read while holding [`CORE_START_LOCK`].
-async fn superseded_since(
+/// Called under the start lock. Only a confirmed child exit releases
+/// a replacement's claim. An inaccessible handle, a missing root receipt or
+/// a silent controller cannot prove exit or authorize a new start. Extension
+/// retirement belongs to its recovery owner even if its child already exited.
+fn superseded_since(
     state: &CoreState,
     expect_started_at: Option<Option<std::time::Instant>>,
 ) -> bool {
     let Some(expected) = expect_started_at else {
         return false;
     };
-    let (current, api, wait_error) = {
-        let mut lock = state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let wait = lock.process().map(ManagedChild::try_wait);
-        let exited = matches!(wait, Some(Ok(Some(_))));
-        // The process cannot be asked (an OS error): whether it still runs
-        // is told by its API instead, as for a core with no handle.
-        let wait_error = match &wait {
-            Some(Err(e)) => Some(e.to_string()),
-            _ => None,
-        };
-        let wait_failed = wait_error.is_some();
-        if exited {
-            clear_stopped_core_state(&mut lock);
-        }
-        let api = if lock.process().is_none() || wait_failed {
-            lock.last_port()
-                .map(|port| (port, lock.last_secret().to_owned()))
-        } else {
-            None
-        };
-        (lock.started_at(), api, wait_error)
-    };
-    if let Some(e) = wait_error {
-        emit_warn!(
-            Core,
-            CORE_HEALTH_CHECK_FAILED,
-            "Could not check the running core's process: {e}"
-        );
-    }
-    if current.is_none() || current == expected {
-        return false;
-    }
-    let Some((port, secret)) = api else {
-        return true;
-    };
-    if core_api_answers(port, &secret).await {
-        return true;
-    }
-    let mut lock = state
+    let mut core = state
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if lock.started_at() == current && lock.process().is_none() {
-        clear_stopped_core_state(&mut lock);
+    if core.extension_session().is_some() {
+        return true;
     }
-    drop(lock);
-    false
+    if matches!(
+        core.process().map(ManagedChild::try_wait),
+        Some(Ok(Some(_)))
+    ) {
+        clear_stopped_core_state(&mut core);
+        return false;
+    }
+    core.started_at().is_some() && core.started_at() != expected
 }
 
 /// Returns `true` when the running core at `core_rev` has a confirmed combined
@@ -4386,7 +4347,7 @@ async fn start_core_recorded(
     expect_user_stops: Option<u64>,
 ) -> Result<CoreStartResult, String> {
     catch_start_panic(async move {
-        if superseded_since(&state, expect_started_at).await {
+        if superseded_since(&state, expect_started_at) {
             return Err(CORE_START_SUPERSEDED.to_owned());
         }
         let (recorded_config, recorded_args, secret) = {
@@ -4894,7 +4855,7 @@ mod tests {
             .lock()
             .unwrap()
             .set_started_at(Some(std::time::Instant::now()));
-        assert!(superseded_since(&state, Some(expected)).await);
+        assert!(superseded_since(&state, Some(expected)));
         // The replacement's process has exited (this test binary listing its
         // tests and quitting): the core still needs the restart.
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4905,7 +4866,7 @@ mod tests {
             .unwrap();
         child.wait().unwrap();
         state.0.lock().unwrap().set_process(Some(child.into()));
-        assert!(!superseded_since(&state, Some(expected)).await);
+        assert!(!superseded_since(&state, Some(expected)));
         let cleared = state
             .0
             .lock()
@@ -4913,85 +4874,33 @@ mod tests {
             .unwrap();
         assert!(cleared);
         // Nothing expected: never superseded.
-        assert!(!superseded_since(&state, None).await);
+        assert!(!superseded_since(&state, None));
     }
 
-    #[tokio::test]
-    async fn a_replacement_without_a_process_handle_is_checked_through_its_api() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    #[test]
+    fn a_replacement_without_a_handle_keeps_ownership_without_disclosing_credentials() {
         let state = CoreState(std::sync::Mutex::new(CoreData::new()));
-        let expected = Some(std::time::Instant::now());
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        // A root TUN core that answers its API: it replaced the core.
-        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = api.local_addr().unwrap().port();
-        // It enforces our secret: the right one is taken, a wrong one is
-        // refused. The status line arrives in two writes.
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut socket, _) = api.accept().await.unwrap();
-                let mut buf = [0u8; 512];
-                let n = socket.read(&mut buf).await.unwrap();
-                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let status: &[u8] = if request.contains("Bearer test-secret\r\n") {
-                    b"200 OK\r\n\r\n"
-                } else {
-                    b"401 Unauthorized\r\n\r\n"
-                };
-                socket.write_all(b"HTTP/1.1 ").await.unwrap();
-                socket.flush().await.unwrap();
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                socket.write_all(status).await.unwrap();
-            }
-        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replacement = Some(std::time::Instant::now());
         {
-            let mut lock = state.0.lock().unwrap();
-            lock.set_started_at(Some(std::time::Instant::now()));
-            lock.set_last_port(Some(port));
-            lock.set_last_secret("test-secret".to_owned());
+            let mut core = state.0.lock().unwrap();
+            core.set_started_at(replacement);
+            core.set_last_port(Some(port));
+            core.set_last_secret("test-secret".to_owned());
         }
-        assert!(superseded_since(&state, Some(expected)).await);
-        server.await.unwrap();
-        // Something else on that port that takes any secret is not our core.
-        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let other_port = other.local_addr().unwrap().port();
-        let other_server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut socket, _) = other.accept().await.unwrap();
-                let mut buf = [0u8; 512];
-                let _ = socket.read(&mut buf).await.unwrap();
-                socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
-            }
-        });
-        assert!(!core_api_answers(other_port, "test-secret").await);
-        other_server.await.unwrap();
-        // With no secret recorded nothing tells our core from anything that
-        // answers on the port.
-        let any = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let any_port = any.local_addr().unwrap().port();
-        let any_server = tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = any.accept().await.unwrap();
-                let mut buf = [0u8; 512];
-                let _ = socket.read(&mut buf).await.unwrap();
-                socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
-            }
-        });
-        assert!(!core_api_answers(any_port, "").await);
-        any_server.abort();
-        // Its API is gone (the port closed): the core exited, and still
-        // needs the restart.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_port = closed.local_addr().unwrap().port();
-        drop(closed);
-        state.0.lock().unwrap().set_last_port(Some(closed_port));
-        assert!(!superseded_since(&state, Some(expected)).await);
-        let cleared = state
-            .0
-            .lock()
-            .map(|lock| lock.started_at().is_none() && lock.last_port().is_none())
-            .unwrap();
-        assert!(cleared);
+        assert!(superseded_since(&state, Some(None)));
+        assert!(!superseded_since(&state, Some(replacement)));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(listener);
+        assert!(superseded_since(&state, Some(None)));
+        let core = state.0.lock().unwrap();
+        assert_eq!(core.started_at(), replacement);
+        assert_eq!(core.last_port(), Some(port));
     }
 
     #[tokio::test(start_paused = true)]
