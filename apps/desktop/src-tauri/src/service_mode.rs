@@ -127,14 +127,63 @@ pub async fn get_tun_service_status() -> TunServiceStatus {
     }
 }
 
-#[tauri::command]
-pub async fn install_tun_service() -> Result<TunServiceStatus, String> {
-    Err("service installation is not wired for this platform build".to_owned())
+#[cfg(target_os = "windows")]
+fn bundled_service_exe(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    use tauri::Manager as _;
+    let name = zephyr_service::layout::SERVICE_BINARY;
+    let bundled = app
+        .path()
+        .resource_dir()
+        .ok()
+        .map(|directory| directory.join("service").join(name));
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|directory| directory.join(name)));
+    bundled
+        .into_iter()
+        .chain(beside)
+        .find(|path| path.is_file())
 }
 
+#[cfg(target_os = "windows")]
+async fn run_service_command(app: tauri::AppHandle, command: &'static str) -> Result<(), String> {
+    let exe = bundled_service_exe(&app).ok_or_else(|| "service_missing".to_owned())?;
+    let code = tokio::task::spawn_blocking(move || {
+        crate::elevation::run_elevated_and_wait(&exe, command, std::time::Duration::from_secs(120))
+    })
+    .await
+    .map_err(|error| format!("{command}_failed: {error}"))??;
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("{command}_failed: exit code {code}"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tauri::command]
+pub async fn install_tun_service(app: tauri::AppHandle) -> Result<TunServiceStatus, String> {
+    run_service_command(app, "install").await?;
+    Ok(get_tun_service_status().await)
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+pub async fn install_tun_service() -> Result<TunServiceStatus, String> {
+    Err("unsupported".to_owned())
+}
+
+#[cfg(target_os = "windows")]
+#[tauri::command]
+pub async fn uninstall_tun_service(app: tauri::AppHandle) -> Result<bool, String> {
+    run_service_command(app, "uninstall").await?;
+    Ok(true)
+}
+
+#[cfg(not(target_os = "windows"))]
 #[tauri::command]
 pub async fn uninstall_tun_service() -> Result<bool, String> {
-    Err("service uninstallation is not wired for this platform build".to_owned())
+    Err("unsupported".to_owned())
 }
 
 #[cfg(test)]

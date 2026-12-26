@@ -479,6 +479,66 @@ fn relaunch_elevated() -> Result<(), String> {
     }
 }
 
+/// Run a bundled helper through UAC and wait for its exit code.
+#[cfg(target_os = "windows")]
+pub fn run_elevated_and_wait(
+    exe: &std::path::Path,
+    args: &str,
+    timeout: std::time::Duration,
+) -> Result<u32, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, WaitForSingleObject, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+
+    let verb = to_wide(OsStr::new("runas"));
+    let file = to_wide(exe.as_os_str());
+    let params = to_wide(OsStr::new(args));
+    let cwd = exe.parent().map(|path| to_wide(path.as_os_str()));
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>())
+        .map_err(|error| format!("SHELLEXECUTEINFOW size: {error}"))?;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.lpDirectory = cwd.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
+    info.nShow = SW_SHOWNORMAL;
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let error = unsafe { GetLastError() };
+        return if error == ERROR_CANCELLED {
+            Err("canceled".to_owned())
+        } else {
+            Err(format!("Elevated helper failed to start (error {error})"))
+        };
+    }
+    let process: HANDLE = info.hProcess;
+    if process.is_null() {
+        return Err("Elevated helper returned no process handle".to_owned());
+    }
+    let wait = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+    let result = if unsafe { WaitForSingleObject(process, wait) } == WAIT_OBJECT_0 {
+        let mut code = 1_u32;
+        if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
+            Err(format!(
+                "Elevated helper exit code unavailable (error {})",
+                unsafe { GetLastError() }
+            ))
+        } else {
+            Ok(code)
+        }
+    } else {
+        Err("Elevated helper timed out".to_owned())
+    };
+    unsafe { CloseHandle(process) };
+    result
+}
+
 /// Whether the app runs elevated. Only meaningful on Windows, where TUN needs it.
 #[tauri::command]
 #[cfg(target_os = "windows")]
