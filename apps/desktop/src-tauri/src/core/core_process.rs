@@ -1244,36 +1244,47 @@ fn no_profiles(paths: &AppPaths) -> bool {
     })
 }
 
+struct StartupProfile {
+    source: ProfileSource,
+    file: zephyr_kernel_install::SourceFile,
+}
+
 fn select_runtime_config(
     paths: &AppPaths,
     preferred_name: &str,
-    preferred_path: &Path,
     secret: &str,
     prefs: Option<&GlobalPreferences>,
-) -> Result<(Option<ProfileSource>, String, u16, Option<ProxyEndpoint>), String> {
-    if preferred_path
-        .try_exists()
-        .map_err(|_io| "Cannot inspect selected profile")?
-    {
-        let original = super::crypto::read_profile_file(preferred_path)
-            .map_err(|_io| "Cannot read selected profile")?;
-        let (config, port, proxy) =
-            prepare_runtime_config(&original, secret, prefs).ok_or("Invalid selected profile")?;
-        return Ok((
-            Some(ProfileSource {
-                name: preferred_name.to_owned(),
-                original,
-            }),
-            config,
-            port,
-            proxy,
-        ));
+    active: &dyn Fn() -> bool,
+) -> Result<(Option<StartupProfile>, String, u16, Option<ProxyEndpoint>), String> {
+    if !active() {
+        return Err(CORE_START_SUPERSEDED.to_owned());
     }
-    if preferred_name != "config.yaml" || !no_profiles(paths) {
-        return Err("Selected profile is unavailable".to_owned());
-    }
-    let (config, port, proxy) = build_minimal_runtime_config_with_prefs(secret, prefs);
-    Ok((None, config, port, proxy))
+    let (bytes, file) = match zephyr_kernel_install::SourceFile::read(
+        &paths.profiles_dir,
+        preferred_name,
+        active,
+    ) {
+        Ok(input) => input,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && preferred_name == "config.yaml"
+                && no_profiles(paths) =>
+        {
+            let (config, port, proxy) = build_minimal_runtime_config_with_prefs(secret, prefs);
+            return Ok((None, config, port, proxy));
+        }
+        Err(_) => return Err("Selected profile is unavailable".to_owned()),
+    };
+    let stored = String::from_utf8(bytes).map_err(|_utf8| "Invalid selected profile")?;
+    let original =
+        super::crypto::decode_profile(stored).map_err(|_crypto| "Cannot read selected profile")?;
+    let (config, port, proxy) =
+        prepare_runtime_config(&original, secret, prefs).ok_or("Invalid selected profile")?;
+    let source = ProfileSource {
+        name: preferred_name.to_owned(),
+        original,
+    };
+    Ok((Some(StartupProfile { source, file }), config, port, proxy))
 }
 
 pub fn get_core_exe_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -2932,7 +2943,7 @@ async fn start_core_locked(
         zephyr_kernel_install::recovery::OrdinaryLaunch::capture(&paths.core_dir, &exe_path)
             .map_err(|_io| "Cannot bind kernel executable to preflight")?;
     admission.release_for_check();
-    let (resolved_config_name, resolved_config_path) = resolve_profile_path(&paths, &config_path)?;
+    let (resolved_config_name, _) = resolve_profile_path(&paths, &config_path)?;
 
     // An empty secret would leave the controller open and the core
     // indistinguishable from anything else on its port.
@@ -2958,7 +2969,6 @@ async fn start_core_locked(
         let exe = exe_path.clone();
         let paths = paths.clone();
         let custom = safe_custom_args.clone();
-        let resolved_config_path = resolved_config_path.clone();
         let global_prefs = global_prefs.clone();
         move || {
             let _permit = permit;
@@ -2973,9 +2983,9 @@ async fn start_core_locked(
             let (profile, final_config, config_port, proxy_port) = select_runtime_config(
                 &paths,
                 &resolved_config_name,
-                &resolved_config_path,
                 &resolved_secret,
                 global_prefs.as_ref(),
+                &active,
             )?;
             let mut speed_test_listener = crate::speed_test::route_from_config(&final_config);
 
@@ -3042,7 +3052,9 @@ async fn start_core_locked(
         projected,
         resolved_secret,
     ) = checked.map_err(|_join| "Kernel check task failed")??;
-    let active_config_name = profile.as_ref().map(|source| source.name.clone());
+    let active_config_name = profile
+        .as_ref()
+        .map(|selected| selected.source.name.clone());
 
     admission.reacquire(&CORE_START_LOCK).await?;
     if !intent.current() {
@@ -3081,8 +3093,7 @@ async fn start_core_locked(
     }
     basis.confirm(&state)?;
     let same_source = match &profile {
-        Some(source) => super::crypto::read_profile_file(&resolved_config_path)
-            .is_ok_and(|current| current == source.original),
+        Some(selected) => selected.file.confirm(&paths.profiles_dir).is_ok(),
         None => {
             no_profiles(&paths)
                 && state
@@ -3103,7 +3114,7 @@ async fn start_core_locked(
         return Err("Configuration changed during preflight. Retry the start.".to_owned());
     }
     if let Some(text) = &mut speed_test_listener.confirmed_config {
-        text.profile = profile.map(std::sync::Arc::new);
+        text.profile = profile.map(|selected| std::sync::Arc::new(selected.source));
     }
     speed_test_listener
         .dns
@@ -4804,13 +4815,13 @@ mod tests {
         let (name, path) = resolve_profile_path(&paths, "config.yaml").unwrap();
         assert_eq!(name, "config.yaml");
         assert!(!path.exists());
-        let (active, _, _, _) = select_runtime_config(&paths, &name, &path, "s", None).unwrap();
+        let (active, _, _, _) = select_runtime_config(&paths, &name, "s", None, &|| true).unwrap();
         assert!(active.is_none());
         assert!(!path.exists());
         fs::create_dir(paths.profiles_dir.join("missing.YML")).unwrap();
-        assert!(select_runtime_config(&paths, &name, &path, "s", None).is_err());
+        assert!(select_runtime_config(&paths, &name, "s", None, &|| true).is_err());
         fs::remove_dir_all(&paths.profiles_dir).unwrap();
-        assert!(select_runtime_config(&paths, &name, &path, "s", None).is_err());
+        assert!(select_runtime_config(&paths, &name, "s", None, &|| true).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5837,9 +5848,9 @@ mod tests {
         assert_eq!(path1, paths.profiles_dir.join("profile1.yaml"));
 
         // Never substitute another subscription for the requested one.
-        let (missing, target) = resolve_profile_path(&paths, "missing_target.yaml").unwrap();
+        let (missing, _) = resolve_profile_path(&paths, "missing_target.yaml").unwrap();
         assert_eq!(missing, "missing_target.yaml");
-        assert!(select_runtime_config(&paths, &missing, &target, "test", None).is_err());
+        assert!(select_runtime_config(&paths, &missing, "test", None, &|| true).is_err());
     }
 
     #[test]
@@ -5852,8 +5863,11 @@ mod tests {
 
         // 1. Preferred profile is valid
         let (name, yaml, port, proxy) =
-            select_runtime_config(&paths, "pref.yaml", &preferred_path, "sec123", None).unwrap();
-        let source = name.unwrap();
+            select_runtime_config(&paths, "pref.yaml", "sec123", None, &|| true).unwrap();
+        let selected = name.unwrap();
+        assert!(selected.file.confirm(&paths.profiles_dir).is_ok());
+        let source = selected.source;
+        drop(selected.file);
         assert_eq!(source.name, "pref.yaml");
         assert_eq!(source.original, valid_yaml);
         assert_eq!(port, 9090);
@@ -5869,8 +5883,7 @@ mod tests {
                 std::fs::remove_file(&preferred_path).unwrap();
             }
             assert!(
-                select_runtime_config(&paths, "invalid.yaml", &invalid_path, "sec456", None)
-                    .is_err()
+                select_runtime_config(&paths, "invalid.yaml", "sec456", None, &|| true).is_err()
             );
         }
     }
