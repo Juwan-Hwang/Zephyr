@@ -26,6 +26,40 @@ use crate::version::KernelVersion;
 use crate::{KernelPaths, LaunchError, LaunchMode, LaunchSpec};
 use std::path::Path;
 
+/// Resolve sources before their consumers for rollback inspections only.
+/// A top-down merge loses keys inherited by the first source when the next
+/// source spells out a conflicting value. Never serialize this inspection
+/// tree as a replacement for the delivered policy.
+fn rollback_document(bytes: &[u8]) -> Option<serde_yaml::Value> {
+    use serde_yaml::Value;
+    fn resolve(value: &mut Value, depth: usize) -> Option<()> {
+        if depth > 128 {
+            return None;
+        }
+        match value {
+            Value::Mapping(map) => {
+                for child in map.values_mut() {
+                    resolve(child, depth + 1)?;
+                }
+                if map.contains_key("<<") {
+                    value.apply_merge().ok()?;
+                }
+            }
+            Value::Sequence(items) => {
+                for child in items {
+                    resolve(child, depth + 1)?;
+                }
+            }
+            Value::Tagged(_) => return None,
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+        Some(())
+    }
+    let mut document = serde_yaml::from_slice(bytes).ok()?;
+    resolve(&mut document, 0)?;
+    Some(document)
+}
+
 /// Resolve the mode from an accepted profile, before preference injection.
 /// A missing field has a default. A malformed or unknown value does not.
 #[must_use]

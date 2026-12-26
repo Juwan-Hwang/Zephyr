@@ -26,9 +26,8 @@ impl RollbackPorts {
 
     #[must_use]
     pub fn prepare(delivered: &[u8]) -> Option<Self> {
-        let mut document: Value = serde_yaml::from_slice(delivered).ok()?;
-        document.apply_merge().ok()?;
-        let root = document.as_mapping_mut()?;
+        let mut expected = super::rollback_document(delivered)?;
+        let root = expected.as_mapping_mut()?;
         let mode = super::configured_mode(root)?;
         if root
             .get("listeners")
@@ -50,20 +49,26 @@ impl RollbackPorts {
         {
             return None;
         }
+        // Preserve every merge source, including conflicting inherited
+        // rules. Shadow inherited ports only at the document root.
+        let mut document: Value = serde_yaml::from_slice(delivered).ok()?;
+        let output = document.as_mapping_mut()?;
         let mut ports = [0; 3];
         for (key, recorded) in Self::KEYS.into_iter().zip(&mut ports) {
             if let Some(value) = root.get_mut(key) {
                 *recorded = port(value)?;
                 *value = Value::from(0);
+                output.insert(Value::from(key), Value::from(0));
             }
         }
         let closed = serde_yaml::to_string(&document).ok()?;
         let round_trip: Value = serde_yaml::from_str(&closed).ok()?;
-        (round_trip == document).then_some(Self {
-            closed,
-            ports,
-            mode,
-        })
+        (round_trip == document && super::rollback_document(closed.as_bytes())? == expected)
+            .then_some(Self {
+                closed,
+                ports,
+                mode,
+            })
     }
 
     #[must_use]
@@ -119,8 +124,7 @@ pub fn rollback_listeners(
     secret: &str,
     proxy: ProxyEndpoint,
 ) -> Option<Sockets> {
-    let mut document: Value = serde_yaml::from_str(delivered).ok()?;
-    document.apply_merge().ok()?;
+    let document = super::rollback_document(delivered.as_bytes())?;
     let root = document.as_mapping()?;
     let local = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let api = root
@@ -213,6 +217,28 @@ fn secondary(root: &serde_yaml::Mapping, sockets: &mut Sockets) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_sources_retain_the_first_route_and_inherited_port() -> Result<(), &'static str> {
+        for (first, second) in [("A", "DIRECT"), ("DIRECT", "A")] {
+            let text = format!("<<: [{{<<: {{rules: ['MATCH,{first}'], mixed-port: 8080}}}}, {{rules: ['MATCH,{second}'], mixed-port: 8081}}]");
+            let plan = RollbackPorts::prepare(text.as_bytes()).ok_or("plan")?;
+            let closed: Value = serde_yaml::from_slice(plan.closed()).map_err(|_yaml| "closed")?;
+            let original: Value = serde_yaml::from_str(&text).map_err(|_yaml| "original")?;
+            assert_eq!(closed.get("<<"), original.get("<<"));
+            assert_eq!(closed.get("mixed-port").and_then(Value::as_u64), Some(0));
+            let resolved = super::super::rollback_document(plan.closed()).ok_or("resolve")?;
+            assert_eq!(
+                resolved.get("rules"),
+                Some(&Value::from(vec![format!("MATCH,{first}")]))
+            );
+            assert_eq!(
+                plan.open().body.and_then(|v| v.get("mixed-port")?.as_u64()),
+                Some(8080)
+            );
+        }
+        Ok(())
+    }
     #[test]
     fn profile_and_rollback_resolve_the_same_initial_mode() {
         use crate::control::Mode;

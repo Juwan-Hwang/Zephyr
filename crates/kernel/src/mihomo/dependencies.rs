@@ -6,8 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// can refresh independently and cannot be reproduced by a local manifest.
 #[must_use]
 pub fn rollback_files(delivered: &[u8]) -> Option<BTreeSet<String>> {
-    let mut document: serde_yaml::Value = serde_yaml::from_slice(delivered).ok()?;
-    document.apply_merge().ok()?;
+    let document = super::rollback_document(delivered)?;
     let root = document.as_mapping()?;
     let mut files = BTreeMap::new();
     for section in ["proxy-providers", "rule-providers"] {
@@ -54,12 +53,9 @@ pub fn rollback_files(delivered: &[u8]) -> Option<BTreeSet<String>> {
 /// an empty set. Reject ambiguous layouts before retiring the working run.
 #[must_use]
 pub fn rollback_rule_files_valid(delivered: &[u8], files: &BTreeMap<String, Vec<u8>>) -> bool {
-    let Ok(mut root) = serde_yaml::from_slice::<serde_yaml::Value>(delivered) else {
+    let Some(root) = super::rollback_document(delivered) else {
         return false;
     };
-    if root.apply_merge().is_err() {
-        return false;
-    }
     let Some(definitions) = root.get("rule-providers") else {
         return true;
     };
