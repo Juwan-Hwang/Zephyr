@@ -67,6 +67,10 @@ pub(crate) async fn interactive(
     let sent = AtomicBool::new(false);
     timeout_at(deadline, async {
         let stream = peer.connect(port, deadline).await?;
+        #[cfg(target_os = "macos")]
+        if !peer.attested().await {
+            return None;
+        }
         let current = || active() && peer.current() && Instant::now() < deadline;
         let result = submit(stream, secret, request, None, limit, || {
             if !current() {
@@ -76,6 +80,10 @@ pub(crate) async fn interactive(
             true
         })
         .await?;
+        #[cfg(target_os = "macos")]
+        if !peer.attested().await {
+            return None;
+        }
         current().then_some(result)
     })
     .await
@@ -145,6 +153,50 @@ async fn submit(
             read.await
         }
     }
+}
+
+/// Called only between two observations of the privileged launch record.
+/// Both authentication challenges must use their own verified server socket.
+#[cfg(target_os = "macos")]
+pub(crate) async fn root_health(
+    owner: Option<crate::kernel::supervisor::OwnedPid>,
+    port: u16,
+    secret: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    use crate::kernel::supervisor::macos_root;
+    let Some(owner) = owner else {
+        return false;
+    };
+    let until = Instant::now() + timeout;
+    let live = || macos_root::identity(owner.pid) == Some(owner) && Instant::now() < until;
+    if secret.is_empty() || !live() {
+        return false;
+    }
+    timeout_at(until, async {
+        let request = ClashRequest::version();
+        get(
+            owner.connect_loopback(port, until).await?,
+            secret,
+            &request,
+            StatusCode::OK,
+            4096,
+            live,
+        )
+        .await?;
+        get(
+            owner.connect_loopback(port, until).await?,
+            "invalid-challenge",
+            &request,
+            StatusCode::UNAUTHORIZED,
+            4096,
+            live,
+        )
+        .await?;
+        live().then_some(())
+    })
+    .await
+    .is_ok_and(|result| result.is_some())
 }
 
 /// Preview is optional. Do not fall back to a port-only request if this

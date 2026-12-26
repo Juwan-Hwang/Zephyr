@@ -69,9 +69,9 @@ impl ManagedChild {
                     .is_some_and(|live| Arc::ptr_eq(&live, &receipt))
                     && Instant::now() < deadline
             };
-            #[cfg(not(any(target_os = "linux", windows)))]
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             let _ = probes;
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             if !probes.is_empty() {
                 for probe in probes {
                     loop {

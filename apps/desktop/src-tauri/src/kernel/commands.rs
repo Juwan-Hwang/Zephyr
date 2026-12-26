@@ -339,7 +339,7 @@ fn main_document(label: &str, url: &url::Url) -> bool {
 async fn privileged(
     state: &CoreState,
 ) -> Result<Option<(RunRef, super::supervisor::OwnedPid, Controller)>, &'static str> {
-    use crate::core_manager::core::{core_process, tun_manager};
+    use crate::core_manager::core::tun_manager;
     let (run, owner, controller) = {
         let core = state.0.lock().map_err(|_lock| "unavailable")?;
         if core.process().is_some()
@@ -359,7 +359,8 @@ async fn privileged(
     if tun_manager::current_root().await != Some(owner) {
         return Err("unavailable");
     }
-    if !core_process::authenticated_health_check_once(
+    if !super::control::ready::root_health(
+        Some(owner),
         controller.port,
         &controller.secret,
         std::time::Duration::from_secs(2),
@@ -484,21 +485,21 @@ pub(crate) async fn write_bundled<T: Send + 'static>(
             Controller::new(core.last_port().ok_or(STALE_WRITE)?, core.last_secret())
                 .ok_or(STALE_WRITE)?
         };
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let peer = {
             let core = state.0.lock().map_err(|_lock| STALE_WRITE)?;
             let run = expected.bundled(&core).ok_or(STALE_WRITE)?;
-            core.process().ok_or(STALE_WRITE)?.primary_peer(run)
+            match core.process() {
+                Some(child) => child.primary_peer(run),
+                #[cfg(target_os = "macos")]
+                None if root.is_some() => super::supervisor::PrimaryPeer::privileged(
+                    run,
+                    core.privileged_owner().ok_or(STALE_WRITE)?,
+                ),
+                None => return Err(STALE_WRITE.to_owned()),
+            }
         };
         let current = || {
-            #[cfg(target_os = "macos")]
-            if let Some((_, owner, _)) = &root {
-                let observed = tokio::runtime::Handle::current()
-                    .block_on(crate::core_manager::core::tun_manager::current_root());
-                if observed != Some(*owner) {
-                    return false;
-                }
-            }
             state.0.lock().is_ok_and(|core| {
                 authorized(&core)
                     && core.last_port() == Some(controller.port)
@@ -507,7 +508,7 @@ pub(crate) async fn write_bundled<T: Send + 'static>(
         };
         let writer = super::control::Writer::new(
             super::control::ClashApi::new(controller.port, &controller.secret),
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             &peer,
             &current,
         );

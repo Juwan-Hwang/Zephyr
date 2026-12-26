@@ -12,6 +12,8 @@ use zephyr_kernel_install::{CheckedConfig, RuntimeLease};
 
 #[cfg(target_os = "linux")]
 pub mod bundled;
+#[cfg(any(test, target_os = "macos"))]
+mod darwin;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod extension_tests;
 #[cfg(target_os = "linux")]
@@ -211,17 +213,93 @@ impl From<Child> for ManagedChild {
     }
 }
 
+impl OwnedPid {
+    /// Open a fresh connection without sending application data until the
+    /// established endpoint belongs to this exact process. Never wait on the
+    /// process mutex across I/O, or extend the caller's readiness budget.
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    pub(crate) async fn connect_loopback(
+        self,
+        port: u16,
+        deadline: tokio::time::Instant,
+    ) -> Option<tokio::net::TcpStream> {
+        #[cfg(target_os = "macos")]
+        use darwin::owns_peer;
+        #[cfg(target_os = "linux")]
+        use linux::owns_peer;
+        use std::net::Ipv4Addr;
+        #[cfg(windows)]
+        use windows::owns_peer;
+        if port == 0 {
+            return None;
+        }
+        tokio::time::timeout_at(deadline, async {
+            let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .ok()?;
+            let local = stream.local_addr().ok()?;
+            if local.ip() != Ipv4Addr::LOCALHOST {
+                return None;
+            }
+            // connect can complete before the peer dequeues the socket.
+            for wait_ms in [0, 5, 20] {
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+                if tokio::task::spawn_blocking(move || owns_peer(self, port, local.port()))
+                    .await
+                    .ok()?
+                {
+                    return Some(stream);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
 /// Read-only weak reference to one primary generation. Never extend a child
 /// lifetime across a controller request, or use a discovered PID as authority.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) struct PrimaryPeer {
     process: Weak<Mutex<Process>>,
     run: RunRef,
+    #[cfg(target_os = "macos")]
+    privileged: Option<OwnedPid>,
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl PrimaryPeer {
+    #[cfg(target_os = "macos")]
+    pub(crate) const fn privileged(run: RunRef, owner: OwnedPid) -> Self {
+        Self {
+            process: Weak::new(),
+            run,
+            privileged: Some(owner),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn attested(&self) -> bool {
+        let Some(owner) = self.privileged else {
+            return true;
+        };
+        receipt::confirms(
+            Some(owner),
+            crate::core_manager::core::tun_manager::current_root().await,
+        )
+    }
+
     pub(crate) fn current(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(owner) = self.privileged {
+            // The caller checks the published RunRef and controller on each
+            // send. The root receipt is checked outside the state mutex.
+            return macos_root::process_info(owner.pid) == Some((owner, 0));
+        }
         self.process.upgrade().is_some_and(|handle| {
             handle.try_lock().is_ok_and(|mut process| {
                 #[cfg(target_os = "linux")]
@@ -247,6 +325,10 @@ impl PrimaryPeer {
     ) -> Option<tokio::net::TcpStream> {
         if !self.current() {
             return None;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(owner) = self.privileged {
+            return owner.connect_loopback(port, deadline).await;
         }
         ManagedChild(self.process.upgrade()?)
             .connect_loopback(port, deadline)
@@ -286,59 +368,28 @@ impl ManagedChild {
         })
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn primary_peer(&self, run: RunRef) -> PrimaryPeer {
         PrimaryPeer {
             process: Arc::downgrade(&self.0),
             run,
+            #[cfg(target_os = "macos")]
+            privileged: None,
         }
     }
 
-    /// Open a fresh connection without sending application data until the
-    /// accepted endpoint belongs to this exact child. Never wait on the
-    /// process mutex across I/O, or extend the caller's readiness budget.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub async fn connect_loopback(
         &self,
         port: u16,
         deadline: tokio::time::Instant,
     ) -> Option<tokio::net::TcpStream> {
-        #[cfg(target_os = "linux")]
-        use linux::owns_peer;
-        use std::net::Ipv4Addr;
-        #[cfg(windows)]
-        use windows::owns_peer;
-        if port == 0 {
-            return None;
-        }
-        tokio::time::timeout_at(deadline, async {
-            let owner = self.0.try_lock().ok()?.identity?;
-            let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-                .await
-                .ok()?;
-            let local = stream.local_addr().ok()?;
-            if local.ip() != Ipv4Addr::LOCALHOST {
-                return None;
-            }
-            // connect can complete before the peer dequeues the socket.
-            for wait_ms in [0, 5, 20] {
-                if wait_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                }
-                if tokio::task::spawn_blocking(move || owns_peer(owner, port, local.port()))
-                    .await
-                    .ok()?
-                {
-                    let mut process = self.0.try_lock().ok()?;
-                    return (!process.requested && process.try_wait().ok()?.is_none())
-                        .then_some(stream);
-                }
-            }
-            None
-        })
-        .await
-        .ok()
-        .flatten()
+        let owner = self.0.try_lock().ok()?.identity?;
+        let stream = owner.connect_loopback(port, deadline).await?;
+        let mut process = self.0.try_lock().ok()?;
+        let live = !process.requested && process.try_wait().ok()?.is_none();
+        drop(process);
+        live.then_some(stream)
     }
 
     pub fn try_wait(&self) -> std::io::Result<Option<ExitStatus>> {
@@ -705,7 +756,7 @@ mod tests {
         assert!(exits.try_recv().is_err());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn replacement_listener_receives_neither_credentials_nor_writes() -> std::io::Result<()> {
         use crate::kernel::control::ready::{interactive, DispatchError};

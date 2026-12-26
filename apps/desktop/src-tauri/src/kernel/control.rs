@@ -7,7 +7,7 @@
 
 mod global;
 pub(crate) use global::{ModeRoute, RuleCarry};
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub mod ready;
 
 use zephyr_kernel::{ClashRequest, HttpMethod};
@@ -87,9 +87,9 @@ impl<'a> ClashApi<'a> {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub(crate) use ready::DispatchError;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchError {
     Unsent,
@@ -100,7 +100,7 @@ pub(crate) enum DispatchError {
 /// No caller receives the credential or a builder that can outlive it.
 pub(crate) struct Writer<'a> {
     api: ClashApi<'a>,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     peer: &'a crate::kernel::supervisor::PrimaryPeer,
     current: &'a (dyn Fn() -> bool + Sync),
 }
@@ -108,12 +108,13 @@ pub(crate) struct Writer<'a> {
 impl<'a> Writer<'a> {
     pub(crate) const fn new(
         api: ClashApi<'a>,
-        #[cfg(any(target_os = "linux", windows))] peer: &'a crate::kernel::supervisor::PrimaryPeer,
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        peer: &'a crate::kernel::supervisor::PrimaryPeer,
         current: &'a (dyn Fn() -> bool + Sync),
     ) -> Self {
         Self {
             api,
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             peer,
             current,
         }
@@ -123,7 +124,7 @@ impl<'a> Writer<'a> {
         (self.current)()
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub(crate) fn send(
         &self,
         request: &ClashRequest,
@@ -142,7 +143,7 @@ impl<'a> Writer<'a> {
         Ok((status, body.to_vec()))
     }
 
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     pub(crate) fn send(
         &self,
         request: &ClashRequest,

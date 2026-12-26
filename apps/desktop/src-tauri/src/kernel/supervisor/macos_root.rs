@@ -7,7 +7,7 @@ pub(super) fn identity(pid: u32) -> Option<OwnedPid> {
     process_info(pid).map(|(id, _uid)| id)
 }
 
-fn process_info(pid: u32) -> Option<(OwnedPid, u32)> {
+pub(super) fn process_info(pid: u32) -> Option<(OwnedPid, u32)> {
     let target = i32::try_from(pid).ok()?;
     let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
     let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();

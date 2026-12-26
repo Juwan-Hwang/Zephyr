@@ -17,7 +17,7 @@ use super::crypto::{
 use super::{CoreState, MAX_RESPONSE_SIZE};
 #[allow(unused_imports)]
 use crate::emit_warn;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 use crate::kernel::control::ClashApi;
 use crate::kernel::{
     control::{DispatchError, Writer},
@@ -217,9 +217,9 @@ struct CoreController {
     app: AppHandle,
     run: RunRef,
     text: std::sync::Arc<crate::kernel::state::AcceptedText>,
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     client: reqwest::Client,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     peer: crate::kernel::supervisor::PrimaryPeer,
     port: u16,
     secret: String,
@@ -252,7 +252,7 @@ impl CoreController {
         })
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     async fn send(
         &self,
         request: &ClashRequest,
@@ -281,23 +281,12 @@ impl CoreController {
         Ok(response.into())
     }
 
-    #[cfg(not(any(target_os = "linux", windows)))]
-    /// Never query a missing or replaced privileged controller, including
-    /// the first GET of a recovery. Keep the marker on inconclusive reads.
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     async fn send(
         &self,
         request: &ClashRequest,
         timeout: Duration,
     ) -> Result<reqwest::Response, GroupSwitchFailure> {
-        #[cfg(target_os = "macos")]
-        if self.privileged.is_some()
-            && !crate::kernel::supervisor::receipt::confirms(
-                self.privileged,
-                super::tun_manager::current_root().await,
-            )
-        {
-            return Err(GroupSwitchFailure::NotApplied);
-        }
         if !self.current() {
             return Err(GroupSwitchFailure::NotApplied);
         }
@@ -313,15 +302,6 @@ impl CoreController {
                     GroupSwitchFailure::Unconfirmed
                 }
             })?;
-        #[cfg(target_os = "macos")]
-        if self.privileged.is_some()
-            && !crate::kernel::supervisor::receipt::confirms(
-                self.privileged,
-                super::tun_manager::current_root().await,
-            )
-        {
-            return Err(GroupSwitchFailure::Unconfirmed);
-        }
         self.current()
             .then_some(response)
             .ok_or(GroupSwitchFailure::Unconfirmed)
@@ -329,7 +309,7 @@ impl CoreController {
 }
 
 fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -346,10 +326,18 @@ fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
         app: app.clone(),
         run,
         text: std::sync::Arc::clone(&core.applied().filter(|a| a.run == run)?.text),
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         client,
-        #[cfg(any(target_os = "linux", windows))]
-        peer: core.process()?.primary_peer(run),
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        peer: match core.process() {
+            Some(child) => child.primary_peer(run),
+            #[cfg(target_os = "macos")]
+            None => {
+                crate::kernel::supervisor::PrimaryPeer::privileged(run, core.privileged_owner()?)
+            }
+            #[cfg(not(target_os = "macos"))]
+            None => return None,
+        },
         port: core.last_port().filter(|port| *port != 0)?,
         secret: core.last_secret().to_owned(),
         #[cfg(target_os = "macos")]
