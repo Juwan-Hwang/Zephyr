@@ -2470,6 +2470,17 @@ fn published_info(core: &crate::core_manager::CoreData) -> serde_json::Value {
     value
 }
 
+fn assert_native_evidence(raw_info: &serde_json::Value) {
+    assert_eq!(raw_info["kind"], KernelKind::SingBox.id());
+    assert_eq!(raw_info["displayName"], KernelKind::SingBox.id());
+    assert_eq!(raw_info["native"], true);
+    assert_eq!(raw_info["evidence"]["level"], "local_handshakes");
+    assert!(raw_info["caps"].is_null());
+    assert!(raw_info
+        .get("version")
+        .is_some_and(serde_json::Value::is_string));
+}
+
 /// A, B and C reuse a single mixed listener. Only A has reached stability.
 /// C's crash must not promote B, even when B's observation fires late.
 #[tokio::test]
@@ -2550,14 +2561,7 @@ async fn official_bundled_native_managed_chain_restores_only_stable() -> TestRes
         first.publish_replacing(live, (), Some(fallback))?;
         runtime.block_on(check_destination(mixed, &protected, true))?;
         let raw_info = published_info(&state.lock().unwrap());
-        assert_eq!(raw_info["kind"], KernelKind::SingBox.id());
-        assert_eq!(raw_info["displayName"], KernelKind::SingBox.id());
-        assert_eq!(raw_info["native"], true);
-        assert_eq!(raw_info["evidence"]["level"], "local_handshakes");
-        assert!(raw_info["caps"].is_null());
-        assert!(raw_info
-            .get("version")
-            .is_some_and(serde_json::Value::is_string));
+        assert_native_evidence(&raw_info);
         let journal = store.read()?;
         let mut host = ManagedSlot::capture_for(
             &state,
@@ -2628,6 +2632,11 @@ async fn official_bundled_native_managed_chain_restores_only_stable() -> TestRes
         }
         .claim(&mut restoring, false)
         .unwrap();
+        // The original file existed at both admissions but vanished while
+        // the trial was running. Restore the pinned bytes before any flow.
+        let local = home.path().join("local.yaml");
+        let original = std::fs::read(&local)?;
+        std::fs::remove_file(&local)?;
         let published = Standby::restore(
             standby,
             claim,
@@ -2637,6 +2646,7 @@ async fn official_bundled_native_managed_chain_restores_only_stable() -> TestRes
         )
         .unwrap()
         .unwrap();
+        assert_eq!(std::fs::read(&local)?, original);
         assert_eq!(published.id, stable.id);
         let released = store.update(&store.read()?, |j| j.release_restored(published))?;
         assert!(released.active().is_none());

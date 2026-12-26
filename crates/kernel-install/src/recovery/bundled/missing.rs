@@ -9,7 +9,8 @@ use std::{
     path::Path,
 };
 
-pub(super) struct Missing {
+pub(super) struct Leaf {
+    live: Option<ProviderFile>,
     parent: File,
     digest: [u8; 32],
 }
@@ -30,19 +31,44 @@ fn parent(home: &Path, relative: &str) -> io::Result<File> {
     Ok(dir)
 }
 
-impl Missing {
-    pub(super) fn pin(home: &Path, relative: &str, digest: [u8; 32]) -> io::Result<Self> {
+impl Leaf {
+    pub(super) fn pin(
+        home: &Path,
+        relative: &str,
+        digest: [u8; 32],
+        live: Option<ProviderFile>,
+    ) -> io::Result<Self> {
         let pin = Self {
             parent: parent(home, relative)?,
             digest,
+            live,
         };
         pin.confirm(home, relative)?;
         Ok(pin)
     }
 
+    pub(super) const fn installed(&self) -> bool {
+        self.live.is_some()
+    }
+
+    /// Admission uses strict confirmation. Only a rollback owner that has
+    /// retired the previous process may reclassify a vanished leaf.
+    pub(super) fn after_retirement(&mut self, home: &Path, relative: &str) -> io::Result<()> {
+        match self.confirm(home, relative) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.live = None;
+                self.confirm(home, relative)
+            }
+            result => result,
+        }
+    }
+
     pub(super) fn confirm(&self, home: &Path, relative: &str) -> io::Result<()> {
         if identity(&self.parent)? != identity(&parent(home, relative)?)? {
             return Err(invalid());
+        }
+        if let Some(file) = &self.live {
+            return ProviderFile::confirm_batch(std::slice::from_ref(file), home);
         }
         match open_below(home, relative) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -51,13 +77,16 @@ impl Missing {
     }
 
     pub(super) fn install(
-        &self,
+        &mut self,
         home: &Path,
         relative: &str,
         bytes: &[u8],
         active: &dyn Fn() -> bool,
-    ) -> io::Result<ProviderFile> {
+    ) -> io::Result<()> {
         self.confirm(home, relative)?;
+        if self.installed() {
+            return Ok(());
+        }
         if !active() || bytes.is_empty() || <[u8; 32]>::from(Sha256::digest(bytes)) != self.digest {
             return Err(invalid());
         }
@@ -83,7 +112,8 @@ impl Missing {
         {
             return Err(invalid());
         }
-        Ok(file)
+        self.live = Some(file);
+        Ok(())
     }
 }
 
@@ -93,6 +123,36 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     #[test]
+    fn hot_restore_only_rebinds_absence_under_the_held_parent() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let name = "rules/local.yaml";
+        let path = home.join(name);
+        let bytes = b"checked rules";
+        let digest = Sha256::digest(bytes).into();
+        fs::create_dir(home.join("rules"))?;
+        fs::write(&path, bytes)?;
+        let file = ProviderFile::verify(home, name, digest, &|| true)?;
+        let mut leaf = Leaf::pin(home, name, digest, Some(file))?;
+        fs::remove_file(&path)?;
+        assert!(leaf.confirm(home, name).is_err());
+        leaf.after_retirement(home, name)?;
+        assert!(!leaf.installed());
+        assert!(leaf.install(home, name, bytes, &|| false).is_err());
+        assert!(!path.try_exists()?);
+        leaf.install(home, name, bytes, &|| true)?;
+        assert_eq!(fs::read(&path)?, bytes);
+        fs::write(&path, b"draft")?;
+        assert!(leaf.after_retirement(home, name).is_err());
+        assert_eq!(fs::read(&path)?, b"draft");
+        fs::rename(home.join("rules"), home.join("old"))?;
+        fs::create_dir(home.join("rules"))?;
+        assert!(leaf.after_retirement(home, name).is_err());
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
     fn only_the_pinned_missing_leaf_can_be_published() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let home = root.path();
@@ -100,11 +160,11 @@ mod tests {
         let digest = Sha256::digest(bytes).into();
         let name = "rules/example.yaml";
         let path = home.join(name);
-        let pin = || Missing::pin(home, name, digest);
+        let pin = || Leaf::pin(home, name, digest, None);
         assert!(pin().is_err());
         fs::create_dir(home.join("rules"))?;
-        let missing = pin()?;
-        let install = |body: &[u8], active: bool| missing.install(home, name, body, &|| active);
+        let mut missing = pin()?;
+        let mut install = |body: &[u8], active: bool| missing.install(home, name, body, &|| active);
         assert!(install(bytes, false).is_err());
         assert!(install(b"modified", true).is_err());
         assert!(!path.try_exists()?);
@@ -119,11 +179,11 @@ mod tests {
         fs::remove_file(home.join("rules"))?;
         fs::create_dir(home.join("rules"))?;
         assert!(install(bytes, true).is_err());
-        let fresh = pin()?;
-        let file = fresh.install(home, name, bytes, &|| true)?;
-        file.require_private()?;
+        let mut fresh = pin()?;
+        fresh.install(home, name, bytes, &|| true)?;
+        fresh.live.as_ref().ok_or_else(invalid)?.require_private()?;
         assert_eq!(fs::read(&path)?, bytes);
-        assert!(fresh.confirm(home, name).is_err());
+        fresh.confirm(home, name)?;
         Ok(())
     }
 }

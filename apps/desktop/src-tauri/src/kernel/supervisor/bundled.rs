@@ -747,6 +747,13 @@ impl Standby {
         active: &dyn Fn() -> bool,
     ) -> io::Result<Restored> {
         use std::process::Stdio;
+        // Called only after execute_with retires the failed primary and
+        // the host reauthorizes the original binding. Keep admission strict.
+        store.require_retired()?;
+        if !active() {
+            return Err(stale());
+        }
+        self.delivery.after_retirement()?;
         self.admit(None)?;
         let lease = store.bundled_input()?;
         self.delivery.install(active)?;

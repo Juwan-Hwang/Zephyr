@@ -1,7 +1,7 @@
 //! Linux rollback checks use the pinned static executable, an empty root
 //! and a private network namespace. No mutable state from the live home is
 //! mounted. Never retry without isolation when user namespaces are disabled.
-use super::{missing::Missing, BundledLaunch, BundledReplay, BundledSource};
+use super::{missing::Leaf, BundledLaunch, BundledReplay, BundledSource};
 use crate::{
     invalid, private_workspace,
     probe::{isolated_check, MAX_DEPENDENCIES, MAX_TOTAL},
@@ -23,9 +23,8 @@ pub struct BundledCheck {
     ports: RollbackPorts,
     delivered: Box<[u8]>,
     report: zephyr_kernel::RenderReport,
-    files: Vec<ProviderFile>,
+    files: BTreeMap<String, Leaf>,
     copies: BTreeMap<String, Vec<u8>>,
-    missing: BTreeMap<String, Missing>,
 }
 
 fn isolated(launch: &BundledLaunch, work: &Path, active: &dyn Fn() -> bool) -> io::Result<()> {
@@ -87,10 +86,9 @@ impl BundledLaunch {
 }
 
 struct Staging {
-    live: Vec<ProviderFile>,
+    live: BTreeMap<String, Leaf>,
     staged: Vec<ProviderFile>,
     copies: BTreeMap<String, Vec<u8>>,
-    missing: BTreeMap<String, Missing>,
 }
 
 fn stage(
@@ -101,29 +99,28 @@ fn stage(
     active: &dyn Fn() -> bool,
 ) -> io::Result<Staging> {
     let mut copies = BTreeMap::new();
-    let mut missing = BTreeMap::new();
-    let mut live = Vec::new();
+    let mut live = BTreeMap::new();
     let mut staged = Vec::new();
     let mut budget = MAX_TOTAL;
     for (relative, digest) in dependencies {
         // read_provider_file checks every component before we may use it
         // below the private staging directory, including nested paths.
         let home = &launch.paths().home;
-        let bytes = match read_provider_file(home, relative, budget, active) {
-            Ok(bytes) => {
-                live.push(ProviderFile::verify(home, relative, *digest, active)?);
-                bytes
-            }
+        let (bytes, held) = match read_provider_file(home, relative, budget, active) {
+            Ok(bytes) => (
+                bytes,
+                Some(ProviderFile::verify(home, relative, *digest, active)?),
+            ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let copy = archived
                     .and_then(|files| files.get(relative))
                     .ok_or(error)?;
-                missing.insert(relative.clone(), Missing::pin(home, relative, *digest)?);
-                copy.to_vec()
+                (copy.to_vec(), None)
             }
             Err(error) => return Err(error),
         };
         budget = budget.checked_sub(bytes.len() as u64).ok_or_else(invalid)?;
+        live.insert(relative.clone(), Leaf::pin(home, relative, *digest, held)?);
         let path = work.join(relative);
         fs::create_dir_all(path.parent().ok_or_else(invalid)?)?;
         write_new_private_file(&path, &bytes)?;
@@ -134,7 +131,6 @@ fn stage(
         live,
         staged,
         copies,
-        missing,
     })
 }
 
@@ -215,7 +211,6 @@ impl BundledCheck {
             live: files,
             mut staged,
             copies,
-            missing,
         } = stage(&launch, work, dependencies, archived, active)?;
         if !zephyr_kernel::mihomo::rollback_rule_files_valid(source.delivered, &copies) {
             return Err(invalid());
@@ -244,7 +239,6 @@ impl BundledCheck {
             ports,
             files,
             copies,
-            missing,
             delivered: source.delivered.into(),
             report,
         };
@@ -284,10 +278,10 @@ impl BundledCheck {
     pub fn confirm(&self) -> io::Result<()> {
         self.launch.confirm()?;
         let home = &self.launch.paths().home;
-        for (name, pin) in &self.missing {
+        for (name, pin) in &self.files {
             pin.confirm(home, name)?;
         }
-        ProviderFile::confirm_batch(&self.files, home)
+        Ok(())
     }
 
     #[must_use]
@@ -393,6 +387,17 @@ impl BundledDelivery {
         }
     }
 
+    /// Recheck the original parents and retain strict admission semantics
+    /// until the caller has established exclusive rollback ownership.
+    pub fn after_retirement(&mut self) -> io::Result<()> {
+        self.check.launch.confirm()?;
+        let home = &self.check.launch.paths().home;
+        for (name, pin) in &mut self.check.files {
+            pin.after_retirement(home, name)?;
+        }
+        self.confirm()
+    }
+
     /// Only after the recovery owner has proved retirement. A concurrent
     /// creator wins, even if it creates a file with the intended contents.
     pub fn install(&mut self, active: &dyn Fn() -> bool) -> io::Result<()> {
@@ -401,11 +406,11 @@ impl BundledDelivery {
         if !active() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        while let Some((name, pin)) = self.check.missing.first_key_value() {
-            let copy = self.check.copies.get(name).ok_or_else(invalid)?;
-            let file = pin.install(&self.check.launch.paths().home, name, copy, active)?;
-            self.check.files.push(file);
-            self.check.missing.pop_first();
+        for (name, pin) in &mut self.check.files {
+            if !pin.installed() {
+                let copy = self.check.copies.get(name).ok_or_else(invalid)?;
+                pin.install(&self.check.launch.paths().home, name, copy, active)?;
+            }
         }
         self.confirm()?;
         if self.file.is_none() {
@@ -440,7 +445,7 @@ impl BundledDelivery {
 
     /// An absent path can pass preflight but cannot authorize a launch.
     pub fn installed(&self) -> io::Result<&Arc<BundledLaunch>> {
-        if !self.check.missing.is_empty() {
+        if self.check.files.values().any(|pin| !pin.installed()) {
             return Err(invalid());
         }
         self.file.as_ref().ok_or_else(invalid)?;
