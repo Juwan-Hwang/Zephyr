@@ -15,6 +15,69 @@ pub(crate) fn command(spec: &LaunchSpec) -> Command {
     cmd
 }
 
+/// Run the bundled check from the production home without replacing the live
+/// document. The checked buffer stays with the caller. Never retain stdout or
+/// stderr, both of which may contain user input and controller credentials.
+pub(crate) fn check_candidate(
+    exe: &std::path::Path,
+    home: &std::path::Path,
+    custom: &[String],
+    bytes: &[u8],
+    active: impl Fn() -> bool,
+) -> std::io::Result<()> {
+    use std::{
+        io::ErrorKind,
+        path::Path,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    use zephyr_kernel::{Kernel, LaunchMode};
+
+    if !active() {
+        return Err(ErrorKind::Interrupted.into());
+    }
+    let name = format!(".zephyr-check-{}.yaml", uuid::Uuid::new_v4().simple());
+    let kernel = Kernel::default();
+    let spec = kernel
+        .launch(
+            &kernel.paths(exe, home),
+            LaunchMode::CheckCandidate(Path::new(&name)),
+            custom,
+        )
+        .map_err(|_args| ErrorKind::InvalidInput)?;
+    let path = home.join(&name);
+    zephyr_kernel_install::write_new_private_file(&path, bytes)?;
+    let candidate = tempfile::TempPath::try_from_path(path)?;
+    if !active() {
+        return Err(ErrorKind::Interrupted.into());
+    }
+    let mut cmd = command(&spec);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = super::supervisor::Supervisor::spawn(cmd)?;
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        if !active() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            break;
+        }
+        if Instant::now() >= until {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !active() || std::fs::read(&candidate)? != bytes {
+        return Err(ErrorKind::Interrupted.into());
+    }
+    candidate.close()
+}
+
 #[cfg(test)]
 mod tests {
     use super::command;

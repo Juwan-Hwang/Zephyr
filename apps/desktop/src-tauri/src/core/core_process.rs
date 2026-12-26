@@ -12,7 +12,7 @@ use crate::kernel::supervisor::{ManagedChild, ProcessOwner, Supervisor};
 use super::secure_io::write_file_secure;
 #[cfg(target_os = "macos")]
 use crate::backend_event::lock_best_effort;
-use crate::backend_event::{codes, lock_critical, redact_error_message, BackendModule};
+use crate::backend_event::{codes, lock_critical, BackendModule};
 #[allow(unused_imports)]
 use crate::{emit_error, emit_info, emit_warn};
 use zephyr_core::config::sanitizer::{sanitize_config_file_name, validate_path_within_dir};
@@ -841,38 +841,8 @@ fn resolve_profile_path(paths: &AppPaths, config_path: &str) -> Result<(String, 
     // Validate that the resolved path is within profiles_dir
     validate_path_within_dir(&resolved_path, &paths.profiles_dir).map_err(|e| e.to_string())?;
 
-    if resolved_path.exists() {
-        return Ok((config_file_name, resolved_path));
-    }
-
-    if let Some(fallback) = first_available_profile(paths) {
-        let fallback_name = fallback
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or("Invalid fallback config filename encoding")?
-            .to_owned();
-        return Ok((fallback_name, fallback));
-    }
-
-    // No profile yet: the start runs the built-in minimal config and the app
-    // shows its no-subscription state, so nothing is written here.
+    // Resolving a name must never grant permission for a different profile.
     Ok((config_file_name, resolved_path))
-}
-
-/// Contents of the profile a start with `config_path` runs: the bare file name
-/// inside the profiles directory, or the first available profile when it is
-/// missing (as `resolve_profile_path` does), never a caller-given absolute path.
-#[cfg(target_os = "macos")]
-pub(crate) fn read_start_profile(app: &AppHandle, config_path: &str) -> Option<String> {
-    let paths = super::resolve_app_paths(app).ok()?;
-    let name = sanitize_config_file_name(config_path.to_owned()).ok()?;
-    let requested = paths.profiles_dir.join(name);
-    let profile = if requested.exists() {
-        requested
-    } else {
-        first_available_profile(&paths)?
-    };
-    super::crypto::read_profile_file(&profile).ok()
 }
 
 pub(crate) fn first_available_profile(paths: &AppPaths) -> Option<PathBuf> {
@@ -1260,6 +1230,19 @@ pub(crate) fn build_minimal_runtime_config(secret: &str) -> (String, u16, Option
     )
 }
 
+fn no_profiles(paths: &AppPaths) -> bool {
+    fs::read_dir(&paths.profiles_dir).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                let path = entry.path();
+                path.extension().is_none_or(|ext| {
+                    !ext.eq_ignore_ascii_case("yaml") && !ext.eq_ignore_ascii_case("yml")
+                })
+            })
+        })
+    })
+}
+
 fn select_runtime_config(
     paths: &AppPaths,
     preferred_name: &str,
@@ -1267,91 +1250,29 @@ fn select_runtime_config(
     secret: &str,
     prefs: Option<&GlobalPreferences>,
 ) -> Result<(Option<ProfileSource>, String, u16, Option<ProxyEndpoint>), String> {
-    if preferred_path.exists() {
-        let preferred_content = super::crypto::read_profile_file(preferred_path)
-            .map_err(|e| format!("Failed to read config: {e}"))?;
-        if let Some((final_config, config_port, proxy_port)) =
-            prepare_runtime_config(&preferred_content, secret, prefs)
-        {
-            return Ok((
-                Some(ProfileSource {
-                    name: preferred_name.to_owned(),
-                    original: preferred_content,
-                }),
-                final_config,
-                config_port,
-                proxy_port,
-            ));
-        }
+    if preferred_path
+        .try_exists()
+        .map_err(|_io| "Cannot inspect selected profile")?
+    {
+        let original = super::crypto::read_profile_file(preferred_path)
+            .map_err(|_io| "Cannot read selected profile")?;
+        let (config, port, proxy) =
+            prepare_runtime_config(&original, secret, prefs).ok_or("Invalid selected profile")?;
+        return Ok((
+            Some(ProfileSource {
+                name: preferred_name.to_owned(),
+                original,
+            }),
+            config,
+            port,
+            proxy,
+        ));
     }
-
-    let mut fallback_profiles = Vec::new();
-    let entries = if let Ok(entries) = fs::read_dir(&paths.profiles_dir) {
-        entries
-    } else {
-        let (config, api_port, proxy_port) = build_minimal_runtime_config_with_prefs(secret, prefs);
-        return Ok((None, config, api_port, proxy_port));
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_yaml = path
-            .extension()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
-        let is_run_config = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name == "run_config.yaml")
-            .unwrap_or(false);
-
-        if path.is_file() && is_yaml && !is_run_config && path != preferred_path {
-            fallback_profiles.push(path);
-        }
+    if preferred_name != "config.yaml" || !no_profiles(paths) {
+        return Err("Selected profile is unavailable".to_owned());
     }
-
-    fallback_profiles.sort();
-
-    for path in fallback_profiles {
-        let content = match super::crypto::read_profile_file(&path) {
-            Ok(content) => content,
-            Err(_) => continue,
-        };
-        if let Some((final_config, config_port, proxy_port)) =
-            prepare_runtime_config(&content, secret, prefs)
-        {
-            let file_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or("Invalid fallback config filename encoding")?
-                .to_owned();
-            emit_warn!(
-                Config,
-                CONFIG_PARSE_FAILED,
-                "Requested config {preferred_name} is not valid, falling back to {file_name}"
-            );
-            return Ok((
-                Some(ProfileSource {
-                    name: file_name,
-                    original: content,
-                }),
-                final_config,
-                config_port,
-                proxy_port,
-            ));
-        }
-    }
-
-    if preferred_path.exists() {
-        emit_warn!(
-            Config,
-            CONFIG_PARSE_FAILED,
-            "Requested config {preferred_name} is not valid, falling back to minimal config"
-        );
-    }
-    let (final_config, api_port, proxy_port) =
-        build_minimal_runtime_config_with_prefs(secret, prefs);
-    Ok((None, final_config, api_port, proxy_port))
+    let (config, port, proxy) = build_minimal_runtime_config_with_prefs(secret, prefs);
+    Ok((None, config, port, proxy))
 }
 
 pub fn get_core_exe_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -2422,10 +2343,8 @@ fn remember_failed_log(state: &CoreState, log_path: Option<&Path>) {
 /// Whether the running core already runs what a start with `requested` would: the same
 /// profile, or the built-in minimal config while there is still no profile to run.
 fn runs_requested_config(running: Option<&str>, requested: &str, requested_missing: bool) -> bool {
-    // A requested profile that is gone (deleted while its core ran) is never reused:
-    // a fresh start would pick another profile or the minimal config instead.
     if requested_missing {
-        return running.is_none();
+        return requested == "config.yaml" && running.is_none();
     }
     running == Some(requested)
 }
@@ -2689,9 +2608,7 @@ async fn start_core_locked(
     startup::require_ordinary(&app)?;
     let startup_stop_epoch = user_stop_count();
     let safe_custom_args = validate_custom_args(&custom_args)?;
-    // Reuse checks compare against the profile this start would actually run: a missing
-    // request falls back to another profile. With no profile at all the core runs the
-    // built-in minimal config (`last_config_path` stays None), and a repeated start must
+    // With no profile at all the core runs the built-in minimal config (`last_config_path` stays None), and a repeated start must
     // still reuse it.
     let resolved_profile = resolve_app_paths(&app)
         .ok()
@@ -2915,27 +2832,160 @@ async fn start_core_locked(
             ..CoreStartResult::published(&state)
         });
     }
-    let replacement_diagnostics = crate::speed_test::ReloadGuard::acquire();
+    // The ordinary restart stops its own child below, once the replacement
+    // executable and profile have been resolved. A privileged start keeps the
+    // previous child running until the user has authorized the replacement.
+    let paths = ensure_app_storage(&app)?;
+
+    // Note: We no longer delete cache.db proactively
+    // cache.db contains DNS cache and other useful data
+    // If mihomo fails to start due to lock issues, we'll retry after removing it
+    // This is handled in the spawn error handling below
+
+    let exe_path = get_core_exe_path(&app)?;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ensure_executable(&exe_path)?;
+
+    let (resolved_config_name, resolved_config_path) = resolve_profile_path(&paths, &config_path)?;
+
+    // An empty secret would leave the controller open and the core
+    // indistinguishable from anything else on its port.
+    let resolved_secret = secret
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(generate_secret);
+
+    // Read global user preferences from settings.json to override YAML profile values
+    let global_prefs = {
+        let settings_state = app.state::<crate::SettingsState>();
+        let settings = settings_state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(settings.to_global_prefs())
+    };
+
+    let (profile, final_config, config_port, proxy_port) = select_runtime_config(
+        &paths,
+        &resolved_config_name,
+        &resolved_config_path,
+        &resolved_secret,
+        global_prefs.as_ref(),
+    )?;
+    let mut speed_test_listener = crate::speed_test::route_from_config(&final_config);
+    let active_config_name = profile.as_ref().map(|source| source.name.clone());
+    let (startup_config, startup_report) =
+        crate::kernel::preflight::Preflight::startup(&final_config)?;
+    let projected = matches!(startup_config, std::borrow::Cow::Owned(_));
+    let config_to_write = match startup_config {
+        std::borrow::Cow::Borrowed(_) => final_config,
+        std::borrow::Cow::Owned(derived) => derived,
+    };
+    // A failed or cancelled check must leave the running primary, its
+    // connections, log pointer and active file untouched. Pass ownership of
+    // the exact buffer through the blocking task to avoid a second render.
+    let checked = tokio::task::spawn_blocking({
+        let exe = exe_path.clone();
+        let home = paths.core_dir.clone();
+        let custom = safe_custom_args.clone();
+        move || {
+            crate::kernel::launch::check_candidate(
+                &exe,
+                &home,
+                &custom,
+                config_to_write.as_bytes(),
+                || !user_stopped_since(startup_stop_epoch),
+            )?;
+            Ok::<_, std::io::Error>(config_to_write)
+        }
+    })
+    .await;
+    if user_stopped() || user_stopped_since(startup_stop_epoch) {
+        return Err(CORE_STOPPED_BEFORE_START.to_owned());
+    }
+    let config_to_write = checked
+        .map_err(|_join| "Kernel check task failed")?
+        .map_err(|error| {
+            let message = match error.kind() {
+                std::io::ErrorKind::InvalidData => "Kernel rejected the candidate configuration",
+                std::io::ErrorKind::TimedOut => "Kernel configuration check timed out",
+                _ => "Kernel configuration could not be checked",
+            };
+            emit_error!(Config, CONFIG_PARSE_FAILED, "{message}");
+            message.to_owned()
+        })?;
+
+    // Hold the start guard from here until the new child is published:
+    // a Prism write landing in between would re-write `run_config.yaml`
+    // with the previous run's port/secret and fail the startup health
+    // check. TUN-active restarts keep the old port/secret published
+    // until the new child is stored, so the `last_port` fail-closed
+    // check alone does not cover them. The guard clears on drop, so
+    // every failure path releases it too.
+    //
+    // Take the guard under the run-config lock: the Prism writers hold
+    // that lock from their last start check through the write, so
+    // acquiring the guard here serializes the start after any write
+    // already in flight, and any later writer sees the guard before
+    // its own check. The lock is released right after the guard is
+    // set — the start itself must not hold it while writing the new
+    // config, or writers would wait on a start instead of the guard.
+    // No lock is held at this point (the settings and state locks
+    // above are scoped), so waiting for it here cannot deadlock
+    // against a writer. A poisoned lock refuses the start, the same
+    // as the writers refuse.
+    // Take the guard under the run-config lock, off the Tokio worker:
+    // waiting on the lock here would block the async runtime while a
+    // writer runs scripts or waits on PUT timeouts. The poison
+    // semantics are unchanged: a poisoned lock still refuses the start
+    // (the closure returns the map_err), it is never silently swallowed
+    // with `PoisonError::into_inner`. `CoreStartGuard` is a fieldless
+    // unit struct, so it is `Send` and crosses `spawn_blocking`.
+    let core_start_guard = tokio::task::spawn_blocking(|| {
+        let _run_config = crate::prism::pipeline::RUN_CONFIG_LOCK
+            .lock()
+            .map_err(|e| format!("Run config lock poisoned: {e}"))?;
+        Ok::<_, String>(crate::prism::pipeline::CoreStartGuard::acquire())
+    })
+    .await
+    .map_err(|e| format!("Start guard task failed: {e}"))??;
+    // Once concurrent writers have drained, reject a changed source or
+    // preference before retiring either an ordinary or a privileged primary.
+    if user_stopped() || user_stopped_since(startup_stop_epoch) {
+        return Err(CORE_STOPPED_BEFORE_START.to_owned());
+    }
+    let same_source = match &profile {
+        Some(source) => super::crypto::read_profile_file(&resolved_config_path)
+            .is_ok_and(|current| current == source.original),
+        None => {
+            no_profiles(&paths)
+                && state
+                    .0
+                    .lock()
+                    .is_ok_and(|core| core.last_config_path().is_none())
+        }
+    };
+    let same_prefs = app
+        .state::<crate::SettingsState>()
+        .0
+        .lock()
+        .is_ok_and(|settings| Some(settings.to_global_prefs()) == global_prefs);
+    if !same_source || !same_prefs {
+        return Err("Configuration changed during preflight. Retry the start.".to_owned());
+    }
+    if let Some(text) = &mut speed_test_listener.confirmed_config {
+        text.profile = profile.map(std::sync::Arc::new);
+    }
+    speed_test_listener
+        .dns
+        .protect(&paths.app_data_dir.join("kernels"))?;
 
     // In macOS TUN mode, the running mihomo is root-owned and cannot be killed by
     // ordinary child cleanup, and holds the port until restart_core_as_root runs.
     // Skipping unprivileged kill avoids a 7-second dead delay on TUN restart.
     #[cfg(target_os = "macos")]
     let tun_active = {
-        // `SettingsState` is managed during setup, before any core start. The
-        // profile is consulted only when no TUN preference was ever recorded.
-        let tun_pref = app
-            .state::<crate::SettingsState>()
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tun_enabled;
-        let tun_enabled = match tun_pref {
-            Some(enabled) => enabled,
-            None => read_start_profile(&app, &config_path)
-                .map(|c| zephyr_core::config::tun::extract_tun_enabled_from_yaml(&c))
-                .unwrap_or(false),
-        };
+        let tun_enabled = zephyr_core::config::tun::extract_tun_enabled_from_yaml(&config_to_write);
         if !tun_enabled {
             // Prefer the recorded root-core executable (survives binary
             // replacement/removal), falling back to the current managed path.
@@ -2985,23 +3035,6 @@ async fn start_core_locked(
     #[cfg(not(target_os = "macos"))]
     let tun_active = false;
 
-    // The ordinary restart stops its own child below, once the replacement
-    // executable and profile have been resolved. A privileged start keeps the
-    // previous child running until the user has authorized the replacement.
-    let paths = ensure_app_storage(&app)?;
-
-    // Note: We no longer delete cache.db proactively
-    // cache.db contains DNS cache and other useful data
-    // If mihomo fails to start due to lock issues, we'll retry after removing it
-    // This is handled in the spawn error handling below
-
-    let exe_path = get_core_exe_path(&app)?;
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    ensure_executable(&exe_path)?;
-
-    let (resolved_config_name, resolved_config_path) = resolve_profile_path(&paths, &config_path)?;
-
     if !tun_active {
         #[cfg(target_os = "linux")]
         {
@@ -3019,6 +3052,9 @@ async fn start_core_locked(
             if occupied {
                 return Err("Another process uses the managed kernel directory".to_owned());
             }
+        }
+        if user_stopped() || user_stopped_since(startup_stop_epoch) {
+            return Err(CORE_STOPPED_BEFORE_START.to_owned());
         }
         let app_clone = app.clone();
         tokio::task::spawn_blocking(move || {
@@ -3050,82 +3086,6 @@ async fn start_core_locked(
         }
     }
 
-    // When tun_active is true, stop_core_inner is skipped to preserve the root
-    // TUN daemon across preflight. Any tracked unprivileged child is likewise
-    // left running until root authorization succeeds: the privileged script
-    // terminates it, and the deferred reap below releases it.
-
-    // An empty secret would leave the controller open and the core
-    // indistinguishable from anything else on its port.
-    let resolved_secret = secret
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(generate_secret);
-
-    // Read global user preferences from settings.json to override YAML profile values
-    let global_prefs = {
-        let settings_state = app.state::<crate::SettingsState>();
-        let settings = settings_state
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(settings.to_global_prefs())
-    };
-
-    // Hold the start guard from here until the new child is published:
-    // a Prism write landing in between would re-write `run_config.yaml`
-    // with the previous run's port/secret and fail the startup health
-    // check. TUN-active restarts keep the old port/secret published
-    // until the new child is stored, so the `last_port` fail-closed
-    // check alone does not cover them. The guard clears on drop, so
-    // every failure path releases it too.
-    //
-    // Take the guard under the run-config lock: the Prism writers hold
-    // that lock from their last start check through the write, so
-    // acquiring the guard here serializes the start after any write
-    // already in flight, and any later writer sees the guard before
-    // its own check. The lock is released right after the guard is
-    // set — the start itself must not hold it while writing the new
-    // config, or writers would wait on a start instead of the guard.
-    // No lock is held at this point (the settings and state locks
-    // above are scoped), so waiting for it here cannot deadlock
-    // against a writer. A poisoned lock refuses the start, the same
-    // as the writers refuse.
-    // Take the guard under the run-config lock, off the Tokio worker:
-    // waiting on the lock here would block the async runtime while a
-    // writer runs scripts or waits on PUT timeouts. The poison
-    // semantics are unchanged: a poisoned lock still refuses the start
-    // (the closure returns the map_err), it is never silently swallowed
-    // with `PoisonError::into_inner`. `CoreStartGuard` is a fieldless
-    // unit struct, so it is `Send` and crosses `spawn_blocking`.
-    let core_start_guard = tokio::task::spawn_blocking(|| {
-        let _run_config = crate::prism::pipeline::RUN_CONFIG_LOCK
-            .lock()
-            .map_err(|e| format!("Run config lock poisoned: {e}"))?;
-        Ok::<_, String>(crate::prism::pipeline::CoreStartGuard::acquire())
-    })
-    .await
-    .map_err(|e| format!("Start guard task failed: {e}"))??;
-    // The start guard now keeps diagnostics blocked through publication.
-    drop(replacement_diagnostics);
-
-    let (profile, final_config, config_port, proxy_port) = select_runtime_config(
-        &paths,
-        &resolved_config_name,
-        &resolved_config_path,
-        &resolved_secret,
-        global_prefs.as_ref(),
-    )?;
-    let mut speed_test_listener = crate::speed_test::route_from_config(&final_config);
-    let active_config_name = profile.as_ref().map(|source| source.name.clone());
-    if let Some(text) = &mut speed_test_listener.confirmed_config {
-        text.profile = profile.map(std::sync::Arc::new);
-    }
-    let (startup_config, startup_report) =
-        crate::kernel::preflight::Preflight::startup(&final_config)?;
-    speed_test_listener
-        .dns
-        .protect(&paths.app_data_dir.join("kernels"))?;
-
     // A fresh running config is about to replace the previous core: a
     // live TUN override described that core, while this start derives
     // TUN from the saved preference and the profile instead. Enabled
@@ -3156,14 +3116,9 @@ async fn start_core_locked(
         app.clone(),
         run_config_path.clone(),
         prev_run_config,
-        startup_config.as_bytes().to_vec(),
+        config_to_write.as_bytes().to_vec(),
         startup_stop_epoch,
     );
-    let projected = matches!(startup_config, std::borrow::Cow::Owned(_));
-    let config_to_write = match startup_config {
-        std::borrow::Cow::Borrowed(_) => final_config,
-        std::borrow::Cow::Owned(derived) => derived,
-    };
     // Replace the file under the reload-and-reconcile lock, off the
     // Tokio worker like the guard acquisition above: detached reload
     // threads hold that lock from their target re-check through the
@@ -3202,93 +3157,6 @@ async fn start_core_locked(
     .map_err(|e| format!("Run config write task failed: {e}"))??;
     speed_test_listener.report = startup_report;
     speed_test_listener.set_projection(projection);
-
-    // Preflight: validate config with `mihomo -t` before spawning the process.
-    // This catches syntax errors, missing proxy references, etc. early and prevents
-    // the core from entering a crash-restart loop due to an invalid config.
-    {
-        let kernel = Kernel::default();
-        let spec = kernel
-            .launch(
-                &kernel.paths(&exe_path, &paths.core_dir),
-                LaunchMode::Check,
-                &safe_custom_args,
-            )
-            .map_err(|error| error.to_string())?;
-        let preflight_res = tokio::task::spawn_blocking(move || {
-            let mut cmd = crate::kernel::launch::command(&spec);
-            #[cfg(target_os = "windows")]
-            use std::os::windows::process::CommandExt as _;
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            // What `output()` sets up, spawned first so that the check goes
-            // into the Job like the core: a quit while it runs ends it too.
-            cmd.stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            let child = cmd.spawn()?;
-            #[cfg(target_os = "windows")]
-            assign_core_to_job(&child);
-            child.wait_with_output()
-        })
-        .await;
-
-        // A stop of the user's during the check removes the run config it
-        // reads: the start they no longer want ends as stopped, not as a
-        // broken config (which would make the updater roll back a core
-        // that never got a fair check).
-        if user_stopped() && !matches!(&preflight_res, Ok(Ok(out)) if out.status.success()) {
-            return Err(CORE_STOPPED_BEFORE_START.to_owned());
-        }
-        let output = match preflight_res {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
-                return Err(format!("Preflight check failed to execute: {e}"));
-            }
-            Err(e) => {
-                return Err(format!("Preflight check task panicked: {e}"));
-            }
-        };
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let raw_err = if stderr.trim().is_empty() {
-                String::from_utf8_lossy(&output.stdout)
-            } else {
-                stderr
-            };
-            let mut err_msg = redact_error_message(raw_err.trim());
-            if err_msg.is_empty() {
-                err_msg = format!("Process exited with status: {}", output.status);
-            }
-            // Keep the check's output where the error card's "View log" reads it.
-            let preflight_log = paths.core_dir.join("preflight.log");
-            let preflight_text = format!(
-                "{}\n{}",
-                redact_error_message(String::from_utf8_lossy(&output.stdout).trim()),
-                redact_error_message(String::from_utf8_lossy(&output.stderr).trim())
-            );
-            // With TUN active the old root core keeps running, so its log stays
-            // the one `read_core_log` shows; the check's output is still on disk.
-            match write_file_secure(&preflight_log, preflight_text.trim()) {
-                Ok(()) if !tun_active => remember_failed_log(&state, Some(&preflight_log)),
-                Ok(()) => {}
-                Err(werr) => emit_warn!(
-                    Core,
-                    CORE_START_FAILED,
-                    "Failed to write preflight.log: {werr}"
-                ),
-            }
-            emit_error!(
-                Config,
-                CONFIG_PARSE_FAILED,
-                "Config preflight failed: {err_msg}"
-            );
-            return Err(format!(
-                "Config preflight check failed. The config file has errors and the core will not be started. Details: {err_msg}"
-            ));
-        }
-    }
 
     // Preflight passed, so the replacement core is going ahead: the
     // previous core's live TUN override ends here (see the snapshot
@@ -4760,6 +4628,10 @@ mod tests {
         let (active, _, _, _) = select_runtime_config(&paths, &name, &path, "s", None).unwrap();
         assert!(active.is_none());
         assert!(!path.exists());
+        fs::create_dir(paths.profiles_dir.join("missing.YML")).unwrap();
+        assert!(select_runtime_config(&paths, &name, &path, "s", None).is_err());
+        fs::remove_dir_all(&paths.profiles_dir).unwrap();
+        assert!(select_runtime_config(&paths, &name, &path, "s", None).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5785,9 +5657,10 @@ mod tests {
         assert_eq!(name1, "profile1.yaml");
         assert_eq!(path1, paths.profiles_dir.join("profile1.yaml"));
 
-        // Falls back to the first available profile when the requested one is missing
-        let (fallback_name, _) = resolve_profile_path(&paths, "missing_target.yaml").unwrap();
-        assert_eq!(fallback_name, "profile1.yaml");
+        // Never substitute another subscription for the requested one.
+        let (missing, target) = resolve_profile_path(&paths, "missing_target.yaml").unwrap();
+        assert_eq!(missing, "missing_target.yaml");
+        assert!(select_runtime_config(&paths, &missing, &target, "test", None).is_err());
     }
 
     #[test]
@@ -5808,32 +5681,19 @@ mod tests {
         assert_eq!(proxy, Some(ProxyEndpoint::http(7890)));
         assert!(yaml.contains("secret: sec123"));
 
-        // 2. Preferred profile is invalid, secondary fallback profile is valid
+        // An invalid selection may neither activate a different profile nor
+        // silently acquire the built-in direct route when no alternative exists.
         let invalid_path = paths.profiles_dir.join("invalid.yaml");
         std::fs::write(&invalid_path, "{ invalid yaml: [").unwrap();
-        let fallback_path = paths.profiles_dir.join("fallback.yaml");
-        std::fs::write(&fallback_path, "port: 7895\nmode: rule").unwrap();
-
-        let (fb_name, fb_yaml, fb_port, fb_proxy) =
-            select_runtime_config(&paths, "invalid.yaml", &invalid_path, "sec456", None).unwrap();
-        let fallback = fb_name.unwrap();
-        assert_eq!(fallback.name, "fallback.yaml");
-        assert_eq!(fallback.original, "port: 7895\nmode: rule");
-        assert_eq!(fb_port, 9090);
-        assert_eq!(fb_proxy, Some(ProxyEndpoint::http(7895)));
-        assert!(fb_yaml.contains("secret: sec456"));
-
-        // 3. Preferred profile invalid and no valid fallbacks exist
-        let (_temp2, empty_paths) = setup_test_app_paths();
-        let bad_path = empty_paths.profiles_dir.join("bad.yaml");
-        std::fs::write(&bad_path, "{ invalid yaml: [").unwrap();
-
-        let (no_name, min_yaml, min_port, min_proxy) =
-            select_runtime_config(&empty_paths, "bad.yaml", &bad_path, "sec789", None).unwrap();
-        assert!(no_name.is_none());
-        assert_eq!(min_port, 9090);
-        assert_eq!(min_proxy, Some(ProxyEndpoint::http(DEFAULT_MIXED_PORT)));
-        assert!(min_yaml.contains("secret: sec789"));
+        for remove_valid in [false, true] {
+            if remove_valid {
+                std::fs::remove_file(&preferred_path).unwrap();
+            }
+            assert!(
+                select_runtime_config(&paths, "invalid.yaml", &invalid_path, "sec456", None)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
