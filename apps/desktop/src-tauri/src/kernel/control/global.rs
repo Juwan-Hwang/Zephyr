@@ -19,7 +19,7 @@ impl ClashApi<'_> {
         }
         // Preserve duplicate keys until the dialect can reject them.
         let mut bytes = Vec::new();
-        if response.take(LIMIT + 1).read_to_end(&mut bytes).ok()? > LIMIT as usize {
+        if response.take(LIMIT + 1).read_to_end(&mut bytes).ok()? > usize::try_from(LIMIT).ok()? {
             return None;
         }
         ClashDialect::Mihomo.global_route(&bytes, target)
