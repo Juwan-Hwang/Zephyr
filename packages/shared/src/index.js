@@ -23,6 +23,7 @@ export const CORE = Object.freeze({
     CANCEL_KERNEL_INSTALL: "cancel_kernel_install",
     PREVIEW_NATIVE_KERNEL: "preview_native_kernel",
     PREFLIGHT_KERNEL: "preflight_kernel",
+    SWITCH_KERNEL: "switch_kernel",
     PREFLIGHT_NATIVE_KERNEL: "preflight_native_kernel",
     ACTIVATE_NATIVE_KERNEL: "activate_native_kernel",
     CANCEL_KERNEL_PREFLIGHT: "cancel_kernel_preflight",

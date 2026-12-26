@@ -90,19 +90,22 @@ describe('direct Clash controller', () => {
         ]);
     });
 
-    it('requires the issued plan and preserves the actual rollback generation', async () => {
+    it.each([
+        ['activateNativeKernel', 'activate_native_kernel'],
+        ['switchKernel', 'switch_kernel'],
+    ])('%s requires a plan and preserves the actual rollback generation', async (method, command) => {
         const run = { session: 'local', instance: 42, apply: 0 };
         const restored = { status: 'rolled_back', run };
         const failed = { status: 'recovery_failed' };
         const invoke = vi.fn().mockResolvedValueOnce(restored).mockRejectedValueOnce(failed);
         vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
         vi.resetModules();
-        const { activateNativeKernel } = await import('../kernel-client.js');
-        await expect(activateNativeKernel({ path: 'not-a-ticket' })).rejects.toThrow();
+        const activate = (await import('../kernel-client.js'))[method];
+        await expect(activate({ path: 'not-a-ticket' })).rejects.toThrow();
         expect(invoke).not.toHaveBeenCalled();
-        expect(await activateNativeKernel('ticket', { args: ['ignored'] })).toBe(restored);
-        expect(invoke.mock.calls).toEqual([['activate_native_kernel', { planId: 'ticket' }]]);
-        await expect(activateNativeKernel('later')).rejects.toBe(failed);
+        expect(await activate('ticket', { args: ['ignored'] })).toBe(restored);
+        expect(invoke.mock.calls).toEqual([[command, { planId: 'ticket' }]]);
+        await expect(activate('later')).rejects.toBe(failed);
     });
 
     it('offers a local repair without sending a second command or echoing file details', async () => {
@@ -154,16 +157,16 @@ describe('direct Clash controller', () => {
 });
 
 describe('managed kernel preflight', () => {
-    async function setup() {
+    async function setup(method = 'preflightKernel') {
         const pending = Promise.withResolvers();
         const invoke = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(true);
         const transformCallback = vi.fn(() => 17);
         const unregisterCallback = vi.fn();
         vi.stubGlobal('__TAURI_INTERNALS__', { invoke, transformCallback, unregisterCallback });
         vi.resetModules();
-        const { preflightKernel } = await import('../kernel-client.js');
+        const preflight = (await import('../kernel-client.js'))[method];
         const controller = new AbortController();
-        const check = () => preflightKernel('sing-box', controller.signal);
+        const check = () => preflight('sing-box', controller.signal);
         const send = frame => transformCallback.mock.calls[0][0](frame);
         return { pending, invoke, unregisterCallback, controller, check, send, transformCallback };
     }
@@ -178,6 +181,42 @@ describe('managed kernel preflight', () => {
         send({ index: 0, message: 'late' });
         expect(invoke.mock.calls).toEqual([['preflight_kernel', preflightArgs]]);
         expect(unregisterCallback.mock.calls).toEqual([[17]]);
+    });
+
+    it('prepares a switch independently and only submits the returned id on request', async () => {
+        const { pending, check, invoke, unregisterCallback } = await setup('preflightKernelSwitch');
+        const preview = check();
+        pending.resolve({ planId: 'opaque' });
+        const { planId } = await preview;
+        expect(invoke.mock.calls).toEqual([['preflight_kernel', {
+            ...preflightArgs, intent: { action: 'switch', kind: 'sing-box' },
+        }]]);
+        expect(unregisterCallback.mock.calls).toEqual([[17]]);
+        const live = { status: 'observing', run: { session: 'local', instance: 6, apply: 0 } };
+        invoke.mockResolvedValueOnce(live);
+        const { switchKernel } = await import('../kernel-client.js');
+        expect(await switchKernel(planId, { acceptedStale: true })).toBe(live);
+        expect(invoke).toHaveBeenLastCalledWith('switch_kernel', { planId: 'opaque' });
+    });
+
+    it('discards a cancelled switch without activating it', async () => {
+        const { pending, check, invoke, controller, send } = await setup('preflightKernelSwitch');
+        const preview = check();
+        send({ index: 0, message: 'switch-ticket' });
+        controller.abort();
+        pending.reject({ state: 'cancelled' });
+        await expect(preview).rejects.toMatchObject({ name: 'AbortError' });
+        expect(invoke.mock.calls.slice(1)).toEqual([['cancel_kernel_preflight', { id: 'switch-ticket' }]]);
+    });
+
+    it('explains a missing switch source without echoing private details or forcing a reload', async () => {
+        const { pending, check, invoke } = await setup('preflightKernelSwitch');
+        const preview = check();
+        pending.reject({ state: 'rebuild_profile', path: 'private.yaml' });
+        const failure = await preview.catch(error => error);
+        expect(failure.message).toBe((await import('../i18n.js')).t('kernelReapplyProfile'));
+        expect(JSON.stringify(failure)).not.toContain('private.yaml');
+        expect(invoke).toHaveBeenCalledTimes(1);
     });
 
     it('never starts an already aborted check', async () => {

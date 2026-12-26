@@ -65,20 +65,38 @@ export function preflightNativeKernel(operationId) {
  * is an error and must never look like a successful rollback.
  * @param {string} planId
  */
-export async function activateNativeKernel(planId) {
+export function activateNativeKernel(planId) {
+    return activatePlan(COMMANDS.ACTIVATE_NATIVE_KERNEL, planId);
+}
+
+/** Request handoff of an explicitly prepared managed switch.
+ * @param {string} planId
+ */
+export function switchKernel(planId) {
+    return activatePlan(COMMANDS.SWITCH_KERNEL, planId);
+}
+
+/** @param {string} command
+ * @param {string} planId
+ */
+async function activatePlan(command, planId) {
     if (typeof planId !== 'string' || !planId) throw new TypeError('Missing kernel plan');
     try {
-        return await invoke(COMMANDS.ACTIVATE_NATIVE_KERNEL, { planId });
+        return await invoke(command, { planId });
     } catch (error) {
         if (!error || typeof error !== 'object' || !('status' in error) || error.status !== 'blocked'
             || !('reason' in error) || !error.reason || typeof error.reason !== 'object'
             || !('state' in error.reason) || error.reason.state !== 'rebuild_profile') throw error;
-        // No automatic reload. The profile on disk may have changed.
-        const { t } = await import('./i18n.js');
-        throw Object.assign(new Error(t('kernelReapplyProfile')), {
-            status: 'blocked', reason: { state: 'rebuild_profile' },
-        });
+        return rebuildRequired();
     }
+}
+
+// No automatic reload. The profile on disk may have changed.
+async function rebuildRequired() {
+    const { t } = await import('./i18n.js');
+    throw Object.assign(new Error(t('kernelReapplyProfile')), {
+        status: 'blocked', reason: { state: 'rebuild_profile' },
+    });
 }
 
 /** @param {string} id The pending operation ID or its completed plan ID. */
@@ -90,7 +108,23 @@ export function cancelKernelPreflight(id) {
  * @param {string} kind
  * @param {AbortSignal} [signal]
  */
-export async function preflightKernel(kind, signal) {
+export function preflightKernel(kind, signal) {
+    return managedPreflight('check', kind, signal);
+}
+
+/** Preview the active profile and its live choices for a later switch.
+ * @param {string} kind
+ * @param {AbortSignal} [signal]
+ */
+export function preflightKernelSwitch(kind, signal) {
+    return managedPreflight('switch', kind, signal);
+}
+
+/** @param {'check' | 'switch'} action
+ * @param {string} kind
+ * @param {AbortSignal} [signal]
+ */
+async function managedPreflight(action, kind, signal) {
     const aborted = () => new DOMException('Preflight cancelled', 'AbortError');
     if (signal?.aborted) throw aborted();
     /** @type {string | undefined} */
@@ -108,7 +142,7 @@ export async function preflightKernel(kind, signal) {
     signal?.addEventListener('abort', cancel, { once: true });
     try {
         const ready = await invokeWithStartTicket(COMMANDS.PREFLIGHT_KERNEL, {
-            intent: { action: 'check', kind },
+            intent: { action, kind },
         }, id => {
             ticket = id;
             if (signal?.aborted) cancel();
@@ -121,6 +155,8 @@ export async function preflightKernel(kind, signal) {
         return ready;
     } catch (error) {
         if (signal?.aborted) throw aborted();
+        if (action === 'switch' && error && typeof error === 'object'
+            && 'state' in error && error.state === 'rebuild_profile') return rebuildRequired();
         throw error;
     } finally {
         signal?.removeEventListener('abort', cancel);
