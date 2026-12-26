@@ -452,16 +452,13 @@ pub(crate) fn migrate_settings(mut settings: Settings, settings_file: &Path) -> 
 
     // Persist the migrated settings
     settings.schema_version = CURRENT_SCHEMA_VERSION;
-    let json_str = match serde_json::to_string_pretty(&settings) {
-        Ok(s) => s,
-        Err(_) => {
-            eprintln!("[Settings] Failed to serialize migrated settings");
-            return Settings {
-                schema_version: CURRENT_SCHEMA_VERSION,
-                close_to_tray: true,
-                ..Default::default()
-            };
-        }
+    let Ok(json_str) = serde_json::to_string_pretty(&settings) else {
+        eprintln!("[Settings] Failed to serialize migrated settings");
+        return Settings {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            close_to_tray: true,
+            ..Default::default()
+        };
     };
     if core_manager::core::secure_io::write_file_secure_atomic(settings_file, &json_str).is_err() {
         // The original settings file was successfully parsed (it is NOT
@@ -3089,36 +3086,33 @@ pub fn run() {
             // decrypt them in the startup batch below.
             let mut settings_authoritative = false;
             let settings = if settings_file.exists() {
-                match fs::read_to_string(&settings_file) {
-                    Ok(content) => {
-                        // Deserialize to Value first, then convert to Settings.
-                        // This allows migrate_settings to handle schema upgrades
-                        // even if a future breaking change would prevent direct
-                        // deserialization into Settings.
-                        match serde_json::from_str::<serde_json::Value>(&content) {
-                            Ok(v) => match serde_json::from_value::<Settings>(v) {
-                                Ok(s) => {
-                                    settings_authoritative = true;
-                                    migrate_settings(s, &settings_file)
-                                }
-                                Err(_) => handle_corrupt_settings(&settings_file),
-                            },
+                if let Ok(content) = fs::read_to_string(&settings_file) {
+                    // Deserialize to Value first, then convert to Settings.
+                    // This allows migrate_settings to handle schema upgrades
+                    // even if a future breaking change would prevent direct
+                    // deserialization into Settings.
+                    match serde_json::from_str::<serde_json::Value>(&content) {
+                        Ok(v) => match serde_json::from_value::<Settings>(v) {
+                            Ok(s) => {
+                                settings_authoritative = true;
+                                migrate_settings(s, &settings_file)
+                            }
                             Err(_) => handle_corrupt_settings(&settings_file),
-                        }
+                        },
+                        Err(_) => handle_corrupt_settings(&settings_file),
                     }
-                    Err(_) => {
-                        // Read failure (transient I/O, permission, etc.) — do
-                        // NOT treat as corruption. Return defaults without
-                        // touching the file so the user's settings survive.
-                        eprintln!("[Settings] Failed to read settings.json");
-                        Settings {
-                            close_to_tray: true,
-                            log_retention_days: default_log_retention_days(),
-                            log_max_file_mb: default_log_max_file_mb(),
-                            copy_env_format: default_copy_env_format(),
-                            schema_version: CURRENT_SCHEMA_VERSION,
-                            ..Default::default()
-                        }
+                } else {
+                    // Read failure (transient I/O, permission, etc.) — do
+                    // NOT treat as corruption. Return defaults without
+                    // touching the file so the user's settings survive.
+                    eprintln!("[Settings] Failed to read settings.json");
+                    Settings {
+                        close_to_tray: true,
+                        log_retention_days: default_log_retention_days(),
+                        log_max_file_mb: default_log_max_file_mb(),
+                        copy_env_format: default_copy_env_format(),
+                        schema_version: CURRENT_SCHEMA_VERSION,
+                        ..Default::default()
                     }
                 }
             } else {
