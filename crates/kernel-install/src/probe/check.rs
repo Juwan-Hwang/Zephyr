@@ -480,6 +480,7 @@ impl CheckedConfig {
 
     /// Recheck after waiting for lifecycle admission. Another plan may
     /// have created a database after this candidate passed its self-check.
+    #[allow(clippy::missing_const_for_fn)]
     pub fn verify_cache_policy(&self) -> io::Result<()> {
         #[cfg(feature = "singbox")]
         if let Some(guard) = &self.guard {
