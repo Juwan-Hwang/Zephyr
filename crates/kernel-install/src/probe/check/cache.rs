@@ -3,6 +3,7 @@
 //! disposable candidate and the removable version directory.
 mod guard;
 mod history;
+pub use history::bundled::{BundledPool, BundledWriter};
 pub(crate) use guard::CacheGuard;
 #[cfg(any(windows, test))]
 mod hardlink;

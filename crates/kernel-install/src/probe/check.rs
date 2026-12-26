@@ -3,7 +3,7 @@
 #[cfg(feature = "singbox")]
 mod cache;
 #[cfg(feature = "singbox")]
-pub use cache::record_bundled_pool;
+pub use cache::{record_bundled_pool, BundledPool, BundledWriter};
 #[cfg(feature = "singbox")]
 pub(crate) use cache::CacheGuard;
 #[cfg(all(target_os = "linux", feature = "singbox"))]

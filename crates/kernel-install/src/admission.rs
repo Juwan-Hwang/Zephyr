@@ -6,9 +6,10 @@ use crate::{
     provider_file::{open_below, Version},
     VerifiedBuild,
 };
+use sha2::{Digest as _, Sha256};
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read as _},
     path::{Path, PathBuf},
 };
 
@@ -16,7 +17,22 @@ struct Held {
     file: File,
     name: String,
     version: Version,
+    digest: [u8; 32],
     immutable: bool,
+}
+
+fn digest(file: &File) -> io::Result<[u8; 32]> {
+    let mut input = file.try_clone()?;
+    let mut hash = Sha256::new();
+    let mut block = [0; 16 * 1024];
+    loop {
+        let read = input.read(&mut block)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(block.get(..read).ok_or_else(invalid)?);
+    }
+    Ok(hash.finalize().into())
 }
 
 // Windows open_below denies write and delete sharing. A Unix descriptor
@@ -108,11 +124,16 @@ impl AdmissionFiles {
         for name in names {
             let file = files.open(name)?;
             let version = Version::read(&file)?;
+            let digest = digest(&file)?;
+            if Version::read(&file)? != version {
+                return Err(invalid());
+            }
             files.held.push(Held {
                 immutable: !private_snapshot && protected(&file),
                 file,
                 name: name.to_owned(),
                 version,
+                digest,
             });
         }
         Ok(files)
@@ -156,8 +177,10 @@ impl AdmissionFiles {
             }
         }
         for entry in &self.held {
-            if Version::read(&self.open(&entry.name)?)? != entry.version
+            let current = self.open(&entry.name)?;
+            if Version::read(&current)? != entry.version
                 || Version::read(&entry.file)? != entry.version
+                || (!entry.immutable && digest(&current)? != entry.digest)
             {
                 return Err(invalid());
             }

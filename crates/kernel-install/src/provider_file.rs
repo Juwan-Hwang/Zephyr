@@ -318,7 +318,12 @@ impl ProviderFile {
     /// must still designate its original, held version. Subsequent writes are
     /// for the next refresh. Delivery uses only the frozen, checked bytes.
     pub fn confirm_batch(files: &[Self], home: &Path) -> io::Result<()> {
-        files.iter().try_for_each(|file| file.source.confirm(home))
+        // Timestamp and inode metadata can have one-second granularity on
+        // mounted filesystems. Recheck the bounded content against the digest
+        // captured by `verify` so an in-place edit cannot pass the final fence.
+        files
+            .iter()
+            .try_for_each(|file| file.revalidate(home, &|| true))
     }
 }
 

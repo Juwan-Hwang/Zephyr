@@ -21,7 +21,7 @@ pub mod transfer;
 #[cfg(windows)]
 mod windows;
 #[cfg(feature = "singbox")]
-pub use probe::record_bundled_pool;
+pub use probe::{record_bundled_pool, BundledPool, BundledWriter};
 pub use probe::{
     check_native_privileges, version_output, CheckedConfig, LaunchCheck, ProbeEvidence,
     ProbedBuild, RuntimeLease,

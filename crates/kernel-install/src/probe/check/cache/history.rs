@@ -1,5 +1,6 @@
 //! Independent allocation receipts with durable checkpoints. A missing database must
 //! never look like the first launch, even after the cache directory is lost.
+pub(super) mod bundled;
 use super::{guard, Pool};
 use crate::{invalid, private::open_private};
 use sha2::{Digest as _, Sha256};
