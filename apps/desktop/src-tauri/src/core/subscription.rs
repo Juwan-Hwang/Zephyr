@@ -17,7 +17,7 @@ use super::crypto::{
 use super::{CoreState, MAX_RESPONSE_SIZE};
 #[allow(unused_imports)]
 use crate::emit_warn;
-use crate::kernel::control::ClashApi;
+use crate::kernel::{control::ClashApi, state::RunRef};
 use zephyr_kernel::{control::GlobalRoute, ClashDialect, ClashRequest};
 
 fn build_http_client_with_proxy(
@@ -208,7 +208,7 @@ pub(crate) fn core_running_from(started: bool, has_process: bool, has_port: bool
 
 /// The running core's controller and a client for it.
 struct CoreController {
-    run: crate::kernel::state::RunRef,
+    run: RunRef,
     client: reqwest::Client,
     port: u16,
     secret: String,
@@ -424,11 +424,6 @@ fn group_switch_status_outcome(status: reqwest::StatusCode) -> Result<(), GroupS
 pub(crate) const GLOBAL_SWITCH_UNCONFIRMED: &str = "Failed to switch GLOBAL proxy group";
 
 /// 查询指定策略组当前的活动选中项（now）。
-async fn get_mihomo_proxy_group_now(app: &AppHandle, group: &str) -> Option<String> {
-    let controller = mihomo_base_api(app)?;
-    get_mihomo_proxy_group_at(&controller, group).await
-}
-
 async fn get_mihomo_proxy_group_at(controller: &CoreController, group: &str) -> Option<String> {
     let resp = controller
         .request(&ClashRequest::proxy(group))
@@ -1025,7 +1020,7 @@ async fn restore_core_state(
     candidate_node: Option<&str>,
     deadline: Option<std::time::Instant>,
     on_drop: bool,
-    run: crate::kernel::state::RunRef,
+    run: RunRef,
     user_mode_generation: Option<u64>,
     user_node_generation: Option<u64>,
 ) {
@@ -1051,6 +1046,7 @@ async fn restore_core_state(
             let _ = remove_global_mode_restore_marker(app);
         } else if let Err(e) = write_global_mode_restore_marker(
             app,
+            run,
             None,
             orig_global_now.as_deref(),
             candidate_node,
@@ -1111,10 +1107,9 @@ async fn restore_core_state(
                     return None;
                 }
                 // If user changed Mihomo's mode away from "global" during download, do not overwrite it.
-                if let Some(live_mode) = mode_at(&controller).await {
-                    if !live_mode.eq_ignore_ascii_case("global") {
-                        return Some(());
-                    }
+                let live_mode = mode_at(&controller).await?;
+                if canonicalize_mode(&live_mode)? != "global" {
+                    return Some(());
                 }
                 if !check_core_alive() {
                     return None;
@@ -1153,11 +1148,15 @@ async fn restore_core_state(
     // 避免在 global 模式下将节点切换回原节点（如 DIRECT）导致流量直接直连泄露。
     if mode_is_safe && orig_mode.is_none() {
         if let Some(orig_node) = orig_global_now.clone() {
-            let is_currently_global = mode_at(&controller)
+            let Some(live_mode) = mode_at(&controller)
                 .await
-                .map(|m| m.eq_ignore_ascii_case("global"))
-                .unwrap_or(false);
-            if is_currently_global
+                .as_deref()
+                .and_then(canonicalize_mode)
+            else {
+                // Keep the marker until restoring a direct choice is safe.
+                return;
+            };
+            if live_mode == "global"
                 && (fallback_switched_mode || mode_was_switched)
                 && is_special_target(&orig_node)
             {
@@ -1190,6 +1189,7 @@ async fn restore_core_state(
                 } else {
                     let _ = write_global_mode_restore_marker(
                         app,
+                        run,
                         orig_mode.as_deref(),
                         None,
                         None,
@@ -1235,7 +1235,8 @@ async fn restore_core_state(
                         }) {
                             return Some(());
                         }
-                        Some(())
+                        let selected = get_mihomo_proxy_group_at(&controller, "GLOBAL").await?;
+                        (selected == orig_node && check_core_alive()).then_some(())
                     }
                     Err(GroupSwitchFailure::Missing) => {
                         is_missing_flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1292,6 +1293,7 @@ async fn restore_core_state(
         }
     } else if let Err(e) = write_global_mode_restore_marker(
         app,
+        run,
         orig_mode.as_deref(),
         orig_global_now.as_deref(),
         candidate_node,
@@ -1317,6 +1319,8 @@ pub(crate) fn restore_marker_tmp_path(path: &std::path::Path) -> std::path::Path
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct GlobalModeRestoreMarker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<zephyr_kernel::recovery::Run>,
     pub orig_mode: Option<String>,
     pub orig_global_now: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1340,6 +1344,26 @@ pub struct GlobalModeRestoreMarker {
     /// saved original mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_generation: Option<u64>,
+}
+
+impl GlobalModeRestoreMarker {
+    fn obsolete(&self, active: Option<RunRef>) -> bool {
+        let Some(owner) = self.owner else {
+            return true;
+        };
+        if let Some(run) = active {
+            return !self.owns(run);
+        }
+        // With no published configuration, never assume this process has
+        // retired a run merely because the state is temporarily unavailable.
+        RunRef::new(0, 0)
+            .durable()
+            .is_ok_and(|current| current.session != owner.session)
+    }
+
+    fn owns(&self, run: RunRef) -> bool {
+        run.durable().is_ok_and(|owner| self.owner == Some(owner))
+    }
 }
 
 #[must_use]
@@ -1382,8 +1406,9 @@ fn claim_marker_io() -> std::sync::MutexGuard<'static, ()> {
     io
 }
 
-pub fn write_global_mode_restore_marker(
+fn write_global_mode_restore_marker(
     app: &AppHandle,
+    run: RunRef,
     orig_mode: Option<&str>,
     orig_global_now: Option<&str>,
     candidate_node: Option<&str>,
@@ -1393,6 +1418,7 @@ pub fn write_global_mode_restore_marker(
     let io = claim_marker_io();
     let result = write_marker_locked(
         app,
+        run,
         orig_mode,
         orig_global_now,
         candidate_node,
@@ -1406,6 +1432,7 @@ pub fn write_global_mode_restore_marker(
 /// Caller holds `MARKER_IO`.
 fn write_marker_locked(
     app: &AppHandle,
+    run: RunRef,
     orig_mode: Option<&str>,
     orig_global_now: Option<&str>,
     candidate_node: Option<&str>,
@@ -1417,14 +1444,22 @@ fn write_marker_locked(
     }
     let path = global_mode_restore_path(app)
         .ok_or_else(|| "Failed to resolve app data path for restore marker".to_owned())?;
-    let active_config = app
-        .state::<CoreState>()
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .last_config_path()
-        .map(str::to_owned);
+    let active_config = {
+        let state = app.state::<CoreState>();
+        let core = state
+            .0
+            .lock()
+            .map_err(|_lock| "Controller ownership unavailable")?;
+        if core.run_ref() != Some(run) || core.runtime_reload_unconfirmed() {
+            return Err("Controller ownership changed".to_owned());
+        }
+        core.last_config_path().map(str::to_owned)
+    };
     let marker = GlobalModeRestoreMarker {
+        owner: Some(
+            run.durable()
+                .map_err(|_error| "Controller session unavailable")?,
+        ),
         orig_mode: orig_mode.map(str::to_owned),
         orig_global_now: orig_global_now.map(str::to_owned),
         candidate_node: candidate_node.map(str::to_owned),
@@ -1496,8 +1531,9 @@ fn write_marker_locked(
     Ok(())
 }
 
-pub async fn write_global_mode_restore_marker_async(
+async fn write_global_mode_restore_marker_async(
     app: AppHandle,
+    run: RunRef,
     orig_mode: Option<String>,
     orig_global_now: Option<String>,
     candidate_node: Option<String>,
@@ -1517,6 +1553,7 @@ pub async fn write_global_mode_restore_marker_async(
             MARKER_APPLIED.store(ticket, std::sync::atomic::Ordering::SeqCst);
             write_marker_locked(
                 &app,
+                run,
                 orig_mode.as_deref(),
                 orig_global_now.as_deref(),
                 candidate_node.as_deref(),
@@ -1672,12 +1709,27 @@ async fn reconcile_global_mode_restore_inner(
         return InnerReconcileOutcome::Completed;
     };
 
+    // Check ownership before requiring a controller. A previous session's
+    // marker must not block an extension or a fresh start with no controller.
+    let active = app
+        .state::<CoreState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|core| core.run_ref());
+    if marker.obsolete(active) {
+        let _ = remove_global_mode_restore_marker(app);
+        return InnerReconcileOutcome::Completed;
+    }
     let Some(controller) = mihomo_base_api(app) else {
         return InnerReconcileOutcome::CoreUnavailable;
     };
     let run = controller.run;
-    let mut orig_mode = marker.orig_mode;
-    let mut orig_global_now = marker.orig_global_now;
+    if !marker.owns(run) || !controller.current(app) {
+        return InnerReconcileOutcome::CoreUnavailable;
+    }
+    let mut orig_mode = marker.orig_mode.filter(|_| marker.mode_switched);
+    let mut orig_global_now = marker.orig_global_now.filter(|_| marker.node_switched);
     let candidate_node = marker.candidate_node;
 
     // Always verify the live core mode, not only when the marker says the
@@ -1693,7 +1745,7 @@ async fn reconcile_global_mode_restore_inner(
             return InnerReconcileOutcome::TimedOut;
         }
     }
-    let Ok(current_mode) = query_before_deadline(deadline, get_mihomo_mode(app)).await else {
+    let Ok(current_mode) = query_before_deadline(deadline, mode_at(&controller)).await else {
         return InnerReconcileOutcome::TimedOut;
     };
     match current_mode.as_deref() {
@@ -1728,7 +1780,7 @@ async fn reconcile_global_mode_restore_inner(
     // would block the saved mode from ever being restored.
     if orig_global_now.is_some() {
         let Ok(current_node) =
-            query_before_deadline(deadline, get_mihomo_proxy_group_now(app, "GLOBAL")).await
+            query_before_deadline(deadline, get_mihomo_proxy_group_at(&controller, "GLOBAL")).await
         else {
             return InnerReconcileOutcome::TimedOut;
         };
@@ -1913,10 +1965,6 @@ pub async fn reconcile_global_mode_restore_with_deadline(
         return ReconcileResult::NotNeeded;
     }
 
-    if mihomo_base_api(app).is_none() {
-        return ReconcileResult::CoreUnavailable;
-    }
-
     // An in-flight Global-mode fallback owns the current mode and GLOBAL
     // selection and deliberately releases `GLOBAL_MODE_LOCK` for the download
     // window (only `GLOBAL_FALLBACK_ACTIVE` keeps fallbacks exclusive). Its
@@ -1980,7 +2028,7 @@ struct ModeRestoreGuard {
     orig_global_now: Option<String>,
     candidate_node: Option<String>,
     lock_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-    run: crate::kernel::state::RunRef,
+    run: RunRef,
     user_mode_generation: Option<u64>,
     user_node_generation: Option<u64>,
     switch_dispatched: bool,
@@ -2383,6 +2431,7 @@ async fn try_global_mode_tier(
     // 也能保证磁盘具备写入权限并记录预切换上下文。
     if let Err(e) = write_global_mode_restore_marker_async(
         app.clone(),
+        run,
         need_mode_switch.then_some(orig_mode.clone()),
         need_node_switch.then_some(orig_global_now.clone()),
         need_node_switch.then_some(active_node.clone()),
@@ -2411,6 +2460,7 @@ async fn try_global_mode_tier(
     if need_node_switch {
         write_global_mode_restore_marker_async(
             app.clone(),
+            run,
             None,
             Some(orig_global_now.clone()),
             Some(active_node.clone()),
@@ -2435,6 +2485,7 @@ async fn try_global_mode_tier(
     if need_mode_switch {
         write_global_mode_restore_marker_async(
             app.clone(),
+            run,
             Some(orig_mode.clone()),
             restore_guard.orig_global_now.clone(),
             restore_guard.candidate_node.clone(),
@@ -6753,6 +6804,7 @@ proxies:
     #[test]
     fn test_global_mode_restore_marker_serde() {
         let marker = super::GlobalModeRestoreMarker {
+            owner: None,
             orig_mode: Some("rule".to_owned()),
             orig_global_now: Some("Node1".to_owned()),
             candidate_node: Some("CandidateNode".to_owned()),
@@ -6767,8 +6819,30 @@ proxies:
         let deserialized: super::GlobalModeRestoreMarker =
             serde_json::from_str(&serialized).unwrap();
         assert_eq!(marker, deserialized);
+        let run = super::RunRef::new(2, 3);
+        assert!(!deserialized.owns(run));
+        let mut bound = deserialized;
+        bound.owner = Some(run.durable().unwrap());
+        let replay: super::GlobalModeRestoreMarker =
+            serde_json::from_slice(&serde_json::to_vec(&bound).unwrap()).unwrap();
+        assert!(replay.owns(run));
+        assert!(!replay.obsolete(None));
+        assert!(!replay.obsolete(Some(run)));
+        assert!(replay.obsolete(Some(super::RunRef::new(2, 4))));
+        assert!(marker.obsolete(None));
+        assert!(!replay.owns(super::RunRef::new(3, 3)));
+        assert!(!replay.owns(super::RunRef::new(2, 4)));
+        assert!(!replay.owns(super::RunRef {
+            session: "00000000-0000-0000-0000-000000000000",
+            ..run
+        }));
+
+        let mut retired = replay;
+        retired.owner.as_mut().unwrap().session = [0; 16];
+        assert!(retired.obsolete(None));
 
         let marker_mode_only = super::GlobalModeRestoreMarker {
+            owner: None,
             orig_mode: Some("rule".to_owned()),
             orig_global_now: None,
             candidate_node: None,
@@ -6809,6 +6883,7 @@ proxies:
         let tmp_file = temp_dir.path().join(".subscription-global-restore.tmp");
 
         let marker = super::GlobalModeRestoreMarker {
+            owner: None,
             orig_mode: Some("rule".to_owned()),
             orig_global_now: Some("NodeA".to_owned()),
             candidate_node: Some("CandA".to_owned()),
@@ -6840,6 +6915,7 @@ proxies:
 
         // 4. When marker has no restore fields, returns None and cleans up
         let empty_marker = super::GlobalModeRestoreMarker {
+            owner: None,
             orig_mode: None,
             orig_global_now: None,
             candidate_node: None,
