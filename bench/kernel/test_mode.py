@@ -29,6 +29,57 @@ def change(port, method, path, body):
 
 @unittest.skipUnless(os.environ.get('ZEPHYR_RELEASE_DIR'), 'requires pinned Linux archive')
 class Mode(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ZEPHYR_RENDER_FIXTURE'), 'requires the Rust renderer')
+    def test_first_flow_after_nested_merge_rollback(self):
+        with tempfile.TemporaryDirectory() as home, receiver(b'D') as direct, \
+                receiver(b'A', direct.port) as proxy:
+            binary = Path(home) / 'mihomo'
+            pin = tomllib.loads(MANIFEST.read_text())['mihomo']
+            asset = pin['assets']['linux-' + platform.machine()]
+            archive = Path(os.environ['ZEPHYR_RELEASE_DIR']) / asset['name'].format(ver=pin['version'])
+            unpack(archive, asset, binary)
+            for first, second, expected, forbidden in [('A', 'DIRECT', 'A', direct),
+                                                        ('DIRECT', 'A', 'D', proxy)]:
+                mixed, control = ports(2)
+                directory = Path(home) / first
+                directory.mkdir()
+                source = json.loads(config(mixed, control, SECRET, [proxy], first))
+                source['mixed-port'] = source.pop('socks-port')
+                del source['rules']
+                text = ''.join(f'{k}: {json.dumps(v)}\n' for k, v in source.items())
+                text += ('<<: [{<<: {rules: ' + json.dumps([HEALTH_RULE, 'MATCH,' + first]) +
+                         '}}, {rules: ' + json.dumps([HEALTH_RULE, 'MATCH,' + second]) + '}]\n')
+                (directory / 'config.yaml').write_text(text)
+                subprocess.run([os.environ['ZEPHYR_RENDER_FIXTURE'], 'rollback', directory],
+                               check=True, timeout=30)
+                before = forbidden.connections
+                with run(directory, [binary, '-d', '.', '-f', 'config.yaml'], control, mixed), \
+                        tunnel(mixed, direct.port) as client:
+                    self.assertEqual(request(client), expected)
+                with subprocess.Popen([binary, '-d', '.', '-f', 'closed.yaml'], cwd=directory,
+                                      env={}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+                    try:
+                        deadline = time.monotonic() + 45
+                        while child.poll() is None and time.monotonic() < deadline:
+                            try:
+                                self.assertEqual(controller(control, '/configs')['mixed-port'], 0)
+                                # The API can answer before the core finishes
+                                # installing its routing table and listeners.
+                                if ('A' in controller(control, '/proxies')['proxies'] and
+                                        len(controller(control, '/rules')['rules']) == 2):
+                                    break
+                            except OSError:
+                                pass
+                            time.sleep(.01)
+                        else:
+                            self.fail('controller-only startup failed')
+                        change(control, 'PATCH', '/configs', json.loads((directory / 'ports.json').read_text()))
+                        with tunnel(mixed, direct.port) as client:
+                            self.assertEqual(request(client), expected)
+                    finally:
+                        child.terminate()
+                self.assertEqual(forbidden.connections, before)
+
     def test_rollback_first_flow_waits_for_verified_mode_and_choice(self):
         with tempfile.TemporaryDirectory() as home, receiver(b'D') as direct, \
                 receiver(b'A', direct.port) as a, receiver(b'B', direct.port) as b:

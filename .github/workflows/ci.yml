@@ -67,6 +67,7 @@ jobs:
           grep -E '^test_pinned_dns_inbound .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_mode_and_selection_keep_established_flow .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_rollback_first_flow_waits_for_verified_mode_and_choice .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_first_flow_after_nested_merge_rollback .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_same_source .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_udp_policy .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_shadowsocks_udp_policy .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"

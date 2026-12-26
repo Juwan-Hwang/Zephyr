@@ -57,13 +57,21 @@ fn render(
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
-    let port = args
-        .next()
-        .ok_or("missing port")?
-        .to_str()
-        .ok_or("invalid port")?
-        .parse()?;
+    let mode = args.next().ok_or("missing port or operation")?;
     let first = args.next().ok_or("missing fixture")?;
+    if mode == "rollback" {
+        let dir = Path::new(&first);
+        let original = read_provider_file(dir, "config.yaml", 65536, &|| true)?;
+        let ports = zephyr_kernel::mihomo::RollbackPorts::prepare(&original)
+            .ok_or("cannot isolate rollback")?;
+        write_new_private_file(&dir.join("closed.yaml"), ports.closed())?;
+        write_new_private_file(
+            &dir.join("ports.json"),
+            &serde_json::to_vec(&ports.open().body)?,
+        )?;
+        return Ok(());
+    }
+    let port = mode.to_str().ok_or("invalid port")?.parse()?;
     let home = tempfile::tempdir()?;
     let kind = KernelKind::SingBox;
     let plan = pinned_plan(kind)?;
