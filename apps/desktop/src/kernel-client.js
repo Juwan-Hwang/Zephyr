@@ -5,7 +5,7 @@
  * Host commands unrelated to the kernel stay in api.js.
  */
 import { COMMANDS } from '@zephyr/shared';
-import { invoke, invokeWithStartTicket } from './api.js';
+import { invoke, invokeWithStartTicket, refreshKernelSession } from './api.js';
 
 export const transport = 'direct-clash';
 
@@ -81,14 +81,20 @@ export function switchKernel(planId) {
  */
 async function activatePlan(command, planId) {
     if (typeof planId !== 'string' || !planId) throw new TypeError('Missing kernel plan');
+    let receipt;
     try {
-        return await invoke(command, { planId });
+        receipt = await invoke(command, { planId });
     } catch (error) {
-        if (!error || typeof error !== 'object' || !('status' in error) || error.status !== 'blocked'
-            || !('reason' in error) || !error.reason || typeof error.reason !== 'object'
-            || !('state' in error.reason) || error.reason.state !== 'rebuild_profile') throw error;
-        return rebuildRequired();
+        if (error && typeof error === 'object' && 'status' in error && error.status === 'blocked') {
+            if ('reason' in error && error.reason && typeof error.reason === 'object'
+                && 'state' in error.reason && error.reason.state === 'rebuild_profile') return rebuildRequired();
+        } else {
+            await refreshKernelSession({ invalidate: true });
+        }
+        throw error;
     }
+    await refreshKernelSession({ invalidate: true, receipt: receipt.run });
+    return receipt;
 }
 
 // No automatic reload. The profile on disk may have changed.
@@ -164,6 +170,7 @@ async function managedPreflight(action, kind, signal) {
 }
 
 export {
+    currentKernelSession, refreshKernelSession,
     getConfig, patchConfig, reloadConfig, getProxies, getProxiesMerged,
     getProxyProviders, getProxyRecord, switchProxy, switchProxyResult,
     getConnections, closeConnection, closeAllConnections, testProxy, restartCore,

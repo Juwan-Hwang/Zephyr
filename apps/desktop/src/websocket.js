@@ -298,6 +298,8 @@ export function connectTraffic(callback) {
       log.debug('opening traffic stream');
 
       const response = await fetch(streamUrl, {
+        redirect: 'error',
+        cache: 'no-store',
         headers,
         signal: abortController.signal,
       });

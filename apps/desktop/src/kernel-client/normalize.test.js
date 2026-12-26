@@ -97,15 +97,17 @@ describe('direct Clash controller', () => {
         const run = { session: 'local', instance: 42, apply: 0 };
         const restored = { status: 'rolled_back', run };
         const failed = { status: 'recovery_failed' };
-        const invoke = vi.fn().mockResolvedValueOnce(restored).mockRejectedValueOnce(failed);
+        const invoke = vi.fn().mockResolvedValueOnce(restored).mockRejectedValueOnce('unavailable')
+            .mockRejectedValueOnce(failed).mockRejectedValueOnce('stopped');
         vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
         vi.resetModules();
         const activate = (await import('../kernel-client.js'))[method];
         await expect(activate({ path: 'not-a-ticket' })).rejects.toThrow();
         expect(invoke).not.toHaveBeenCalled();
         expect(await activate('ticket', { args: ['ignored'] })).toBe(restored);
-        expect(invoke.mock.calls).toEqual([[command, { planId: 'ticket' }]]);
+        expect(invoke.mock.calls).toEqual([[command, { planId: 'ticket' }], ['get_kernel_session', undefined]]);
         await expect(activate('later')).rejects.toBe(failed);
+        expect(invoke).toHaveBeenLastCalledWith('get_kernel_session', undefined);
     });
 
     it('offers a local repair without sending a second command or echoing file details', async () => {
@@ -196,7 +198,10 @@ describe('managed kernel preflight', () => {
         invoke.mockResolvedValueOnce(live);
         const { switchKernel } = await import('../kernel-client.js');
         expect(await switchKernel(planId, { acceptedStale: true })).toBe(live);
-        expect(invoke).toHaveBeenLastCalledWith('switch_kernel', { planId: 'opaque' });
+        expect(invoke.mock.calls.slice(1)).toEqual([
+            ['switch_kernel', { planId: 'opaque' }],
+            ['get_kernel_session', undefined],
+        ]);
     });
 
     it('discards a cancelled switch without activating it', async () => {

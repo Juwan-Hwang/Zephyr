@@ -95,3 +95,125 @@ describe('controller session lifetime', () => {
         expect(fetch).not.toHaveBeenCalled();
     });
 });
+
+function snapshot(instance = 3, apply = 0, controller = second) {
+    return {
+        info: {
+            kind: 'sing-box', native: false, runtimeUnconfirmed: false,
+            run: { session: 'local', instance, apply },
+            caps: { kind: 'sing-box', control: 'ClashSingBox' },
+            evidence: { level: 'managed_ready' },
+        },
+        facts: { mode: { source: 'kernel', value: 'rule' } },
+        controller,
+    };
+}
+
+async function setup(invoke) {
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"connections":[]}')));
+    return import('../kernel-client.js');
+}
+
+describe('authorized session readback', () => {
+    it.each([true, false])('ignores a superseded IPC completion (failed=%s)', async failed => {
+        const pending = Promise.withResolvers();
+        const invoke = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(snapshot());
+        const client = await setup(invoke);
+        const late = client.refreshKernelSession();
+        const current = await client.refreshKernelSession();
+        expect(current.info.run).toEqual(snapshot().info.run);
+        expect(current.facts).toEqual(snapshot().facts);
+        if (failed) pending.reject('denied');
+        else pending.resolve(snapshot(1, 0, first));
+        expect(await late).toBeNull();
+        expect(client.currentKernelSession()).toBe(current);
+        await client.getConnections();
+        expect(fetch.mock.calls[0][1].headers.Authorization).toBe('Bearer new-token');
+        const { appStore } = await import('../ui/state.js');
+        expect(appStore.get('kernel')).toBe('sing-box');
+        expect(JSON.stringify([current, appStore.get()])).not.toContain('new-token');
+        await expect(client.patchConfig({})).rejects.toThrow('unavailable');
+    });
+
+    it('keeps the same stream on a metadata refresh but replaces equal-port credentials', async () => {
+        const invoke = vi.fn().mockResolvedValueOnce(snapshot(1, 0, first))
+            .mockResolvedValueOnce(snapshot(1, 0, first)).mockResolvedValueOnce(snapshot(1));
+        const client = await setup(invoke);
+        const api = await import('../api.js');
+        await client.refreshKernelSession();
+        const pass = api.getLatencyTestSignal();
+        await client.refreshKernelSession();
+        expect(pass.aborted).toBe(false);
+        await client.refreshKernelSession();
+        expect(pass.aborted).toBe(true);
+        await client.getConnections();
+        expect(fetch.mock.calls[0][1].headers.Authorization).toBe('Bearer new-token');
+    });
+
+    it('does not let a late receipt displace a newer session or authorize an earlier apply', async () => {
+        const receipt = { status: 'observing', run: snapshot(4, 3).info.run };
+        const older = { status: 'rolled_back', run: snapshot(3).info.run };
+        const invoke = vi.fn().mockResolvedValueOnce(receipt).mockResolvedValueOnce(snapshot(4, 1))
+            .mockResolvedValueOnce(snapshot(5)).mockResolvedValueOnce(older);
+        const client = await setup(invoke);
+        expect(await client.switchKernel('plan')).toBe(receipt);
+        expect(client.currentKernelSession()).toBeNull();
+        await expect(client.getConnections()).rejects.toThrow('unavailable');
+        const current = await client.refreshKernelSession();
+        expect(current.info.run.instance).toBe(5);
+        expect(await client.activateNativeKernel('old')).toBe(older);
+        expect(client.currentKernelSession()).toBe(current);
+        expect(invoke).toHaveBeenCalledTimes(4);
+    });
+
+    it('does not invalidate traffic on blocked consent but parks on native success', async () => {
+        const native = snapshot(4, 0, null);
+        Object.assign(native.info, { native: true, caps: null, evidence: { level: 'process_only' } });
+        const blocked = { status: 'blocked', reason: { state: 'cancelled' } };
+        const invoke = vi.fn().mockResolvedValueOnce(snapshot()).mockRejectedValueOnce(blocked)
+            .mockResolvedValueOnce({ status: 'observing', run: native.info.run }).mockResolvedValueOnce(native);
+        const client = await setup(invoke);
+        const previous = await client.refreshKernelSession();
+        await expect(client.activateNativeKernel('denied')).rejects.toBe(blocked);
+        expect(client.currentKernelSession()).toBe(previous);
+        await client.activateNativeKernel('granted');
+        expect(client.currentKernelSession().info.native).toBe(true);
+        await expect(client.getConnections()).rejects.toThrow('unavailable');
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('bounds startup lock contention and fails closed on stalled IPC', async () => {
+        vi.useFakeTimers();
+        const invoke = vi.fn().mockRejectedValue('busy').mockRejectedValueOnce('busy').mockResolvedValueOnce(snapshot());
+        const client = await setup(invoke);
+        const success = client.refreshKernelSession();
+        await vi.advanceTimersByTimeAsync(100);
+        expect((await success).info.kind).toBe('sing-box');
+        const denied = client.refreshKernelSession();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(await denied).toBeNull();
+        expect(invoke).toHaveBeenCalledTimes(6);
+        invoke.mockReturnValueOnce(new Promise(() => {}));
+        const stalled = client.refreshKernelSession();
+        await vi.advanceTimersByTimeAsync(3001);
+        expect(await stalled).toBeNull();
+        expect(client.currentKernelSession()).toBeNull();
+        await expect(client.getConnections()).rejects.toThrow('unavailable');
+    });
+
+    it.each(['foreign', 'malformed', 'unconfirmed', 'stopped', 'native', 'unrecognized'])('refuses %s authority', async kind => {
+        const bad = snapshot(6);
+        if (kind === 'foreign') bad.info.run.session = 'foreign';
+        if (kind === 'malformed') bad.info.run.instance = Number.MAX_SAFE_INTEGER + 1;
+        if (kind === 'unconfirmed') bad.info.runtimeUnconfirmed = true;
+        if (kind === 'stopped') bad.info.run = null;
+        if (kind === 'native') bad.info.native = true;
+        if (kind === 'unrecognized') bad.info.caps.control = 'None';
+        const client = await setup(vi.fn().mockResolvedValueOnce(snapshot()).mockResolvedValueOnce(bad));
+        await client.refreshKernelSession();
+        expect(await client.refreshKernelSession()).toBeNull();
+        await expect(client.getConnections()).rejects.toThrow('unavailable');
+        expect(fetch).not.toHaveBeenCalled();
+    });
+});

@@ -5,6 +5,7 @@ import { COMMANDS } from '@zephyr/shared';
 import { apiLogger } from './utils/logger.js';
 import { appStore } from './ui/state.js';
 import { normalize } from './kernel-client/normalize.js';
+import { covers, validController, validRun, validSession } from './kernel-client/session.js';
 import { Bus, Events } from './ui/events.js';
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -19,6 +20,11 @@ const _state = Object.seal({ secret: '', readOnly: false });
 // A configuration refresh may retry within one process. A handoff, even on
 // the same port, retires every request through its last response byte.
 let requests = new AbortController();
+let sessionRead = 0;
+/** @type {import('./kernel-client/session.js').RunRef|null} */
+let latestRun = null;
+/** @type {{info: any, facts: any}|null} Controller credentials stay private. */
+let published = null;
 
 /** @type {boolean} 内核是否可达（连接未被拒绝） */
 let _coreReachable = true;
@@ -373,8 +379,13 @@ export { invoke, listen, openUrl, getCurrentWindow };
  * @param {boolean} [readOnly] Until the host admits writes for this dialect.
  */
 export function replaceControllerSession(controller, readOnly = false) {
-  if (!controller || !Number.isInteger(controller.port) || controller.port < 1 || controller.port > 65535
-    || typeof controller.secret !== 'string' || !/^[!-~]+$/.test(controller.secret)) controller = null;
+  sessionRead++;
+  published = null;
+  replaceTransport(validController(controller) ? controller : null, readOnly);
+}
+
+/** @param {import('./kernel-client/session.js').Controller|null} controller @param {boolean} readOnly */
+function replaceTransport(controller, readOnly) {
   const retired = requests;
   requests = new AbortController();
   BASE_URL = controller ? 'http://127.0.0.1:' + controller.port : '';
@@ -385,6 +396,51 @@ export function replaceControllerSession(controller, readOnly = false) {
   clearProviderCache();
   replaceTrafficSession(controller);
   retired.abort();
+}
+
+/** Only return metadata. The controller is never carried by the store or bus. */
+export function currentKernelSession() {
+  return published;
+}
+
+/** Read the authoritative session after invalidation or window reattachment.
+ * A receipt can advance the minimum generation but cannot authorize a controller.
+ * @param {{invalidate?: boolean, receipt?: import('./kernel-client/session.js').RunRef}} [options]
+ */
+export async function refreshKernelSession({ invalidate = false, receipt } = {}) {
+  if (validRun(receipt)) {
+    if (latestRun && !covers(receipt, latestRun)) return null;
+    latestRun = Object.freeze({ ...receipt });
+  }
+  if (invalidate) replaceControllerSession(null);
+  const read = ++sessionRead;
+  for (const delay of [0, 50, 150, 450]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (read !== sessionRead) return null;
+    let response;
+    try {
+      response = await diagnosticInvoke(COMMANDS.GET_KERNEL_SESSION);
+    } catch (error) {
+      if (error === 'busy') continue;
+      break;
+    }
+    if (read !== sessionRead) return null;
+    if (!validSession(response)) break;
+    const { info, facts, controller } = response;
+    const run = info.run;
+    if (run && latestRun && !covers(run, latestRun)) break;
+    const previous = published?.info;
+    const unchanged = previous && previous.kind === info.kind && previous.native === info.native
+      && (run ? previous.run && covers(previous.run, run) : !previous.run)
+      && (controller ? BASE_URL === 'http://127.0.0.1:' + controller.port && _state.secret === controller.secret : !BASE_URL);
+    if (run) latestRun = Object.freeze(run);
+    published = Object.freeze({ info: Object.freeze(info), facts: Object.freeze(facts) });
+    if (!unchanged) replaceTransport(controller, info.caps?.control !== 'ClashMihomo');
+    appStore.set('kernel', info.kind);
+    return published;
+  }
+  if (read === sessionRead && !invalidate) replaceControllerSession(null);
+  return null;
 }
 
 /**
