@@ -213,19 +213,22 @@ impl From<Child> for ManagedChild {
 
 /// Read-only weak reference to one primary generation. Never extend a child
 /// lifetime across a controller request, or use a discovered PID as authority.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) struct PrimaryPeer {
     process: Weak<Mutex<Process>>,
     run: RunRef,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl PrimaryPeer {
     pub(crate) fn current(&self) -> bool {
         self.process.upgrade().is_some_and(|handle| {
             handle.try_lock().is_ok_and(|mut process| {
+                #[cfg(target_os = "linux")]
+                if process.delivery.frozen() {
+                    return false;
+                }
                 !process.requested
-                    && !process.delivery.frozen()
                     // A native document can declare its own private controller.
                     // It never participates in the managed control plane.
                     && process.checked.as_ref().is_none_or(|c| c.native_probes().is_none())
@@ -283,7 +286,7 @@ impl ManagedChild {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn primary_peer(&self, run: RunRef) -> PrimaryPeer {
         PrimaryPeer {
             process: Arc::downgrade(&self.0),
@@ -294,13 +297,17 @@ impl ManagedChild {
     /// Open a fresh connection without sending application data until the
     /// accepted endpoint belongs to this exact child. Never wait on the
     /// process mutex across I/O, or extend the caller's readiness budget.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub async fn connect_loopback(
         &self,
         port: u16,
         deadline: tokio::time::Instant,
     ) -> Option<tokio::net::TcpStream> {
+        #[cfg(target_os = "linux")]
+        use linux::owns_peer;
         use std::net::Ipv4Addr;
+        #[cfg(windows)]
+        use windows::owns_peer;
         if port == 0 {
             return None;
         }
@@ -318,7 +325,7 @@ impl ManagedChild {
                 if wait_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 }
-                if tokio::task::spawn_blocking(move || linux::owns_peer(owner, port, local.port()))
+                if tokio::task::spawn_blocking(move || owns_peer(owner, port, local.port()))
                     .await
                     .ok()?
                 {

@@ -17,7 +17,7 @@ use super::crypto::{
 use super::{CoreState, MAX_RESPONSE_SIZE};
 #[allow(unused_imports)]
 use crate::emit_warn;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 use crate::kernel::control::ClashApi;
 use crate::kernel::{
     control::{DispatchError, Writer},
@@ -217,9 +217,9 @@ struct CoreController {
     app: AppHandle,
     run: RunRef,
     text: std::sync::Arc<crate::kernel::state::AcceptedText>,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     client: reqwest::Client,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     peer: crate::kernel::supervisor::PrimaryPeer,
     port: u16,
     secret: String,
@@ -252,7 +252,7 @@ impl CoreController {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     async fn send(
         &self,
         request: &ClashRequest,
@@ -281,7 +281,7 @@ impl CoreController {
         Ok(response.into())
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     /// Never query a missing or replaced privileged controller, including
     /// the first GET of a recovery. Keep the marker on inconclusive reads.
     async fn send(
@@ -329,7 +329,7 @@ impl CoreController {
 }
 
 fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -346,9 +346,9 @@ fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
         app: app.clone(),
         run,
         text: std::sync::Arc::clone(&core.applied().filter(|a| a.run == run)?.text),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         client,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         peer: core.process()?.primary_peer(run),
         port: core.last_port().filter(|port| *port != 0)?,
         secret: core.last_secret().to_owned(),

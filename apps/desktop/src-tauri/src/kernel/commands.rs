@@ -484,7 +484,7 @@ pub(crate) async fn write_bundled<T: Send + 'static>(
             Controller::new(core.last_port().ok_or(STALE_WRITE)?, core.last_secret())
                 .ok_or(STALE_WRITE)?
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let peer = {
             let core = state.0.lock().map_err(|_lock| STALE_WRITE)?;
             let run = expected.bundled(&core).ok_or(STALE_WRITE)?;
@@ -507,7 +507,7 @@ pub(crate) async fn write_bundled<T: Send + 'static>(
         };
         let writer = super::control::Writer::new(
             super::control::ClashApi::new(controller.port, &controller.secret),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             &peer,
             &current,
         );
