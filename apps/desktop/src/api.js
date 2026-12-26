@@ -1,6 +1,6 @@
 // @ts-check
 import { DEFAULT_LATENCY_TEST_URL, normalizeLatencyTestUrl } from './latency-defaults.js';
-import { setWsBaseUrl, setWsSecret } from './websocket.js';
+import { replaceTrafficSession } from './websocket.js';
 import { COMMANDS } from '@zephyr/shared';
 import { apiLogger } from './utils/logger.js';
 import { appStore } from './ui/state.js';
@@ -15,7 +15,10 @@ import { Bus, Events } from './ui/events.js';
 let BASE_URL = 'http://127.0.0.1:9090';
 
 /** 运行时状态（sealed，防止意外扩展） */
-const _state = Object.seal({ secret: '' });
+const _state = Object.seal({ secret: '', readOnly: false });
+// A configuration refresh may retry within one process. A handoff, even on
+// the same port, retires every request through its last response byte.
+let requests = new AbortController();
 
 /** @type {boolean} 内核是否可达（连接未被拒绝） */
 let _coreReachable = true;
@@ -74,19 +77,20 @@ const DEFAULT_TIMEOUT = 10_000;
  * - 网络异常 / 超时同样抛出 {@link ApiError}
  *
  * @param {string} endpoint  - 相对于 BASE_URL 的路径，如 `/proxies`
- * @param {RequestInit & { timeout?: number, abortAfterHeaders?: boolean }} [init]
- *   `abortAfterHeaders`: the caller's `signal` keeps aborting the request
- *   after the response is returned (while its body is read); otherwise it is
- *   detached.
- * @returns {Promise<Response>}
+ * @param {RequestInit & { timeout?: number, json?: boolean }} [init]
+ * @returns {Promise<any>} Parsed JSON for reads, the response for writes.
  * @throws {ApiError}
  */
 async function apiFetch(endpoint, init = {}) {
-  const { timeout = DEFAULT_TIMEOUT, signal: externalSignal, abortAfterHeaders = false, headers, ...rest } = init;
+  const { timeout = DEFAULT_TIMEOUT, signal: externalSignal, json = false, headers, ...rest } = init;
   // Query values can contain signed test URLs. Diagnostics only need the route.
   const diagnosticEndpoint = endpoint.split('?')[0];
   const safeTimeout = Math.max(1000, Math.min(timeout, 300000));
 
+  if (!BASE_URL || (_state.readOnly && rest.method)) {
+    throw new ApiError('Controller operation unavailable', { endpoint: diagnosticEndpoint });
+  }
+  const session = requests.signal;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), safeTimeout);
 
@@ -97,19 +101,22 @@ async function apiFetch(endpoint, init = {}) {
   }
   const onExternalAbort = () => controller.abort();
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
-  const detachExternal = () => externalSignal?.removeEventListener('abort', onExternalAbort);
+  session.addEventListener('abort', onExternalAbort, { once: true });
 
   try {
-    const res = await fetch(`${BASE_URL}${endpoint}`, {
+    const res = await abortableRead(fetch(`${BASE_URL}${endpoint}`, {
       ...rest,
+      redirect: 'error',
+      cache: 'no-store',
       signal: controller.signal,
       headers: { ...getHeaders(), ...headers },
-    });
+    }), controller.signal);
+    if (session.aborted) throw new ProxyConfigurationPending();
 
     if (!res.ok) {
       /** @type {string|undefined} */
       let body;
-      try { body = (await res.text()).slice(0, 2000); } catch { /* unreadable body */ }
+      try { body = (await abortableRead(res.text(), controller.signal)).slice(0, 2000); } catch { /* unreadable body */ }
       throw new ApiError(`HTTP ${res.status}: ${res.statusText}`, {
         status: res.status,
         endpoint: diagnosticEndpoint,
@@ -124,10 +131,13 @@ async function apiFetch(endpoint, init = {}) {
       apiLogger.info('core connection restored');
     }
 
-    if (!abortAfterHeaders) detachExternal();
-    return res;
+    if (!json) return res;
+    const data = await abortableRead(res.json(), controller.signal);
+    if (session.aborted) throw new ProxyConfigurationPending();
+    return data;
   } catch (err) {
-    detachExternal();
+    if (session.aborted) throw new ProxyConfigurationPending();
+    if (json && externalSignal?.aborted) throw new DOMException('Request cancelled', 'AbortError');
     if (err instanceof ApiError) throw err;
 
     const error = /** @type {Error} */ (err);
@@ -153,6 +163,8 @@ async function apiFetch(endpoint, init = {}) {
     );
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+    session.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -356,6 +368,25 @@ export { invoke, listen, openUrl, getCurrentWindow };
 //  Helpers
 // ═══════════════════════════════════════════════════════════════════════════════
 
+/** Replace the whole transport before allowing any more controller work.
+ * @param {{port: number, secret: string} | null} controller
+ * @param {boolean} [readOnly] Until the host admits writes for this dialect.
+ */
+export function replaceControllerSession(controller, readOnly = false) {
+  if (!controller || !Number.isInteger(controller.port) || controller.port < 1 || controller.port > 65535
+    || typeof controller.secret !== 'string' || !/^[!-~]+$/.test(controller.secret)) controller = null;
+  const retired = requests;
+  requests = new AbortController();
+  BASE_URL = controller ? 'http://127.0.0.1:' + controller.port : '';
+  _state.secret = controller?.secret ?? '';
+  _state.readOnly = !controller || readOnly;
+  noteCoreReplaced();
+  setCoreReachable(!!controller);
+  clearProviderCache();
+  replaceTrafficSession(controller);
+  retired.abort();
+}
+
 /**
  * 设置 API 基地址
  * @param {string} url - 完整的 HTTP 基地址，如 `http://127.0.0.1:9090`
@@ -435,6 +466,7 @@ function getHeaders() {
  * @throws {ApiError} 请求失败时抛出
  */
 export async function getProxies() {
+  const session = requests.signal;
   const desktop = isIpcAvailable();
   // Ready-generation reads reject active transitions, including a reload
   // whose start and finish both surround this HTTP snapshot. A reload (a
@@ -448,13 +480,16 @@ export async function getProxies() {
       await new Promise((resolve) => setTimeout(resolve, Math.min(_proxyReadSettle.stepMs, Math.max(0, deadline - performance.now()))));
       if (performance.now() >= deadline) break;
     }
+    if (session.aborted || !BASE_URL) throw new ProxyConfigurationPending();
     const generation = _providerGen;
     const nativeBefore = desktop ? await speedTestReadyGeneration().catch(() => null) : null;
+    if (session.aborted) throw new ProxyConfigurationPending();
     if (desktop && nativeBefore === null) continue;
     let data;
     try {
       data = normalize(await apiJson('/proxies'));
     } catch (error) {
+      if (session.aborted) throw new ProxyConfigurationPending();
       const nativeAfter = desktop ? await speedTestReadyGeneration().catch(() => null) : null;
       const changed = generation !== _providerGen
         || (desktop && nativeAfter === null)
@@ -746,7 +781,9 @@ function tryProviderCache(missingNames, mergedProxies, now, data) {
  * @throws {ApiError}
  */
 export async function getProxiesMerged(existingData) {
+  const session = requests.signal;
   const data = existingData || await getProxies();
+  if (session.aborted) throw new ProxyConfigurationPending();
   if (!data?.proxies) return data;
 
   const allNames = collectAllProxyNames(data.proxies);
@@ -783,7 +820,7 @@ export async function getProxiesMerged(existingData) {
           _providerInFlight = null;
         }
         return providerProxies;
-      }).catch(err => {
+      }).catch(() => {
         if (gen === _providerGen) {
           // Preserve previous cache if it had valid data; only set failed flag
           // so we don't wipe good nodes on a transient failure.
@@ -795,13 +832,14 @@ export async function getProxiesMerged(existingData) {
           }
           _providerInFlight = null;
         }
-        apiLogger.warn('[getProxiesMerged] /providers/proxies fetch failed, using raw /proxies data', err);
+        if (!session.aborted) apiLogger.warn('[getProxiesMerged] provider read failed, using proxy data');
         return null;
       }),
     };
   }
 
   const providerProxies = await _providerInFlight.promise;
+  if (session.aborted) throw new ProxyConfigurationPending();
   // Ignore results from a previous generation (pre-restart)
   if (providerProxies && gen === _providerGen) {
     for (const name of missingNames) {
@@ -851,13 +889,13 @@ export async function switchProxyResult(group, name, options = {}) {
   // generation is the one at the time it was made, also when `prepare`
   // still runs.
   const generation = coreGeneration;
-  const desktopOrdinary = group !== 'GLOBAL' && isIpcAvailable();
+  const desktopOrdinary = !_state.readOnly && group !== 'GLOBAL' && isIpcAvailable();
   const nativeGenerationAtClick = desktopOrdinary ? speedTestReadyGeneration().catch(() => null) : Promise.resolve(null);
   // A hot reload can replace same-named groups without replacing the process.
   // Capture its invalidation before waiting for this group's earlier switches.
   const providersGeneration = _providerGen;
   const selectionGeneration = _selectionGen;
-  const outdated = () => generation !== coreGeneration || providersGeneration !== _providerGen || restartsRunning > 0;
+  const outdated = () => _state.readOnly || generation !== coreGeneration || providersGeneration !== _providerGen || restartsRunning > 0;
   // Whether the request went out: one that failed after that (no answer)
   // may still have been applied by the core.
   let sent = false;
@@ -1329,42 +1367,7 @@ export async function closeAllConnections() {
  * @throws {ApiError}
  */
 export async function getConnections() {
-  // apiFetch's timeout ends with the headers: a body that never completes
-  // would leave this pending (and the page's refresh waiting on it) forever.
-  // The request stays tied to this controller until the body is read, so a
-  // body timeout aborts the fetch itself rather than only giving up on it.
-  const request = new AbortController();
-  const res = await apiFetch('/connections', { signal: request.signal, abortAfterHeaders: true });
-  return readJsonWithin(res, DEFAULT_TIMEOUT, '/connections', () => request.abort());
-}
-
-/**
- * `res.json()`, failing with an {@link ApiError} when the body has not
- * arrived within `ms`. `abort` then aborts the request the body belongs to
- * (a body that `res.json()` is reading is locked and cannot be cancelled).
- * @param {Response} res
- * @param {number} ms
- * @param {string} endpoint
- * @param {() => void} abort
- * @param {AbortSignal} [signal]
- * @returns {Promise<any>}
- */
-async function readJsonWithin(res, ms, endpoint, abort, signal = undefined) {
-  /** @type {ReturnType<typeof setTimeout>|undefined} */
-  let timer;
-  const body = res.json();
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      body.catch(() => { /* aborted below */ });
-      abort();
-      reject(new ApiError(`Request timeout (${ms}ms): ${endpoint}`, { endpoint }));
-    }, ms);
-  });
-  try {
-    return await abortableRead(Promise.race([body, timeout]), signal);
-  } finally {
-    clearTimeout(timer);
-  }
+  return apiJson('/connections');
 }
 
 /** Stop one caller waiting for shared work without cancelling the other callers.
@@ -1386,23 +1389,13 @@ async function abortableRead(pending, signal) {
   finally { signal.removeEventListener('abort', onAbort); }
 }
 
-/** JSON reads used during startup and serialized actions must bound the body too.
+/** Keep the timeout and both cancellation sources through the body read.
  * @param {string} endpoint
  * @param {AbortSignal} [signal]
- * @returns {Promise<any>}
+ * @param {number} [timeout]
  */
-async function apiJson(endpoint, signal) {
-  const request = new AbortController();
-  const onAbort = () => request.abort();
-  if (signal?.aborted) throw new DOMException('Request cancelled', 'AbortError');
-  signal?.addEventListener('abort', onAbort, { once: true });
-  try {
-    const response = await apiFetch(endpoint, { signal: request.signal, abortAfterHeaders: true });
-    return await readJsonWithin(response, DEFAULT_TIMEOUT, endpoint, () => request.abort(), signal);
-  } finally {
-    signal?.removeEventListener('abort', onAbort);
-    request.abort();
-  }
+function apiJson(endpoint, signal, timeout) {
+  return apiFetch(endpoint, { signal, timeout, json: true });
 }
 
 /**
@@ -1513,37 +1506,28 @@ export async function testProxy(name, customTimeout = 5000, signal = undefined, 
     // The test's own timeout and Stop keep aborting the request while the
     // body is read: a body that stalls after the headers would otherwise
     // leave the test pending.
-    const fetchOpts = {
-      signal: localController.signal,
-      timeout: customTimeout + 2000,
-      abortAfterHeaders: true,
-    };
-    let res;
+    const read = (/** @type {string} */ path) => apiJson(path, localController.signal, customTimeout + 2000);
+    let data;
     try {
-      res = await apiFetch(apiUrl, fetchOpts);
+      data = await read(apiUrl);
     } catch (err) {
       // A proxy-provider's node: `/proxies/:name` does not know it.
       // Stop and the test's deadline end this wait too.
       let provider = !localController.signal.aborted && isNotFound(err) && generation === _providerGen
         ? await Promise.race([providerOfNode(name, false, true), whenAborted(localController.signal)]) : null;
       if (!provider || localController.signal.aborted || generation !== _providerGen) throw err;
-      const providerRequest = (/** @type {string} */ owner) => apiFetch(`/providers/proxies/${controllerPathSegment(owner)}/${controllerPathSegment(name)}/healthcheck?timeout=${customTimeout}&url=${encodeURIComponent(testUrl)}`, fetchOpts);
+      const providerRequest = (/** @type {string} */ owner) => read(`/providers/proxies/${controllerPathSegment(owner)}/${controllerPathSegment(name)}/healthcheck?timeout=${customTimeout}&url=${encodeURIComponent(testUrl)}`);
       try {
-        res = await providerRequest(provider);
+        data = await providerRequest(provider);
       } catch (routeError) {
         if (!isNotFound(routeError) || generation !== _providerGen || localController.signal.aborted) throw routeError;
         provider = await Promise.race([providerOfNode(name, true), whenAborted(localController.signal)]);
         if (!provider || localController.signal.aborted || generation !== _providerGen) throw routeError;
-        res = await providerRequest(provider);
+        data = await providerRequest(provider);
       }
     }
 
-    if (res.ok) {
-      const data = await res.json();
     return !localController.signal.aborted && generation === _providerGen ? data.delay : -1;
-    }
-
-    return -1;
   } catch (err) {
     if (err instanceof ApiError && err.status != null) {
       // HTTP 错误（如 404/503/504）— 延迟测试中的正常情况
@@ -1678,13 +1662,8 @@ export async function restartCore(configPath, customArgs = []) {
     restartsRunning -= 1;
     coreGeneration += 1;
   }
-  setBaseUrl(`http://127.0.0.1:${coreResult.port}`);
-  setSecret(coreResult.secret);
-  setWsBaseUrl(`ws://127.0.0.1:${coreResult.port}`);
-  setWsSecret(coreResult.secret);
+  replaceControllerSession(coreResult);
   appStore.set('kernel', coreResult.kernel ?? 'mihomo');
-  setCoreReachable(true);
-  clearProviderCache();
   Bus.emit(Events.CORE_RESTARTED, { activeConfig: coreResult.active_config });
   return coreResult;
 }
@@ -1898,7 +1877,7 @@ export async function getProxyRecord(name, signal) {
   if (!isIpcAvailable()) return readProxyRecord(name, signal);
   const generation = _providerGen;
   const before = await abortableRead(speedTestReadyGeneration().catch(() => null), signal);
-  if (before === null) throw new ProxyConfigurationPending();
+  if (before === null || generation !== _providerGen) throw new ProxyConfigurationPending();
   let data;
   let readError;
   let failed = false;
