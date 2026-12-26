@@ -699,8 +699,10 @@ pub const fn ensure_executable(_path: &Path) -> Result<(), String> {
 }
 
 /// A cache-lock message can also mean that a second, untracked instance is
-/// active. Never unlink its database just to make our own retry succeed.
-pub(crate) fn remove_unused_cache(path: &Path) -> std::io::Result<()> {
+/// active. Even after the last writer exits, the database holds selections
+/// and fake-IP mappings still in use by clients. Only probe the lock. A
+/// missing, inaccessible or damaged cache cannot be repaired by deleting it.
+pub(crate) fn check_cache_idle(path: &Path) -> std::io::Result<()> {
     use std::fs::OpenOptions;
     let mut options = OpenOptions::new();
     options.read(true).write(true);
@@ -709,15 +711,12 @@ pub(crate) fn remove_unused_cache(path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = match options.open(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        result => result?,
-    };
+    let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular kernel cache"));
     }
     file.try_lock()?;
-    std::fs::remove_file(path)
+    file.unlock()
 }
 
 #[cfg(all(test, unix))]
@@ -912,22 +911,24 @@ mod tests {
     }
 
     #[test]
-    fn a_second_writer_cannot_evict_the_live_cache() {
+    fn retry_requires_a_free_cache_and_preserves_prior_mappings() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("cache.db");
-        let file = std::fs::File::create(&path).unwrap();
+        assert!(check_cache_idle(&path).is_err());
+        std::fs::write(&path, b"previous assignments").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
         file.try_lock().unwrap();
         let shared_description = file.try_clone().unwrap();
-        assert!(remove_unused_cache(&path).is_err());
+        assert!(check_cache_idle(&path).is_err());
         assert!(path.exists());
         // Parallel fork/exec tests may briefly share the open file description.
-        // Release the writer's lock explicitly before testing reclamation.
+        // Release the writer's lock explicitly before probing it.
         file.unlock().unwrap();
         drop(file);
-        remove_unused_cache(&path).unwrap();
-        drop(shared_description);
-        assert!(!path.exists());
-        remove_unused_cache(&path).unwrap();
+        check_cache_idle(&path).unwrap();
+        shared_description.try_lock().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous assignments");
+        shared_description.unlock().unwrap();
     }
 
     #[test]

@@ -2087,13 +2087,13 @@ async fn spawn_with_cache_retry(
             let home = core_dir.to_path_buf();
             tokio::task::spawn_blocking(move || {
                 for cache in kernel.descriptor().cache_files {
-                    crate::kernel::supervisor::remove_unused_cache(&home.join(cache))?;
+                    crate::kernel::supervisor::check_cache_idle(&home.join(cache))?;
                 }
                 Ok::<_, std::io::Error>(())
             })
             .await
             .map_err(|e| format!("Failed to inspect kernel cache: {e}"))?
-            .map_err(|e| format!("Cannot replace a busy or inaccessible kernel cache: {e}"))?;
+            .map_err(|e| format!("Kernel cache unavailable for retry: {e}"))?;
 
             let (retry_cmd, retry_log_path) = attach_log(spawn_cmd(), "retry").await?;
             let (retry_child, retry_actual_path) =
