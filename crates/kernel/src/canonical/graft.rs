@@ -5,6 +5,7 @@ mod edits;
 mod import;
 pub use import::managed_subscription;
 
+use crate::bridge::{Assignment, BridgeIssue, BridgePlan, SourceId};
 use serde_yaml::{Mapping, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use submorph::model::{Config, Protocol, Proxy, SourceFormat};
@@ -33,6 +34,28 @@ pub struct Base {
     text: String,
     root: Value,
     config: Config,
+    federation: Option<Federation>,
+}
+
+struct Federation {
+    primary: crate::Mihomo,
+    before: Result<BTreeMap<SourceId, Assignment>, BridgeIssue>,
+}
+
+impl Federation {
+    fn verify(&self, document: &Value) -> Result<(), Issue> {
+        let before = self.before.as_ref().map_err(|_issue| Issue::Conflict)?;
+        let after = BridgePlan::classify_source(document, self.primary, true)
+            .map_err(|_issue| Issue::Conflict)?;
+        if before.iter().any(|(id, old)| after.get(id) != Some(old))
+            || after
+                .values()
+                .any(|assignment| matches!(assignment, Assignment::Unavailable { .. }))
+        {
+            return Err(Issue::Conflict);
+        }
+        Ok(())
+    }
 }
 
 pub struct Graft {
@@ -219,7 +242,23 @@ impl Base {
     /// Reject malformed first answers and unresolved static dependencies.
     pub fn parse(text: String) -> Result<Self, Issue> {
         let (root, config) = checked(&text)?;
-        Ok(Self { text, root, config })
+        Ok(Self {
+            text,
+            root,
+            config,
+            federation: None,
+        })
+    }
+
+    /// Capture the original slots before requesting extra nodes. A structural
+    /// issue can veto the optional merge, never the accepted first response.
+    #[must_use]
+    pub fn with_federation(mut self, primary: Option<crate::Mihomo>) -> Self {
+        self.federation = primary.map(|kernel| Federation {
+            primary: kernel,
+            before: BridgePlan::classify_source(&self.root, kernel, true),
+        });
+        self
     }
 
     /// # Errors
@@ -294,6 +333,9 @@ impl Base {
         zephyr_core::config::sanitizer::remove_dangerous_keys_internal_pub(&mut clean, false);
         if root != self.root || clean != root {
             return Err(Issue::Replay);
+        }
+        if let Some(policy) = &self.federation {
+            policy.verify(&root)?;
         }
         for (slot, expected) in forms {
             let node = config.proxies.get(slot).ok_or(Issue::Replay)?;

@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 use zephyr_kernel::{
-    bridge::{BridgeEntry, BridgeIssue, BridgeMap, BridgePlan},
+    bridge::{Assignment, BridgeEntry, BridgeIssue, BridgeMap, BridgePlan, SourceId},
     managed::NativeTrust,
     Mihomo,
 };
@@ -45,19 +45,18 @@ fn bindings(
         .get("proxies")
         .and_then(serde_yaml::Value::as_sequence)
         .ok_or(BridgeIssue::Source)?;
+    let assignments = BridgePlan::classify_source(&document, Mihomo::default(), true)?;
     let mut reserved = Vec::new();
     let mut entries = Vec::new();
-    for (index, node) in proxies.iter().enumerate() {
-        let kind = node
-            .get("type")
-            .and_then(serde_yaml::Value::as_str)
-            .ok_or(BridgeIssue::Source)?;
-        if !Mihomo::default()
-            .unsupported_proxy_types()
-            .iter()
-            .any(|item| item.eq_ignore_ascii_case(kind))
-        {
-            continue;
+    for index in 0..proxies.len() {
+        let source_id = SourceId::proxy_slot(index).ok_or(BridgeIssue::Mapping)?;
+        match assignments.get(&source_id).ok_or(BridgeIssue::Mapping)? {
+            Assignment::Primary { .. } => continue,
+            Assignment::Unavailable { reason } => {
+                return Err(BridgeIssue::Assignment(index, *reason))
+            }
+            Assignment::Helper { kind } if *kind == build.identity().kind => (),
+            Assignment::Helper { .. } => return Err(BridgeIssue::Mapping),
         }
         let socket = reserve()?;
         let secret = || uuid::Uuid::new_v4().simple().to_string();

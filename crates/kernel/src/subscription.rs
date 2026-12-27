@@ -16,6 +16,7 @@ pub enum FetchAs {
 pub struct FetchPlan {
     first: Option<String>,
     second: Option<Sfm>,
+    federated_primary: Option<crate::Mihomo>,
 }
 
 pub struct Sfm {
@@ -36,13 +37,28 @@ impl FetchPlan {
         federation: bool,
         installed: impl FnOnce() -> Option<KernelVersion>,
     ) -> Self {
+        let effective = default.for_profile(family);
+        let federated_primary =
+            (federation && effective.kind == KernelKind::Mihomo).then_some(crate::Mihomo {
+                flavor: effective.flavor,
+            });
         let enabled = match mode {
-            FetchAs::Auto => federation || default.for_profile(family).kind == KernelKind::SingBox,
+            FetchAs::Auto => federation || effective.kind == KernelKind::SingBox,
             FetchAs::ClashOnly => false,
             FetchAs::ClashAndSingBox => true,
         };
         let second = if enabled { sfm(installed()) } else { None };
-        Self { first, second }
+        Self {
+            first,
+            second,
+            federated_primary,
+        }
+    }
+
+    /// Captured with the request policy. Never consult live settings between answers.
+    #[must_use]
+    pub const fn federated_primary(&self) -> Option<crate::Mihomo> {
+        self.federated_primary
     }
 
     #[must_use]
@@ -112,6 +128,10 @@ mod tests {
                     },
                 );
                 assert_eq!(plan.first(), Some(first));
+                assert_eq!(
+                    plan.federated_primary().is_some(),
+                    federation && default.for_profile(family).kind == Mihomo
+                );
                 assert_eq!(plan.second().is_some(), second);
                 if let Some(sfm) = plan.second() {
                     assert!(!sfm.installed);

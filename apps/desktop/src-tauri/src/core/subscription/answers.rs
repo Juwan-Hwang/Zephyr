@@ -110,6 +110,7 @@ where
     let (bytes, info, url, filename) = request(plan.first(), deadline).await?;
     let original = plan.second().map(|_| bytes.clone());
     let want_second = original.is_some();
+    let primary_kernel = plan.federated_primary();
     let (content, parsed, base) = tokio::task::spawn_blocking(move || {
         let body = subscription_body(bytes)?;
         if body.trim().is_empty() {
@@ -121,7 +122,11 @@ where
         }
         let (content, parsed) = normalize_subscription_content(body)?;
         let base = if parsed && want_second {
-            Some(Base::parse(content.clone()).map_err(|issue| issue.to_string())?)
+            Some(
+                Base::parse(content.clone())
+                    .map_err(|issue| issue.to_string())?
+                    .with_federation(primary_kernel),
+            )
         } else {
             None
         };

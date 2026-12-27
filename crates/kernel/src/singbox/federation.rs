@@ -74,6 +74,31 @@ impl BridgePlan {
             && self.source_revision == <[u8; 32]>::from(Sha256::digest(source.as_bytes()))
     }
 
+    /// Structural assignments only, before native projection can strip a
+    /// node. Never evidence of an installed, authorized or ready helper.
+    /// Repeat on the final runtime document during paired preparation.
+    pub fn classify_source(
+        document: &Yaml,
+        primary: Mihomo,
+        authorized: bool,
+    ) -> Result<BTreeMap<SourceId, Assignment>, BridgeIssue> {
+        let nodes = document
+            .get("proxies")
+            .and_then(Yaml::as_sequence)
+            .ok_or(BridgeIssue::Source)?;
+        let assignments = classify(nodes, primary, authorized)?;
+        if assignments
+            .values()
+            .any(|a| !matches!(a, Assignment::Primary { .. }))
+        {
+            validate_policy(document)?;
+            if nodes.iter().any(|node| node.get("dialer-proxy").is_some()) {
+                return Err(BridgeIssue::DynamicPolicy);
+            }
+        }
+        Ok(assignments)
+    }
+
     /// Only for the ordinary, TCP-only primary. The first rule must explicitly
     /// reject UDP, since a primary can otherwise skip an unsupported UDP path
     /// and continue to a later rule. Refuse TUN and dynamic group membership.
@@ -90,13 +115,12 @@ impl BridgePlan {
         }
         let mut document: Yaml =
             serde_yaml::from_str(source).map_err(|_error| BridgeIssue::Source)?;
-        validate_policy(&document)?;
+        let assignments = Self::classify_source(&document, primary, authorized)?;
         analyze_dependencies(&document, &[], &[]).map_err(|_impact| BridgeIssue::Source)?;
         let nodes = document
             .get_mut("proxies")
             .and_then(Yaml::as_sequence_mut)
             .ok_or(BridgeIssue::Source)?;
-        let assignments = classify(nodes, primary, authorized)?;
         let helper = paired_output(nodes, &assignments, &bindings, build, trust)?;
         NativeConfig::inspect(&helper).map_err(|_issue| BridgeIssue::Delivery)?;
         let bytes = match primary.project(Canonical::Parsed(&document), None) {
@@ -193,7 +217,7 @@ fn classify(
 ) -> Result<BTreeMap<SourceId, Assignment>, BridgeIssue> {
     let mut facts = BTreeMap::new();
     for (index, node) in nodes.iter().enumerate() {
-        if node.get("<<").is_some() || node.get("dialer-proxy").is_some() {
+        if node.get("<<").is_some() {
             return Err(BridgeIssue::DynamicPolicy);
         }
         let kind = node
@@ -452,6 +476,64 @@ rules: ['NETWORK,UDP,REJECT','DOMAIN,test.invalid,extra','MATCH,team']
             NativeTrust::ApprovedSnapshot,
             bindings([(1, 18081, 'a'), (2, 18082, 'b')])?,
         )
+    }
+
+    #[test]
+    fn multi_ua_reassigns_only_the_new_node_before_projection(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::canonical::graft::{Base, Issue};
+        let original = "proxies: [{name: home, type: http, server: 192.0.2.10, port: 80}]\nproxy-groups: [{name: team, type: select, proxies: [home]}]\nrules: ['NETWORK,UDP,REJECT', 'MATCH,team']\n";
+        let second = r#"{"outbounds":[{"type":"naive","tag":"home","server":"192.0.2.20","server_port":443,"username":"demo","password":"private","tls":{"enabled":true,"server_name":"edge.invalid"}}]}"#;
+        let merge = |base: &str, extra: &str| {
+            Base::parse(base.to_owned())?
+                .with_federation(Some(Mihomo::default()))
+                .graft_variants(extra)
+        };
+        let merged = merge(original, second)?;
+        assert_eq!(merged.added, 1);
+        let source: Yaml = serde_yaml::from_str(&merged.text)?;
+        assert_eq!(source["proxies"][1]["x-origin"], "sing-box");
+        let entry = BridgeEntry::new(18081, "user".into(), "a".repeat(32), false).ok_or("entry")?;
+        let map = BridgeMap::new(KernelKind::SingBox, [(1, entry)]).ok_or("mapping")?;
+        let features = build().map_err(|_issue| "fixture")?;
+        let compiled = BridgePlan::compile(
+            &merged.text,
+            Mihomo::default(),
+            &features,
+            true,
+            NativeTrust::Unconfirmed,
+            map,
+        )
+        .map_err(|issue| format!("{issue:?}"))?;
+        let primary: Yaml = serde_yaml::from_slice(compiled.primary())?;
+        let helper: Json = serde_json::from_slice(compiled.helper())?;
+        assert_eq!(primary["proxies"][0], source["proxies"][0]);
+        assert_eq!(primary["proxies"][1]["type"], "socks5");
+        assert_eq!(primary["proxy-groups"][0]["proxies"][1], "home 2");
+        assert_eq!(primary["rules"], source["rules"]);
+        assert_eq!(helper["outbounds"][0]["tag"], "bridge-out-1");
+        assert_eq!(helper["outbounds"][0]["server"], "192.0.2.20");
+        assert_eq!(helper["outbounds"][0]["tls"]["server_name"], "edge.invalid");
+        assert_eq!(
+            helper["route"]["rules"][0]["outbound"],
+            helper["outbounds"][0]["tag"]
+        );
+        for invalid in ["127.0.0.1", "::1", "helper.invalid"] {
+            assert!(matches!(
+                merge(original, &second.replace("192.0.2.20", invalid)),
+                Err(Issue::Conflict)
+            ));
+        }
+        for unsafe_policy in [
+            original.replace("NETWORK,UDP,REJECT", "NETWORK,UDP,DIRECT"),
+            original.replace("select", "fallback"),
+        ] {
+            assert!(matches!(
+                merge(&unsafe_policy, second),
+                Err(Issue::Conflict)
+            ));
+        }
+        Ok(())
     }
 
     #[test]
