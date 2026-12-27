@@ -75,6 +75,19 @@ describe('edit subscription: allow local network addresses (#284)', () => {
         expect(COMMANDS.UPDATE_SUBSCRIPTION_PRIVATE_NETWORK).toBe('update_subscription_private_network');
     });
 
+    it('shows the stored request policy and saves only a changed policy', async () => {
+        const { ctl, modal } = await openEdit({ name: 'home.yaml', fetch_as: 'clashOnly', url_display: 'https://sub.example.com/***' });
+        try {
+            const select = /** @type {HTMLSelectElement} */ (modal.querySelector('#edit-fetch-as'));
+            expect(select.value).toBe('clashOnly');
+            expect(select.options[2].textContent).toContain('两次请求');
+            select.value = 'clashAndSingBox';
+            document.getElementById('edit-modal-save')?.click();
+            await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('update_subscription_fetch_as', { name: 'home.yaml', mode: 'clashAndSingBox' }));
+            expect(privateNetworkCalls()).toHaveLength(0);
+        } finally { ctl.destroy(); }
+    });
+
     it('shows the switch with its label and hint, off by default', async () => {
         const { ctl, modal, toggle } = await openEdit({ name: 'home.yaml', url_display: 'https://sub.example.com/***' });
         try {
@@ -146,13 +159,14 @@ describe('edit subscription: allow local network addresses (#284)', () => {
             document.getElementById('edit-modal-save')?.click();
             await vi.waitFor(() => expect(document.getElementById('edit-subscription-modal')?.classList.contains('opacity-0')).toBe(true));
             expect(privateNetworkCalls()).toHaveLength(0);
+            expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === 'update_subscription_fetch_as')).toBe(false);
         } finally { ctl.destroy(); }
     });
 
     it('has the label and hint in every language', () => {
         const all = /** @type {Record<string, Record<string, unknown>>} */ (translations);
         for (const lang of LANGS) {
-            for (const key of ['editAllowPrivateNetwork', 'editAllowPrivateNetworkHint']) {
+            for (const key of ['editAllowPrivateNetwork', 'editAllowPrivateNetworkHint', 'subscriptionFetchAs', 'subscriptionFetchAuto', 'subscriptionFetchClashOnly', 'subscriptionFetchBoth']) {
                 const value = all[lang]?.[key];
                 expect(typeof value === 'string' && value.trim().length > 0, `${lang}.${key}`).toBe(true);
             }

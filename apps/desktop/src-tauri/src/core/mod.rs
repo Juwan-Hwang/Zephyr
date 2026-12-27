@@ -1,6 +1,6 @@
 use crate::kernel::state::{AcceptedText, AppliedConfig, RunRef};
 use crate::kernel::supervisor::ManagedChild;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::Mutex;
@@ -74,6 +74,15 @@ pub static LOG_MAX_FILE_MB: AtomicU32 = AtomicU32::new(50);
 #[cfg(target_os = "windows")]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FetchAs {
+    #[default]
+    Auto,
+    ClashOnly,
+    ClashAndSingBox,
+}
+
 pub const MAX_RESPONSE_SIZE: usize = 10 * 1024 * 1024; // 10MB
 
 #[derive(Serialize)]
@@ -96,6 +105,7 @@ pub struct ConfigInfo {
     /// Explicit kernel family override for this profile, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kernel: Option<zephyr_kernel::KernelKind>,
+    pub fetch_as: FetchAs,
     pub metadata_unavailable: bool,
 }
 
@@ -506,8 +516,8 @@ pub mod tun_manager;
 pub use config_manager::{
     delete_config, export_logs, list_configs, open_config_folder, open_log_folder,
     profile_file_is_absent, read_config_file, rename_config, update_config_url,
-    update_subscription_interval, update_subscription_private_network, update_subscription_ua,
-    write_config_file,
+    update_subscription_fetch_as, update_subscription_interval,
+    update_subscription_private_network, update_subscription_ua, write_config_file,
 };
 pub use core_log::read_core_log;
 pub use core_process::{

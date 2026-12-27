@@ -51,6 +51,7 @@ export const CONFIG_FILES = Object.freeze({
     UPDATE_SUBSCRIPTION_INTERVAL: "update_subscription_interval",
     UPDATE_SUBSCRIPTION_UA: "update_subscription_ua",
     UPDATE_SUBSCRIPTION_PRIVATE_NETWORK: "update_subscription_private_network",
+    UPDATE_SUBSCRIPTION_FETCH_AS: "update_subscription_fetch_as",
     UPDATE_PROXY_SELECTION: "update_proxy_selection",
     UPDATE_PRIMARY_GROUP_PREFERENCE: "update_primary_group_preference",
     UPDATE_SUBSCRIPTION_USER_AGENT: "update_subscription_user_agent",

@@ -78,37 +78,24 @@ fn list_profiles(paths: &super::AppPaths) -> Vec<ConfigInfo> {
         let record = metadata
             .as_ref()
             .and_then(|view| view.lookup(&paths.profiles_dir, name));
-        let (url, sub_info, last_updated, auto_update_interval, user_agent, allow_private_network) =
-            if let Some(Some(meta)) = record {
-                (
-                    meta.url.clone(),
-                    meta.sub_info.clone(),
-                    meta.last_updated,
-                    meta.auto_update_interval,
-                    meta.user_agent.clone(),
-                    meta.allow_private_network,
-                )
-            } else if record.is_some() {
-                // Fallback to reading old comments
-                let (url, sub_info) = legacy_header_info(&path);
-                (url, sub_info, None, None, None, false)
-            } else {
-                (None, None, None, None, None, false)
-            };
-
-        let kernel = record.flatten().and_then(|meta| meta.kernel);
+        let meta = record.flatten();
+        let (url, sub_info) = match record {
+            Some(Some(item)) => (item.url.clone(), item.sub_info.clone()),
+            Some(None) => legacy_header_info(&path),
+            None => (None, None),
+        };
         let url_display = url.as_ref().map(|u| mask_url(u));
-
         configs.push(ConfigInfo {
             name: name.to_owned(),
             url,
             url_display,
             sub_info,
-            last_updated,
-            auto_update_interval,
-            user_agent,
-            allow_private_network,
-            kernel,
+            last_updated: meta.and_then(|item| item.last_updated),
+            auto_update_interval: meta.and_then(|item| item.auto_update_interval),
+            user_agent: meta.and_then(|item| item.user_agent.clone()),
+            allow_private_network: meta.is_some_and(|item| item.allow_private_network),
+            kernel: meta.and_then(|item| item.kernel),
+            fetch_as: meta.map_or_else(super::FetchAs::default, |item| item.fetch_as),
             metadata_unavailable: record.is_none(),
         });
     }
@@ -405,6 +392,25 @@ pub async fn update_subscription_private_network(
     name: String,
     allow: bool,
 ) -> Result<(), String> {
+    update_subscription_option(app, name, "allow_private_network", serde_json::json!(allow)).await
+}
+
+/// Configure which subscription dialects are fetched on refresh.
+#[tauri::command]
+pub async fn update_subscription_fetch_as(
+    app: AppHandle,
+    name: String,
+    mode: super::FetchAs,
+) -> Result<(), String> {
+    update_subscription_option(app, name, "fetch_as", serde_json::json!(mode)).await
+}
+
+async fn update_subscription_option(
+    app: AppHandle,
+    name: String,
+    field: &'static str,
+    value: serde_json::Value,
+) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let paths = ensure_app_storage(&app)?;
         let safe_name = sanitize_config_file_name(name).map_err(|error| error.to_string())?;
@@ -420,14 +426,14 @@ pub async fn update_subscription_private_network(
         save_subscription_metadata_field_raw(
             &paths,
             &safe_name,
-            "allow_private_network",
-            serde_json::json!(allow),
+            field,
+            value,
             fallback_url.as_deref(),
-            "Private-network setting",
+            "Subscription option",
         )
     })
     .await
-    .map_err(|error| format!("Subscription private-network save task failed: {error}"))?
+    .map_err(|error| format!("Subscription option save task failed: {error}"))?
 }
 
 /// Strip `.yaml`/`.yml` 扩展名（大小写不敏感），返回剩余部分；无扩展名则原样返回。

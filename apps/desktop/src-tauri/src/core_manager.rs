@@ -50,6 +50,7 @@ pub use core::{
     update_config_url,
     update_profile_file,
     update_profile_file_resolved_within,
+    update_subscription_fetch_as,
     update_subscription_interval,
     update_subscription_private_network,
     update_subscription_ua,

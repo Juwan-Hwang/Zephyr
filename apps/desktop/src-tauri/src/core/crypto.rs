@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use tauri::Manager as _;
 
 use super::secure_io::{write_file_secure, write_file_secure_atomic};
-use super::AppPaths;
+use super::{AppPaths, FetchAs};
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(super) struct ProfilesMetadata {
@@ -39,6 +39,9 @@ pub(super) struct ConfigMetadata {
     /// Optional per-profile kernel family override; build flavor stays global.
     #[serde(default)]
     pub kernel: Option<zephyr_kernel::KernelKind>,
+    /// User-Agent variants requested for subscription refreshes.
+    #[serde(default)]
+    pub fetch_as: FetchAs,
 }
 
 /// Machine key file name for persistent storage
@@ -1142,6 +1145,7 @@ pub(super) fn save_metadata(paths: &AppPaths, meta: &ProfilesMetadata) -> Result
                 // user_agent is not sensitive — store as-is (no obfuscation)
                 user_agent: v.user_agent.clone(),
                 allow_private_network: v.allow_private_network,
+                fetch_as: v.fetch_as,
                 kernel: v.kernel,
             },
         );
@@ -1741,6 +1745,28 @@ mod tests {
         assert_eq!(value["kernel"], zephyr_kernel::KernelKind::SingBox.id());
         let decoded: super::ConfigMetadata = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.kernel, Some(zephyr_kernel::KernelKind::SingBox));
+    }
+
+    #[test]
+    fn fetch_as_defaults_to_auto_and_round_trips_explicit_modes() {
+        let old: super::ConfigMetadata =
+            serde_json::from_value(serde_json::json!({ "url": "opaque" })).unwrap();
+        assert_eq!(old.fetch_as, super::FetchAs::Auto);
+
+        for mode in [super::FetchAs::ClashOnly, super::FetchAs::ClashAndSingBox] {
+            let record = super::ConfigMetadata {
+                fetch_as: mode,
+                ..Default::default()
+            };
+            let value = serde_json::to_value(&record).unwrap();
+            let decoded: super::ConfigMetadata = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded.fetch_as, mode);
+        }
+
+        assert_eq!(
+            serde_json::to_value(super::FetchAs::ClashAndSingBox).unwrap(),
+            serde_json::json!("clashAndSingBox")
+        );
     }
 
     #[test]

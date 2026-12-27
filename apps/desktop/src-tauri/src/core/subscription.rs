@@ -4324,6 +4324,8 @@ async fn download_sub_inner_raw(
                         user_agent: preserved_ua,
                         allow_private_network: preserved_allow_private_network,
                         kernel: preserved.and_then(|m| m.kernel),
+                        fetch_as: preserved
+                            .map_or_else(super::FetchAs::default, |m| m.fetch_as),
                     },
                 );
                 // One record per profile: drop every other spelling that names

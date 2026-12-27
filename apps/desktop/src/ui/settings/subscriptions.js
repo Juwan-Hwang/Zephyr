@@ -1112,7 +1112,7 @@ function refocusRedrawnOpener(opener, dialog) {
 
 /**
  * Show the edit panel for a subscription.
- * @param {{name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null, allow_private_network?: boolean | null}} configInfo
+ * @param {{name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null, allow_private_network?: boolean | null, fetch_as?: 'auto' | 'clashOnly' | 'clashAndSingBox'}} configInfo
  */
 async function showEditPanel(configInfo) {
     const t = (/** @type {Record<string, any>} */ (translations))[appStore.get('currentLang')] || {};
@@ -1126,6 +1126,8 @@ async function showEditPanel(configInfo) {
     let savedResolvedUA = configInfo.user_agent || '';
     const currentUA = savedResolvedUA;
 
+    /** @type {string} */
+    let currentFetchAs = configInfo.fetch_as ?? 'auto';
     // Per-subscription "allow local network addresses" (stored in metadata).
     let currentAllowPrivate = configInfo.allow_private_network === true;
 
@@ -1185,7 +1187,7 @@ async function showEditPanel(configInfo) {
     // Escape all translation strings for XSS safety
     // eslint-disable-next-line no-unsanitized/property -- values escaped via escapeHtml() // nosemgrep: js-innerhtml-assignment — verified safe, see eslint-disable above
     modal.innerHTML = `
-        <div class="glass-card dialog-card w-[440px] p-6 space-y-5">
+        <div class="glass-card dialog-card w-[440px] max-h-[92vh] overflow-y-auto p-6 space-y-5">
             <div class="flex items-center justify-between">
                 <h3 class="dialog-title">${escapeHtml(t.editSubscription || 'Edit Subscription')}</h3>
                 <button id="edit-modal-close" class="dialog-close" aria-label="${escapeHtml(t.close || 'Close')}">
@@ -1225,6 +1227,14 @@ async function showEditPanel(configInfo) {
                         </select>
                     </div>
                     <p class="edit-field-hint">${escapeHtml(tr('editUAHint'))}</p>
+                </div>
+                <div class="flex flex-col gap-1.5">
+                    <label for="edit-fetch-as" class="text-xs font-medium text-[var(--text-muted)]">${escapeHtml(t.subscriptionFetchAs || tr('subscriptionFetchAs'))}</label>
+                    <select id="edit-fetch-as" class="form-control form-control-md">
+                        <option value="auto">${escapeHtml(t.subscriptionFetchAuto || tr('subscriptionFetchAuto'))}</option>
+                        <option value="clashOnly">${escapeHtml(t.subscriptionFetchClashOnly || tr('subscriptionFetchClashOnly'))}</option>
+                        <option value="clashAndSingBox">${escapeHtml(t.subscriptionFetchBoth || tr('subscriptionFetchBoth'))}</option>
+                    </select>
                 </div>
                 <div class="flex flex-col gap-1.5">
                     <span id="edit-auto-update-label" class="text-xs font-medium text-[var(--text-muted)]">${escapeHtml(t.autoUpdateInterval || 'Auto Update')}</span>
@@ -1268,6 +1278,8 @@ async function showEditPanel(configInfo) {
     // Set input value via DOM property (safe from XSS — no innerHTML interpolation)
     const editNameInput = /** @type {HTMLInputElement} */ (modal.querySelector('#edit-name'));
     if (editNameInput) editNameInput.value = currentStem;
+    const fetchAsInput = /** @type {HTMLSelectElement | null} */ (modal.querySelector('#edit-fetch-as'));
+    if (fetchAsInput) fetchAsInput.value = currentFetchAs;
     const privateNetworkInput = /** @type {HTMLInputElement | null} */ (modal.querySelector('#edit-private-network'));
     const privateNetworkWarning = /** @type {HTMLElement | null} */ (modal.querySelector('#edit-private-network-warning'));
     if (privateNetworkInput) {
@@ -1434,6 +1446,12 @@ async function showEditPanel(configInfo) {
             if (newAllowPrivate !== currentAllowPrivate) {
                 await invoke(COMMANDS.UPDATE_SUBSCRIPTION_PRIVATE_NETWORK, { name: configInfo.name, allow: newAllowPrivate });
                 currentAllowPrivate = newAllowPrivate;
+                anyWriteCommitted = true;
+            }
+            const newFetchAs = fetchAsInput?.value || currentFetchAs;
+            if (newFetchAs !== currentFetchAs) {
+                await invoke(COMMANDS.UPDATE_SUBSCRIPTION_FETCH_AS, { name: configInfo.name, mode: newFetchAs });
+                currentFetchAs = newFetchAs;
                 anyWriteCommitted = true;
             }
             // Save per-subscription UA only if the selection actually changed
@@ -1835,7 +1853,7 @@ export function initSubscriptionSettings({
      * Show a context menu anchored at (x, y) for the given subscription card.
      *
      * @param {MouseEvent} e
-     * @param {{ name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null, allow_private_network?: boolean | null }} configInfo
+     * @param {{ name: string, url_display?: string | null, last_updated?: number | null, auto_update_interval?: number | null, user_agent?: string | null, allow_private_network?: boolean | null, fetch_as?: 'auto' | 'clashOnly' | 'clashAndSingBox' }} configInfo
      * @param {HTMLElement|null} [keyboardSource]
      */
     const showSubscriptionContextMenu = async (e, configInfo, keyboardSource = null) => {
@@ -1906,7 +1924,7 @@ export function initSubscriptionSettings({
             if (!current) return;
             removeContextMenu();
             resolveFocusTarget()?.focus({ preventScroll: true });
-            void showEditPanel({ name, url_display: current.url_display, last_updated: current.last_updated, auto_update_interval: current.auto_update_interval, user_agent: current.user_agent, allow_private_network: current.allow_private_network });
+            void showEditPanel({ name, url_display: current.url_display, last_updated: current.last_updated, auto_update_interval: current.auto_update_interval, user_agent: current.user_agent, allow_private_network: current.allow_private_network, fetch_as: current.fetch_as });
         });
         menuScroll.appendChild(editItem);
 
@@ -2817,7 +2835,7 @@ export function initSubscriptionSettings({
             editBtn.setAttribute('aria-label', `${t.editSubscription || 'Edit'}: ${displayName}`);
             editBtn.onclick = (e) => {
                 e.stopPropagation();
-                void showEditPanel({ name, url_display: configInfo.url_display, last_updated: configInfo.last_updated, auto_update_interval: configInfo.auto_update_interval, user_agent: configInfo.user_agent, allow_private_network: configInfo.allow_private_network });
+                void showEditPanel({ name, url_display: configInfo.url_display, last_updated: configInfo.last_updated, auto_update_interval: configInfo.auto_update_interval, user_agent: configInfo.user_agent, allow_private_network: configInfo.allow_private_network, fetch_as: configInfo.fetch_as });
             };
             // Local files get the pencil too (rename, or attach a link); the context menu already offered it.
             actions.appendChild(editBtn);
