@@ -4262,6 +4262,7 @@ async fn download_sub_inner_raw(
                         auto_update_interval: preserved_interval,
                         user_agent: preserved_ua,
                         allow_private_network: preserved_allow_private_network,
+                        kernel: preserved.and_then(|m| m.kernel),
                     },
                 );
                 // One record per profile: drop every other spelling that names

@@ -88,6 +88,8 @@ fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
                 (url, sub_info, None, None, None, false)
             };
 
+        let kernel =
+            metadata_for_config(&metadata, &paths.profiles_dir, name).and_then(|meta| meta.kernel);
         let url_display = url.as_ref().map(|u| mask_url(u));
 
         configs.push(ConfigInfo {
@@ -99,6 +101,7 @@ fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
             auto_update_interval,
             user_agent,
             allow_private_network,
+            kernel,
         });
     }
     configs.sort_by(|a, b| a.name.cmp(&b.name));

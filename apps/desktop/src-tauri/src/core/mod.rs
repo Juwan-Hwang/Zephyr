@@ -93,6 +93,9 @@ pub struct ConfigInfo {
     /// Per-subscription "allow local network addresses" switch (#284), shown in
     /// the edit panel.
     pub allow_private_network: bool,
+    /// Explicit kernel family override for this profile, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<zephyr_kernel::KernelKind>,
 }
 
 pub use zephyr_kernel::control::{ProxyEndpoint, ProxyScheme};

@@ -36,6 +36,9 @@ pub(super) struct ConfigMetadata {
     /// and an omitted `false` would leave a stale `true` behind.
     #[serde(default)]
     pub allow_private_network: bool,
+    /// Optional per-profile kernel family override; build flavor stays global.
+    #[serde(default)]
+    pub kernel: Option<zephyr_kernel::KernelKind>,
 }
 
 /// Machine key file name for persistent storage
@@ -1054,6 +1057,7 @@ pub(super) fn save_metadata(paths: &AppPaths, meta: &ProfilesMetadata) -> Result
                 // user_agent is not sensitive — store as-is (no obfuscation)
                 user_agent: v.user_agent.clone(),
                 allow_private_network: v.allow_private_network,
+                kernel: v.kernel,
             },
         );
     }
@@ -1637,6 +1641,21 @@ mod tests {
         // `false` is written too, so a merge over an older raw record clears it.
         let off = serde_json::to_value(super::ConfigMetadata::default()).unwrap();
         assert_eq!(off["allow_private_network"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn profile_kernel_override_round_trips_and_defaults_to_global() {
+        let old: super::ConfigMetadata =
+            serde_json::from_value(serde_json::json!({ "url": "opaque" })).unwrap();
+        assert_eq!(old.kernel, None);
+        let record = super::ConfigMetadata {
+            kernel: Some(zephyr_kernel::KernelKind::SingBox),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&record).unwrap();
+        assert_eq!(value["kernel"], "sing-box");
+        let decoded: super::ConfigMetadata = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.kernel, Some(zephyr_kernel::KernelKind::SingBox));
     }
 
     #[test]
