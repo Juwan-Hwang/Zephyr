@@ -38,6 +38,11 @@ pub(super) struct ManagedPlan {
 }
 
 impl ManagedPlan {
+    #[cfg(test)]
+    pub(super) fn target(&self) -> zephyr_kernel::KernelKind {
+        self.request.target
+    }
+
     /// On a blocking worker after consent. Bind the unmodified source and
     /// the checked delivery without extending the plan's expiration.
     pub fn prepare(
@@ -47,7 +52,6 @@ impl ManagedPlan {
         original: &[u8],
         accepted_stale: bool,
     ) -> Result<Self, Error> {
-        install::developer_access().map_err(|_disabled| Issue::Unavailable)?;
         eligible(app)?;
         let (change, ticket) = admission.claim.split();
         let (request, pending) = match change.delivery {

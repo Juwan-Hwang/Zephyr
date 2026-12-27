@@ -4,7 +4,6 @@ use super::{
     admission::{HandoffError, HandoffResult},
     check, cold,
     handoff::ManagedPlan,
-    install,
     managed::{Error, Intent},
     native::eligible,
     providers::Decision,
@@ -68,7 +67,6 @@ impl Switch {
     }
 
     fn prepare(app: &AppHandle, id: Uuid, ask: impl Fn(String) -> bool) -> Result<Self, Error> {
-        install::developer_access().map_err(|_disabled| Issue::Unavailable)?;
         eligible(app)?;
         let previews = app.state::<Previews>();
         let claim = previews
@@ -93,7 +91,9 @@ impl Switch {
         }
         let base = change.base;
         let (mut current, text) =
-            check::switch_request(app, request.target, base, &|| claim.check().is_ok())?;
+            check::switch_request(app, check::Target::Exact(request.target), base, &|| {
+                claim.check().is_ok()
+            })?;
         current.preference = request.preference;
         cold::confirm_switch(app, &current)?;
         change.require(Base::read(app)?, Some(&current))?;

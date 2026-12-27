@@ -3,8 +3,7 @@
 //! A plan needs both. In particular clearing an override may depend on an
 //! otherwise unrelated default which the switch stamp deliberately omits.
 use super::{
-    denied, fingerprint, switch_revision, AppHandle, Binding, KernelKind, Request, Revision,
-    Settings, NATIVE,
+    denied, host_revision, switch_to, AppHandle, Binding, KernelKind, Request, Revision, Settings,
 };
 use crate::core_manager::core::kernel_preference;
 use crate::kernel::providers::recovery::PreferenceCommit;
@@ -15,19 +14,20 @@ use zephyr_kernel::{
     Flavor, KernelSelection,
 };
 
-const TARGET: KernelSelection = KernelSelection {
-    kind: NATIVE,
-    flavor: Flavor::Release,
-};
+const fn release(kind: KernelKind) -> KernelSelection {
+    KernelSelection {
+        kind,
+        flavor: Flavor::Release,
+    }
+}
 
-pub(in crate::kernel::prepared) fn bind(
+pub(in crate::kernel::prepared) fn resolve(
     app: &AppHandle,
-    request: &mut Request,
+    name: &str,
     change: &kernel_preference::Change,
-) -> Result<(), super::Issue> {
+) -> Result<(PreferenceCommit, KernelKind), super::Issue> {
     use super::Issue;
     let paths = super::resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
-    let name = request.profile.as_str();
     let family = kernel_preference::family(&paths, name).map_err(|_profile| Issue::Read)?;
     let state = app.state::<super::SettingsState>();
     let default = state.0.lock().map_err(|_lock| Issue::Unavailable)?.kernel;
@@ -35,17 +35,13 @@ pub(in crate::kernel::prepared) fn bind(
     let (edit, target) = change
         .handoff(&paths, profile, default)
         .ok_or(Issue::Selection)?;
-    if target != TARGET {
+    if target.flavor != Flavor::Release {
         return Err(Issue::Selection);
     }
     let settings = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
-    if request.host_revision != switch_revision(&settings, name, family) {
-        return Err(Issue::Stale);
-    }
-    let commit = project(&settings, name, family, edit).ok_or(Issue::Stale)?;
+    let commit = project(&settings, name, family, edit, target.kind).ok_or(Issue::Stale)?;
     drop(settings);
-    request.preference = Some(commit);
-    Ok(())
+    Ok((commit, target.kind))
 }
 
 fn project(
@@ -53,19 +49,20 @@ fn project(
     profile: &str,
     family: Option<KernelKind>,
     edit: PreferenceEdit,
+    target: KernelKind,
 ) -> Option<PreferenceCommit> {
-    switch_revision(settings, profile, family)?;
+    switch_to(settings, profile, family, target)?;
     let current = Preferences {
         default: settings.kernel,
         family,
     };
-    let after = match edit.reconcile(current, TARGET) {
+    let after = match edit.reconcile(current, release(target)) {
         Write::Default(selection) => {
             let mut next = settings.clone();
             next.kernel = selection;
-            fingerprint(&next, profile, family)?
+            host_revision(&next, profile, family, target)?
         }
-        Write::Override(choice) => fingerprint(settings, profile, choice)?,
+        Write::Override(choice) => host_revision(settings, profile, choice, target)?,
         Write::Conflict | Write::Unchanged => return None,
     };
     Some(PreferenceCommit { edit, after })
@@ -78,7 +75,13 @@ pub(super) fn valid(settings: &Settings, request: &Request, family: Option<Kerne
                 request.input.selections,
                 super::super::providers::Selections::Bundled(_)
             )
-            && project(settings, &request.profile, family, commit.edit) == Some(commit)
+            && project(
+                settings,
+                &request.profile,
+                family,
+                commit.edit,
+                request.target,
+            ) == Some(commit)
     })
 }
 
@@ -88,16 +91,24 @@ pub(super) fn permitted(
     family: Option<KernelKind>,
     commit: PreferenceCommit,
     expected: Revision,
+    target: KernelKind,
 ) -> bool {
-    switch_revision(settings, profile, family) == Some(expected)
-        && project(settings, profile, family, commit.edit) == Some(commit)
+    switch_to(settings, profile, family, target) == Some(expected)
+        && project(settings, profile, family, commit.edit, target) == Some(commit)
 }
 
 pub(super) fn commit(app: &AppHandle, binding: &Binding) -> io::Result<()> {
     let change = binding.preference.ok_or_else(denied)?;
     let expected = binding.host_revision.ok_or_else(denied)?;
     kernel_preference::publish(app, &binding.profile, |settings, family| {
-        if !permitted(settings, &binding.profile, family, change, expected) {
+        if !permitted(
+            settings,
+            &binding.profile,
+            family,
+            change,
+            expected,
+            binding.build.kind,
+        ) {
             return Write::Conflict;
         }
         change.edit.reconcile(
@@ -105,7 +116,7 @@ pub(super) fn commit(app: &AppHandle, binding: &Binding) -> io::Result<()> {
                 default: settings.kernel,
                 family,
             },
-            TARGET,
+            release(binding.build.kind),
         )
     })
     .map_err(|_save| denied())
@@ -117,6 +128,7 @@ fn reversal(
     family: Option<KernelKind>,
     change: PreferenceCommit,
     expected: Revision,
+    target: KernelKind,
 ) -> Write {
     let current = Preferences {
         default: settings.kernel,
@@ -130,17 +142,17 @@ fn reversal(
     // Only undo the exact committed version, or accept the intact predecessor.
     let original = match action {
         Write::Conflict => return Write::Conflict,
-        Write::Unchanged => switch_revision(settings, profile, family),
+        Write::Unchanged => switch_to(settings, profile, family, target),
         Write::Default(default) => {
             let mut next = settings.clone();
             next.kernel = default;
-            switch_revision(&next, profile, family)
+            switch_to(&next, profile, family, target)
         }
-        Write::Override(previous) => switch_revision(settings, profile, previous),
+        Write::Override(previous) => switch_to(settings, profile, previous, target),
     };
     if original != Some(expected)
         || (action != Write::Unchanged
-            && fingerprint(settings, profile, family) != Some(change.after))
+            && host_revision(settings, profile, family, target) != Some(change.after))
     {
         return Write::Conflict;
     }
@@ -184,7 +196,14 @@ pub(in crate::kernel::prepared) fn rollback_checked(
         .with_config(|| {
             confirm().map_err(|_changed| super::Issue::Stale)?;
             kernel_preference::publish(app, &binding.profile, |settings, family| {
-                reversal(settings, &binding.profile, family, change, expected)
+                reversal(
+                    settings,
+                    &binding.profile,
+                    family,
+                    change,
+                    expected,
+                    binding.build.kind,
+                )
             })
             .map_err(|_save| super::Issue::Stale.into())
         })
@@ -193,8 +212,45 @@ pub(in crate::kernel::prepared) fn rollback_checked(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{fingerprint, switch_revision, NATIVE};
     use super::*;
     use KernelKind::Mihomo;
+    const TARGET: KernelSelection = release(NATIVE);
+
+    #[test]
+    fn profile_kernel_clearing_an_override_binds_the_real_build_and_its_reversal() {
+        let name = "work.yaml";
+        for (target, other) in [(KernelKind::Xray, NATIVE), (NATIVE, KernelKind::Xray)] {
+            let mut settings = Settings {
+                last_config: Some(name.to_owned()),
+                kernel: release(target),
+                ..Settings::default()
+            };
+            let family = Some(Mihomo);
+            let clear = PreferenceEdit::Override {
+                before: family,
+                after: None,
+            };
+            let before = switch_to(&settings, name, family, target).unwrap();
+            let commit = project(&settings, name, family, clear, target).unwrap();
+            assert!(permitted(&settings, name, family, commit, before, target));
+            assert!(!permitted(&settings, name, family, commit, before, other));
+            assert_eq!(
+                reversal(&settings, name, None, commit, before, target),
+                Write::Override(family)
+            );
+            assert_eq!(
+                reversal(&settings, name, None, commit, before, other),
+                Write::Conflict
+            );
+            settings.kernel = release(other);
+            assert!(!permitted(&settings, name, family, commit, before, target));
+            assert_eq!(
+                reversal(&settings, name, None, commit, before, target),
+                Write::Conflict
+            );
+        }
+    }
 
     #[test]
     fn profile_kernel_interrupted_apply_reverts_only_its_own_write() {
@@ -212,6 +268,7 @@ mod tests {
                 before: KernelSelection::MIHOMO,
                 after: TARGET,
             },
+            NATIVE,
         )
         .unwrap();
         let local = project(
@@ -222,40 +279,41 @@ mod tests {
                 before: None,
                 after: Some(NATIVE),
             },
+            NATIVE,
         )
         .unwrap();
         for change in [global, local] {
-            assert!(permitted(&settings, name, None, change, before));
+            assert!(permitted(&settings, name, None, change, before, NATIVE));
             assert_eq!(
-                reversal(&settings, name, None, change, before),
+                reversal(&settings, name, None, change, before, NATIVE),
                 Write::Unchanged
             );
             assert_eq!(
-                reversal(&settings, name, Some(Mihomo), change, before),
+                reversal(&settings, name, Some(Mihomo), change, before, NATIVE),
                 Write::Conflict
             );
             assert_eq!(
-                reversal(&settings, name, None, change, [0; 32]),
+                reversal(&settings, name, None, change, [0; 32], NATIVE),
                 Write::Conflict
             );
         }
         assert_eq!(
-            reversal(&settings, name, Some(NATIVE), local, before),
+            reversal(&settings, name, Some(NATIVE), local, before, NATIVE),
             Write::Override(None)
         );
         settings.kernel = TARGET;
         assert_eq!(
-            reversal(&settings, name, None, global, before),
+            reversal(&settings, name, None, global, before, NATIVE),
             Write::Default(KernelSelection::MIHOMO)
         );
         assert_eq!(
-            reversal(&settings, name, Some(NATIVE), local, before),
+            reversal(&settings, name, Some(NATIVE), local, before, NATIVE),
             Write::Conflict
         );
-        assert!(!permitted(&settings, name, None, global, before));
+        assert!(!permitted(&settings, name, None, global, before, NATIVE));
         settings.tun_enabled = Some(true);
         assert_eq!(
-            reversal(&settings, name, None, global, before),
+            reversal(&settings, name, None, global, before, NATIVE),
             Write::Conflict
         );
     }
@@ -279,21 +337,21 @@ mod tests {
             before: Some(Mihomo),
             after: None,
         };
-        let default = project(&settings, name, None, global).unwrap();
-        let profile = project(&settings, name, None, local).unwrap();
+        let default = project(&settings, name, None, global, NATIVE).unwrap();
+        let profile = project(&settings, name, None, local, NATIVE).unwrap();
         assert_ne!(default.after, profile.after);
         assert_eq!(
             fingerprint(&settings, name, Some(NATIVE)),
             Some(profile.after)
         );
-        assert!(project(&settings, name, Some(Mihomo), global).is_none());
-        assert!(project(&settings, name, Some(Mihomo), clear).is_none());
-        assert!(project(&settings, "other.yaml", None, local).is_none());
+        assert!(project(&settings, name, Some(Mihomo), global, NATIVE).is_none());
+        assert!(project(&settings, name, Some(Mihomo), clear, NATIVE).is_none());
+        assert!(project(&settings, "other.yaml", None, local, NATIVE).is_none());
         settings.kernel = TARGET;
         assert_eq!(fingerprint(&settings, name, None), Some(default.after));
-        let cleared = project(&settings, name, Some(Mihomo), clear).unwrap();
+        let cleared = project(&settings, name, Some(Mihomo), clear, NATIVE).unwrap();
         assert_eq!(cleared.after, default.after);
-        assert!(project(&settings, name, None, global).is_none());
+        assert!(project(&settings, name, None, global, NATIVE).is_none());
         settings.webrtc_leak_protection = !settings.webrtc_leak_protection;
         assert_ne!(fingerprint(&settings, name, None), Some(default.after));
         assert_ne!(

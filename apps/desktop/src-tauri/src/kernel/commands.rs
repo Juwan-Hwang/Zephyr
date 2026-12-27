@@ -169,6 +169,9 @@ impl Family {
 
 /// The installer can understand additional builds before the desktop can
 /// activate them. Preference IPC and its menu must use the same list.
+#[cfg(target_os = "linux")]
+pub(crate) const SELECTABLE: [KernelKind; 3] = KernelKind::ALL;
+#[cfg(not(target_os = "linux"))]
 pub(crate) const SELECTABLE: [KernelKind; 2] = [KernelKind::Mihomo, KernelKind::SingBox];
 
 #[derive(Serialize)]

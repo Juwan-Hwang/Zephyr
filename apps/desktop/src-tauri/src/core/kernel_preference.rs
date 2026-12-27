@@ -202,10 +202,26 @@ fn apply(
     let choice = change.choice(paths)?;
     let intent = change.intent(choice.as_ref().map(Choice::profile))?;
     if let Resolution::Prepare { target, .. } = intent.resolve(default, session) {
-        if !SELECTABLE.contains(&target.kind) {
+        if !SELECTABLE.contains(&target.kind)
+            || (target.kind == KernelKind::Xray && !matches!(active, Active::Profile(_)))
+        {
             return Err(UNSUPPORTED);
         }
         return Ok(Outcome::RequiresHandoff { target });
+    }
+    // Until cold activation can prepare an independent document, an RPC
+    // target may only be persisted by the verified live transaction.
+    if matches!(
+        intent,
+        Intent::SetDefault(KernelSelection {
+            kind: KernelKind::Xray,
+            ..
+        }) | Intent::SetOverride {
+            family: Some(KernelKind::Xray),
+            ..
+        }
+    ) {
+        return Err(UNSUPPORTED);
     }
     match intent {
         Intent::SetDefault(selection) => save_default(selection)?,
@@ -411,11 +427,11 @@ mod tests {
     }
 
     #[test]
-    fn profile_kernel_unavailable_build_cannot_be_persisted_or_activated() {
+    fn profile_kernel_routed_edits_require_a_supported_live_handoff() {
         let (_dir, paths) = fixture();
         let default = KernelSelection::MIHOMO;
         let kind = KernelKind::Xray;
-        assert!(!SELECTABLE.contains(&kind));
+        assert_eq!(SELECTABLE.contains(&kind), cfg!(target_os = "linux"));
         for change in [
             Change::SetDefault { kind },
             Change::SetOverride {
@@ -423,11 +439,24 @@ mod tests {
                 kind,
             },
         ] {
-            for active in [
-                Active::Stopped,
-                Active::Profile("other.yml".into()),
-                Active::Native,
-            ] {
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                apply(
+                    &paths,
+                    &Active::Profile("live.yaml".into()),
+                    default,
+                    &change,
+                    |_| panic!("unexpected write")
+                ),
+                Ok(Outcome::RequiresHandoff {
+                    target: default.for_profile(Some(kind))
+                })
+            );
+            let mut unattended = vec![Active::Stopped, Active::Native];
+            if matches!(change, Change::SetOverride { .. }) {
+                unattended.push(Active::Profile("other.yml".into()));
+            }
+            for active in unattended {
                 assert_eq!(
                     apply(&paths, &active, default, &change, |_| panic!(
                         "unexpected write"

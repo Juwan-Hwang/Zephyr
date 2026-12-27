@@ -1,6 +1,6 @@
 //! Check a confirmed injected profile. IPC carries intent, the expected
 //! generation for preference changes and a channel for cancellation.
-use super::{install, managed, providers, AppHandle, Base, CoreData, CoreState, Issue, Ready};
+use super::{managed, providers, AppHandle, Base, CoreData, CoreState, Issue, Ready};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
@@ -309,9 +309,15 @@ pub(super) async fn read_selectors(
 }
 
 #[cfg(target_os = "linux")]
+pub(super) enum Target<'a> {
+    Exact(KernelKind),
+    Preference(&'a crate::core_manager::core::kernel_preference::Change),
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn switch_request(
     app: &AppHandle,
-    target: KernelKind,
+    target: Target<'_>,
     base: Base,
     active: &dyn Fn() -> bool,
 ) -> Result<(managed::Request, Arc<crate::kernel::state::AcceptedText>), Issue> {
@@ -321,11 +327,19 @@ pub(super) fn switch_request(
     let snapshot = Snapshot::capture(&state, base)?;
     let capture = Capture::read(&state).ok_or(Issue::RebuildProfile)?;
     drop(state);
+    let (target, preference) = match target {
+        Target::Exact(kind) => (kind, None),
+        Target::Preference(change) => {
+            let (edit, kind) = super::cold::preference::resolve(app, &snapshot.profile, change)?;
+            (kind, Some(edit))
+        }
+    };
     let (choices, stamp) = super::cold::switch_choices(app, base, capture, target, active)?;
     let paths = crate::core_manager::resolve_app_paths(app).map_err(|_error| Issue::Unavailable)?;
     let text = Arc::clone(&snapshot.text);
     let mut request = snapshot.build(paths.core_dir, Some(choices))?;
     request.target = target;
+    request.preference = preference;
     request.host_revision = Some(stamp);
     Ok((request, text))
 }
@@ -346,17 +360,19 @@ pub(super) async fn preflight(
     intent: Intent,
     on_started: tauri::ipc::Channel<String>,
 ) -> Result<Ready, Blocked> {
-    install::developer_access().map_err(|_error| Issue::Unavailable)?;
-    let (kind, switching, expected) = match &intent {
-        Intent::Check { kind } => (*kind, false, None),
-        Intent::Switch { kind } => (*kind, true, None),
+    let expected = match &intent {
+        Intent::Check { kind } if *kind == super::NATIVE => None,
         #[cfg(target_os = "linux")]
-        Intent::Preference { run, .. } => (super::NATIVE, true, Some(run)),
+        Intent::Check {
+            kind: KernelKind::Xray,
+        }
+        | Intent::Switch {
+            kind: KernelKind::Xray | KernelKind::SingBox,
+        } => None,
+        #[cfg(target_os = "linux")]
+        Intent::Preference { run, .. } => Some(run),
+        _ => return Err(Blocked::UnsupportedTarget),
     };
-    let routed = cfg!(target_os = "linux") && kind == KernelKind::Xray;
-    if (!routed && kind != super::NATIVE) || (switching && !cfg!(target_os = "linux")) {
-        return Err(Blocked::UnsupportedTarget);
-    }
     let operation = managed::Operation::begin(&app, expected)?;
     on_started
         .send(operation.ticket().to_string())
@@ -368,14 +384,21 @@ pub(super) async fn preflight(
             return Err(Issue::Cancelled);
         }
         #[cfg(target_os = "linux")]
-        if switching || routed {
-            let (mut request, _) = switch_request(&app, kind, base, &active)?;
-            if !switching {
+        if !matches!(
+            intent,
+            Intent::Check {
+                kind: super::NATIVE
+            }
+        ) {
+            let target = match &intent {
+                Intent::Preference { change, .. } => Target::Preference(change),
+                Intent::Check { kind } | Intent::Switch { kind } => Target::Exact(*kind),
+            };
+            let (mut request, _) = switch_request(&app, target, base, &active)?;
+            if matches!(intent, Intent::Check { .. }) {
                 request.intent = managed::Intent::Check;
             }
-            if let Intent::Preference { change, .. } = &intent {
-                super::cold::preference::bind(&app, &mut request, change)?;
-            }
+            super::cold::confirm_switch(&app, &request)?;
             return Ok(request);
         }
         let state = app.state::<CoreState>();

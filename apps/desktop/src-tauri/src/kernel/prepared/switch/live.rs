@@ -14,21 +14,21 @@ use crate::{
 };
 use std::{fs, io, path::Path, sync::Mutex, time::Duration};
 use tauri::Manager as _;
-use zephyr_kernel::extension::pinned_plan;
+use zephyr_kernel::{extension::pinned_plan, KernelKind};
 use zephyr_kernel_install::StagedBuild;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn install(root: &Path) -> TestResult {
-    let plan = pinned_plan(NATIVE)?;
+fn install(root: &Path, kind: KernelKind) -> TestResult {
+    let plan = pinned_plan(kind)?;
     let filename = plan.url.path().rsplit('/').next().ok_or("archive")?;
     let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
     let archive = fs::read(Path::new(&releases).join(filename))?;
-    StagedBuild::pinned(root, NATIVE, &archive)?.install()?;
+    StagedBuild::pinned(root, kind, &archive)?.install()?;
     Ok(())
 }
 
-async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
+async fn preview(app: &tauri::AppHandle, local: bool, kind: KernelKind) -> TestResult {
     let paths = resolve_app_paths(app)?;
     let blocked = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let allowed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -57,9 +57,7 @@ async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
         app.clone(),
         check::Intent::Preference {
             run: serde_json::from_value(serde_json::to_value(run)?)?,
-            change: crate::core_manager::core::kernel_preference::Change::SetDefault {
-                kind: NATIVE,
-            },
+            change: crate::core_manager::core::kernel_preference::Change::SetDefault { kind },
         },
         tauri::ipc::Channel::new(|_| Ok(())),
     )
@@ -119,6 +117,7 @@ async fn verify_rollback(
     allowed: &tokio::net::TcpListener,
     blocked: &tokio::net::TcpListener,
 ) -> TestResult {
+    let target = plan.plan.target();
     let host = app.clone();
     let receipt = tokio::task::spawn_blocking(move || plan.run(&host))
         .await?
@@ -129,7 +128,7 @@ async fn verify_rollback(
     assert_ne!(run, trial);
     assert_eq!(
         app.state::<SettingsState>().0.lock().unwrap().kernel.kind,
-        NATIVE
+        target
     );
     check_destination(mixed, allowed, true).await?;
     check_destination(mixed, blocked, false).await?;
@@ -169,6 +168,16 @@ async fn verify_rollback(
 #[tokio::test]
 #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and both pinned Linux release builds"]
 async fn official_switch_preview_enforces_frontend_grants() -> TestResult {
+    exercise_switch(NATIVE).await
+}
+
+#[tokio::test]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and the pinned Linux mihomo and Xray builds"]
+async fn official_routed_switch_reverts_the_preference_and_routes_after_a_crash() -> TestResult {
+    exercise_switch(KernelKind::Xray).await
+}
+
+async fn exercise_switch(kind: KernelKind) -> TestResult {
     let data = std::env::var_os("XDG_DATA_HOME").ok_or("isolated data home")?;
     let dir = tempfile::Builder::new()
         .prefix("org.zephyr.test.")
@@ -196,11 +205,13 @@ async fn official_switch_preview_enforces_frontend_grants() -> TestResult {
     assert_eq!(paths.app_data_dir, dir.path());
     fs::create_dir_all(&paths.core_dir)?;
     fs::create_dir_all(&paths.profiles_dir)?;
-    install(&dir.path().join("kernels"))?;
+    install(&dir.path().join("kernels"), kind)?;
     Supervisor::install(app.handle());
     startup::begin(app.handle(), true);
     startup::wait_for_ordinary(app.handle()).await?;
-    preview(app.handle(), true).await?;
-    preview(app.handle(), false).await?;
+    if kind == NATIVE {
+        preview(app.handle(), true, kind).await?;
+    }
+    preview(app.handle(), false, kind).await?;
     Ok(())
 }

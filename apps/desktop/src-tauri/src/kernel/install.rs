@@ -275,14 +275,6 @@ impl Installations {
     }
 }
 
-pub(super) const fn developer_access() -> Result<(), &'static str> {
-    if cfg!(any(debug_assertions, feature = "devtools")) {
-        Ok(())
-    } else {
-        Err("KERNEL_EXTENSIONS_DISABLED")
-    }
-}
-
 pub(crate) fn root(app: &AppHandle) -> Result<PathBuf, &'static str> {
     resolve_app_paths(app)
         .map(|paths| paths.app_data_dir.join("kernels"))

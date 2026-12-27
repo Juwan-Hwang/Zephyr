@@ -1,6 +1,6 @@
 //! A sealed delivery proves what ran. To resume it the host must still
 //! authorize the same profile, preferences and unprivileged installation.
-use super::{managed::Request, providers::recovery::Binding, AppHandle, Base, Issue, NATIVE};
+use super::{managed::Request, providers::recovery::Binding, AppHandle, Base, Issue};
 use crate::{
     core_manager::core::{
         core_process::{get_core_exe_path, user_stopped_since},
@@ -34,6 +34,10 @@ type Revision = [u8; 32];
 
 pub(super) mod preference;
 
+#[cfg(test)]
+use super::NATIVE;
+
+#[cfg(test)]
 fn fingerprint(
     settings: &Settings,
     profile: &str,
@@ -44,6 +48,7 @@ fn fingerprint(
 
 // A foreground switch can outlive the app without changing its global
 // default. Bind both the original preference and the explicit target.
+#[cfg(test)]
 fn switch_revision(
     settings: &Settings,
     profile: &str,
@@ -265,9 +270,7 @@ fn policy(
     pending: Option<Arc<AtomicBool>>,
 ) -> io::Result<ManagedAccess> {
     let target = binding.build.kind;
-    if !matches!(target, KernelKind::SingBox | KernelKind::Xray)
-        || (binding.preference.is_some() && target != NATIVE)
-    {
+    if !matches!(target, KernelKind::SingBox | KernelKind::Xray) {
         return Err(denied());
     }
     let expected = binding.host_revision.ok_or_else(denied)?;
@@ -295,9 +298,9 @@ fn policy(
                     .as_ref()
                     .is_some_and(|flag| flag.load(Ordering::Acquire))
                 {
-                    preference::permitted(&guard, &profile, choice, commit, expected)
+                    preference::permitted(&guard, &profile, choice, commit, expected, target)
                 } else {
-                    fingerprint(&guard, &profile, choice) == Some(commit.after)
+                    host_revision(&guard, &profile, choice, target) == Some(commit.after)
                 }
             } else {
                 host_revision(&guard, &profile, choice, target).or_else(|| {
