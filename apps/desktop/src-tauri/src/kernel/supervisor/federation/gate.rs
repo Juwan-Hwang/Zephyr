@@ -31,6 +31,13 @@ impl Drop for LiveBridge {
 }
 
 impl LiveBridge {
+    /// Keep the reserved resolver and probe restrictions until the primary
+    /// retires. A revoked delivery answers negatively and cannot start again.
+    pub(super) fn revoker(&self) -> impl FnOnce() + 'static {
+        let grant = self.grant.clone();
+        move || grant.send_replace(())
+    }
+
     /// Consume the very socket reserved before rendering. This does not wake
     /// the helper. The run owner must drop this handle when retiring the run.
     #[must_use]

@@ -27,10 +27,24 @@ const STORAGE: &str = "KERNEL_PREFERENCE_STORAGE";
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Change {
-    SetDefault { kind: KernelKind },
-    SetOverride { profile: String, kind: KernelKind },
-    ClearOverride { profile: String },
-    Activate { profile: String },
+    #[cfg(target_os = "linux")]
+    SetFederation {
+        previous: bool,
+        enabled: bool,
+    },
+    SetDefault {
+        kind: KernelKind,
+    },
+    SetOverride {
+        profile: String,
+        kind: KernelKind,
+    },
+    ClearOverride {
+        profile: String,
+    },
+    Activate {
+        profile: String,
+    },
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -78,6 +92,8 @@ impl Change {
     fn choice(&self, paths: &AppPaths) -> Result<Option<Choice>, &'static str> {
         match self {
             Self::SetDefault { .. } => Ok(None),
+            #[cfg(target_os = "linux")]
+            Self::SetFederation { .. } => Err(STALE),
             Self::SetOverride { profile, .. }
             | Self::ClearOverride { profile }
             | Self::Activate { profile } => Choice::load(paths, profile).map(Some),
@@ -86,6 +102,8 @@ impl Change {
 
     fn intent<'a>(&self, selected: Option<Profile<'a>>) -> Result<Intent<'a>, &'static str> {
         Ok(match self {
+            #[cfg(target_os = "linux")]
+            Self::SetFederation { .. } => return Err(STALE),
             Self::SetDefault { kind } => Intent::SetDefault(KernelSelection {
                 kind: *kind,
                 flavor: Flavor::Release,
@@ -242,6 +260,29 @@ pub(crate) fn publish(
     result
 }
 
+#[cfg(target_os = "linux")]
+fn save_federation(
+    settings: &mut crate::Settings,
+    previous: bool,
+    enabled: bool,
+    persist: impl FnOnce(&crate::Settings) -> Result<(), &'static str>,
+    revoke: Option<impl FnOnce()>,
+) -> Result<Outcome, &'static str> {
+    if previous == enabled || previous != (settings.node_federation == Some(true)) {
+        return Err(STALE);
+    }
+    let mut next = settings.clone();
+    next.node_federation = Some(enabled);
+    persist(&next)?;
+    *settings = next;
+    if !enabled {
+        if let Some(revoke) = revoke {
+            revoke();
+        }
+    }
+    Ok(Outcome::Saved)
+}
+
 /// A live action is only a routing decision here. Do not persist it until
 /// the handoff has a verified result. A stale webview cannot edit a new run.
 #[tauri::command]
@@ -270,7 +311,6 @@ pub(crate) async fn set_kernel_preference(
         let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(1))
             .map_err(|_busy| BUSY)?;
         let _transform = crate::lock_profile_transform_within(Duration::ZERO).ok_or(BUSY)?;
-        let _metadata = lock_metadata();
         let state = app.state::<CoreState>();
         let active = {
             let core = state.0.try_lock().map_err(|_lock| BUSY)?;
@@ -279,8 +319,26 @@ pub(crate) async fn set_kernel_preference(
             {
                 return Err(STALE);
             }
-            Active::capture(&core, sample(&core), run.as_ref())?
+            let active = Active::capture(&core, sample(&core), run.as_ref())?;
+            #[cfg(target_os = "linux")]
+            if let Change::SetFederation { previous, enabled } = change {
+                let revoke = core.process().and_then(|child| child.federation_revoker());
+                drop(core);
+                let settings = app.state::<crate::SettingsState>();
+                let mut guard = settings.0.try_lock().map_err(|_lock| BUSY)?;
+                let result = save_federation(
+                    &mut guard,
+                    previous,
+                    enabled,
+                    |next| crate::persist_settings(&app, next).map_err(|_save| STORAGE),
+                    revoke,
+                );
+                drop(guard);
+                return result;
+            }
+            active
         };
+        let _metadata = lock_metadata();
         let settings = app.state::<crate::SettingsState>();
         let default = settings.0.try_lock().map_err(|_lock| BUSY)?.kernel;
         apply(&paths, &active, default, &change, |target| {
@@ -466,6 +524,40 @@ mod tests {
             apply(&paths, &Active::Stopped, default, &change, |_| Err(STORAGE)),
             Err(STORAGE)
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn profile_kernel_federation_is_local_and_revoked_only_after_persistence() {
+        let mut settings = crate::Settings::default();
+        let revoked = std::cell::Cell::new(false);
+        let revoke = || revoked.set(true);
+        let save = |_: &crate::Settings| Ok(());
+        assert_eq!(
+            save_federation(&mut settings, false, true, save, Some(revoke)),
+            Ok(Outcome::Saved)
+        );
+        assert_eq!(
+            save_federation(&mut settings, false, true, save, Some(revoke)),
+            Err(STALE)
+        );
+        assert_eq!(
+            save_federation(&mut settings, true, false, |_| Err(STORAGE), Some(revoke)),
+            Err(STORAGE)
+        );
+        assert_eq!(settings.node_federation, Some(true));
+        assert!(!revoked.get());
+        assert_eq!(
+            save_federation(&mut settings, true, false, save, Some(revoke)),
+            Ok(Outcome::Saved)
+        );
+        assert_eq!(settings.node_federation, Some(false));
+        assert!(revoked.get());
+        let change = Change::SetFederation {
+            previous: false,
+            enabled: true,
+        };
+        assert!(change.intent(None).is_err());
     }
 
     #[test]

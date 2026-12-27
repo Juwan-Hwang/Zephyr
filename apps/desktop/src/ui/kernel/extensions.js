@@ -1,5 +1,6 @@
 // @ts-check
-import { cancelKernelInstall, installKernel, listKernels, uninstallKernel } from '../../kernel-client.js';
+import { cancelKernelInstall, installKernel, listKernels, setNodeFederation, uninstallKernel } from '../../kernel-client.js';
+import { appStore } from '../state.js';
 import { t } from '../../i18n.js';
 import { showNotification } from '../notifications.js';
 
@@ -10,10 +11,40 @@ export function initKernelExtensions() {
 
     /** @type {Map<string, string>} */
     const tickets = new Map();
+    const federation = document.getElementById('kernel-federation');
+    const toggle = federation?.querySelector('input');
+    let installed = false;
+    let saving = false;
     let busy = false;
     let disposed = false;
     /** @type {ReturnType<typeof setTimeout> | undefined} */
     let timer;
+
+    const syncGrant = () => {
+        if (!toggle || !federation || disposed) return;
+        const info = appStore.get('kernelInfo');
+        federation.hidden = typeof info?.nodeFederation !== 'boolean';
+        toggle.checked = info?.nodeFederation === true;
+        toggle.disabled = saving || federation.hidden || info?.runtimeUnconfirmed !== false
+            || info?.profileOverrideKnown !== true || (!installed && !toggle.checked);
+    };
+    const changeGrant = async () => {
+        if (!toggle || toggle.disabled || saving) return;
+        const enabled = toggle.checked;
+        saving = true;
+        syncGrant();
+        try {
+            await setNodeFederation(enabled);
+        } catch {
+            if (!disposed) showNotification(t('kernelExtOperationError'), 'error');
+        } finally {
+            saving = false;
+            syncGrant();
+        }
+    };
+    const unwatch = appStore.watchEach('kernelInfo', syncGrant);
+    toggle?.addEventListener('change', changeGrant);
+    syncGrant();
 
     const render = async () => {
         if (busy || disposed) return;
@@ -21,6 +52,8 @@ export function initKernelExtensions() {
         try {
             const rows = await listKernels();
             if (!Array.isArray(rows) || disposed) return;
+            installed = rows.some(row => row?.kind === 'sing-box' && row.installed === true && !row.inventoryIssue);
+            syncGrant();
             root.replaceChildren();
             for (const row of rows) {
                 if (!row || row.bundled || typeof row.kind !== 'string') continue;
@@ -101,6 +134,8 @@ export function initKernelExtensions() {
     void render();
     return () => {
         disposed = true;
+        unwatch();
+        toggle?.removeEventListener('change', changeGrant);
         if (timer) clearTimeout(timer);
         root.removeEventListener('click', click);
     };

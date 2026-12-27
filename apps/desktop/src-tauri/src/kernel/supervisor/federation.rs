@@ -32,6 +32,13 @@ pub(crate) fn require_standalone(app: &tauri::AppHandle) -> Result<(), String> {
 }
 
 impl ManagedChild {
+    pub(crate) fn federation_revoker(&self) -> Option<impl FnOnce() + 'static> {
+        super::lock(&self.0)
+            .bridge
+            .as_ref()
+            .map(LiveBridge::revoker)
+    }
+
     pub(crate) fn federated(&self) -> bool {
         super::lock(&self.0).bridge.is_some()
     }

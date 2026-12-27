@@ -1,11 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest';
 
 const { api, notify } = vi.hoisted(() => ({
-    api: { list: vi.fn(), install: vi.fn(), cancel: vi.fn(), uninstall: vi.fn() },
+    api: { grant: vi.fn(), list: vi.fn(), install: vi.fn(), cancel: vi.fn(), uninstall: vi.fn() },
     notify: vi.fn(),
 }));
 vi.mock('../../kernel-client.js', () => ({
     listKernels: api.list,
+setNodeFederation: api.grant,
     installKernel: api.install,
     cancelKernelInstall: api.cancel,
     uninstallKernel: api.uninstall,
@@ -63,4 +64,26 @@ it('shows failed installs without exposing details and keeps retry available', a
     expect(root.querySelector('button[data-action="install"]')).not.toBeNull();
     expect(notify).toHaveBeenCalledWith('kernelExtOperationError', 'error');
     dispose();
+});
+
+it('requires a local build to enable and allows revocation after removal', async () => {
+    const { appStore } = await import('../state.js');
+    const root = mount();
+    root.insertAdjacentHTML('afterend', '<div id="kernel-federation" hidden><input type="checkbox"></div>');
+    const toggle = document.querySelector('input');
+    const info = { nodeFederation: false, runtimeUnconfirmed: false, profileOverrideKnown: true };
+    appStore.set('kernelInfo', info);
+    api.list.mockResolvedValue([{ kind: 'sing-box', installed: false }]);
+    const dispose = initKernelExtensions();
+    await vi.waitFor(() => expect(root.textContent).toContain('sing-box'));
+    expect(toggle.disabled).toBe(true);
+    appStore.set('kernelInfo', { ...info, nodeFederation: true });
+    await vi.waitFor(() => expect(toggle.checked).toBe(true));
+    api.grant.mockRejectedValueOnce(new Error('secret'));
+    toggle.click();
+    await vi.waitFor(() => expect(api.grant).toHaveBeenCalledWith(false));
+    expect(toggle.checked).toBe(true);
+    expect(notify).toHaveBeenCalledWith('kernelExtOperationError', 'error');
+    dispose();
+    appStore.set('kernelInfo', null);
 });

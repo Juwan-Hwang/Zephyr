@@ -149,3 +149,18 @@ it('rejects concurrent edits and ignores a late result from the previous apply',
     expect(invoke).toHaveBeenCalledTimes(2);
     expect(client.currentKernelSession().info).toEqual(replacement.info);
 });
+
+it('binds the local federation grant to the visible setting and run and checks its readback', async () => {
+    const state = live();
+    state.info.nodeFederation = false;
+    const { client, invoke } = await setup(state);
+    await expect(client.setNodeFederation(false)).rejects.toThrow('KERNEL_PREFERENCE_STALE');
+    expect(invoke).not.toHaveBeenCalled();
+    invoke.mockResolvedValueOnce(saved).mockResolvedValueOnce(state);
+    await expect(client.setNodeFederation(true)).rejects.toThrow('KERNEL_PREFERENCE_STALE');
+    expect(invoke).toHaveBeenCalledWith('set_kernel_preference', {
+        change: { action: 'set_federation', previous: false, enabled: true }, run,
+    });
+    invoke.mockResolvedValueOnce(saved).mockResolvedValueOnce({ ...state, info: { ...state.info, nodeFederation: true } });
+    await expect(client.setNodeFederation(true)).resolves.toEqual(saved);
+});

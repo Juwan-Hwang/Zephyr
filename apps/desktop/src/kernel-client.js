@@ -80,11 +80,12 @@ export function getKernelInfo() {
 /** @typedef {string} Family A family ID supplied by KernelInfo.families. */
 /** @typedef {{action: 'set_default', kind: Family} | {action: 'set_override', profile: string, kind: Family} | {action: 'clear_override', profile: string}} PreferenceEdit */
 /** @typedef {PreferenceEdit | {action: 'activate', profile: string}} Preference */
+/** @typedef {{action: 'set_federation', previous: boolean, enabled: boolean}} FederationEdit */
 let editingPreference = false;
 
 /** Capture the visible generation before sending an intent. A pending handoff
  * has no durable effect and must never be rendered as a saved preference.
- * @param {Preference} change
+ * @param {Preference | FederationEdit} change
  * @param {{signal?: AbortSignal}} [preview]
  */
 async function editPreference(change, preview) {
@@ -96,6 +97,9 @@ async function editPreference(change, preview) {
         || (info.run === null ? info.evidence?.level !== 'stopped' : !validRun(info.run))) {
         throw new Error('KERNEL_PREFERENCE_BUSY');
     }
+    if (change.action === 'set_federation' && info.nodeFederation !== change.previous) {
+        throw new Error('KERNEL_PREFERENCE_STALE');
+    }
     editingPreference = true;
     try {
         const result = await invoke(COMMANDS.SET_KERNEL_PREFERENCE, { change, run: info.run });
@@ -103,6 +107,7 @@ async function editPreference(change, preview) {
             throw new Error('KERNEL_PREFERENCE_STALE');
         }
         if (result?.status === 'requires_handoff') {
+            if (change.action === 'set_federation') throw new Error('KERNEL_PREFERENCE_UNKNOWN');
             if (!preview) return result;
             if (!validRun(info.run)) throw new Error('KERNEL_PREFERENCE_STALE');
             const ready = await managedPreflight({ action: 'preference', change, run: info.run }, preview.signal);
@@ -118,6 +123,7 @@ async function editPreference(change, preview) {
         const updated = await refreshKernelSession({ notify: true, preferenceOnly: true });
         const run = updated?.info.run;
         if (!updated || currentKernelSession() !== updated || coreReplacementInProgress()
+            || (change.action === 'set_federation' && updated.info.nodeFederation !== change.enabled)
             || (info.run ? !validRun(run) || !covers(run, info.run) || !covers(info.run, run) : run !== null || updated.info.runtimeUnconfirmed)) {
             throw new Error('KERNEL_PREFERENCE_STALE');
         }
@@ -140,6 +146,11 @@ export function preflightKernelPreference(change, signal) {
 /** @param {Family} kind */
 export function setDefaultKernel(kind) {
     return editPreference({ action: 'set_default', kind });
+}
+
+/** @param {boolean} enabled */
+export function setNodeFederation(enabled) {
+    return editPreference({ action: 'set_federation', previous: !enabled, enabled });
 }
 
 /** @param {string} profile @param {Family|null} kind */

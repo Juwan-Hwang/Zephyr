@@ -178,6 +178,9 @@ pub(crate) struct KernelInfo {
     evidence: Evidence,
     native: bool,
     federated: bool,
+    /// Opt-in for future starts, independent of the current delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_federation: Option<bool>,
     runtime_unconfirmed: bool,
     diagnostic_count: Option<usize>,
 }
@@ -196,6 +199,7 @@ impl KernelInfo {
             caps: None,
             evidence: Evidence::Unconfirmed,
             native: false,
+            node_federation: None,
             #[cfg(target_os = "linux")]
             federated: core
                 .process()
@@ -247,6 +251,13 @@ impl KernelInfo {
         active_profile: Option<String>,
         state: &CoreState,
     ) -> Result<(), &'static str> {
+        #[cfg(target_os = "linux")]
+        {
+            use tauri::Manager as _;
+            let settings = app.state::<crate::SettingsState>();
+            let guard = settings.0.try_lock().map_err(|_busy| "busy")?;
+            self.node_federation = Some(guard.node_federation == Some(true));
+        }
         let Some(profile) = active_profile else {
             self.profile_override_known = !self.runtime_unconfirmed;
             return Ok(());
