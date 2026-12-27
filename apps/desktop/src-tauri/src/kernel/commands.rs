@@ -536,6 +536,13 @@ pub(crate) struct BundledWrite {
 }
 
 impl BundledWrite {
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(
+            clippy::unused_async,
+            reason = "only macOS awaits the privileged process receipt"
+        )
+    )]
     pub(crate) async fn capture(
         window: &tauri::WebviewWindow,
         expected: ExpectedRun,
