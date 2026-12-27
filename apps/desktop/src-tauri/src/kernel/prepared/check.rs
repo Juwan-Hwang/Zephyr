@@ -264,6 +264,7 @@ impl Snapshot {
             selection_revision,
             host_revision: None,
             preference: None,
+            activation: None,
             source_revision,
             profile: self.profile,
             input: Arc::new(providers::Input {

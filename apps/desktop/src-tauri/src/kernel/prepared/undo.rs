@@ -63,7 +63,9 @@ impl Undo {
             return Err(Issue::Recovery);
         };
         let reversal = match &sources.current.access {
-            RecoveryAccess::Managed { binding, .. } if binding.preference.is_some() => {
+            RecoveryAccess::Managed { binding, .. }
+                if binding.preference.is_some() || binding.activation.is_some() =>
+            {
                 if !matches!(fallback.access, RecoveryAccess::Bundled(_)) {
                     return Err(Issue::Recovery);
                 }
@@ -76,7 +78,12 @@ impl Undo {
             RecoveryAccess::Native(_) => "the previous unchanged native configuration",
             RecoveryAccess::Managed { binding, .. } => binding.build.kind.id(),
         };
-        let edit = if reversal.is_some() {
+        let edit = if reversal
+            .as_ref()
+            .is_some_and(|binding| binding.activation.is_some())
+        {
+            "The previously active profile will also be restored."
+        } else if reversal.is_some() {
             "The kernel preference saved by this switch will also be restored."
         } else {
             "Kernel preferences will stay unchanged."

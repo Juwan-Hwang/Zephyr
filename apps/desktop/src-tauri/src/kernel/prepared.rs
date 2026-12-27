@@ -538,6 +538,31 @@ pub(crate) async fn switch_kernel(
 }
 
 #[tauri::command]
+pub(crate) async fn activate_kernel_profile(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    profile: String,
+    kind: KernelKind,
+    run: crate::kernel::commands::ExpectedRun,
+    on_started: tauri::ipc::Channel<String>,
+) -> Result<admission::HandoffResult, native::ActivationFailure> {
+    require_main(&window).map_err(|issue| native::ActivationFailure::Blocked {
+        reason: issue.into(),
+    })?;
+    #[cfg(target_os = "linux")]
+    {
+        profile::activate(app, profile, &run, kind, on_started).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, profile, kind, run, on_started);
+        Err(native::ActivationFailure::Blocked {
+            reason: check::Blocked::UnsupportedTarget,
+        })
+    }
+}
+
+#[tauri::command]
 pub(crate) async fn undo_kernel_switch(
     app: AppHandle,
     window: tauri::WebviewWindow,

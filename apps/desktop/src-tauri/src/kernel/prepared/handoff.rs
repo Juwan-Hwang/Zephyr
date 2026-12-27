@@ -125,6 +125,7 @@ impl ManagedPlan {
                 scope: candidate.document().source_revision(),
                 host_revision: None,
                 preference: None,
+                activation: None,
                 source_revision: request.source_revision,
                 selection_revision: request.selection_revision,
                 intent_revision: request.sequence,
@@ -132,6 +133,7 @@ impl ManagedPlan {
         };
         binding.host_revision = super::cold::revision(app, &request);
         binding.preference = request.preference;
+        binding.activation.clone_from(&request.activation);
         if binding.build.kind != request.target
             || binding.profile != request.profile
             || binding.host_revision.is_none()
@@ -147,7 +149,10 @@ impl ManagedPlan {
             request.input.selections,
             super::providers::Selections::Profile(_)
         ) {
-            if base.run.is_some() || request.preference.is_some() || accepted_stale {
+            if base.run.is_some() != request.activation.is_some()
+                || request.preference.is_some()
+                || accepted_stale
+            {
                 return Err(Issue::Stale.into());
             }
             Source::Profile {

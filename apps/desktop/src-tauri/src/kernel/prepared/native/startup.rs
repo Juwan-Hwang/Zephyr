@@ -328,7 +328,7 @@ fn recover_preference(
     };
     let saved = Saved::from_image(managed).map_err(|_invalid| Failure::Frozen)?;
     let binding = saved.binding();
-    if binding.preference.is_none() {
+    if binding.preference.is_none() && binding.activation.is_none() {
         return Err(Failure::Frozen);
     }
     let policy = super::super::cold::preference::recovery_source(app, binding, &|| !stopping())

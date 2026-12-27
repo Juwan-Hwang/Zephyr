@@ -98,6 +98,9 @@ pub(super) fn permitted(
 }
 
 pub(super) fn commit(app: &AppHandle, binding: &Binding) -> io::Result<()> {
+    if binding.activation.is_some() {
+        return super::activation::publish(app, binding, false);
+    }
     let change = binding.preference.ok_or_else(denied)?;
     let expected = binding.host_revision.ok_or_else(denied)?;
     kernel_preference::publish(app, &binding.profile, |settings, family| {
@@ -171,6 +174,9 @@ pub(super) fn projected_host(
     let Some(binding) = undo else {
         return host_revision(settings, profile, family, KernelKind::Mihomo);
     };
+    if binding.activation.is_some() {
+        return super::activation::previous_host(settings, profile, family, binding);
+    }
     if binding.profile != profile {
         return None;
     }
@@ -220,6 +226,14 @@ pub(in crate::kernel::prepared) fn rollback_checked(
     binding: &Binding,
     confirm: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    if binding.activation.is_some() {
+        return lifecycle
+            .with_config(|| {
+                confirm().map_err(|_changed| super::Issue::Stale)?;
+                Ok(super::activation::publish(app, binding, true))
+            })
+            .map_err(|_lock| denied())?;
+    }
     let Some(change) = binding.preference else {
         return Ok(());
     };

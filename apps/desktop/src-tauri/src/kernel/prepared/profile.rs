@@ -1,6 +1,6 @@
-//! Cold activation is authorized by the stored profile and its resolved
-//! release build. No webview field can nominate a binary, grant a provider
-//! permission or replace another run. A journaled run uses startup recovery.
+//! Cold starts require the saved profile. A foreground profile activation
+//! requires an explicit target, a verified ordinary source and an exact run.
+//! Neither path accepts build paths or grants from the webview.
 use super::{
     admission::HandoffResult, cold, handoff::ManagedPlan, managed, native, providers, AppHandle,
     Base, Delivery, Issue, PreparedChange, Previews, Uuid, NATIVE,
@@ -96,7 +96,13 @@ pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(),
     let family = kernel_preference::family(&paths, &request.profile).map_err(|_| Issue::Read)?;
     let state = app.state::<SettingsState>();
     let settings = state.0.try_lock().map_err(|_| Issue::Busy)?;
-    let (kind, stamp) = authorized(&settings, &request.profile, family)?;
+    let (kind, stamp) = if request.activation.is_some() {
+        let stamp =
+            cold::activation_stamp(&paths, &settings, request, family).ok_or(Issue::Stale)?;
+        (settings.kernel.for_profile(family).kind, stamp)
+    } else {
+        authorized(&settings, &request.profile, family)?
+    };
     drop(settings);
     if request.target != kind
         || request.host_revision != Some(stamp)
@@ -111,14 +117,53 @@ fn prepare(
     app: &AppHandle,
     profile: String,
     base: Base,
+    expected: Option<KernelKind>,
     active: &dyn Fn() -> bool,
 ) -> Result<(managed::Request, Arc<AcceptedText>), Issue> {
     native::eligible(app)?;
     let sequence = current_prism_input_generation();
     let paths = resolve_app_paths(app).map_err(|_| Issue::Unavailable)?;
     let family = kernel_preference::family(&paths, &profile).map_err(|_| Issue::Read)?;
+    let previous = if let Some(expected) = expected {
+        let slot = app.state::<crate::core_manager::CoreState>();
+        let core = slot.0.lock().map_err(|_| Issue::Unavailable)?;
+        base.require(Base::capture(&core)?)?;
+        if base.run.is_none()
+            || core.kernel() != KernelKind::Mihomo
+            || core.extension_session().is_some()
+            || core
+                .process()
+                .is_none_or(crate::kernel::supervisor::ManagedChild::federated)
+        {
+            return Err(Issue::Unconfirmed);
+        }
+        let name = core
+            .last_config_path()
+            .filter(|name| *name != profile)
+            .ok_or(Issue::Selection)?
+            .to_owned();
+        drop(core);
+        let old = kernel_preference::family(&paths, &name).map_err(|_| Issue::Read)?;
+        Some((name, old, expected))
+    } else {
+        None
+    };
     let state = app.state::<SettingsState>();
-    let settings = state.0.lock().map_err(|_| Issue::Unavailable)?;
+    let mut settings = state.0.lock().map_err(|_| Issue::Unavailable)?.clone();
+    let activation = if let Some((previous, old, kind)) = previous {
+        if settings.kernel.for_profile(family).kind != kind {
+            return Err(Issue::Stale);
+        }
+        let previous_host = cold::host_revision(&settings, &previous, old, KernelKind::Mihomo)
+            .ok_or(Issue::Stale)?;
+        settings.last_config = Some(profile.clone());
+        Some(providers::recovery::ProfileEdit {
+            previous,
+            previous_host,
+        })
+    } else {
+        None
+    };
     let (target, stamp) = authorized(&settings, &profile, family)?;
     let selections = selections(&settings, &profile)?;
     let prefs = settings.to_global_prefs();
@@ -148,6 +193,7 @@ fn prepare(
         selection_revision: None,
         host_revision: Some(stamp),
         preference: None,
+        activation,
         input: Arc::new(providers::Input {
             source,
             controller_port,
@@ -211,7 +257,8 @@ pub(super) async fn start(
     base.require(operation.base)?;
     let active = operation.work.observer();
     let handle = app.clone();
-    let (request, text) = super::worker(move || prepare(&handle, profile, base, &active)).await?;
+    let (request, text) =
+        super::worker(move || prepare(&handle, profile, base, None, &active)).await?;
     let ready = operation
         .prepare(request, None)
         .await
@@ -229,6 +276,56 @@ pub(super) async fn start(
         managed: true,
         ..CoreStartResult::default()
     })
+}
+
+/// Only a user-initiated profile switch has authority to download its
+/// missing extension. Authorize the selected name before joining a transfer.
+pub(super) async fn activate(
+    app: AppHandle,
+    profile: String,
+    expected: &crate::kernel::commands::ExpectedRun,
+    kind: KernelKind,
+    started: tauri::ipc::Channel<String>,
+) -> Result<HandoffResult, native::ActivationFailure> {
+    use native::ActivationFailure;
+    let blocked = |issue: Issue| ActivationFailure::Blocked {
+        reason: issue.into(),
+    };
+    let operation = managed::Operation::begin(&app, Some(expected)).map_err(blocked)?;
+    let base = operation.base;
+    started
+        .send(operation.ticket().to_string())
+        .map_err(|_| blocked(Issue::Cancelled))?;
+    let active = operation.work.observer();
+    let handle = app.clone();
+    let (request, text) =
+        super::worker(move || prepare(&handle, profile, base, Some(kind), &active))
+            .await
+            .map_err(blocked)?;
+    let ready =
+        operation
+            .prepare(request, None)
+            .await
+            .map_err(|issue| ActivationFailure::Blocked {
+                reason: issue.into(),
+            })?;
+    let id = Uuid::parse_str(&ready.plan_id).map_err(|_| blocked(Issue::Stale))?;
+    if ready
+        .managed
+        .as_ref()
+        .is_none_or(managed::Review::needs_confirmation)
+    {
+        let _ = PreparedChange::cancel(&app, id);
+        return Err(blocked(Issue::CheckOnly));
+    }
+    let host = app.clone();
+    let (plan, access) = super::worker(move || claim(&host, id, text))
+        .await
+        .map_err(blocked)?;
+    tokio::task::spawn_blocking(move || plan.run(&app, access))
+        .await
+        .map_err(|_| ActivationFailure::Frozen)?
+        .map_err(Into::into)
 }
 
 #[cfg(test)]

@@ -32,6 +32,7 @@ use zephyr_kernel_install::{read_provider_file, ProviderFile, VerifiedBuild};
 
 type Revision = [u8; 32];
 
+mod activation;
 pub(super) mod preference;
 
 #[cfg(test)]
@@ -137,6 +138,36 @@ pub(super) fn host_revision(
     Some(Sha256::digest(bytes).into())
 }
 
+pub(super) fn activation_stamp(
+    paths: &AppPaths,
+    settings: &Settings,
+    request: &Request,
+    choice: Option<KernelKind>,
+) -> Option<Revision> {
+    if request.intent != super::managed::Intent::Activate
+        || request.preference.is_some()
+        || request.selection_revision.is_some()
+        || !matches!(
+            request.input.selections,
+            super::providers::Selections::Profile(_)
+        )
+        || settings.dns_rewrite_enabled == Some(true)
+        || !settings.custom_args.is_empty()
+    {
+        return None;
+    }
+    let edit = request.activation.as_ref()?;
+    let old = family(paths, &edit.previous).ok()?;
+    activation::project(
+        settings,
+        &request.profile,
+        choice,
+        request.target,
+        old,
+        edit,
+    )
+}
+
 pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     // A grant made for a particular operation has no cross-session authority.
     if !request.private_urls.is_empty()
@@ -150,6 +181,9 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     let choice = family(&paths, &request.profile).ok()?;
     let state = app.state::<SettingsState>();
     let settings = state.0.lock().ok()?;
+    if request.activation.is_some() {
+        return activation_stamp(&paths, &settings, request, choice);
+    }
     if !preference::valid(&settings, request, choice) {
         return None;
     }
@@ -241,7 +275,9 @@ impl LaunchAccess {
         binding: &Binding,
         active: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
-        let pending = Arc::new(AtomicBool::new(binding.preference.is_some()));
+        let pending = Arc::new(AtomicBool::new(
+            binding.preference.is_some() || binding.activation.is_some(),
+        ));
         let policy = policy(app, binding, active, Some(Arc::clone(&pending)))?;
         Ok(Self { policy, pending })
     }
@@ -252,7 +288,7 @@ impl LaunchAccess {
         lifecycle: &super::admission::Lifecycle,
         binding: &Binding,
     ) -> io::Result<()> {
-        if binding.preference.is_some() {
+        if binding.preference.is_some() || binding.activation.is_some() {
             lifecycle
                 .with_config(|| Ok(preference::commit(app, binding)))
                 .map_err(|_lock| io::ErrorKind::WouldBlock)??;
@@ -275,6 +311,10 @@ fn policy(
     }
     let expected = binding.host_revision.ok_or_else(denied)?;
     let preference = binding.preference;
+    let activation = binding.activation.clone();
+    if activation.is_some() && preference.is_some() {
+        return Err(denied());
+    }
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
     let root = paths.app_data_dir.join("kernels");
     let settings = Arc::clone(&app.state::<SettingsState>().0);
@@ -288,16 +328,25 @@ fn policy(
                 || saved.build.kind != target
                 || saved.host_revision != Some(expected)
                 || saved.preference != preference
+                || saved.activation != activation
             {
                 return Err(denied());
             }
             let choice = family(&paths, &profile).map_err(|_invalid| denied())?;
+            let preparing = pending
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire));
+            let previous = activation
+                .as_ref()
+                .filter(|_| preparing)
+                .map(|edit| family(&paths, &edit.previous))
+                .transpose()
+                .map_err(|_invalid| denied())?;
             let guard = settings.lock().map_err(|_lock| denied())?;
-            let authorized = if let Some(commit) = preference {
-                if pending
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::Acquire))
-                {
+            let authorized = if let (Some(edit), Some(old)) = (&activation, previous) {
+                activation::project(&guard, &profile, choice, target, old, edit) == Some(expected)
+            } else if let Some(commit) = preference {
+                if preparing {
                     preference::permitted(&guard, &profile, choice, commit, expected, target)
                 } else {
                     host_revision(&guard, &profile, choice, target) == Some(commit.after)
@@ -352,12 +401,16 @@ impl OrdinaryHost {
     ) -> Result<(Self, String), Issue> {
         let settings = Arc::clone(&app.state::<SettingsState>().0);
         let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
-        let profile = settings
-            .lock()
-            .map_err(|_lock| Issue::Unavailable)?
-            .last_config
-            .clone()
-            .ok_or(Issue::RebuildProfile)?;
+        let profile = if let Some(edit) = undo.and_then(|binding| binding.activation.as_ref()) {
+            edit.previous.clone()
+        } else {
+            settings
+                .lock()
+                .map_err(|_lock| Issue::Unavailable)?
+                .last_config
+                .clone()
+                .ok_or(Issue::RebuildProfile)?
+        };
         let choice = family(&paths, &profile).map_err(|_invalid| Issue::Unavailable)?;
         let (host, preference) = {
             let guard = settings.lock().map_err(|_lock| Issue::Unavailable)?;

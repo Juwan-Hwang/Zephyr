@@ -20,6 +20,15 @@ pub struct PreferenceCommit {
     pub after: [u8; 32],
 }
 
+/// Only inside a sealed image. The previous profile is a conditional edit,
+/// never a path or a new file-access grant.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileEdit {
+    pub previous: String,
+    pub previous_host: [u8; 32],
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
@@ -29,6 +38,7 @@ pub struct Binding {
     /// Only the desktop can bind a replay to durable host preferences.
     pub host_revision: Option<[u8; 32]>,
     pub preference: Option<PreferenceCommit>,
+    pub activation: Option<ProfileEdit>,
     pub source_revision: [u8; 32],
     pub selection_revision: Option<[u8; 32]>,
     pub intent_revision: u64,
@@ -119,6 +129,7 @@ impl Candidate {
             scope: self.scope,
             host_revision: None,
             preference: None,
+            activation: None,
             source_revision,
             selection_revision,
             intent_revision,

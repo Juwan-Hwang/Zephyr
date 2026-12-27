@@ -120,6 +120,7 @@ impl Plan {
         base.require(Base::read(app)?)?;
         // The previous switch already committed its preference. A selection
         // is a new operation and must never undo or repeat that older write.
+        binding.activation = None;
         if let Some(commit) = binding.preference.take() {
             binding.host_revision = Some(commit.after);
         }

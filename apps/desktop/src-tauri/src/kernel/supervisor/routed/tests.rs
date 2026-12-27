@@ -232,6 +232,7 @@ rules: ['MATCH,Pick']
             intent_revision: 8,
             selection_revision: None,
             preference: None,
+            activation: None,
             scope: candidate.document().source_revision(),
             host_revision: None,
         };

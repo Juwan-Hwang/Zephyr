@@ -35,6 +35,7 @@ pub struct Request {
     pub selection_revision: Option<[u8; 32]>,
     pub host_revision: Option<[u8; 32]>,
     pub preference: Option<providers::recovery::PreferenceCommit>,
+    pub activation: Option<providers::recovery::ProfileEdit>,
     pub input: Arc<providers::Input>,
     pub home: PathBuf,
     pub files: BTreeSet<String>,
@@ -104,6 +105,11 @@ pub(super) struct Review {
 }
 
 impl Review {
+    #[cfg(target_os = "linux")]
+    pub(super) fn needs_confirmation(&self) -> bool {
+        self.dropped > 0 || !self.stale_seconds.is_empty() || !self.impacts.is_empty()
+    }
+
     #[cfg(target_os = "linux")]
     fn routed(intent: Intent, count: usize, changed: usize) -> Self {
         Self {
@@ -301,7 +307,8 @@ impl Operation {
                         live.routed_input(speed.as_ref())
                     }
                     providers::Selections::Profile(saved)
-                        if base.run.is_none() && request.selection_revision.is_none() =>
+                        if base.run.is_some() == request.activation.is_some()
+                            && request.selection_revision.is_none() =>
                     {
                         let pair = saved
                             .as_ref()
@@ -480,6 +487,7 @@ mod tests {
             selection_revision: Some([4; 32]),
             host_revision: Some([3; 32]),
             preference: None,
+            activation: None,
             input: Arc::new(providers::Input {
                 source: "private-source".into(),
                 controller_port: 19090,
@@ -503,8 +511,14 @@ mod tests {
         let mut check = request();
         check.intent = Intent::Check;
         assert_eq!(check.require(&check), Err(Issue::CheckOnly));
-        let changes: [fn(&mut Request); 12] = [
+        let changes: [fn(&mut Request); 13] = [
             |r| r.target = zephyr_kernel::KernelKind::Xray,
+            |r| {
+                r.activation = Some(providers::recovery::ProfileEdit {
+                    previous: "before.yaml".to_owned(),
+                    previous_host: [8; 32],
+                })
+            },
             |r| r.intent = Intent::Restart,
             |r| r.sequence += 1,
             |r| r.profile.push('2'),
