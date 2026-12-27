@@ -283,8 +283,7 @@ fn apply(
         }
         return Ok(Outcome::RequiresHandoff { target });
     }
-    // Until cold activation can prepare an independent document, an RPC
-    // target may only be persisted by the verified live transaction.
+    // Only persist independent choices supported by this host at startup.
     if matches!(intent, Intent::SetDefault(KernelSelection { kind, .. })
         | Intent::SetOverride { family: Some(kind), .. }
         if !crate::kernel::commands::independent_preference(kind))
@@ -559,6 +558,55 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn profile_kernel_inventory_only_build_cannot_be_saved_but_can_be_cleared() {
+        let (_dir, paths) = fixture();
+        let _metadata = lock_metadata();
+        let ordinary = KernelSelection::MIHOMO;
+        let unsupported = ordinary.for_profile(Some(SingBox));
+        let path = paths.profiles_dir.join("metadata.json");
+        let original = br#"{"configs":{"live.yaml":{"kernel":"sing-box"}}}"#;
+        std::fs::write(&path, original).unwrap();
+        for (active, change) in [
+            (Active::Stopped, Change::SetDefault { kind: SingBox }),
+            (
+                Active::Profile("live.yaml".into()),
+                Change::EditInactive {
+                    profile: "other.yml".into(),
+                    before: None,
+                    after: Some(SingBox),
+                },
+            ),
+        ] {
+            assert_eq!(
+                apply(&paths, &active, ordinary, &change, |_| panic!(
+                    "wrote default"
+                )),
+                Err(UNSUPPORTED)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        let mut saved = unsupported;
+        for change in [
+            Change::SetDefault { kind: Mihomo },
+            Change::ClearOverride {
+                profile: "live.yaml".into(),
+            },
+        ] {
+            assert_eq!(
+                apply(&paths, &Active::Stopped, saved, &change, |value| {
+                    saved = value;
+                    Ok(())
+                }),
+                Ok(Outcome::Saved)
+            );
+        }
+        assert_eq!(saved, ordinary);
+        assert_eq!(family(&paths, "live.yaml"), Ok(None));
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn profile_kernel_inactive_editor_cannot_replace_newer_metadata_or_handoff() {
         let (_dir, paths) = fixture();
@@ -654,6 +702,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn profile_kernel_field_is_atomic_and_an_active_edit_is_only_a_plan() {
         let (_dir, paths) = fixture();
@@ -734,9 +783,9 @@ mod tests {
             (
                 Change::SetOverride {
                     profile: name.to_owned(),
-                    kind: SingBox,
+                    kind: Mihomo,
                 },
-                Some(SingBox),
+                Some(Mihomo),
             ),
             (clear(), None),
         ] {
@@ -752,6 +801,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn profile_kernel_default_write_is_scoped_and_persistence_failure_propagates() {
         let (_dir, paths) = fixture();

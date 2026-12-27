@@ -174,7 +174,8 @@ impl Family {
 
 /// Standalone writes cannot rely on a successful live handoff.
 pub(crate) fn independent_preference(kind: KernelKind) -> bool {
-    SELECTABLE.contains(&kind) && kind != KernelKind::Xray
+    // Inventory also includes builds without a managed cold-start path.
+    kind == KernelKind::Mihomo || (cfg!(target_os = "linux") && kind == KernelKind::SingBox)
 }
 
 /// The installer can understand additional builds before the desktop can
