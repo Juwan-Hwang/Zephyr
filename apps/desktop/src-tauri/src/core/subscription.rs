@@ -2507,7 +2507,7 @@ pub(crate) async fn download_sub_inner_with_budget(
 }
 
 /// Whether `content` may supply a rule-derived name: either it went through
-/// the YAML parse-and-reserialize step below, or it parses on its own as a
+/// the YAML validation step below, or it parses on its own as a
 /// mapping with a `rules` sequence. Content kept unparsed is a node list,
 /// which fails this parse and keeps `None`, matching the full parser.
 fn content_may_supply_rule_name(content_is_parsed_yaml: bool, content: &str) -> bool {
@@ -2523,7 +2523,7 @@ fn content_may_supply_rule_name(content_is_parsed_yaml: bool, content: &str) -> 
 /// or JSON, is parsed, stripped of dangerous keys and written back as YAML:
 /// the profile is a `.yaml` file and every later reader (the editor, the
 /// rule and provider readers, the runtime config merge) expects YAML text.
-/// Only a node list of URLs (see [`is_url_list`]) is kept as is. Other
+/// Unchanged safe YAML and URL lists keep their source text. Other
 /// content that has a Clash marker, or whose first key starts with `http`
 /// (`http-port:`), must parse to a mapping. Content without them is
 /// accepted only as a YAML mapping holding a `proxies` or `proxy-groups`
@@ -2550,7 +2550,9 @@ fn normalize_subscription_content(mut content: String) -> Result<(String, bool),
     // whole document exactly. JSON that is not a Clash config (a sing-box
     // config, an API reply) is not read again as YAML, where a `proxies:`
     // inside one of its strings would let it through.
-    let mut yaml_val = if let Some(json_config) = parse_json_clash_config(&content) {
+    let json = parse_json_clash_config(&content);
+    let from_json = json.is_some();
+    let mut yaml_val = if let Some(json_config) = json {
         json_config
     } else if is_json_document(&content) {
         return Err(UNSUPPORTED_SUBSCRIPTION_CONTENT.to_owned());
@@ -2582,6 +2584,17 @@ fn normalize_subscription_content(mut content: String) -> Result<(String, bool),
 
     // Use module-level function to remove dangerous keys
     remove_dangerous_keys(&mut yaml_val, false);
+    // Preserve comments, spacing and line endings only when the original
+    // YAML parses to exactly the sanitized mapping. In particular a short-id
+    // that needed quoting or an inherited unsafe key must force a rewrite.
+    if !from_json
+        && serde_yaml::from_str::<serde_yaml::Value>(&content)
+            .ok()
+            .as_ref()
+            == Some(&yaml_val)
+    {
+        return Ok((content, true));
+    }
     let content = serde_yaml::to_string(&yaml_val)
         .map_err(|e| format!("Failed to serialize sanitized subscription: {e}"))?;
     // Only parsed YAML may supply a rule-derived name: unvalidated
@@ -3516,42 +3529,17 @@ struct DownloadSubOptions {
     new_allow_private_network: bool,
 }
 
-/// Download a subscription, validate and normalise its content, and save it
-/// as a profile. New subscriptions (`overwrite == false`) may take their
-/// file name from the server (see `pick_new_subscription_file_name`) and get
-/// a numeric suffix on collision; updates always write to `name`.
+/// A single answer. All agents use the same destination checks, private
+/// network consent and cumulative deadline. This never writes profile state.
 #[allow(clippy::cognitive_complexity)]
-async fn download_sub_inner_raw(
+async fn download_answer(
     app: &AppHandle,
-    mut url: String,
-    name: String,
-    options: DownloadSubOptions,
+    url: &str,
+    user_agent: Option<&str>,
+    allow_private_network: bool,
     total_deadline: std::time::Instant,
-    save_admission: std::sync::Arc<SubscriptionSaveAdmission>,
-) -> Result<DownloadSubResult, String> {
-    let DownloadSubOptions {
-        user_agent,
-        overwrite,
-        new_allow_private_network,
-    } = options;
-    let trimmed = url.trim();
-    if trimmed.len() != url.len() {
-        url = trimmed.to_owned();
-    }
-    let safe_name = validate_subscription_name(&name).map_err(|e| e.to_string())?;
-
-    let (host, port, user_entered_private) = validate_subscription_url_basic(&url)?;
-    // Every subscription saves an encrypted URL in metadata, even when its
-    // profile itself is plaintext. Fail before network work or mode changes.
-    require_persistent_machine_key()?;
-    // Per-subscription opt-in (#284): an update reads the saved record; a new
-    // subscription takes the choice made in the add dialog (off by default),
-    // and that choice is saved with it below.
-    let allow_private_network = if overwrite {
-        subscription_allows_private_network(app, &safe_name)
-    } else {
-        new_allow_private_network
-    };
+) -> Result<(Vec<u8>, String, String, Option<String>), String> {
+    let (host, port, user_entered_private) = validate_subscription_url_basic(url)?;
     // Set when the opt-in above let this host's direct DNS answer through with
     // a private address. The download then follows the same direct-only,
     // pinned path as a user-entered private name.
@@ -3775,7 +3763,7 @@ async fn download_sub_inner_raw(
         let allowed_host = direct_only_private.then_some(host.as_str());
         let total_remaining = total_deadline.saturating_duration_since(std::time::Instant::now());
         match build_http_client_with_proxy(
-            user_agent.as_deref(),
+            user_agent,
             resolve_pin.as_ref(),
             None,
             allowed_host,
@@ -3797,7 +3785,7 @@ async fn download_sub_inner_raw(
                 };
                 match do_download_stream(
                     &client,
-                    &url,
+                    url,
                     tier1_deadline,
                     body_deadline,
                     false,
@@ -3909,7 +3897,7 @@ async fn download_sub_inner_raw(
                         let total_remaining =
                             total_deadline.saturating_duration_since(std::time::Instant::now());
                         let client_proxy = build_http_client_with_proxy(
-                            user_agent.as_deref(),
+                            user_agent,
                             None,
                             Some(m_url.clone()),
                             None,
@@ -3923,7 +3911,7 @@ async fn download_sub_inner_raw(
                                     (std::time::Instant::now() + req_to).min(total_deadline);
                                 match do_download_stream(
                                     &client,
-                                    &url,
+                                    url,
                                     tier2_deadline,
                                     tier2_deadline,
                                     true,
@@ -3999,8 +3987,8 @@ async fn download_sub_inner_raw(
                     match private::download(
                         app,
                         source_run,
-                        &url,
-                        user_agent.as_deref(),
+                        url,
+                        user_agent,
                         total_deadline,
                         &fake_ip_ranges,
                     )
@@ -4038,7 +4026,7 @@ async fn download_sub_inner_raw(
     // System proxy fallback is intentionally removed to reduce SSRF attack surface.
     // The Mihomo proxy path is trusted (user-configured), while system proxy
     // could be set by any application/malware on the system.
-    let (bytes, sub_info_header, requested_url, disp_filename) = result.ok_or_else(|| {
+    result.ok_or_else(|| {
         if !last_error.is_empty() {
             last_error
         } else if let Some(de) = direct_error {
@@ -4048,8 +4036,52 @@ async fn download_sub_inner_raw(
         } else {
             "Network error occurred during download".to_owned()
         }
-    })?;
+    })
+}
 
+/// Download a subscription, validate and normalise its content, and save it
+/// as a profile. New subscriptions (`overwrite == false`) may take their
+/// file name from the server (see `pick_new_subscription_file_name`) and get
+/// a numeric suffix on collision; updates always write to `name`.
+#[allow(clippy::cognitive_complexity)]
+async fn download_sub_inner_raw(
+    app: &AppHandle,
+    mut url: String,
+    name: String,
+    options: DownloadSubOptions,
+    total_deadline: std::time::Instant,
+    save_admission: std::sync::Arc<SubscriptionSaveAdmission>,
+) -> Result<DownloadSubResult, String> {
+    let DownloadSubOptions {
+        user_agent,
+        overwrite,
+        new_allow_private_network,
+    } = options;
+    let trimmed = url.trim();
+    if trimmed.len() != url.len() {
+        url = trimmed.to_owned();
+    }
+    let safe_name = validate_subscription_name(&name).map_err(|e| e.to_string())?;
+
+    // Every subscription saves an encrypted URL in metadata, even when its
+    // profile itself is plaintext. Fail before network work or mode changes.
+    require_persistent_machine_key()?;
+    // Per-subscription opt-in (#284): an update reads the saved record; a new
+    // subscription takes the choice made in the add dialog (off by default),
+    // and that choice is saved with it below.
+    let allow_private_network = if overwrite {
+        subscription_allows_private_network(app, &safe_name)
+    } else {
+        new_allow_private_network
+    };
+    let (bytes, sub_info_header, requested_url, disp_filename) = download_answer(
+        app,
+        &url,
+        user_agent.as_deref(),
+        allow_private_network,
+        total_deadline,
+    )
+    .await?;
     let body = subscription_body(bytes)?;
 
     // Reject empty responses — typically caused by expired subscriptions,
@@ -4969,6 +5001,26 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn safe_yaml_keeps_original_bytes_only_after_sanitization() {
+        let source =
+            "# header\r\nproxies: [ {name: a, type: http} ]  # comment\r\nrules: [ 'MATCH,a' ]";
+        assert_eq!(
+            super::normalize_subscription_content(source.to_owned()),
+            Ok((source.to_owned(), true))
+        );
+        for suffix in [
+            "script: {code: unsafe}",
+            "external-controller-tls: unsafe",
+            "proxy-providers: {p: {type: http, path: unsafe}}",
+            "<<: {script: {code: unsafe}}",
+        ] {
+            let (clean, parsed) =
+                super::normalize_subscription_content(format!("{source}\r\n{suffix}\r\n")).unwrap();
+            assert!(parsed && !clean.contains("unsafe"));
+        }
     }
 
     #[test]
