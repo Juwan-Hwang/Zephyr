@@ -227,9 +227,54 @@ impl Operation {
         Ok(summary)
     }
 
+    /// Only an explicit activation may acquire a missing pin. A successful
+    /// shared transfer is never a build receipt or a profile authorization.
+    async fn build(&self, request: &Request) -> Result<VerifiedBuild, Issue> {
+        let target = request.target;
+        let root = install::root(&self.app).map_err(|_io| Issue::Unavailable)?;
+        let active = self.work.observer();
+        self.base.require(Base::read(&self.app)?)?;
+        let directory = root.clone();
+        let receipt = request.build.clone();
+        let installed = super::worker(move || {
+            match receipt {
+                Some(build) => build.lookup(&directory),
+                None => VerifiedBuild::lookup(&directory, target),
+            }
+            .map_err(|_io| Issue::Build)
+        })
+        .await?;
+        if let Some(build) = installed {
+            return (build.identity().kind == target)
+                .then_some(build)
+                .ok_or(Issue::Build);
+        }
+        if request.intent != Intent::Activate || request.build.is_some() {
+            return Err(Issue::MissingBuild);
+        }
+        let current = || active() && Base::read(&self.app).is_ok_and(|live| live == self.base);
+        install::for_activation(&self.app, target, &current)
+            .await
+            .map_err(|_error| {
+                if current() {
+                    Issue::MissingBuild
+                } else {
+                    Issue::Cancelled
+                }
+            })?;
+        self.base.require(Base::read(&self.app)?)?;
+        super::worker(move || {
+            VerifiedBuild::lookup(&root, target)
+                .map_err(|_io| Issue::Build)?
+                .ok_or(Issue::MissingBuild)
+        })
+        .await
+    }
+
     #[cfg(target_os = "linux")]
     async fn prepare_routed(self, request: Request) -> Result<Ready, Error> {
         use crate::kernel::supervisor::routed::{Candidate, Failure};
+        let build = self.build(&request).await?;
         let active = self.work.observer();
         let app = self.app.clone();
         let base = self.base;
@@ -255,10 +300,6 @@ impl Operation {
                 let speed = request.input.speed.as_ref().map(providers::Speed::proof);
                 let (text, mixed, choices) =
                     live.routed_input(speed.as_ref()).ok_or(Issue::Selection)?;
-                let root = install::root(&app).map_err(|_root| Issue::Unavailable)?;
-                let build = VerifiedBuild::lookup(&root, request.target)
-                    .map_err(|_io| Issue::Build)?
-                    .ok_or(Issue::MissingBuild)?;
                 let candidate = Candidate::prepare(build, &text, mixed, &choices, &active)
                     .map_err(|failure| match failure {
                         Failure::Cancelled => Issue::Cancelled,
@@ -306,6 +347,7 @@ impl Operation {
         if request.target != NATIVE {
             return Err(Issue::Build.into());
         }
+        let installed = self.build(&request).await?;
         let store = self.app.state::<Previews>();
         let app = self.app.clone();
         let prior = store.dependencies.probe_evidence();
@@ -325,16 +367,6 @@ impl Operation {
                     request.private_urls.clone(),
                 )?;
                 base.require(Base::read(&app)?)?;
-                let root = install::root(&app).map_err(|_error| Issue::Unavailable)?;
-                let installed = match &request.build {
-                    Some(receipt) => receipt.lookup(&root),
-                    None => VerifiedBuild::lookup(&root, NATIVE),
-                }
-                .map_err(|_error| Issue::Build)?
-                .ok_or(Issue::MissingBuild)?;
-                if installed.identity().kind != NATIVE {
-                    return Err(Issue::Build.into());
-                }
                 let probed = installed.probe_reusing(&active, prior).map_err(|_error| {
                     if active() {
                         Issue::Probe

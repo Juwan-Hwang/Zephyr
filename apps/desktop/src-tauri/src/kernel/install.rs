@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, Manager as _};
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::{watch, Notify, OnceCell};
 use zephyr_kernel::{
     compat::{renderer_supports, Compatibility, ReleaseHint},
     dist::InstallPlan,
@@ -31,6 +31,7 @@ type Channel = (KernelKind, Option<String>);
 #[derive(Default)]
 struct State {
     jobs: Transfers,
+    completion: BTreeMap<KernelKind, watch::Sender<bool>>,
     inventory: BTreeMap<KernelKind, Arc<OnceCell<Vec<zephyr_kernel_install::UpdateSlot>>>>,
     removing: BTreeSet<KernelKind>,
     interrupt: BTreeMap<KernelKind, Arc<Notify>>,
@@ -247,6 +248,9 @@ impl Installations {
         let finished = !progress.pending();
         let accepted = state.jobs.advance(worker, progress);
         if accepted && finished {
+            if let Some(completion) = state.completion.remove(&worker.kind) {
+                completion.send_replace(installed);
+            }
             state.interrupt.remove(&worker.kind);
             state.inventory.remove(&worker.kind);
             // A failed probe or post-rename sync says nothing about presence.
@@ -267,6 +271,7 @@ impl Installations {
         if state.jobs.progress(kind) == Some(&Progress::Cancelled) {
             // Keep the receipt, but make the next listing check its files.
             state.invalidate(kind);
+            state.completion.remove(&kind);
             if let Some(interrupt) = state.interrupt.remove(&kind) {
                 interrupt.notify_one();
             }
@@ -456,6 +461,14 @@ pub(crate) fn install_kernel(
     kind: KernelKind,
     latest_tag: Option<String>,
 ) -> Result<String, &'static str> {
+    subscribe(app, kind, latest_tag).map(|(ticket, _completion)| ticket.to_string())
+}
+
+fn subscribe(
+    app: AppHandle,
+    kind: KernelKind,
+    latest_tag: Option<String>,
+) -> Result<(uuid::Uuid, watch::Receiver<bool>), &'static str> {
     let plan = pinned_plan(kind).map_err(|_error| "KERNEL_NO_EXTENSION")?;
     if renderer_supports(kind, &plan.version) != Compatibility::Supported {
         return Err("KERNEL_RENDERER_UNSUPPORTED");
@@ -463,7 +476,7 @@ pub(crate) fn install_kernel(
     let directory = root(&app)?;
     let ticket = uuid::Uuid::new_v4();
     let store = app.state::<Installations>().inner().clone();
-    let started = {
+    let (started, completion) = {
         let mut state = store.0.lock().map_err(|_poison| "KERNEL_STORE_BUSY")?;
         state.check_request(kind, latest_tag.as_deref())?;
         let prior = if let Some(Progress::Installed(evidence)) = state.jobs.progress(kind) {
@@ -471,7 +484,8 @@ pub(crate) fn install_kernel(
         } else {
             None
         };
-        state.jobs.subscribe(kind, ticket.as_u128()).map(|worker| {
+        let started = state.jobs.subscribe(kind, ticket.as_u128()).map(|worker| {
+            state.completion.insert(kind, watch::channel(false).0);
             let interrupt = Arc::new(Notify::new());
             state.interrupt.insert(kind, Arc::clone(&interrupt));
             state.update_bytes.remove(&kind);
@@ -495,7 +509,13 @@ pub(crate) fn install_kernel(
                     receipt,
                 },
             )
-        })
+        });
+        let completion = state
+            .completion
+            .get(&kind)
+            .ok_or("KERNEL_STORE_BUSY")?
+            .subscribe();
+        (started, completion)
     };
     if let Some((worker, interrupt, request)) = started {
         tauri::async_runtime::spawn(async move {
@@ -506,7 +526,45 @@ pub(crate) fn install_kernel(
             );
         });
     }
-    Ok(ticket.to_string())
+    Ok((ticket, completion))
+}
+
+// A foreground preparation is one subscriber, not the owner of the download.
+// Cancellation, including dropping the future, leaves other subscribers alone.
+struct Consumer(Installations, KernelKind, u128);
+impl Drop for Consumer {
+    fn drop(&mut self) {
+        let _cancelled = self.0.cancel(self.1, self.2);
+    }
+}
+
+pub(super) async fn for_activation(
+    app: &AppHandle,
+    kind: KernelKind,
+    active: &(impl Fn() -> bool + Sync),
+) -> Result<(), Failure> {
+    if !active() {
+        return Err(Failure::Cancelled);
+    }
+    let (ticket, mut completion) =
+        subscribe(app.clone(), kind, None).map_err(|_store| Failure::Store)?;
+    let _consumer = Consumer(
+        app.state::<Installations>().inner().clone(),
+        kind,
+        ticket.as_u128(),
+    );
+    loop {
+        if !active() {
+            return Err(Failure::Cancelled);
+        }
+        tokio::select! {
+            done = completion.changed() => {
+                if done.is_err() || !*completion.borrow() { return Err(Failure::Download); }
+                return if active() { Ok(()) } else { Err(Failure::Cancelled) };
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(125)) => (),
+        }
+    }
 }
 
 #[tauri::command]
@@ -808,6 +866,29 @@ mod tests {
         assert!(issue.latest_tag.is_none());
         assert_eq!(issue.repair, Some("uninstall-and-reinstall"));
         Ok(())
+    }
+
+    #[test]
+    fn foreground_cancellation_is_local_and_completion_cannot_follow_a_retry() {
+        let store = Installations::default();
+        let kind = KernelKind::Xray;
+        let (sender, mut result) = watch::channel(false);
+        let worker = {
+            let mut state = store.0.lock().unwrap();
+            let worker = state.jobs.subscribe(kind, 12).unwrap();
+            assert!(state.jobs.subscribe(kind, 13).is_none());
+            state.completion.insert(kind, sender);
+            worker
+        };
+        drop(Consumer(store.clone(), kind, 12));
+        assert!(store.advance(worker, Progress::Downloading(0)));
+        assert_eq!(result.has_changed().ok(), Some(false));
+        drop(Consumer(store.clone(), kind, 13));
+        assert!(result.has_changed().is_err());
+        let next = store.0.lock().unwrap().jobs.subscribe(kind, 14).unwrap();
+        assert!(!store.advance(worker, Progress::Failed(Failure::Download)));
+        assert!(store.advance(next, Progress::Downloading(1)));
+        assert!(!*result.borrow_and_update());
     }
 
     #[test]
