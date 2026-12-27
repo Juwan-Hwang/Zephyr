@@ -94,6 +94,7 @@ import { updateModeUI } from './modes.js';
 import { initThemeSettings } from './settings/theme.js';
 import { initKernelStatus } from './kernel/status.js';
 import { initNativeKernelAction } from './kernel/native.js';
+import { initKernelPreferences } from './kernel/preferences.js';
 import { initRoutedGroups } from './kernel/routed.js';
 import { initKernelExtensions } from './kernel/extensions.js';
 import { initSpeedSettings, afterSpeedSettingsReset, speedSettingsResetToken } from './settings/speed-settings.js';
@@ -2028,6 +2029,7 @@ export async function initSettings() {
     initKernelStatus();
     registerCleanup(initNativeKernelAction());
     registerCleanup(initKernelExtensions());
+    registerCleanup(initKernelPreferences());
     registerCleanup(initRoutedGroups());
     initSettingsNav();
     // Portable mode: hide unsupported options

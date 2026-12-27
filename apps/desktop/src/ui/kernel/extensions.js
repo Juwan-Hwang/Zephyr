@@ -1,5 +1,6 @@
 // @ts-check
 import { cancelKernelInstall, installKernel, listKernels, setNodeFederation, uninstallKernel } from '../../kernel-client.js';
+import { Bus, Events } from '../events.js';
 import { appStore } from '../state.js';
 import { t } from '../../i18n.js';
 import { showNotification } from '../notifications.js';
@@ -16,6 +17,7 @@ export function initKernelExtensions() {
     let installed = false;
     let saving = false;
     let busy = false;
+    let pending = false;
     let disposed = false;
     /** @type {ReturnType<typeof setTimeout> | undefined} */
     let timer;
@@ -47,8 +49,11 @@ export function initKernelExtensions() {
     syncGrant();
 
     const render = async () => {
-        if (busy || disposed) return;
+        if (disposed) return;
+        if (busy) { pending = true; return; }
+        clearTimeout(timer);
         busy = true;
+        let polling = false;
         try {
             const rows = await listKernels();
             if (!Array.isArray(rows) || disposed) return;
@@ -104,13 +109,15 @@ export function initKernelExtensions() {
                 }
                 line.append(details, action);
                 root.append(line);
-                if (ticket && ['downloading', 'verifying', 'publishing', 'inspecting'].includes(progress)) timer = setTimeout(render, 900);
+                if (['downloading', 'verifying', 'publishing', 'inspecting'].includes(progress)) polling = true;
                 else if (ticket) tickets.delete(row.kind);
             }
         } catch {
             if (!disposed) showNotification(t('kernelExtInventoryError'), 'error');
         } finally {
             busy = false;
+            if (!disposed && (pending || polling)) timer = setTimeout(render, pending ? 0 : 900);
+            pending = false;
         }
     };
 
@@ -136,11 +143,13 @@ export function initKernelExtensions() {
             target.disabled = false;
         }
     };
+    const off = Bus.on(Events.KERNEL_INVENTORY_CHANGED, render);
     root.addEventListener('click', click);
     void render();
     return () => {
         disposed = true;
         unwatch();
+        off();
         toggle?.removeEventListener('change', changeGrant);
         if (timer) clearTimeout(timer);
         root.removeEventListener('click', click);

@@ -153,6 +153,7 @@ impl From<NativeObservation> for Evidence {
 #[serde(rename_all = "camelCase")]
 struct Family {
     kind: KernelKind,
+    independent_default: bool,
     display_name: &'static str,
 }
 
@@ -163,8 +164,17 @@ impl Family {
             KernelKind::SingBox => kind.id(),
             KernelKind::Xray => "Xray",
         };
-        Self { kind, display_name }
+        Self {
+            kind,
+            display_name,
+            independent_default: independent_preference(kind),
+        }
     }
+}
+
+/// Standalone writes cannot rely on a successful live handoff.
+pub(crate) fn independent_preference(kind: KernelKind) -> bool {
+    SELECTABLE.contains(&kind) && kind != KernelKind::Xray
 }
 
 /// The installer can understand additional builds before the desktop can

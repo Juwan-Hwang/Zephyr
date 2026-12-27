@@ -219,6 +219,7 @@ export const Events = Object.freeze({
     /** The download speed test was turned on or off (payload: boolean). */
     SPEED_TEST_SETTING_CHANGED: 'speed-test-setting-changed',
     CORE_RESTARTED: 'core-restarted',
+    KERNEL_INVENTORY_CHANGED: 'kernel-inventory-changed',
     RULES_CHANGED: 'rules-changed',
     HOME_PAGE_MODE_CHANGED: 'home-page-mode-changed',
     TRAFFIC_UPDATE: 'traffic-update',

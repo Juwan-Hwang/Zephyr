@@ -1,0 +1,128 @@
+// @ts-check
+import { cancelKernelPreflight, currentKernelSession, preflightKernelPreference, preflightKernelSwitch, setDefaultKernel } from '../../kernel-client.js';
+import { validRun } from '../../kernel-client/session.js';
+import { t } from '../../i18n.js';
+import { appStore } from '../state.js';
+import { Bus, Events } from '../events.js';
+import { showNotification } from '../notifications.js';
+import { reviewSwitch } from './review.js';
+
+/** @typedef {{kind: string, displayName: string, independentDefault: boolean}} Family */
+/** @param {HTMLSelectElement} select @param {string} value @param {string} label */
+function add(select, value, label) {
+    const item = document.createElement('option');
+    item.value = value;
+    item.textContent = label;
+    item.dir = 'auto';
+    select.append(item);
+}
+
+/** An edit under an override saves only a default. A one-off switch never
+ * writes either preference. The host independently resolves every intent. */
+export function initKernelPreferences() {
+    const root = document.getElementById('kernel-preferences');
+    if (!root) return () => {};
+    let epoch = 0;
+    /** @type {(() => void) | undefined} */
+    let discard;
+    const render = () => {
+        const generation = ++epoch;
+        discard?.();
+        root.replaceChildren();
+        root.hidden = true;
+        const session = currentKernelSession();
+        if (!session || session.info !== appStore.get('kernelInfo')) return;
+        const { info, activeConfig } = session;
+        if (info.runtimeUnconfirmed !== false || info.profileOverrideKnown !== true || !Array.isArray(info.families)
+            || !Array.isArray(info.handoffTargets) || !validRun(info.run) || info.native || !activeConfig) return;
+        const current = () => generation === epoch && session === currentKernelSession();
+        /** @type {Family[]} */
+        const families = info.families.filter((/** @type {Family} */ f) => typeof f?.kind === 'string' && f.kind && f.displayName);
+        const targets = families.filter(f => info.handoffTargets.includes(f.kind) && f.kind !== info.kind);
+        const independent = info.profileOverride !== null;
+        const defaults = (independent ? families.filter(f => f.independentDefault) : targets).filter(f => f.kind !== info.default?.kind);
+        if (!targets.length && !defaults.length) return;
+        const details = document.createElement('details');
+        const title = document.createElement('summary');
+        title.className = 'text-sm font-semibold cursor-pointer';
+        title.textContent = t('advanced');
+        const controls = document.createElement('div');
+        controls.className = 'flex flex-wrap items-center gap-2 mt-3';
+        const scope = document.createElement('select');
+        const family = document.createElement('select');
+        scope.setAttribute('aria-label', t('advanced'));
+        family.setAttribute('aria-label', t('kernelHeading'));
+        for (const select of [scope, family]) select.className = 'min-w-0 max-w-full rounded-lg bg-[var(--zephyr-bg-muted)] px-3 py-2 text-sm';
+        if (targets.length) {
+            add(scope, 'profile', t('kernelProfile'));
+            add(scope, 'switch', t('kernelSessionOnly'));
+        }
+        if (defaults.length) add(scope, 'default', t('kernelGlobal'));
+        const submit = document.createElement('button');
+        submit.type = 'button';
+        submit.className = 'btn btn-secondary';
+        const hint = document.createElement('p');
+        hint.className = 'mt-2 text-xs text-[var(--text-secondary)]';
+        const review = document.createElement('div');
+        review.className = 'mt-2';
+        const choose = () => {
+            family.replaceChildren();
+            if (scope.value === 'profile' && independent && targets.some(f => f.kind === info.default?.kind)) {
+                add(family, '', t('kernelInherited'));
+            }
+            const save = independent && scope.value === 'default';
+            for (const item of scope.value === 'default' ? defaults : targets) add(family, item.kind, item.displayName);
+            submit.textContent = t(save ? 'save' : 'ruleLibraryPreview');
+            hint.textContent = save ? t('kernelDefaultOnly') : t('kernelPreviewHint');
+        };
+        scope.addEventListener('change', choose);
+        choose();
+        const disable = (/** @type {boolean} */ busy) => { submit.disabled = family.disabled = scope.disabled = busy; };
+        submit.addEventListener('click', () => {
+            if (submit.disabled || !current() || family.selectedIndex < 0) return;
+            const kind = family.value;
+            const action = scope.value;
+            disable(true);
+            if (action === 'default' && independent) {
+                void setDefaultKernel(kind).then(result => {
+                    if (result?.status !== 'saved') throw new Error('Default no longer independent');
+                }).catch(() => {
+                    if (current()) showNotification(t('kernelExtOperationError'), 'error');
+                }).finally(() => { if (current()) disable(false); });
+                return;
+            }
+            discard = reviewSwitch(review, current, async signal => {
+                try {
+                    const prepared = action === 'switch' ? await preflightKernelSwitch(kind, info.run, signal)
+                        : await preflightKernelPreference(action === 'default' ? { action: 'set_default', kind }
+                            : kind ? { action: 'set_override', profile: activeConfig, kind }
+                                : { action: 'clear_override', profile: activeConfig }, signal);
+                    const ready = action === 'switch' ? prepared : prepared?.ready;
+                    if (ready?.kind !== (kind || info.default?.kind) || ready?.managed?.intent !== 'activate') {
+                        if (ready?.planId) await cancelKernelPreflight(ready.planId);
+                        throw new Error('Unconfirmed target');
+                    }
+                    return ready;
+                } finally {
+                    Bus.emit(Events.KERNEL_INVENTORY_CHANGED);
+                }
+            }, () => { if (current()) disable(false); });
+        });
+        controls.append(scope, family, submit);
+        details.append(title, controls, hint, review);
+        details.addEventListener('toggle', () => { if (current() && !details.open) discard?.(); });
+        root.append(details);
+        root.hidden = false;
+    };
+    const unwatch = appStore.watchEach('kernelInfo', render);
+    const off = Bus.on(Events.I18N_APPLIED, render);
+    render();
+    return () => {
+        ++epoch;
+        discard?.();
+        unwatch();
+        off();
+        root.replaceChildren();
+        root.hidden = true;
+    };
+}

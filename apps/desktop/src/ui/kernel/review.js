@@ -30,6 +30,11 @@ export function reviewSwitch(root, current, prepare, reset) {
     let submitted = false;
     /** @type {ReturnType<typeof setTimeout> | undefined} */
     let timer;
+    /** @param {any} error */
+    const report = error => {
+        const reason = error?.reason?.state ?? error?.state;
+        if (reason !== 'cancelled') showNotification(t(reason === 'rebuild_profile' ? 'kernelReapplyProfile' : 'kernelExtOperationError'), 'error');
+    };
     const active = () => !abort.signal.aborted && current();
     const dismiss = () => {
         if (abort.signal.aborted) return;
@@ -47,9 +52,10 @@ export function reviewSwitch(root, current, prepare, reset) {
         status.textContent = t('restartingCore');
         try {
             const receipt = await switchKernel(id);
-            if (receipt?.status !== 'observing') showNotification(t('kernelExtOperationError'), 'error');
-        } catch {
-            if (active()) showNotification(t('kernelExtOperationError'), 'error');
+            if (receipt?.status === 'rolled_back') showNotification(t('kernelRolledBack'), 'warning');
+            else if (receipt?.status !== 'observing') showNotification(t('kernelExtOperationError'), 'error');
+        } catch (error) {
+            report(error);
         } finally {
             dismiss();
         }
@@ -62,11 +68,17 @@ export function reviewSwitch(root, current, prepare, reset) {
         if (ready?.status === 'saved') return dismiss();
         id = ready?.planId;
         if (!id || !Number.isSafeInteger(ready.expiresInSeconds) || ready.expiresInSeconds < 1) throw new Error('Invalid plan');
-        status.textContent = [ready.kind, ready.version, t('updCoreHint')].join(' · ');
+        const summary = [ready.kind, ready.version, t('updCoreHint')];
+        const choices = ready.managed?.selectorDefaults;
+        const dropped = ready.managed?.dropped;
+        if (choices?.status === 'compared' && [choices.changed, choices.missing, dropped].every(Number.isSafeInteger)) {
+            summary.push(t('kernelChoiceCounts', { changed: choices.changed, missing: choices.missing, dropped }));
+        }
+        status.textContent = summary.join(' · ');
         apply.hidden = false;
         timer = setTimeout(dismiss, ready.expiresInSeconds * 1000);
-    }).catch(() => {
-        if (active()) showNotification(t('kernelExtOperationError'), 'error');
+    }).catch(error => {
+        if (active()) report(error);
         dismiss();
     });
     return dismiss;

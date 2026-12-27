@@ -211,16 +211,10 @@ fn apply(
     }
     // Until cold activation can prepare an independent document, an RPC
     // target may only be persisted by the verified live transaction.
-    if matches!(
-        intent,
-        Intent::SetDefault(KernelSelection {
-            kind: KernelKind::Xray,
-            ..
-        }) | Intent::SetOverride {
-            family: Some(KernelKind::Xray),
-            ..
-        }
-    ) {
+    if matches!(intent, Intent::SetDefault(KernelSelection { kind, .. })
+        | Intent::SetOverride { family: Some(kind), .. }
+        if !crate::kernel::commands::independent_preference(kind))
+    {
         return Err(UNSUPPORTED);
     }
     match intent {

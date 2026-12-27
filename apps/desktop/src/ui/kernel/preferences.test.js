@@ -1,0 +1,114 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { appStore } from '../state.js';
+import { initKernelPreferences } from './preferences.js';
+
+const client = vi.hoisted(() => ({
+    cancelKernelPreflight: vi.fn(), currentKernelSession: vi.fn(), preflightKernelPreference: vi.fn(),
+    setDefaultKernel: vi.fn(), preflightKernelSwitch: vi.fn(), switchKernel: vi.fn(),
+}));
+const notify = vi.hoisted(() => vi.fn());
+vi.mock('../../kernel-client.js', () => client);
+vi.mock('../../i18n.js', () => ({ t: key => key }));
+vi.mock('../notifications.js', () => ({ showNotification: notify }));
+const run = { session: 'here', instance: 3, apply: 7 };
+const ready = {
+    planId: 'local-id', version: 'v1', kind: 'next', expiresInSeconds: 30,
+    managed: { intent: 'activate', selectorDefaults: { status: 'compared', changed: 1, missing: 0 }, dropped: 0 },
+};
+let dispose;
+function mount(override = {}) {
+    const info = {
+        families: ['first', 'next', 'other', 'unknown'].map(kind => ({ kind, displayName: '<i>' + kind, independentDefault: ['first', 'next'].includes(kind) })),
+        native: false, kind: 'first', handoffTargets: ['next', 'other'], default: { kind: 'first' },
+        run, profileOverrideKnown: true, profileOverride: null, runtimeUnconfirmed: false, ...override,
+    };
+    client.cancelKernelPreflight.mockResolvedValue(true);
+    client.currentKernelSession.mockReturnValue({ info, activeConfig: 'private.yaml' });
+    appStore.set('kernelInfo', info);
+    document.body.innerHTML = '<div id="kernel-preferences"></div>';
+    dispose = initKernelPreferences();
+    const [scope, family] = document.querySelectorAll('select');
+    const select = value => { scope.value = value; scope.dispatchEvent(new Event('change')); };
+    return { scope, family, select, submit: document.querySelector('button') };
+}
+afterEach(() => {
+    dispose?.();
+    appStore.set('kernelInfo', null);
+    document.body.replaceChildren();
+    vi.resetAllMocks();
+});
+
+it.each([{ runtimeUnconfirmed: true }, { native: true }, { run: null }, { profileOverrideKnown: false }, { handoffTargets: [] }])('does not offer unsupported handoffs for %o', info => {
+    expect(mount(info).submit).toBeNull();
+});
+
+it.each(['profile', 'default', 'switch'])('prepares %s once and commits only the reviewed plan', async action => {
+    const { family, select, submit } = mount();
+    select(action);
+    expect([...family.options].map(item => item.value)).toEqual(['next', 'other']);
+    expect(document.querySelector('i')).toBeNull();
+    client.preflightKernelPreference.mockResolvedValue({ status: 'prepared', ready });
+    client.preflightKernelSwitch.mockResolvedValue(ready);
+    client.switchKernel.mockResolvedValue({ status: 'rolled_back' });
+    submit.click();
+    submit.click();
+    const [, cancel, apply] = document.querySelectorAll('button');
+    await vi.waitFor(() => expect(apply.hidden).toBe(false));
+    expect(document.body.textContent).toContain('kernelChoiceCounts');
+    expect(document.body.textContent).not.toContain('private.yaml');
+    expect(client.switchKernel).not.toHaveBeenCalled();
+    if (action === 'switch') {
+        expect(client.preflightKernelSwitch.mock.calls).toEqual([['next', run, expect.any(AbortSignal)]]);
+        expect(client.preflightKernelPreference).not.toHaveBeenCalled();
+    } else {
+        const change = action === 'default' ? { action: 'set_default', kind: 'next' }
+            : { action: 'set_override', kind: 'next', profile: 'private.yaml' };
+        expect(client.preflightKernelPreference.mock.calls).toEqual([[change, expect.any(AbortSignal)]]);
+    }
+    apply.click();
+    cancel.click();
+    await vi.waitFor(() => expect(submit.disabled).toBe(false));
+    expect(client.switchKernel.mock.calls).toEqual([['local-id']]);
+    expect(notify).toHaveBeenCalledWith('kernelRolledBack', 'warning');
+    expect(client.cancelKernelPreflight).not.toHaveBeenCalled();
+});
+
+it('saves an independent default without offering restart or cancellation', async () => {
+    const { family, select, submit } = mount({ profileOverride: 'first' });
+    select('default');
+    expect([...family.options].map(item => item.value)).toEqual(['next']);
+    expect(submit.textContent).toBe('save');
+    client.setDefaultKernel.mockResolvedValue({ status: 'saved' });
+    submit.click();
+    expect(document.querySelectorAll('button')).toHaveLength(1);
+    await vi.waitFor(() => expect(submit.disabled).toBe(false));
+    expect(client.setDefaultKernel.mock.calls).toEqual([['next']]);
+    expect(client.preflightKernelPreference).not.toHaveBeenCalled();
+    expect(client.switchKernel).not.toHaveBeenCalled();
+});
+
+it('cancels a late clear-override preview after a session change', async () => {
+    const { family, submit } = mount({ profileOverride: 'first', default: { kind: 'next' } });
+    expect(family.selectedOptions[0].text).toBe('kernelInherited');
+    const reply = Promise.withResolvers();
+    client.preflightKernelPreference.mockReturnValue(reply.promise);
+    submit.click();
+    const [[change, signal]] = client.preflightKernelPreference.mock.calls;
+    expect(change).toEqual({ action: 'clear_override', profile: 'private.yaml' });
+    client.currentKernelSession.mockReturnValue(null);
+    appStore.set('kernelInfo', null);
+    reply.resolve({ status: 'prepared', ready });
+    await vi.waitFor(() => expect(client.cancelKernelPreflight).toHaveBeenCalledWith('local-id'));
+    expect(signal.aborted).toBe(true);
+    expect(client.switchKernel).not.toHaveBeenCalled();
+});
+
+it('discards an unrelated target and never shows it as an actionable restart', async () => {
+    const { submit } = mount();
+    client.preflightKernelPreference.mockResolvedValue({ status: 'prepared', ready: { ...ready, kind: 'other' } });
+    submit.click();
+    await vi.waitFor(() => expect(submit.disabled).toBe(false));
+    expect(client.cancelKernelPreflight.mock.calls).toEqual([['local-id']]);
+    expect(client.switchKernel).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledWith('kernelExtOperationError', 'error');
+});
