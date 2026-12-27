@@ -815,7 +815,7 @@ impl Supervisor {
             .map_err(|error| std::io::Error::other(error.as_str()))?;
         let response = connection
             .request(&Request::StartCore(request))
-            .map_err(service_error)?;
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
         let child = ManagedChild::from_service(connection, instance, response);
         if child.is_ok() {
             let _ = std::fs::remove_file(document);
