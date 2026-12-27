@@ -1844,6 +1844,8 @@ fn save_settings(
 /// otherwise put the older value back and lose the user's latest proxy choice,
 /// the profile they just switched to, or the subscription User-Agent.
 fn keep_backend_owned(next: &mut Settings, current: &Settings) {
+    // A stale full UI snapshot cannot undo a confirmed kernel preference.
+    next.kernel = current.kernel;
     next.last_config.clone_from(&current.last_config);
     next.last_proxy_selection
         .clone_from(&current.last_proxy_selection);
@@ -3982,12 +3984,14 @@ mod tests {
             ui_scale: 1.25,
             ..Settings::default()
         };
+        current.kernel.kind = zephyr_kernel::KernelKind::SingBox;
         current.last_config = Some("b.yaml".to_owned());
         next.last_proxy_selection
             .insert("a.yaml".to_owned(), "old".to_owned());
         next.last_config = Some("a.yaml".to_owned());
         current.subscription_user_agent = Some("clash-verge/v2".to_owned());
         keep_backend_owned(&mut next, &current);
+        assert_eq!(next.kernel, current.kernel);
         assert_eq!(next.last_config.as_deref(), Some("b.yaml"));
         assert_eq!(
             next.subscription_user_agent.as_deref(),

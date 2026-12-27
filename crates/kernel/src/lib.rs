@@ -34,6 +34,7 @@ mod probe;
 pub mod recovery;
 pub mod reload;
 pub mod render;
+pub mod selection;
 pub mod singbox;
 pub mod version;
 
