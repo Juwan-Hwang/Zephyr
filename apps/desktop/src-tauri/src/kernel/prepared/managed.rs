@@ -33,6 +33,7 @@ pub struct Request {
     pub source_revision: [u8; 32],
     pub selection_revision: Option<[u8; 32]>,
     pub host_revision: Option<[u8; 32]>,
+    pub preference: Option<providers::recovery::PreferenceCommit>,
     pub input: Arc<providers::Input>,
     pub home: PathBuf,
     pub files: BTreeSet<String>,
@@ -297,6 +298,7 @@ mod tests {
             source_revision: [5; 32],
             selection_revision: Some([4; 32]),
             host_revision: Some([3; 32]),
+            preference: None,
             input: Arc::new(providers::Input {
                 source: "private-source".into(),
                 controller_port: 19090,
@@ -320,13 +322,22 @@ mod tests {
         let mut check = request();
         check.intent = Intent::Check;
         assert_eq!(check.require(&check), Err(Issue::CheckOnly));
-        let changes: [fn(&mut Request); 10] = [
+        let changes: [fn(&mut Request); 11] = [
             |r| r.intent = Intent::Restart,
             |r| r.sequence += 1,
             |r| r.profile.push('2'),
             |r| r.source_revision = [6; 32],
             |r| r.selection_revision = None,
             |r| r.host_revision = None,
+            |r| {
+                r.preference = Some(providers::recovery::PreferenceCommit {
+                    edit: zephyr_kernel::selection::PreferenceEdit::Override {
+                        before: None,
+                        after: Some(NATIVE),
+                    },
+                    after: [8; 32],
+                });
+            },
             |r| r.home.push("other"),
             |r| r.files.clear(),
             |r| r.private_urls.clear(),

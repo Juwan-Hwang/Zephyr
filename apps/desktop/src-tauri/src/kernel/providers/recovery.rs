@@ -9,6 +9,15 @@ use zephyr_kernel_install::{
     CheckedConfig, VerifiedBuild,
 };
 
+/// Stored inside the authenticated image only. The original host revision
+/// authorizes admission. This revision authorizes the verified session.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreferenceCommit {
+    pub edit: zephyr_kernel::selection::PreferenceEdit,
+    pub after: [u8; 32],
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
@@ -17,6 +26,7 @@ pub struct Binding {
     pub scope: [u8; 32],
     /// Only the desktop can bind a replay to durable host preferences.
     pub host_revision: Option<[u8; 32]>,
+    pub preference: Option<PreferenceCommit>,
     pub source_revision: [u8; 32],
     pub selection_revision: Option<[u8; 32]>,
     pub intent_revision: u64,
@@ -106,6 +116,7 @@ impl Candidate {
             build: Box::new(self.checked.identity().clone()),
             scope: self.scope,
             host_revision: None,
+            preference: None,
             source_revision,
             selection_revision,
             intent_revision,

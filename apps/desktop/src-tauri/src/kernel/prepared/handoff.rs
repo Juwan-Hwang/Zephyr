@@ -71,6 +71,7 @@ impl ManagedPlan {
             request.sequence,
         );
         binding.host_revision = super::cold::revision(app, &request);
+        binding.preference = request.preference;
         if binding.profile != request.profile
             || binding.host_revision.is_none()
             || binding.host_revision != request.host_revision

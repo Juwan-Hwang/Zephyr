@@ -475,10 +475,16 @@ fn native_matches(current: &NativeBinding, old: &NativeBinding) -> bool {
 
 #[cfg(target_os = "linux")]
 fn managed_matches(current: &Binding, old: &Binding) -> bool {
+    let committed = |binding: &Binding| {
+        binding
+            .preference
+            .map(|change| change.after)
+            .or(binding.host_revision)
+    };
     current.profile == old.profile
         && current.source_revision == old.source_revision
         && current.scope == old.scope
-        && current.host_revision == old.host_revision
+        && committed(current) == committed(old)
         && current.selection_revision == old.selection_revision
 }
 

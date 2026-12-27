@@ -25,6 +25,8 @@ use zephyr_kernel_install::{read_provider_file, ProviderFile, VerifiedBuild};
 
 type Revision = [u8; 32];
 
+mod preference;
+
 fn fingerprint(
     settings: &Settings,
     profile: &str,
@@ -127,6 +129,9 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     let choice = family(&paths, &request.profile).ok()?;
     let state = app.state::<SettingsState>();
     let settings = state.0.lock().ok()?;
+    if !preference::valid(&settings, request, choice) {
+        return None;
+    }
     let stamp = match &request.input.selections {
         super::providers::Selections::Bundled(_) => {
             switch_revision(&settings, &request.profile, choice)
@@ -149,6 +154,9 @@ pub(super) fn confirm_switch(app: &AppHandle, request: &Request) -> Result<(), I
         std::sync::TryLockError::Poisoned(_) => Issue::Unavailable,
     })?;
     let stamp = switch_revision(&settings, &request.profile, choice).ok_or(Issue::Stale)?;
+    if !preference::valid(&settings, request, choice) {
+        return Err(Issue::Stale);
+    }
     drop(settings);
     if Some(stamp) != request.host_revision {
         return Err(Issue::Stale);
@@ -197,6 +205,7 @@ pub(super) fn access(
     active: &dyn Fn() -> bool,
 ) -> io::Result<ManagedAccess> {
     let expected = binding.host_revision.ok_or_else(denied)?;
+    let preference = binding.preference;
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
     let root = paths.app_data_dir.join("kernels");
     let settings = Arc::clone(&app.state::<SettingsState>().0);
@@ -209,18 +218,24 @@ pub(super) fn access(
                 || saved.source_revision != digest
                 || saved.build.kind != NATIVE
                 || saved.host_revision != Some(expected)
+                || saved.preference != preference
             {
                 return Err(denied());
             }
             let choice = family(&paths, &profile).map_err(|_invalid| denied())?;
             let guard = settings.lock().map_err(|_lock| denied())?;
-            let current = fingerprint(&guard, &profile, choice).or_else(|| {
-                saved
-                    .selection_revision
-                    .and_then(|_| switch_revision(&guard, &profile, choice))
-            });
+            let current = fingerprint(&guard, &profile, choice);
+            let authorized = if let Some(commit) = preference {
+                current == Some(commit.after)
+            } else {
+                current.or_else(|| {
+                    saved
+                        .selection_revision
+                        .and_then(|_| switch_revision(&guard, &profile, choice))
+                }) == Some(expected)
+            };
             drop(guard);
-            if current != Some(expected) {
+            if !authorized {
                 return Err(denied());
             }
             ProviderFile::confirm_batch(&files, &paths.profiles_dir)
