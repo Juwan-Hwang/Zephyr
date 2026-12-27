@@ -1,0 +1,140 @@
+//! A dedicated, bounded TCP DNS listener for the primary's per-slot proxy
+//! lookups. It never sees a client destination or forwards application data.
+use super::super::{linux, ManagedChild, PrimaryPeer};
+use super::{HelperPermit, HelperQueue};
+use crate::kernel::state::AppliedConfig;
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use tokio::{
+    io::AsyncReadExt as _,
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::{JoinHandle, JoinSet},
+    time::{timeout_at, Instant},
+};
+use zephyr_kernel::bridge::{BridgePlan, SourceId};
+use zephyr_kernel_install::VerifiedBuild;
+
+/// The run owns both the resolver and the authority to admit selections.
+/// Revocation also cancels in-flight requests, including work on blocking
+/// threads which may outlive the task waiting for their result.
+pub struct LiveBridge {
+    service: JoinHandle<()>,
+    grant: watch::Sender<()>,
+    queue: Arc<HelperQueue>,
+}
+
+impl Drop for LiveBridge {
+    fn drop(&mut self) {
+        self.grant.send_replace(());
+        self.service.abort();
+    }
+}
+
+impl LiveBridge {
+    /// Consume the very socket reserved before rendering. This does not wake
+    /// the helper. The run owner must drop this handle when retiring the run.
+    #[must_use]
+    pub fn activate(
+        listener: TcpListener,
+        primary: &ManagedChild,
+        applied: &AppliedConfig,
+        plan: Arc<BridgePlan>,
+        build: VerifiedBuild,
+    ) -> Option<Self> {
+        let address = listener.local_addr().ok()?;
+        if address.ip() != Ipv4Addr::LOCALHOST || address.port() != plan.dial_gate()?.port() {
+            return None;
+        }
+        let (grant, authorization) = watch::channel(());
+        let queue = Arc::new(HelperQueue::bind(
+            primary,
+            applied,
+            Arc::clone(&plan),
+            build,
+            authorization,
+        )?);
+        let gate = Arc::new(Gate {
+            primary: primary.primary_peer(applied.run),
+            plan,
+            queue: Arc::clone(&queue),
+        });
+        let service = tokio::spawn(gate.serve(listener));
+        Some(Self {
+            service,
+            grant,
+            queue,
+        })
+    }
+
+    /// Keep the permit until the controller confirms the actual selection.
+    pub async fn select(&self, source: SourceId, deadline: Instant) -> Option<HelperPermit> {
+        if self.service.is_finished() {
+            return None;
+        }
+        self.queue.acquire(source, deadline).await
+    }
+}
+
+struct Gate {
+    primary: PrimaryPeer,
+    plan: Arc<BridgePlan>,
+    queue: Arc<HelperQueue>,
+}
+
+impl Gate {
+    async fn serve(self: Arc<Self>, listener: TcpListener) {
+        let mut clients = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = clients.join_next(), if !clients.is_empty() => {}
+                result = listener.accept(), if clients.len() < 128 => {
+                    let Ok((socket, peer)) = result else { break };
+                    if peer.ip() != Ipv4Addr::LOCALHOST {
+                        continue;
+                    }
+                    let gate = Arc::clone(&self);
+                    clients.spawn(async move {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let _ = timeout_at(deadline, gate.reply(socket, deadline)).await;
+                    });
+                }
+            }
+        }
+    }
+
+    async fn reply(&self, mut socket: TcpStream, deadline: Instant) -> Option<()> {
+        let gate = self.plan.dial_gate()?;
+        let mut frame = [0; 96];
+        let count = usize::from(socket.read_u16().await.ok()?);
+        let request = frame.get_mut(..count)?;
+        socket.read_exact(request).await.ok()?;
+        let query = gate.query(request)?;
+        if !self.primary.current() {
+            return None;
+        }
+        // The held socket pins the four-tuple. Here the primary is the TCP
+        // client, so match its *local* port first when looking up the inode.
+        let process = self.primary.process.upgrade()?.lock().ok()?.identity?;
+        let local = socket.peer_addr().ok()?.port();
+        let remote = gate.port();
+        let owned = tokio::task::spawn_blocking(move || linux::owns_peer(process, local, remote))
+            .await
+            .ok()?;
+        if !owned || !self.primary.current() {
+            return None;
+        }
+        let permit = self.queue.acquire(query.source().clone(), deadline).await;
+        let ready = permit.as_ref().is_some_and(HelperPermit::current);
+        let answer = query.answer(ready);
+        let length = u16::try_from(answer.len()).ok()?;
+        let mut response = Vec::with_capacity(2 + answer.len());
+        response.extend(length.to_be_bytes());
+        response.extend(answer);
+        socket.writable().await.ok()?;
+        if !self.primary.current() || ready && !permit.as_ref()?.current() {
+            return None;
+        }
+        // No await between the final generation check and sending the frame.
+        (socket.try_write(&response).ok()? == response.len()).then_some(())
+    }
+}

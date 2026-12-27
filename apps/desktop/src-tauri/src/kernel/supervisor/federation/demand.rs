@@ -181,6 +181,7 @@ struct Worker {
     running: Option<Running>,
     epoch: Instant,
     idle: Option<Instant>,
+    confirmed_idle: bool,
     closed: mpsc::UnboundedSender<SessionToken>,
 }
 
@@ -190,8 +191,9 @@ impl Worker {
     }
 
     fn arm_idle(&mut self) {
+        self.confirmed_idle = false;
         self.idle = (self.running.is_some() && self.lifecycle.active_sessions() == 0)
-            .then(|| Instant::now() + Duration::from_secs(60));
+            .then(|| Instant::now() + Duration::from_secs(1));
     }
 
     async fn request(&mut self, request: Request) {
@@ -257,6 +259,40 @@ impl Worker {
         let _ = request.reply.send(permit);
     }
 
+    async fn check_sessions(&mut self, inbox: &mpsc::Receiver<Request>) {
+        self.idle = None;
+        let Some(running) = self.running.as_ref() else {
+            return;
+        };
+        if !running.child.owns_helper(running.owner) {
+            self.lifecycle.helper_failed(running.owner.operation);
+            self.running = None;
+            return;
+        }
+        let owner = running.child.identity();
+        let ports = self
+            .scope
+            .plan
+            .bindings()
+            .entries()
+            .map(|(_, entry)| entry.port())
+            .collect();
+        let idle = tokio::task::spawn_blocking(move || super::sessions::idle(owner?, &ports)).await;
+        // Never infer inactivity from the DNS connection closing, a read
+        // failure, or a quiet stream. Start the clock only on positive proof.
+        if !matches!(idle, Ok(Some(true))) || !inbox.is_empty() {
+            self.arm_idle();
+        } else if !self.confirmed_idle {
+            self.confirmed_idle = true;
+            self.idle = Some(Instant::now() + Duration::from_secs(60));
+        } else if running.child.owns_helper(running.owner) {
+            self.retire().await;
+        } else {
+            self.lifecycle.helper_failed(running.owner.operation);
+            self.running = None;
+        }
+    }
+
     async fn retire(&mut self) {
         self.idle = None;
         let Some(generation) = self.lifecycle.begin_reclaim(self.now()) else {
@@ -291,6 +327,7 @@ async fn serve(scope: Arc<Scope>, mut inbox: mpsc::Receiver<Request>) {
         running: None,
         epoch: Instant::now(),
         idle: None,
+        confirmed_idle: false,
         closed,
     };
     loop {
@@ -309,7 +346,7 @@ async fn serve(scope: Arc<Scope>, mut inbox: mpsc::Receiver<Request>) {
                 worker.request(request).await;
             }
             _ = async { if let Some(deadline) = idle { sleep_until(deadline).await; } }, if idle.is_some() => {
-                worker.retire().await;
+                worker.check_sessions(&inbox).await;
             }
         }
     }
