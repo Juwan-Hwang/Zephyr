@@ -83,6 +83,25 @@ fn checked(text: &str) -> Result<(Value, Config), Issue> {
     Ok((root, config))
 }
 
+// A remote response cannot grant itself local file access, select a
+// network interface or set a routing mark. A PEM field can also name a
+// path, so the managed download path never accepts such credentials.
+fn remote_node(proxy: &Proxy) -> bool {
+    proxy.dial.interface.is_none()
+        && proxy.dial.routing_mark.is_none()
+        && proxy.tls.as_ref().is_none_or(|tls| {
+            tls.client_cert.is_none() && tls.client_key.is_none() && tls.certificate.is_none()
+        })
+        && !matches!(
+            proxy.protocol,
+            Protocol::Ssh {
+                private_key: Some(_),
+                ..
+            }
+        )
+        && proxy.extra.is_empty()
+}
+
 // A source index travels only in a disposable IR. Never read names from
 // diagnostics or serialize merged nodes (which may contain inferred fields).
 const INDEX: &str = "\0zephyr-source-index";
@@ -99,7 +118,8 @@ fn aligned(base: &Config, mut extra: Config) -> Result<Vec<(usize, Proxy)>, Issu
     let original = std::mem::take(&mut extra.proxies);
     let mut names = BTreeSet::new();
     for (index, proxy) in original.iter().enumerate() {
-        if proxy.name.trim().is_empty()
+        if !remote_node(proxy)
+            || proxy.name.trim().is_empty()
             || !names.insert(&proxy.name)
             || proxy.variants.is_some()
             || matches!(proxy.protocol, Protocol::Other { .. } | Protocol::Direct)

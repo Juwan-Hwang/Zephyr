@@ -178,7 +178,7 @@ pub fn managed_subscription(text: &str) -> Result<String, Issue> {
     let (mut config, diagnostics) =
         submorph::parse_bytes(text.as_bytes(), &submorph::ParseOptions::default())
             .map_err(|_error| Issue::Primary)?;
-    if diagnostics.iter().next().is_some()
+    if !diagnostics.is_empty()
         || config.proxies.is_empty()
         || config.dns.is_some()
         || !config.hosts.is_empty()
@@ -195,7 +195,8 @@ pub fn managed_subscription(text: &str) -> Result<String, Issue> {
     }
     let mut nodes = Vec::new();
     for proxy in &config.proxies {
-        if matches!(proxy.protocol, Protocol::Other { .. } | Protocol::Direct)
+        if !super::remote_node(proxy)
+            || matches!(proxy.protocol, Protocol::Other { .. } | Protocol::Direct)
             || proxy.variants.is_some()
         {
             return Err(Issue::Primary);

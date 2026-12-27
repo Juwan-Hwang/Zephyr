@@ -136,3 +136,11 @@ fn managed_ini_sources_preserve_their_group_and_rule() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn secondary_and_managed_import_cannot_request_a_local_trust_file() -> Test {
+    let text = r#"{"outbounds":[{"type":"naive","tag":"n","server":"n.test","server_port":443,"tls":{"enabled":true,"certificate_path":"local.pem"}}]}"#;
+    assert!(super::managed_subscription(text).is_err());
+    assert!(Base::parse(BASE.to_owned())?.graft_variants(text).is_err());
+    Ok(())
+}
