@@ -42,6 +42,10 @@ pub(super) struct ConfigMetadata {
     /// User-Agent variants requested for subscription refreshes.
     #[serde(default)]
     pub fetch_as: FetchAs,
+    // Always write null after a single-UA refresh so raw record merging
+    // cannot revive a report from an earlier refresh.
+    #[serde(default)]
+    pub graft: Option<super::subscription::answers::Report>,
 }
 
 /// Machine key file name for persistent storage
@@ -1146,6 +1150,7 @@ pub(super) fn save_metadata(paths: &AppPaths, meta: &ProfilesMetadata) -> Result
                 user_agent: v.user_agent.clone(),
                 allow_private_network: v.allow_private_network,
                 fetch_as: v.fetch_as,
+                graft: v.graft,
                 kernel: v.kernel,
             },
         );

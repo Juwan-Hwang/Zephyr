@@ -96,6 +96,7 @@ fn list_profiles(paths: &super::AppPaths) -> Vec<ConfigInfo> {
             allow_private_network: meta.is_some_and(|item| item.allow_private_network),
             kernel: meta.and_then(|item| item.kernel),
             fetch_as: meta.map_or_else(super::FetchAs::default, |item| item.fetch_as),
+            graft: meta.and_then(|item| item.graft),
             metadata_unavailable: record.is_none(),
         });
     }
@@ -297,6 +298,9 @@ pub(super) fn save_subscription_metadata_field_raw(
     let entry = value
         .as_object_mut()
         .ok_or("Subscription metadata must be an object")?;
+    if field == "url" {
+        entry.remove("graft");
+    }
     entry.insert(field.to_owned(), field_value);
     let content = serde_json::to_string_pretty(&raw).map_err(|error| error.to_string())?;
     super::secure_io::write_file_secure_atomic(
@@ -1627,7 +1631,7 @@ mod tests {
         let family = zephyr_kernel::KernelKind::SingBox;
         let mixed = serde_json::json!({"configs": {
             "a.yaml": {"kernel":"unknown"}, "b.yml": {"user_agent":"fixture"},
-            "c.yaml": {"kernel":family}
+            "c.yaml": {"kernel":family,"graft":{"variants":1,"added":2,"verifiedVersion":true,"extra":"private"}}
         }})
         .to_string();
         for text in [mixed.as_str(), "broken"] {
@@ -1649,6 +1653,11 @@ mod tests {
                 assert!(!b.metadata_unavailable && !c.metadata_unavailable);
                 assert_eq!(b.user_agent.as_deref(), Some("fixture"));
                 assert_eq!(c.kernel, Some(family));
+                let row = serde_json::to_value(c).unwrap();
+                assert_eq!(
+                    row["graft"],
+                    serde_json::json!({"variants":1,"added":2,"verifiedVersion":true})
+                );
             }
             assert!(super::super::crypto::load_metadata_strict(&paths).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), text);

@@ -13,7 +13,7 @@ use zephyr_kernel::{
 
 pub(super) type Answer = (Vec<u8>, String, String, Option<String>);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Report {
     pub variants: usize,
@@ -23,7 +23,7 @@ pub(crate) struct Report {
     pub warning: Option<Warning>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Warning {
     Download,

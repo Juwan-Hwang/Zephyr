@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use submorph::model::{Config, Protocol, Proxy, SourceFormat};
 use submorph::value::Value as Field;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, thiserror::Error)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, thiserror::Error,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum Issue {
     #[error("invalid primary subscription")]

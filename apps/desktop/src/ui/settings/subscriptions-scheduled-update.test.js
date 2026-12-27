@@ -94,6 +94,30 @@ describe('scheduled subscription update', () => {
         vi.mocked(invoke).mockClear();
     });
 
+    it('follows the committed variant report and clears it after a single request', async () => {
+        const { list, ctl } = mount();
+        const report = () => list.querySelector('.sub-variants')?.textContent;
+        const update = (/** @type {unknown} */ graft) => {
+            configs = [{ ...profile(30), graft }];
+            Bus.emit(Events.SUBSCRIPTION_UPDATED, { name: 'a.yaml' });
+        };
+        try {
+            await ctl.renderConfigs(true);
+            const counts = { variants: 17, added: 42, verifiedVersion: false };
+            update({ ...counts, raw: 'sensitive' });
+            await vi.waitFor(() => expect(report()).toContain('17'));
+            expect(report()).toContain('42');
+            expect(report()).not.toContain('sensitive');
+            const warning = { variants: 0, added: 0, verifiedVersion: true };
+            update({ ...warning, warning: 'download' });
+            await vi.waitFor(() => expect(list.querySelector('.sub-variants.text-amber-500')).not.toBeNull());
+            update(undefined);
+            await vi.waitFor(() => expect(report()).toBeUndefined());
+        } finally {
+            ctl.destroy();
+        }
+    });
+
     it('redraws the card in view with the saved usage', async () => {
         const { list, ctl } = mount();
         await ctl.renderConfigs(true);

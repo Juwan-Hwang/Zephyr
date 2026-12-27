@@ -99,6 +99,8 @@ pub struct ConfigInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kernel: Option<zephyr_kernel::KernelKind>,
     pub fetch_as: FetchAs,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) graft: Option<subscription::answers::Report>,
     pub metadata_unavailable: bool,
 }
 

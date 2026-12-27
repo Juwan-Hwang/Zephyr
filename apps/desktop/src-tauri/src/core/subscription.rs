@@ -4320,6 +4320,7 @@ async fn download_sub_inner_raw(
                         user_agent: preserved_ua,
                         allow_private_network: preserved_allow_private_network,
                         kernel: preserved.and_then(|m| m.kernel),
+                        graft,
                         fetch_as: preserved
                             .map_or_else(super::FetchAs::default, |m| m.fetch_as),
                     },
@@ -5708,17 +5709,20 @@ mod tests {
     #[test]
     fn subscription_commit_preserves_unrelated_raw_ciphertext_and_unknown_fields() {
         let mut raw = serde_json::json!({"future": 7, "configs": {
-            "updated.yaml": {"url": "old-opaque", "future": [3, 4]},
+            "updated.yaml": {"url": "old-opaque", "future": [3, 4],
+                "graft":{"verifiedVersion":false,"variants":0,"added":0,"warning":"replay"}},
             "other.yaml": {"url": "unreadable-opaque", "sub_info": "opaque-info", "future": [1, 2]}
         }});
         let original = raw.clone();
         let mut metadata: super::super::crypto::ProfilesMetadata =
             serde_json::from_value(raw.clone()).unwrap();
-        metadata
-            .configs
-            .get_mut("updated.yaml")
-            .unwrap()
-            .last_updated = Some(42);
+        let record = metadata.configs.get_mut("updated.yaml").unwrap();
+        let previous = record.graft.take().unwrap();
+        assert_eq!(
+            serde_json::to_value(previous).unwrap(),
+            original["configs"]["updated.yaml"]["graft"]
+        );
+        record.last_updated = Some(42);
         let saved = super::serialize_updated_subscription_metadata(
             &mut raw,
             &metadata,
@@ -5734,6 +5738,7 @@ mod tests {
         );
         assert_eq!(document["configs"]["updated.yaml"]["url"], "old-opaque");
         assert_eq!(document["configs"]["updated.yaml"]["last_updated"], 42);
+        assert!(document["configs"]["updated.yaml"]["graft"].is_null());
         assert_eq!(
             document["configs"]["updated.yaml"]["future"],
             serde_json::json!([3, 4])

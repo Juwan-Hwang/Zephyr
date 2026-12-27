@@ -33,6 +33,7 @@ import { validateHttpUrl } from '../../utils/url-validate.js';
 import * as prism from '../prism.js';
 import { dialogLeave } from '../dialog-motion.js';
 import { queueSmartConfigWrite } from './auto-switch.js';
+import { subscriptionReport } from './subscription-report.js';
 import { subDownloadSlot } from './sub-download-gate.js';
 import { classifyRuleBinding, setRuleBinding } from './profile-rule-binding.js';
 import { syncTablist } from '../tablist-keys.js';
@@ -3029,6 +3030,9 @@ export function initSubscriptionSettings({
                 warning.className = 'sub-metadata-warning mt-2 text-xs text-amber-500';
                 warning.textContent = t.subMetadataUnavailable;
                 item.appendChild(warning);
+            } else if (configInfo.url_display && configInfo.graft) {
+                const report = subscriptionReport(configInfo.graft);
+                if (report) item.appendChild(report);
             }
 
             // SubInfo (Traffic usage)
