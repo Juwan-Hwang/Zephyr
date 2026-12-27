@@ -3,6 +3,7 @@ import { cancelKernelInstall, installKernel, listKernels, setNodeFederation, uni
 import { Bus, Events } from '../events.js';
 import { appStore } from '../state.js';
 import { t } from '../../i18n.js';
+import { transferProgress } from './progress.js';
 import { showNotification } from '../notifications.js';
 
 /** Expose pinned, verified extension maintenance without enabling devtools. */
@@ -73,13 +74,12 @@ export function initKernelExtensions() {
                 state.className = 'text-2xs text-[var(--text-muted)]';
                 const ticket = tickets.get(row.kind);
                 const progress = typeof row.progress === 'string' ? row.progress : 'idle';
+                const transfer = transferProgress(row);
                 if (progress === 'failed') {
                     state.textContent = t('kernelExtOperationError');
                     if (ticket) showNotification(t('kernelExtOperationError'), 'error');
-                } else if (progress === 'downloading' && Number.isFinite(row.receivedBytes) && Number.isFinite(row.downloadBytes) && row.downloadBytes > 0) {
-                    state.textContent = t('kernelExtDownloading', { percent: Math.min(100, Math.floor(row.receivedBytes * 100 / row.downloadBytes)) });
-                } else if (progress === 'verifying' || progress === 'publishing' || progress === 'inspecting') {
-                    state.textContent = t('kernelExt' + progress[0].toUpperCase() + progress.slice(1)) || progress;
+                } else if (transfer) {
+                    state.textContent = transfer;
                 } else if (row.inventoryIssue) {
                     state.textContent = t('kernelExtRepair');
                 } else {

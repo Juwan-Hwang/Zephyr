@@ -7,7 +7,8 @@
  */
 
 import { abortLatencyTests, invoke, proxySwitchMark, proxySwitchedSince, coreReplacements, settleProxySwitches } from '../api.js';
-import { activateExtensionProfile, restartCore } from '../kernel-client.js';
+import { activateWithProgress } from './kernel/activation.js';
+import { restartCore } from '../kernel-client.js';
 import { COMMANDS } from '@zephyr/shared';
 import { appStore } from './state.js';
 import { invalidateSettingsCache, invalidateProxiesCache, invalidateConfigCache } from './cache.js';
@@ -217,12 +218,16 @@ export async function switchToConfig(configName, customArgs = []) {
   // Reapplying ordinary controller recovery would write to another dialect.
   const info = appStore.get('kernelInfo');
   if (info?.handoffTargets?.length && !customArgs.length) {
-    const session = await activateExtensionProfile(configName);
-    if (session) {
-      noteActiveProfile(configName, true);
+    const result = await activateWithProgress(configName);
+    if (result) {
+      const { session, fallbackOccurred } = result;
+      const actualConfig = session.activeConfig;
+      if (!fallbackOccurred) {
+        noteActiveProfile(configName, true);
+        appStore.set('noSubscription', false);
+      }
       invalidateSettingsCache();
-      appStore.set('noSubscription', false);
-      return { managed: true, run: session.info.run, active_config: configName, actualConfig: configName, fallbackOccurred: false };
+      return { managed: !fallbackOccurred, run: session.info.run, active_config: actualConfig, actualConfig, fallbackOccurred };
     }
   }
 

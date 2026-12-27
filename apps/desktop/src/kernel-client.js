@@ -198,8 +198,9 @@ export function resolveProfileActivation(profile) {
  * Only the host can commit the profile and its session. A null result leaves
  * same-family activation with the ordinary profile loader.
  * @param {string} profile @param {AbortSignal} [signal]
+ * @param {(kind: string) => void} [preparing]
  */
-export async function activateExtensionProfile(profile, signal) {
+export async function activateExtensionProfile(profile, signal, preparing) {
     const session = currentKernelSession();
     const info = session?.info;
     if (!session || !validRun(info.run) || !info.handoffTargets?.length || session.activeConfig === profile) return null;
@@ -209,27 +210,45 @@ export async function activateExtensionProfile(profile, signal) {
         || currentKernelSession() !== session || signal?.aborted) throw new Error('KERNEL_PREFERENCE_STALE');
     if (kind === info.kind) return null;
     if (!info.handoffTargets.includes(kind)) throw new Error('KERNEL_PREFERENCE_UNSUPPORTED');
+    preparing?.(kind);
+    /** @type {Promise<boolean> | undefined} */
+    let cancellation;
     let cancel = () => {};
     const abort = () => cancel();
     signal?.addEventListener('abort', abort, { once: true });
     let receipt;
     try {
         receipt = await invokeWithStartTicket(COMMANDS.ACTIVATE_KERNEL_PROFILE, { profile, kind, run: info.run }, ticket => {
-            cancel = () => { void discardPreflight(ticket); };
+            cancel = () => { cancellation ??= discardPreflight(ticket); };
             if (signal?.aborted) cancel();
         });
         if (!validRun(receipt?.run) || receipt.run.session !== info.run.session || receipt.run.instance <= info.run.instance) {
             throw new Error('Invalid profile receipt');
         }
     } catch (error) {
-        if (currentKernelSession() === session) await refreshKernelSession({ notify: true });
+        // A rejected plan has not retired the process. A failed status read
+        // must not tear down a working controller in response to cancellation.
+        if (error && typeof error === 'object' && 'status' in error && error.status === 'blocked') {
+            if (signal?.aborted && await cancellation === true && currentKernelSession() === session) {
+                throw new DOMException('Preparation cancelled', 'AbortError');
+            }
+        } else if (currentKernelSession() === session) {
+            await refreshKernelSession({ invalidate: true, notify: true });
+        }
         throw error;
     } finally {
         signal?.removeEventListener('abort', abort);
     }
     const next = await refreshKernelSession({ invalidate: true, receipt: receipt.run, notify: true });
-    if (receipt.status !== 'observing' || next?.activeConfig !== profile || next?.info.kind !== kind
-        || !validRun(next.info.run) || !covers(receipt.run, next.info.run)) throw new Error('KERNEL_PROFILE_ACTIVATION_FAILED');
+    if (!next || !validRun(next.info.run) || !covers(receipt.run, next.info.run) || !covers(next.info.run, receipt.run)) {
+        throw new Error('KERNEL_PREFERENCE_STALE');
+    }
+    if (receipt.status === 'rolled_back' && next.activeConfig === session.activeConfig && next.info.kind === info.kind) {
+        throw new Error('KERNEL_PROFILE_ROLLED_BACK');
+    }
+    if (receipt.status !== 'observing' || next.activeConfig !== profile || next.info.kind !== kind) {
+        throw new Error('KERNEL_PROFILE_ACTIVATION_FAILED');
+    }
     return next;
 }
 

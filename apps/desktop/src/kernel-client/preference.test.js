@@ -259,3 +259,40 @@ it('leaves ordinary activation to the profile loader and never starts a cancelle
     await expect(pending).rejects.toThrow('STALE');
     expect(invoke.mock.calls.map(([name]) => name)).toEqual(['set_kernel_preference', 'set_kernel_preference']);
 });
+
+it('keeps the original transport and cancels only its own activation ticket before admission', async () => {
+    const old = live();
+    old.info.handoffTargets = ['sing-box'];
+    const { client, invoke } = await setup(old);
+    const before = client.currentKernelSession();
+    const signal = new AbortController();
+    const started = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    window.__TAURI_INTERNALS__.transformCallback = frame => {
+        started.resolve(frame);
+        return 19;
+    };
+    invoke.mockResolvedValueOnce(handoff).mockReturnValueOnce(response.promise).mockResolvedValueOnce(true);
+    const pending = client.activateExtensionProfile('home.yaml', signal.signal);
+    const send = await started.promise;
+    signal.abort();
+    send({ index: 0, message: 'active-ticket' });
+    send({ index: 0, message: 'unrelated' });
+    response.reject({ status: 'blocked', reason: { state: 'stale' } });
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke).toHaveBeenLastCalledWith('cancel_kernel_preflight', { id: 'active-ticket' });
+    expect(client.currentKernelSession()).toBe(before);
+});
+
+it.each([true, false])('only reports a rollback when the same original profile is verified (%s)', async matching => {
+    const old = live();
+    old.info.handoffTargets = ['sing-box'];
+    const { client, invoke } = await setup(old);
+    const next = live({ ...run, instance: 6, apply: 0 });
+    if (!matching) next.activeConfig = 'third.yaml';
+    invoke.mockResolvedValueOnce(handoff).mockResolvedValueOnce({ status: 'rolled_back', run: next.info.run }).mockResolvedValueOnce(next);
+    await expect(client.activateExtensionProfile('home.yaml')).rejects.toThrow(matching
+        ? 'KERNEL_PROFILE_ROLLED_BACK' : 'KERNEL_PROFILE_ACTIVATION_FAILED');
+    expect(client.currentKernelSession().activeConfig).toBe(next.activeConfig);
+});
