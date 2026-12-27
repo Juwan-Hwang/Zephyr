@@ -2,7 +2,8 @@
 /**
  * The exit address ("show IP address" in Settings, off by default): what
  * sites see while the current node is in use, looked up by the backend
- * through the proxy (ip-info.com, Cloudflare's trace as the fallback).
+ * through the proxy (ip-info.com; Cloudflare's speed-test metadata, then its
+ * trace, as the fallbacks).
  *
  * - Nothing is looked up while the setting is off; turning it off drops
  *   every result (resetExitIp).
