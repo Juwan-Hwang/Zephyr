@@ -61,7 +61,7 @@ impl ManagedPlan {
         app: &AppHandle,
         id: Uuid,
         admission: super::Admission,
-        text: Option<Arc<crate::kernel::state::AcceptedText>>,
+        source_text: Option<Arc<crate::kernel::state::AcceptedText>>,
         accepted_stale: bool,
     ) -> Result<Self, Error> {
         eligible(app)?;
@@ -77,7 +77,7 @@ impl ManagedPlan {
         };
         let key = crypto::kernel_snapshot_key().ok_or(Issue::Recovery)?;
         if let Delivery::Reselect(plan) = change.delivery {
-            if text.is_some() || accepted_stale || !admission.files.is_empty() {
+            if source_text.is_some() || accepted_stale || !admission.files.is_empty() {
                 return Err(Issue::Stale.into());
             }
             let candidate = ManagedCandidate::from_pending(
@@ -98,7 +98,7 @@ impl ManagedPlan {
                 candidate,
             });
         }
-        let text = text.ok_or(Issue::RebuildProfile)?;
+        let text = source_text.ok_or(Issue::RebuildProfile)?;
         let original = text
             .profile
             .as_ref()
@@ -111,7 +111,12 @@ impl ManagedPlan {
                 decision: Decision::CheckPassed(checked),
             } => (request, Pending::Clash(checked)),
             Delivery::Routed { request, candidate } => (request, Pending::Routed(candidate)),
-            _ => return Err(Issue::CheckOnly.into()),
+            Delivery::Native { .. }
+            | Delivery::Reselect(_)
+            | Delivery::Managed {
+                decision: Decision::Retain(_),
+                ..
+            } => return Err(Issue::CheckOnly.into()),
         };
         let mut binding = match &pending {
             Pending::Clash(checked) => checked.binding(

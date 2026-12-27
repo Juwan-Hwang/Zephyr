@@ -29,7 +29,7 @@ fn invalid() -> io::Error {
 }
 
 impl Candidate {
-    pub(crate) fn receipt(&self) -> &CheckedConfig {
+    pub(crate) const fn receipt(&self) -> &CheckedConfig {
         &self.checked
     }
 

@@ -318,6 +318,7 @@ pub(super) async fn read_selectors(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
 pub(super) enum Target<'a> {
     Exact(KernelKind),
     Preference(&'a crate::core_manager::core::kernel_preference::Change),
@@ -326,7 +327,7 @@ pub(super) enum Target<'a> {
 #[cfg(target_os = "linux")]
 pub(super) fn switch_request(
     app: &AppHandle,
-    target: Target<'_>,
+    requested: Target<'_>,
     base: Base,
     active: &dyn Fn() -> bool,
 ) -> Result<(managed::Request, Arc<crate::kernel::state::AcceptedText>), Issue> {
@@ -336,7 +337,7 @@ pub(super) fn switch_request(
     let snapshot = Snapshot::capture(&state, base)?;
     let capture = Capture::read(&state).ok_or(Issue::RebuildProfile)?;
     drop(state);
-    let (target, preference) = match target {
+    let (target, preference) = match requested {
         Target::Exact(kind) => (kind, None),
         Target::Preference(change) => {
             let (edit, kind) = super::cold::preference::resolve(app, &snapshot.profile, change)?;

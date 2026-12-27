@@ -194,17 +194,17 @@ fn prepare(
     let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
     let family =
         kernel_preference::canonical_family(&paths, &profile).map_err(|_profile| Issue::Read)?;
-    let previous = if let Some(expected) = expected {
+    let source_profile = if let Some(requested) = expected {
         let origin = Previous::read(app, base, &profile)?;
         let old = kernel_preference::canonical_family(&paths, &origin.name)
             .map_err(|_profile| Issue::Read)?;
-        Some((origin, old, expected))
+        Some((origin, old, requested))
     } else {
         None
     };
     let state = app.state::<SettingsState>();
     let mut settings = state.0.lock().map_err(|_lock| Issue::Unavailable)?.clone();
-    let activation = if let Some((previous, old, kind)) = previous {
+    let activation = if let Some((previous, old, kind)) = source_profile {
         if settings.kernel.for_profile(family).kind != kind {
             return Err(Issue::Stale);
         }
@@ -263,7 +263,7 @@ fn prepare(
     Ok((request, Arc::new(text)))
 }
 
-fn preparation_issue(error: managed::Error) -> Issue {
+const fn preparation_issue(error: managed::Error) -> Issue {
     match error {
         managed::Error::State(issue) => issue,
         managed::Error::Prepare(_) => Issue::Check,
@@ -287,7 +287,9 @@ fn wait_for_predecessor(
         let Some(session) = core.extension_session() else {
             return Ok(());
         };
-        session.snapshot
+        let previous = session.snapshot;
+        drop(core);
+        previous
     };
     let home = super::install::root(app).map_err(|_paths| Issue::Unavailable)?;
     loop {
@@ -306,7 +308,11 @@ fn wait_for_predecessor(
                 match journal.resume() {
                     Resume::Normal => return Ok(()),
                     Resume::VerifyTarget => (),
-                    _ => return Err(Issue::Busy),
+                    Resume::Stopped
+                    | Resume::Discard(_)
+                    | Resume::RollBack
+                    | Resume::VerifyRestore(_)
+                    | Resume::Repair => return Err(Issue::Busy),
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
@@ -336,7 +342,7 @@ fn claim(
     let claim = previews.plans.claim(NATIVE, id.as_u128())?;
     let current = match &claim.candidate().delivery {
         Delivery::Managed { request, .. } | Delivery::Routed { request, .. } => Arc::clone(request),
-        _ => return Err(Issue::Selection),
+        Delivery::Native { .. } | Delivery::Reselect(_) => return Err(Issue::Selection),
     };
     if current.activation.is_some() {
         wait_for_predecessor(app, claim.candidate().base, || {

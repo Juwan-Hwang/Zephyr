@@ -515,6 +515,7 @@ fn subscribe(
             .get(&kind)
             .ok_or("KERNEL_STORE_BUSY")?
             .subscribe();
+        drop(state);
         (started, completion)
     };
     if let Some((worker, interrupt, request)) = started {

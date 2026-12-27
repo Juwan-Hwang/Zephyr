@@ -99,7 +99,12 @@ impl Switch {
                 Vec::new(),
                 candidate.receipt().identity().version.raw.as_str(),
             ),
-            _ => return Err(Issue::CheckOnly.into()),
+            Delivery::Native { .. }
+            | Delivery::Reselect(_)
+            | Delivery::Managed {
+                decision: Decision::Retain(_),
+                ..
+            } => return Err(Issue::CheckOnly.into()),
         };
         if request.intent != Intent::Activate {
             return Err(Issue::CheckOnly.into());

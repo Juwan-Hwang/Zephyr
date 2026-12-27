@@ -188,9 +188,9 @@ impl Session<'_> {
     #[cfg(target_os = "linux")]
     pub(crate) async fn automatic<'a>(
         &self,
-        groups: impl Iterator<Item = &'a Group>,
+        candidates: impl Iterator<Item = &'a Group>,
     ) -> Option<()> {
-        let mut groups = groups.peekable();
+        let mut groups = candidates.peekable();
         if groups.peek().is_none() {
             return Some(());
         }

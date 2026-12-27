@@ -63,13 +63,15 @@ impl Plan {
                 return Err(Issue::Selection);
             };
             let prior = foreground::Capture::read(&core, base.network).ok_or(Issue::Stale)?;
-            (
+            let captured = (
                 session.snapshot,
                 binding.clone(),
                 Arc::clone(document),
                 access.clone(),
                 prior,
-            )
+            );
+            drop(core);
+            captured
         };
         let choices = edited(&document, group, member)?;
         if !active() {

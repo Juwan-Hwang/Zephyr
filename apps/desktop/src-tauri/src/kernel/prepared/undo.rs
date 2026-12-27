@@ -80,9 +80,11 @@ impl Undo {
                 if !reversible {
                     return Err(Issue::Recovery);
                 }
-                Some(binding.clone())
+                Some(binding.as_ref().clone())
             }
-            _ => None,
+            RecoveryAccess::Bundled(_)
+            | RecoveryAccess::Native(_)
+            | RecoveryAccess::Managed { .. } => None,
         };
         let name = match &fallback.access {
             RecoveryAccess::Bundled(_) => zephyr_kernel::KernelKind::Mihomo.id(),
@@ -181,7 +183,12 @@ impl Undo {
             .map_err(|_check| Issue::Recovery)
     }
 
-    fn admit(&self, app: &AppHandle, origin: &Origin, plan: Destination) -> Result<Standby, Issue> {
+    fn admit(
+        &self,
+        app: &AppHandle,
+        origin: &Origin,
+        destination: Destination,
+    ) -> Result<Standby, Issue> {
         let slot = app.state::<CoreState>();
         let core = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
         if Instant::now() >= self.expires || origin.current(&core)? != Some(self.current) {
@@ -192,7 +199,7 @@ impl Undo {
             .and_then(crate::kernel::supervisor::ManagedChild::identity)
             .ok_or(Issue::Unconfirmed)?;
         drop(core);
-        match plan {
+        match destination {
             Destination::Reversing(plan) => plan
                 .admit(app, self.reversal.as_ref().ok_or(Issue::Stale)?, retiring)
                 .map_err(|_check| Issue::Stale),
@@ -264,6 +271,8 @@ impl Undo {
             Ok(())
         })?;
         native::startup::released(app, &mut store, restored)?;
+        drop(store);
+        drop(lifecycle);
         Ok(owner.run)
     }
 }

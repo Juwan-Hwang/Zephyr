@@ -139,7 +139,7 @@ impl Admitted {
 
 impl Candidate {
     /// The shared journal tracks its own admission file pins. In both paths
-    /// primary_command verifies the checked directory again before spawn.
+    /// `primary_command` verifies the checked directory again before spawn.
     pub(super) async fn start(
         self,
         supervisor: &Supervisor,
@@ -290,7 +290,7 @@ impl ManagedChild {
     pub async fn balancer(
         &self,
         owner: ProcessOwner,
-        group: usize,
+        slot: usize,
         action: Action,
         deadline: Instant,
         active: &(dyn Fn() -> bool + Sync),
@@ -299,7 +299,7 @@ impl ManagedChild {
         let group = control
             .document
             .controls()
-            .get(&group)
+            .get(&slot)
             .ok_or(DispatchError::Unsent)?;
         let _guard = timeout_at(deadline, control.serial.lock())
             .await

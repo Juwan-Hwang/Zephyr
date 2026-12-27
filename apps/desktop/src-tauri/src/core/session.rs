@@ -70,7 +70,7 @@ pub(crate) enum RecoveryAccess {
     Native(NativeBinding),
     #[cfg(target_os = "linux")]
     Managed {
-        binding: Binding,
+        binding: Box<Binding>,
         receipt: std::sync::Arc<zephyr_kernel_install::BuildReceipt>,
         access: ManagedAccess,
     },
@@ -110,7 +110,7 @@ impl RecoverySources {
 
 impl ExtensionSession {
     #[cfg(target_os = "linux")]
-    pub(crate) fn has_live_fallback(&self) -> bool {
+    pub(crate) const fn has_live_fallback(&self) -> bool {
         matches!(self.fallback, Some(RecoveryFallback::Live(_)))
     }
 
@@ -140,7 +140,7 @@ impl ExtensionSession {
                 access,
                 ..
             } => RecoveryAccess::Managed {
-                binding: binding.clone(),
+                binding: Box::new(binding.clone()),
                 receipt: std::sync::Arc::clone(receipt),
                 access: access.clone(),
             },

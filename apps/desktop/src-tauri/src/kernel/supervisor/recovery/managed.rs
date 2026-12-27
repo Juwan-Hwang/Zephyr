@@ -287,20 +287,20 @@ impl Supervisor {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let runtime = tokio::runtime::Handle::current();
         let (child, receipt, protocol, facts) = match delivery {
-            Delivery::Clash(delivery) => {
-                if binding.profile != delivery.audited.profile_id()
-                    || binding.build.as_ref() != delivery.checked.identity()
+            Delivery::Clash(clash) => {
+                if binding.profile != clash.audited.profile_id()
+                    || binding.build.as_ref() != clash.checked.identity()
                 {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
-                let receipt = delivery.checked.receipt();
-                let child = self.monitored(delivery.checked, owner)?;
+                let receipt = clash.checked.receipt();
+                let child = self.monitored(clash.checked, owner)?;
                 let facts = runtime
-                    .block_on(child.confirm_managed(owner, Arc::clone(&delivery.audited), deadline))
+                    .block_on(child.confirm_managed(owner, Arc::clone(&clash.audited), deadline))
                     .ok_or(io::ErrorKind::TimedOut)?;
                 let protocol = Protocol::Clash {
-                    audited: delivery.audited,
-                    effective: delivery.effective,
+                    audited: clash.audited,
+                    effective: clash.effective,
                 };
                 (child, receipt, protocol, facts)
             }

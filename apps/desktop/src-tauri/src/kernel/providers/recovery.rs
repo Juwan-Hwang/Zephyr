@@ -273,9 +273,12 @@ impl Saved {
         if self.binding() != expected || expected.build.as_ref() != build.identity() {
             return Err(invalid());
         }
-        let Self { image, context } = self;
+        let Self {
+            image,
+            context: stored,
+        } = self;
         let probed = image.probe(build, active)?;
-        let context = match context {
+        let context = match stored {
             Context::Clash(value) => value,
             #[cfg(target_os = "linux")]
             Context::Routed(value) => {

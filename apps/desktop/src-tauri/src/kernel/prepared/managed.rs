@@ -115,7 +115,7 @@ impl Review {
     }
 
     #[cfg(target_os = "linux")]
-    fn routed(intent: Intent, count: usize, changed: usize) -> Self {
+    const fn routed(intent: Intent, count: usize, changed: usize) -> Self {
         Self {
             intent,
             retain: false,
@@ -334,7 +334,9 @@ impl Operation {
                             pair,
                         )
                     }
-                    _ => None,
+                    providers::Selections::Profile(_)
+                    | providers::Selections::Managed(_)
+                    | providers::Selections::Bundled(_) => None,
                 }
                 .ok_or(Issue::Selection)?;
                 let candidate = Candidate::prepare(build, &text, mixed, &choices, &active)

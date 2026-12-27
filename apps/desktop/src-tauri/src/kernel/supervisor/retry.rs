@@ -374,7 +374,7 @@ impl RetryRequest {
                     store,
                     key,
                     |saved| {
-                        if saved != binding {
+                        if saved != binding.as_ref() {
                             return Err(std::io::ErrorKind::InvalidData.into());
                         }
                         (access.authorize)(saved)?;
@@ -720,7 +720,7 @@ impl FallbackCheck<'_> {
                 receipt,
             } => {
                 let saved = Saved::open(store, self.key, old.id)?;
-                if saved.binding() != binding {
+                if saved.binding() != binding.as_ref() {
                     return Err(ErrorKind::InvalidData.into());
                 }
                 match projection {
