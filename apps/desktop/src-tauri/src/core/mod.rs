@@ -444,6 +444,8 @@ pub struct AppPaths {
 /// Controller and profile data stay on the authorized session channel.
 #[derive(Default, serde::Serialize)]
 pub struct CoreStartResult {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
     pub run: Option<RunRef>,
     /// `true` when `start_core` reused an already-running core instance on the
     /// same config (e.g. lightweight-mode reopen or `WebView2` crash recovery)

@@ -402,7 +402,7 @@ async function startCoreAndConfigure() {
     const tStartCore = performance.now();
     const configPath = settings.last_config || 'config.yaml';
     const customArgs = settings.custom_args || [];
-    apiLogger.info(`[Zephyr] calling start_core (config=${configPath})`);
+    apiLogger.info('[Zephyr] calling start_core');
     const startArgs = { configPath, customArgs };
     let coreResult;
     try {
@@ -411,7 +411,7 @@ async function startCoreAndConfigure() {
       // The ordinary scheduler declines to start over a recovered extension.
       // Only attach to the published run. Never apply the bundled overlays.
       const live = await refreshKernelSession();
-      if (live?.info.run && (live.info.native || live.info.evidence.level === 'managed_ready')) {
+      if (live?.info.run && (live.info.native || ['managed_ready', 'routed_ready'].includes(live.info.evidence.level))) {
         windowReattached = true;
         appStore.set('noSubscription', live.activeConfig === null);
         noteRunningProfile(live.activeConfig);
@@ -422,6 +422,12 @@ async function startCoreAndConfigure() {
     apiLogger.info(`[Zephyr] start_core: +${(performance.now() - tStartCore).toFixed(0)}ms`);
 
     coreResult = await attachStartedCore(coreResult);
+    if (coreResult.managed) {
+      windowReattached = true;
+      appStore.set('noSubscription', false);
+      noteRunningProfile(coreResult.active_config);
+      return true;
+    }
     // If start_core silently fell back (requested config doesn't exist),
     // correct last_config to the actually loaded file.
     if (coreResult.active_config && coreResult.active_config !== configPath) {

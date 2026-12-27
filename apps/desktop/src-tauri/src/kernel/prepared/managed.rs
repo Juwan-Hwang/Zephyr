@@ -284,11 +284,7 @@ impl Operation {
                     return Err(Issue::Cancelled);
                 }
                 base.require(Base::read(&app)?)?;
-                let providers::Selections::Bundled(live) = &request.input.selections else {
-                    return Err(Issue::Selection);
-                };
                 if !matches!(request.intent, Intent::Activate | Intent::Check)
-                    || request.selection_revision != Some(live.revision())
                     || request.build.is_some()
                     || !request.files.is_empty()
                     || !request.private_urls.is_empty()
@@ -298,8 +294,27 @@ impl Operation {
                     return Err(Issue::Selection);
                 }
                 let speed = request.input.speed.as_ref().map(providers::Speed::proof);
-                let (text, mixed, choices) =
-                    live.routed_input(speed.as_ref()).ok_or(Issue::Selection)?;
+                let (text, mixed, choices) = match &request.input.selections {
+                    providers::Selections::Bundled(live)
+                        if request.selection_revision == Some(live.revision()) =>
+                    {
+                        live.routed_input(speed.as_ref())
+                    }
+                    providers::Selections::Profile(saved)
+                        if base.run.is_none() && request.selection_revision.is_none() =>
+                    {
+                        let pair = saved
+                            .as_ref()
+                            .map(|(group, member)| (group.as_str(), member.as_str()));
+                        zephyr_kernel::xray::render::profile_input(
+                            &request.input.source,
+                            speed.as_ref(),
+                            pair,
+                        )
+                    }
+                    _ => None,
+                }
+                .ok_or(Issue::Selection)?;
                 let candidate = Candidate::prepare(build, &text, mixed, &choices, &active)
                     .map_err(|failure| match failure {
                         Failure::Cancelled => Issue::Cancelled,

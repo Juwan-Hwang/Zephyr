@@ -1817,11 +1817,15 @@ export async function attachStartedCore(receipt) {
   const session = await refreshKernelSession({ invalidate: true, receipt: expected });
   const run = session?.info.run;
   if (!session || session !== published || !validRun(expected) || !validRun(run)
-      || !covers(expected, run) || !covers(run, expected) || session.info.caps?.control !== 'ClashMihomo') {
+      || !covers(expected, run) || !covers(run, expected)
+      || (receipt.managed === true
+        ? !session.activeConfig || session.info.native || !['managed_ready', 'routed_ready'].includes(session.info.evidence?.level)
+        : session.info.caps?.control !== 'ClashMihomo')) {
     throw new Error('Core start no longer confirmed');
   }
   return {
     run, kernel: session.info.kind, active_config: session.activeConfig,
+    ...(receipt.managed === true && { managed: true }),
     already_running: receipt.already_running === true,
     prism_already_applied: receipt.prism_already_applied === true,
   };

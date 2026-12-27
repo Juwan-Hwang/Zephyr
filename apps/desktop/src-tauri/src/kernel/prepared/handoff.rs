@@ -28,6 +28,10 @@ use zephyr_kernel::recovery::{Journal, Resume};
 use zephyr_kernel_install::{plans::AdmissionTicket, recovery::Store};
 
 enum Source {
+    Profile {
+        request: Arc<Request>,
+        files: Vec<ProviderFile>,
+    },
     Bundled {
         request: Arc<Request>,
         files: Vec<ProviderFile>,
@@ -139,14 +143,28 @@ impl ManagedPlan {
             ManagedCandidate::from_pending(original, pending, &key, owner, binding.clone())
                 .map_err(|_check| Issue::Check)?;
         ticket.check().map_err(Issue::from)?;
-        Ok(Self {
-            ticket,
-            base,
-            source: Source::Bundled {
+        let source = if matches!(
+            request.input.selections,
+            super::providers::Selections::Profile(_)
+        ) {
+            if base.run.is_some() || request.preference.is_some() || accepted_stale {
+                return Err(Issue::Stale.into());
+            }
+            Source::Profile {
+                request,
+                files: admission.files,
+            }
+        } else {
+            Source::Bundled {
                 request,
                 files: admission.files,
                 text,
-            },
+            }
+        };
+        Ok(Self {
+            ticket,
+            base,
+            source,
             binding,
             accepted_stale,
             candidate,
@@ -199,8 +217,14 @@ impl ManagedPlan {
             authorize(&binding).map_err(|_denied| Issue::Privilege)?;
             prior.origin.reconfirm()?;
             let applying = lifecycle.with_config(|| {
-                if let Source::Bundled { request, files, .. } = &source {
-                    super::cold::confirm_switch(app, request)?;
+                if let Source::Profile { request, files } | Source::Bundled { request, files, .. } =
+                    &source
+                {
+                    if matches!(source, Source::Profile { .. }) {
+                        super::profile::confirm(app, request)?;
+                    } else {
+                        super::cold::confirm_switch(app, request)?;
+                    }
                     ProviderFile::confirm_batch(files, &request.home)
                         .map_err(|_file| Issue::Stale)?;
                 }

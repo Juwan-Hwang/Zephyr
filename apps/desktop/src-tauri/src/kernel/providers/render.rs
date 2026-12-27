@@ -139,6 +139,14 @@ impl KeyInputs {
     ) -> Result<Render, Issue> {
         let bound = pending.bind(rules.contents()).map_err(Issue::Rule)?;
         let (template, choices) = match &self.input.selections {
+            #[cfg(target_os = "linux")]
+            super::Selections::Profile(saved) => {
+                let pair = saved
+                    .as_ref()
+                    .map(|(group, member)| (group.as_str(), member.as_str()));
+                let (audit, verified) = bound.finish_profile(pair).map_err(Issue::Audit)?;
+                (audit, verified.into())
+            }
             super::Selections::Managed(existing) => (
                 bound.finish(existing).map_err(Issue::Audit)?,
                 Arc::clone(existing),

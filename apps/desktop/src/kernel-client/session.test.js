@@ -457,6 +457,27 @@ describe('ordinary start receipt', () => {
         return result;
     }
 
+    it.each(['managed_ready', 'routed_ready'])('requires a matching managed startup receipt for %s', async level => {
+        const live = snapshot(8);
+        live.activeConfig = 'verified.yaml';
+        if (level === 'routed_ready') {
+            live.controller = null;
+            live.info.kind = 'example';
+            live.info.caps = { kind: 'example', control: 'LocalRpc' };
+            live.info.evidence = { level };
+        }
+        const invoke = vi.fn().mockResolvedValue(live);
+        await setup(invoke);
+        const api = await import('../api.js');
+        const run = live.info.run;
+        await expect(api.attachStartedCore({ run })).rejects.toThrow('no longer confirmed');
+        await expect(api.attachStartedCore({ run, managed: true })).resolves.toMatchObject({
+            run, managed: true, active_config: 'verified.yaml', kernel: live.info.kind,
+        });
+        await expect(api.attachStartedCore({ run: ordinary(7).info.run, managed: true })).rejects.toThrow('no longer confirmed');
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
     it('sends the approved run and profile without adopting a retired edit', async () => {
         const live = ordinary(8);
         const invoke = vi.fn().mockResolvedValueOnce(live).mockResolvedValue({ hot_reload_success: false });

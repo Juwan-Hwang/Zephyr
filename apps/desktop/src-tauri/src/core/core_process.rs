@@ -1348,7 +1348,7 @@ pub fn managed_core_exe_path(app: &AppHandle) -> Option<PathBuf> {
     })
 }
 
-pub(super) fn generate_secret() -> String {
+pub(crate) fn generate_secret() -> String {
     rand::rng()
         .sample_iter(rand::distr::Alphanumeric)
         .take(32)
@@ -4252,6 +4252,7 @@ where
 /// user-facing error string, preventing the entire app from crashing.
 #[tauri::command]
 pub async fn start_core(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, CoreState>,
     config_path: String,
@@ -4262,7 +4263,17 @@ pub async fn start_core(
     if let Some(retry) = tun_retry {
         return catch_start_panic(retry.restart(app, state)).await;
     }
-    catch_start_panic(start_core_inner(
+    #[cfg(target_os = "linux")]
+    let saved = (!force.unwrap_or(false)
+        && custom_args.is_empty()
+        && crate::kernel::commands::main_document(
+            window.label(),
+            &window.url().map_err(|_| "denied")?,
+        ))
+    .then(|| (app.clone(), config_path.clone(), user_stop_count()));
+    #[cfg(not(target_os = "linux"))]
+    let _ = window;
+    let result = catch_start_panic(start_core_inner(
         app,
         state,
         config_path,
@@ -4270,7 +4281,17 @@ pub async fn start_core(
         None,
         force,
     ))
-    .await
+    .await;
+    #[cfg(target_os = "linux")]
+    if matches!(&result, Err(error) if error == "KERNEL_HANDOFF_REQUIRED") {
+        if let Some((app, profile, stop)) = saved {
+            return catch_start_panic(Box::pin(crate::kernel::prepared::profile::launch(
+                app, profile, stop,
+            )))
+            .await;
+        }
+    }
+    result
 }
 
 /// A queued wake cannot restart a different process, a new delivery on the

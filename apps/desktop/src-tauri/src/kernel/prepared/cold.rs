@@ -91,7 +91,7 @@ fn pinned(settings: &Settings, kind: KernelKind) -> bool {
             == KernelChannel::Pinned
 }
 
-fn host_revision(
+pub(super) fn host_revision(
     settings: &Settings,
     profile: &str,
     override_kind: Option<KernelKind>,
@@ -157,7 +157,7 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
         super::providers::Selections::Bundled(_) => {
             switch_to(&settings, &request.profile, choice, request.target)
         }
-        super::providers::Selections::Managed(_) => {
+        super::providers::Selections::Managed(_) | super::providers::Selections::Profile(_) => {
             host_revision(&settings, &request.profile, choice, request.target)
         }
     };
@@ -205,7 +205,7 @@ fn source(
     Ok(file)
 }
 
-fn read_profile(
+pub(super) fn read_profile(
     home: &Path,
     profile: &str,
     active: &dyn Fn() -> bool,
