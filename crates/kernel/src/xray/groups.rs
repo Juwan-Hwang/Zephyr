@@ -434,6 +434,12 @@ rules:
                     .and_then(Value::as_str),
                 Some(chosen.as_str())
             );
+            assert_eq!(
+                projection
+                    .verify_rules(&source.rules, &output)
+                    .map_err(|_issue| "rules")?,
+                [(0, 0), (1, 1), (2, 2)]
+            );
             let controls = projection.bind(&output).map_err(|_issue| "bind")?;
             assert!(controls.keys().copied().eq([1, 2]));
             for pointer in [
@@ -450,6 +456,43 @@ rules:
             }
         }
         assert_eq!(source.groups.first().ok_or("first")?.members, ["a", "aa"]);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_rules_keep_sources_rejection_and_explicit_final() -> Result<(), &'static str> {
+        let input = SOURCE.replace(
+            "  - MATCH,Combined",
+            "  - DOMAIN-SUFFIX,blocked.invalid,REJECT
+  - MATCH,DIRECT",
+        );
+        let source = profile(&input)?;
+        let mut working = source.clone();
+        let projection =
+            Projection::project(&mut working, &BTreeMap::new()).map_err(|_issue| "projection")?;
+        let mut output = render(&working)?;
+        assert_eq!(
+            projection.verify_rules(&source.rules, &output),
+            Ok(vec![(0, 0), (1, 2), (3, 3)])
+        );
+        for (path, replacement) in [
+            ("/routing/rules/1/outboundTag", "DIRECT"),
+            ("/routing/rules/1/domain/1", "full:blocked.invalid"),
+            ("/routing/rules/2/network", "tcp"),
+            ("/routing/domainStrategy", "IPOnDemand"),
+        ] {
+            let field = output.pointer_mut(path).ok_or("field")?;
+            let old = field.take();
+            *field = Value::from(replacement);
+            assert!(projection.verify_rules(&source.rules, &output).is_err());
+            *output.pointer_mut(path).ok_or("field")? = old;
+        }
+        output
+            .pointer_mut("/routing/rules")
+            .and_then(Value::as_array_mut)
+            .ok_or("rules")?
+            .pop();
+        assert!(projection.verify_rules(&source.rules, &output).is_err());
         Ok(())
     }
 

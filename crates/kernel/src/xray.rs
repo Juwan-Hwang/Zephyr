@@ -4,6 +4,8 @@
 pub mod control;
 #[cfg(feature = "xray")]
 pub mod groups;
+#[cfg(feature = "xray")]
+mod routes;
 
 use crate::{BuildFeatures, BuildIdentity, KernelKind, KernelVersion, Platform, ProbeSpec};
 
