@@ -72,8 +72,8 @@ impl Undo {
             _ => None,
         };
         let name = match &fallback.access {
-            RecoveryAccess::Bundled(_) => "mihomo",
-            RecoveryAccess::Native(_) => "the previous native sing-box configuration",
+            RecoveryAccess::Bundled(_) => zephyr_kernel::KernelKind::Mihomo.id(),
+            RecoveryAccess::Native(_) => "the previous unchanged native configuration",
             RecoveryAccess::Managed { binding, .. } => binding.build.kind.id(),
         };
         let edit = if reversal.is_some() {

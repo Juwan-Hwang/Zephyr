@@ -123,6 +123,43 @@ async function setup(invoke) {
 }
 
 describe('authorized session readback', () => {
+    it('binds undo to the exact live run, retaining the transport on cancellation', async () => {
+        const current = snapshot();
+        current.info.canUndoSwitch = true;
+        const blocked = { status: 'blocked', reason: { state: 'cancelled' } };
+        const restored = snapshot(5, 0, first);
+        const invoke = vi.fn().mockResolvedValueOnce(current).mockRejectedValueOnce(blocked)
+            .mockResolvedValueOnce(restored.info.run).mockResolvedValueOnce(restored);
+        const client = await setup(invoke);
+        const original = await client.refreshKernelSession();
+        const run = original.info.run;
+        await expect(client.undoKernelSwitch({ ...run, apply: 1 })).rejects.toThrow('Stale');
+        await expect(client.undoKernelSwitch(run)).rejects.toBe(blocked);
+        expect(client.currentKernelSession()).toBe(original);
+        expect(await client.undoKernelSwitch({ ...run, target: 'foreign' })).toBe(true);
+        expect(client.currentKernelSession().info.run).toEqual(restored.info.run);
+        expect(invoke.mock.calls.slice(1, 3)).toEqual([
+            ['undo_kernel_switch', { run }], ['undo_kernel_switch', { run }],
+        ]);
+        await expect(client.undoKernelSwitch(run)).rejects.toThrow('Stale');
+        expect(invoke).toHaveBeenCalledTimes(4);
+    });
+
+    it('ignores an undo receipt that arrives after another handoff', async () => {
+        const current = snapshot();
+        current.info.canUndoSwitch = true;
+        const late = Promise.withResolvers();
+        const invoke = vi.fn().mockResolvedValueOnce(current).mockReturnValueOnce(late.promise).mockResolvedValueOnce(snapshot(7));
+        const client = await setup(invoke);
+        const original = await client.refreshKernelSession();
+        const undo = client.undoKernelSwitch(original.info.run);
+        const latest = await client.refreshKernelSession();
+        late.resolve(snapshot(5).info.run);
+        expect(await undo).toBe(false);
+        expect(client.currentKernelSession()).toBe(latest);
+        expect(invoke).toHaveBeenCalledTimes(3);
+    });
+
     it.each([true, false])('ignores a superseded IPC completion (failed=%s)', async failed => {
         const pending = Promise.withResolvers();
         const invoke = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(snapshot());

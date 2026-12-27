@@ -1,5 +1,5 @@
 // @ts-check
-import { cancelKernelPreflight, currentKernelSession, preflightKernelPreference, preflightKernelSwitch, setDefaultKernel } from '../../kernel-client.js';
+import { cancelKernelPreflight, currentKernelSession, preflightKernelPreference, preflightKernelSwitch, setDefaultKernel, undoKernelSwitch } from '../../kernel-client.js';
 import { validRun } from '../../kernel-client/session.js';
 import { t } from '../../i18n.js';
 import { appStore } from '../state.js';
@@ -33,9 +33,33 @@ export function initKernelPreferences() {
         const session = currentKernelSession();
         if (!session || session.info !== appStore.get('kernelInfo')) return;
         const { info, activeConfig } = session;
-        if (info.runtimeUnconfirmed !== false || info.profileOverrideKnown !== true || !Array.isArray(info.families)
-            || !Array.isArray(info.handoffTargets) || !validRun(info.run) || info.native || !activeConfig) return;
+        if (info.runtimeUnconfirmed !== false || !validRun(info.run)) return;
         const current = () => generation === epoch && session === currentKernelSession();
+        if (info.canUndoSwitch === true) {
+            const undo = document.createElement('button');
+            undo.type = 'button';
+            undo.className = 'btn btn-secondary mb-2';
+            undo.textContent = t('kernelUndoSwitch');
+            undo.addEventListener('click', async () => {
+                if (!current() || undo.disabled) return;
+                undo.disabled = true;
+                discard?.();
+                try {
+                    await undoKernelSwitch(info.run);
+                } catch (error) {
+                    if (!(error && typeof error === 'object' && 'reason' in error && error.reason
+                        && typeof error.reason === 'object' && 'state' in error.reason && error.reason.state === 'cancelled')) {
+                        showNotification(t('kernelExtOperationError'), 'error');
+                    }
+                } finally {
+                    if (current()) undo.disabled = false;
+                }
+            });
+            root.append(undo);
+            root.hidden = false;
+        }
+        if (info.profileOverrideKnown !== true || !Array.isArray(info.families)
+            || !Array.isArray(info.handoffTargets) || info.native || !activeConfig) return;
         /** @type {Family[]} */
         const families = info.families.filter((/** @type {Family} */ f) => typeof f?.kind === 'string' && f.kind && f.displayName);
         const targets = families.filter(f => info.handoffTargets.includes(f.kind) && f.kind !== info.kind);

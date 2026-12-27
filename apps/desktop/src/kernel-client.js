@@ -271,6 +271,34 @@ export function switchKernel(planId) {
     return activatePlan(COMMANDS.SWITCH_KERNEL, planId);
 }
 
+/** The destination and any conditional preference edits stay with the host.
+ * @param {import('./kernel-client/session.js').RunRef} run
+ */
+export async function undoKernelSwitch(run) {
+    const info = currentKernelSession()?.info;
+    if (!validRun(run) || !validRun(info?.run) || info.canUndoSwitch !== true || info.runtimeUnconfirmed
+        || !covers(info.run, run) || !covers(run, info.run) || readingKernelSession() || coreReplacementInProgress()) {
+        throw new Error('Stale kernel session');
+    }
+    let receipt;
+    try {
+        receipt = await invoke(COMMANDS.UNDO_KERNEL_SWITCH, {
+            run: { session: run.session, instance: run.instance, apply: run.apply },
+        });
+        if (!validRun(receipt) || receipt.session !== run.session || receipt.instance <= run.instance) {
+            throw new Error('Invalid undo receipt');
+        }
+    } catch (error) {
+        if (!(error && typeof error === 'object' && 'status' in error && error.status === 'blocked')
+            && currentKernelSession()?.info === info) {
+            await refreshKernelSession({ invalidate: true, notify: true });
+        }
+        throw error;
+    }
+    const restored = await refreshKernelSession({ invalidate: true, receipt, notify: true });
+    return !!restored && validRun(restored.info.run) && covers(receipt, restored.info.run) && covers(restored.info.run, receipt);
+}
+
 /** @param {string} command
  * @param {string} planId
  */

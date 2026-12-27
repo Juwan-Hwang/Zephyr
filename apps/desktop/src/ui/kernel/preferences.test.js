@@ -4,7 +4,7 @@ import { initKernelPreferences } from './preferences.js';
 
 const client = vi.hoisted(() => ({
     cancelKernelPreflight: vi.fn(), currentKernelSession: vi.fn(), preflightKernelPreference: vi.fn(),
-    setDefaultKernel: vi.fn(), preflightKernelSwitch: vi.fn(), switchKernel: vi.fn(),
+    setDefaultKernel: vi.fn(), preflightKernelSwitch: vi.fn(), switchKernel: vi.fn(), undoKernelSwitch: vi.fn(),
 }));
 const notify = vi.hoisted(() => vi.fn());
 vi.mock('../../kernel-client.js', () => client);
@@ -40,6 +40,20 @@ afterEach(() => {
 
 it.each([{ runtimeUnconfirmed: true }, { native: true }, { run: null }, { profileOverrideKnown: false }, { handoffTargets: [] }])('does not offer unsupported handoffs for %o', info => {
     expect(mount(info).submit).toBeNull();
+});
+
+it.each([true, false])('offers a single run-bound undo for a confirmed predecessor (native=%s)', async native => {
+    const { submit } = mount({ native, canUndoSwitch: true, handoffTargets: [] });
+    expect(submit.textContent).toBe('kernelUndoSwitch');
+    client.undoKernelSwitch.mockRejectedValue({ status: 'blocked', reason: { state: 'cancelled' } });
+    submit.click();
+    submit.click();
+    await vi.waitFor(() => expect(submit.disabled).toBe(false));
+    expect(client.undoKernelSwitch.mock.calls).toEqual([[run]]);
+    expect(notify).not.toHaveBeenCalled();
+    client.currentKernelSession.mockReturnValue(null);
+    submit.click();
+    expect(client.undoKernelSwitch).toHaveBeenCalledTimes(1);
 });
 
 it.each(['profile', 'default', 'switch'])('prepares %s once and commits only the reviewed plan', async action => {
