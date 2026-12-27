@@ -460,6 +460,35 @@ describe('ordinary start receipt', () => {
         return result;
     }
 
+    it('sends the approved run and profile without adopting a retired edit', async () => {
+        const live = ordinary(8);
+        const invoke = vi.fn().mockResolvedValueOnce(live).mockResolvedValue({ hot_reload_success: false });
+        const client = await setup(invoke);
+        const api = await import('../api.js');
+        const patch = { 'allow-lan': false };
+        await expect(api.invoke('update_config', { patch })).rejects.toThrow('unavailable');
+        await client.refreshKernelSession();
+        for (const run of [null, {}, ordinary(7).info.run, { ...live.info.run, apply: 1 }]) {
+            await expect(api.invoke('update_config', { patch, run })).rejects.toThrow('unavailable');
+        }
+        expect(invoke).toHaveBeenCalledOnce();
+        await api.invoke('update_config', { patch });
+        expect(invoke).toHaveBeenLastCalledWith('update_config', { patch, run: live.info.run, expectProfile: 'verified.yaml' });
+        await api.invoke('update_config', { patch, expectProfile: '' });
+        expect(invoke).toHaveBeenLastCalledWith('update_config', { patch, run: live.info.run, expectProfile: '' });
+    });
+
+    it.each([snapshot(), { ...ordinary(8), info: { ...ordinary(8).info, federated: true } }])(
+        'refuses unpaired profile edits outside an ordinary session %#', async live => {
+            const invoke = vi.fn().mockResolvedValueOnce(live);
+            const client = await setup(invoke);
+            const api = await import('../api.js');
+            await client.refreshKernelSession();
+            await expect(api.invoke('update_config', { patch: {} })).rejects.toThrow('unavailable');
+            expect(invoke).toHaveBeenCalledOnce();
+            expect(fetch).not.toHaveBeenCalled();
+        });
+
     it('carries the pre-grant run and stop count across the final Linux TUN restart IPC', async () => {
         const live = ordinary(8);
         const invoke = vi.fn().mockResolvedValueOnce(live).mockRejectedValueOnce('TUN_RECORD_RETIRED').mockResolvedValueOnce(ordinary(9));

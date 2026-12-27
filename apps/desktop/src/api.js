@@ -193,6 +193,15 @@ function invoke(cmd, args) {
   if (!_t?.invoke) throw new Error('[API] Tauri IPC not available');
   if (!reloadCommands.has(cmd)) return _t.invoke(cmd, args);
   const run = bundledWriteRun();
+  if (cmd === COMMANDS.UPDATE_CONFIG) {
+    // A queued edit may already carry the run visible when the user edited.
+    // Never upgrade a retired edit to the session at the head of the queue.
+    if (!run || published?.info.federated || (args && hasOwn(args, 'run')
+        && (!validRun(args.run) || !ownsWriteRun(args.run)))) {
+      return Promise.reject(new ApiError('Configuration update unavailable for this session'));
+    }
+    args = { ...args, run, expectProfile: args?.expectProfile ?? published?.activeConfig ?? '' };
+  }
   const result = _t.invoke(cmd, args);
   if (!run && cmd !== COMMANDS.APPLY_RUNTIME_DNS) return result;
   // A subsequent selection restore must target the confirmed PUT. A missed

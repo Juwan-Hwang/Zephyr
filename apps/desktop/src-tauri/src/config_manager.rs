@@ -945,13 +945,22 @@ pub fn reload_client(timeout: std::time::Duration) -> Result<reqwest::Client, St
 }
 
 #[tauri::command]
-pub async fn update_config(
+pub(crate) async fn update_config(
     app: AppHandle,
+    window: tauri::WebviewWindow,
+    run: crate::kernel::commands::ExpectedRun,
     state: State<'_, CoreState>,
     patch: JsonValue,
     expect_profile: Option<String>,
     expect_rules: Option<JsonValue>,
 ) -> Result<ConfigUpdateResult, String> {
+    let receipt = crate::kernel::commands::BundledWrite::capture(
+        &window,
+        run,
+        #[cfg(target_os = "macos")]
+        &state,
+    )
+    .await?;
     if !patch.is_object() {
         return Err("Config patch must be an object of config keys".to_owned());
     }
@@ -976,6 +985,7 @@ pub async fn update_config(
         return Err(crate::core_manager::CORE_ALREADY_STARTING.to_owned());
     };
 
+    let mode_guard = crate::core_manager::core::subscription::lock_mode_for_user().await?;
     // A patch checked against one profile (rules validated in it) is not
     // saved once a start brought up another: checked here, under the lock,
     // so no start can land between this check and the writes.
@@ -983,6 +993,9 @@ pub async fn update_config(
     // block every later save.
     let (recorded_profile, checked_instance) = {
         let core = crate::backend_event::lock_best_effort(&state.0);
+        if !receipt.current(&core) {
+            return Err(PROFILE_CHANGED_MEANWHILE.to_owned());
+        }
         (core.last_config_path().map(String::from), core.started_at())
     };
     if profile_changed_meanwhile(expect_profile.as_deref(), recorded_profile.as_deref()) {
@@ -1003,6 +1016,8 @@ pub async fn update_config(
     let profile_at_check = recorded_profile.clone();
     let saved = tokio::task::spawn_blocking(move || {
         let _run_config = lock_run_config_within(RUN_CONFIG_WAIT)?;
+        #[cfg(target_os = "linux")]
+        crate::kernel::supervisor::federation::require_standalone(&blocking_app)?;
         // Numbered under the run-config lock, as a Prism reload numbers its
         // own: the revisions follow the order the run config is written, so
         // the reload of the last written file keeps its listener recorded
@@ -1037,6 +1052,9 @@ pub async fn update_config(
         let core_state = tauri::Manager::state::<CoreState>(&blocking_app);
         let (current_instance, accepted) = {
             let core = crate::backend_event::lock_best_effort(&core_state.0);
+            if !receipt.current(&core) || core.last_config_path() != profile_at_check.as_deref() {
+                return Err(PROFILE_CHANGED_MEANWHILE.to_owned());
+            }
             (core.started_at(), core.profile_input())
         };
         let io = SettingsIo::new(
@@ -1138,6 +1156,7 @@ pub async fn update_config(
             )?,
         };
         Ok::<_, String>((
+            (start_guard, mode_guard),
             (io, source),
             current_yaml,
             profile_save,
@@ -1149,10 +1168,19 @@ pub async fn update_config(
     })
     .await
     .map_err(|e| format!("Config update task failed: {e}"))??;
-    let ((io, source), saved_yaml, profile_save, port, secret, config_guard, reload_revision) =
-        saved;
+    let (
+        (start_guard, mode_guard),
+        (io, source),
+        saved_yaml,
+        profile_save,
+        port,
+        secret,
+        config_guard,
+        reload_revision,
+    ) = saved;
     let Some(current_yaml) = saved_yaml else {
         drop(config_guard);
+        drop(mode_guard);
         drop(start_guard);
         let mut result = stopped_config_update_result(&profile_save);
         result.reload_revision = Some(reload_revision);
@@ -1262,6 +1290,7 @@ pub async fn update_config(
     // the file. The core is asked for its listener below without the lock
     // (a few seconds more would push a waiting start past its timeout); the
     // endpoint is recorded only for the core the reload went to.
+    drop(mode_guard);
     drop(start_guard);
     match sent {
         Ok(res) => {

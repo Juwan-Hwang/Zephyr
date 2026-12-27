@@ -526,6 +526,55 @@ pub(crate) async fn get_kernel_session(
 
 pub(crate) const STALE_WRITE: &str = "Core configuration changed before the proxy switch";
 
+/// Capture before waiting and verify under the run-config lock before
+/// changing either files or the controller.
+pub(crate) struct BundledWrite {
+    expected: ExpectedRun,
+    stop: u64,
+    #[cfg(target_os = "macos")]
+    root: Option<(RunRef, super::supervisor::OwnedPid, Controller)>,
+}
+
+impl BundledWrite {
+    pub(crate) async fn capture(
+        window: &tauri::WebviewWindow,
+        expected: ExpectedRun,
+        #[cfg(target_os = "macos")] state: &CoreState,
+    ) -> Result<Self, String> {
+        let url = window.url().map_err(|_error| "unavailable")?;
+        if !main_document(window.label(), &url) {
+            return Err("denied".to_owned());
+        }
+        Ok(Self {
+            expected,
+            stop: crate::core_manager::core::core_process::user_stop_count(),
+            #[cfg(target_os = "macos")]
+            root: privileged(state).await?,
+        })
+    }
+
+    pub(crate) fn current(&self, core: &CoreData) -> bool {
+        use crate::core_manager::core::core_process::user_stopped_since;
+        let Some(run) = self.expected.bundled(core) else {
+            return false;
+        };
+        if user_stopped_since(self.stop) || crate::prism::pipeline::core_start_in_progress() {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((verified, owner, controller)) = &self.root {
+            return run == *verified
+                && core.privileged_owner() == Some(*owner)
+                && core.process().is_none()
+                && core.last_port() == Some(controller.port)
+                && core.last_secret() == controller.secret
+                && crate::core_manager::core::tun_manager::is_tun_mode();
+        }
+        core.process()
+            .is_some_and(|child| child.bundled_current(run))
+    }
+}
+
 /// Serialize an interactive write with replacement, subscription restore and
 /// synchronous Prism writers, in that order. Move both outer guards into the
 /// worker so cancelling the IPC future cannot release them during the PUT.
@@ -538,20 +587,16 @@ pub(crate) async fn write_bundled<T: Send + 'static>(
         + Send
         + 'static,
 ) -> Result<T, String> {
-    use crate::core_manager::core::{
-        core_process::{user_stop_count, user_stopped_since},
-        subscription::lock_mode_for_user,
-        CORE_START_LOCK,
-    };
+    use crate::core_manager::core::{subscription::lock_mode_for_user, CORE_START_LOCK};
     use std::time::Duration;
     use tauri::Manager as _;
-    let url = window.url().map_err(|_error| "unavailable")?;
-    if !main_document(window.label(), &url) {
-        return Err("denied".to_owned());
-    }
-    let stop = user_stop_count();
-    #[cfg(target_os = "macos")]
-    let root = privileged(&app.state::<CoreState>()).await?;
+    let receipt = BundledWrite::capture(
+        &window,
+        expected,
+        #[cfg(target_os = "macos")]
+        &app.state::<CoreState>(),
+    )
+    .await?;
     let start = tokio::time::timeout(Duration::from_millis(1500), CORE_START_LOCK.lock())
         .await
         .map_err(|_timeout| STALE_WRITE)?;
@@ -561,28 +606,9 @@ pub(crate) async fn write_bundled<T: Send + 'static>(
         let _mode = mode;
         let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(3))?;
         let state = app.state::<CoreState>();
-        let authorized = |core: &CoreData| {
-            let Some(run) = expected.bundled(core) else {
-                return false;
-            };
-            if user_stopped_since(stop) || crate::prism::pipeline::core_start_in_progress() {
-                return false;
-            }
-            #[cfg(target_os = "macos")]
-            if let Some((verified, owner, controller)) = &root {
-                return run == *verified
-                    && core.privileged_owner() == Some(*owner)
-                    && core.process().is_none()
-                    && core.last_port() == Some(controller.port)
-                    && core.last_secret() == controller.secret
-                    && crate::core_manager::core::tun_manager::is_tun_mode();
-            }
-            core.process()
-                .is_some_and(|child| child.bundled_current(run))
-        };
         let controller = {
             let core = state.0.lock().map_err(|_lock| STALE_WRITE)?;
-            if !authorized(&core) {
+            if !receipt.current(&core) {
                 return Err(STALE_WRITE.to_owned());
             }
             Controller::new(core.last_port().ok_or(STALE_WRITE)?, core.last_secret())
@@ -591,11 +617,11 @@ pub(crate) async fn write_bundled<T: Send + 'static>(
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let peer = {
             let core = state.0.lock().map_err(|_lock| STALE_WRITE)?;
-            let run = expected.bundled(&core).ok_or(STALE_WRITE)?;
+            let run = receipt.expected.bundled(&core).ok_or(STALE_WRITE)?;
             match core.process() {
                 Some(child) => child.primary_peer(run),
                 #[cfg(target_os = "macos")]
-                None if root.is_some() => super::supervisor::PrimaryPeer::privileged(
+                None if receipt.root.is_some() => super::supervisor::PrimaryPeer::privileged(
                     run,
                     core.privileged_owner().ok_or(STALE_WRITE)?,
                 ),
@@ -604,7 +630,7 @@ pub(crate) async fn write_bundled<T: Send + 'static>(
         };
         let current = || {
             state.0.lock().is_ok_and(|core| {
-                authorized(&core)
+                receipt.current(&core)
                     && core.last_port() == Some(controller.port)
                     && core.last_secret() == controller.secret
             })
@@ -712,6 +738,14 @@ mod tests {
         let input = serde_json::to_value(first)?;
         let expected: ExpectedRun = serde_json::from_value(input.clone())?;
         assert_eq!(expected.bundled(&core), Some(first));
+        // A profile edit cannot use a matching run without a live process.
+        let receipt = BundledWrite {
+            expected: serde_json::from_value(input.clone())?,
+            stop: crate::core_manager::core::core_process::user_stop_count(),
+            #[cfg(target_os = "macos")]
+            root: None,
+        };
+        assert!(!receipt.current(&core));
         for field in ["session", "instance", "apply"] {
             let mut missing = input.clone();
             missing.as_object_mut().ok_or("no run")?.remove(field);
