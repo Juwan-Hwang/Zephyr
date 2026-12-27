@@ -1,0 +1,73 @@
+import subprocess
+import unittest
+from unittest.mock import patch
+
+from supervised import MODE, SLOTS, metrics, pins, summarize, trial
+
+
+BUILDS = pins('aarch64')
+
+
+def sample(slots):
+    row = {'primary': BUILDS[0].copy(), 'helper': None, 'mode': MODE, 'slots': slots,
+           'helpers_before': 0, 'native_first_us': 42}
+    if slots:
+        row.update(helper=BUILDS[1].copy(), helpers_reclaimed=0, idle_rss_kib=65_536, release_ms=61_000,
+                   traffic={'reclaimed': True, 'native_survived': True, 'cold_spawn_us': 500_000,
+                            'first_request_us': 505_010, 'cold_pair_ms': 506, 'recovery_ms': 999},
+                   paired={'ticks_per_second': 100, 'warm_pairs_ns': [[51, 1_000_051]] * 30,
+                           'primary_peak_kib': 9000, 'primary_pss_kib': 8192, 'helper_peak_kib': 65_536,
+                           'helper_pss_kib': 8192, 'native': {'bytes': 2**27, 'cpu_ticks': 10, 'elapsed_ns': 90},
+                           'assisted': {'bytes': 2**27, 'cpu_ticks': 12, 'elapsed_ns': 100}})
+    return row
+
+
+class SupervisorReport(unittest.TestCase):
+    def setUp(self):
+        self.samples = {(slots, i): sample(slots) for i in range(30) for slots in SLOTS}
+
+    def test_exact_limits_only_pass_the_measured_subset(self):
+        result = summarize(self.samples, 30, BUILDS)
+        self.assertFalse(result['default_on'])
+        self.assertTrue(all(g['within_measured_budgets'] for g in result['groups']))
+        self.assertEqual(result['groups'][1]['metrics']['first_request_us']['p95'], 505_010)
+        self.assertEqual(result['groups'][1]['metrics']['native_cpu_seconds_per_gib']['p50'], 0.8)
+        self.assertFalse(any(g['within_measured_budgets'] for g in summarize(self.samples, 29, BUILDS)['groups']))
+
+    def test_missing_failure_and_mismatch_cannot_disappear(self):
+        del self.samples[0, 3]
+        self.samples[1, 2] = {'failure': 'timeout'}
+        self.samples[10, 5]['helper']['archive_sha256'] = '1' * 64
+        self.samples[100, 1]['mode'] = 'other'
+        self.samples[100, 2]['helpers_before'] = 1
+        self.samples[100, 3]['traffic']['native_survived'] = False
+        self.samples[100, 4]['paired']['native']['cpu_ticks'] = 0
+        result = summarize(self.samples, 30, BUILDS)
+        self.assertEqual([g['failed_or_missing'] for g in result['groups']], [1, 1, 1, 4])
+        self.assertFalse(any(g['within_measured_budgets'] for g in result['groups']))
+
+    def test_no_budget_can_be_hidden_by_other_slot_counts(self):
+        for i in (2, 3):
+            row = self.samples[10, i]
+            row['idle_rss_kib'] += 1
+            row['traffic']['cold_spawn_us'] += 1
+            row['paired']['warm_pairs_ns'] = [[51, 1_000_052]] * 30
+            row['paired']['assisted']['elapsed_ns'] += 1
+            row['paired']['assisted']['cpu_ticks'] += 1
+        group = summarize(self.samples, 30, BUILDS)['groups'][2]
+        self.assertEqual(len(group['exceeded']), 5)
+        self.assertFalse(group['within_measured_budgets'])
+
+    def test_malformed_samples_are_not_zero_cost(self):
+        for key, value in [('helpers_reclaimed', False), ('idle_rss_kib', 0), ('release_ms', 59_999)]:
+            row = sample(1)
+            row[key] = value
+            with self.assertRaises(ValueError):
+                metrics(row, 1, BUILDS)
+
+    @patch('supervised.subprocess.run')
+    def test_failure_discards_partial_records_and_sensitive_output(self, run):
+        run.return_value = subprocess.CompletedProcess([], 101, b'B16_SAMPLE {}', b'first helper request: secret')
+        self.assertEqual(trial('fixture', 10), {'failure': 'first helper request'})
+        run.side_effect = subprocess.TimeoutExpired([], 360)
+        self.assertEqual(trial('fixture', 10), {'failure': 'timeout'})

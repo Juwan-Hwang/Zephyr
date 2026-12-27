@@ -63,12 +63,13 @@ pub(super) fn memory(process: OwnedPid) -> Result<(u64, u64, u64)> {
 
 async fn bulk(stream: &mut TcpStream, marker: u8, processes: &[OwnedPid]) -> Result<Value> {
     let mut block = vec![0; CHUNK];
+    let expected = vec![marker; CHUNK];
     let before = total_ticks(processes)?;
     let started = Instant::now();
     stream.write_u8(b'!').await?;
     for _ in 0..CHUNKS {
         stream.read_exact(&mut block).await?;
-        if !block.iter().all(|byte| *byte == marker) {
+        if block != expected {
             return Err("wrong bulk receiver".into());
         }
     }
