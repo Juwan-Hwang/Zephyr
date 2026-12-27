@@ -24,6 +24,8 @@ impl<'a> ReloadExecutor<'a> {
         cause: ReloadCause,
         config: &CheckedConfig<'_>,
     ) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        super::supervisor::federation::require_standalone(app)?;
         let mut executor = Self::request(port, secret, cause, config)?;
         executor.pool = PendingPool::prepare(
             app,

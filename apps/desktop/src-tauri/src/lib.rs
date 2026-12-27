@@ -2788,6 +2788,10 @@ async fn switch_global_node(
     run: kernel::commands::ExpectedRun,
 ) -> Result<bool, String> {
     use core_manager::core::subscription::{user_switch_global_node, GLOBAL_SWITCH_UNCONFIRMED};
+    #[cfg(target_os = "linux")]
+    let selection =
+        kernel::supervisor::federation::Selection::prepare(&app, &window, &run, "GLOBAL", &name)
+            .await?;
     kernel::commands::write_bundled(
         app,
         window,
@@ -2795,6 +2799,10 @@ async fn switch_global_node(
         GLOBAL_SWITCH_UNCONFIRMED,
         move |owner, controller| {
             speed_test::check_user_selection(owner, "GLOBAL", &name)?;
+            #[cfg(target_os = "linux")]
+            if let Some(guard) = &selection {
+                guard.confirm(controller, "GLOBAL", &name)?;
+            }
             user_switch_global_node(controller, &name)
         },
     )
@@ -2840,6 +2848,8 @@ async fn switch_mode(
         "Mode switch outcome is unconfirmed",
         move |owner, controller| {
             use kernel::control::ModeRoute;
+            #[cfg(target_os = "linux")]
+            kernel::supervisor::federation::require_standalone(owner)?;
             let selection = match (
                 target.as_str(),
                 global_target.as_deref(),

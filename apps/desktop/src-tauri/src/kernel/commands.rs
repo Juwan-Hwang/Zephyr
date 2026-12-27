@@ -177,6 +177,7 @@ pub(crate) struct KernelInfo {
     caps: Option<KernelCaps>,
     evidence: Evidence,
     native: bool,
+    federated: bool,
     runtime_unconfirmed: bool,
     diagnostic_count: Option<usize>,
 }
@@ -195,6 +196,12 @@ impl KernelInfo {
             caps: None,
             evidence: Evidence::Unconfirmed,
             native: false,
+            #[cfg(target_os = "linux")]
+            federated: core
+                .process()
+                .is_some_and(super::supervisor::ManagedChild::federated),
+            #[cfg(not(target_os = "linux"))]
+            federated: false,
             runtime_unconfirmed: true,
             diagnostic_count: None,
         };

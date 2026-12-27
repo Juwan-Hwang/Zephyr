@@ -89,6 +89,8 @@ pub(crate) async fn apply_runtime_tun(
         .patch_tun(enable)
         .ok_or(RETIRED)?;
     commands::write_bundled(app, window, run, UNKNOWN, move |host, writer| {
+        #[cfg(target_os = "linux")]
+        crate::kernel::supervisor::federation::require_standalone(host)?;
         let state = host.state::<super::CoreState>();
         let expected = crate::backend_event::lock_best_effort(&state.0)
             .run_ref()

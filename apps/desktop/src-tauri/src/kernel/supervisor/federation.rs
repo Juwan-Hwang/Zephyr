@@ -18,7 +18,23 @@ use tokio::{
 };
 use zephyr_kernel::bridge::{BridgeEntry, BridgePlan};
 
+/// Reject an operation which could replace the paired delivery or bypass
+/// its rule-mode, ordinary-process proof. Call under the existing write guard.
+pub(crate) fn require_standalone(app: &tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager as _;
+    let state = app.state::<crate::core_manager::CoreState>();
+    let core = state.0.try_lock().map_err(|_busy| "Kernel state is busy")?;
+    if core.process().is_some_and(ManagedChild::federated) {
+        return Err("This change requires a new node federation preflight".to_owned());
+    }
+    Ok(())
+}
+
 impl ManagedChild {
+    pub(crate) fn federated(&self) -> bool {
+        super::lock(&self.0).bridge.is_some()
+    }
+
     fn owns_helper(&self, owner: ProcessOwner) -> bool {
         owner.role == ProcessRole::Helper
             && self.0.lock().is_ok_and(|mut process| {

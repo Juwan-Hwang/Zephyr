@@ -265,6 +265,16 @@ describe('managed controller fixtures shared with Rust', () => {
         }
     });
 
+    it('never wakes a federated helper for a delay or provider health probe', async () => {
+        const active = snapshot();
+        Object.assign(active.info, { kind: 'mihomo', federated: true, evidence: { level: 'applied' },
+            caps: { kind: 'mihomo', control: 'ClashMihomo', providerHealthcheck: true, delayAcceptsHttpUrl: true } });
+        const client = await setup(vi.fn().mockResolvedValueOnce(active));
+        await client.refreshKernelSession();
+        expect(await client.testProxy('A')).toBe(-1);
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
     it('resolves the saved HTTP address per run while keeping explicit comparisons exact', async () => {
         const managed = snapshot();
         managed.info.caps.delayAcceptsHttpUrl = false;

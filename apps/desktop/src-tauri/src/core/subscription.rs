@@ -326,6 +326,15 @@ fn mihomo_base_api(app: &AppHandle) -> Option<CoreController> {
     if core.kernel() != zephyr_kernel::KernelKind::Mihomo || core.last_secret().is_empty() {
         return None;
     }
+    // An automatic download must not temporarily change the mode or
+    // selection on which the paired delivery and its UDP rejection depend.
+    #[cfg(target_os = "linux")]
+    if core
+        .process()
+        .is_some_and(crate::kernel::supervisor::ManagedChild::federated)
+    {
+        return None;
+    }
     let controller = CoreController {
         app: app.clone(),
         run,

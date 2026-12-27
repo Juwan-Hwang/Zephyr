@@ -1673,6 +1673,9 @@ export function getLatencyTestUrl() {
  * @returns {Promise<number>} 延迟（ms），失败或中止时返回 -1
  */
 export async function testProxy(name, customTimeout = 5000, signal = undefined, { shared = true, url = getLatencyTestUrl() } = {}) {
+  // The primary resolves bridge servers while dialing. A controller delay
+  // request would look identical to real traffic at the activation socket.
+  if (published?.info?.federated) return -1;
   // Ignoring a user-specified HTTP destination would measure a different URL.
   if (!supportsRead(published?.info, 'delayAcceptsHttpUrl') && !url.toLowerCase().startsWith('https://')) return -1;
   const generation = _providerGen;
