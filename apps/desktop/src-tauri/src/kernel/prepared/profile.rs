@@ -193,7 +193,11 @@ pub(crate) async fn launch(
         .map_err(|_| "KERNEL_PROFILE_ACTIVATION_FAILED".to_owned())
 }
 
-async fn start(app: AppHandle, profile: String, stop: u64) -> Result<CoreStartResult, Issue> {
+pub(super) async fn start(
+    app: AppHandle,
+    profile: String,
+    stop: u64,
+) -> Result<CoreStartResult, Issue> {
     let base = Base::read(&app)?;
     if base.run.is_some() || base.stop_epoch != stop || !native::startup::can_enter(&app) {
         return Err(Issue::Stale);

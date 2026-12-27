@@ -175,7 +175,9 @@ async fn official_routed_switch_reverts_the_preference_and_routes_after_a_crash(
     exercise_switch(KernelKind::Xray).await
 }
 
-async fn exercise_switch(kind: KernelKind) -> TestResult {
+async fn fixture(
+    kind: KernelKind,
+) -> Result<(tempfile::TempDir, tauri::App), Box<dyn std::error::Error>> {
     let data = std::env::var_os("XDG_DATA_HOME").ok_or("isolated data home")?;
     let dir = tempfile::Builder::new()
         .prefix("org.zephyr.test.")
@@ -207,9 +209,114 @@ async fn exercise_switch(kind: KernelKind) -> TestResult {
     Supervisor::install(app.handle());
     startup::begin(app.handle(), true);
     startup::wait_for_ordinary(app.handle()).await?;
+    Ok((dir, app))
+}
+
+async fn exercise_switch(kind: KernelKind) -> TestResult {
+    let (_dir, app) = fixture(kind).await?;
     if kind == NATIVE {
         preview(app.handle(), true, kind).await?;
     }
     preview(app.handle(), false, kind).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and the pinned Linux Xray build"]
+async fn official_cold_profile_reaches_the_remembered_member_until_static_confirmation(
+) -> TestResult {
+    use crate::{
+        core_manager::core::core_process::user_stop_count,
+        kernel::supervisor::routed::tests::delivered,
+    };
+    use tokio::net::TcpListener;
+    use zephyr_kernel::recovery::Resume;
+    use zephyr_kernel_install::recovery::Store;
+
+    let (dir, app) = fixture(KernelKind::Xray).await?;
+    app.manage(crate::prism::PrismState::new(app.handle()));
+    let paths = resolve_app_paths(app.handle())?;
+    let home = dir.path().join("kernels");
+    let a = TcpListener::bind("127.0.0.1:0").await?;
+    let b = TcpListener::bind("127.0.0.1:0").await?;
+    let mixed = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+    let profile = "test.yaml";
+    let source = format!(
+        "mixed-port: {mixed}\nmode: rule\nproxies:
+  - {{name: a, type: socks5, server: 127.0.0.1, port: {}}}
+  - {{name: aa, type: socks5, server: 127.0.0.1, port: {}}}
+proxy-groups: [{{name: Pick, type: select, proxies: [a, aa]}}]
+rules: ['MATCH,Pick']\n",
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+    );
+    let file = paths.profiles_dir.join(profile);
+    fs::write(&file, &source)?;
+    {
+        let state = app.state::<SettingsState>();
+        let mut settings = state.0.lock().unwrap();
+        settings.kernel.kind = KernelKind::Xray;
+        settings.last_proxy_selection.insert(
+            profile.to_owned(),
+            r#"{"group":"Pick","node":"aa"}"#.to_owned(),
+        );
+    }
+    let start =
+        super::super::profile::start(app.handle().clone(), profile.to_owned(), user_stop_count())
+            .await
+            .map_err(|issue| io::Error::other(format!("activation {issue:?}")))?;
+    assert!(start.managed);
+    let run = start.run.ok_or("no receipt")?;
+    let deliver = |listener| async move {
+        delivered(mixed, b"one.invalid", listener)
+            .await
+            .map_err(io::Error::other)
+    };
+    deliver(&b).await?;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if Store::existing(&home)
+                .ok()
+                .flatten()
+                .and_then(|store| store.read().ok())
+                .is_some_and(|journal| {
+                    journal.active().is_some() && journal.resume() == Resume::Normal
+                })
+            {
+                break;
+            }
+        }
+    })
+    .await?;
+    let ready = check::preflight(
+        app.handle().clone(),
+        check::Intent::Select {
+            run: serde_json::from_value(serde_json::to_value(run)?)?,
+            group: 0,
+            member: 0,
+        },
+        tauri::ipc::Channel::new(|_| Ok(())),
+    )
+    .await
+    .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+    deliver(&b).await?;
+    let id = Uuid::parse_str(&ready.plan_id)?;
+    let handle = app.handle().clone();
+    let receipt = tokio::task::spawn_blocking(move || {
+        let plan = Switch::prepare(&handle, id, |_| true)
+            .map_err(|issue| io::Error::other(format!("preview {issue:?}")))?;
+        plan.run(&handle)
+            .map_err(|issue| io::Error::other(format!("handoff {issue:?}")))
+    })
+    .await??;
+    assert!(
+        matches!(receipt, HandoffResult::Observing { run: next } if next.instance > run.instance)
+    );
+    deliver(&a).await?;
+    assert_eq!(fs::read(file)?, source.as_bytes());
+    let state = app.state::<CoreState>();
+    let child = state.0.lock().unwrap().take_process().ok_or("retired")?;
+    child.terminate()?;
     Ok(())
 }

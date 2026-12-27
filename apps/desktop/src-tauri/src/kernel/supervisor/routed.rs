@@ -367,4 +367,4 @@ impl BalancerPeer {
 pub(crate) mod recovery;
 
 #[cfg(test)]
-mod tests;
+pub(in crate::kernel) mod tests;

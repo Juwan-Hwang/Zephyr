@@ -45,7 +45,11 @@ async fn request(port: u16, domain: &[u8]) -> TestResult {
     Ok(())
 }
 
-async fn delivered(port: u16, domain: &[u8], listener: &TcpListener) -> TestResult {
+pub(in crate::kernel) async fn delivered(
+    port: u16,
+    domain: &[u8],
+    listener: &TcpListener,
+) -> TestResult {
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::try_join!(upstream(listener, domain), request(port, domain))
     })
