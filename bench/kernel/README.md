@@ -47,3 +47,13 @@ python3 -B bench/kernel/federation.py /path/to/verified/sing-box-dir --rounds 30
 ```
 
 工具对 0、1、10、100 个 direct 出站分别运行；0 节点用例执行配置检查但不启动辅助核。其它规模各执行 30 次独立启动，首次真实请求前才启动进程，每次启动后另发 30 个 warm 认证 SOCKS 请求。另在 1 节点样本中强杀辅助进程，确认新请求失败且接收端没有收到旁路请求，再重启并核对原接收端恢复。输出冷启动至监听、首个业务应答、warm 请求分位数、RSS 快照、失败数和接收端计数。最后的进程终止是测试清理，不计作 60 秒空闲回收。该工具测量 sing-box 进程及本机链路，不代表 Zephyr supervisor/data plane 的惰性调度、回收、主核连续性、UDP/DNS/TUN、吞吐或故障恢复已通过；JSON 会明确列出未测项。共享机结果只排查功能，不作默认开启或性能放行证据。
+
+### B16 首请求与出口隔离
+
+test_activation.py 使用固定构建的两个独立进程和三个本机 SOCKS 路径。主核只把随机生成的单个代理服务器名交给专用 TCP 解析器。解析器在辅助核启动前暂缓应答，只返回 TTL 为零的回环地址或明确拒绝。业务数据由主核直接发给辅助核。独立接收端记录原生出口、辅助出口、意外解析和直连旁路。
+
+```sh
+ZEPHYR_RELEASE_DIR=/workspace/tools/kernels ZEPHYR_SINGBOX_DIR=/path/to/verified/sing-box-dir python3 -B -m unittest discover -s bench/kernel -p test_activation.py -v
+```
+
+测试覆盖启动和枚举不唤起、两个并发请求首次成功、后续请求重新查询、辅助进程强杀与拒绝、重启后原出口恢复、主核新旧连接连续性。此测试以受控应答模拟就绪信号。桌面进程归属、完整会话计数、回收和授权失效需单独验证，不作为默认开启的证据。
