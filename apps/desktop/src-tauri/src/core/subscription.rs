@@ -2548,9 +2548,8 @@ fn normalize_subscription_content(mut content: String) -> Result<(String, bool),
 
     // A JSON body is checked first: its text has no `proxies:` marker, and
     // when a value happens to contain one, the JSON parser still reads the
-    // whole document exactly. JSON that is not a Clash config (a sing-box
-    // config, an API reply) is not read again as YAML, where a `proxies:`
-    // inside one of its strings would let it through.
+    // whole document exactly. Other JSON goes through managed import.
+    // Never use a marker inside one of its strings as a YAML fallback.
     let json = parse_json_clash_config(&content);
     let from_json = json.is_some();
     let mut yaml_val = if let Some(json_config) = json {

@@ -1398,16 +1398,13 @@ fn is_ascii_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Parse the owning process ID from a runtime core log filename emitted by Zephyr:
-/// - current: `zephyr-mihomo-<pid>-<timestamp_ms>-<seq>-(run|retry|service).log`
-/// - legacy:  `zephyr-mihomo-<pid>-<timestamp_ms>-(run|retry).log`
-///
-/// Rejects arbitrary or user-created files sharing only the `zephyr-mihomo-` prefix,
-/// as well as signed numeric spellings such as `+0` accepted by Rust's integer parser.
+/// Parse the owning PID after the bundled adapter's log prefix. Current
+/// names carry a sequence number before the role. Legacy names omit it.
+/// Reject unrelated files and signed numeric spellings, including +0.
 #[must_use]
 pub(crate) fn parse_runtime_log_pid(filename: &str) -> Option<u32> {
     let body = filename
-        .strip_prefix("zephyr-mihomo-")?
+        .strip_prefix(zephyr_kernel::mihomo::DESCRIPTOR.log_prefix)?
         .strip_suffix(".log")?;
     let mut parts = body.split('-');
     let pid_part = parts.next()?;
@@ -1700,7 +1697,7 @@ pub(crate) fn cleanup_stale_runtime_core_logs_with_fallback(
     }
 }
 
-/// Keep at most `keep_newest` ephemeral `zephyr-mihomo-*.log` files in `dir`,
+/// Keep at most `keep_newest` ephemeral runtime log files in `dir`,
 /// skipping symlinks/junctions and files owned by other live processes,
 /// and removing the oldest remaining ones best-effort.
 fn prune_runtime_core_logs(dir: &Path, keep_newest: usize) {
@@ -1745,7 +1742,7 @@ fn prune_runtime_core_logs(dir: &Path, keep_newest: usize) {
 /// Windows cloud placeholders) and, on Windows, restricts sharing to
 /// `FILE_SHARE_READ | FILE_SHARE_WRITE` (omitting Rust's default
 /// `FILE_SHARE_DELETE`) so Windows Storage Sense and external cleaners cannot
-/// unlink the file while `zephyr-mihomo.exe` is writing to it, while
+/// unlink the file while the bundled process is writing to it, while
 /// `read_core_log` and `export_logs` can still read it concurrently.
 pub(crate) fn open_log_file_for_append(log_path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
@@ -1903,7 +1900,8 @@ pub(crate) fn open_core_log_for_start_with_fallback(
     static LOG_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = LOG_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let filename = format!(
-        "zephyr-mihomo-{}-{}-{}-{}.log",
+        "{}{}-{}-{}-{}.log",
+        zephyr_kernel::mihomo::DESCRIPTOR.log_prefix,
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
