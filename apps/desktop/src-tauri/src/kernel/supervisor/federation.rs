@@ -1,6 +1,8 @@
 //! Helper readiness belongs to the exact checked process. A TCP accept, a
 //! cached group tag or an unauthenticated SOCKS response is insufficient.
+mod demand;
 use super::{ManagedChild, ProcessOwner, ProcessRole};
+pub use demand::{HelperPermit, HelperQueue};
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},

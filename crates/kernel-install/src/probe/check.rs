@@ -596,6 +596,19 @@ pub fn check_native_privileges() -> io::Result<()> {
 
 #[cfg(feature = "singbox")]
 impl crate::VerifiedBuild {
+    /// Keep the subscription's lease while a separate launch receipt pins
+    /// the exact same installation and companion set through process exit.
+    pub fn recheck_helper(
+        &self,
+        plan: &zephyr_kernel::bridge::BridgePlan,
+        source: &str,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<CheckedConfig> {
+        check_active(active)?;
+        Self::reopen(&self.root, self.identity(), Some(&self.receipt()))?
+            .check_helper(plan, source, active)
+    }
+
     /// An independently probed, ordinary build runs the self-check on the
     /// exact generated document. Even the version probe must be unprivileged.
     pub fn check_helper(
@@ -865,7 +878,7 @@ mod tests {
         let open = || crate::VerifiedBuild::open(root.path(), kind);
         assert!(open()?.check_helper(&delivery, "other", &|| true).is_err());
         assert!(open()?.check_helper(&delivery, &source, &|| false).is_err());
-        let mut checked = probed.build.check_helper(&delivery, &source, &|| true)?;
+        let mut checked = probed.build.recheck_helper(&delivery, &source, &|| true)?;
         assert!(checked.is_helper() && checked.checked_helper(&delivery));
         assert!(!checked.checked_helper(&rotated));
         assert!(checked.native_probes().is_none());
