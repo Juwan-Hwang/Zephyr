@@ -478,10 +478,11 @@ export const appStore = createStore('zephyr.app', {
     currentCoreVersion: '',
     kernel: 'mihomo',
     kernelControl: 'ClashMihomo',
+    kernelInfo: null,
 }, {
     transientKeys: [
         // Reported by the running backend. Never restore a stale session.
-        'kernel', 'kernelControl',
+        'kernel', 'kernelControl', 'kernelInfo',
         // Proxy group resolver state — re-resolved each session.
         'uiGroupName', 'uiPrimaryGroupName', 'effectiveGroupName', 'observedGroupName', 'observedNodeName',
         'knownSelections',

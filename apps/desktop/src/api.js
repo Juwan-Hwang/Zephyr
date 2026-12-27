@@ -439,7 +439,7 @@ export function replaceControllerSession(controller, readOnly = false) {
   published = null;
   const valid = validController(controller);
   replaceTransport(valid ? controller : null, readOnly);
-  appStore.set('kernelControl', valid && !readOnly ? 'ClashMihomo' : null);
+  appStore.set({ kernelInfo: null, kernelControl: valid && !readOnly ? 'ClashMihomo' : null });
 }
 
 /** @param {import('./kernel-client/session.js').Controller|null} controller @param {boolean} readOnly
@@ -497,9 +497,9 @@ function dialect() {
 
 /** Read the authoritative session after invalidation or window reattachment.
  * A receipt can advance the minimum generation but cannot authorize a controller.
- * @param {{invalidate?: boolean, receipt?: import('./kernel-client/session.js').RunRef, notify?: boolean}} [options]
+ * @param {{invalidate?: boolean, receipt?: import('./kernel-client/session.js').RunRef, notify?: boolean, preferenceOnly?: boolean}} [options]
  */
-export async function refreshKernelSession({ invalidate = false, receipt, notify = false } = {}) {
+export async function refreshKernelSession({ invalidate = false, receipt, notify = false, preferenceOnly = false } = {}) {
   if (validRun(receipt)) {
     if (!canFollowRun(receipt)) return null;
     latestRun = Object.freeze({ ...receipt });
@@ -509,14 +509,14 @@ export async function refreshKernelSession({ invalidate = false, receipt, notify
   const read = ++sessionRead;
   pendingSessionRead = read;
   try {
-    return await readKernelSession(read, invalidate, notify, previous);
+    return await readKernelSession(read, invalidate, notify, previous, preferenceOnly);
   } finally {
     if (pendingSessionRead === read) pendingSessionRead = 0;
   }
 }
 
-/** @param {number} read @param {boolean} invalidate @param {boolean} notify @param {any} previous */
-async function readKernelSession(read, invalidate, notify, previous) {
+/** @param {number} read @param {boolean} invalidate @param {boolean} notify @param {any} previous @param {boolean} preferenceOnly */
+async function readKernelSession(read, invalidate, notify, previous, preferenceOnly) {
   for (const delay of [0, 50, 150, 450]) {
     if (delay) await new Promise(resolve => setTimeout(resolve, delay));
     if (read !== sessionRead) return null;
@@ -547,7 +547,7 @@ async function readKernelSession(read, invalidate, notify, previous) {
     const sameProcess = !invalidate && sameTransport && control === 'ClashMihomo'
       && previous?.run?.instance === run?.instance;
     if (!unchanged && (controller || BASE_URL)) replaceTransport(controller, control !== 'ClashMihomo', sameProcess);
-    appStore.set({ kernel: info.kind, kernelControl: control });
+    appStore.set({ kernel: info.kind, kernelControl: control, kernelInfo: published.info });
     if (notify && !unchanged) {
       if (run && previous?.run?.instance !== run.instance) {
         const dnsOverlay = control === 'ClashMihomo' && typeof response.dnsOverlay === 'boolean' ? response.dnsOverlay : null;
@@ -558,7 +558,9 @@ async function readKernelSession(read, invalidate, notify, previous) {
     }
     return published;
   }
-  if (read === sessionRead && !invalidate) replaceControllerSession(null);
+  // A sidecar write cannot replace a controller. Failure to refresh its
+  // attribution alone is no reason to interrupt streams on the live run.
+  if (read === sessionRead && !invalidate && !preferenceOnly) replaceControllerSession(null);
   return null;
 }
 

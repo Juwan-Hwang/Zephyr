@@ -77,6 +77,59 @@ export function getKernelInfo() {
     return invoke(COMMANDS.GET_KERNEL_INFO);
 }
 
+/** @typedef {'mihomo'|'sing-box'} Family */
+/** @typedef {{action: 'set_default', kind: Family} | {action: 'set_override', profile: string, kind: Family} | {action: 'clear_override'|'activate', profile: string}} Preference */
+let editingPreference = false;
+
+/** Capture the visible generation before sending an intent. A pending handoff
+ * has no durable effect and must never be rendered as a saved preference.
+ * @param {Preference} change
+ */
+async function editPreference(change) {
+    const session = currentKernelSession();
+    const info = session?.info;
+    if (editingPreference || readingKernelSession() || coreReplacementInProgress() || !info
+        || info.runtimeUnconfirmed || info.profileOverrideKnown !== true
+        || (info.run === null ? info.evidence?.level !== 'stopped' : !validRun(info.run))) {
+        throw new Error('KERNEL_PREFERENCE_BUSY');
+    }
+    editingPreference = true;
+    try {
+        const result = await invoke(COMMANDS.SET_KERNEL_PREFERENCE, { change, run: info.run });
+        if (currentKernelSession() !== session || coreReplacementInProgress() || readingKernelSession()) {
+            throw new Error('KERNEL_PREFERENCE_STALE');
+        }
+        if (result?.status === 'requires_handoff') return result;
+        if (result?.status !== 'saved') throw new Error('KERNEL_PREFERENCE_UNKNOWN');
+        const updated = await refreshKernelSession({ notify: true, preferenceOnly: true });
+        const run = updated?.info.run;
+        if (!updated || currentKernelSession() !== updated || coreReplacementInProgress()
+            || (info.run ? !validRun(run) || !covers(run, info.run) || !covers(info.run, run) : run !== null || updated.info.runtimeUnconfirmed)) {
+            throw new Error('KERNEL_PREFERENCE_STALE');
+        }
+        return result;
+    } finally {
+        editingPreference = false;
+    }
+}
+
+/** @param {Family} kind */
+export function setDefaultKernel(kind) {
+    return editPreference({ action: 'set_default', kind });
+}
+
+/** @param {string} profile @param {Family|null} kind */
+export function setProfileKernel(profile, kind) {
+    return editPreference(kind === null
+        ? { action: 'clear_override', profile }
+        : { action: 'set_override', profile, kind });
+}
+
+/** @param {string} profile */
+export function resolveProfileActivation(profile) {
+    return editPreference({ action: 'activate', profile });
+}
+
 export function listKernels() {
     return invoke(COMMANDS.LIST_KERNELS);
 }

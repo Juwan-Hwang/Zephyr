@@ -160,6 +160,7 @@ describe('direct Clash controller', () => {
         const saved = localStorage.getItem('zephyr.app');
         expect(JSON.parse(saved)).not.toHaveProperty('kernel');
         expect(JSON.parse(saved)).not.toHaveProperty('kernelControl');
+        expect(JSON.parse(saved)).not.toHaveProperty('kernelInfo');
         expect(saved).not.toContain('private-token');
         expect(await bridge.getKernelInfo()).toEqual({ kind: 'mihomo' });
         expect(invoke).toHaveBeenCalledTimes(3);
