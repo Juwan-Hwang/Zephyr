@@ -52,7 +52,7 @@ export function initKernelExtensions() {
         try {
             const rows = await listKernels();
             if (!Array.isArray(rows) || disposed) return;
-            installed = rows.some(row => row?.kind === 'sing-box' && row.installed === true && !row.inventoryIssue);
+            installed = rows.some(row => row?.federationHelper === true && row.installed === true && !row.inventoryIssue);
             syncGrant();
             root.replaceChildren();
             for (const row of rows) {

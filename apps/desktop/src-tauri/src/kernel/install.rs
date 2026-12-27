@@ -314,6 +314,7 @@ impl InstallIssue {
 pub(crate) struct Listing {
     kind: KernelKind,
     bundled: bool,
+    federation_helper: bool,
     pinned_version: String,
     compatibility: Compatibility,
     latest: Option<ReleaseHint>,
@@ -403,6 +404,7 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
         result.push(Listing {
             kind,
             bundled: entry.bundled,
+            federation_helper: cfg!(target_os = "linux") && kind == KernelKind::SingBox,
             pinned_version: entry.version.clone(),
             compatibility: renderer_supports(kind, &version),
             latest,

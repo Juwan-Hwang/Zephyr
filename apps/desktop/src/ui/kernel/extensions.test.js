@@ -87,3 +87,21 @@ it('requires a local build to enable and allows revocation after removal', async
     dispose();
     appStore.set('kernelInfo', null);
 });
+
+it('enables only the helper identified by the host, independently of its display name', async () => {
+    const { appStore } = await import('../state.js');
+    const root = mount();
+    root.insertAdjacentHTML('afterend', '<div id="kernel-federation" hidden><input type="checkbox"></div>');
+    const toggle = document.querySelector('input');
+    const info = { nodeFederation: false, runtimeUnconfirmed: false, profileOverrideKnown: true };
+    appStore.set('kernelInfo', info);
+    api.list.mockResolvedValue([{ kind: 'example', federationHelper: true, installed: true }]);
+    api.grant.mockImplementationOnce(async () => appStore.set('kernelInfo', { ...info, nodeFederation: true }));
+    const dispose = initKernelExtensions();
+    await vi.waitFor(() => expect(toggle.disabled).toBe(false));
+    toggle.click();
+    await vi.waitFor(() => expect(toggle.checked).toBe(true));
+    expect(api.grant).toHaveBeenCalledWith(true);
+    dispose();
+    appStore.set('kernelInfo', null);
+});
