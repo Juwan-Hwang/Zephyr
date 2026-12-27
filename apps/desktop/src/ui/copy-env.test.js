@@ -37,7 +37,6 @@ vi.mock('../api.js', () => ({
     getProxies: vi.fn(),
     getProxiesMerged: vi.fn(),
     isCoreReachable: vi.fn(),
-    patchConfig: vi.fn(),
     readCoreLog: vi.fn(),
     resetLatencyTestController: vi.fn(),
     switchProxy: vi.fn(),

@@ -9,7 +9,6 @@ async function defaultDnsInvoke(command) {
 }
 vi.mock('../api.js', () => ({
     getConfig,
-    patchConfig,
     closeAllConnections: vi.fn(async () => {}),
     invoke: vi.fn(defaultDnsInvoke),
 }));

@@ -13,7 +13,6 @@ import {
     SPECIAL_PROXY_NAMES,
     switchProxy,
     getConfig,
-    patchConfig,
     closeAllConnections,
     getConnections,
     closeConnection,
@@ -217,8 +216,9 @@ describe('API exports', () => {
         expect(typeof getConfig).toBe('function');
     });
 
-    it('exports patchConfig as async function', () => {
-        expect(typeof patchConfig).toBe('function');
+    it('keeps config patches behind host authorization', async () => {
+        expect(await import('./api.js')).not.toHaveProperty('patchConfig');
+        expect(await import('./kernel-client.js')).not.toHaveProperty('patchConfig');
     });
 
     it('keeps file reloads behind host preflight', async () => {
@@ -1319,27 +1319,6 @@ describe('getConfig', () => {
 
         const result = await getConfig();
         expect(result).toEqual(mockConfig);
-        vi.unstubAllGlobals();
-    });
-});
-
-describe('patchConfig', () => {
-    it('returns true on success', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }));
-
-        const result = await patchConfig({ mode: 'rule' });
-        expect(result).toBe(true);
-        vi.unstubAllGlobals();
-    });
-
-    it('throws ApiError on failure', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-            ok: false,
-            status: 500,
-            statusText: 'Internal Server Error',
-        }));
-
-        await expect(patchConfig({ mode: 'rule' })).rejects.toThrow();
         vi.unstubAllGlobals();
     });
 });

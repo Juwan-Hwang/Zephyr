@@ -5,7 +5,6 @@ const mShow = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const mIsVisible = vi.hoisted(() => vi.fn().mockResolvedValue(false));
 
 vi.mock('../api.js', () => ({
-    patchConfig: vi.fn().mockResolvedValue(undefined),
     closeAllConnections: vi.fn().mockResolvedValue(true),
     invoke: vi.fn(),
     restartCore: vi.fn().mockResolvedValue({}),
@@ -35,7 +34,7 @@ vi.mock('./lifecycle.js', () => ({
 }));
 vi.mock('./settings/subscriptions.js', () => ({ keepFallbackProfile: vi.fn().mockResolvedValue(true) }));
 
-import { invoke, bundledWriteRun, ownsWriteRun, getConfig, patchConfig, restartCore, attachStartedCore, coreReplacements, coreReplacementInProgress, closeAllConnections } from '../api.js';
+import { invoke, bundledWriteRun, ownsWriteRun, getConfig, restartCore, attachStartedCore, coreReplacements, coreReplacementInProgress, closeAllConnections } from '../api.js';
 import { Bus, Events } from './events.js';
 import { noteRunningProfile } from './active-profile.js';
 import { postRestartRecovery } from './lifecycle.js';
@@ -494,7 +493,6 @@ describe('console TUN switch follows the home toggle', () => {
         expect(home.checked).toBe(true);
         expect(mirror.checked).toBe(true);
         expect(mInvoke).toHaveBeenCalledWith('apply_runtime_tun', { enable: true, run: { session: 'local', instance: 1, apply: 1 } });
-        expect(patchConfig).not.toHaveBeenCalled();
         expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 1, run: { session: 'local', instance: 1, apply: 1 } });
     });
 

@@ -335,7 +335,7 @@ async function managedPreflight(intent, signal) {
 
 export {
     currentKernelSession, refreshKernelSession,
-    getConfig, patchConfig, getProxies, getProxiesMerged,
+    getConfig, getProxies, getProxiesMerged,
     getProxyProviders, getProxyRecord, switchProxy, switchProxyResult,
     getConnections, closeConnection, closeAllConnections, testProxy, restartCore,
 } from './api.js';

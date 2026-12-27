@@ -62,7 +62,6 @@ describe('controller session lifetime', () => {
         expect(api.isCoreReachable()).toBe(false);
         await expect(api.getConnections()).rejects.toBeInstanceOf(api.ApiError);
         await expect(api.getProxies()).rejects.toBeInstanceOf(api.ApiError);
-        await expect(api.patchConfig({})).rejects.toBeInstanceOf(api.ApiError);
         expect(await api.testProxy('A')).toBe(-1);
         expect(fetch).not.toHaveBeenCalled();
     });
@@ -100,7 +99,6 @@ describe('controller session lifetime', () => {
             await expect(choice).resolves.toMatchObject({ ok: false, reason: api.SWITCH_BUSY });
         }
         await expect(api.closeAllConnections()).rejects.toBeInstanceOf(api.ApiError);
-        await expect(api.patchConfig({ mode: 'rule' })).rejects.toBeInstanceOf(api.ApiError);
         expect(fetch).not.toHaveBeenCalled();
     });
 });
@@ -142,7 +140,6 @@ describe('authorized session readback', () => {
         const { appStore } = await import('../ui/state.js');
         expect(appStore.get('kernel')).toBe('sing-box');
         expect(JSON.stringify([current, appStore.get()])).not.toContain('new-token');
-        await expect(client.patchConfig({})).rejects.toThrow('unavailable');
     });
 
     it('keeps the same stream on a metadata refresh but replaces equal-port credentials', async () => {

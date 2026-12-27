@@ -10,7 +10,7 @@ import { rulesLogger } from '../utils/logger.js';
 import { showNotification } from './notifications.js';
 import { initCustomDropdown } from './dropdown.js';
 import { translations, currentLang } from '../i18n.js';
-import { invoke, coreReplacements } from '../api.js';
+import { invoke, coreReplacements, bundledWriteRun } from '../api.js';
 import { closeAllConnections } from '../kernel-client.js';
 import { COMMANDS } from '@zephyr/shared';
 import { fetchAndConvertSRRules } from '../rules.js';
@@ -620,6 +620,7 @@ async function saveRules() {
         // replaces both, and its rules must not go out under this check.
         // Edits made while the save is in flight are not in it, so they stay
         // unsaved (Save stays visible) when it ends.
+        const run = bundledWriteRun();
         const savingRules = [...currentConfigRules];
         const editsAtSave = rulesEdits;
         const ownerAtSave = rulesProfile;
@@ -720,9 +721,7 @@ async function saveRules() {
             return;
         }
 
-        // The core the save goes to, taken as it is sent (a restart during
-        // the checks above loads the file and is the core that gets it):
-        // rules it runs live only while it runs.
+        // The host still requires the run captured before validating the edit.
         const coreAtSave = coreReplacements();
         /** @type {any} */
         let result;
@@ -734,6 +733,7 @@ async function saveRules() {
             // above. An empty name (the minimal config runs) is refused once
             // a profile runs, too.
             result = await invoke(COMMANDS.UPDATE_CONFIG, {
+                run,
                 patch: { rules: savingRules },
                 expectProfile: profileBefore,
                 expectRules: JSON.parse(expectedFileRules),

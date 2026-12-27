@@ -1514,22 +1514,6 @@ export async function getConfig() {
   return normalize(data, dialect(), 'configs');
 }
 
-/**
- * 动态修改核心配置 (PATCH)
- * @param {Object} payload - 要合并的配置片段
- * @param {{ signal?: AbortSignal }} [options]
- * @returns {Promise<boolean>} 是否成功
- * @throws {ApiError}
- */
-export async function patchConfig(payload, { signal } = {}) {
-  await apiFetch('/configs', {
-    method: 'PATCH',
-    signal,
-    body: JSON.stringify(payload),
-  });
-  return true;
-}
-
 // ═══════════════════════════════════════════════════════════════════════════════
 //  REST API — Connections
 // ═══════════════════════════════════════════════════════════════════════════════

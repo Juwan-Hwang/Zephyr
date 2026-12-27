@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
+const run = { session: 'current', instance: 2, apply: 1 };
 const api = {
+    bundledWriteRun: () => run,
     invoke: vi.fn(),
     closeAllConnections: vi.fn(async () => {}),
     coreReplacements: vi.fn(() => 0),
@@ -803,6 +805,7 @@ describe('saving rules', () => {
             api.invoke.mockClear();
             save.click();
             await vi.waitFor(() => expect(api.invoke).toHaveBeenCalledWith('update_config', {
+                run,
                 patch: { rules: ['DOMAIN,a.example.com,DIRECT'] }, expectProfile: 'a.yaml',
                 expectRules: ['DOMAIN,b.example.com,DIRECT', 'DOMAIN,a.example.com,DIRECT'],
             }));
@@ -883,6 +886,7 @@ describe('saving rules', () => {
         document.getElementById('confirm-add-rule-btn')?.click();
         save.click();
         await vi.waitFor(() => expect(api.invoke).toHaveBeenCalledWith('update_config', {
+            run,
             patch: { rules: ['DOMAIN,c.example.com,DIRECT', 'DOMAIN,b.example.com,DIRECT', 'DOMAIN,a.example.com,DIRECT'] },
             expectProfile: 'a.yaml',
             expectRules: ['DOMAIN,a.example.com,DIRECT'],
