@@ -1,5 +1,5 @@
 //! Cold starts require the saved profile. A foreground profile activation
-//! requires an explicit target, a verified ordinary source and an exact run.
+//! requires an explicit target, a verified foreground source and an exact run.
 //! Neither path accepts build paths or grants from the webview.
 use super::{
     admission::HandoffResult, cold, handoff::ManagedPlan, managed, native, providers, AppHandle,
@@ -114,6 +114,74 @@ pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(),
     Ok(())
 }
 
+struct Previous {
+    name: String,
+    kind: KernelKind,
+    committed: Option<[u8; 32]>,
+}
+
+impl Previous {
+    fn read(app: &AppHandle, base: Base, profile: &str) -> Result<Self, Issue> {
+        use crate::core_manager::core::session::Mode;
+        let slot = app.state::<crate::core_manager::CoreState>();
+        let core = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
+        base.require(Base::capture(&core)?)?;
+        let run = base.run.ok_or(Issue::Unconfirmed)?;
+        if core
+            .process()
+            .is_none_or(crate::kernel::supervisor::ManagedChild::federated)
+        {
+            return Err(Issue::Unconfirmed);
+        }
+        let kind = core.kernel();
+        let (name, committed) = if let Some(session) = core.extension_session() {
+            let (Mode::Managed { binding, .. } | Mode::Routed { binding, .. }) = &session.mode
+            else {
+                return Err(Issue::Unconfirmed);
+            };
+            if session.owner.run != run || kind != binding.build.kind {
+                return Err(Issue::Stale);
+            }
+            (
+                binding.profile.clone(),
+                Some(binding.committed_host().ok_or(Issue::Stale)?),
+            )
+        } else if kind == KernelKind::Mihomo {
+            (
+                core.last_config_path().ok_or(Issue::Selection)?.to_owned(),
+                None,
+            )
+        } else {
+            return Err(Issue::Unconfirmed);
+        };
+        drop(core);
+        if name == profile {
+            return Err(Issue::Selection);
+        }
+        Ok(Self {
+            name,
+            kind,
+            committed,
+        })
+    }
+
+    fn edit(
+        self,
+        settings: &Settings,
+        old: Option<KernelKind>,
+    ) -> Result<providers::recovery::ProfileEdit, Issue> {
+        let previous_host =
+            cold::host_revision(settings, &self.name, old, self.kind).ok_or(Issue::Stale)?;
+        if self.committed.is_some_and(|stamp| stamp != previous_host) {
+            return Err(Issue::Stale);
+        }
+        Ok(providers::recovery::ProfileEdit {
+            previous: self.name,
+            previous_host,
+        })
+    }
+}
+
 fn prepare(
     app: &AppHandle,
     profile: String,
@@ -127,27 +195,10 @@ fn prepare(
     let family =
         kernel_preference::canonical_family(&paths, &profile).map_err(|_profile| Issue::Read)?;
     let previous = if let Some(expected) = expected {
-        let slot = app.state::<crate::core_manager::CoreState>();
-        let core = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
-        base.require(Base::capture(&core)?)?;
-        if base.run.is_none()
-            || core.kernel() != KernelKind::Mihomo
-            || core.extension_session().is_some()
-            || core
-                .process()
-                .is_none_or(crate::kernel::supervisor::ManagedChild::federated)
-        {
-            return Err(Issue::Unconfirmed);
-        }
-        let name = core
-            .last_config_path()
-            .filter(|name| *name != profile)
-            .ok_or(Issue::Selection)?
-            .to_owned();
-        drop(core);
-        let old =
-            kernel_preference::canonical_family(&paths, &name).map_err(|_profile| Issue::Read)?;
-        Some((name, old, expected))
+        let origin = Previous::read(app, base, &profile)?;
+        let old = kernel_preference::canonical_family(&paths, &origin.name)
+            .map_err(|_profile| Issue::Read)?;
+        Some((origin, old, expected))
     } else {
         None
     };
@@ -157,13 +208,9 @@ fn prepare(
         if settings.kernel.for_profile(family).kind != kind {
             return Err(Issue::Stale);
         }
-        let previous_host = cold::host_revision(&settings, &previous, old, KernelKind::Mihomo)
-            .ok_or(Issue::Stale)?;
+        let edit = previous.edit(&settings, old)?;
         settings.last_config = Some(profile.clone());
-        Some(providers::recovery::ProfileEdit {
-            previous,
-            previous_host,
-        })
+        Some(edit)
     } else {
         None
     };
@@ -223,6 +270,52 @@ fn preparation_issue(error: managed::Error) -> Issue {
     }
 }
 
+// Preparation can overlap the observation window. An activation edits the
+// foreground profile name, so commit only when that exact predecessor is
+// stable. Waiting holds no installation writer, lifecycle or settings lock.
+fn wait_for_predecessor(
+    app: &AppHandle,
+    base: Base,
+    check: impl Fn() -> Result<(), Issue>,
+) -> Result<(), Issue> {
+    use zephyr_kernel::recovery::Resume;
+    use zephyr_kernel_install::recovery::Store;
+    let snapshot = {
+        let slot = app.state::<crate::core_manager::CoreState>();
+        let core = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
+        base.require(Base::capture(&core)?)?;
+        let Some(session) = core.extension_session() else {
+            return Ok(());
+        };
+        session.snapshot
+    };
+    let home = super::install::root(app).map_err(|_paths| Issue::Unavailable)?;
+    loop {
+        check()?;
+        base.require(Base::read(app)?)?;
+        match Store::existing(&home) {
+            Ok(Some(store)) => {
+                let journal = store.read().map_err(|_disk| Issue::Recovery)?;
+                if journal
+                    .active()
+                    .and_then(zephyr_kernel::recovery::Transition::current)
+                    != Some(snapshot)
+                {
+                    return Err(Issue::Stale);
+                }
+                match journal.resume() {
+                    Resume::Normal => return Ok(()),
+                    Resume::VerifyTarget => (),
+                    _ => return Err(Issue::Busy),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+            _ => return Err(Issue::Recovery),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 fn claim(
     app: &AppHandle,
     ready: &super::Ready,
@@ -245,6 +338,11 @@ fn claim(
         Delivery::Managed { request, .. } | Delivery::Routed { request, .. } => Arc::clone(request),
         _ => return Err(Issue::Selection),
     };
+    if current.activation.is_some() {
+        wait_for_predecessor(app, claim.candidate().base, || {
+            claim.check().map_err(Issue::from)
+        })?;
+    }
     plain_profile(app, &current.profile)?;
     confirm(app, &current)?;
     let admission = PreparedChange::verify_claim(app, claim, Some(&current), false)
@@ -362,6 +460,28 @@ mod tests {
                 .insert(name.to_owned(), raw.to_owned());
             assert!(selections(&settings, name).is_err());
         }
+    }
+
+    #[test]
+    fn profile_kernel_previous_must_match_the_run_and_the_committed_choice() {
+        let name = "first.yaml";
+        let settings = Settings {
+            last_config: Some(name.into()),
+            ..Settings::default()
+        };
+        let kind = KernelKind::SingBox;
+        let stamp = cold::host_revision(&settings, name, Some(kind), kind).unwrap();
+        let previous = |committed| Previous {
+            name: name.into(),
+            kind,
+            committed: Some(committed),
+        };
+        assert!(previous(stamp).edit(&settings, Some(kind)).is_ok());
+        assert!(previous(stamp).edit(&settings, None).is_err());
+        assert!(previous(stamp)
+            .edit(&settings, Some(KernelKind::Xray))
+            .is_err());
+        assert!(previous([0; 32]).edit(&settings, Some(kind)).is_err());
     }
 
     #[test]

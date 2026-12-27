@@ -206,6 +206,14 @@ impl ManagedPlan {
             store.reconcile_stop()
         }
         .map_err(|_disk| Issue::Recovery)?;
+        if let Source::Profile { request, .. } = &source {
+            if request.activation.is_some()
+                && (journal.resume() != Resume::Normal
+                    || prior.check.source.map(|source| source.snapshot) != previous)
+            {
+                return Err(Issue::Stale.into());
+            }
+        }
         if let Source::Routed(snapshot) = &source {
             if previous != Some(*snapshot) || journal.resume() != Resume::Normal {
                 return Err(Issue::Stale.into());

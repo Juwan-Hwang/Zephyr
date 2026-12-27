@@ -156,6 +156,8 @@ fn reconcile(
     if recover_ordinary(app, &mut store, &journal, &key, &stopping)? {
         return Ok(Status::Ordinary);
     }
+    #[cfg(target_os = "linux")]
+    let interrupted = (journal.resume() != Resume::Normal).then(|| journal.clone());
     let request = if journal.resume() == Resume::Normal {
         RetryRequest::startup(&store, journal, &key)?
     } else {
@@ -175,7 +177,18 @@ fn reconcile(
         &home,
         &key,
         #[cfg(target_os = "linux")]
-        |binding| super::super::cold::access(app, binding, &active),
+        |binding| {
+            let access = || super::super::cold::access(app, binding, &active);
+            let Some(expected) = &interrupted else {
+                return access();
+            };
+            // A crash may have happened on either side of the settings write.
+            // An already authorized predecessor needs no target authority.
+            access().or_else(|_denied| {
+                reverse_activation(app, expected, &home, &key, binding, &active)?;
+                access()
+            })
+        },
         &active,
     )?;
     let lifecycle = tokio::runtime::Handle::current()
@@ -198,6 +211,51 @@ fn reconcile(
     drop(writer);
     drop(lifecycle);
     Ok(Status::Extension)
+}
+
+/// Only the interrupted request's authenticated fallback reaches this hook.
+/// Reopen the writer after the image reader has released it, then prove the
+/// same operation still owns both files and the active profile setting.
+#[cfg(target_os = "linux")]
+fn reverse_activation(
+    app: &AppHandle,
+    expected: &Journal,
+    home: &Path,
+    key: &[u8; 32],
+    prior: &crate::kernel::providers::recovery::Binding,
+    active: &dyn Fn() -> bool,
+) -> std::io::Result<()> {
+    use super::super::cold::{activation, preference};
+    use crate::kernel::providers::recovery::Saved;
+    use std::io::ErrorKind;
+    let transition = expected.active().ok_or(ErrorKind::InvalidData)?;
+    if !matches!(
+        expected.resume(),
+        Resume::RollBack | Resume::VerifyTarget | Resume::VerifyRestore(_)
+    ) || transition.fallback.is_none()
+        || !active()
+    {
+        return Err(ErrorKind::Interrupted.into());
+    }
+    let store = Store::existing(home)?.ok_or(ErrorKind::NotFound)?;
+    if store.read()? != *expected || store.stop_requested()? {
+        return Err(ErrorKind::Interrupted.into());
+    }
+    store.require_retired()?;
+    let target = Saved::open(&store, key, transition.change.target.id)?;
+    let binding = target.binding();
+    let projection = activation::Return::prepare(app, binding, prior, active)?;
+    let lifecycle = tokio::runtime::Handle::current()
+        .block_on(Lifecycle::acquire(app))
+        .map_err(|_lock| ErrorKind::WouldBlock)?;
+    eligible(app).map_err(|_guard| ErrorKind::PermissionDenied)?;
+    preference::rollback_checked(app, &lifecycle, binding, || {
+        projection.confirm(app, prior)?;
+        if !active() || store.stop_requested()? || store.read()? != *expected {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        store.require_retired()
+    })
 }
 
 /// Only interrupted changes can restore a different profile. A stable
