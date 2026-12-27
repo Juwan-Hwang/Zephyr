@@ -61,6 +61,22 @@ describe('node details rows', () => {
         expect(rows[1].value).toBe('Germany');
     });
 
+    it('shows what Cloudflare says about the exit: data centre, WARP and Gateway', () => {
+        const meta = buildDetailRows({ ip: '203.0.113.9', country: 'TR', source: 'cloudflare', colo: 'IST', colo_city: 'Arnavutkoy' });
+        expect(meta.find((row) => row.id === 'colo')?.value).toBe('IST · Arnavutkoy');
+        expect(meta.some((row) => row.id === 'warp' || row.id === 'gateway')).toBe(false);
+        const trace = Object.fromEntries(buildDetailRows({ ip: '203.0.113.9', country: 'JP', source: 'cloudflare', colo: 'NRT', warp: 'plus', gateway: 'off' }).map((r) => [r.id, r.value]));
+        expect(trace).toMatchObject({ colo: 'NRT', warp: 'WARP+', gateway: 'ndNo' });
+        const on = Object.fromEntries(buildDetailRows({ ip: '203.0.113.9', country: 'JP', source: 'cloudflare', warp: 'on', gateway: 'on' }).map((r) => [r.id, r.value]));
+        expect(on).toMatchObject({ warp: 'ndYes', gateway: 'ndYes' });
+        // A value the card does not know is left out rather than shown raw.
+        expect(buildDetailRows({ ip: '203.0.113.9', country: 'JP', source: 'cloudflare', warp: 'maybe' }).some((r) => r.id === 'warp')).toBe(false);
+        for (const odd of ['constructor', 'toString', '__proto__']) {
+            const rows = buildDetailRows({ ip: '203.0.113.9', country: 'JP', source: 'cloudflare', warp: odd, gateway: odd });
+            expect(rows.some((r) => r.id === 'warp' || r.id === 'gateway')).toBe(false);
+        }
+    });
+
     it('keeps unknown types as given and drops repeated place names', () => {
         expect(typeLabel('Satellite')).toBe('Satellite');
         expect(typeLabel('residential')).toBe('ndTypeResidential');
