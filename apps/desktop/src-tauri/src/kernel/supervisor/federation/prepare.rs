@@ -1,0 +1,161 @@
+//! Prepare on the blocking pool before lifecycle admission. Port reservations,
+//! the verified launch image and the helper lease stay with the delivery.
+use super::super::{linux, network, ManagedChild, Supervisor};
+use super::LiveBridge;
+use crate::kernel::state::AppliedConfig;
+use std::{
+    net::{Ipv4Addr, TcpListener},
+    sync::Arc,
+};
+use zephyr_kernel::{
+    bridge::{BridgeEntry, BridgeIssue, BridgeMap, BridgePlan},
+    managed::NativeTrust,
+    Mihomo,
+};
+use zephyr_kernel_install::{recovery::BundledLaunch, ProbedBuild, VerifiedBuild};
+
+pub struct PreparedBridge {
+    listener: TcpListener,
+    reserved: Vec<TcpListener>,
+    primary: BundledLaunch,
+    plan: Arc<BridgePlan>,
+    helper: VerifiedBuild,
+    revision: u64,
+}
+
+fn reserve() -> Result<TcpListener, BridgeIssue> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_error| BridgeIssue::Mapping)
+}
+
+fn port(listener: &TcpListener) -> Result<u16, BridgeIssue> {
+    listener
+        .local_addr()
+        .map(|address| address.port())
+        .map_err(|_error| BridgeIssue::Mapping)
+}
+
+fn bindings(
+    source: &str,
+    build: &VerifiedBuild,
+) -> Result<(BridgeMap, Vec<TcpListener>), BridgeIssue> {
+    let document: serde_yaml::Value =
+        serde_yaml::from_str(source).map_err(|_error| BridgeIssue::Source)?;
+    let proxies = document
+        .get("proxies")
+        .and_then(serde_yaml::Value::as_sequence)
+        .ok_or(BridgeIssue::Source)?;
+    let mut reserved = Vec::new();
+    let mut entries = Vec::new();
+    for (index, node) in proxies.iter().enumerate() {
+        let kind = node
+            .get("type")
+            .and_then(serde_yaml::Value::as_str)
+            .ok_or(BridgeIssue::Source)?;
+        if !Mihomo::default()
+            .unsupported_proxy_types()
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(kind))
+        {
+            continue;
+        }
+        let socket = reserve()?;
+        let secret = || uuid::Uuid::new_v4().simple().to_string();
+        let entry = BridgeEntry::new(port(&socket)?, secret(), secret(), false)
+            .ok_or(BridgeIssue::Mapping)?;
+        entries.push((index, entry));
+        reserved.push(socket);
+    }
+    let map = BridgeMap::new(build.identity().kind, entries).ok_or(BridgeIssue::Mapping)?;
+    Ok((map, reserved))
+}
+
+impl PreparedBridge {
+    /// Only for a locally authorized build pair. Never run helper traffic or
+    /// launch a production process here. Neither document is exposed to IPC.
+    pub fn prepare(
+        source: &str,
+        primary: BundledLaunch,
+        helper: ProbedBuild,
+        trust: NativeTrust,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Self, BridgeIssue> {
+        let revision = network::revision();
+        let current = || active() && network::revision() == revision;
+        if !current() || !primary.identity().version.version.pre.is_empty() {
+            return Err(BridgeIssue::Delivery);
+        }
+        let (bindings, reserved) = bindings(source, &helper.build)?;
+        let listener = reserve()?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_error| BridgeIssue::Mapping)?;
+        let plan = BridgePlan::compile(
+            source,
+            Mihomo::default(),
+            helper.evidence.features(),
+            true,
+            trust,
+            bindings,
+        )?
+        .with_dial_gate(port(&listener)?, uuid::Uuid::new_v4().into_bytes())?;
+        let paths = primary.paths();
+        crate::kernel::launch::check_candidate(
+            &paths.exe,
+            &paths.home,
+            &[],
+            plan.primary(),
+            current,
+        )
+        .map_err(|_error| BridgeIssue::Delivery)?;
+        // Check the exact helper bytes in its isolated home. The resulting
+        // check receipt is deliberately not an enduring launch capability.
+        helper
+            .build
+            .recheck_helper(&plan, source, &current)
+            .map_err(|_error| BridgeIssue::Delivery)?;
+        if !current() || primary.confirm().is_err() {
+            return Err(BridgeIssue::Delivery);
+        }
+        Ok(Self {
+            listener,
+            reserved,
+            primary,
+            plan: Arc::new(plan),
+            helper: helper.build,
+            revision,
+        })
+    }
+
+    #[must_use]
+    pub fn delivery(&self) -> &[u8] {
+        self.plan.primary()
+    }
+
+    /// After authenticated primary readiness. The held TCP listener becomes
+    /// the resolver, without closing and rebinding its port in between.
+    #[must_use]
+    pub fn activate(
+        self,
+        supervisor: &Supervisor,
+        primary: &ManagedChild,
+        applied: &AppliedConfig,
+    ) -> Option<LiveBridge> {
+        if self.revision != network::revision()
+            || self.primary.confirm().is_err()
+            || !linux::owns_launch(primary.identity()?, self.primary.run())
+        {
+            return None;
+        }
+        let listener = tokio::net::TcpListener::from_std(self.listener).ok()?;
+        drop(self.reserved);
+        let bridge = LiveBridge::activate(
+            supervisor,
+            listener,
+            primary,
+            applied,
+            self.plan,
+            self.helper,
+        )?;
+        (self.revision == network::revision()).then_some(bridge)
+    }
+}

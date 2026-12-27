@@ -2,10 +2,12 @@
 //! cached group tag or an unauthenticated SOCKS response is insufficient.
 mod demand;
 mod gate;
+mod prepare;
 mod sessions;
 use super::{ManagedChild, ProcessOwner, ProcessRole};
 pub use demand::{HelperPermit, HelperQueue};
 pub use gate::LiveBridge;
+pub use prepare::PreparedBridge;
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},

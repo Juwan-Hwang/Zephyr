@@ -34,7 +34,7 @@ impl LiveBridge {
     /// Consume the very socket reserved before rendering. This does not wake
     /// the helper. The run owner must drop this handle when retiring the run.
     #[must_use]
-    pub fn activate(
+    pub(super) fn activate(
         supervisor: &Supervisor,
         listener: TcpListener,
         primary: &ManagedChild,
