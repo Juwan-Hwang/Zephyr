@@ -708,6 +708,27 @@
                         </div>
                     </section>
 
+                    <section id="settings-sec-kernels">
+                        <h3 class="settings-section-title" data-i18n="kernelHeading">Kernels</h3>
+                        <div class="glass-card p-5 space-y-4">
+                            <dl id="kernel-status" class="flex flex-wrap gap-4 justify-between" aria-live="polite" aria-atomic="true">
+                                <div>
+                                    <dt class="text-2xs text-[var(--text-muted)]" data-i18n="kernelRunning">Running</dt>
+                                    <dd class="text-sm font-semibold text-[var(--text-primary)]"><bdi data-kernel-status="current">—</bdi></dd>
+                                    <dd class="text-2xs text-[var(--text-secondary)]" data-kernel-status="evidence"></dd>
+                                </div>
+                                <div>
+                                    <dt class="text-2xs text-[var(--text-muted)]" data-i18n="kernelProfile">Profile override</dt>
+                                    <dd class="text-sm font-semibold text-[var(--text-primary)]"><bdi data-kernel-status="profile">—</bdi></dd>
+                                </div>
+                                <div>
+                                    <dt class="text-2xs text-[var(--text-muted)]" data-i18n="kernelGlobal">Global default</dt>
+                                    <dd class="text-sm font-semibold text-[var(--text-primary)]"><bdi data-kernel-status="fallback">—</bdi></dd>
+                                </div>
+                            </dl>
+                        </div>
+                    </section>
+
                     <!-- 3. Proxy -->
                     <section id="settings-sec-proxy">
                         <h3 class="settings-section-title" data-i18n="settingsProxyBehavior">Proxy</h3>
