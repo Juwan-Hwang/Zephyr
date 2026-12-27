@@ -169,6 +169,7 @@ impl PreparedBridge {
             return None;
         }
         process.bridge = Some(bridge);
+        drop(process);
         Some(())
     }
 }

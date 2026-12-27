@@ -24,8 +24,8 @@ pub(super) fn idle(owner: OwnedPid, ports: &BTreeSet<u16>) -> Option<bool> {
     let table = std::fs::File::open("/proc/self/net/tcp").ok()?;
     let local = format!("{:08X}", u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()));
     let mut observed = BTreeSet::new();
-    for row in BufReader::new(table).lines().skip(1) {
-        let row = row.ok()?;
+    for line in BufReader::new(table).lines().skip(1) {
+        let row = line.ok()?;
         let mut fields = row.split_ascii_whitespace().skip(1);
         let (address, raw) = fields.next()?.split_once(':')?;
         let port = u16::from_str_radix(raw, 16).ok()?;

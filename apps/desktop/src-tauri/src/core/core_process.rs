@@ -4156,7 +4156,7 @@ async fn start_core_locked(
     // Non-TUN mode does not need low MSL, and changing it requires root anyway.
 
     #[cfg(target_os = "linux")]
-    let mut speed_test_listener = Some(speed_test_listener);
+    let mut pending_listener = Some(speed_test_listener);
     if let Err((untracked_child, e)) = store_child_in_core_state(
         &state,
         child,
@@ -4171,7 +4171,7 @@ async fn start_core_locked(
         #[cfg(target_os = "linux")]
         bridge,
         #[cfg(target_os = "linux")]
-        &mut speed_test_listener,
+        &mut pending_listener,
     ) {
         let _ = tokio::task::spawn_blocking(move || terminate_child_process(untracked_child)).await;
         return Err(e);
@@ -4191,8 +4191,8 @@ async fn start_core_locked(
     // instead of at the end of the function, so the notify and tray
     // refresh below do not keep Prism writes refused.
     #[cfg(not(target_os = "linux"))]
-    let speed_test_listener = Some(speed_test_listener);
-    if let Some(listener) = speed_test_listener {
+    let pending_listener = Some(speed_test_listener);
+    if let Some(listener) = pending_listener {
         confirm_started_listener(&app, listener).await;
     }
     let settled_start = CoreStartResult::published(&state);

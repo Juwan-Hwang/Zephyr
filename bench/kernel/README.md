@@ -64,9 +64,9 @@ ZEPHYR_RELEASE_DIR=/workspace/tools/kernels ZEPHYR_SINGBOX_DIR=/path/to/verified
 
 ```sh
 for slots in 0 1 10 100; do
-  ZEPHYR_BRIDGE_SLOTS=$slots cargo test --locked -p Zephyr --lib -j 1 -- \
+  ZEPHYR_BRIDGE_SLOTS=$slots cargo test --config 'profile.test.package."sha2@0.11.3".opt-level=3' --locked -p Zephyr --lib -j 1 -- \
     supervisor::federation::supervised::official_supervised_federation --ignored --nocapture --test-threads=1 || exit 1
 done
 ```
 
-设置 ZEPHYR_VERIFY_RECLAIM=1 还会保持低流量会话 62 秒，随后验证关闭连接满 60 秒才回收，再发送新请求。测试用注册的进程句柄强制终止辅助核，验证故障请求受阻、主核原生长连接和新流量继续工作、按需重试仍命中指定出口。禁止直连的两个端口及意外 TCP DNS 监听均须零连接。cold_pair_ms 包含两个首请求完成时间，warm_us 为单次热请求耗时。它们只供功能诊断，发布预算需要受控机器上的重复测量。
+设置 ZEPHYR_VERIFY_RECLAIM=1 还会保持低流量会话 62 秒，随后验证关闭连接满 60 秒才回收，再发送新请求。测试用注册的进程句柄强制终止辅助核，验证故障请求受阻、主核原生长连接和新流量继续工作、按需重试仍命中指定出口。禁止直连的两个端口及意外 TCP DNS 监听均须零连接。cold_pair_ms 包含两个首请求完成时间，warm_us 为单次热请求耗时。recovery_ms 包含重试退避和重新检查的时间。测试单独优化 SHA-256 依赖，保留自检和启动前两次完整校验，与生产使用相同的请求期限。它们只供功能诊断，发布预算需要受控机器上的重复测量。

@@ -116,19 +116,22 @@ pub(crate) async fn adoption(
         .lock()
         .unwrap()
         .set_last_secret(controller.secret.clone());
+    verify_adoption(app, &controller).await;
+    check_receiver(mixed, proxy, direct).await
+}
+
+async fn verify_adoption(app: &AppHandle, controller: &super::CoreController) {
     assert_eq!(
         reconcile_global_mode_restore(app).await,
         ReconcileResult::Reconciled
     );
-    assert_eq!(mode_at(&controller).await.as_deref(), Some("global"));
+    assert_eq!(mode_at(controller).await.as_deref(), Some("global"));
     assert_eq!(
-        get_mihomo_proxy_group_at(&controller, "GLOBAL")
+        get_mihomo_proxy_group_at(controller, "GLOBAL")
             .await
             .as_deref(),
         Some("Other")
     );
-
-    check_receiver(mixed, proxy, direct).await
 }
 
 async fn wait_for_fallback_cleanup() -> Result<(), tokio::time::error::Elapsed> {

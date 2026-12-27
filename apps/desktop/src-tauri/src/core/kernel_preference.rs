@@ -276,8 +276,8 @@ fn save_federation(
     persist(&next)?;
     *settings = next;
     if !enabled {
-        if let Some(revoke) = revoke {
-            revoke();
+        if let Some(cancel) = revoke {
+            cancel();
         }
     }
     Ok(Outcome::Saved)
@@ -322,7 +322,9 @@ pub(crate) async fn set_kernel_preference(
             let active = Active::capture(&core, sample(&core), run.as_ref())?;
             #[cfg(target_os = "linux")]
             if let Change::SetFederation { previous, enabled } = change {
-                let revoke = core.process().and_then(|child| child.federation_revoker());
+                let revoke = core
+                    .process()
+                    .and_then(crate::kernel::supervisor::ManagedChild::federation_revoker);
                 drop(core);
                 let settings = app.state::<crate::SettingsState>();
                 let mut guard = settings.0.try_lock().map_err(|_lock| BUSY)?;

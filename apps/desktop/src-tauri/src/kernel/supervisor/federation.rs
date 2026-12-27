@@ -28,6 +28,7 @@ pub(crate) fn require_standalone(app: &tauri::AppHandle) -> Result<(), String> {
     if core.process().is_some_and(ManagedChild::federated) {
         return Err("This change requires a new node federation preflight".to_owned());
     }
+    drop(core);
     Ok(())
 }
 

@@ -47,7 +47,7 @@ async fn receiver(ip: Ipv4Addr, target: u16, marker: u8) -> io::Result<u16> {
                 if stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_err() {
                     return;
                 }
-                while let Ok(b'?') = stream.read_u8().await {
+                while matches!(stream.read_u8().await, Ok(b'?')) {
                     if stream.write_u8(marker).await.is_err() {
                         break;
                     }
@@ -79,7 +79,7 @@ async fn hit(mixed: u16, target: u16, expected: u8) -> io::Result<TcpStream> {
         Ok(stream)
     })
     .await
-    .map_err(|_| io::ErrorKind::TimedOut)?
+    .map_err(|_elapsed| io::ErrorKind::TimedOut)?
 }
 
 fn helpers(supervisor: &Supervisor) -> Vec<ManagedChild> {
@@ -205,16 +205,20 @@ async fn exercise(supervisor: &Supervisor, targets: &Targets, count: usize) -> R
     assert!(demand().await.is_err(), "failure must close dependent path");
     ping(&mut old, b'N').await?;
     drop(hit(targets.mixed, targets.native, b'N').await?);
-    drop(
-        demand()
-            .await
-            .map_err(|err| format!("recovery request: {}", err.kind()))?,
-    );
+    let recovery = Instant::now();
+    drop(demand().await.map_err(|err| {
+        format!(
+            "recovery request after {} ms: {}",
+            recovery.elapsed().as_millis(),
+            err.kind()
+        )
+    })?);
+    let recovery_ms = recovery.elapsed().as_millis();
     ping(&mut old, b'N').await?;
     assert_eq!(helpers(supervisor).len(), 1);
     println!(
         "{}",
-        serde_json::json!({"slots":count,"cold_pair_ms":first_ms,"warm_us":warm_us,"reclaimed":reclaim,"native_survived":true})
+        serde_json::json!({"slots":count,"cold_pair_ms":first_ms,"warm_us":warm_us,"recovery_ms":recovery_ms,"reclaimed":reclaim,"native_survived":true})
     );
     Ok(())
 }
@@ -286,7 +290,7 @@ async fn official_supervised_federation() -> Result {
     let applied = AppliedConfig {
         run: RunRef::new(1, 1),
         text: Arc::new(text),
-        report: Default::default(),
+        report: zephyr_kernel::RenderReport::default(),
         dns: EffectiveDns::default(),
     };
     drop((mixed, control));

@@ -42,19 +42,24 @@ impl Probe {
 }
 
 #[cfg(any(test, target_os = "windows"))]
-fn probe_error(error: zephyr_service::client_error::ClientError) -> Probe {
+fn probe_error(error: &zephyr_service::client_error::ClientError) -> Probe {
+    use zephyr_service::client_error::ClientError;
     use zephyr_service::protocol::ErrorCode;
     match error {
-        zephyr_service::client_error::ClientError::NotInstalled => Probe::NotInstalled,
-        zephyr_service::client_error::ClientError::AccessDenied
-        | zephyr_service::client_error::ClientError::Service {
+        ClientError::NotInstalled => Probe::NotInstalled,
+        ClientError::AccessDenied
+        | ClientError::Service {
             code: ErrorCode::NotAuthorized,
         } => Probe::NotAuthorized,
-        zephyr_service::client_error::ClientError::Outdated { .. }
-        | zephyr_service::client_error::ClientError::Service {
+        ClientError::Outdated { .. }
+        | ClientError::Service {
             code: ErrorCode::ProtocolMismatch,
         } => Probe::Outdated,
-        other => Probe::Unavailable(other.to_string()),
+        ClientError::NotRunning
+        | ClientError::UntrustedServer
+        | ClientError::TimedOut { .. }
+        | ClientError::Io(_)
+        | ClientError::Service { .. } => Probe::Unavailable(error.to_string()),
     }
 }
 
@@ -76,7 +81,7 @@ mod windows {
             Err(zephyr_service::client_error::ClientError::NotRunning) => {
                 match zephyr_service::win::start_service(SERVICE_START_TIMEOUT) {
                     Ok(_) => Connection::open().map_or_else(
-                        |error| probe_error(error).status(),
+                        |error| probe_error(&error).status(),
                         |connection| {
                             Probe::Ready {
                                 version: connection.version().to_owned(),
@@ -89,7 +94,7 @@ mod windows {
                     }
                 }
             }
-            Err(error) => probe_error(error).status(),
+            Err(error) => probe_error(&error).status(),
         }
     }
 
@@ -194,19 +199,19 @@ mod tests {
 
     #[test]
     fn service_errors_have_stable_user_facing_states() {
-        assert_eq!(probe_error(ClientError::NotInstalled), Probe::NotInstalled);
+        assert_eq!(probe_error(&ClientError::NotInstalled), Probe::NotInstalled);
         assert_eq!(
-            probe_error(ClientError::Service {
+            probe_error(&ClientError::Service {
                 code: ErrorCode::NotAuthorized,
             }),
             Probe::NotAuthorized
         );
         assert_eq!(
-            probe_error(ClientError::Outdated { protocol: 2 }),
+            probe_error(&ClientError::Outdated { protocol: 2 }),
             Probe::Outdated
         );
         assert!(matches!(
-            probe_error(ClientError::TimedOut { step: "hello" }),
+            probe_error(&ClientError::TimedOut { step: "hello" }),
             Probe::Unavailable(_)
         ));
     }

@@ -43,7 +43,9 @@ impl Selection {
                 let Some(bridge) = process.bridge.as_ref() else {
                     return Ok(None);
                 };
-                bridge.access.clone()
+                let bound = bridge.access.clone();
+                drop(process);
+                bound
             };
             (
                 access,
@@ -71,10 +73,10 @@ impl Selection {
         .await
         .ok_or(STALE_WRITE)?;
         let plan = Arc::clone(&access.plan);
-        let group = group.to_owned();
-        let member = member.to_owned();
+        let selector = group.to_owned();
+        let choice = member.to_owned();
         let source = tokio::task::spawn_blocking(move || {
-            plan.selection_source(&group, &member, &proxies, &providers)
+            plan.selection_source(&selector, &choice, &proxies, &providers)
         })
         .await
         .map_err(|_join| STALE_WRITE)?

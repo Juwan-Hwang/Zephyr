@@ -161,12 +161,10 @@ async fn write_response(
             return None;
         }
         let end = offset.saturating_add(max_chunk.max(1)).min(response.len());
-        match socket.try_io(tokio::io::Interest::WRITABLE, || {
-            socket.try_write(&response[offset..end])
-        }) {
+        match socket.try_write(response.get(offset..end)?) {
             Ok(0) => return None,
             Ok(written) => offset += written,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
             Err(_) => return None,
         }
     }
