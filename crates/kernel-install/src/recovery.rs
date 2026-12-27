@@ -11,6 +11,8 @@ mod managed;
 #[cfg(feature = "singbox")]
 pub use managed::{ExtensionImage, ManagedImage, ManagedSource};
 mod primary;
+#[cfg(feature = "singbox")]
+pub(crate) use primary::helper_input;
 pub(crate) use primary::primary_input;
 mod retry;
 mod snapshot;

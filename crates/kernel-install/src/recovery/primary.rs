@@ -26,10 +26,21 @@ pub(super) fn initialize(root: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn primary_input(home: &Path) -> io::Result<File> {
+    slot_input(home, DIRECTORY)
+}
+
+/// One auxiliary process per installation, across profiles and releases.
+/// Keep its descriptor and directory separate from the primary journal.
+#[cfg(feature = "singbox")]
+pub(crate) fn helper_input(home: &Path) -> io::Result<File> {
+    slot_input(home, ".helper-lease")
+}
+
+fn slot_input(home: &Path, directory_name: &str) -> io::Result<File> {
     #[cfg(unix)]
-    let root = &crate::private::private_directory(home, DIRECTORY)?;
+    let root = &crate::private::private_directory(home, directory_name)?;
     #[cfg(windows)]
-    let directory = crate::windows::PrivateDirectory::persistent(home, DIRECTORY)?;
+    let directory = crate::windows::PrivateDirectory::persistent(home, directory_name)?;
     #[cfg(windows)]
     let root = directory.path();
     initialize(root)?;
@@ -110,6 +121,22 @@ impl Store {
 mod tests {
     use super::*;
     use zephyr_kernel::recovery::Journal;
+
+    #[cfg(feature = "singbox")]
+    #[test]
+    fn helper_excludes_only_other_helpers() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let primary = primary_input(home.path())?;
+        let helper = helper_input(home.path())?;
+        assert!(helper_input(home.path()).is_err());
+        drop(helper);
+        let next = helper_input(home.path())?;
+        assert!(primary_input(home.path()).is_err());
+        drop(primary);
+        assert!(helper_input(home.path()).is_err());
+        drop(next);
+        Ok(())
+    }
 
     #[test]
     fn startup_refuses_a_busy_or_missing_lease_before_reconciling_stop() -> io::Result<()> {

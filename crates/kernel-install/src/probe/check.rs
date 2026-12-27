@@ -256,6 +256,8 @@ impl Drop for RuntimeLease {
 enum CheckPolicy {
     Native,
     #[cfg(feature = "singbox")]
+    Helper,
+    #[cfg(feature = "singbox")]
     Managed,
 }
 
@@ -279,6 +281,22 @@ fn require_cache(result: io::Result<()>) -> io::Result<()> {
 }
 
 impl CheckedConfig {
+    #[cfg(feature = "singbox")]
+    #[must_use]
+    pub const fn is_helper(&self) -> bool {
+        matches!(self.policy, CheckPolicy::Helper)
+    }
+
+    /// A helper receipt never authorizes a primary, unmanaged run or HUP.
+    #[cfg(feature = "singbox")]
+    #[must_use]
+    pub fn checked_helper(&self, plan: &zephyr_kernel::bridge::BridgePlan) -> bool {
+        self.is_helper()
+            && self.candidate.dependencies.is_empty()
+            && self.candidate.config.digest == <[u8; 32]>::from(Sha256::digest(plan.helper()))
+            && self.probed.evidence.features() == plan.build()
+    }
+
     #[cfg(feature = "singbox")]
     #[must_use]
     pub fn cache_unavailable(error: &io::Error) -> bool {
@@ -400,6 +418,10 @@ impl CheckedConfig {
     /// Bind one primary process to the installation, across all versions.
     /// Helpers and probes must not occupy this slot.
     pub fn primary_command(&mut self) -> io::Result<(std::process::Command, RuntimeLease)> {
+        #[cfg(feature = "singbox")]
+        if self.is_helper() {
+            return Err(invalid());
+        }
         let input = crate::recovery::primary_input(&self.probed.build.root)?;
         let (mut command, writer) = self.run_command()?;
         command.stdin(input);
@@ -430,6 +452,10 @@ impl CheckedConfig {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(feature = "singbox")]
+        if self.is_helper() {
+            command.stdin(crate::recovery::helper_input(&self.probed.build.root)?);
+        }
         #[cfg(feature = "singbox")]
         let lease = if let Some(pool) = self.pool {
             let root = &self.probed.build.root;
@@ -568,6 +594,35 @@ pub fn check_native_privileges() -> io::Result<()> {
     require_ordinary(elevated)
 }
 
+#[cfg(feature = "singbox")]
+impl crate::VerifiedBuild {
+    /// An independently probed, ordinary build runs the self-check on the
+    /// exact generated document. Even the version probe must be unprivileged.
+    pub fn check_helper(
+        self,
+        plan: &zephyr_kernel::bridge::BridgePlan,
+        source: &str,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<CheckedConfig> {
+        check_active(active)?;
+        if self.identity() != &plan.build().identity || !plan.matches(source, plan.build()) {
+            return Err(invalid());
+        }
+        let probed = self.probe_native_if(active)?;
+        if plan.build() != probed.evidence.features() {
+            return Err(invalid());
+        }
+        probed.check_candidate(CheckPolicy::Helper, active, |root| {
+            Candidate::write(
+                root,
+                plan.build().identity.kind,
+                plan.helper(),
+                &BTreeMap::new(),
+            )
+        })
+    }
+}
+
 impl ProbedBuild {
     fn verify_check_build(&self, policy: CheckPolicy) -> io::Result<()> {
         self.verify_check_build_with(policy, Pass::Full)
@@ -580,13 +635,14 @@ impl ProbedBuild {
         {
             return Err(invalid());
         }
-        match policy {
-            CheckPolicy::Native => current.require_native(),
-            // Existing TUN grants were measured at probe and compared above.
-            // A preview must never acquire new privileges.
-            #[cfg(feature = "singbox")]
-            CheckPolicy::Managed => check_native_privileges(),
+        // Only a managed primary may carry an existing TUN grant.
+        #[cfg(feature = "singbox")]
+        if matches!(policy, CheckPolicy::Managed) {
+            return check_native_privileges();
         }
+        #[cfg(not(feature = "singbox"))]
+        let _ = policy;
+        current.require_native()
     }
 
     /// The caller must obtain explicit local approval for the inspected bytes
@@ -771,6 +827,55 @@ mod tests {
         assert!(!dir.exists());
         approved.insert("../other.srs".to_owned(), b"unexpected");
         assert!(Candidate::native(root.path(), &config, &approved).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "singbox")]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official host archive"]
+    fn official_helper_check_binds_source_and_role() -> Result<(), Box<dyn Error>> {
+        use zephyr_kernel::{
+            bridge::{BridgeEntry, BridgeMap, BridgePlan},
+            managed::NativeTrust,
+            Mihomo,
+        };
+        let root = tempfile::tempdir()?;
+        let kind = KernelKind::SingBox;
+        let plan = pinned_plan(kind)?;
+        let name = plan.url.path().rsplit('/').next().ok_or("archive")?;
+        let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+        let archive = fs::read(Path::new(&releases).join(name))?;
+        let probed = crate::StagedBuild::pinned(root.path(), kind, &archive)?.install()?;
+        let source = format!("proxies: [{{name: extra, type: x-native, kernel: {}, outbound: {{type: http, server: 192.0.2.1, server_port: 8080}}}}]\nrules: ['NETWORK,UDP,REJECT','MATCH,extra']\n", kind.id());
+        let make = |key: &str| {
+            let entry = BridgeEntry::new(18081, "test".into(), key.repeat(32), false)?;
+            let bindings = BridgeMap::new(kind, [(0, entry)])?;
+            BridgePlan::compile(
+                &source,
+                Mihomo::default(),
+                probed.evidence.features(),
+                true,
+                NativeTrust::ApprovedSnapshot,
+                bindings,
+            )
+            .ok()
+        };
+        let delivery = make("a").ok_or("compile")?;
+        let rotated = make("b").ok_or("rotate")?;
+        let open = || crate::VerifiedBuild::open(root.path(), kind);
+        assert!(open()?.check_helper(&delivery, "other", &|| true).is_err());
+        assert!(open()?.check_helper(&delivery, &source, &|| false).is_err());
+        let mut checked = probed.build.check_helper(&delivery, &source, &|| true)?;
+        assert!(checked.is_helper() && checked.checked_helper(&delivery));
+        assert!(!checked.checked_helper(&rotated));
+        assert!(checked.native_probes().is_none());
+        assert!(checked.primary_command().is_err());
+        let first = checked.run_command()?;
+        assert!(checked.run_command().is_err());
+        drop(first);
+        drop(checked.run_command()?);
+        fs::write(checked.path(), rotated.helper())?;
+        assert!(checked.run_command().is_err());
         Ok(())
     }
 

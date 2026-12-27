@@ -40,6 +40,11 @@ pub struct BridgePlan {
 
 impl BridgePlan {
     #[must_use]
+    pub const fn build(&self) -> &BuildFeatures {
+        &self.build
+    }
+
+    #[must_use]
     pub fn primary(&self) -> &[u8] {
         &self.primary
     }

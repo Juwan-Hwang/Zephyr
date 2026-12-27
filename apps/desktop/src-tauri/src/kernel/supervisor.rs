@@ -118,6 +118,8 @@ mod darwin;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod extension_tests;
 #[cfg(target_os = "linux")]
+pub mod federation;
+#[cfg(target_os = "linux")]
 pub(crate) mod foreground;
 #[cfg(target_os = "linux")]
 pub mod idle;
@@ -882,6 +884,9 @@ impl Supervisor {
         mut checked: CheckedConfig,
         owner: ProcessOwner,
     ) -> std::io::Result<ManagedChild> {
+        if checked.is_helper() != (owner.role == ProcessRole::Helper) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         let (command, writer) = if owner.role == ProcessRole::Primary {
             checked.primary_command()?
         } else {
