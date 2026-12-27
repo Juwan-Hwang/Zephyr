@@ -327,6 +327,11 @@ impl Choices {
         self.delivered
     }
 
+    #[cfg(feature = "xray")]
+    pub(crate) fn members(&self, name: &str) -> Option<&[String]> {
+        self.nodes.get(name)?.members.as_deref()
+    }
+
     pub(crate) fn route_node(&self, name: &str) -> Option<(&str, &str, &str)> {
         let node = self.nodes.get(name)?;
         Some((&node.kind, &node.provider, &node.dialer))

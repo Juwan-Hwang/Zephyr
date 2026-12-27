@@ -1,5 +1,7 @@
 //! Carry a live selection across adapters only through the same accepted
 //! profile. A matching tag from an independently fetched provider is not proof.
+#[cfg(feature = "xray")]
+mod routed;
 use super::{AuditIssue, AuditedConfig, BoundRules, Mode, PathIssue, Selection, VerifiedSelection};
 use crate::{
     canonical::Projection, managed::SelectionOrigin, mihomo::Choices, Canonical, KernelKind, Mihomo,
