@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod bridge;
 pub mod canonical;
 pub mod caps;
 pub mod compat;

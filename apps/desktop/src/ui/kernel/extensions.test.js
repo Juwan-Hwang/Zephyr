@@ -48,3 +48,19 @@ it('offers uninstall for an installed extension and releases its listener', asyn
     await vi.waitFor(() => expect(api.uninstall).toHaveBeenCalledWith('sing-box'));
     dispose();
 });
+
+it('shows failed installs without exposing details and keeps retry available', async () => {
+    const root = mount();
+    api.list
+        .mockResolvedValueOnce([{ kind: 'sing-box', bundled: false, pinnedVersion: '1.14.10', installed: false, progress: 'idle' }])
+        .mockResolvedValue([{ kind: 'sing-box', bundled: false, pinnedVersion: '1.14.10', installed: false, progress: 'failed', transferIssue: 'secret path' }]);
+    api.install.mockResolvedValue('ticket');
+    const dispose = initKernelExtensions();
+    await vi.waitFor(() => expect(root.querySelector('button[data-action="install"]')).not.toBeNull());
+    root.querySelector('button[data-action="install"]').click();
+    await vi.waitFor(() => expect(root.textContent).toContain('kernelExtOperationError'));
+    expect(root.textContent).not.toContain('secret path');
+    expect(root.querySelector('button[data-action="install"]')).not.toBeNull();
+    expect(notify).toHaveBeenCalledWith('kernelExtOperationError', 'error');
+    dispose();
+});

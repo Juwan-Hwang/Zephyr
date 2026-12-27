@@ -35,7 +35,10 @@ export function initKernelExtensions() {
                 state.className = 'text-2xs text-[var(--text-muted)]';
                 const ticket = tickets.get(row.kind);
                 const progress = typeof row.progress === 'string' ? row.progress : 'idle';
-                if (progress === 'downloading' && Number.isFinite(row.receivedBytes) && Number.isFinite(row.downloadBytes) && row.downloadBytes > 0) {
+                if (progress === 'failed') {
+                    state.textContent = t('kernelExtOperationError');
+                    if (ticket) showNotification(t('kernelExtOperationError'), 'error');
+                } else if (progress === 'downloading' && Number.isFinite(row.receivedBytes) && Number.isFinite(row.downloadBytes) && row.downloadBytes > 0) {
                     state.textContent = t('kernelExtDownloading', { percent: Math.min(100, Math.floor(row.receivedBytes * 100 / row.downloadBytes)) });
                 } else if (progress === 'verifying' || progress === 'publishing' || progress === 'inspecting') {
                     state.textContent = t('kernelExt' + progress[0].toUpperCase() + progress.slice(1)) || progress;
