@@ -14,6 +14,7 @@ use crate::kernel::state::AcceptedText;
 use std::{sync::Arc, time::Duration};
 use tauri::Manager as _;
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
+use zephyr_kernel::selection::PreferenceEdit;
 
 pub(super) struct Switch {
     plan: ManagedPlan,
@@ -24,6 +25,7 @@ pub(super) struct Switch {
 fn consent(
     stale: &[Duration],
     version: &str,
+    edit: Option<PreferenceEdit>,
     check: impl Fn() -> Result<(), Issue>,
     ask: impl Fn(String) -> bool,
 ) -> Result<bool, Issue> {
@@ -38,9 +40,15 @@ fn consent(
         check()?;
     }
     let name = NATIVE.id();
+    let scope = match edit {
+        None => "This switch leaves the default and profile settings unchanged.",
+        Some(PreferenceEdit::Default { .. }) => "After verification, this becomes the default for every profile without an override.",
+        Some(PreferenceEdit::Override { after: None, .. }) => "After verification, this profile will follow the global default again.",
+        Some(PreferenceEdit::Override { after: Some(_), .. }) => "After verification, only this profile will use this kernel. The global default stays unchanged.",
+    };
     if !ask(format!("Switch the active profile to managed {name} {version}?
 
-This will stop the current process and interrupt its connections. Zephyr will keep an encrypted recovery copy and try to restore the previous process if startup fails. The global default stays unchanged. No elevation, TUN or automatic system proxy changes.")) {
+This will stop the current process and interrupt its connections. Zephyr will keep an encrypted recovery copy and try to restore the previous process if startup fails. {scope} No elevation, TUN or automatic system proxy changes.")) {
         return Err(Issue::Cancelled);
     }
     check()?;
@@ -78,7 +86,9 @@ impl Switch {
             return Err(Issue::CheckOnly.into());
         }
         let base = change.base;
-        let (current, text) = check::switch_request(app, base, &|| claim.check().is_ok())?;
+        let (mut current, text) = check::switch_request(app, base, &|| claim.check().is_ok())?;
+        current.preference = request.preference;
+        cold::confirm_switch(app, &current)?;
         change.require(Base::read(app)?, Some(&current))?;
         let source = text.profile.as_ref().ok_or(Issue::RebuildProfile)?;
         let stale = checked.stale_ages();
@@ -88,6 +98,7 @@ impl Switch {
         let accepted_stale = consent(
             &stale,
             checked.version(),
+            request.preference.map(|commit| commit.edit),
             || {
                 claim.check().map_err(Issue::from)?;
                 base.require(Base::read(app)?)
@@ -150,6 +161,7 @@ mod tests {
             let result = consent(
                 &stale,
                 "1.0",
+                None,
                 || {
                     if shown.get() == expire_at {
                         Err(Issue::Expired)
@@ -173,6 +185,7 @@ mod tests {
             consent(
                 &[],
                 "1.0",
+                None,
                 || Ok(()),
                 |message| message.contains("recovery")
             ),

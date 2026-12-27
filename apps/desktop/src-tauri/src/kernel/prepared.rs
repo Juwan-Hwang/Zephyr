@@ -481,11 +481,24 @@ pub(crate) async fn preflight_native_kernel(
     Ok(summary)
 }
 
+fn require_main(window: &tauri::WebviewWindow) -> Result<(), Issue> {
+    let url = window.url().map_err(|_url| Issue::Privilege)?;
+    if super::commands::main_document(window.label(), &url) {
+        Ok(())
+    } else {
+        Err(Issue::Privilege)
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn switch_kernel(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     plan_id: String,
 ) -> Result<admission::HandoffResult, native::ActivationFailure> {
+    require_main(&window).map_err(|issue| native::ActivationFailure::Blocked {
+        reason: issue.into(),
+    })?;
     #[cfg(target_os = "linux")]
     {
         native::activate(app, &plan_id, switch::Switch::prompt, switch::Switch::run).await

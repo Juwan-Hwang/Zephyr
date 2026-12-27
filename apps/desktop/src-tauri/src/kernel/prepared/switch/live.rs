@@ -53,9 +53,14 @@ async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
     let state = app.state::<CoreState>();
     *state.0.lock().unwrap() = core;
     let tunnel = preserved_stream(mixed).await?;
-    let outcome = check::preflight_kernel(
+    let outcome = check::preflight(
         app.clone(),
-        check::Intent::Switch { kind: NATIVE },
+        check::Intent::Preference {
+            run: serde_json::from_value(serde_json::to_value(run)?)?,
+            change: crate::core_manager::core::kernel_preference::Change::SetDefault {
+                kind: NATIVE,
+            },
+        },
         tauri::ipc::Channel::new(|_| Ok(())),
     )
     .await;
@@ -79,6 +84,10 @@ async fn preview(app: &tauri::AppHandle, local: bool) -> TestResult {
         .await??
     };
     assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+    assert_eq!(
+        app.state::<SettingsState>().0.lock().unwrap().kernel,
+        zephyr_kernel::KernelSelection::MIHOMO
+    );
     prove_stream(tunnel).await?;
     check_destination(mixed, &allowed, true).await?;
     check_destination(mixed, &blocked, false).await?;
@@ -118,6 +127,10 @@ async fn verify_rollback(
         panic!("managed kernel failed to start");
     };
     assert_ne!(run, trial);
+    assert_eq!(
+        app.state::<SettingsState>().0.lock().unwrap().kernel.kind,
+        NATIVE
+    );
     check_destination(mixed, allowed, true).await?;
     check_destination(mixed, blocked, false).await?;
     crash_extension(&app.state::<CoreState>().0, trial)?;
@@ -127,6 +140,10 @@ async fn verify_rollback(
         }
     })
     .await?;
+    assert_eq!(
+        app.state::<SettingsState>().0.lock().unwrap().kernel,
+        zephyr_kernel::KernelSelection::MIHOMO
+    );
     {
         let state = app.state::<CoreState>();
         let restored = state.0.lock().unwrap();

@@ -74,6 +74,47 @@ impl Choice {
     }
 }
 
+impl Change {
+    fn choice(&self, paths: &AppPaths) -> Result<Option<Choice>, &'static str> {
+        match self {
+            Self::SetDefault { .. } => Ok(None),
+            Self::SetOverride { profile, .. }
+            | Self::ClearOverride { profile }
+            | Self::Activate { profile } => Choice::load(paths, profile).map(Some),
+        }
+    }
+
+    fn intent<'a>(&self, selected: Option<Profile<'a>>) -> Result<Intent<'a>, &'static str> {
+        Ok(match self {
+            Self::SetDefault { kind } => Intent::SetDefault(KernelSelection {
+                kind: *kind,
+                flavor: Flavor::Release,
+            }),
+            Self::Activate { .. } => Intent::Activate(selected.ok_or(PROFILE)?),
+            Self::SetOverride { .. } | Self::ClearOverride { .. } => Intent::SetOverride {
+                profile: selected.ok_or(PROFILE)?.name,
+                family: if let Self::SetOverride { kind, .. } = self {
+                    Some(*kind)
+                } else {
+                    None
+                },
+            },
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn handoff(
+        &self,
+        paths: &AppPaths,
+        active: Profile<'_>,
+        default: KernelSelection,
+    ) -> Option<(zephyr_kernel::selection::PreferenceEdit, KernelSelection)> {
+        let choice = self.choice(paths).ok()?;
+        let intent = self.intent(choice.as_ref().map(Choice::profile)).ok()?;
+        zephyr_kernel::selection::PreferenceEdit::prepare(intent, default, active)
+    }
+}
+
 /// Reading a preference never decrypts a subscription URL. Corrupt metadata
 /// cannot be treated as consent to follow a different default.
 pub(crate) fn family(paths: &AppPaths, name: &str) -> Result<Option<KernelKind>, &'static str> {
@@ -132,28 +173,8 @@ fn apply(
             Session::Running(Some(live.profile()))
         }
     };
-    let choice;
-    let intent = match change {
-        Change::SetDefault { kind } => Intent::SetDefault(KernelSelection {
-            kind: *kind,
-            flavor: Flavor::Release,
-        }),
-        Change::Activate { profile } => {
-            choice = Choice::load(paths, profile)?;
-            Intent::Activate(choice.profile())
-        }
-        Change::SetOverride { profile, .. } | Change::ClearOverride { profile } => {
-            choice = Choice::load(paths, profile)?;
-            Intent::SetOverride {
-                profile: &choice.name,
-                family: if let Change::SetOverride { kind, .. } = change {
-                    Some(*kind)
-                } else {
-                    None
-                },
-            }
-        }
-    };
+    let choice = change.choice(paths)?;
+    let intent = change.intent(choice.as_ref().map(Choice::profile))?;
     if let Resolution::Prepare { target, .. } = intent.resolve(default, session) {
         return Ok(Outcome::RequiresHandoff { target });
     }

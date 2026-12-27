@@ -146,8 +146,14 @@ pub struct Operation {
 impl Operation {
     /// Reserve synchronously before scheduling workers. New requests for
     /// this target supersede either a native draft or a managed preview.
-    pub fn begin(app: &AppHandle) -> Result<Self, Issue> {
+    pub(super) fn begin(
+        app: &AppHandle,
+        expected: Option<&crate::kernel::commands::ExpectedRun>,
+    ) -> Result<Self, Issue> {
         let base = Base::read(app)?;
+        if expected.is_some_and(|seen| base.run.is_none_or(|run| !seen.matches(run))) {
+            return Err(Issue::Stale);
+        }
         let ticket = Uuid::new_v4();
         let plan = Uuid::new_v4();
         let work =

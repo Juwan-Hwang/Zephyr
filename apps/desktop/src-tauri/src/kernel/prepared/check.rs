@@ -1,5 +1,5 @@
-//! Developer check of a confirmed injected profile. IPC carries only
-//! the intent and a channel for the opaque cancellation ticket.
+//! Check a confirmed injected profile. IPC carries intent, the expected
+//! generation for preference changes and a channel for cancellation.
 use super::{install, managed, providers, AppHandle, Base, CoreData, CoreState, Issue, Ready};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -13,8 +13,17 @@ use zephyr_kernel::{
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Intent {
-    Check { kind: KernelKind },
-    Switch { kind: KernelKind },
+    Check {
+        kind: KernelKind,
+    },
+    Switch {
+        kind: KernelKind,
+    },
+    #[cfg(target_os = "linux")]
+    Preference {
+        change: crate::core_manager::core::kernel_preference::Change,
+        run: crate::kernel::commands::ExpectedRun,
+    },
 }
 
 #[derive(Serialize)]
@@ -321,18 +330,30 @@ pub(super) fn switch_request(
 #[tauri::command]
 pub(crate) async fn preflight_kernel(
     app: AppHandle,
+    window: tauri::WebviewWindow,
+    intent: Intent,
+    on_started: tauri::ipc::Channel<String>,
+) -> Result<Ready, Blocked> {
+    super::require_main(&window)?;
+    preflight(app, intent, on_started).await
+}
+
+pub(super) async fn preflight(
+    app: AppHandle,
     intent: Intent,
     on_started: tauri::ipc::Channel<String>,
 ) -> Result<Ready, Blocked> {
     install::developer_access().map_err(|_error| Issue::Unavailable)?;
-    let (kind, switching) = match intent {
-        Intent::Check { kind } => (kind, false),
-        Intent::Switch { kind } => (kind, true),
+    let (kind, switching, expected) = match &intent {
+        Intent::Check { kind } => (*kind, false, None),
+        Intent::Switch { kind } => (*kind, true, None),
+        #[cfg(target_os = "linux")]
+        Intent::Preference { run, .. } => (super::NATIVE, true, Some(run)),
     };
     if kind != super::NATIVE || (switching && !cfg!(target_os = "linux")) {
         return Err(Blocked::UnsupportedTarget);
     }
-    let operation = managed::Operation::begin(&app)?;
+    let operation = managed::Operation::begin(&app, expected)?;
     on_started
         .send(operation.ticket().to_string())
         .map_err(|_error| Issue::Cancelled)?;
@@ -344,7 +365,11 @@ pub(crate) async fn preflight_kernel(
         }
         #[cfg(target_os = "linux")]
         if switching {
-            return switch_request(&app, base, &active).map(|(request, _text)| request);
+            let (mut request, _) = switch_request(&app, base, &active)?;
+            if let Intent::Preference { change, .. } = &intent {
+                super::cold::preference::bind(&app, &mut request, change)?;
+            }
+            return Ok(request);
         }
         let state = app.state::<CoreState>();
         let core = state.0.lock().map_err(|_error| Issue::Unavailable)?;
@@ -362,6 +387,32 @@ pub(crate) async fn preflight_kernel(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn profile_kernel_preflight_rejects_supplied_authority() {
+        let input = json!({
+            "action": "preference",
+            "change": {"action":"set_default", "kind": super::super::NATIVE},
+            "run": {"session":"old", "instance":2, "apply":3}
+        });
+        assert!(serde_json::from_value::<Intent>(input.clone()).is_ok());
+        for field in [
+            "kind",
+            "hostRevision",
+            "preference",
+            "target",
+            "files",
+            "profile",
+        ] {
+            let mut bad = input.clone();
+            bad[field] = json!("untrusted");
+            assert!(serde_json::from_value::<Intent>(bad).is_err());
+        }
+        let mut missing = input;
+        missing["run"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Intent>(missing).is_err());
+    }
 
     #[test]
     fn audit_failures_only_serialize_coordinates_and_stable_codes() -> Result<(), serde_json::Error>

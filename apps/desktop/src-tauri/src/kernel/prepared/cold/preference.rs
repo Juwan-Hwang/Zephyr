@@ -9,6 +9,7 @@ use super::{
 use crate::core_manager::core::kernel_preference;
 use crate::kernel::providers::recovery::PreferenceCommit;
 use std::io;
+use tauri::Manager as _;
 use zephyr_kernel::{
     selection::{PreferenceEdit, Preferences, Write},
     Flavor, KernelSelection,
@@ -18,6 +19,34 @@ const TARGET: KernelSelection = KernelSelection {
     kind: NATIVE,
     flavor: Flavor::Release,
 };
+
+pub(in crate::kernel::prepared) fn bind(
+    app: &AppHandle,
+    request: &mut Request,
+    change: &kernel_preference::Change,
+) -> Result<(), super::Issue> {
+    use super::Issue;
+    let paths = super::resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
+    let name = request.profile.as_str();
+    let family = kernel_preference::family(&paths, name).map_err(|_profile| Issue::Read)?;
+    let state = app.state::<super::SettingsState>();
+    let default = state.0.lock().map_err(|_lock| Issue::Unavailable)?.kernel;
+    let profile = zephyr_kernel::selection::Profile { name, family };
+    let (edit, target) = change
+        .handoff(&paths, profile, default)
+        .ok_or(Issue::Selection)?;
+    if target != TARGET {
+        return Err(Issue::Selection);
+    }
+    let settings = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
+    if request.host_revision != switch_revision(&settings, name, family) {
+        return Err(Issue::Stale);
+    }
+    let commit = project(&settings, name, family, edit).ok_or(Issue::Stale)?;
+    drop(settings);
+    request.preference = Some(commit);
+    Ok(())
+}
 
 fn project(
     settings: &Settings,
