@@ -1,5 +1,8 @@
 //! Xray is an on-demand, unprivileged extension. The version banner is
 //! evidence of the target platform only. RPCs require live observations.
+#[cfg(feature = "xray")]
+pub mod control;
+
 use crate::{BuildFeatures, BuildIdentity, KernelKind, KernelVersion, Platform, ProbeSpec};
 
 pub(crate) const PROBE: ProbeSpec = ProbeSpec {
