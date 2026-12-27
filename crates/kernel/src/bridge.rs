@@ -12,8 +12,8 @@ pub struct SourceId(String);
 
 impl SourceId {
     /// Construct a bounded identifier that is safe to persist and compare.
-    pub fn new(value: impl Into<String>) -> Option<Self> {
-        let value = value.into();
+    pub fn new(input: impl Into<String>) -> Option<Self> {
+        let value = input.into();
         (!value.is_empty()
             && value.len() <= 128
             && value
@@ -106,8 +106,9 @@ pub fn assign_nodes(
 
 const IDLE_RELEASE_MS: u64 = 60_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Phase {
+    #[default]
     Dormant,
     Starting,
     Ready,
@@ -169,11 +170,6 @@ pub struct BridgeLifecycle {
     last_demand_ms: u64,
 }
 
-impl Default for Phase {
-    fn default() -> Self {
-        Self::Dormant
-    }
-}
 
 impl BridgeLifecycle {
     fn next_request(&mut self) -> Option<RequestToken> {
@@ -367,6 +363,7 @@ impl BridgeLifecycle {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
     use super::*;
 
     fn source(value: &str) -> SourceId {
