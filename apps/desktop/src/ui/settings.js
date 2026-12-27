@@ -94,6 +94,7 @@ import { updateModeUI } from './modes.js';
 import { initThemeSettings } from './settings/theme.js';
 import { initKernelStatus } from './kernel/status.js';
 import { initNativeKernelAction } from './kernel/native.js';
+import { initKernelExtensions } from './kernel/extensions.js';
 import { initSpeedSettings, afterSpeedSettingsReset, speedSettingsResetToken } from './settings/speed-settings.js';
 import { initTunnelSettings } from './settings/tunnels.js';
 import { applyFailover, applySmart, applyAutoTest, readSmartState, readAutoTestEnabled, shownFailover, queueSmartConfigWrite, smartEnabledOf } from './settings/auto-switch.js';
@@ -2025,6 +2026,7 @@ function autoSwitchDeps() {
 export async function initSettings() {
     initKernelStatus();
     registerCleanup(initNativeKernelAction());
+    registerCleanup(initKernelExtensions());
     initSettingsNav();
     // Portable mode: hide unsupported options
     const isPortable = await invoke(COMMANDS.GET_PORTABLE_MODE);

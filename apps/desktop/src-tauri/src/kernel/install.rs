@@ -333,7 +333,6 @@ pub(crate) struct Listing {
 
 #[tauri::command]
 pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'static str> {
-    developer_access()?;
     let store = app.state::<Installations>();
     let manifest = Manifest::embedded().map_err(|_error| "KERNEL_INVALID_MANIFEST")?;
     let mut result = Vec::new();
@@ -430,7 +429,6 @@ pub(crate) async fn check_kernel_update(
     app: AppHandle,
     kind: KernelKind,
 ) -> Result<ReleaseHint, &'static str> {
-    developer_access()?;
     let store = app.state::<Installations>();
     let request = uuid::Uuid::new_v4();
     {
@@ -456,7 +454,6 @@ pub(crate) fn install_kernel(
     kind: KernelKind,
     latest_tag: Option<String>,
 ) -> Result<String, &'static str> {
-    developer_access()?;
     let plan = pinned_plan(kind).map_err(|_error| "KERNEL_NO_EXTENSION")?;
     if renderer_supports(kind, &plan.version) != Compatibility::Supported {
         return Err("KERNEL_RENDERER_UNSUPPORTED");
@@ -517,7 +514,6 @@ pub(crate) fn cancel_kernel_install(
     kind: KernelKind,
     ticket: &str,
 ) -> Result<bool, &'static str> {
-    developer_access()?;
     let id = uuid::Uuid::parse_str(ticket).map_err(|_parse| "KERNEL_INVALID_TICKET")?;
     store.cancel(kind, id.as_u128())
 }
@@ -530,7 +526,6 @@ pub(crate) async fn uninstall_kernel(
     archive_sha256: Option<String>,
     cleanup_only: Option<bool>,
 ) -> Result<(), &'static str> {
-    developer_access()?;
     pinned_plan(kind).map_err(|_error| "KERNEL_NO_EXTENSION")?;
     if latest_tag.is_none() && (archive_sha256.is_some() || cleanup_only.is_some()) {
         return Err("KERNEL_BUILD_UNKNOWN");

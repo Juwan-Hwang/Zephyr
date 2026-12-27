@@ -1,0 +1,104 @@
+// @ts-check
+import { cancelKernelInstall, installKernel, listKernels, uninstallKernel } from '../../kernel-client.js';
+import { t } from '../../i18n.js';
+import { showNotification } from '../notifications.js';
+
+/** Expose pinned, verified extension maintenance without enabling devtools. */
+export function initKernelExtensions() {
+    const root = document.getElementById('kernel-extensions');
+    if (!root) return () => {};
+
+    /** @type {Map<string, string>} */
+    const tickets = new Map();
+    let busy = false;
+    let disposed = false;
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer;
+
+    const render = async () => {
+        if (busy || disposed) return;
+        busy = true;
+        try {
+            const rows = await listKernels();
+            if (!Array.isArray(rows) || disposed) return;
+            root.replaceChildren();
+            for (const row of rows) {
+                if (!row || row.bundled || typeof row.kind !== 'string') continue;
+                const line = document.createElement('div');
+                line.className = 'flex flex-wrap items-center justify-between gap-3 border-t border-[var(--zephyr-bg-muted)] py-3';
+                const details = document.createElement('div');
+                details.className = 'min-w-0';
+                const title = document.createElement('p');
+                title.className = 'text-sm font-semibold text-[var(--text-primary)]';
+                title.textContent = `${row.kind} · ${row.pinnedVersion}`;
+                const state = document.createElement('p');
+                state.className = 'text-2xs text-[var(--text-muted)]';
+                const ticket = tickets.get(row.kind);
+                const progress = typeof row.progress === 'string' ? row.progress : 'idle';
+                if (progress === 'downloading' && Number.isFinite(row.receivedBytes) && Number.isFinite(row.downloadBytes) && row.downloadBytes > 0) {
+                    state.textContent = t('kernelExtDownloading', { percent: Math.min(100, Math.floor(row.receivedBytes * 100 / row.downloadBytes)) });
+                } else if (progress === 'verifying' || progress === 'publishing' || progress === 'inspecting') {
+                    state.textContent = t('kernelExt' + progress[0].toUpperCase() + progress.slice(1)) || progress;
+                } else if (row.inventoryIssue) {
+                    state.textContent = t('kernelExtRepair');
+                } else {
+                    state.textContent = row.installed ? t('kernelExtInstalled') : t('kernelExtMissing');
+                }
+                details.append(title, state);
+                const action = document.createElement('button');
+                action.type = 'button';
+                action.className = 'btn btn-secondary';
+                action.dataset.kind = row.kind;
+                if (ticket && ['downloading', 'verifying', 'publishing', 'inspecting'].includes(progress)) {
+                    action.dataset.action = 'cancel';
+                    action.textContent = t('kernelExtCancel');
+                } else if (row.installed && !row.inventoryIssue) {
+                    action.dataset.action = 'uninstall';
+                    action.textContent = t('kernelExtUninstall');
+                } else {
+                    action.dataset.action = 'install';
+                    action.textContent = t('kernelExtInstall');
+                    action.disabled = Boolean(row.inventoryIssue);
+                }
+                line.append(details, action);
+                root.append(line);
+                if (ticket && ['downloading', 'verifying', 'publishing', 'inspecting'].includes(progress)) timer = setTimeout(render, 900);
+                else if (ticket) tickets.delete(row.kind);
+            }
+        } catch {
+            if (!disposed) showNotification(t('kernelExtInventoryError'), 'error');
+        } finally {
+            busy = false;
+        }
+    };
+
+    /** @param {MouseEvent} event */
+    const click = async (event) => {
+        const target = event.target instanceof Element ? event.target.closest('button[data-action][data-kind]') : null;
+        if (!(target instanceof HTMLButtonElement)) return;
+        const kind = target.dataset.kind;
+        const action = target.dataset.action;
+        if (!kind || !action) return;
+        target.disabled = true;
+        try {
+            if (action === 'install') tickets.set(kind, await installKernel(kind));
+            else if (action === 'cancel') {
+                const ticket = tickets.get(kind);
+                if (ticket) await cancelKernelInstall(kind, ticket);
+                tickets.delete(kind);
+            } else if (action === 'uninstall') await uninstallKernel(kind);
+            await render();
+        } catch {
+            showNotification(t('kernelExtOperationError'), 'error');
+        } finally {
+            target.disabled = false;
+        }
+    };
+    root.addEventListener('click', click);
+    void render();
+    return () => {
+        disposed = true;
+        if (timer) clearTimeout(timer);
+        root.removeEventListener('click', click);
+    };
+}
