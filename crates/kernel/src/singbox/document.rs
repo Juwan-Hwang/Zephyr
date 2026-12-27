@@ -141,7 +141,7 @@ impl<'de> Visitor<'de> for UniqueVisitor {
     }
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Option<Value> {
+pub(crate) fn parse(bytes: &[u8]) -> Option<Value> {
     let Unique(value) = serde_json::from_slice(&json_view(bytes)?).ok()?;
     value.is_object().then_some(value)
 }

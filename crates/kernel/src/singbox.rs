@@ -5,6 +5,8 @@
 mod dns;
 mod document;
 #[cfg(feature = "singbox")]
+pub(crate) use document::parse as checked_document;
+#[cfg(feature = "singbox")]
 mod domains;
 #[cfg(feature = "singbox")]
 mod fallback;

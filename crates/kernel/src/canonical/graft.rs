@@ -227,6 +227,9 @@ impl Base {
     pub fn graft_variants(mut self, answer: &str) -> Result<Graft, Issue> {
         let extra = parse(answer, Issue::Secondary)?;
         let family = extra.source.family();
+        if family == SourceFormat::SingBox {
+            import::native_nodes(answer, &extra).map_err(|_issue| Issue::Secondary)?;
+        }
         let pairs = aligned(&self.config, extra)?;
         let base_len = self.config.proxies.len();
         let mut changes = edits::Changes::default();

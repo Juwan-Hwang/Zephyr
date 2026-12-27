@@ -84,8 +84,111 @@ fn route_rule(rule: &Json) -> bool {
     conditions == 1 && (reject || fields.contains_key("outbound"))
 }
 
+// IR equality alone cannot reveal silently ignored source fields (including
+// TLS pins) or narrowing a port to u16. Check each supplied field against the
+// target's own rendering. Extra generated defaults are allowed.
+fn retained(source: &Json, target: &Json) -> bool {
+    match (source, target) {
+        (Json::Object(fields), Json::Object(actual)) => fields
+            .iter()
+            .all(|(key, value)| actual.get(key).is_some_and(|out| retained(value, out))),
+        _ => source == target,
+    }
+}
+
+pub(super) fn native_nodes(text: &str, config: &Config) -> Result<Json, Issue> {
+    let json = crate::singbox::checked_document(text.trim_start_matches('\u{feff}').as_bytes())
+        .ok_or(Issue::Primary)?;
+    if json.get("endpoints").is_some() {
+        return Err(Issue::Primary);
+    }
+    let nodes = Config {
+        proxies: config.proxies.clone(),
+        ..Config::default()
+    };
+    let mut options = submorph::ConvertOptions::default();
+    options.add_defaults = false;
+    options.sing_box_version = submorph::SingBoxVersion::LATEST;
+    let mut diagnostics = submorph::Diagnostics::default();
+    let output = submorph::output::singbox::render(&nodes, &options, &mut diagnostics);
+    let target: Json = serde_json::from_str(&output).map_err(|_error| Issue::Replay)?;
+    let mut by_tag = BTreeMap::new();
+    for node in target
+        .get("outbounds")
+        .and_then(Json::as_array)
+        .ok_or(Issue::Replay)?
+    {
+        let tag = node
+            .get("tag")
+            .and_then(Json::as_str)
+            .ok_or(Issue::Replay)?;
+        if by_tag.insert(tag, node).is_some() {
+            return Err(Issue::Conflict);
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut count = 0;
+    for node in json
+        .get("outbounds")
+        .and_then(Json::as_array)
+        .ok_or(Issue::Primary)?
+    {
+        let tag = node
+            .get("tag")
+            .and_then(Json::as_str)
+            .ok_or(Issue::Primary)?;
+        if tag.trim().is_empty() || !seen.insert(tag) {
+            return Err(Issue::Conflict);
+        }
+        if matches!(
+            node.get("type").and_then(Json::as_str),
+            Some("selector" | "urltest" | "direct" | "block" | "dns")
+        ) {
+            continue;
+        }
+        if !by_tag.get(tag).is_some_and(|out| retained(node, out)) {
+            return Err(Issue::Replay);
+        }
+        count += 1;
+    }
+    if count != config.proxies.len() {
+        return Err(Issue::Replay);
+    }
+    Ok(json)
+}
+
+fn references_valid(node: &Json, tags: &BTreeMap<&str, &str>) -> bool {
+    let known = |item: &Json| item.as_str().is_some_and(|s| tags.contains_key(s));
+    if !node.get("detour").is_none_or(known) {
+        return false;
+    }
+    if !matches!(
+        node.get("type").and_then(Json::as_str),
+        Some("selector" | "urltest")
+    ) {
+        return true;
+    }
+    node.as_object().is_some_and(|fields| {
+        fields.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "type" | "tag" | "outbounds" | "default" | "url" | "interval" | "tolerance"
+            )
+        })
+    }) && node
+        .get("outbounds")
+        .and_then(Json::as_array)
+        .is_some_and(|members| {
+            !members.is_empty()
+                && members.iter().all(known)
+                && node
+                    .get("default")
+                    .is_none_or(|name| members.contains(name))
+        })
+}
+
 fn singbox(text: &str, config: &mut Config) -> Result<(), Issue> {
-    let json: Json = serde_json::from_str(text).map_err(|_invalid| Issue::Primary)?;
+    let json = native_nodes(text, config)?;
     if !json.as_object().is_some_and(|map| {
         map.keys()
             .all(|k| matches!(k.as_str(), "outbounds" | "route" | "log"))
@@ -120,18 +223,13 @@ fn singbox(text: &str, config: &mut Config) -> Result<(), Issue> {
             "shadowtls" | "dns" => return Err(Issue::Primary),
             _ => tag,
         };
-        if tag.trim().is_empty() || tags.insert(tag, name).is_some() {
+        if !matches!(ty, "direct" | "block") && submorph::input::BUILTIN_POLICIES.contains(&tag) {
             return Err(Issue::Conflict);
         }
-        if let Some(default) = node.get("default") {
-            if !node
-                .get("outbounds")
-                .and_then(Json::as_array)
-                .is_some_and(|members| members.contains(default))
-            {
-                return Err(Issue::Primary);
-            }
-        }
+        tags.insert(tag, name);
+    }
+    if !outbounds.iter().all(|node| references_valid(node, &tags)) {
+        return Err(Issue::Primary);
     }
     if let Some(route) = json.get("route") {
         let fields = route.as_object().ok_or(Issue::Primary)?;
@@ -139,9 +237,14 @@ fn singbox(text: &str, config: &mut Config) -> Result<(), Issue> {
             .keys()
             .any(|key| !matches!(key.as_str(), "rules" | "final"))
             || fields.get("rules").is_some_and(|rules| {
-                rules
-                    .as_array()
-                    .is_none_or(|items| !items.iter().all(route_rule))
+                rules.as_array().is_none_or(|items| {
+                    !items.iter().all(|rule| {
+                        route_rule(rule)
+                            && rule.get("outbound").is_none_or(|tag| {
+                                tag.as_str().is_some_and(|name| tags.contains_key(name))
+                            })
+                    })
+                })
             })
         {
             return Err(Issue::Primary);

@@ -113,6 +113,8 @@ fn managed_import_preserves_the_primary_route_and_discards_no_rejections() -> Te
         source.replace("\"domain\":", "\"protocol\":\"dns\",\"domain\":"),
         source.replace("\"default\":\"n\"", "\"default\":\"missing\""),
         source.replace("\"bypass\",\"type\"", "\"n\",\"type\""),
+        source.replace("[\"bypass\",", "[\"DIRECT\","),
+        source.replace("\"action\":\"reject\"", "\"outbound\":\"DIRECT\""),
     ] {
         assert!(super::managed_subscription(&bad).is_err());
     }
@@ -142,5 +144,22 @@ fn secondary_and_managed_import_cannot_request_a_local_trust_file() -> Test {
     let text = r#"{"outbounds":[{"type":"naive","tag":"n","server":"n.test","server_port":443,"tls":{"enabled":true,"certificate_path":"local.pem"}}]}"#;
     assert!(super::managed_subscription(text).is_err());
     assert!(Base::parse(BASE.to_owned())?.graft_variants(text).is_err());
+    Ok(())
+}
+
+#[test]
+fn native_nodes_must_reproduce_the_original_fields_in_both_answers() -> Test {
+    let valid = r#"{"outbounds":[{"type":"http","tag":"remote","server":"a.test","server_port":443,"tls":{"enabled":true}}]}"#;
+    assert!(super::managed_subscription(valid).is_ok());
+    assert!(Base::parse(BASE.to_owned())?.graft_variants(valid).is_ok());
+    for bad in [
+        valid.replace("443", "65979"),
+        valid.replace("443", r#"80,"server_\u0070ort":443"#),
+        valid.replace("true", r#"true,"certificate_public_key_sha256":["pinned"]"#),
+        valid.replace("true", r#"true,"min_version":"1.3""#),
+    ] {
+        assert!(super::managed_subscription(&bad).is_err());
+        assert!(Base::parse(BASE.to_owned())?.graft_variants(&bad).is_err());
+    }
     Ok(())
 }
