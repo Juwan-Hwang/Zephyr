@@ -517,6 +517,8 @@ impl Settings {
             allow_lan: self.allow_lan,
             unified_delay: self.unified_delay,
             webrtc_leak_protection: self.webrtc_leak_protection,
+            #[cfg(target_os = "linux")]
+            node_federation: self.node_federation == Some(true),
         }
     }
 }
@@ -1847,6 +1849,7 @@ fn save_settings(
 fn keep_backend_owned(next: &mut Settings, current: &Settings) {
     // A stale full UI snapshot cannot undo a confirmed kernel preference.
     next.kernel = current.kernel;
+    next.node_federation = current.node_federation;
     next.last_config.clone_from(&current.last_config);
     next.last_proxy_selection
         .clone_from(&current.last_proxy_selection);
@@ -3998,6 +4001,8 @@ mod tests {
             ..Settings::default()
         };
         current.kernel.kind = zephyr_kernel::KernelKind::SingBox;
+        current.node_federation = Some(false);
+        next.node_federation = Some(true);
         current.last_config = Some("b.yaml".to_owned());
         next.last_proxy_selection
             .insert("a.yaml".to_owned(), "old".to_owned());
@@ -4005,6 +4010,7 @@ mod tests {
         current.subscription_user_agent = Some("clash-verge/v2".to_owned());
         keep_backend_owned(&mut next, &current);
         assert_eq!(next.kernel, current.kernel);
+        assert_eq!(next.node_federation, current.node_federation);
         assert_eq!(next.last_config.as_deref(), Some("b.yaml"));
         assert_eq!(
             next.subscription_user_agent.as_deref(),

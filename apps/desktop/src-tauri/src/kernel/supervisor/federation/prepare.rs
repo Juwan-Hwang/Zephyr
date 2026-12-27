@@ -172,3 +172,60 @@ impl PreparedBridge {
         Some(())
     }
 }
+
+/// Inspect the proxy list before ordinary projection can remove nodes.
+pub(crate) fn needs_helper(document: &serde_yaml::Value) -> bool {
+    let unsupported = Mihomo::default().unsupported_proxy_types();
+    document
+        .get("proxies")
+        .and_then(serde_yaml::Value::as_sequence)
+        .is_some_and(|nodes| {
+            nodes.iter().any(|node| {
+                node.get("type")
+                    .and_then(serde_yaml::Value::as_str)
+                    .is_some_and(|kind| {
+                        unsupported
+                            .iter()
+                            .any(|item| item.eq_ignore_ascii_case(kind))
+                    })
+            })
+        })
+}
+
+impl PreparedBridge {
+    pub(crate) fn for_start(
+        source: &str,
+        paths: &crate::core_manager::core::AppPaths,
+        exe: &std::path::Path,
+        custom: &[String],
+        active: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, String> {
+        let document =
+            serde_yaml::from_str(source).map_err(|_error| "Invalid federation source")?;
+        if !needs_helper(&document) {
+            return Ok(None);
+        }
+        if !custom.is_empty() {
+            return Err("Node federation requires the standard launch arguments".to_owned());
+        }
+        let primary = BundledLaunch::verify(&paths.core_dir, exe, custom, active)
+            .map_err(|_error| "Cannot verify the bundled kernel for node federation")?;
+        let helper = VerifiedBuild::open(
+            &paths.app_data_dir.join("kernels"),
+            zephyr_kernel::KernelKind::SingBox,
+        )
+        .and_then(|build| build.probe_native_if(active))
+        .map_err(|_error| "Install or repair the node helper in kernel settings")?;
+        // A global opt-in does not confer native outbound trust on a revision.
+        Self::prepare(source, primary, helper, NativeTrust::Unconfirmed, active)
+            .map(Some)
+            .map_err(|_issue| {
+                "Cannot safely federate this profile. Check node, group, UDP and DNS settings."
+                    .to_owned()
+            })
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.revision == network::revision() && self.primary.confirm().is_ok()
+    }
+}

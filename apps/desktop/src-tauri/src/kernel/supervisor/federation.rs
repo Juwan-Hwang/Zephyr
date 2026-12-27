@@ -9,6 +9,7 @@ mod sessions;
 use super::{ManagedChild, ProcessOwner, ProcessRole};
 pub use demand::{HelperPermit, HelperQueue};
 pub use gate::LiveBridge;
+pub(crate) use prepare::needs_helper;
 pub use prepare::PreparedBridge;
 use std::time::Duration;
 use tokio::{

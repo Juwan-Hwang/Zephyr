@@ -717,6 +717,16 @@ pub async fn import_backup(app: AppHandle) -> Result<String, String> {
         let mut settings_guard = commit_settings_arc
             .as_ref()
             .map(|arc| arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        // Helper authorization stays local. A backup cannot enable a new
+        // helper or revoke the grant of a still-running delivery.
+        let mut validated_settings = validated_settings;
+        if let Some(imported) = &mut validated_settings {
+            let grant = settings_guard.as_ref().and_then(|local| local.node_federation);
+            if keep_local_grant(&staging_dir, imported, grant).is_err() {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err("Failed to preserve local kernel authorization".to_owned());
+            }
+        }
         // Hold the metadata lock across the commit too: the import
         // installs a new metadata.json, and a metadata writer (the
         // listing cleanup, a subscription save) that lands mid-commit
@@ -1055,6 +1065,21 @@ pub async fn import_backup(app: AppHandle) -> Result<String, String> {
     })
 }
 
+fn keep_local_grant(
+    staging: &std::path::Path,
+    imported: &mut crate::Settings,
+    local: Option<bool>,
+) -> std::io::Result<()> {
+    if imported.node_federation != local {
+        imported.node_federation = local;
+        fs::write(
+            staging.join("settings.json"),
+            serde_json::to_vec_pretty(imported)?,
+        )?;
+    }
+    Ok(())
+}
+
 /// Drop an invalid `subscription_user_agent` from imported settings.
 /// The backend rejects it on every sync (`validate_user_agent`: over 512
 /// bytes, or control characters) and the HTTP client builder replaces it
@@ -1367,6 +1392,23 @@ fn quarantine_unsanitized(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_cannot_transfer_or_revoke_helper_authority() -> std::io::Result<()> {
+        let folder = tempfile::tempdir()?;
+        for local in [None, Some(false), Some(true)] {
+            let mut imported = crate::Settings {
+                node_federation: Some(local != Some(true)),
+                ..Default::default()
+            };
+            keep_local_grant(folder.path(), &mut imported, local)?;
+            let stored: crate::Settings =
+                serde_json::from_slice(&fs::read(folder.path().join("settings.json"))?)?;
+            assert_eq!(stored.node_federation, local);
+            assert_eq!(imported.node_federation, local);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_strip_invalid_subscription_user_agent() {

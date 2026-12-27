@@ -974,6 +974,8 @@ pub struct GlobalPreferences {
     pub allow_lan: Option<bool>,
     pub unified_delay: Option<bool>,
     pub webrtc_leak_protection: bool,
+    #[cfg(target_os = "linux")]
+    pub node_federation: bool,
 }
 
 fn yaml_key(key: &str) -> serde_yaml::Value {
@@ -1192,7 +1194,15 @@ pub fn prepare_runtime_config_with_live_proxies(
 
     // The hidden group and loopback listener the download speed test goes
     // through (see `speed_test`).
-    crate::speed_test::inject_for_runtime(&mut yaml_val);
+    // A diagnostic selector could generate demand without a user selection.
+    #[cfg(target_os = "linux")]
+    let paired = prefs.is_some_and(|p| p.node_federation)
+        && crate::kernel::supervisor::federation::needs_helper(&yaml_val);
+    #[cfg(not(target_os = "linux"))]
+    let paired = false;
+    if !paired {
+        crate::speed_test::inject_for_runtime(&mut yaml_val);
+    }
 
     // Parse proxy_port AFTER all overrides are applied so it reflects
     // any user-overridden values (mixed_port, socks_port, http_port).
@@ -2271,6 +2281,10 @@ fn store_child_in_core_state(
     log_path: Option<&std::path::Path>,
     capture: output::Capture,
     started_at: std::time::Instant,
+    #[cfg(target_os = "linux")] bridge: Option<
+        crate::kernel::supervisor::federation::PreparedBridge,
+    >,
+    #[cfg(target_os = "linux")] route: &mut Option<crate::speed_test::DiagnosticRoute>,
 ) -> Result<(), (ManagedChild, String)> {
     let mut lock = match lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED) {
         Ok(guard) => guard,
@@ -2282,6 +2296,37 @@ fn store_child_in_core_state(
             "Extension kernel already owns the session".to_owned(),
         ));
     }
+    // Publish the paired delivery and its authenticated child together.
+    let Some(instance) = lock.instance_revision().checked_add(1) else {
+        return Err((child, "Kernel instance revision exhausted".to_owned()));
+    };
+    let owner = ProcessOwner::primary(instance);
+    Supervisor::publish(&child, owner, Kernel::default(), capture);
+    #[cfg(target_os = "linux")]
+    let paired = if let Some(plan) = bridge {
+        let Some(applied) = route.take().and_then(|candidate| {
+            if candidate.listener.is_some() || candidate.group_owned {
+                return None;
+            }
+            let applied = crate::kernel::state::AppliedConfig {
+                run: crate::kernel::state::RunRef::new(
+                    instance,
+                    crate::config_manager::next_reload_revision(),
+                ),
+                text: std::sync::Arc::new(candidate.confirmed_config?),
+                dns: candidate.dns,
+                report: candidate.report,
+            };
+            child.update_run(applied.run);
+            plan.publish(Supervisor::installed().ok()?, &child, &applied)?;
+            Some(applied)
+        }) else {
+            return Err((child, "Node federation admission failed".to_owned()));
+        };
+        Some(applied)
+    } else {
+        None
+    };
     lock.set_last_secret(resolved_secret);
     lock.set_last_config_path(active_config_name);
     lock.set_last_custom_args(Some(safe_custom_args));
@@ -2291,12 +2336,12 @@ fn store_child_in_core_state(
     lock.set_last_proxy_endpoint(proxy_endpoint);
     lock.set_last_log_path(log_path.map(|p| p.to_string_lossy().into_owned()));
     lock.set_started_at(Some(started_at));
-    Supervisor::publish(
-        &child,
-        ProcessOwner::primary(lock.instance_revision()),
-        Kernel::default(),
-        capture,
-    );
+    #[cfg(target_os = "linux")]
+    if let Some(applied) = paired {
+        lock.set_speed_test_listener(None);
+        lock.set_speed_test_group_owned(Some(false));
+        lock.applied = Some(applied);
+    }
     lock.set_process(Some(child));
     drop(lock);
     Ok(())
@@ -3077,8 +3122,34 @@ async fn start_core_locked(
             let prepared_config = final_config;
             let mut speed_test_listener = crate::speed_test::route_from_config(&prepared_config);
 
-            let (startup_config, startup_report) =
-                crate::kernel::preflight::Preflight::startup(&prepared_config)?;
+            #[cfg(target_os = "linux")]
+            let bridge = if worker_prefs
+                .as_ref()
+                .is_some_and(|prefs| prefs.node_federation)
+            {
+                crate::kernel::supervisor::federation::PreparedBridge::for_start(
+                    &prepared_config,
+                    &worker_paths,
+                    &exe,
+                    &custom,
+                    &active,
+                )?
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let bridge: Option<()> = None;
+            let (startup_config, startup_report) = match &bridge {
+                #[cfg(target_os = "linux")]
+                Some(pair) => (
+                    std::borrow::Cow::Owned(
+                        String::from_utf8(pair.delivery().to_vec())
+                            .map_err(|_error| "Invalid primary configuration encoding")?,
+                    ),
+                    zephyr_kernel::RenderReport::default(),
+                ),
+                _ => crate::kernel::preflight::Preflight::startup(&prepared_config)?,
+            };
             let projected = matches!(startup_config, std::borrow::Cow::Owned(_));
             let config_to_write = match startup_config {
                 std::borrow::Cow::Borrowed(_) => prepared_config,
@@ -3118,28 +3189,32 @@ async fn start_core_locked(
             };
             #[cfg(not(target_os = "windows"))]
             let service_identity: Option<zephyr_kernel::BuildIdentity> = None;
-            crate::kernel::launch::check_candidate(
-                &exe,
-                &worker_paths.core_dir,
-                &custom,
-                config_to_write.as_bytes(),
-                active,
-            )
-            .map_err(|error| {
-                if !active() {
-                    return CORE_START_SUPERSEDED.to_owned();
-                }
-                let message = if error.kind() == std::io::ErrorKind::InvalidData {
-                    "Kernel rejected the candidate configuration"
-                } else if error.kind() == std::io::ErrorKind::TimedOut {
-                    "Kernel configuration check timed out"
-                } else {
-                    "Kernel configuration could not be checked"
-                };
-                emit_error!(Config, CONFIG_PARSE_FAILED, "{message}");
-                message.to_owned()
-            })?;
+            // Paired preparation already checked both exact deliveries.
+            if bridge.is_none() {
+                crate::kernel::launch::check_candidate(
+                    &exe,
+                    &worker_paths.core_dir,
+                    &custom,
+                    config_to_write.as_bytes(),
+                    active,
+                )
+                .map_err(|error| {
+                    if !active() {
+                        return CORE_START_SUPERSEDED.to_owned();
+                    }
+                    let message = if error.kind() == std::io::ErrorKind::InvalidData {
+                        "Kernel rejected the candidate configuration"
+                    } else if error.kind() == std::io::ErrorKind::TimedOut {
+                        "Kernel configuration check timed out"
+                    } else {
+                        "Kernel configuration could not be checked"
+                    };
+                    emit_error!(Config, CONFIG_PARSE_FAILED, "{message}");
+                    message.to_owned()
+                })?;
+            }
             Ok((
+                bridge,
                 profile,
                 config_to_write,
                 config_port,
@@ -3159,6 +3234,7 @@ async fn start_core_locked(
         return Err(CORE_STOPPED_BEFORE_START.to_owned());
     }
     let (
+        bridge,
         profile,
         config_to_write,
         config_port,
@@ -3170,6 +3246,8 @@ async fn start_core_locked(
     ) = checked.map_err(|_join| "Kernel check task failed")??;
     #[cfg(not(target_os = "windows"))]
     let _ = &service_identity;
+    #[cfg(not(target_os = "linux"))]
+    let _ = bridge;
     let active_config_name = profile
         .as_ref()
         .map(|selected| selected.source.name.clone());
@@ -3237,6 +3315,10 @@ async fn start_core_locked(
     installed
         .confirm(&paths.core_dir, &exe_path)
         .map_err(|_io| "Kernel changed during preflight. Retry the start.")?;
+    #[cfg(target_os = "linux")]
+    if bridge.as_ref().is_some_and(|plan| !plan.current()) {
+        return Err(CORE_START_SUPERSEDED.to_owned());
+    }
     if !same_source || !same_prefs {
         return Err("Configuration changed during preflight. Retry the start.".to_owned());
     }
@@ -4073,6 +4155,8 @@ async fn start_core_locked(
     // Note: MSL was set to 1000ms in root shell during TUN start if applicable.
     // Non-TUN mode does not need low MSL, and changing it requires root anyway.
 
+    #[cfg(target_os = "linux")]
+    let mut speed_test_listener = Some(speed_test_listener);
     if let Err((untracked_child, e)) = store_child_in_core_state(
         &state,
         child,
@@ -4084,6 +4168,10 @@ async fn start_core_locked(
         log_path.as_deref(),
         capture,
         started_at,
+        #[cfg(target_os = "linux")]
+        bridge,
+        #[cfg(target_os = "linux")]
+        &mut speed_test_listener,
     ) {
         let _ = tokio::task::spawn_blocking(move || terminate_child_process(untracked_child)).await;
         return Err(e);
@@ -4102,7 +4190,11 @@ async fn start_core_locked(
     // those instead of the previous run's. Release the guard here
     // instead of at the end of the function, so the notify and tray
     // refresh below do not keep Prism writes refused.
-    confirm_started_listener(&app, speed_test_listener).await;
+    #[cfg(not(target_os = "linux"))]
+    let speed_test_listener = Some(speed_test_listener);
+    if let Some(listener) = speed_test_listener {
+        confirm_started_listener(&app, listener).await;
+    }
     let settled_start = CoreStartResult::published(&state);
     drop(core_start_guard);
 
@@ -5405,6 +5497,27 @@ mod tests {
         let (config, _, _) = prepare_runtime_config(content, "s", Some(&prefs)).unwrap();
         assert!(config.contains("mode: global"));
         assert!(!config.contains("mode: rule"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_paired_profiles_omit_the_diagnostic_selector() {
+        for (node_federation, kind, injected) in [
+            (false, "naive", true),
+            (true, "ss", true),
+            (true, "naive", false),
+        ] {
+            let prefs = GlobalPreferences {
+                node_federation,
+                ..Default::default()
+            };
+            let content =
+                format!("proxies: [{{name: node, type: {kind}, server: 192.0.2.3, port: 443}}]");
+            let (config, _, _) = prepare_runtime_config(&content, "s", Some(&prefs)).unwrap();
+            let route = crate::speed_test::route_from_config(&config);
+            assert_eq!(route.group_owned, injected, "{kind} {node_federation}");
+            assert_eq!(route.listener.is_some(), injected);
+        }
     }
 
     #[test]

@@ -175,7 +175,7 @@ impl VerifiedBuild {
         })
     }
 
-    pub(crate) fn probe_native_if(self, active: &dyn Fn() -> bool) -> io::Result<ProbedBuild> {
+    pub fn probe_native_if(self, active: &dyn Fn() -> bool) -> io::Result<ProbedBuild> {
         // Even the version and minimal-config children must run without
         // privileges when a user requests a native preflight.
         self.probe_using(active, None, |build, permissions| {
