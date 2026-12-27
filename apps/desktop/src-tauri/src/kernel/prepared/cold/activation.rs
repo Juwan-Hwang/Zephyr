@@ -9,6 +9,7 @@ use crate::{
 };
 use std::io;
 use tauri::Manager as _;
+use zephyr_kernel::selection::{Intent, Profile, Resolution, Session};
 
 pub(in crate::kernel::prepared) fn project(
     settings: &Settings,
@@ -18,7 +19,19 @@ pub(in crate::kernel::prepared) fn project(
     previous_choice: Option<KernelKind>,
     edit: &ProfileEdit,
 ) -> Option<Revision> {
+    let current = Session::Running(Some(Profile {
+        name: &edit.previous,
+        family: previous_choice,
+    }));
+    let intent = Intent::Activate(Profile {
+        name,
+        family: choice,
+    });
+    let Resolution::Prepare { target, .. } = intent.resolve(settings.kernel, current) else {
+        return None;
+    };
     if name == edit.previous
+        || target.kind != kind
         || kind == KernelKind::Mihomo
         || settings.last_config.as_deref() != Some(&edit.previous)
     {
@@ -99,10 +112,10 @@ pub(super) fn publish(app: &AppHandle, binding: &Binding, reverse: bool) -> io::
         crate::lock_profile_transform_within(std::time::Duration::ZERO).ok_or_else(denied)?;
     let _metadata = lock_metadata();
     let previous = family(&paths, &edit.previous).map_err(|_meta| denied())?;
-    let family = family(&paths, &binding.profile).map_err(|_meta| denied())?;
+    let choice = family(&paths, &binding.profile).map_err(|_meta| denied())?;
     let state = app.state::<SettingsState>();
     let mut settings = state.0.try_lock().map_err(|_lock| denied())?;
-    if let Some(next) = decide(&settings, binding, previous, family, reverse)? {
+    if let Some(next) = decide(&settings, binding, previous, choice, reverse)? {
         crate::persist_settings(app, &next).map_err(|_disk| denied())?;
         *settings = next;
     }

@@ -93,7 +93,8 @@ fn authorized(
 
 pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(), Issue> {
     let paths = resolve_app_paths(app).map_err(|_| Issue::Unavailable)?;
-    let family = kernel_preference::family(&paths, &request.profile).map_err(|_| Issue::Read)?;
+    let family =
+        kernel_preference::canonical_family(&paths, &request.profile).map_err(|_| Issue::Read)?;
     let state = app.state::<SettingsState>();
     let settings = state.0.try_lock().map_err(|_| Issue::Busy)?;
     let (kind, stamp) = if request.activation.is_some() {
@@ -123,7 +124,7 @@ fn prepare(
     native::eligible(app)?;
     let sequence = current_prism_input_generation();
     let paths = resolve_app_paths(app).map_err(|_| Issue::Unavailable)?;
-    let family = kernel_preference::family(&paths, &profile).map_err(|_| Issue::Read)?;
+    let family = kernel_preference::canonical_family(&paths, &profile).map_err(|_| Issue::Read)?;
     let previous = if let Some(expected) = expected {
         let slot = app.state::<crate::core_manager::CoreState>();
         let core = slot.0.lock().map_err(|_| Issue::Unavailable)?;
@@ -143,7 +144,7 @@ fn prepare(
             .ok_or(Issue::Selection)?
             .to_owned();
         drop(core);
-        let old = kernel_preference::family(&paths, &name).map_err(|_| Issue::Read)?;
+        let old = kernel_preference::canonical_family(&paths, &name).map_err(|_| Issue::Read)?;
         Some((name, old, expected))
     } else {
         None

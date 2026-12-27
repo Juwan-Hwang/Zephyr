@@ -10,7 +10,9 @@ use crate::{
 };
 use crate::{
     core_manager::{
-        core::{crypto, kernel_preference::family, session::ManagedAccess, AppPaths},
+        core::{
+            crypto, kernel_preference::canonical_family as family, session::ManagedAccess, AppPaths,
+        },
         resolve_app_paths,
     },
     KernelChannel, Settings, SettingsState,

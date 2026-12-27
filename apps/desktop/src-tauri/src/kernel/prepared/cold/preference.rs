@@ -28,7 +28,8 @@ pub(in crate::kernel::prepared) fn resolve(
 ) -> Result<(PreferenceCommit, KernelKind), super::Issue> {
     use super::Issue;
     let paths = super::resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
-    let family = kernel_preference::family(&paths, name).map_err(|_profile| Issue::Read)?;
+    let family =
+        kernel_preference::canonical_family(&paths, name).map_err(|_profile| Issue::Read)?;
     let state = app.state::<super::SettingsState>();
     let default = state.0.lock().map_err(|_lock| Issue::Unavailable)?.kernel;
     let profile = zephyr_kernel::selection::Profile { name, family };

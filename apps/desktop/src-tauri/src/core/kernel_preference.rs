@@ -149,6 +149,20 @@ pub(crate) fn family(paths: &AppPaths, name: &str) -> Result<Option<KernelKind>,
     Ok(metadata_for_config(&metadata, &paths.profiles_dir, name).and_then(|record| record.kernel))
 }
 
+/// A launch binds its saved name to both the source and its metadata. A
+/// lookup alias cannot become a second name for either side of a handoff.
+#[cfg(target_os = "linux")]
+pub(crate) fn canonical_family(
+    paths: &AppPaths,
+    name: &str,
+) -> Result<Option<KernelKind>, &'static str> {
+    let choice = Choice::load(paths, name)?;
+    if choice.name != name {
+        return Err(PROFILE);
+    }
+    Ok(choice.family)
+}
+
 enum Active {
     Stopped,
     Builtin,
@@ -418,6 +432,27 @@ mod tests {
             core_dir: home,
         };
         (dir, paths)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn profile_kernel_activation_requires_the_exact_regular_file_even_with_metadata() {
+        let (_dir, paths) = fixture();
+        let dir = &paths.profiles_dir;
+        std::fs::write(dir.join("metadata.json"), r#"{"configs":{"live.yaml":{"kernel":"sing-box"},"missing.yaml":{"kernel":"sing-box"}}}"#).unwrap();
+        std::os::unix::fs::symlink(dir.join("live.yaml"), dir.join("alias.yaml")).unwrap();
+        assert_eq!(canonical_family(&paths, "live.yaml"), Ok(Some(SingBox)));
+        assert_eq!(canonical_family(&paths, "other.yml"), Ok(None));
+        for name in [
+            "alias.yaml",
+            "missing.yaml",
+            "../live.yaml",
+            "run_config.yaml",
+        ] {
+            assert_eq!(canonical_family(&paths, name), Err(PROFILE));
+        }
+        std::fs::remove_file(dir.join("live.yaml")).unwrap();
+        assert_eq!(canonical_family(&paths, "live.yaml"), Err(PROFILE));
     }
 
     #[test]
