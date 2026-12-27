@@ -7,7 +7,7 @@ import { validRun } from './session.js';
  * @param {'proxyProvidersApi'|'providerHealthcheck'|'delayAcceptsHttpUrl'} key
  */
 export function supportsRead(info, key) {
-    if (!info) return true;
+    if (!info) return false;
     if (!validRun(info.run) || info.runtimeUnconfirmed || info.native || info.caps?.kind !== info.kind) return false;
     return info.caps?.[key] === true;
 }

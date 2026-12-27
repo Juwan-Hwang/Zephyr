@@ -11,6 +11,14 @@ afterEach(() => {
 });
 
 describe('controller session lifetime', () => {
+    it('does not infer optional routes before a current capability snapshot', async () => {
+        const { supportsRead } = await import('./capabilities.js');
+        for (const key of ['proxyProvidersApi', 'providerHealthcheck', 'delayAcceptsHttpUrl']) {
+            expect(supportsRead(null, key)).toBe(false);
+            expect(supportsRead({ runtimeUnconfirmed: true, caps: { [key]: true } }, key)).toBe(false);
+        }
+    });
+
     it.each(['headers', 'error', 'body', 'error-body'])('retires pending %s on credential rotation', async stage => {
         const api = await import('../api.js');
         const pending = Promise.withResolvers();
@@ -64,15 +72,16 @@ describe('controller session lifetime', () => {
         api.replaceControllerSession(first);
         const read = vi.fn(() => new Promise(() => {}));
         vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: read })));
+        const mergedInput = { proxies: { group: { all: ['A'] } } };
+        await expect(api.getProxiesMerged(mergedInput)).resolves.toBe(mergedInput);
         const checks = [
             expect(api.getProxies()).rejects.toBeInstanceOf(api.ProxyConfigurationPending),
-            expect(api.getProxiesMerged({ proxies: { group: { all: ['A'] } } })).rejects.toBeInstanceOf(api.ProxyConfigurationPending),
             expect(api.testProxy('A', 3000, undefined, { shared: false })).resolves.toBe(-1),
         ];
-        await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+        await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
         api.replaceControllerSession(second);
         await Promise.all(checks);
-        expect(fetch).toHaveBeenCalledTimes(3);
+        expect(fetch).toHaveBeenCalledTimes(2);
         for (const [, init] of fetch.mock.calls) expect(init.signal.aborted).toBe(true);
     });
 
