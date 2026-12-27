@@ -64,9 +64,9 @@ fn route_rule(rule: &Json) -> bool {
             "domain" | "domain_suffix" | "domain_keyword" | "ip_cidr" | "network" => {
                 let valid = |item: &Json| {
                     item.as_str().is_some_and(|s| {
-                        !s.trim().is_empty()
-                            && !s.contains(',')
-                            && !(key == "domain_suffix" && s.starts_with('.'))
+                        !(s.trim().is_empty()
+                            || s.contains(',')
+                            || (key == "domain_suffix" && s.starts_with('.')))
                     })
                 };
                 if !valid(value)
@@ -173,8 +173,8 @@ fn singbox(text: &str, config: &mut Config) -> Result<(), Issue> {
 /// explicitly authorized operation.
 /// # Errors
 /// Reject unsupported policies, dropped fields or any difference on replay.
-pub fn managed_subscription(text: &str) -> Result<String, Issue> {
-    let text = text.trim_start_matches('\u{feff}').trim();
+pub fn managed_subscription(raw: &str) -> Result<String, Issue> {
+    let text = raw.trim_start_matches('\u{feff}').trim();
     let (mut config, diagnostics) =
         submorph::parse_bytes(text.as_bytes(), &submorph::ParseOptions::default())
             .map_err(|_error| Issue::Primary)?;
@@ -188,10 +188,10 @@ pub fn managed_subscription(text: &str) -> Result<String, Issue> {
     {
         return Err(Issue::Primary);
     }
-    match config.source {
-        SourceFormat::SingBox => singbox(text, &mut config)?,
-        SourceFormat::Surge | SourceFormat::Loon => (),
-        _ => return Err(Issue::Primary),
+    if config.source == SourceFormat::SingBox {
+        singbox(text, &mut config)?;
+    } else if !matches!(config.source, SourceFormat::Surge | SourceFormat::Loon) {
+        return Err(Issue::Primary);
     }
     let mut nodes = Vec::new();
     for proxy in &config.proxies {

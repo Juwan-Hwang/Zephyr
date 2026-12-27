@@ -2528,8 +2528,8 @@ fn content_may_supply_rule_name(content_is_parsed_yaml: bool, content: &str) -> 
 /// content that has a Clash marker, or whose first key starts with `http`
 /// (`http-port:`), must parse to a mapping. Content without them is
 /// accepted only as a YAML mapping holding a `proxies` or `proxy-groups`
-/// list (keys spelled `"proxies":` or `proxies :`); anything else, valid
-/// JSON that is not a Clash config included, is rejected.
+/// list (keys spelled `"proxies":` or `proxies :`); other formats must pass the
+/// independent managed import and replay checks.
 ///
 /// Returns the text and whether it went through the parse step, which is
 /// what [`content_may_supply_rule_name`] needs.
@@ -2556,7 +2556,7 @@ fn normalize_subscription_content(mut content: String) -> Result<(String, bool),
     let mut yaml_val = if let Some(json_config) = json {
         json_config
     } else if is_json_document(&content) {
-        return Err(UNSUPPORTED_SUBSCRIPTION_CONTENT.to_owned());
+        return import_managed_subscription(&content);
     } else if is_url_list(&content) {
         // Checked before the markers: a URL may contain `proxies:`.
         return Ok((content, false));
@@ -2580,7 +2580,7 @@ fn normalize_subscription_content(mut content: String) -> Result<(String, bool),
         // `proxies :`), as a Base64-wrapped config may have them too.
         config
     } else {
-        return Err(UNSUPPORTED_SUBSCRIPTION_CONTENT.to_owned());
+        return import_managed_subscription(&content);
     };
 
     // Use module-level function to remove dangerous keys
@@ -2603,6 +2603,17 @@ fn normalize_subscription_content(mut content: String) -> Result<(String, bool),
     // must not gain one from the fast path. See
     // `content_may_supply_rule_name`.
     Ok((content, true))
+}
+
+// The subscription path may create only managed YAML. No native attachment
+// or local trust decision can be inferred from the response format.
+fn import_managed_subscription(content: &str) -> Result<(String, bool), String> {
+    let yaml = zephyr_kernel::canonical::graft::managed_subscription(content)
+        .map_err(|_issue| UNSUPPORTED_SUBSCRIPTION_CONTENT.to_owned())?;
+    if yaml.len() > MAX_RESPONSE_SIZE {
+        return Err(UNSUPPORTED_SUBSCRIPTION_CONTENT.to_owned());
+    }
+    Ok((yaml, true))
 }
 
 /// Whether `content` is a JSON object or array (a leading byte order mark
@@ -5369,8 +5380,7 @@ mod tests {
             "{err}"
         );
 
-        // JSON that is not a Clash config (a sing-box config) is still
-        // rejected, also when one of its strings holds a Clash marker.
+        // No usable nodes, even when one of the strings holds a Clash marker.
         for other in [
             r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#,
             r#"{"outbounds":[{"tag":"proxies: x"}],"script":{"code":"evil"}}"#,
@@ -5379,6 +5389,19 @@ mod tests {
             let err = normalize_subscription_content(other.to_owned()).unwrap_err();
             assert!(err.contains("neither a valid Clash YAML"), "{err}");
         }
+    }
+
+    #[test]
+    fn normalize_subscription_content_accepts_only_managed_native_nodes() {
+        let input =
+            r#"{"outbounds":[{"type":"http","server":"node.test","server_port":80,"tag":"a"}]}"#;
+        let (content, parsed) = super::normalize_subscription_content(input.to_owned()).unwrap();
+        assert!(parsed);
+        assert!(content.contains("x-origin: sing-box"));
+        assert!(content.contains("MATCH,a"));
+        assert!(!content.contains("outbounds"));
+        let unsafe_input = input.replace("outbounds", "inbounds");
+        assert!(super::normalize_subscription_content(unsafe_input).is_err());
     }
 
     #[test]
