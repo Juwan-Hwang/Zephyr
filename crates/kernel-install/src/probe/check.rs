@@ -423,6 +423,18 @@ impl CheckedConfig {
             })
     }
 
+    #[cfg(all(feature = "xray", feature = "singbox"))]
+    pub(crate) fn routed_build(
+        &self,
+        config: &zephyr_kernel::xray::render::Audited,
+    ) -> io::Result<&ProbedBuild> {
+        if !self.checked_xray(config) {
+            return Err(invalid());
+        }
+        self.probed.verify_check_build(self.policy)?;
+        Ok(&self.probed)
+    }
+
     #[cfg(feature = "singbox")]
     pub(crate) fn managed_build(
         &self,

@@ -11,6 +11,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
+use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeMap, net::IpAddr, path::Path};
 use submorph::{
     model::{GroupKind, Protocol, Proxy, SourceFormat},
@@ -37,11 +38,33 @@ pub struct Audited {
     controls: BTreeMap<usize, Group>,
     projection: Projection,
     private_control: bool,
+    source_revision: [u8; 32],
     ranges: Vec<(usize, usize)>,
     mixed: u16,
 }
 
 impl Audited {
+    #[must_use]
+    pub const fn source_revision(&self) -> [u8; 32] {
+        self.source_revision
+    }
+
+    /// Persist every static choice, including source defaults. Balancer
+    /// overrides are runtime state and must never become static selections.
+    #[must_use]
+    pub fn choices(&self) -> BTreeMap<usize, usize> {
+        use super::groups::Selection;
+        self.projection
+            .groups
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, choice)| match choice {
+                Selection::Static { selected } => Some((slot, *selected)),
+                Selection::Single | Selection::Balancer { .. } => None,
+            })
+            .collect()
+    }
+
     /// The static ceiling does not attest live stats or balancer members.
     /// Static selections can only be changed through another preview.
     #[must_use]
@@ -369,6 +392,7 @@ pub fn prepare(
     let bytes = serde_json::to_vec(&output).map_err(|_error| Failure::Output)?;
     Ok(Audited {
         private_control: socket.is_some(),
+        source_revision: Sha256::digest(text.as_bytes()).into(),
         build: build.clone(),
         bytes,
         controls,
@@ -428,6 +452,11 @@ rules:
             assert_eq!(
                 rendered.controls().keys().copied().collect::<Vec<_>>(),
                 [1, 2]
+            );
+            assert_eq!(rendered.choices(), BTreeMap::from([(0, choice)]));
+            assert_eq!(
+                rendered.source_revision(),
+                <[u8; 32]>::from(Sha256::digest(SOURCE.as_bytes()))
             );
             let caps = rendered.static_caps();
             assert_eq!(caps.control, crate::ControlDialect::LocalRpc);

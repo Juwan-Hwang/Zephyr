@@ -12,7 +12,7 @@ crate-type = ["rlib"]
 [features]
 default = []
 singbox = ["dep:submorph", "dep:saphyr-parser", "dep:sha2", "dep:hex"]
-xray = ["dep:submorph", "dep:prost"]
+xray = ["dep:submorph", "dep:prost", "dep:sha2"]
 
 # Pure logic only: no Tauri, no reqwest, no tokio. Anything that needs I/O is
 # expressed sans-IO (a request to send, a command to run) and executed by the

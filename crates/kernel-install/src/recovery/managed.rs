@@ -163,23 +163,69 @@ impl ManagedSource<'_> {
             }
             providers.insert(provider_id(request), Arc::clone(body));
         }
+        self.encode(
+            build,
+            audit.profile_id(),
+            audit.bytes(),
+            (&providers, &rule_files(audit)?),
+            key,
+            id,
+        )
+    }
+
+    /// A routed delivery has no side files or fetchable sources. Keep the
+    /// original YAML, the projection input and the exact checked JSON.
+    #[cfg(feature = "xray")]
+    pub fn seal_routed(
+        &self,
+        checked: &CheckedConfig,
+        audit: &zephyr_kernel::xray::render::Audited,
+        profile: &str,
+        key: &[u8; 32],
+        id: [u8; 16],
+    ) -> io::Result<SealedSnapshot> {
+        if !self.providers.is_empty()
+            || Digest::from(Sha256::digest(self.effective.as_bytes())) != audit.source_revision()
+        {
+            return Err(invalid());
+        }
+        let empty = Assets::new();
+        self.encode(
+            checked.routed_build(audit)?,
+            profile,
+            audit.bytes(),
+            (&empty, &empty),
+            key,
+            id,
+        )
+    }
+
+    fn encode(
+        &self,
+        build: &ProbedBuild,
+        profile: &str,
+        delivered: &[u8],
+        (providers, rules): (&Assets, &Assets),
+        key: &[u8; 32],
+        id: [u8; 16],
+    ) -> io::Result<SealedSnapshot> {
         let mut bytes = MAGIC.to_vec();
         for (field, limit) in [
             (launch(&build.build)?.as_slice(), CONTEXT),
             (build.evidence.recovery_evidence()?.as_slice(), CONTEXT),
-            (audit.profile_id().as_bytes(), CONTEXT),
+            (profile.as_bytes(), CONTEXT),
             (self.context, CONTEXT),
             (self.original, DOCUMENT),
             (self.effective.as_bytes(), DOCUMENT),
-            (audit.bytes(), DOCUMENT),
+            (delivered, DOCUMENT),
         ] {
             if field.is_empty() || field.len() > limit {
                 return Err(invalid());
             }
             put(&mut bytes, field)?;
         }
-        write_assets(&mut bytes, &providers, PROVIDERS)?;
-        write_assets(&mut bytes, &rule_files(audit)?, RULES)?;
+        write_assets(&mut bytes, providers, PROVIDERS)?;
+        write_assets(&mut bytes, rules, RULES)?;
         SealedSnapshot::seal(key, id, bytes)?.pin(&build.build)
     }
 }
@@ -284,6 +330,28 @@ impl ManagedImage {
         Ok(probed)
     }
 
+    /// Use the archived socket name only as comparison data. The caller
+    /// supplies a new private endpoint. Reproduce every other byte before
+    /// passing the new delivery to the native checker.
+    #[cfg(feature = "xray")]
+    pub fn recheck_routed(
+        &self,
+        build: ProbedBuild,
+        audit: &zephyr_kernel::xray::render::Audited,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<CheckedConfig> {
+        if self.build != launch(&build.build)?
+            || self.evidence != build.evidence.recovery_evidence()?
+            || !self.rules.is_empty()
+            || !self.providers.is_empty()
+            || Digest::from(Sha256::digest(self.effective.as_bytes())) != audit.source_revision()
+            || !rotated_socket(&self.delivered, audit.bytes())
+        {
+            return Err(invalid());
+        }
+        build.check_xray(audit, active)
+    }
+
     pub fn providers(&self, plan: ProviderPlan) -> io::Result<Providers> {
         let contents = bind(plan.requests(), &self.providers, provider_id)?;
         plan.bind(contents).map_err(|_source| invalid())
@@ -365,9 +433,45 @@ impl ManagedImage {
     }
 }
 
+#[cfg(feature = "xray")]
+fn rotated_socket(archived: &[u8], fresh: &[u8]) -> bool {
+    use serde_json::Value;
+    let (Ok(mut old), Ok(new)) = (
+        serde_json::from_slice::<Value>(archived),
+        serde_json::from_slice::<Value>(fresh),
+    ) else {
+        return false;
+    };
+    match (old.pointer_mut("/api/listen"), new.pointer("/api/listen")) {
+        (Some(Value::String(previous)), Some(Value::String(next))) if previous != next => {
+            previous.clone_from(next);
+            serde_json::to_vec(&old).is_ok_and(|bytes| bytes == fresh)
+        }
+        (None, None) => archived == fresh,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "xray")]
+    #[test]
+    fn replay_can_only_rotate_the_private_address() {
+        let old = br#"{"api":{"listen":"/old"},"target":1}"#;
+        assert!(rotated_socket(
+            old,
+            br#"{"api":{"listen":"/new"},"target":1}"#
+        ));
+        assert!(!rotated_socket(old, old));
+        assert!(!rotated_socket(
+            old,
+            br#"{"api":{"listen":"/new"},"target":2}"#
+        ));
+        assert!(!rotated_socket(old, br#"{"target":1}"#));
+        assert!(rotated_socket(br#"{"target":1}"#, br#"{"target":1}"#));
+    }
 
     #[test]
     fn offline_keys_reject_different_scopes_formats_and_missing_bodies() -> io::Result<()> {
