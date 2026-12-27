@@ -272,6 +272,49 @@ fn singbox(text: &str, config: &mut Config) -> Result<(), Issue> {
     Ok(())
 }
 
+// Some INI settings are consumed as parser defaults, or ignored when the
+// value is invalid. Neither case grants a managed feed control of the host.
+fn has_general_settings(text: &str) -> bool {
+    let mut general = false;
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with(['#', ';']) || line.starts_with("//") {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            general = section.trim().eq_ignore_ascii_case("general");
+        } else if general {
+            return true;
+        }
+    }
+    false
+}
+
+// Exhaustive so a new model field requires a decision before it can be lost.
+fn routing_only(config: &Config) -> bool {
+    matches!(
+        config.general,
+        submorph::model::General {
+            mixed_port: None,
+            http_port: None,
+            socks_port: None,
+            redir_port: None,
+            tproxy_port: None,
+            allow_lan: None,
+            bind_address: None,
+            mode: None,
+            log_level: None,
+            ipv6: None,
+            external_controller: None,
+            secret: None,
+            find_process_mode: None,
+            interface_name: None,
+            routing_mark: None,
+        }
+    ) && config.extra.is_empty()
+        && config.sub_rules.is_empty()
+}
+
 /// Convert only managed node and policy data. Raw execution remains a local,
 /// explicitly authorized operation.
 /// # Errors
@@ -282,6 +325,7 @@ pub fn managed_subscription(raw: &str) -> Result<String, Issue> {
         submorph::parse_bytes(text.as_bytes(), &submorph::ParseOptions::default())
             .map_err(|_error| Issue::Primary)?;
     if !diagnostics.is_empty()
+        || !routing_only(&config)
         || config.proxies.is_empty()
         || config.dns.is_some()
         || !config.hosts.is_empty()
@@ -293,7 +337,9 @@ pub fn managed_subscription(raw: &str) -> Result<String, Issue> {
     }
     if config.source == SourceFormat::SingBox {
         singbox(text, &mut config)?;
-    } else if !matches!(config.source, SourceFormat::Surge | SourceFormat::Loon) {
+    } else if !matches!(config.source, SourceFormat::Surge | SourceFormat::Loon)
+        || has_general_settings(text)
+    {
         return Err(Issue::Primary);
     }
     let mut nodes = Vec::new();

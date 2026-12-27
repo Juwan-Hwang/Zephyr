@@ -140,6 +140,39 @@ fn managed_ini_sources_preserve_their_group_and_rule() -> Test {
 }
 
 #[test]
+fn managed_ini_never_discards_host_settings() -> Test {
+    for proxy in [
+        "http, a.test, 80",
+        "Shadowsocks,a.test,443,aes-128-gcm,\"example\"",
+    ] {
+        let body = format!("[Proxy]\nA = {proxy}\n[Rule]\nFINAL,A\n");
+        let prefix = "[General]\n# loglevel = info\n; ipv6 = false\n// comment\n";
+        super::managed_subscription(&format!("{prefix}{body}"))?;
+        for entry in [
+            "http-listen = 127.0.0.1:8080",
+            "socks5-listen = 192.0.2.1:1080",
+            "external-controller-access = example@127.0.0.1:9090",
+            "allow-wifi-access = false",
+            "wifi-access-http-port = 8080",
+            "wifi-access-socks5-port = 1080",
+            "allow-lan = true",
+            "bind-address = 192.0.2.1",
+            "dns-server = 192.0.2.1",
+            "loglevel = warning",
+            "log-level = info",
+            "ipv6 = false",
+            "ip-mode = prefer-v6",
+            "proxy-test-url = https://a.test/",
+            "http-listen = invalid",
+        ] {
+            let text = format!("{prefix}{entry}\n{body}");
+            assert!(super::managed_subscription(&text).is_err(), "{entry}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn secondary_and_managed_import_cannot_request_a_local_trust_file() -> Test {
     let text = r#"{"outbounds":[{"type":"naive","tag":"n","server":"n.test","server_port":443,"tls":{"enabled":true,"certificate_path":"local.pem"}}]}"#;
     assert!(super::managed_subscription(text).is_err());
