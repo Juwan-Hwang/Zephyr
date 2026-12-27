@@ -256,6 +256,8 @@ impl Drop for RuntimeLease {
 #[derive(Clone, Copy)]
 enum CheckPolicy {
     Native,
+    #[cfg(feature = "xray")]
+    Xray,
     #[cfg(feature = "singbox")]
     Helper,
     #[cfg(feature = "singbox")]
@@ -282,6 +284,17 @@ fn require_cache(result: io::Result<()>) -> io::Result<()> {
 }
 
 impl CheckedConfig {
+    /// The socket address and static choices are part of the final bytes.
+    /// A check for another endpoint cannot authorize this process.
+    #[cfg(feature = "xray")]
+    #[must_use]
+    pub fn checked_xray(&self, config: &zephyr_kernel::xray::render::Audited) -> bool {
+        matches!(self.policy, CheckPolicy::Xray)
+            && self.candidate.dependencies.is_empty()
+            && config.build() == self.probed.evidence.features()
+            && self.candidate.config.digest == <[u8; 32]>::from(Sha256::digest(config.bytes()))
+    }
+
     #[cfg(feature = "singbox")]
     #[must_use]
     pub const fn is_helper(&self) -> bool {
@@ -737,6 +750,25 @@ impl ProbedBuild {
         })?;
         checked.native_probes = config.local_probes().to_vec();
         Ok(checked)
+    }
+
+    /// Check only the renderer's final document with the exact ordinary build.
+    /// Xray cannot inherit a managed TUN grant or a native attachment list.
+    #[cfg(feature = "xray")]
+    pub fn check_xray(
+        self,
+        config: &zephyr_kernel::xray::render::Audited,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<CheckedConfig> {
+        check_active(active)?;
+        if config.build() != self.evidence.features()
+            || config.build().identity.kind != KernelKind::Xray
+        {
+            return Err(invalid());
+        }
+        self.check_candidate(CheckPolicy::Xray, active, |root| {
+            Candidate::write(root, KernelKind::Xray, config.bytes(), &BTreeMap::new())
+        })
     }
 
     /// Only accept final output from the policy audit and the same probed

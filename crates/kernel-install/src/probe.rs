@@ -660,6 +660,45 @@ mod tests {
         assert_eq!(installed.evidence, reopened.evidence);
         assert!(installed.evidence.features.advertised.is_none());
         assert_eq!(installed.evidence.features.identity.kind, KernelKind::Xray);
+        #[cfg(feature = "xray")]
+        {
+            use std::collections::BTreeMap;
+            use zephyr_kernel::xray::render::prepare;
+
+            let input = r"
+proxies:
+  - {name: a, type: socks5, server: 192.0.2.1, port: 1080}
+  - {name: b, type: socks5, server: 192.0.2.2, port: 1080}
+proxy-groups:
+  - {name: Pick, type: select, proxies: [a, b]}
+  - {name: Both, type: load-balance, strategy: round-robin, proxies: [a, b]}
+rules: ['DOMAIN,one.invalid,Pick','MATCH,Both']
+";
+            let endpoint = root.path().join("rpc");
+            let render = |selected| {
+                prepare(
+                    input,
+                    installed.evidence.features(),
+                    7891,
+                    cfg!(unix).then_some(endpoint.as_path()),
+                    &BTreeMap::from([(0, selected)]),
+                )
+                .map_err(|_issue| "render")
+            };
+            let audited = render(1)?;
+            let mut checked = reopened.check_xray(&audited, &|| true)?;
+            assert!(checked.checked_xray(&audited));
+            assert!(!checked.checked_xray(&render(0)?));
+            assert!(checked.native_probes().is_none());
+            assert!(!endpoint.exists());
+            assert!(fs::read(checked.path())? == audited.bytes());
+            let pins = checked.verify_for_admission()?;
+            pins.confirm()?;
+            checked.release_launch_files();
+            fs::write(checked.path(), b"{}")?;
+            assert!(pins.confirm().is_err());
+            assert!(checked.run_command().is_err());
+        }
         let data = installed.build.executable().with_file_name("geoip.dat");
         fs::remove_file(data)?;
         assert!(VerifiedBuild::open(root.path(), plan.kind).is_err());

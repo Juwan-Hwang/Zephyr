@@ -9,6 +9,7 @@ description = "Offline desktop kernel extension verification and staging"
 [features]
 default = []
 singbox = ["zephyr-kernel/singbox"]
+xray = ["zephyr-kernel/xray"]
 
 [dependencies]
 aes-gcm = "0.11"
