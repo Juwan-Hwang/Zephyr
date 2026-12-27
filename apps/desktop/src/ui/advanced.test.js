@@ -24,6 +24,12 @@ describe('advanced edits', () => {
         getConfig.mockResolvedValue({ port: 8000 });
     });
 
+    it('does not guess a default file when the saved profile is unknown', async () => {
+        invoke.mockResolvedValueOnce({});
+        await expect(getActiveConfigContent()).resolves.toBeNull();
+        expect(invoke).toHaveBeenCalledOnce();
+    });
+
     it('never opens an unrelated profile if the active file disappeared', async () => {
         invoke.mockResolvedValueOnce({ last_config: 'gone.yaml' }).mockRejectedValueOnce(new Error('gone'));
         await expect(getActiveConfigContent()).rejects.toThrow('gone');

@@ -34,8 +34,10 @@ function tr(key, fallback) {
 /** Read only the configured profile for the rules page's offline view. */
 export async function getActiveConfigContent() {
     const settings = await invoke(COMMANDS.GET_SETTINGS);
-    const configName = settings.last_config || 'config.yaml';
+    const configName = settings?.last_config;
+    if (typeof configName !== 'string' || !configName) return null;
     const content = await invoke(COMMANDS.READ_CONFIG_FILE, { configPath: configName });
+    if (typeof content !== 'string') return null;
     return { configName, content };
 }
 
