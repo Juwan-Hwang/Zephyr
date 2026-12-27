@@ -321,13 +321,35 @@ export function preflightKernelSwitch(kind, signal) {
     return managedPreflight({ action: 'switch', kind }, signal);
 }
 
+/** A static choice requires a distinct preview and a fresh process. The
+ * host resolves the indices from its own immutable source generation.
+ * @param {import('./kernel-client/session.js').RunRef} run
+ * @param {number} group @param {number} member @param {AbortSignal} [signal]
+ */
+export async function preflightStaticChoice(run, group, member, signal) {
+    const session = currentKernelSession();
+    const entry = session?.routedMenu?.groups.find(item => item.slot === group);
+    const current = () => session && currentKernelSession() === session && !readingKernelSession()
+        && !coreReplacementInProgress() && validRun(run) && validRun(session.info.run)
+        && covers(run, session.info.run) && covers(session.info.run, run);
+    if (!current() || entry?.kind !== 'static' || !Number.isSafeInteger(member)
+        || member < 0 || member >= entry.members.length || member === entry.selected) throw new Error('Invalid selection');
+    const ready = await managedPreflight({ action: 'select', group, member, run }, signal);
+    if (!current() || !ready?.planId || ready.kind !== session?.info.kind || ready.managed?.intent !== 'restart'
+        || ready.managed.selectorDefaults?.changed !== 1 || signal?.aborted) {
+        if (ready?.planId) await discardPreflight(ready.planId);
+        throw new Error('Stale kernel session');
+    }
+    return ready;
+}
+
 /** @param {string} id */
 async function discardPreflight(id) {
     try { return await cancelKernelPreflight(id); }
     catch { return false; } // The host expires abandoned plans independently.
 }
 
-/** @param {{action: 'check' | 'switch', kind: Family} | {action: 'preference', change: Preference, run: import('./kernel-client/session.js').RunRef}} intent
+/** @param {{action: 'check' | 'switch', kind: Family} | {action: 'select', group: number, member: number, run: import('./kernel-client/session.js').RunRef} | {action: 'preference', change: Preference, run: import('./kernel-client/session.js').RunRef}} intent
  * @param {AbortSignal} [signal]
  */
 async function managedPreflight(intent, signal) {

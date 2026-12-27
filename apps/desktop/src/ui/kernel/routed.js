@@ -1,5 +1,6 @@
 // @ts-check
-import { currentKernelSession, kernelBalancer } from '../../kernel-client.js';
+import { reviewSwitch } from './review.js';
+import { currentKernelSession, kernelBalancer, preflightStaticChoice } from '../../kernel-client.js';
 import { t } from '../../i18n.js';
 import { appStore } from '../state.js';
 import { Bus, Events } from '../events.js';
@@ -18,8 +19,11 @@ export function initRoutedGroups() {
     const root = document.getElementById('kernel-routed');
     if (!root) return () => {};
     let epoch = 0;
+    /** @type {(() => void) | undefined} */
+    let discard;
     const render = () => {
         const generation = ++epoch;
+        discard?.();
         root.replaceChildren();
         root.hidden = true;
         const session = currentKernelSession();
@@ -43,7 +47,9 @@ export function initRoutedGroups() {
             select.dir = 'auto';
         }
         groups.forEach((entry, index) => group.append(option(names[entry.name], index)));
-        root.append(group, member, refresh, status);
+        const review = document.createElement('div');
+        review.className = 'w-full';
+        root.append(group, member, refresh, status, review);
         root.hidden = false;
         let busy = false;
         /** @param {boolean} write */
@@ -54,13 +60,25 @@ export function initRoutedGroups() {
             const { slot, members } = entry;
             const index = Number(member.value);
             if (write && (member.disabled || !Number.isSafeInteger(index) || index < -1 || index >= members.length)) return;
+            discard?.();
+            if (write && entry.kind === 'static' && index !== entry.selected && index >= 0) {
+                group.disabled = member.disabled = true;
+                discard = reviewSwitch(review, current, signal => preflightStaticChoice(run, slot, index, signal), () => {
+                    if (!current()) return;
+                    group.disabled = member.disabled = false;
+                    member.value = String(entry.selected);
+                });
+                return;
+            }
             member.setAttribute('aria-label', names[entry.name]);
             member.disabled = true;
             member.replaceChildren();
             refresh.hidden = entry.kind === 'static';
             if (entry.kind === 'static') {
-                status.textContent = t('restartCore');
-                member.append(option(names[members[entry.selected ?? 0]], 0));
+                status.textContent = t('updCoreHint');
+                members.forEach((name, i) => member.append(option(names[name], i)));
+                member.value = String(entry.selected);
+                member.disabled = members.length < 2;
                 return;
             }
             group.disabled = refresh.disabled = busy = true;
@@ -92,6 +110,7 @@ export function initRoutedGroups() {
     render();
     return () => {
         ++epoch;
+        discard?.();
         unwatch();
         offLocale();
         root.replaceChildren();

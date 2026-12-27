@@ -208,3 +208,20 @@ it('cannot dispatch a balancer request on a Clash or malformed control session',
     expect(validSession({ ...routed(), controller: live().controller })).toBe(false);
     expect(validSession({ ...routed(), info: { ...routed().info, evidence: { level: 'applied' } } })).toBe(false);
 });
+
+it('binds static selection to the original menu and submits no group names or RPC writes', async () => {
+    const initial = routed();
+    initial.routedMenu = { names: ['Private', 'a', 'b'], groups: [{ slot: 2, kind: 'static', name: 0, members: [1, 2], selected: 1 }] };
+    const { client, invoke, appStore } = await setup(initial);
+    const result = { planId: 'ticket', kind: 'example', managed: { intent: 'restart', selectorDefaults: { changed: 1 } } };
+    invoke.mockResolvedValueOnce(result);
+    for (const [slot, position] of [[1, 0], [2, 1], [2, 2], [2, -1]]) {
+        await expect(client.preflightStaticChoice(run, slot, position)).rejects.toThrow('Invalid selection');
+    }
+    expect(await client.preflightStaticChoice(run, 2, 0)).toBe(result);
+    expect(invoke.mock.calls).toEqual([['preflight_kernel', { intent: { action: 'select', group: 2, member: 0, run }, onStarted: '__CHANNEL__:19' }]]);
+    expect(JSON.stringify(appStore.get())).not.toContain('Private');
+    invoke.mockResolvedValueOnce({ ...result, kind: 'other' }).mockResolvedValueOnce(true);
+    await expect(client.preflightStaticChoice(run, 2, 0)).rejects.toThrow('Stale');
+    expect(invoke).toHaveBeenLastCalledWith('cancel_kernel_preflight', { id: 'ticket' });
+});

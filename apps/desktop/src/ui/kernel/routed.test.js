@@ -3,7 +3,7 @@ import { routedMenu } from '../../kernel-client/session.js';
 import { appStore } from '../state.js';
 import { initRoutedGroups } from './routed.js';
 
-const client = vi.hoisted(() => ({ currentKernelSession: vi.fn(), kernelBalancer: vi.fn() }));
+const client = vi.hoisted(() => ({ preflightStaticChoice: vi.fn(), switchKernel: vi.fn(), cancelKernelPreflight: vi.fn(), currentKernelSession: vi.fn(), kernelBalancer: vi.fn() }));
 vi.mock('../../kernel-client.js', () => client);
 vi.mock('../../i18n.js', () => ({ t: key => key }));
 const run = { session: 'current', instance: 3, apply: 0 };
@@ -80,4 +80,27 @@ it('does not retry an unknown write or publish a late read into another session'
     late.resolve(1);
     await vi.waitFor(() => expect(document.querySelector('select')).toBeNull());
     expect(member.value).toBe('');
+});
+
+it('previews static edits without RPC, cancels the first plan and explicitly applies only the second', async () => {
+    const plan = { planId: 'one', kind: 'example', version: '1', expiresInSeconds: 60 };
+    client.preflightStaticChoice.mockResolvedValueOnce(plan).mockResolvedValueOnce({ ...plan, planId: 'two' });
+    client.cancelKernelPreflight.mockResolvedValue(true);
+    client.switchKernel.mockResolvedValue({ status: 'observing' });
+    const [, member] = mount([fixed]);
+    for (const commit of [false, true]) {
+        expect(member.value).toBe('1');
+        member.value = '0';
+        member.dispatchEvent(new Event('change'));
+        const [cancel, apply] = document.querySelectorAll('#kernel-routed div button');
+        await vi.waitFor(() => expect(apply.hidden).toBe(false));
+        expect(client.switchKernel).not.toHaveBeenCalled();
+        expect(client.preflightStaticChoice).toHaveBeenLastCalledWith(run, 7, 0, expect.any(AbortSignal));
+        if (!commit) cancel.click();
+        else apply.click();
+        await vi.waitFor(() => expect(member.disabled).toBe(false));
+    }
+    expect(client.cancelKernelPreflight.mock.calls).toEqual([['one']]);
+    expect(client.switchKernel.mock.calls).toEqual([['two']]);
+    expect(client.kernelBalancer).not.toHaveBeenCalled();
 });
