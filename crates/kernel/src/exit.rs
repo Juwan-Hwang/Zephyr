@@ -8,6 +8,10 @@ use serde::Serialize;
 pub enum ExitClass {
     /// The kernel's cache database was locked or corrupt.
     CacheLocked,
+    /// The service-owned process exited unsuccessfully without a stop request.
+    ServiceFailure,
+    /// The service-owned process returned a failing Windows exception status.
+    ServiceException,
     /// Nothing the adapter recognizes.
     Unknown,
 }
@@ -31,6 +35,11 @@ const CATEGORIES: &[(&str, &str)] = &[
     ("[TCP]", "TCP"),
     ("[UDP]", "UDP"),
     ("[TUN]", "TUN"),
+    ("SERVICE_HEALTH_FAILED", "SERVICE_HEALTH_FAILED"),
+    ("SERVICE_START_FAILED", "SERVICE_START_FAILED"),
+    ("SERVICE_EXCEPTION", "SERVICE_EXCEPTION"),
+    ("SERVICE_FAILURE", "SERVICE_FAILURE"),
+    ("SERVICE_STOPPED", "SERVICE_STOPPED"),
 ];
 
 impl OutputEvent {

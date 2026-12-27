@@ -3974,13 +3974,21 @@ async fn start_core_locked(
         let config = config_to_write.as_bytes().to_vec();
         let app_data_dir = paths.app_data_dir.clone();
         match tokio::task::spawn_blocking(move || {
-            Supervisor::spawn_service_managed(identity, &config, instance, &app_data_dir)
+            Supervisor::spawn_service_managed(identity, &config, instance, &app_data_dir).map(
+                |result| {
+                    result.map(|child| {
+                        let (file, path) =
+                            open_core_log_for_start(&app_data_dir, "service").unzip();
+                        (child, path, output::Capture::service(file))
+                    })
+                },
+            )
         })
         .await
         .map_err(|error| format!("TUN service start task failed: {error}"))?
         {
-            Ok(child) => Ok((child, None, output::Capture::empty())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {
+            Ok(Some(started)) => Ok(started),
+            Ok(None) => {
                 emit_warn!(
                     Core,
                     CORE_START_FAILED,
@@ -4034,6 +4042,16 @@ async fn start_core_locked(
     let port = config_port;
 
     if let Err(e) = Box::pin(authenticated_health_check(&child, port, &resolved_secret)).await {
+        #[cfg(windows)]
+        capture
+            .start_failed(
+                child
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .and_then(|status| status.code()),
+            )
+            .await;
         let _ = tokio::task::spawn_blocking(move || terminate_child_process(child)).await;
         remember_failed_log(&state, log_path.as_deref().or(attempted_log.as_deref()));
         return Err(e);

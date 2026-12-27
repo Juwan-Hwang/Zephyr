@@ -9,14 +9,51 @@ use std::{
 use tokio::sync::oneshot;
 use zephyr_kernel::{exit::OutputEvent, ExitClass, Kernel};
 
-pub(crate) struct Capture(oneshot::Receiver<ExitClass>);
+pub(crate) enum Capture {
+    Pipe(oneshot::Receiver<ExitClass>),
+    // The elevated process runs in the user's Windows session. No raw
+    // descriptors or privileged log paths cross the service boundary.
+    #[cfg(any(windows, test))]
+    Service(Option<File>),
+}
 
 impl Capture {
-    #[cfg(windows)]
-    pub(crate) fn empty() -> Self {
-        let (send, receive) = oneshot::channel();
-        let _ = send.send(ExitClass::Unknown);
-        Self(receive)
+    #[cfg(any(windows, test))]
+    pub(crate) const fn service(file: Option<File>) -> Self {
+        Self::Service(file)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) async fn start_failed(self, code: Option<i32>) {
+        if let Self::Service(file) = self {
+            let event = if code.is_some() {
+                "ERROR SERVICE_START_FAILED"
+            } else {
+                "ERROR SERVICE_HEALTH_FAILED"
+            };
+            service_event(file, event).await;
+        }
+    }
+
+    pub(super) async fn report(self, code: Option<i32>, requested: bool) -> ExitClass {
+        #[cfg(not(any(windows, test)))]
+        let _ = (code, requested);
+        #[cfg(any(windows, test))]
+        if let Self::Service(file) = self {
+            // Use only the exit status read from the original duplicated
+            // process handle. A requested termination can also return 1.
+            let (event, class) = match code {
+                Some(0) | None => ("INFO SERVICE_STOPPED", ExitClass::Unknown),
+                Some(_) if requested => ("INFO SERVICE_STOPPED", ExitClass::Unknown),
+                Some(status) if status < 0 => {
+                    ("ERROR SERVICE_EXCEPTION", ExitClass::ServiceException)
+                }
+                Some(_) => ("ERROR SERVICE_FAILURE", ExitClass::ServiceFailure),
+            };
+            service_event(file, event).await;
+            return class;
+        }
+        self.finish().await
     }
 
     pub(crate) fn attach(command: &mut Command, file: Option<File>) -> Self {
@@ -25,18 +62,43 @@ impl Capture {
         command.stdout(Stdio::null()).stderr(Stdio::null());
         let (send, receive) = oneshot::channel();
         let _attached = attach_pipe(command, file, send);
-        Self(receive)
+        Self::Pipe(receive)
     }
 
     pub(crate) async fn finish(self) -> ExitClass {
         // Another process could inherit a writer. Never wait indefinitely
         // for EOF or consult an earlier run's entries in a shared log file.
-        tokio::time::timeout(Duration::from_secs(1), self.0)
+        let receiver = match self {
+            Self::Pipe(receiver) => receiver,
+            #[cfg(any(windows, test))]
+            Self::Service(_) => return ExitClass::Unknown,
+        };
+        tokio::time::timeout(Duration::from_secs(1), receiver)
             .await
             .ok()
             .and_then(Result::ok)
             .unwrap_or(ExitClass::Unknown)
     }
+}
+
+#[cfg(any(windows, test))]
+async fn service_event(file: Option<File>, event: &'static str) {
+    if let Some(mut sink) = file {
+        let write = tokio::task::spawn_blocking(move || {
+            write_event(&mut sink, OutputEvent::classify(event))
+        });
+        let _result = tokio::time::timeout(Duration::from_secs(1), write).await;
+    }
+}
+
+fn write_event(file: &mut impl Write, event: OutputEvent) -> io::Result<()> {
+    writeln!(
+        file,
+        "time=\"{}\" level={} msg=\"{}\"",
+        chrono::Utc::now().to_rfc3339(),
+        event.level(),
+        event.code()
+    )
 }
 
 fn attach_pipe(
@@ -77,16 +139,7 @@ pub(super) fn drain(
             class = ExitClass::CacheLocked;
         }
         if let Some(file) = &mut sink {
-            let event = OutputEvent::classify(&line);
-            if writeln!(
-                file,
-                "time=\"{}\" level={} msg=\"{}\"",
-                chrono::Utc::now().to_rfc3339(),
-                event.level(),
-                event.code()
-            )
-            .is_err()
-            {
+            if write_event(file, OutputEvent::classify(&line)).is_err() {
                 sink = None;
             }
         }
@@ -96,6 +149,41 @@ pub(super) fn drain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn service_diagnostics_only_use_this_handles_status_and_readiness() -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let capture = || {
+            file.as_file()
+                .try_clone()
+                .map(|handle| Capture::service(Some(handle)))
+        };
+        capture()?.start_failed(None).await;
+        capture()?.start_failed(Some(1)).await;
+        assert_eq!(
+            capture()?.report(Some(-1), false).await,
+            ExitClass::ServiceException
+        );
+        assert_eq!(
+            capture()?.report(Some(1), false).await,
+            ExitClass::ServiceFailure
+        );
+        assert_eq!(capture()?.report(Some(1), true).await, ExitClass::Unknown);
+        let text = std::fs::read_to_string(file.path())?;
+        assert_eq!(
+            text.lines()
+                .map(|line| OutputEvent::from_log(line).code())
+                .collect::<Vec<_>>(),
+            [
+                "SERVICE_HEALTH_FAILED",
+                "SERVICE_START_FAILED",
+                "SERVICE_EXCEPTION",
+                "SERVICE_FAILURE",
+                "SERVICE_STOPPED"
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn output_is_bounded_and_never_echoes_kernel_bytes() -> io::Result<()> {

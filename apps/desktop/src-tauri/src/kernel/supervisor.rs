@@ -196,7 +196,9 @@ struct PendingExit {
 impl PendingExit {
     async fn classified(mut self) -> ExitReport {
         if let Some(capture) = self.output {
-            self.report.class = capture.finish().await;
+            self.report.class = capture
+                .report(self.report.code, self.report.requested)
+                .await;
         }
         self.report
     }
@@ -407,14 +409,39 @@ impl ManagedChild {
         }))))
     }
 }
-#[cfg(windows)]
-fn service_error(error: zephyr_service::client::ClientError) -> std::io::Error {
-    let kind = if error.is_unreachable() {
-        std::io::ErrorKind::NotConnected
-    } else {
-        std::io::ErrorKind::PermissionDenied
-    };
-    std::io::Error::new(kind, error.to_string())
+
+/// Only a pre-request connection failure authorizes a local launch. In
+/// particular, never infer permission to retry from an I/O error kind.
+#[cfg(any(windows, test))]
+fn service_attempt<C, T>(
+    connection: Result<C, zephyr_service::client_error::ClientError>,
+    submit: impl FnOnce(C) -> std::io::Result<T>,
+) -> std::io::Result<Option<T>> {
+    match connection {
+        Ok(connected) => submit(connected).map(Some),
+        Err(error) if error.is_unreachable() => Ok(None),
+        Err(error) => Err(std::io::Error::other(error)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn service_start_only_falls_back_before_submission() {
+    use std::io::{Error, ErrorKind};
+    use zephyr_service::client_error::ClientError;
+    let unavailable = service_attempt(Err(ClientError::NotInstalled), |(): ()| Ok(1));
+    assert!(matches!(unavailable, Ok(None)));
+    for kind in [
+        ErrorKind::PermissionDenied,
+        ErrorKind::TimedOut,
+        ErrorKind::BrokenPipe,
+        ErrorKind::NotConnected,
+        ErrorKind::Other,
+    ] {
+        let outcome = service_attempt(Ok(()), |()| Err::<u8, _>(Error::from(kind)));
+        assert!(outcome.is_err_and(|error| error.kind() == kind));
+    }
+    assert!(matches!(service_attempt(Ok(42), Ok), Ok(Some(42))));
 }
 
 impl OwnedPid {
@@ -766,25 +793,15 @@ impl Supervisor {
         config: &[u8],
         instance: std::num::NonZeroU64,
         app_data_dir: &Path,
-    ) -> std::io::Result<ManagedChild> {
-        use std::time::Duration;
+    ) -> std::io::Result<Option<ManagedChild>> {
         use zephyr_service::client::{ClientError, Connection};
         use zephyr_service::protocol::{Request, StartCore, APP_IDENTIFIER};
 
-        let roaming = std::env::var_os("APPDATA")
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    "Windows roaming app-data root is unavailable",
-                )
-            })?;
-        let service_root = roaming.join(APP_IDENTIFIER);
-        if app_data_dir != service_root {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "portable app-data is not eligible for the TUN service",
-            ));
+        let Some(roaming) = std::env::var_os("APPDATA") else {
+            return Ok(None);
+        };
+        if app_data_dir != Path::new(&roaming).join(APP_IDENTIFIER) {
+            return Ok(None);
         }
         if identity.kind != KernelKind::Mihomo {
             return Err(std::io::Error::new(
@@ -798,37 +815,36 @@ impl Supervisor {
                 format!("checked mihomo config is not UTF-8: {error}"),
             )
         })?;
-        let document = app_data_dir
-            .join("kernels")
-            .join(KernelKind::Mihomo.id())
-            .join("host")
-            .join(instance.to_string());
-        if let Some(parent) = document.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        crate::core_manager::core::secure_io::write_file_secure_atomic(&document, &text)
-            .map_err(std::io::Error::other)?;
-
-        let mut connection = match Connection::open() {
-            Ok(connection) => connection,
+        let connection = match Connection::open() {
             Err(ClientError::NotRunning) => {
                 zephyr_service::win::start_service(Duration::from_secs(10)).map_err(|code| {
                     std::io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(-1))
                 })?;
-                Connection::open().map_err(service_error)?
+                Connection::open()
             }
-            Err(error) => return Err(service_error(error)),
+            other => other,
         };
-        let request = StartCore::managed(instance, &identity, text.as_bytes())
-            .map_err(|error| std::io::Error::other(error.as_str()))?;
-        let response = connection
-            .request(&Request::StartCore(request))
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let child = ManagedChild::from_service(connection, instance, response);
-        if child.is_ok() {
-            let _ = std::fs::remove_file(document);
-        }
-        child
+        service_attempt(connection, |mut connection| {
+            let request = StartCore::managed(instance, &identity, text.as_bytes())
+                .map_err(|error| std::io::Error::other(error.as_str()))?;
+            let document = app_data_dir
+                .join("kernels")
+                .join(KernelKind::Mihomo.id())
+                .join("host")
+                .join(instance.to_string());
+            if let Some(parent) = document.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            crate::core_manager::core::secure_io::write_file_secure_atomic(&document, &text)
+                .map_err(std::io::Error::other)?;
+
+            let response = connection
+                .request(&Request::StartCore(request))
+                .map_err(std::io::Error::other)?;
+            let child = ManagedChild::from_service(connection, instance, response)?;
+            let _cleanup = std::fs::remove_file(document);
+            Ok(child)
+        })
     }
 
     pub(crate) fn installed() -> std::io::Result<&'static Self> {
