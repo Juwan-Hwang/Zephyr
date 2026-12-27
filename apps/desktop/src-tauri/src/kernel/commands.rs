@@ -151,6 +151,7 @@ pub(crate) struct KernelInfo {
     display_name: &'static str,
     default: KernelSelection,
     profile_override: Option<KernelKind>,
+    profile_override_known: bool,
     run: Option<RunRef>,
     /// The bundled version is not proof of the installed version.
     version: Option<String>,
@@ -169,6 +170,7 @@ impl KernelInfo {
             display_name: core.kernel().id(),
             default,
             profile_override: None,
+            profile_override_known: false,
             run: core.run_ref(),
             version: None,
             caps: None,
@@ -200,6 +202,52 @@ impl KernelInfo {
             }
         }
         info
+    }
+
+    fn profile(&self, core: &CoreData) -> Option<String> {
+        self.run?;
+        match core.extension_session().map(|s| &s.mode) {
+            #[cfg(target_os = "linux")]
+            Some(Mode::Managed { binding, .. }) => Some(binding.profile.clone()),
+            Some(Mode::Native { .. }) => None,
+            None => core.last_config_path().map(str::to_owned),
+        }
+    }
+
+    // Metadata errors only affect attribution. Losing an encrypted profile's
+    // sidecar must not tear down a confirmed transport or imply inheritance.
+    async fn attribute(
+        &mut self,
+        app: tauri::AppHandle,
+        profile: Option<String>,
+        state: &CoreState,
+    ) -> Result<(), &'static str> {
+        let Some(profile) = profile else {
+            self.profile_override_known = !self.runtime_unconfirmed;
+            return Ok(());
+        };
+        let result = tokio::task::spawn_blocking(move || {
+            let paths =
+                crate::core_manager::resolve_app_paths(&app).map_err(|_path| "unavailable")?;
+            crate::core_manager::core::kernel_preference::family(&paths, &profile)
+        })
+        .await
+        .unwrap_or(Err("unavailable"));
+        let core = state.0.lock().map_err(|_lock| "unavailable")?;
+        self.accept_override(&core, result)
+    }
+
+    fn accept_override(
+        &mut self,
+        core: &CoreData,
+        result: Result<Option<KernelKind>, &'static str>,
+    ) -> Result<(), &'static str> {
+        if self.run != core.run_ref() || core.runtime_reload_unconfirmed() {
+            return Err("busy");
+        }
+        self.profile_override_known = result.is_ok();
+        self.profile_override = result.ok().flatten();
+        Ok(())
     }
 
     fn extension(&mut self, core: &CoreData, session: &ExtensionSession) -> Option<()> {
@@ -302,14 +350,7 @@ impl Session {
         } else {
             zephyr_kernel::control::RuntimeFacts::UNKNOWN
         };
-        let active_config =
-            info.run
-                .and_then(|_| match core.extension_session().map(|s| &s.mode) {
-                    #[cfg(target_os = "linux")]
-                    Some(Mode::Managed { binding, .. }) => Some(binding.profile.clone()),
-                    Some(Mode::Native { .. }) => None,
-                    None => core.last_config_path().map(str::to_owned),
-                });
+        let active_config = info.profile(core);
         let dns_overlay = (controller.is_some() && core.extension_session().is_none())
             .then(|| core.dns_overlay_applied());
         Self {
@@ -375,8 +416,28 @@ async fn privileged(
     Ok(Some((run, owner, controller)))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) async fn verified_sample(
+    state: &CoreState,
+) -> Result<impl Fn(&CoreData) -> Option<SessionHint> + Send + 'static, &'static str> {
+    let root = privileged(state).await?;
+    Ok(move |core: &CoreData| {
+        let Some((run, owner, controller)) = &root else {
+            return SessionHint::sample(core);
+        };
+        if core.last_port() != Some(controller.port)
+            || core.last_secret() != controller.secret
+            || !crate::core_manager::core::tun_manager::is_tun_mode()
+        {
+            return None;
+        }
+        SessionHint::after_receipt(core, *run, Some(*owner))
+    })
+}
+
 #[tauri::command]
 pub(crate) async fn get_kernel_session(
+    app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     state: tauri::State<'_, CoreState>,
     settings: tauri::State<'_, crate::SettingsState>,
@@ -394,7 +455,7 @@ pub(crate) async fn get_kernel_session(
     let root = privileged(&state).await?;
     let _start = CORE_START_LOCK.try_lock().map_err(|_busy| "busy")?;
     let default = settings.0.lock().map_err(|_lock| "unavailable")?.kernel;
-    let session = {
+    let mut session = {
         let core = state.0.lock().map_err(|_lock| "unavailable")?;
         #[cfg(target_os = "macos")]
         let session = if let Some((run, owner, controller)) = root {
@@ -417,6 +478,10 @@ pub(crate) async fn get_kernel_session(
         let session = Session::snapshot(&core, default);
         session
     };
+    session
+        .info
+        .attribute(app, session.active_config.clone(), &state)
+        .await?;
     if user_stopped_since(stop) && session.info.run.is_some() {
         return Err("stopped");
     }
@@ -525,22 +590,29 @@ pub(crate) async fn write_bundled<T: Send + 'static>(
 }
 
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)] // Tauri injects State by value.
-pub(crate) fn get_kernel_info(
+pub(crate) async fn get_kernel_info(
+    app: tauri::AppHandle,
     state: tauri::State<'_, CoreState>,
     settings: tauri::State<'_, crate::SettingsState>,
 ) -> Result<KernelInfo, String> {
+    let _start = crate::core_manager::core::CORE_START_LOCK
+        .try_lock()
+        .map_err(|_busy| "busy")?;
     let default = settings
         .0
         .lock()
         .map_err(|_lock| "Kernel settings unavailable")?
         .kernel;
-    let core = state
-        .0
-        .lock()
-        .map_err(|_error| "Kernel state unavailable")?;
-    let info = KernelInfo::snapshot(&core, default);
-    drop(core);
+    let (mut info, profile) = {
+        let core = state
+            .0
+            .lock()
+            .map_err(|_error| "Kernel state unavailable")?;
+        let info = KernelInfo::snapshot(&core, default);
+        let profile = info.profile(&core);
+        (info, profile)
+    };
+    info.attribute(app, profile, &state).await?;
     Ok(info)
 }
 
@@ -646,6 +718,31 @@ mod tests {
             assert!(!main_document("main", &url::Url::parse(source)?));
         }
         Ok(())
+    }
+
+    #[test]
+    fn profile_kernel_attribution_distinguishes_unknown_and_rejects_late_metadata() {
+        let mut core = CoreData::new();
+        core.set_started_at(Some(std::time::Instant::now()));
+        core.set_last_config_path(Some("private.yaml".to_owned()));
+        core.set_confirmed_runtime_config(Some("mode: rule".to_owned()));
+        let mut info = KernelInfo::snapshot(&core, KernelSelection::MIHOMO);
+        assert_eq!(info.profile(&core).as_deref(), Some("private.yaml"));
+        assert_eq!(info.accept_override(&core, Ok(None)), Ok(()));
+        assert!(info.profile_override_known && info.profile_override.is_none());
+        assert_eq!(
+            info.accept_override(&core, Ok(Some(KernelKind::Mihomo))),
+            Ok(())
+        );
+        assert_eq!(info.profile_override, Some(KernelKind::Mihomo));
+        assert!(!serde_json::to_string(&info)
+            .unwrap()
+            .contains("private.yaml"));
+        assert_eq!(info.accept_override(&core, Err("metadata")), Ok(()));
+        assert!(!info.profile_override_known && info.profile_override.is_none());
+        assert_eq!(info.run, core.run_ref());
+        core.set_confirmed_runtime_config(Some("mode: global".to_owned()));
+        assert_eq!(info.accept_override(&core, Ok(None)), Err("busy"));
     }
 
     #[test]

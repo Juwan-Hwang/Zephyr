@@ -92,8 +92,12 @@ enum Active {
 }
 
 impl Active {
-    fn capture(core: &CoreData, expected: Option<&ExpectedRun>) -> Result<Self, &'static str> {
-        match (SessionHint::sample(core), expected) {
+    fn capture(
+        core: &CoreData,
+        hint: Option<SessionHint>,
+        expected: Option<&ExpectedRun>,
+    ) -> Result<Self, &'static str> {
+        match (hint, expected) {
             (Some(SessionHint::Stopped), None) => Ok(Self::Stopped),
             (Some(SessionHint::Active { run }), Some(seen)) if seen.matches(run) => Ok(match core
                 .extension_session()
@@ -185,6 +189,11 @@ pub(crate) async fn set_kernel_preference(
     if !main_document(window.label(), &window.url().map_err(|_url| STALE)?) {
         return Err("denied");
     }
+    let stop = super::core_process::user_stop_count();
+    #[cfg(target_os = "macos")]
+    let sample = crate::kernel::commands::verified_sample(&app.state::<CoreState>()).await?;
+    #[cfg(not(target_os = "macos"))]
+    let sample = SessionHint::sample;
     let start = CORE_START_LOCK.try_lock().map_err(|_busy| BUSY)?;
     let mode = super::subscription::lock_mode_for_user()
         .await
@@ -200,7 +209,12 @@ pub(crate) async fn set_kernel_preference(
         let state = app.state::<CoreState>();
         let active = {
             let core = state.0.try_lock().map_err(|_lock| BUSY)?;
-            Active::capture(&core, run.as_ref())?
+            if super::core_process::user_stopped_since(stop)
+                || crate::prism::pipeline::core_start_in_progress()
+            {
+                return Err(STALE);
+            }
+            Active::capture(&core, sample(&core), run.as_ref())?
         };
         let settings = app.state::<crate::SettingsState>();
         let default = settings.0.try_lock().map_err(|_lock| BUSY)?.kernel;
@@ -215,9 +229,9 @@ pub(crate) async fn set_kernel_preference(
 
 /// Ordinary launch is never an implicit fallback for another family. Sample
 /// once before a reuse shortcut and again after lock-free preparation.
-pub(super) async fn require_ordinary(app: &AppHandle, name: &str) -> Result<(), String> {
+pub(super) async fn require_ordinary(app: &AppHandle, name: Option<&str>) -> Result<(), String> {
     let host = app.clone();
-    let profile = name.to_owned();
+    let profile = name.map(str::to_owned);
     let target = tokio::task::spawn_blocking(move || {
         let paths = resolve_app_paths(&host).map_err(|_paths| STORAGE)?;
         let default = host
@@ -226,7 +240,10 @@ pub(super) async fn require_ordinary(app: &AppHandle, name: &str) -> Result<(), 
             .lock()
             .map_err(|_lock| BUSY)?
             .kernel;
-        let family = family(&paths, &profile)?;
+        let family = match profile {
+            Some(name) => family(&paths, &name)?,
+            None => None,
+        };
         Ok::<_, &'static str>(default.for_profile(family))
     })
     .await
@@ -377,9 +394,12 @@ mod tests {
             serde_json::from_str::<ExpectedRun>(r#"{"session":"old","instance":1,"apply":0}"#)
                 .unwrap();
         let mut core = CoreData::new();
-        assert!(matches!(Active::capture(&core, None), Ok(Active::Stopped)));
-        assert!(Active::capture(&core, Some(&stale)).is_err());
+        assert!(matches!(
+            Active::capture(&core, SessionHint::sample(&core), None),
+            Ok(Active::Stopped)
+        ));
+        assert!(Active::capture(&core, SessionHint::sample(&core), Some(&stale)).is_err());
         core.set_started_at(Some(std::time::Instant::now()));
-        assert!(Active::capture(&core, None).is_err());
+        assert!(Active::capture(&core, SessionHint::sample(&core), None).is_err());
     }
 }

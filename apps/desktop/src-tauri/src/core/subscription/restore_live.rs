@@ -82,12 +82,7 @@ pub(crate) async fn adoption(
     assert_eq!(partial.mode_generation, saved.mode_generation);
     assert_eq!(partial.node_generation, saved.node_generation);
     drop(pending);
-    timeout(Duration::from_secs(5), async {
-        while GLOBAL_FALLBACK_ACTIVE.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    wait_for_fallback_cleanup().await?;
     // The user explicitly adopts the candidate even though no PUT is needed.
     // Cancellation must retire both pending steps without waiting for GET.
     notify_user_node_changed();
@@ -134,6 +129,15 @@ pub(crate) async fn adoption(
     );
 
     check_receiver(mixed, proxy, direct).await
+}
+
+async fn wait_for_fallback_cleanup() -> Result<(), tokio::time::error::Elapsed> {
+    timeout(Duration::from_secs(5), async {
+        while GLOBAL_FALLBACK_ACTIVE.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
 }
 
 async fn wait_for_saved_selection(
