@@ -107,7 +107,11 @@ pub(super) struct Review {
 impl Review {
     #[cfg(target_os = "linux")]
     pub(super) fn needs_confirmation(&self) -> bool {
-        self.dropped > 0 || !self.stale_seconds.is_empty() || !self.impacts.is_empty()
+        self.intent != Intent::Activate
+            || self.retain
+            || self.dropped > 0
+            || !self.stale_seconds.is_empty()
+            || !self.impacts.is_empty()
     }
 
     #[cfg(target_os = "linux")]
@@ -235,24 +239,34 @@ impl Operation {
 
     /// Only an explicit activation may acquire a missing pin. A successful
     /// shared transfer is never a build receipt or a profile authorization.
-    async fn build(&self, request: &Request) -> Result<VerifiedBuild, Issue> {
-        let target = request.target;
+    async fn build(&self, proposal: Request) -> Result<(VerifiedBuild, Request), Issue> {
+        let target = proposal.target;
         let root = install::root(&self.app).map_err(|_io| Issue::Unavailable)?;
         let active = self.work.observer();
         self.base.require(Base::read(&self.app)?)?;
         let directory = root.clone();
-        let receipt = request.build.clone();
-        let installed = super::worker(move || {
-            match receipt {
+        #[cfg(target_os = "linux")]
+        let host = self.app.clone();
+        let (installed, request) = super::worker(move || {
+            let found = match &proposal.build {
                 Some(build) => build.lookup(&directory),
                 None => VerifiedBuild::lookup(&directory, target),
             }
-            .map_err(|_io| Issue::Build)
+            .map_err(|_io| Issue::Build)?;
+            #[cfg(target_os = "linux")]
+            if found.is_none()
+                && proposal.intent == Intent::Activate
+                && proposal.build.is_none()
+                && matches!(proposal.input.selections, providers::Selections::Profile(_))
+            {
+                super::profile::confirm(&host, &proposal)?;
+            }
+            Ok((found, proposal))
         })
         .await?;
         if let Some(build) = installed {
             return (build.identity().kind == target)
-                .then_some(build)
+                .then_some((build, request))
                 .ok_or(Issue::Build);
         }
         if request.intent != Intent::Activate || request.build.is_some() {
@@ -272,15 +286,16 @@ impl Operation {
         super::worker(move || {
             VerifiedBuild::lookup(&root, target)
                 .map_err(|_io| Issue::Build)?
+                .map(|build| (build, request))
                 .ok_or(Issue::MissingBuild)
         })
         .await
     }
 
     #[cfg(target_os = "linux")]
-    async fn prepare_routed(self, request: Request) -> Result<Ready, Error> {
+    async fn prepare_routed(self, proposed: Request) -> Result<Ready, Error> {
         use crate::kernel::supervisor::routed::{Candidate, Failure};
-        let build = self.build(&request).await?;
+        let (build, request) = self.build(proposed).await?;
         let active = self.work.observer();
         let app = self.app.clone();
         let base = self.base;
@@ -359,17 +374,17 @@ impl Operation {
 
     pub async fn prepare(
         self,
-        request: Request,
+        proposed: Request,
         running: Option<&providers::Running>,
     ) -> Result<Ready, Error> {
         #[cfg(target_os = "linux")]
-        if request.target == zephyr_kernel::KernelKind::Xray {
-            return self.prepare_routed(request).await;
+        if proposed.target == zephyr_kernel::KernelKind::Xray {
+            return self.prepare_routed(proposed).await;
         }
-        if request.target != NATIVE {
+        if proposed.target != NATIVE {
             return Err(Issue::Build.into());
         }
-        let installed = self.build(&request).await?;
+        let (installed, request) = self.build(proposed).await?;
         let store = self.app.state::<Previews>();
         let app = self.app.clone();
         let prior = store.dependencies.probe_evidence();
@@ -476,6 +491,25 @@ impl Operation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automatic_profile_start_requires_an_unqualified_activation() {
+        let mut review = Review::routed(Intent::Activate, 1, 0);
+        assert!(!review.needs_confirmation());
+        let changes: [fn(&mut Review); 5] = [
+            |r| r.intent = Intent::Check,
+            |r| r.retain = true,
+            |r| r.dropped = 1,
+            |r| r.stale_seconds.push(0),
+            |r| r.impacts.push(ImpactCode::SelectionLost),
+        ];
+        for change in changes {
+            change(&mut review);
+            assert!(review.needs_confirmation());
+            review = Review::routed(Intent::Activate, 1, 0);
+        }
+    }
 
     fn request() -> Request {
         Request {

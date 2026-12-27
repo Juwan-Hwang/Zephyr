@@ -30,7 +30,7 @@ fn selections(settings: &Settings, profile: &str) -> Result<providers::Selection
     let Some(value) = settings.last_proxy_selection.get(profile) else {
         return Ok(providers::Selections::Profile(None));
     };
-    let saved: Remembered = serde_json::from_str(value).map_err(|_| Issue::Selection)?;
+    let saved: Remembered = serde_json::from_str(value).map_err(|_json| Issue::Selection)?;
     if saved
         .group
         .as_deref()
@@ -52,7 +52,7 @@ fn plain_profile(app: &AppHandle, profile: &str) -> Result<(), Issue> {
     let prism = app
         .try_state::<prism::PrismState>()
         .ok_or(Issue::Unavailable)?;
-    let meta = prism::overrides::load_meta(&prism).map_err(|_| Issue::Read)?;
+    let meta = prism::overrides::load_meta(&prism).map_err(|_metadata| Issue::Read)?;
     if meta.items.iter().any(|item| {
         item.pending_removal
             || (item.enabled
@@ -60,10 +60,10 @@ fn plain_profile(app: &AppHandle, profile: &str) -> Result<(), Issue> {
     }) {
         return Err(Issue::RebuildProfile);
     }
-    let path = prism::prism_data_dir(app).map_err(|_| Issue::Read)?;
-    for entry in std::fs::read_dir(path).map_err(|_| Issue::Read)? {
+    let path = prism::prism_data_dir(app).map_err(|_path| Issue::Read)?;
+    for entry in std::fs::read_dir(path).map_err(|_dir| Issue::Read)? {
         if entry
-            .map_err(|_| Issue::Read)?
+            .map_err(|_entry| Issue::Read)?
             .file_name()
             .to_string_lossy()
             .ends_with(".prism.yaml")
@@ -92,11 +92,11 @@ fn authorized(
 }
 
 pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(), Issue> {
-    let paths = resolve_app_paths(app).map_err(|_| Issue::Unavailable)?;
-    let family =
-        kernel_preference::canonical_family(&paths, &request.profile).map_err(|_| Issue::Read)?;
+    let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
+    let family = kernel_preference::canonical_family(&paths, &request.profile)
+        .map_err(|_profile| Issue::Read)?;
     let state = app.state::<SettingsState>();
-    let settings = state.0.try_lock().map_err(|_| Issue::Busy)?;
+    let settings = state.0.try_lock().map_err(|_lock| Issue::Busy)?;
     let (kind, stamp) = if request.activation.is_some() {
         let stamp =
             cold::activation_stamp(&paths, &settings, request, family).ok_or(Issue::Stale)?;
@@ -123,11 +123,12 @@ fn prepare(
 ) -> Result<(managed::Request, Arc<AcceptedText>), Issue> {
     native::eligible(app)?;
     let sequence = current_prism_input_generation();
-    let paths = resolve_app_paths(app).map_err(|_| Issue::Unavailable)?;
-    let family = kernel_preference::canonical_family(&paths, &profile).map_err(|_| Issue::Read)?;
+    let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
+    let family =
+        kernel_preference::canonical_family(&paths, &profile).map_err(|_profile| Issue::Read)?;
     let previous = if let Some(expected) = expected {
         let slot = app.state::<crate::core_manager::CoreState>();
-        let core = slot.0.lock().map_err(|_| Issue::Unavailable)?;
+        let core = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
         base.require(Base::capture(&core)?)?;
         if base.run.is_none()
             || core.kernel() != KernelKind::Mihomo
@@ -144,13 +145,14 @@ fn prepare(
             .ok_or(Issue::Selection)?
             .to_owned();
         drop(core);
-        let old = kernel_preference::canonical_family(&paths, &name).map_err(|_| Issue::Read)?;
+        let old =
+            kernel_preference::canonical_family(&paths, &name).map_err(|_profile| Issue::Read)?;
         Some((name, old, expected))
     } else {
         None
     };
     let state = app.state::<SettingsState>();
-    let mut settings = state.0.lock().map_err(|_| Issue::Unavailable)?.clone();
+    let mut settings = state.0.lock().map_err(|_lock| Issue::Unavailable)?.clone();
     let activation = if let Some((previous, old, kind)) = previous {
         if settings.kernel.for_profile(family).kind != kind {
             return Err(Issue::Stale);
@@ -171,12 +173,12 @@ fn prepare(
     drop(settings);
     plain_profile(app, &profile)?;
     let (original, _file) =
-        cold::read_profile(&paths.profiles_dir, &profile, active).map_err(|_| Issue::Read)?;
+        cold::read_profile(&paths.profiles_dir, &profile, active).map_err(|_read| Issue::Read)?;
     let secret = core_process::generate_secret();
     let (effective, controller_port, _) =
         core_process::prepare_runtime_config(&original, &secret, Some(&prefs))
             .ok_or(Issue::Read)?;
-    let yaml = serde_yaml::from_str(&effective).map_err(|_| Issue::Read)?;
+    let yaml = serde_yaml::from_str(&effective).map_err(|_yaml| Issue::Read)?;
     let speed = crate::speed_test::managed_speed_test(&yaml).map(providers::Speed::from);
     let source: Arc<str> = Arc::from(effective);
     let source_revision = Sha256::digest(original.as_bytes()).into();
@@ -214,11 +216,29 @@ fn prepare(
     Ok((request, Arc::new(text)))
 }
 
+fn preparation_issue(error: managed::Error) -> Issue {
+    match error {
+        managed::Error::State(issue) => issue,
+        managed::Error::Prepare(_) => Issue::Check,
+    }
+}
+
 fn claim(
     app: &AppHandle,
-    id: Uuid,
+    ready: &super::Ready,
     text: Arc<AcceptedText>,
 ) -> Result<(ManagedPlan, cold::LaunchAccess), Issue> {
+    let id = Uuid::parse_str(&ready.plan_id).map_err(|_id| Issue::Stale)?;
+    // A cold launch has no interactive review either. Neither entry may
+    // silently promote an expired dependency or an incomplete translation.
+    if ready
+        .managed
+        .as_ref()
+        .is_none_or(managed::Review::needs_confirmation)
+    {
+        let _ = PreparedChange::cancel(app, id);
+        return Err(Issue::CheckOnly);
+    }
     let previews = app.state::<Previews>();
     let claim = previews.plans.claim(NATIVE, id.as_u128())?;
     let current = match &claim.candidate().delivery {
@@ -228,9 +248,9 @@ fn claim(
     plain_profile(app, &current.profile)?;
     confirm(app, &current)?;
     let admission = PreparedChange::verify_claim(app, claim, Some(&current), false)
-        .map_err(|_| Issue::Check)?;
+        .map_err(preparation_issue)?;
     let plan =
-        ManagedPlan::prepare(app, id, admission, Some(text), false).map_err(|_| Issue::Check)?;
+        ManagedPlan::prepare(app, id, admission, Some(text), false).map_err(preparation_issue)?;
     let access = plan.access(app)?;
     Ok((plan, access))
 }
@@ -242,7 +262,7 @@ pub(crate) async fn launch(
 ) -> Result<CoreStartResult, String> {
     start(app, profile, stop)
         .await
-        .map_err(|_| "KERNEL_PROFILE_ACTIVATION_FAILED".to_owned())
+        .map_err(|_issue| "KERNEL_PROFILE_ACTIVATION_FAILED".to_owned())
 }
 
 pub(super) async fn start(
@@ -263,12 +283,11 @@ pub(super) async fn start(
     let ready = operation
         .prepare(request, None)
         .await
-        .map_err(|_| Issue::Check)?;
-    let id = Uuid::parse_str(&ready.plan_id).map_err(|_| Issue::Stale)?;
+        .map_err(preparation_issue)?;
     let host = app.clone();
-    let (plan, access) = super::worker(move || claim(&host, id, text)).await?;
+    let (plan, access) = super::worker(move || claim(&host, &ready, text)).await?;
     let outcome =
-        super::worker(move || plan.run(&app, access).map_err(|_| Issue::Recovery)).await?;
+        super::worker(move || plan.run(&app, access).map_err(|_handoff| Issue::Recovery)).await?;
     let HandoffResult::Observing { run } = outcome else {
         return Err(Issue::Recovery);
     };
@@ -296,7 +315,7 @@ pub(super) async fn activate(
     let base = operation.base;
     started
         .send(operation.ticket().to_string())
-        .map_err(|_| blocked(Issue::Cancelled))?;
+        .map_err(|_channel| blocked(Issue::Cancelled))?;
     let active = operation.work.observer();
     let handle = app.clone();
     let (request, text) =
@@ -310,22 +329,13 @@ pub(super) async fn activate(
             .map_err(|issue| ActivationFailure::Blocked {
                 reason: issue.into(),
             })?;
-    let id = Uuid::parse_str(&ready.plan_id).map_err(|_| blocked(Issue::Stale))?;
-    if ready
-        .managed
-        .as_ref()
-        .is_none_or(managed::Review::needs_confirmation)
-    {
-        let _ = PreparedChange::cancel(&app, id);
-        return Err(blocked(Issue::CheckOnly));
-    }
     let host = app.clone();
-    let (plan, access) = super::worker(move || claim(&host, id, text))
+    let (plan, access) = super::worker(move || claim(&host, &ready, text))
         .await
         .map_err(blocked)?;
     tokio::task::spawn_blocking(move || plan.run(&app, access))
         .await
-        .map_err(|_| ActivationFailure::Frozen)?
+        .map_err(|_worker| ActivationFailure::Frozen)?
         .map_err(Into::into)
 }
 

@@ -4268,7 +4268,7 @@ pub async fn start_core(
         && custom_args.is_empty()
         && crate::kernel::commands::main_document(
             window.label(),
-            &window.url().map_err(|_| "denied")?,
+            &window.url().map_err(|_url| "denied")?,
         ))
     .then(|| (app.clone(), config_path.clone(), user_stop_count()));
     #[cfg(not(target_os = "linux"))]
