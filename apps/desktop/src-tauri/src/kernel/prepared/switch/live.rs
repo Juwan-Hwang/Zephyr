@@ -197,16 +197,21 @@ async fn verify_rollback(
 #[tokio::test]
 #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and both pinned Linux release builds"]
 async fn official_switch_preview_enforces_frontend_grants() -> TestResult {
-    exercise_switch(NATIVE).await
+    let (_dir, app) = fixture(NATIVE)?;
+    startup::wait_for_ordinary(app.handle()).await?;
+    preview(app.handle(), Scenario::LocalFile, NATIVE).await?;
+    preview(app.handle(), Scenario::Crash, NATIVE).await
 }
 
 #[tokio::test]
 #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and the pinned Linux mihomo and Xray builds"]
 async fn official_routed_switch_reverts_the_preference_and_routes_after_a_crash() -> TestResult {
-    exercise_switch(KernelKind::Xray).await
+    let (_dir, app) = fixture(KernelKind::Xray)?;
+    startup::wait_for_ordinary(app.handle()).await?;
+    preview(app.handle(), Scenario::Crash, KernelKind::Xray).await
 }
 
-async fn fixture(
+fn fixture(
     kind: KernelKind,
 ) -> Result<(tempfile::TempDir, tauri::App), Box<dyn std::error::Error>> {
     let data = std::env::var_os("XDG_DATA_HOME").ok_or("isolated data home")?;
@@ -239,7 +244,6 @@ async fn fixture(
     install(&dir.path().join("kernels"), kind)?;
     Supervisor::install(app.handle());
     startup::begin(app.handle(), true);
-    startup::wait_for_ordinary(app.handle()).await?;
     Ok((dir, app))
 }
 
@@ -254,15 +258,6 @@ async fn init_prism(app: &tauri::AppHandle) -> TestResult {
     Ok(())
 }
 
-async fn exercise_switch(kind: KernelKind) -> TestResult {
-    let (_dir, app) = fixture(kind).await?;
-    if kind == NATIVE {
-        preview(app.handle(), Scenario::LocalFile, kind).await?;
-    }
-    preview(app.handle(), Scenario::Crash, kind).await?;
-    Ok(())
-}
-
 #[tokio::test]
 #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and the pinned Linux Xray build"]
 async fn official_cold_profile_reaches_the_remembered_member_until_static_confirmation(
@@ -273,7 +268,8 @@ async fn official_cold_profile_reaches_the_remembered_member_until_static_confir
     };
     use tokio::net::TcpListener;
 
-    let (dir, app) = fixture(KernelKind::Xray).await?;
+    let (dir, app) = fixture(KernelKind::Xray)?;
+    startup::wait_for_ordinary(app.handle()).await?;
     init_prism(app.handle()).await?;
     let paths = resolve_app_paths(app.handle())?;
     let home = dir.path().join("kernels");
@@ -332,9 +328,20 @@ async fn official_cold_profile_reaches_the_remembered_member_until_static_confir
     );
     deliver(&a).await?;
     assert_eq!(fs::read(file)?, source.as_bytes());
+    stop_extension(app.handle(), &home)
+}
+
+fn stop_extension(app: &tauri::AppHandle, home: &Path) -> TestResult {
     let state = app.state::<CoreState>();
-    let child = state.0.lock().unwrap().take_process().ok_or("retired")?;
-    child.terminate()?;
+    let stop = state
+        .0
+        .lock()
+        .unwrap()
+        .extension_session()
+        .ok_or("retired")?
+        .stop_request();
+    let mut store = zephyr_kernel_install::recovery::Store::acquire(home)?;
+    stop.execute(&mut store, &state.0)?;
     Ok(())
 }
 
@@ -365,7 +372,8 @@ async fn wait_for_stable(home: &Path) -> TestResult {
 async fn official_user_undo_rechecks_the_previous_build_and_keeps_the_live_route_on_conflict(
 ) -> TestResult {
     let kind = KernelKind::Xray;
-    let (_dir, app) = fixture(kind).await?;
+    let (_dir, app) = fixture(kind)?;
+    startup::wait_for_ordinary(app.handle()).await?;
     preview(app.handle(), Scenario::Undo, kind).await
 }
 
@@ -418,13 +426,19 @@ async fn undo_stable(
 #[tokio::test]
 #[ignore = "requires Xvfb and pinned Linux mihomo and Xray builds"]
 async fn official_profile_activation_routed_preserves_both_profiles_through_undo() -> TestResult {
-    activate_and_undo(KernelKind::Xray).await
+    let kind = KernelKind::Xray;
+    let (_dir, app) = fixture(kind)?;
+    startup::wait_for_ordinary(app.handle()).await?;
+    activate_and_undo(app.handle(), kind).await
 }
 
 #[tokio::test]
 #[ignore = "requires Xvfb and both pinned Linux release builds"]
 async fn official_profile_activation_managed_preserves_both_profiles_through_undo() -> TestResult {
-    activate_and_undo(KernelKind::SingBox).await
+    let kind = KernelKind::SingBox;
+    let (_dir, app) = fixture(kind)?;
+    startup::wait_for_ordinary(app.handle()).await?;
+    activate_and_undo(app.handle(), kind).await
 }
 
 fn selector_source(mixed: u16, first: u16, second: u16) -> String {
@@ -437,13 +451,11 @@ rules: ['MATCH,Pick']\n",
     )
 }
 
-async fn activate_and_undo(kind: KernelKind) -> TestResult {
-    use super::super::{profile, undo::Undo};
+async fn activate_and_undo(host: &tauri::AppHandle, kind: KernelKind) -> TestResult {
+    use super::super::undo::Undo;
     use crate::kernel::supervisor::routed::tests::delivered;
     use tokio::net::TcpListener;
 
-    let (_dir, app) = fixture(kind).await?;
-    let host = app.handle();
     init_prism(host).await?;
     let paths = resolve_app_paths(host)?;
     let blocked = TcpListener::bind("127.0.0.1:0").await?;
@@ -459,7 +471,6 @@ async fn activate_and_undo(kind: KernelKind) -> TestResult {
     .await?;
     let mixed = core.last_proxy_endpoint().ok_or("missing endpoint")?.port;
     let run = core.run_ref().ok_or("missing run")?;
-    let expected = serde_json::from_value(serde_json::to_value(run)?)?;
     let input = core.profile_input().ok_or("unconfirmed source")?;
     let source = input.profile.as_ref().ok_or("missing profile")?;
     let original = source.original.as_bytes().to_vec();
@@ -468,7 +479,7 @@ async fn activate_and_undo(kind: KernelKind) -> TestResult {
     let state = host.state::<CoreState>();
     *state.0.lock().unwrap() = core;
     let target = "next.yaml";
-    let text = selector_source(
+    let mut text = selector_source(
         mixed,
         first.local_addr()?.port(),
         second.local_addr()?.port(),
@@ -485,37 +496,7 @@ async fn activate_and_undo(kind: KernelKind) -> TestResult {
         r#"{"group":null,"node":"aa"}"#.to_owned(),
     );
     let active = || settings.0.lock().unwrap().last_config.clone();
-    let start = |family| {
-        profile::activate(
-            host.clone(),
-            target.to_owned(),
-            &expected,
-            family,
-            tauri::ipc::Channel::new(|_| Ok(())),
-        )
-    };
-    let tunnel = preserved_stream(mixed).await?;
-    let other = if kind == NATIVE {
-        KernelKind::Xray
-    } else {
-        NATIVE
-    };
-    assert!(start(other).await.is_err());
-    assert_eq!(active().as_deref(), Some("test.yaml"));
-    assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
-    prove_stream(tunnel).await?;
-    let outcome = start(kind)
-        .await
-        .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
-    let HandoffResult::Observing { run: trial } = outcome else {
-        panic!("target failed to start")
-    };
-    assert_eq!(active().as_deref(), Some(target));
-    assert_eq!(
-        settings.0.lock().unwrap().kernel,
-        zephyr_kernel::KernelSelection::MIHOMO
-    );
-    assert!(start(kind).await.is_err());
+    let trial = check_activation(host, kind, run, mixed, &mut text).await?;
     delivered(mixed, b"one.invalid", &second)
         .await
         .map_err(io::Error::other)?;
@@ -541,4 +522,69 @@ async fn activate_and_undo(kind: KernelKind) -> TestResult {
     let child = state.0.lock().unwrap().take_process().ok_or("retired")?;
     child.terminate()?;
     Ok(())
+}
+
+async fn check_activation(
+    host: &tauri::AppHandle,
+    kind: KernelKind,
+    run: crate::kernel::state::RunRef,
+    mixed: u16,
+    text: &mut String,
+) -> Result<crate::kernel::state::RunRef, Box<dyn std::error::Error>> {
+    use super::super::profile;
+    let expected = serde_json::from_value(serde_json::to_value(run)?)?;
+    let target = "next.yaml";
+    let settings = host.state::<SettingsState>();
+    let state = host.state::<CoreState>();
+    let active = || settings.0.lock().unwrap().last_config.clone();
+    let start = |family| {
+        profile::activate(
+            host.clone(),
+            target.to_owned(),
+            &expected,
+            family,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+    };
+    let tunnel = preserved_stream(mixed).await?;
+    let other = if kind == NATIVE {
+        KernelKind::Xray
+    } else {
+        NATIVE
+    };
+    assert!(start(other).await.is_err());
+    if kind == NATIVE {
+        // The selector only supplies TCP. A UDP fallthrough to direct must
+        // block activation without disrupting the original connection.
+        let Err(failure) = start(kind).await else {
+            panic!("unprotected fallback was accepted")
+        };
+        assert_eq!(
+            serde_json::to_value(failure)?,
+            serde_json::json!({
+                "status":"blocked", "reason":{"audit":{"section":"rule","code":"protection_lost","index":0}}
+            })
+        );
+        *text = text.replace("'MATCH,Pick'", "'NETWORK,UDP,REJECT','MATCH,Pick'");
+        fs::write(
+            resolve_app_paths(host)?.profiles_dir.join(target),
+            text.as_bytes(),
+        )?;
+    }
+    assert_eq!(active().as_deref(), Some("test.yaml"));
+    assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+    prove_stream(tunnel).await?;
+    let outcome = start(kind)
+        .await
+        .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+    let HandoffResult::Observing { run: trial } = outcome else {
+        panic!("target failed to start")
+    };
+    assert_eq!(active().as_deref(), Some(target));
+    assert_eq!(
+        settings.0.lock().unwrap().kernel,
+        zephyr_kernel::KernelSelection::MIHOMO
+    );
+    assert!(start(kind).await.is_err());
+    Ok(trial)
 }

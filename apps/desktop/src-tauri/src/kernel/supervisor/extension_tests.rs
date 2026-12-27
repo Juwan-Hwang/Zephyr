@@ -2911,8 +2911,8 @@ async fn bundled_handoff(mode: zephyr_kernel::control::Mode) -> TestResult {
             .stop_request();
         stop.execute(&mut store, &state)?;
         store.require_retired()?;
-        let replay = saved.replay(VerifiedBuild::open(root.path(), kind)?, &binding, &|| true)?;
-        let crate::kernel::providers::recovery::Delivery::Clash(replay) = replay else {
+        let delivery = saved.replay(VerifiedBuild::open(root.path(), kind)?, &binding, &|| true)?;
+        let crate::kernel::providers::recovery::Delivery::Clash(replay) = delivery else {
             panic!("wrong replay protocol")
         };
         assert!(replay.effective == prior_identity);

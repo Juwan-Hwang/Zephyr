@@ -553,7 +553,7 @@ mod tests {
                 r.activation = Some(providers::recovery::ProfileEdit {
                     previous: "before.yaml".to_owned(),
                     previous_host: [8; 32],
-                })
+                });
             },
             |r| r.intent = Intent::Restart,
             |r| r.sequence += 1,
