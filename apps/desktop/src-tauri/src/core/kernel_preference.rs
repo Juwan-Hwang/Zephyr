@@ -190,6 +190,8 @@ enum Active {
     Stopped,
     Builtin,
     Profile(String),
+    #[cfg(target_os = "linux")]
+    Extension(String),
     Native,
 }
 
@@ -208,7 +210,7 @@ impl Active {
                 Some(Mode::Native { .. }) => Self::Native,
                 #[cfg(target_os = "linux")]
                 Some(Mode::Managed { binding, .. } | Mode::Routed { binding, .. }) => {
-                    Self::Profile(binding.profile.clone())
+                    Self::Extension(binding.profile.clone())
                 }
                 None => core
                     .last_config_path()
@@ -226,6 +228,25 @@ fn apply(
     change: &Change,
     save_default: impl FnOnce(KernelSelection) -> Result<(), &'static str>,
 ) -> Result<Outcome, &'static str> {
+    // A verified ordinary run can load another ordinary file after its old
+    // source was moved. Only that path has no rollback snapshot to prepare.
+    // Validate the destination first and keep both checks for every handoff.
+    let choice = change.choice(paths)?;
+    let intent = change.intent(choice.as_ref().map(Choice::profile))?;
+    if matches!(active, Active::Profile(_))
+        && matches!(intent, Intent::Activate(_))
+        && matches!(
+            intent.resolve(default, Session::Running(None)),
+            Resolution::Prepare {
+                target: KernelSelection::MIHOMO,
+                ..
+            }
+        )
+    {
+        return Ok(Outcome::RequiresHandoff {
+            target: KernelSelection::MIHOMO,
+        });
+    }
     let live;
     let session = match active {
         Active::Stopped => Session::Stopped,
@@ -235,9 +256,15 @@ fn apply(
             live = Choice::load(paths, name)?;
             Session::Running(Some(live.profile()))
         }
+        #[cfg(target_os = "linux")]
+        Active::Extension(name) => {
+            live = Choice::load(paths, name)?;
+            if live.name != *name {
+                return Err(STALE);
+            }
+            Session::Running(Some(live.profile()))
+        }
     };
-    let choice = change.choice(paths)?;
-    let intent = change.intent(choice.as_ref().map(Choice::profile))?;
     if let Resolution::Prepare { target, .. } = intent.resolve(default, session) {
         if matches!(change, Change::EditInactive { .. }) {
             return Err(STALE);
@@ -479,6 +506,50 @@ mod tests {
         }
         std::fs::remove_file(dir.join("live.yaml")).unwrap();
         assert_eq!(canonical_family(&paths, "live.yaml"), Err(PROFILE));
+    }
+
+    #[test]
+    fn profile_kernel_moved_source_allows_only_ordinary_to_ordinary_activation() {
+        let (_dir, paths) = fixture();
+        std::fs::remove_file(paths.profiles_dir.join("live.yaml")).unwrap();
+        let old = Active::Profile("live.yaml".into());
+        let activate = |active: &Active, profile: &str, default| {
+            apply(
+                &paths,
+                active,
+                default,
+                &Change::Activate {
+                    profile: profile.to_owned(),
+                },
+                |_| panic!("wrote default"),
+            )
+        };
+        let ordinary = KernelSelection::MIHOMO;
+        let ext = ordinary.for_profile(Some(SingBox));
+        assert_eq!(
+            activate(&old, "other.yml", ordinary),
+            Ok(Outcome::RequiresHandoff { target: ordinary })
+        );
+        assert_eq!(activate(&old, "live.yaml", ordinary), Err(PROFILE));
+        assert_eq!(activate(&old, "other.yml", ext), Err(PROFILE));
+        std::fs::write(
+            paths.profiles_dir.join("metadata.json"),
+            r#"{"configs":{"other.yml":{"kernel":"mihomo"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            activate(&old, "other.yml", ext),
+            Ok(Outcome::RequiresHandoff { target: ordinary })
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            activate(
+                &Active::Extension("live.yaml".into()),
+                "other.yml",
+                ordinary
+            ),
+            Err(PROFILE)
+        );
     }
 
     #[test]
