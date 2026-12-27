@@ -12,6 +12,13 @@ use zephyr_kernel::{exit::OutputEvent, ExitClass, Kernel};
 pub(crate) struct Capture(oneshot::Receiver<ExitClass>);
 
 impl Capture {
+    #[cfg(windows)]
+    pub(crate) fn empty() -> Self {
+        let (send, receive) = oneshot::channel();
+        let _ = send.send(ExitClass::Unknown);
+        Self(receive)
+    }
+
     pub(crate) fn attach(command: &mut Command, file: Option<File>) -> Self {
         // Both writes share a single reader and file. Set the safe fallback
         // before allocating handles or starting the draining thread.

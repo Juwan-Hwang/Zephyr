@@ -9,6 +9,8 @@ use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::mpsc;
+#[cfg(windows)]
+use zephyr_kernel::BuildIdentity;
 use zephyr_kernel::{ExitClass, Kernel, KernelKind};
 
 #[cfg(windows)]
@@ -397,6 +399,16 @@ impl ManagedChild {
         }))))
     }
 }
+#[cfg(windows)]
+fn service_error(error: zephyr_service::client::ClientError) -> std::io::Error {
+    let kind = if error.is_unreachable() {
+        std::io::ErrorKind::NotConnected
+    } else {
+        std::io::ErrorKind::PermissionDenied
+    };
+    std::io::Error::new(kind, error.to_string())
+}
+
 impl OwnedPid {
     /// Recheck both the native launch token and root ownership. A reused
     /// numeric PID cannot continue a privileged controller challenge.
@@ -742,21 +754,37 @@ impl Supervisor {
     /// it atomically after a fresh admission.
     #[cfg(windows)]
     pub(crate) fn spawn_service_managed(
-        checked: CheckedConfig,
+        identity: BuildIdentity,
+        config: &[u8],
         instance: std::num::NonZeroU64,
         app_data_dir: &Path,
     ) -> std::io::Result<ManagedChild> {
-        use zephyr_service::client::Connection;
-        use zephyr_service::protocol::{Request, StartCore};
+        use std::time::Duration;
+        use zephyr_service::client::{ClientError, Connection};
+        use zephyr_service::protocol::{Request, StartCore, APP_IDENTIFIER};
 
-        if checked.identity().kind != KernelKind::Mihomo {
+        let roaming = std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "Windows roaming app-data root is unavailable",
+                )
+            })?;
+        let service_root = roaming.join(APP_IDENTIFIER);
+        if app_data_dir != service_root {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "portable app-data is not eligible for the TUN service",
+            ));
+        }
+        if identity.kind != KernelKind::Mihomo {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "the TUN service only accepts the bundled mihomo build",
             ));
         }
-        let bytes = std::fs::read(checked.path())?;
-        let text = String::from_utf8(bytes).map_err(|error| {
+        let text = std::str::from_utf8(config).map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("checked mihomo config is not UTF-8: {error}"),
@@ -773,13 +801,21 @@ impl Supervisor {
         crate::core_manager::core::secure_io::write_file_secure_atomic(&document, &text)
             .map_err(std::io::Error::other)?;
 
-        let mut connection =
-            Connection::open().map_err(|error| std::io::Error::other(error.to_string()))?;
-        let request = StartCore::managed(instance, checked.identity(), text.as_bytes())
+        let mut connection = match Connection::open() {
+            Ok(connection) => connection,
+            Err(ClientError::NotRunning) => {
+                zephyr_service::win::start_service(Duration::from_secs(10)).map_err(|code| {
+                    std::io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(-1))
+                })?;
+                Connection::open().map_err(service_error)?
+            }
+            Err(error) => return Err(service_error(error)),
+        };
+        let request = StartCore::managed(instance, &identity, text.as_bytes())
             .map_err(|error| std::io::Error::other(error.as_str()))?;
         let response = connection
             .request(&Request::StartCore(request))
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+            .map_err(service_error)?;
         let child = ManagedChild::from_service(connection, instance, response);
         if child.is_ok() {
             let _ = std::fs::remove_file(document);

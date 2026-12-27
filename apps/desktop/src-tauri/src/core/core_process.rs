@@ -3084,6 +3084,28 @@ async fn start_core_locked(
                 } else {
                     custom
                 };
+            #[cfg(target_os = "windows")]
+            let service_identity =
+                if !crate::elevation::is_process_elevated()
+                    && zephyr_core::config::tun::extract_tun_enabled_from_yaml(&config_to_write) {
+                    Some(
+                        zephyr_kernel_install::recovery::BundledLaunch::verify(
+                            &worker_paths.core_dir,
+                            &exe,
+                            &custom,
+                            &active,
+                        )
+                        .map_err(|_error| {
+                            "Kernel build could not be verified for privileged TUN".to_owned()
+                        })?
+                        .identity()
+                        .clone(),
+                    )
+                } else {
+                    None
+                };
+            #[cfg(not(target_os = "windows"))]
+            let service_identity: Option<zephyr_kernel::BuildIdentity> = None;
             crate::kernel::launch::check_candidate(
                 &exe,
                 &worker_paths.core_dir,
@@ -3113,6 +3135,7 @@ async fn start_core_locked(
                 speed_test_listener,
                 projected,
                 resolved_secret,
+                service_identity,
             ))
         }
     })
@@ -3131,7 +3154,10 @@ async fn start_core_locked(
         mut speed_test_listener,
         projected,
         resolved_secret,
+        service_identity,
     ) = checked.map_err(|_join| "Kernel check task failed")??;
+    #[cfg(not(target_os = "windows"))]
+    let _ = &service_identity;
     let active_config_name = profile
         .as_ref()
         .map(|selected| selected.source.name.clone());
@@ -3212,9 +3238,11 @@ async fn start_core_locked(
     // In macOS TUN mode, the running mihomo is root-owned and cannot be killed by
     // ordinary child cleanup, and holds the port until restart_core_as_root runs.
     // Skipping unprivileged kill avoids a 7-second dead delay on TUN restart.
+    let tun_enabled = zephyr_core::config::tun::extract_tun_enabled_from_yaml(&config_to_write);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = tun_enabled;
     #[cfg(target_os = "macos")]
     let tun_active = {
-        let tun_enabled = zephyr_core::config::tun::extract_tun_enabled_from_yaml(&config_to_write);
         if !tun_enabled {
             // Prefer the recorded root-core executable (survives binary
             // replacement/removal), falling back to the current managed path.
@@ -3930,6 +3958,57 @@ async fn start_core_locked(
 
     // Capture both descriptors before launch. Only classified events reach the file.
     let mut attempted_log = None;
+    #[cfg(target_os = "windows")]
+    let spawn_result = if tun_enabled && !crate::elevation::is_process_elevated() {
+        let instance = {
+            let core = lock_critical(&state.0, BackendModule::Core, codes::CORE_LOCK_FAILED)?;
+            std::num::NonZeroU64::new(
+                core.instance_revision()
+                    .checked_add(1)
+                    .ok_or("Kernel instance revision exhausted")?,
+            )
+            .ok_or("Kernel instance revision exhausted")?
+        };
+        let identity = service_identity.ok_or("Privileged TUN build evidence is unavailable")?;
+        let config = config_to_write.as_bytes().to_vec();
+        let app_data_dir = paths.app_data_dir.clone();
+        match tokio::task::spawn_blocking(move || {
+            Supervisor::spawn_service_managed(identity, &config, instance, &app_data_dir)
+        })
+        .await
+        .map_err(|error| format!("TUN service start task failed: {error}"))?
+        {
+            Ok(child) => Ok((child, None, output::Capture::empty())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {
+                emit_warn!(
+                    Core,
+                    CORE_START_FAILED,
+                    "Windows TUN service is unavailable; using the managed local fallback"
+                );
+                spawn_with_cache_retry(
+                    &exe_path,
+                    &safe_custom_args,
+                    &paths.core_dir,
+                    &paths.app_data_dir,
+                    &mut attempted_log,
+                    pool.as_ref(),
+                )
+                .await
+            }
+            Err(error) => Err(format!("Windows TUN service rejected the start: {error}")),
+        }
+    } else {
+        spawn_with_cache_retry(
+            &exe_path,
+            &safe_custom_args,
+            &paths.core_dir,
+            &paths.app_data_dir,
+            &mut attempted_log,
+            pool.as_ref(),
+        )
+        .await
+    };
+    #[cfg(not(target_os = "windows"))]
     let spawn_result = spawn_with_cache_retry(
         &exe_path,
         &safe_custom_args,
