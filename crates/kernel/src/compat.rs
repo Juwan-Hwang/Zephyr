@@ -17,14 +17,17 @@ const MAXIMUM: (u64, u64) = (1, 14);
 /// Matching a release line is necessary but cannot replace profile preflight.
 #[must_use]
 pub fn renderer_supports(kind: KernelKind, version: &KernelVersion) -> Compatibility {
-    match kind {
-        KernelKind::SingBox if version.line() < MINIMUM => {
-            Compatibility::TooOld { minimum: MINIMUM }
-        }
-        KernelKind::SingBox if version.line() > MAXIMUM => {
-            Compatibility::TooNew { maximum: MAXIMUM }
-        }
-        KernelKind::Mihomo | KernelKind::SingBox => Compatibility::Supported,
+    let (minimum, maximum) = match kind {
+        KernelKind::Mihomo => return Compatibility::Supported,
+        KernelKind::SingBox => (MINIMUM, MAXIMUM),
+        KernelKind::Xray => ((26, 12), (26, 12)),
+    };
+    if version.line() < minimum {
+        Compatibility::TooOld { minimum }
+    } else if version.line() > maximum {
+        Compatibility::TooNew { maximum }
+    } else {
+        Compatibility::Supported
     }
 }
 

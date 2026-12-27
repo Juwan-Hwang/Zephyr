@@ -156,6 +156,7 @@ impl Family {
         let display_name = match kind {
             KernelKind::Mihomo => Kernel::default().descriptor().display_name,
             KernelKind::SingBox => kind.id(),
+            KernelKind::Xray => "Xray",
         };
         Self { kind, display_name }
     }

@@ -68,8 +68,7 @@ impl AssetSpec {
         let name = expand(&self.name);
         let member = self.member.as_deref().map(expand);
         let extra: Vec<_> = self.extra.iter().map(|path| expand(path)).collect();
-        if !self.name.contains("{ver}")
-            || !safe_component(&name)
+        if !safe_component(&name)
             || !self.files.keys().all(|name| safe_component(name))
             || !member
                 .iter()
@@ -132,7 +131,7 @@ impl Manifest {
         if manifest.schema != 1 || !bundled.eq([KernelKind::Mihomo]) {
             return Err(ManifestError);
         }
-        for entry in manifest.kernels.values() {
+        for (&kind, entry) in &manifest.kernels {
             if entry.repo.split_once('/').is_none_or(|(owner, repo)| {
                 owner.is_empty()
                     || repo.is_empty()
@@ -149,7 +148,10 @@ impl Manifest {
                     .is_some_and(|version| !safe_release_component(version))
                 || entry.assets.is_empty()
                 || entry.assets.values().any(|asset| {
-                    !matches!(asset.size, Some(1..))
+                    // Xray puts the version only in the release URL. Existing
+                    // families still require a versioned filename template.
+                    (kind != KernelKind::Xray && !asset.name.contains("{ver}"))
+                        || !matches!(asset.size, Some(1..))
                         || asset
                             .expanded(entry.asset_version.as_deref().unwrap_or(&entry.version))
                             .is_err()

@@ -18,11 +18,12 @@ pub enum KernelKind {
     #[default]
     Mihomo,
     SingBox,
+    Xray,
 }
 
 impl KernelKind {
     /// Every kernel kind, in a stable order.
-    pub const ALL: [Self; 2] = [Self::Mihomo, Self::SingBox];
+    pub const ALL: [Self; 3] = [Self::Mihomo, Self::SingBox, Self::Xray];
 
     /// The kebab-case identifier used in files and IPC.
     #[must_use]
@@ -30,6 +31,7 @@ impl KernelKind {
         match self {
             Self::Mihomo => "mihomo",
             Self::SingBox => "sing-box",
+            Self::Xray => "xray",
         }
     }
 }

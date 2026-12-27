@@ -38,6 +38,8 @@ pub fn pinned_plan_for(kind: KernelKind, os: &str, arch: &str) -> Result<Install
     let install_name = match (kind, target_os) {
         (KernelKind::SingBox, "windows") => "sing-box.exe",
         (KernelKind::SingBox, _) => "sing-box",
+        (KernelKind::Xray, "windows") => "xray.exe",
+        (KernelKind::Xray, _) => "xray",
         _ => return Err(DistError::MissingAsset),
     };
     let mut names = std::collections::BTreeSet::from([install_name]);

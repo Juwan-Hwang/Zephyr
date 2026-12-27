@@ -50,6 +50,7 @@ impl crate::KernelKind {
             return Err(LaunchError::InvalidConfigPath);
         }
         match self {
+            Self::Xray => Err(LaunchError::InvalidConfigPath),
             Self::Mihomo => {
                 let adapter = Kernel::default();
                 let paths = adapter.paths(exe, home);

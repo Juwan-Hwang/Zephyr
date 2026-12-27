@@ -62,6 +62,7 @@ impl VerifiedInputs {
             return Err(ErrorCode::PolicyDenied);
         }
         let preliminary = match request.kernel {
+            KernelKind::Xray => return Err(ErrorCode::PolicyDenied),
             KernelKind::Mihomo => Mihomo::plan_install(Channel::Pinned),
             KernelKind::SingBox => extension::pinned_plan(request.kernel),
         }
@@ -77,6 +78,7 @@ impl VerifiedInputs {
                 Mihomo::installed_plan(&digest).map_err(|_pin| ErrorCode::CoreMissing)?
             }
             KernelKind::SingBox => preliminary,
+            KernelKind::Xray => return Err(ErrorCode::PolicyDenied),
         };
         if plan.expected_sha256.as_str() != hex::encode(request.build)
             || plan
@@ -137,6 +139,7 @@ mod tests {
         for kernel in KernelKind::ALL {
             let bytes = b"untrusted";
             let config = match kernel {
+                KernelKind::Xray => b"{}".as_slice(),
                 KernelKind::Mihomo => {
                     b"external-controller: 127.0.0.1:9090\nsecret: abcdefghijklmnopqrstuvwxyz012345\ntun: {enable: true}\n".as_slice()
                 }
@@ -158,6 +161,11 @@ mod tests {
             let changed = VerifiedInputs::read(&request, changed_config, &mut read);
             assert!(matches!(changed, Err(ErrorCode::InvalidRequest)));
             let forged = VerifiedInputs::read(&request, config.to_vec(), read);
+            if kernel == KernelKind::Xray {
+                assert!(matches!(forged, Err(ErrorCode::PolicyDenied)));
+                assert_eq!(opened, 0);
+                continue;
+            }
             assert!(matches!(forged, Err(ErrorCode::CoreMissing)));
             assert_eq!(opened, 1);
         }
@@ -210,6 +218,7 @@ mod tests {
             let plan = match kernel {
                 KernelKind::Mihomo => Mihomo::installed_plan(&digest),
                 KernelKind::SingBox => extension::pinned_plan(kernel),
+                KernelKind::Xray => return Err(ErrorCode::PolicyDenied),
             }
             .map_err(|_pin| ErrorCode::CoreMissing)?;
             let identity = BuildIdentity::new(

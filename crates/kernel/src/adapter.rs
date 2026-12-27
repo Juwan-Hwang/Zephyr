@@ -80,8 +80,8 @@ impl Kernel {
             KernelKind::Mihomo => Ok(Self::Mihomo(Mihomo {
                 flavor: selection.flavor,
             })),
-            KernelKind::SingBox => Err(KernelError::Unsupported {
-                kind: KernelKind::SingBox,
+            KernelKind::SingBox | KernelKind::Xray => Err(KernelError::Unsupported {
+                kind: selection.kind,
                 capability: "run",
             }),
         }

@@ -39,6 +39,7 @@ impl KernelKind {
         match self {
             Self::Mihomo => None,
             Self::SingBox => Some(&crate::singbox::PROBE),
+            Self::Xray => Some(&crate::xray::PROBE),
         }
     }
 }

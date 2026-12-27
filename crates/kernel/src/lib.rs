@@ -40,6 +40,7 @@ pub mod singbox;
 #[cfg(feature = "singbox")]
 pub mod subscription;
 pub mod version;
+pub mod xray;
 
 pub use adapter::{Kernel, KernelAdapter};
 pub use caps::{

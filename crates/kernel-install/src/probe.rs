@@ -649,6 +649,25 @@ mod tests {
 
     #[test]
     #[ignore = "requires ZEPHYR_RELEASE_DIR with the official host archive"]
+    fn official_xray_probe() -> Result<(), Box<dyn Error>> {
+        let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+        let plan = pinned_plan(KernelKind::Xray)?;
+        let name = plan.url.path().rsplit('/').next().ok_or("no filename")?;
+        let bytes = fs::read(Path::new(&releases).join(name))?;
+        let root = tempfile::tempdir()?;
+        let installed = StagedBuild::pinned(root.path(), plan.kind, &bytes)?.install()?;
+        let reopened = VerifiedBuild::open(root.path(), plan.kind)?.probe()?;
+        assert_eq!(installed.evidence, reopened.evidence);
+        assert!(installed.evidence.features.advertised.is_none());
+        assert_eq!(installed.evidence.features.identity.kind, KernelKind::Xray);
+        let data = installed.build.executable().with_file_name("geoip.dat");
+        fs::remove_file(data)?;
+        assert!(VerifiedBuild::open(root.path(), plan.kind).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official host archive"]
     fn official_native_probe() -> Result<(), Box<dyn Error>> {
         let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
         let plan = pinned_plan(KernelKind::SingBox)?;

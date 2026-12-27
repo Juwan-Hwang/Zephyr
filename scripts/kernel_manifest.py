@@ -132,6 +132,7 @@ def fetch_host_archive(directory, kind):
     tag = entry["version"]
     name = asset["name"].format(ver=entry.get("asset_version", tag))
     bundled, repo, pattern = {
+        "xray": (False, "XTLS/Xray-core", r"Xray-(linux|macos|windows)-(64|arm64-v8a)\.zip"),
         "sing-box": (False, "SagerNet/sing-box", r"sing-box-[a-zA-Z0-9._+-]+\.(zip|tar\.gz)"),
         "mihomo": (True, REPO, r"mihomo-[a-zA-Z0-9._+-]+\.(zip|gz)"),
     }[kind]
@@ -188,6 +189,7 @@ if __name__ == "__main__":
     commands.add_parser("update").add_argument("tag")
     commands.add_parser("fetch-host-extension").add_argument("directory", type=Path)
     commands.add_parser("fetch-host-mihomo").add_argument("directory", type=Path)
+    commands.add_parser("fetch-host-xray").add_argument("directory", type=Path)
     build = commands.add_parser("bundle")
     build.add_argument("platform")
     build.add_argument("arch")
@@ -200,5 +202,7 @@ if __name__ == "__main__":
         fetch_host_archive(args.directory, "sing-box")
     elif args.command == "fetch-host-mihomo":
         fetch_host_archive(args.directory, "mihomo")
+    elif args.command == "fetch-host-xray":
+        fetch_host_archive(args.directory, "xray")
     else:
         bundle(args.platform, args.arch)

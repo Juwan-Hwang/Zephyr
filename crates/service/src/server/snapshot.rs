@@ -121,6 +121,7 @@ impl Snapshot {
             let delivered = read(&document, MAX_CONFIG_BYTES)?;
             VerifiedInputs::read(start, delivered, |plan, name, limit| {
                 let source = match plan.kind {
+                    KernelKind::Xray => return Err(ErrorCode::PolicyDenied),
                     KernelKind::Mihomo => root.join("core"),
                     KernelKind::SingBox => {
                         kernels.join(plan.kind.id()).join("versions").join(format!(

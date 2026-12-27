@@ -11,6 +11,7 @@ impl KernelKind {
         match self {
             Self::Mihomo => bundled(bytes).is_some(),
             Self::SingBox => crate::singbox::private_tun(bytes),
+            Self::Xray => false,
         }
     }
 }
