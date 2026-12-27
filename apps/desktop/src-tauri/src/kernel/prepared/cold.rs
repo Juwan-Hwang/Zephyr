@@ -10,7 +10,7 @@ use crate::{
 };
 use crate::{
     core_manager::{
-        core::{crypto, session::ManagedAccess},
+        core::{crypto, kernel_preference::family, session::ManagedAccess, AppPaths},
         resolve_app_paths,
     },
     KernelChannel, Settings, SettingsState,
@@ -25,14 +25,22 @@ use zephyr_kernel_install::{read_provider_file, ProviderFile, VerifiedBuild};
 
 type Revision = [u8; 32];
 
-fn fingerprint(settings: &Settings, profile: &str) -> Option<Revision> {
-    host_revision(settings, profile, NATIVE)
+fn fingerprint(
+    settings: &Settings,
+    profile: &str,
+    override_kind: Option<KernelKind>,
+) -> Option<Revision> {
+    host_revision(settings, profile, override_kind, NATIVE)
 }
 
 // A foreground switch can outlive the app without changing its global
 // default. Bind both the original preference and the explicit target.
-fn switch_revision(settings: &Settings, profile: &str) -> Option<Revision> {
-    let baseline = host_revision(settings, profile, KernelKind::Mihomo)?;
+fn switch_revision(
+    settings: &Settings,
+    profile: &str,
+    override_kind: Option<KernelKind>,
+) -> Option<Revision> {
+    let baseline = host_revision(settings, profile, override_kind, KernelKind::Mihomo)?;
     switch_stamp(settings, baseline)
 }
 
@@ -60,11 +68,19 @@ fn pinned(settings: &Settings, kind: KernelKind) -> bool {
             == KernelChannel::Pinned
 }
 
-fn host_revision(settings: &Settings, profile: &str, kind: KernelKind) -> Option<Revision> {
+fn host_revision(
+    settings: &Settings,
+    profile: &str,
+    override_kind: Option<KernelKind>,
+    kind: KernelKind,
+) -> Option<Revision> {
+    // An unrelated default cannot revoke an explicit profile choice. Clearing
+    // that choice invalidates a plan even if the family stays the same.
+    let selected = settings.kernel.for_profile(override_kind);
     if settings.last_config.as_deref() != Some(profile)
-        || settings.kernel.kind != kind
+        || selected.kind != kind
         || (kind == KernelKind::Mihomo && !settings.custom_args.is_empty())
-        || settings.kernel.flavor != zephyr_kernel::Flavor::Release
+        || selected.flavor != zephyr_kernel::Flavor::Release
         || settings.tun_enabled == Some(true)
         || settings.protect_during_disconnect
         || !pinned(settings, kind)
@@ -73,9 +89,9 @@ fn host_revision(settings: &Settings, profile: &str, kind: KernelKind) -> Option
     }
     // Bind routing and protection choices, excluding unrelated UI preferences.
     let bytes = serde_json::to_vec(&(
-        "zephyr/managed-host/v1",
+        "zephyr/managed-host/v2",
         profile,
-        settings.kernel,
+        (selected, override_kind),
         settings.node_federation,
         (
             &settings.mode,
@@ -107,11 +123,17 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     {
         return None;
     }
+    let paths = resolve_app_paths(app).ok()?;
+    let choice = family(&paths, &request.profile).ok()?;
     let state = app.state::<SettingsState>();
     let settings = state.0.lock().ok()?;
     let stamp = match &request.input.selections {
-        super::providers::Selections::Bundled(_) => switch_revision(&settings, &request.profile),
-        super::providers::Selections::Managed(_) => fingerprint(&settings, &request.profile),
+        super::providers::Selections::Bundled(_) => {
+            switch_revision(&settings, &request.profile, choice)
+        }
+        super::providers::Selections::Managed(_) => {
+            fingerprint(&settings, &request.profile, choice)
+        }
     };
     drop(settings);
     stamp
@@ -119,12 +141,14 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
 
 /// Never queue behind a settings writer while holding the run-config guard.
 pub(super) fn confirm_switch(app: &AppHandle, request: &Request) -> Result<(), Issue> {
+    let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
+    let choice = family(&paths, &request.profile).map_err(|_invalid| Issue::Stale)?;
     let state = app.state::<SettingsState>();
     let settings = state.0.try_lock().map_err(|error| match error {
         std::sync::TryLockError::WouldBlock => Issue::Busy,
         std::sync::TryLockError::Poisoned(_) => Issue::Unavailable,
     })?;
-    let stamp = switch_revision(&settings, &request.profile).ok_or(Issue::Stale)?;
+    let stamp = switch_revision(&settings, &request.profile, choice).ok_or(Issue::Stale)?;
     drop(settings);
     if Some(stamp) != request.host_revision {
         return Err(Issue::Stale);
@@ -175,11 +199,10 @@ pub(super) fn access(
     let expected = binding.host_revision.ok_or_else(denied)?;
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
     let root = paths.app_data_dir.join("kernels");
-    let profiles = paths.profiles_dir;
     let settings = Arc::clone(&app.state::<SettingsState>().0);
     let profile = binding.profile.clone();
     let digest = binding.source_revision;
-    let files = [source(&profiles, &profile, digest, active)?];
+    let files = [source(&paths.profiles_dir, &profile, digest, active)?];
     let access = ManagedAccess {
         authorize: Arc::new(move |saved| {
             if saved.profile != profile
@@ -189,17 +212,18 @@ pub(super) fn access(
             {
                 return Err(denied());
             }
+            let choice = family(&paths, &profile).map_err(|_invalid| denied())?;
             let guard = settings.lock().map_err(|_lock| denied())?;
-            let current = fingerprint(&guard, &profile).or_else(|| {
+            let current = fingerprint(&guard, &profile, choice).or_else(|| {
                 saved
                     .selection_revision
-                    .and_then(|_| switch_revision(&guard, &profile))
+                    .and_then(|_| switch_revision(&guard, &profile, choice))
             });
             drop(guard);
             if current != Some(expected) {
                 return Err(denied());
             }
-            ProviderFile::confirm_batch(&files, &profiles)
+            ProviderFile::confirm_batch(&files, &paths.profiles_dir)
         }),
         resolve: Arc::new(move |saved| VerifiedBuild::reopen(&root, &saved.build, None)),
     };
@@ -214,7 +238,7 @@ struct OrdinaryHost {
     host: Revision,
     mode: Mode,
     file: ProviderFile,
-    profiles: std::path::PathBuf,
+    paths: AppPaths,
     settings: Arc<std::sync::Mutex<Settings>>,
 }
 
@@ -229,25 +253,28 @@ fn intended_mode(preference: Option<&str>, original: &str) -> Result<Mode, Issue
 impl OrdinaryHost {
     fn read(app: &AppHandle, active: &dyn Fn() -> bool) -> Result<(Self, String), Issue> {
         let settings = Arc::clone(&app.state::<SettingsState>().0);
-        let (profile, host, preference) = {
+        let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
+        let profile = settings
+            .lock()
+            .map_err(|_lock| Issue::Unavailable)?
+            .last_config
+            .clone()
+            .ok_or(Issue::RebuildProfile)?;
+        let choice = family(&paths, &profile).map_err(|_invalid| Issue::Unavailable)?;
+        let (host, preference) = {
             let guard = settings.lock().map_err(|_lock| Issue::Unavailable)?;
-            let profile = guard.last_config.clone().ok_or(Issue::RebuildProfile)?;
-            let host =
-                host_revision(&guard, &profile, KernelKind::Mihomo).ok_or(Issue::Unconfirmed)?;
-            let preference = guard.mode.clone();
-            drop(guard);
-            (profile, host, preference)
+            let host = host_revision(&guard, &profile, choice, KernelKind::Mihomo)
+                .ok_or(Issue::Unconfirmed)?;
+            (host, guard.mode.clone())
         };
-        let profiles = resolve_app_paths(app)
-            .map_err(|_paths| Issue::Unavailable)?
-            .profiles_dir;
-        let (original, file) = read_profile(&profiles, &profile, active).map_err(|_error| {
-            if active() {
-                Issue::RebuildProfile
-            } else {
-                Issue::Stale
-            }
-        })?;
+        let (original, file) =
+            read_profile(&paths.profiles_dir, &profile, active).map_err(|_error| {
+                if active() {
+                    Issue::RebuildProfile
+                } else {
+                    Issue::Stale
+                }
+            })?;
         let mode = intended_mode(preference.as_deref(), &original)?;
         Ok((
             Self {
@@ -255,7 +282,7 @@ impl OrdinaryHost {
                 host,
                 mode,
                 file,
-                profiles,
+                paths,
                 settings,
             },
             original,
@@ -263,13 +290,14 @@ impl OrdinaryHost {
     }
 
     fn confirm(&self, binding: &bundled::Binding) -> io::Result<()> {
+        let choice = family(&self.paths, &self.profile).map_err(|_invalid| denied())?;
         let settings = self.settings.lock().map_err(|_lock| denied())?;
-        let current = host_revision(&settings, &self.profile, KernelKind::Mihomo);
+        let current = host_revision(&settings, &self.profile, choice, KernelKind::Mihomo);
         drop(settings);
         if binding.host != self.host || current != Some(self.host) || binding.mode != self.mode {
             return Err(denied());
         }
-        ProviderFile::confirm_batch(std::slice::from_ref(&self.file), &self.profiles)
+        ProviderFile::confirm_batch(std::slice::from_ref(&self.file), &self.paths.profiles_dir)
     }
 
     fn policy(self, app: &AppHandle, first: Option<bundled::Fallback>) -> Arc<bundled::Access> {
@@ -345,13 +373,14 @@ pub(super) fn switch_choices(
     let (host, observation) = observe_ordinary(app, base, capture, active)?;
     let choices = observation.selections().ok_or(Issue::Selection)?;
     // Never attach a newer settings revision to an earlier observation.
+    let choice = family(&host.paths, &host.profile).map_err(|_invalid| Issue::Stale)?;
     let settings = host.settings.lock().map_err(|_lock| Issue::Unavailable)?;
     let stamp = switch_stamp(&settings, host.host).ok_or(Issue::Unconfirmed)?;
-    if switch_revision(&settings, &host.profile) != Some(stamp) {
+    if switch_revision(&settings, &host.profile, choice) != Some(stamp) {
         return Err(Issue::Stale);
     }
     drop(settings);
-    ProviderFile::confirm_batch(std::slice::from_ref(&host.file), &host.profiles)
+    ProviderFile::confirm_batch(std::slice::from_ref(&host.file), &host.paths.profiles_dir)
         .map_err(|_changed| Issue::RebuildProfile)?;
     Ok((choices, stamp))
 }
@@ -405,40 +434,69 @@ mod tests {
     }
 
     #[test]
+    fn profile_kernel_override_is_independent_of_global_changes_during_recovery() {
+        let profile = "work.yaml";
+        let mut settings = Settings {
+            last_config: Some(profile.to_owned()),
+            ..Settings::default()
+        };
+        let bundled = Some(KernelKind::Mihomo);
+        let managed = Some(NATIVE);
+        let ordinary = host_revision(&settings, profile, bundled, KernelKind::Mihomo).unwrap();
+        let switch = switch_revision(&settings, profile, bundled).unwrap();
+        let recovery = fingerprint(&settings, profile, managed).unwrap();
+        assert_ne!(switch_revision(&settings, profile, None), Some(switch));
+        assert_eq!(fingerprint(&settings, profile, None), None);
+        settings.kernel.kind = NATIVE;
+        assert_eq!(
+            host_revision(&settings, profile, bundled, KernelKind::Mihomo),
+            Some(ordinary)
+        );
+        assert_eq!(switch_revision(&settings, profile, bundled), Some(switch));
+        assert_eq!(fingerprint(&settings, profile, managed), Some(recovery));
+        assert_ne!(fingerprint(&settings, profile, None), Some(recovery));
+        assert_eq!(switch_revision(&settings, profile, managed), None);
+        settings.tun_enabled = Some(true);
+        assert_eq!(switch_revision(&settings, profile, bundled), None);
+        assert_eq!(fingerprint(&settings, profile, managed), None);
+    }
+
+    #[test]
     fn cold_authority_tracks_selection_protection_and_source() -> io::Result<()> {
         let profile = "a.yaml";
         let mut settings = Settings {
             last_config: Some(profile.to_owned()),
             ..Settings::default()
         };
-        assert_eq!(fingerprint(&settings, profile), None);
-        let baseline = host_revision(&settings, profile, KernelKind::Mihomo).ok_or_else(denied)?;
-        let explicit = switch_revision(&settings, profile).ok_or_else(denied)?;
+        assert_eq!(fingerprint(&settings, profile, None), None);
+        let baseline =
+            host_revision(&settings, profile, None, KernelKind::Mihomo).ok_or_else(denied)?;
+        let explicit = switch_revision(&settings, profile, None).ok_or_else(denied)?;
         assert_eq!(switch_stamp(&settings, baseline), Some(explicit));
         settings.webrtc_leak_protection = !settings.webrtc_leak_protection;
         assert_ne!(
             switch_stamp(&settings, baseline),
-            switch_revision(&settings, profile)
+            switch_revision(&settings, profile, None)
         );
         settings.webrtc_leak_protection = !settings.webrtc_leak_protection;
         settings
             .kernel_args
             .insert(NATIVE, vec!["--other".to_owned()]);
-        assert!(switch_revision(&settings, profile).is_none());
+        assert!(switch_revision(&settings, profile, None).is_none());
         settings.kernel_args.clear();
         settings.kernel.kind = NATIVE;
-        assert!(switch_revision(&settings, profile).is_none());
-        assert_ne!(fingerprint(&settings, profile), Some(explicit));
-        let initial = fingerprint(&settings, profile).ok_or_else(denied)?;
+        assert!(switch_revision(&settings, profile, None).is_none());
+        assert_ne!(fingerprint(&settings, profile, None), Some(explicit));
+        let initial = fingerprint(&settings, profile, None).ok_or_else(denied)?;
         settings.close_to_tray = !settings.close_to_tray;
-        assert_eq!(fingerprint(&settings, profile), Some(initial));
-        assert_eq!(fingerprint(&settings, "b.yaml"), None);
+        assert_eq!(fingerprint(&settings, profile, None), Some(initial));
+        assert_eq!(fingerprint(&settings, "b.yaml", None), None);
         settings.webrtc_leak_protection = !settings.webrtc_leak_protection;
-        assert_ne!(fingerprint(&settings, profile), Some(initial));
+        assert_ne!(fingerprint(&settings, profile, None), Some(initial));
         settings
             .kernel_channel
             .insert(NATIVE, KernelChannel::Latest);
-        assert_eq!(fingerprint(&settings, profile), None);
+        assert_eq!(fingerprint(&settings, profile, None), None);
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(profile);
         let body = b"# local\r\nmode: rule\r\n";
