@@ -9,6 +9,8 @@ mod global;
 pub(crate) use global::{ModeRoute, RuleCarry};
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub mod ready;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod rpc;
 
 use zephyr_kernel::{ClashRequest, HttpMethod};
 

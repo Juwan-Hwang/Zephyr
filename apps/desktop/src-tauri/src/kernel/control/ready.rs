@@ -46,7 +46,7 @@ async fn exchange(
 /// An interactive operation may distinguish an explicit rejection from a
 /// lost acknowledgement. Never expose the request, reply or transport error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DispatchError {
+pub enum DispatchError {
     Unsent,
     Unconfirmed,
 }
