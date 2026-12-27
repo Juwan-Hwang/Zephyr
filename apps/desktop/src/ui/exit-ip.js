@@ -38,6 +38,7 @@ export const EXIT_IP_SETTLE_MS = 1500;
  *   postal?: string, latitude?: number, longitude?: number, timezone?: string,
  *   asn?: number, as_name?: string, isp?: string, org?: string,
  *   connection_type?: string, user_type?: string, is_anycast?: boolean,
+ *   colo?: string, colo_city?: string, warp?: string, gateway?: string,
  *   nodeId?: string,
  * }} ExitIpInfo
  */
@@ -114,7 +115,7 @@ export function normalizeExitIp(r) {
     if (!r || typeof r.ip !== 'string' || !r.ip) return null;
     /** @type {any} */
     const out = { ip: r.ip, country: String(r.country || ''), source: String(r.source || '') };
-    for (const k of ['country_name', 'continent_name', 'region', 'region_code', 'city', 'district', 'postal', 'timezone', 'as_name', 'isp', 'org', 'connection_type', 'user_type']) {
+    for (const k of ['country_name', 'continent_name', 'region', 'region_code', 'city', 'district', 'postal', 'timezone', 'as_name', 'isp', 'org', 'connection_type', 'user_type', 'colo', 'colo_city', 'warp', 'gateway']) {
         if (typeof r[k] === 'string' && r[k].trim()) out[k] = r[k].trim();
     }
     for (const k of ['latitude', 'longitude', 'asn']) {

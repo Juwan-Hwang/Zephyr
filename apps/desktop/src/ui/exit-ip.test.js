@@ -558,5 +558,7 @@ describe('exit address lookup', () => {
     it('keeps only known fields', () => {
         expect(normalizeExitIp({ ip: '', country: 'X' })).toBeNull();
         expect(normalizeExitIp({ ip: '1.1.1.1', asn: 13335, is_eu: false, latitude: 'x', city: ' ' })).toEqual({ ip: '1.1.1.1', country: '', source: '', asn: 13335, is_eu: false });
+        expect(normalizeExitIp({ ip: '1.1.1.1', source: 'cloudflare', colo: 'IST', colo_city: 'Arnavutkoy', warp: 'off', gateway: 'off', uag: 'Zephyr' }))
+            .toEqual({ ip: '1.1.1.1', country: '', source: 'cloudflare', colo: 'IST', colo_city: 'Arnavutkoy', warp: 'off', gateway: 'off' });
     });
 });
