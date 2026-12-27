@@ -185,6 +185,25 @@ impl Session<'_> {
         group.observe(&handlers, &info)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn automatic<'a>(
+        &self,
+        groups: impl Iterator<Item = &'a Group>,
+    ) -> Option<()> {
+        let mut groups = groups.peekable();
+        if groups.peek().is_none() {
+            return Some(());
+        }
+        let handlers = self.call(Call::handlers()).await.ok()?;
+        for group in groups {
+            let info = self.call(group.read()).await.ok()?;
+            if group.observe(&handlers, &info)?.selected().is_some() {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     pub async fn select(
         &self,
         group: &Group,

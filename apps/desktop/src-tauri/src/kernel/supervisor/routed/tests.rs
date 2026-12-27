@@ -126,6 +126,8 @@ rules: ['DOMAIN,one.invalid,Pick','MATCH,Both']
             .await,
         Ok(None)
     );
+    #[cfg(target_os = "linux")]
+    assert!(child.routed_pristine(owner, deadline()).await.is_some());
     delivered(mixed, b"one.invalid", &second).await?;
     for (member, listener) in [(0, &first), (1, &second)] {
         assert_eq!(
@@ -134,6 +136,8 @@ rules: ['DOMAIN,one.invalid,Pick','MATCH,Both']
                 .await,
             Ok(Some(member))
         );
+        #[cfg(target_os = "linux")]
+        assert!(child.routed_pristine(owner, deadline()).await.is_none());
         delivered(mixed, b"two.invalid", listener).await?;
     }
     assert_eq!(
@@ -154,6 +158,8 @@ rules: ['DOMAIN,one.invalid,Pick','MATCH,Both']
             .await,
         Ok(None)
     );
+    #[cfg(target_os = "linux")]
+    assert!(child.routed_pristine(owner, deadline()).await.is_some());
     child.terminate()?;
     let event = timeout_at(deadline(), exits.recv()).await?.ok_or("exit")?;
     assert_eq!(event.report.owner, owner);
@@ -275,6 +281,12 @@ rules: ['MATCH,Pick']
                 resolve: Arc::new(|_| panic!("unexpected resolve")),
             },
         )?;
+        let origin = crate::kernel::supervisor::foreground::Capture::read(
+            &state.lock().unwrap(),
+            crate::kernel::supervisor::network::revision(),
+        )
+        .ok_or("origin")?;
+        assert!(origin.delivered(deadline()).is_some());
         let session = serde_json::to_value(commands::Session::snapshot(
             &state.lock().unwrap(),
             KernelSelection::MIHOMO,
@@ -298,6 +310,7 @@ rules: ['MATCH,Pick']
             .unwrap()
             .stop_request();
         stop.execute(&mut store, &state)?;
+        assert!(origin.delivered(deadline()).is_none());
         assert!(!socket.exists());
         let delivery = saved.replay(
             VerifiedBuild::open(root.path(), KernelKind::Xray)?,

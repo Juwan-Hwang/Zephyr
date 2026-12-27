@@ -261,6 +261,30 @@ impl ManagedChild {
             .unwrap_or(false)
     }
 
+    /// Check the recoverable state under the same serial guard as RPC writes.
+    /// The admission check holds start ownership until the old child retires.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn routed_pristine(
+        &self,
+        owner: ProcessOwner,
+        deadline: Instant,
+    ) -> Option<()> {
+        let control = self.routed_control(owner)?;
+        let _guard = timeout_at(deadline, control.serial.lock()).await.ok()?;
+        self.sample_routed(owner, deadline).await.then_some(())?;
+        let current = || control.current(self);
+        let session = Session {
+            endpoint: &control.endpoint,
+            child: self,
+            deadline,
+            current: &current,
+        };
+        session
+            .automatic(control.document.controls().values())
+            .await?;
+        current().then_some(())
+    }
+
     /// Group and member are source slots in this generation. A static group
     /// is never in the RPC map. Serialize read, mutation and readback together.
     pub async fn balancer(

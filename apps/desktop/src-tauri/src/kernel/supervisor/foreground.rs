@@ -16,12 +16,17 @@ use zephyr_kernel::{
     ClashRequest,
 };
 
+enum Receipt {
+    Clash(Arc<AuditedConfig>),
+    Routed(Arc<zephyr_kernel::xray::render::Audited>),
+}
+
 pub(crate) struct Capture {
     owner: ProcessOwner,
     snapshot: Snapshot,
     peer: PrimaryPeer,
     network: u64,
-    config: Arc<AuditedConfig>,
+    config: Receipt,
     access: ManagedAccess,
     binding: Binding,
 }
@@ -29,21 +34,27 @@ pub(crate) struct Capture {
 impl Capture {
     pub(crate) fn read(core: &CoreData, network: u64) -> Option<Self> {
         let session = core.extension_session()?;
-        let Mode::Managed {
-            binding,
-            access,
-            audited,
-            ..
-        } = &session.mode
-        else {
-            return None;
+        let (binding, access, config) = match &session.mode {
+            Mode::Managed {
+                binding,
+                access,
+                audited,
+                ..
+            } => (binding, access, Receipt::Clash(Arc::clone(audited))),
+            Mode::Routed {
+                binding,
+                access,
+                document,
+                ..
+            } => (binding, access, Receipt::Routed(Arc::clone(document))),
+            Mode::Native { .. } => return None,
         };
         let capture = Self {
             owner: session.owner,
             snapshot: session.snapshot,
             peer: core.process()?.primary_peer(session.owner.run),
             network,
-            config: Arc::clone(audited),
+            config,
             access: access.clone(),
             binding: binding.clone(),
         };
@@ -56,7 +67,14 @@ impl Capture {
                 .peer
                 .process
                 .upgrade()
-                .is_some_and(|child| ManagedChild(child).managed_current(self.owner, &self.config))
+                .is_some_and(|child| match &self.config {
+                    Receipt::Clash(config) => {
+                        ManagedChild(child).managed_current(self.owner, config)
+                    }
+                    Receipt::Routed(document) => {
+                        ManagedChild(child).routed_current(self.owner, document)
+                    }
+                })
     }
 
     /// Short commit check. Never run authorization or HTTP under the state lock.
@@ -64,14 +82,26 @@ impl Capture {
         let Some(session) = core.extension_session() else {
             return false;
         };
-        let Mode::Managed {
-            binding,
-            access,
-            audited,
-            ..
-        } = &session.mode
-        else {
-            return false;
+        let (binding, access) = match (&session.mode, &self.config) {
+            (
+                Mode::Managed {
+                    binding,
+                    access,
+                    audited,
+                    ..
+                },
+                Receipt::Clash(expected),
+            ) if Arc::ptr_eq(audited, expected) => (binding, access),
+            (
+                Mode::Routed {
+                    binding,
+                    access,
+                    document,
+                    ..
+                },
+                Receipt::Routed(expected),
+            ) if Arc::ptr_eq(document, expected) => (binding, access),
+            _ => return false,
         };
         !core.runtime_reload_unconfirmed()
             && core.run_ref() == Some(self.owner.run)
@@ -80,7 +110,6 @@ impl Capture {
             && session.snapshot == self.snapshot
             && binding == &self.binding
             && Arc::ptr_eq(&access.authorize, &self.access.authorize)
-            && Arc::ptr_eq(audited, &self.config)
             && core
                 .process()
                 .is_some_and(|child| self.peer.process.ptr_eq(&Arc::downgrade(&child.0)))
@@ -94,7 +123,16 @@ impl Capture {
             return None;
         }
         (self.access.authorize)(&self.binding).ok()?;
-        let host = self.config.host()?;
+        let Receipt::Clash(config) = &self.config else {
+            // The encrypted snapshot stores static choices. A runtime pin
+            // must be reset explicitly before this process can be displaced.
+            let child = ManagedChild(self.peer.process.upgrade()?);
+            tokio::runtime::Handle::current()
+                .block_on(child.routed_pristine(self.owner, deadline))?;
+            (self.access.authorize)(&self.binding).ok()?;
+            return (self.live() && Instant::now() < deadline).then(Vec::new);
+        };
+        let host = config.host()?;
         let port = host.controller_port;
         let groups = tokio::runtime::Handle::current().block_on(async {
             timeout_at(deadline, async {
@@ -108,7 +146,7 @@ impl Capture {
                     || self.live(),
                 )
                 .await?;
-                let policy = self.config.modes();
+                let policy = config.modes();
                 if !policy.confirmed(policy.initial(), &serde_json::from_slice(&settings).ok()?) {
                     return None;
                 }
@@ -128,7 +166,7 @@ impl Capture {
             .ok()
             .flatten()
         })?;
-        let choices = self.config.delivered_selections(&groups).ok()?;
+        let choices = config.delivered_selections(&groups).ok()?;
         (self.access.authorize)(&self.binding).ok()?;
         (self.live() && Instant::now() < deadline).then_some(choices)
     }
