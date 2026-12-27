@@ -1447,8 +1447,8 @@ pub async fn speed_test_download(
 
 /// What sites see for traffic through the proxy. `ip` and `country` are
 /// always set; the rest come from ip-info.com, or in part from Cloudflare's
-/// speed-test metadata (never from its trace), and every one of them may be
-/// missing. Kept in memory by the frontend only.
+/// speed-test metadata and its trace, and every one of them may be missing.
+/// Kept in memory by the frontend only.
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
 pub struct ExitIp {
     pub ip: String,
@@ -1493,6 +1493,34 @@ pub struct ExitIp {
     pub user_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_anycast: Option<bool>,
+    /// The Cloudflare data centre the exit reached (IATA code, upper case):
+    /// roughly where the exit sits on the network. Cloudflare sources only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colo: Option<String>,
+    /// That data centre's city, from the metadata only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colo_city: Option<String>,
+    /// Whether the exit is Cloudflare WARP: "off", "on" or "plus" (WARP+).
+    /// From the trace only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warp: Option<String>,
+    /// Whether the exit goes through Cloudflare Gateway (Zero Trust): "off"
+    /// or "on". From the trace only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+}
+
+/// A Cloudflare data-centre code: three ASCII letters, upper case.
+fn colo_code(raw: &str) -> Option<String> {
+    let code = raw.trim();
+    (code.len() == 3 && code.chars().all(|c| c.is_ascii_alphabetic()))
+        .then(|| code.to_ascii_uppercase())
+}
+
+/// One of `allowed`, lower case, or None for anything else.
+fn trace_flag(raw: &str, allowed: &[&str]) -> Option<String> {
+    let value = raw.trim().to_ascii_lowercase();
+    allowed.contains(&value.as_str()).then_some(value)
 }
 
 /// A two-letter country code, upper case; empty for anything else.
@@ -1508,7 +1536,10 @@ fn country_code(raw: &str) -> String {
     }
 }
 
-/// Parse Cloudflare's `/cdn-cgi/trace` body.
+/// Parse Cloudflare's `/cdn-cgi/trace` body: the address, country, data
+/// centre and WARP / Gateway state. The rest of it (user agent, TLS and HTTP
+/// versions, key exchange, timestamps, internal flags) describes Zephyr's own
+/// request, the same through every node, and is left out.
 #[must_use]
 pub fn parse_trace(body: &str) -> Option<ExitIp> {
     let mut out = ExitIp::default();
@@ -1517,6 +1548,12 @@ pub fn parse_trace(body: &str) -> Option<ExitIp> {
             ip.trim().clone_into(&mut out.ip);
         } else if let Some(loc) = line.strip_prefix("loc=") {
             out.country = country_code(loc);
+        } else if let Some(colo) = line.strip_prefix("colo=") {
+            out.colo = colo_code(colo);
+        } else if let Some(warp) = line.strip_prefix("warp=") {
+            out.warp = trace_flag(warp, &["off", "on", "plus"]);
+        } else if let Some(gateway) = line.strip_prefix("gateway=") {
+            out.gateway = trace_flag(gateway, &["off", "on"]);
         }
     }
     "cloudflare".clone_into(&mut out.source);
@@ -1525,8 +1562,8 @@ pub fn parse_trace(body: &str) -> Option<ExitIp> {
 
 /// Parse the body of Cloudflare's speed-test metadata
 /// (`speed.cloudflare.com/meta`): the address, country, region, city,
-/// postal code, coordinates (as strings) and AS. Every field but the address
-/// may be missing; `colo` is Cloudflare's own data centre, not the exit's.
+/// postal code, coordinates (as strings), AS and the Cloudflare data centre
+/// the exit reached. Every field but the address may be missing.
 #[must_use]
 pub fn parse_cf_meta(body: &str) -> Option<ExitIp> {
     use serde_json::Value;
@@ -1554,6 +1591,20 @@ pub fn parse_cf_meta(body: &str) -> Option<ExitIp> {
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0);
+    let colo_obj = obj.get("colo").and_then(Value::as_object);
+    let colo = colo_obj
+        .and_then(|c| c.get("iata"))
+        .and_then(Value::as_str)
+        .and_then(colo_code);
+    // The city names that data centre: without a valid code it would be
+    // paired with whatever code the trace supplies.
+    let colo_city = colo_obj
+        .filter(|_| colo.is_some())
+        .and_then(|c| c.get("city"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Some(ExitIp {
         ip,
         country: text("country")
@@ -1568,6 +1619,8 @@ pub fn parse_cf_meta(body: &str) -> Option<ExitIp> {
         longitude: coord("longitude", 180.0),
         asn,
         as_name: text("asOrganization"),
+        colo,
+        colo_city,
         ..ExitIp::default()
     })
 }
@@ -1629,7 +1682,32 @@ pub fn parse_ip_info(body: &str) -> Option<ExitIp> {
         connection_type: text("connection_type"),
         user_type: text("user_type"),
         is_anycast: flag("is_anycast"),
+        ..ExitIp::default()
     })
+}
+
+/// Cloudflare's metadata answer completed from its trace: the WARP and
+/// Gateway state only the trace gives, and the data centre and country when
+/// the metadata lacked them. Only when both saw the same exit address; a
+/// trace from another address (IPv4 against IPv6, say) or none at all leaves
+/// `meta` as it was.
+#[must_use]
+pub fn with_trace_extras(mut meta: ExitIp, trace: Option<ExitIp>) -> ExitIp {
+    let same_exit = |t: &ExitIp| {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().ok();
+        ip(&t.ip).is_some() && ip(&t.ip) == ip(&meta.ip)
+    };
+    if let Some(seen) = trace.filter(same_exit) {
+        meta.warp = seen.warp;
+        meta.gateway = seen.gateway;
+        if meta.colo.is_none() {
+            meta.colo = seen.colo;
+        }
+        if meta.country.is_empty() {
+            meta.country = seen.country;
+        }
+    }
+    meta
 }
 
 /// Whether a failed ip-info.com request is worth another try: a connection
@@ -1767,7 +1845,8 @@ async fn cf_meta(client: &reqwest::Client) -> Option<ExitIp> {
     parse_cf_meta(&read_capped(resp).await.ok()?)
 }
 
-/// Cloudflare's trace through `client`: the address and country only.
+/// Cloudflare's trace through `client`: the address, country, data centre
+/// and WARP / Gateway state.
 async fn cf_trace(client: &reqwest::Client) -> Option<ExitIp> {
     let body = fetch_text(client, "https://www.cloudflare.com/cdn-cgi/trace")
         .await
@@ -1775,8 +1854,50 @@ async fn cf_trace(client: &reqwest::Client) -> Option<ExitIp> {
     parse_trace(&body)
 }
 
+/// `meta` completed from Cloudflare's trace ([`with_trace_extras`]), within
+/// what is left of [`LOOKUP_DEADLINE`] for the lookup that began at
+/// `started`, less a second. A selection check or trace that fails or runs
+/// out of time keeps `meta` as it is; an error once the lookup started at
+/// `gen` was cancelled or its route moved ([`route_moved_error`]).
+async fn completed_from_trace(
+    client: &reqwest::Client,
+    app: &tauri::AppHandle,
+    leaf: &str,
+    gen: u64,
+    meta: ExitIp,
+    started: std::time::Instant,
+) -> Result<ExitIp, String> {
+    if lookup_cancelled(gen) {
+        return Err("cancelled".to_owned());
+    }
+    // Leave a second of the deadline so a slow selection check or trace
+    // cannot cost the metadata answer already in hand.
+    let room = LOOKUP_DEADLINE
+        .saturating_sub(started.elapsed())
+        .saturating_sub(Duration::from_secs(1));
+    let enrich = async {
+        match confirm_selected_leaf(app, leaf, gen).await {
+            Ok(()) => Ok(cf_trace(client).await),
+            // The route moved: the metadata may describe another node.
+            Err(error) if route_moved_error(&error) => Err(error),
+            // A controller that cannot be reached only costs the extras.
+            Err(_unreachable) => Ok(None),
+        }
+    };
+    let trace = tokio::time::timeout(room, enrich)
+        .await
+        .unwrap_or(Ok(None))?;
+    if lookup_cancelled(gen) {
+        return Err("cancelled".to_owned());
+    }
+    Ok(with_trace_extras(meta, trace))
+}
+
 /// The exit address through `client`: ip-info.com first, then at once
-/// Cloudflare's metadata, then its trace. A node whose proxy refuses
+/// Cloudflare's metadata, then its trace. A metadata answer is completed
+/// from the trace ([`with_trace_extras`]), which alone tells WARP and Gateway,
+/// within what is left of [`LOOKUP_DEADLINE`]; a trace that fails keeps the
+/// metadata answer. A node whose proxy refuses
 /// ip-info.com (a whitelisting HTTP proxy, say) but lets Cloudflare through
 /// is answered right away instead of after ip-info.com's retries. Only when
 /// every source failed and ip-info.com's failure looked transient is the
@@ -1789,6 +1910,7 @@ async fn exit_ip_sources(
     leaf: &str,
     gen: u64,
 ) -> Result<Option<ExitIp>, String> {
+    let started = std::time::Instant::now();
     for wait in [1, 2, 4, 0] {
         confirm_selected_leaf(app, leaf, gen).await?;
         let retry = match ip_info_once(client).await {
@@ -1800,7 +1922,9 @@ async fn exit_ip_sources(
         }
         confirm_selected_leaf(app, leaf, gen).await?;
         if let Some(found) = cf_meta(client).await {
-            return Ok(Some(found));
+            return completed_from_trace(client, app, leaf, gen, found, started)
+                .await
+                .map(Some);
         }
         if lookup_cancelled(gen) {
             return Err("cancelled".to_owned());
@@ -2205,22 +2329,28 @@ async fn confirm_unlock_leaf(app: &tauri::AppHandle, leaf: &str, gen: u64) -> Re
         .map_err(|error| {
             // Its only cancellation is the route moving (a Stop is answered
             // by `unlock_step`), so its `cancelled` is a moved route too.
-            if [
-                "cancelled",
-                SELECTION_CHANGED,
-                LISTENER_CHANGED,
-                CORE_UNAVAILABLE,
-                CORE_STOPPED,
-                NO_LEAF_SELECTED,
-                NOT_A_LEAF,
-            ]
-            .contains(&error.as_str())
-            {
+            if route_moved_error(&error) {
                 UNLOCK_ROUTE_MOVED.to_owned()
             } else {
                 error
             }
         })
+}
+
+/// Whether a [`confirm_proxy_leaf`] error means the route moved (the
+/// selection, the listener or the core changed, or a cancel), rather than
+/// the controller failing to answer.
+fn route_moved_error(error: &str) -> bool {
+    [
+        "cancelled",
+        SELECTION_CHANGED,
+        LISTENER_CHANGED,
+        CORE_UNAVAILABLE,
+        CORE_STOPPED,
+        NO_LEAF_SELECTED,
+        NOT_A_LEAF,
+    ]
+    .contains(&error)
 }
 
 /// `confirm_proxy_leaf`'s answer when the group no longer selects the leaf.
@@ -3265,19 +3395,85 @@ mod tests {
 
     #[test]
     fn trace_parsing() {
-        let body = "fl=1\nh=www.cloudflare.com\nip=203.0.113.9\nts=1\nloc=jp\ncolo=NRT\n";
+        let body = "fl=1\nh=www.cloudflare.com\nip=203.0.113.9\nts=1\nuag=Zephyr/1\nloc=jp\ncolo=nrt\ntls=TLSv1.3\nwarp=plus\ngateway=off\n";
         assert_eq!(
             parse_trace(body),
             Some(ExitIp {
                 ip: "203.0.113.9".into(),
                 country: "JP".into(),
                 source: "cloudflare".into(),
+                colo: Some("NRT".into()),
+                warp: Some("plus".into()),
+                gateway: Some("off".into()),
                 ..ExitIp::default()
             })
         );
+        let odd = parse_trace("ip=203.0.113.9\ncolo=NRT1\nwarp=maybe\ngateway=plus\n").unwrap();
+        assert_eq!((odd.colo, odd.warp, odd.gateway), (None, None, None));
         assert_eq!(parse_trace("ip=2001:db8::1\nloc=XX\n").unwrap().country, "");
         assert_eq!(parse_trace("ip=not-an-ip\n"), None);
         assert_eq!(parse_trace(""), None);
+    }
+
+    #[test]
+    fn meta_completed_from_trace() {
+        let meta = ExitIp {
+            ip: "2001:db8::1".into(),
+            source: "cloudflare".into(),
+            city: Some("Trabzon".into()),
+            ..ExitIp::default()
+        };
+        let trace = ExitIp {
+            ip: "2001:0db8:0000::1".into(),
+            country: "TR".into(),
+            source: "cloudflare".into(),
+            colo: Some("IST".into()),
+            warp: Some("on".into()),
+            gateway: Some("off".into()),
+            ..ExitIp::default()
+        };
+        let got = with_trace_extras(meta.clone(), Some(trace.clone()));
+        assert_eq!(got.country, "TR");
+        assert_eq!(got.city.as_deref(), Some("Trabzon"));
+        assert_eq!(got.colo.as_deref(), Some("IST"));
+        assert_eq!(got.warp.as_deref(), Some("on"));
+        assert_eq!(got.gateway.as_deref(), Some("off"));
+        // The metadata's own country and data centre win.
+        let own = ExitIp {
+            country: "DE".into(),
+            colo: Some("FRA".into()),
+            ..meta.clone()
+        };
+        let got = with_trace_extras(own, Some(trace.clone()));
+        assert_eq!(
+            (got.country.as_str(), got.colo.as_deref()),
+            ("DE", Some("FRA"))
+        );
+        // Another exit address, or no trace: unchanged.
+        let other = ExitIp {
+            ip: "203.0.113.9".into(),
+            ..trace
+        };
+        assert_eq!(with_trace_extras(meta.clone(), Some(other)), meta);
+        assert_eq!(with_trace_extras(meta.clone(), None), meta);
+    }
+
+    #[test]
+    fn route_moved_errors() {
+        for moved in [
+            "cancelled",
+            SELECTION_CHANGED,
+            LISTENER_CHANGED,
+            CORE_UNAVAILABLE,
+            CORE_STOPPED,
+            NO_LEAF_SELECTED,
+            NOT_A_LEAF,
+        ] {
+            assert!(route_moved_error(moved), "{moved}");
+        }
+        // A controller that does not answer keeps the metadata answer.
+        assert!(!route_moved_error("error sending request"));
+        assert!(!route_moved_error("invalid proxy response: EOF"));
     }
 
     #[test]
@@ -3296,6 +3492,8 @@ mod tests {
                 longitude: Some(39.6667),
                 asn: Some(9121),
                 as_name: Some("ADSL Static Pool".into()),
+                colo: Some("IST".into()),
+                colo_city: Some("Arnavutkoy".into()),
                 ..ExitIp::default()
             })
         );
@@ -3309,6 +3507,15 @@ mod tests {
             (sparse.latitude, sparse.longitude, sparse.asn, sparse.city),
             (None, None, None, None)
         );
+        let odd = parse_cf_meta(r#"{"clientIp":"203.0.113.9","colo":{"iata":"IST1","city":" "}}"#)
+            .unwrap();
+        assert_eq!((odd.colo, odd.colo_city), (None, None));
+        // A city without a valid code is dropped with it.
+        let orphan = parse_cf_meta(
+            r#"{"clientIp":"203.0.113.9","colo":{"iata":"I5T","city":"Arnavutkoy"}}"#,
+        )
+        .unwrap();
+        assert_eq!((orphan.colo, orphan.colo_city), (None, None));
         assert_eq!(parse_cf_meta(r#"{"clientIp":"not-an-ip"}"#), None);
         assert_eq!(parse_cf_meta("<html>403 Forbidden</html>"), None);
         assert_eq!(parse_cf_meta(""), None);
@@ -3355,6 +3562,10 @@ mod tests {
                 connection_type: Some("Corporate".into()),
                 user_type: Some("hosting".into()),
                 is_anycast: Some(true),
+                colo: None,
+                colo_city: None,
+                warp: None,
+                gateway: None,
             })
         );
     }

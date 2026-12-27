@@ -23,6 +23,9 @@
 # RUSTSEC-2024-0436: paste unmaintained (transitive dep via gtk-rs)
 # RUSTSEC-2025-0075/0080/0081/0098/0100: unic-* unmaintained (transitive dep)
 # RUSTSEC-2026-0543: chrono unmaintained (direct dep and via clash-prism-*; no fixed release)
+# RUSTSEC-2026-0724: zbus 5.x stops reading at an unknown D-Bus header field; no
+#   fixed 5.x release, zbus ^5 required by the Tauri notification / opener /
+#   single-instance plugins (zbus 6 via notify-rust is on the fixed 6.9.0)
 ignore = [
   "RUSTSEC-2024-0411",
   "RUSTSEC-2024-0412",
@@ -49,4 +52,6 @@ ignore = [
   # h2 unbounded empty DATA frames (RUSTSEC-2026-0258)
   # Transitive via hyper/h2; upgrade blocked by Tauri's reqwest/hyper stack.
   "RUSTSEC-2026-0258",
+  # zbus 5.x unknown header field (RUSTSEC-2026-0724); see note above.
+  "RUSTSEC-2026-0724",
 ]

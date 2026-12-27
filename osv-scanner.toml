@@ -122,3 +122,8 @@ reason = "unic-ucd-ident unmaintained; transitive dep"
 id = "RUSTSEC-2026-0258"
 ignoreUntil = 2027-12-31
 reason = "h2 unbounded empty DATA frames; transitive via hyper/h2 (Tauri reqwest stack), upgrade blocked"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0724"
+ignoreUntil = 2027-06-30
+reason = "zbus 5.x unknown D-Bus header field; no fixed 5.x release, zbus ^5 required by Tauri notification/opener/single-instance plugins (zbus 6 copy is on fixed 6.9.0)"
