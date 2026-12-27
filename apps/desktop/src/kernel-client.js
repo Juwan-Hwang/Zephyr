@@ -78,14 +78,17 @@ export function getKernelInfo() {
 }
 
 /** @typedef {string} Family A family ID supplied by KernelInfo.families. */
-/** @typedef {{action: 'set_default', kind: Family} | {action: 'set_override', profile: string, kind: Family} | {action: 'clear_override'|'activate', profile: string}} Preference */
+/** @typedef {{action: 'set_default', kind: Family} | {action: 'set_override', profile: string, kind: Family} | {action: 'clear_override', profile: string}} PreferenceEdit */
+/** @typedef {PreferenceEdit | {action: 'activate', profile: string}} Preference */
 let editingPreference = false;
 
 /** Capture the visible generation before sending an intent. A pending handoff
  * has no durable effect and must never be rendered as a saved preference.
  * @param {Preference} change
+ * @param {{signal?: AbortSignal}} [preview]
  */
-async function editPreference(change) {
+async function editPreference(change, preview) {
+    if (preview?.signal?.aborted) throw new DOMException('Preflight cancelled', 'AbortError');
     const session = currentKernelSession();
     const info = session?.info;
     if (editingPreference || readingKernelSession() || coreReplacementInProgress() || !info
@@ -99,7 +102,18 @@ async function editPreference(change) {
         if (currentKernelSession() !== session || coreReplacementInProgress() || readingKernelSession()) {
             throw new Error('KERNEL_PREFERENCE_STALE');
         }
-        if (result?.status === 'requires_handoff') return result;
+        if (result?.status === 'requires_handoff') {
+            if (!preview) return result;
+            if (!validRun(info.run)) throw new Error('KERNEL_PREFERENCE_STALE');
+            const ready = await managedPreflight({ action: 'preference', change, run: info.run }, preview.signal);
+            if (currentKernelSession() !== session || coreReplacementInProgress() || readingKernelSession()
+                || ready?.kind !== result.target?.kind || preview.signal?.aborted) {
+                if (ready?.planId) await discardPreflight(ready.planId);
+                if (preview.signal?.aborted) throw new DOMException('Preflight cancelled', 'AbortError');
+                throw new Error('KERNEL_PREFERENCE_STALE');
+            }
+            return { status: 'prepared', ready };
+        }
         if (result?.status !== 'saved') throw new Error('KERNEL_PREFERENCE_UNKNOWN');
         const updated = await refreshKernelSession({ notify: true, preferenceOnly: true });
         const run = updated?.info.run;
@@ -111,6 +125,16 @@ async function editPreference(change) {
     } finally {
         editingPreference = false;
     }
+}
+
+/** Save an explicit preference if it cannot affect this run. Otherwise
+ * prepare the same intent against the original run and await user review.
+ * Cancellation applies to preparation only. It cannot undo a saved edit.
+ * @param {PreferenceEdit} change
+ * @param {AbortSignal} [signal]
+ */
+export function preflightKernelPreference(change, signal) {
+    return editPreference(Object.freeze({ ...change }), { signal });
 }
 
 /** @param {Family} kind */
@@ -246,7 +270,7 @@ export function cancelKernelPreflight(id) {
  * @param {AbortSignal} [signal]
  */
 export function preflightKernel(kind, signal) {
-    return managedPreflight('check', kind, signal);
+    return managedPreflight({ action: 'check', kind }, signal);
 }
 
 /** Preview the active profile and its live choices for a later switch.
@@ -254,45 +278,43 @@ export function preflightKernel(kind, signal) {
  * @param {AbortSignal} [signal]
  */
 export function preflightKernelSwitch(kind, signal) {
-    return managedPreflight('switch', kind, signal);
+    return managedPreflight({ action: 'switch', kind }, signal);
 }
 
-/** @param {'check' | 'switch'} action
- * @param {string} kind
+/** @param {string} id */
+async function discardPreflight(id) {
+    try { return await cancelKernelPreflight(id); }
+    catch { return false; } // The host expires abandoned plans independently.
+}
+
+/** @param {{action: 'check' | 'switch', kind: Family} | {action: 'preference', change: Preference, run: import('./kernel-client/session.js').RunRef}} intent
  * @param {AbortSignal} [signal]
  */
-async function managedPreflight(action, kind, signal) {
+async function managedPreflight(intent, signal) {
     const aborted = () => new DOMException('Preflight cancelled', 'AbortError');
     if (signal?.aborted) throw aborted();
     /** @type {string | undefined} */
     let ticket;
     /** @type {Promise<boolean> | undefined} */
     let cancellation;
-    /** @param {string} id */
-    const discard = async id => {
-        try { return await cancelKernelPreflight(id); }
-        catch { return false; } // The host expires abandoned plans independently.
-    };
     const cancel = () => {
-        if (ticket) cancellation ??= discard(ticket);
+        if (ticket) cancellation ??= discardPreflight(ticket);
     };
     signal?.addEventListener('abort', cancel, { once: true });
     try {
-        const ready = await invokeWithStartTicket(COMMANDS.PREFLIGHT_KERNEL, {
-            intent: { action, kind },
-        }, id => {
+        const ready = await invokeWithStartTicket(COMMANDS.PREFLIGHT_KERNEL, { intent }, id => {
             ticket = id;
             if (signal?.aborted) cancel();
         });
         if (signal?.aborted) {
             // Completion can beat the ticket or race a failed cancellation.
-            if (!await cancellation) await discard(ready.planId);
+            if (!await cancellation) await discardPreflight(ready.planId);
             throw aborted();
         }
         return ready;
     } catch (error) {
         if (signal?.aborted) throw aborted();
-        if (action === 'switch' && error && typeof error === 'object'
+        if (intent.action !== 'check' && error && typeof error === 'object'
             && 'state' in error && error.state === 'rebuild_profile') return rebuildRequired();
         throw error;
     } finally {

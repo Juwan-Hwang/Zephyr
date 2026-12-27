@@ -15,7 +15,7 @@ function live(current = run, kind = 'mihomo') {
 
 async function setup(initial = live()) {
     const invoke = vi.fn().mockResolvedValueOnce(initial);
-    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke, transformCallback: () => 19, unregisterCallback: vi.fn() });
     vi.resetModules();
     const client = await import('../kernel-client.js');
     await client.refreshKernelSession();
@@ -70,6 +70,56 @@ it('allows a confirmed stopped edit without a launch', async () => {
         ['set_kernel_preference', { change: { action: 'set_override', profile: 'home.yaml', kind: 'sing-box' }, run: null }],
         ['get_kernel_session', undefined],
     ]);
+});
+
+const handoff = { status: 'requires_handoff', target: { kind: 'sing-box', flavor: 'release' } };
+const ready = { planId: 'opaque', kind: handoff.target.kind };
+
+it.each([
+    { action: 'set_default', kind: 'sing-box' },
+    { action: 'set_override', profile: 'work.yaml', kind: 'sing-box' },
+    { action: 'clear_override', profile: 'work.yaml' },
+])('prepares $action with the exact original change and run without starting a switch', async change => {
+    const { client, invoke } = await setup();
+    invoke.mockResolvedValueOnce(handoff).mockResolvedValueOnce(ready);
+    const edit = { ...change };
+    const pending = client.preflightKernelPreference(edit);
+    edit.action = 'activate';
+    await expect(pending).resolves.toEqual({ status: 'prepared', ready });
+    expect(invoke.mock.calls).toEqual([
+        ['set_kernel_preference', { change, run }],
+        ['preflight_kernel', { intent: { action: 'preference', change, run }, onStarted: '__CHANNEL__:19' }],
+    ]);
+});
+
+it('skips preparation when the default has no effect on the active profile', async () => {
+    const { client, invoke } = await setup();
+    invoke.mockResolvedValueOnce(saved).mockResolvedValueOnce(live(run, 'sing-box'));
+    await expect(client.preflightKernelPreference({ action: 'set_default', kind: 'sing-box' })).resolves.toBe(saved);
+    expect(invoke.mock.calls.map(([name]) => name)).toEqual(['set_kernel_preference', 'get_kernel_session']);
+});
+
+it.each(['cancel', 'new session', 'changed target'])('discards stale preference plans on %s', async reason => {
+    const { client, invoke } = await setup();
+    const signal = new AbortController();
+    const pending = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    invoke.mockResolvedValueOnce(handoff).mockImplementationOnce(() => {
+        started.resolve();
+        return pending.promise;
+    });
+    const preview = client.preflightKernelPreference({ action: 'clear_override', profile: 'work.yaml' }, signal.signal);
+    await started.promise;
+    await expect(client.setDefaultKernel('mihomo')).rejects.toThrow('KERNEL_PREFERENCE_BUSY');
+    if (reason === 'cancel') signal.abort();
+    if (reason === 'new session') {
+        invoke.mockResolvedValueOnce(live({ ...run, apply: 5 }));
+        await client.refreshKernelSession();
+    }
+    pending.resolve(reason === 'changed target' ? { ...ready, kind: 'mihomo' } : ready);
+    if (reason === 'cancel') await expect(preview).rejects.toMatchObject({ name: 'AbortError' });
+    else await expect(preview).rejects.toThrow('KERNEL_PREFERENCE_STALE');
+    expect(invoke).toHaveBeenLastCalledWith('cancel_kernel_preflight', { id: ready.planId });
 });
 
 it('blocks unknown attribution and never tears down a live session on metadata refresh failure', async () => {
