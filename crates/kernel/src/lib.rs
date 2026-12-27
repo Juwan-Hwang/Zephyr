@@ -37,6 +37,8 @@ pub mod reload;
 pub mod render;
 pub mod selection;
 pub mod singbox;
+#[cfg(feature = "singbox")]
+pub mod subscription;
 pub mod version;
 
 pub use adapter::{Kernel, KernelAdapter};

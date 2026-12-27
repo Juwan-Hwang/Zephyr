@@ -1,6 +1,6 @@
 use crate::kernel::state::{AcceptedText, AppliedConfig, RunRef};
 use crate::kernel::supervisor::ManagedChild;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::Mutex;
@@ -74,14 +74,7 @@ pub static LOG_MAX_FILE_MB: AtomicU32 = AtomicU32::new(50);
 #[cfg(target_os = "windows")]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum FetchAs {
-    #[default]
-    Auto,
-    ClashOnly,
-    ClashAndSingBox,
-}
+pub use zephyr_kernel::subscription::FetchAs;
 
 pub const MAX_RESPONSE_SIZE: usize = 10 * 1024 * 1024; // 10MB
 
