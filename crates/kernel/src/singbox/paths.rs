@@ -1556,7 +1556,7 @@ mod tests {
         assert!(audit.bytes() == replay.bytes());
         let (inferred, _) = bound(SOURCE)?
             .finish_profile(Some((None, "DIRECT")))
-            .map_err(|_| PathIssue::Graph)?;
+            .map_err(|_audit| PathIssue::Graph)?;
         assert!(audit.bytes() == inferred.bytes());
         let ambiguous = SOURCE.replace(
             "[{type: select",

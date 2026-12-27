@@ -273,8 +273,8 @@ impl BoundRules {
         remembered: Option<(Option<&str>, &str)>,
     ) -> Result<(AuditedConfig, Vec<VerifiedSelection>), AuditIssue> {
         let inferred;
-        let choice = if let Some((group, member)) = remembered {
-            let group = if let Some(explicit) = group {
+        let choice = if let Some((saved_group, member)) = remembered {
+            let group = if let Some(explicit) = saved_group {
                 explicit
             } else {
                 inferred = crate::mihomo::remembered_group(

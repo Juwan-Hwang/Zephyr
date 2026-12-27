@@ -72,8 +72,8 @@ pub fn profile_input(
         return None;
     }
     let mut pins = BTreeMap::new();
-    if let Some((group, member)) = remembered {
-        let group = group.or_else(|| crate::mihomo::remembered_group(&doc, member, false))?;
+    if let Some((saved_group, member)) = remembered {
+        let group = saved_group.or_else(|| crate::mihomo::remembered_group(&doc, member, false))?;
         let (index, entry) = unique(
             doc.get("proxy-groups")?.as_sequence()?,
             |entry| entry.get("name")?.as_str(),
