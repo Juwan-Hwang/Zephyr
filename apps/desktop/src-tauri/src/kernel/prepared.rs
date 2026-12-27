@@ -15,6 +15,8 @@ pub(crate) mod profile;
 mod reselect;
 #[cfg(target_os = "linux")]
 mod switch;
+#[cfg(target_os = "linux")]
+mod undo;
 use super::{install, providers, state::RunRef};
 use crate::core_manager::{CoreData, CoreState};
 use serde::Serialize;
@@ -529,6 +531,36 @@ pub(crate) async fn switch_kernel(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (app, plan_id);
+        Err(native::ActivationFailure::Blocked {
+            reason: check::Blocked::UnsupportedTarget,
+        })
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn undo_kernel_switch(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    run: crate::kernel::commands::ExpectedRun,
+) -> Result<RunRef, native::ActivationFailure> {
+    let blocked = |reason: Issue| native::ActivationFailure::Blocked {
+        reason: reason.into(),
+    };
+    require_main(&window).map_err(blocked)?;
+    #[cfg(target_os = "linux")]
+    {
+        let handle = app.clone();
+        let plan = worker(move || undo::Undo::prompt(&handle, &run))
+            .await
+            .map_err(blocked)?;
+        tokio::task::spawn_blocking(move || plan.run(&app))
+            .await
+            .map_err(|_worker| native::ActivationFailure::Frozen)?
+            .map_err(Into::into)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, run);
         Err(native::ActivationFailure::Blocked {
             reason: check::Blocked::UnsupportedTarget,
         })

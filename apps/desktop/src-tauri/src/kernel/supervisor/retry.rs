@@ -672,7 +672,7 @@ pub(crate) struct FallbackCheck<'a> {
 }
 
 impl FallbackCheck<'_> {
-    pub(super) fn prepare(&self, store: &Store, old: Snapshot) -> std::io::Result<Standby> {
+    pub(crate) fn prepare(&self, store: &Store, old: Snapshot) -> std::io::Result<Standby> {
         use std::io::ErrorKind;
         let policy = self
             .source
@@ -725,7 +725,18 @@ impl FallbackCheck<'_> {
 }
 
 impl Standby {
-    pub(super) fn confirm(&self, retiring: Option<super::OwnedPid>) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bundled(
+        plan: Box<super::bundled::Standby>,
+        access: std::sync::Arc<super::bundled::Access>,
+    ) -> Self {
+        Self {
+            snapshot: plan.binding.snapshot,
+            delivery: StandbyDelivery::Bundled(plan, access),
+        }
+    }
+
+    pub(crate) fn confirm(&self, retiring: Option<super::OwnedPid>) -> std::io::Result<()> {
         let (files, sockets) = match &self.delivery {
             #[cfg(target_os = "linux")]
             StandbyDelivery::Bundled(plan, access) => {

@@ -159,6 +159,38 @@ fn reversal(
     action
 }
 
+/// Compute the exact host a reversal would restore, without performing it.
+/// Only a still-owned edit may be projected. Launch requires the actual edit
+/// to have been reversed and the original host to be authorized again.
+pub(super) fn projected_host(
+    settings: &Settings,
+    profile: &str,
+    family: Option<KernelKind>,
+    undo: Option<&Binding>,
+) -> Option<Revision> {
+    let Some(binding) = undo else {
+        return host_revision(settings, profile, family, KernelKind::Mihomo);
+    };
+    if binding.profile != profile {
+        return None;
+    }
+    let mut previous = settings.clone();
+    let mut prior = family;
+    match reversal(
+        settings,
+        profile,
+        family,
+        binding.preference?,
+        binding.host_revision?,
+        binding.build.kind,
+    ) {
+        Write::Default(default) => previous.kernel = default,
+        Write::Override(choice) => prior = choice,
+        Write::Unchanged | Write::Conflict => return None,
+    }
+    host_revision(&previous, profile, prior, KernelKind::Mihomo)
+}
+
 pub(in crate::kernel::prepared) fn rollback(
     app: &AppHandle,
     lifecycle: &super::super::admission::Lifecycle,

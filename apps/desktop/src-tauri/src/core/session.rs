@@ -109,6 +109,11 @@ impl RecoverySources {
 }
 
 impl ExtensionSession {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_live_fallback(&self) -> bool {
+        matches!(self.fallback, Some(RecoveryFallback::Live(_)))
+    }
+
     pub(crate) fn sources(&self) -> RecoverySources {
         RecoverySources {
             current: Arc::new(RecoverySource {

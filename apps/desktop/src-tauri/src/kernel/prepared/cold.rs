@@ -342,6 +342,14 @@ fn intended_mode(preference: Option<&str>, original: &str) -> Result<Mode, Issue
 
 impl OrdinaryHost {
     fn read(app: &AppHandle, active: &dyn Fn() -> bool) -> Result<(Self, String), Issue> {
+        Self::read_for(app, active, None)
+    }
+
+    fn read_for(
+        app: &AppHandle,
+        active: &dyn Fn() -> bool,
+        undo: Option<&Binding>,
+    ) -> Result<(Self, String), Issue> {
         let settings = Arc::clone(&app.state::<SettingsState>().0);
         let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
         let profile = settings
@@ -353,7 +361,7 @@ impl OrdinaryHost {
         let choice = family(&paths, &profile).map_err(|_invalid| Issue::Unavailable)?;
         let (host, preference) = {
             let guard = settings.lock().map_err(|_lock| Issue::Unavailable)?;
-            let host = host_revision(&guard, &profile, choice, KernelKind::Mihomo)
+            let host = preference::projected_host(&guard, &profile, choice, undo)
                 .ok_or(Issue::Unconfirmed)?;
             (host, guard.mode.clone())
         };
@@ -380,9 +388,17 @@ impl OrdinaryHost {
     }
 
     fn confirm(&self, binding: &bundled::Binding) -> io::Result<()> {
+        self.confirm_for(binding, None)
+    }
+
+    fn confirm_for(&self, binding: &bundled::Binding, undo: Option<&Binding>) -> io::Result<()> {
         let choice = family(&self.paths, &self.profile).map_err(|_invalid| denied())?;
-        let settings = self.settings.lock().map_err(|_lock| denied())?;
-        let current = host_revision(&settings, &self.profile, choice, KernelKind::Mihomo);
+        let settings = if undo.is_some() {
+            self.settings.try_lock().map_err(|_lock| denied())?
+        } else {
+            self.settings.lock().map_err(|_lock| denied())?
+        };
+        let current = preference::projected_host(&settings, &self.profile, choice, undo);
         drop(settings);
         if binding.host != self.host || current != Some(self.host) || binding.mode != self.mode {
             return Err(denied());
@@ -411,8 +427,20 @@ pub(super) fn reopen(
     snapshot: Snapshot,
     active: &dyn Fn() -> bool,
 ) -> io::Result<(bundled::Standby, Arc<bundled::Access>)> {
+    let (standby, host) = reopen_for(app, store, key, snapshot, active, None)?;
+    Ok((standby, host.policy(app, None)))
+}
+
+fn reopen_for(
+    app: &AppHandle,
+    store: &Store,
+    key: &[u8; 32],
+    snapshot: Snapshot,
+    active: &dyn Fn() -> bool,
+    undo: Option<&Binding>,
+) -> io::Result<(bundled::Standby, OrdinaryHost)> {
     super::native::eligible(app).map_err(|_guard| denied())?;
-    let (host, original) = OrdinaryHost::read(app, active).map_err(|_host| denied())?;
+    let (host, original) = OrdinaryHost::read_for(app, active, undo).map_err(|_host| denied())?;
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
     let exe = get_core_exe_path(app).map_err(|_paths| denied())?;
     let standby = bundled::RecoveryIntent {
@@ -426,7 +454,45 @@ pub(super) fn reopen(
         snapshot,
     }
     .reopen(store, key, active)?;
-    Ok((standby, host.policy(app, None)))
+    Ok((standby, host))
+}
+
+/// An undo must be checked before retiring the live extension. Only the
+/// preparation step may project a pending reversal of its preference.
+pub(super) struct ReturnToBundled {
+    standby: Box<bundled::Standby>,
+    host: OrdinaryHost,
+}
+
+impl ReturnToBundled {
+    pub(super) fn prepare(
+        app: &AppHandle,
+        store: &Store,
+        key: &[u8; 32],
+        snapshot: Snapshot,
+        active: &dyn Fn() -> bool,
+        undo: &Binding,
+    ) -> io::Result<Self> {
+        let (standby, host) = reopen_for(app, store, key, snapshot, active, Some(undo))?;
+        Ok(Self {
+            standby: Box::new(standby),
+            host,
+        })
+    }
+
+    pub(super) fn admit(
+        self,
+        app: &AppHandle,
+        undo: &Binding,
+        retiring: crate::kernel::supervisor::OwnedPid,
+    ) -> io::Result<crate::kernel::supervisor::retry::Standby> {
+        self.host.confirm_for(&self.standby.binding, Some(undo))?;
+        self.standby.admit(Some(retiring))?;
+        Ok(crate::kernel::supervisor::retry::Standby::bundled(
+            self.standby,
+            self.host.policy(app, None),
+        ))
+    }
 }
 
 fn observe_ordinary(

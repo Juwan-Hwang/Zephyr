@@ -190,6 +190,8 @@ pub(crate) struct KernelInfo {
     families: [Family; SELECTABLE.len()],
     /// Host lifecycle eligibility only. Each target still needs preflight.
     handoff_targets: Vec<KernelKind>,
+    /// Availability of a predecessor only. Undo always rechecks its policy.
+    can_undo_switch: bool,
     kind: KernelKind,
     display_name: &'static str,
     default: KernelSelection,
@@ -215,6 +217,7 @@ impl KernelInfo {
         let mut info = Self {
             families: SELECTABLE.map(Family::describe),
             handoff_targets: Vec::new(),
+            can_undo_switch: false,
             kind: core.kernel(),
             display_name: Family::describe(core.kernel()).display_name,
             default,
@@ -355,6 +358,10 @@ impl KernelInfo {
             }
         }
         self.runtime_unconfirmed = false;
+        #[cfg(target_os = "linux")]
+        {
+            self.can_undo_switch = session.has_live_fallback();
+        }
         Some(())
     }
 }
@@ -441,6 +448,7 @@ impl Session {
             info.run = None;
             info.caps = None;
             info.handoff_targets.clear();
+            info.can_undo_switch = false;
             info.evidence = Evidence::Unconfirmed;
             info.runtime_unconfirmed = true;
         }

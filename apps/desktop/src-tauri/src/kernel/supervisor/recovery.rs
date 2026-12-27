@@ -395,6 +395,47 @@ pub(crate) struct ClaimedRollback<'a> {
 }
 
 impl<'a> Rollback<'a, '_> {
+    /// Keep the old operation for retiring its live process. Completion and
+    /// any interrupted recovery belong exclusively to the new user intent.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn undo(
+        self,
+        current: Snapshot,
+        stopping: &dyn Fn() -> bool,
+    ) -> Result<ClaimedRollback<'a>, Failure> {
+        let transition = *self.expected.active().ok_or(Failure::Stale)?;
+        let run = self
+            .owner
+            .run
+            .durable()
+            .map_err(|_session| Failure::Stale)?;
+        if self.owner.role != ProcessRole::Primary
+            || self.owner.run != RunRef::new(run.instance, 0)
+            || transition.current() != Some(current)
+        {
+            return Err(Failure::Stale);
+        }
+        if stopping() || self.store.stop_requested().map_err(|_io| Failure::Frozen)? {
+            return Err(Failure::Stopped);
+        }
+        let next = self
+            .expected
+            .undo(transition.change, self.owner.operation, run)
+            .map_err(|_state| Failure::Stale)?;
+        let claimed = self
+            .store
+            .update(self.expected, |_| Ok(next))
+            .map_err(|_io| Failure::Frozen)?;
+        Ok(ClaimedRollback {
+            store: self.store,
+            supervisor: self.supervisor,
+            owner: self.owner,
+            transition,
+            claimed,
+            crash_loop: false,
+        })
+    }
+
     /// Call from the blocking pool under outer lifecycle ownership. The host
     /// must revalidate intent and protection before requesting crash recovery.
     pub fn native(
@@ -500,7 +541,7 @@ impl ClaimedRollback<'_> {
             claimed,
             crash_loop,
         } = self;
-        let change = transition.change;
+        let change = claimed.active().ok_or(Failure::Frozen)?.change;
         let run = owner.run.durable().map_err(|_session| Failure::Frozen)?;
         let retired =
             matches!(transition.stage, Stage::Restoring(_)) || host.retire(&transition).is_ok();

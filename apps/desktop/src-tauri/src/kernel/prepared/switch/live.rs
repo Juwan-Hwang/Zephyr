@@ -28,7 +28,15 @@ fn install(root: &Path, kind: KernelKind) -> TestResult {
     Ok(())
 }
 
-async fn preview(app: &tauri::AppHandle, local: bool, kind: KernelKind) -> TestResult {
+#[derive(Clone, Copy)]
+enum Scenario {
+    LocalFile,
+    Crash,
+    Undo,
+}
+
+async fn preview(app: &tauri::AppHandle, scenario: Scenario, kind: KernelKind) -> TestResult {
+    let local = matches!(scenario, Scenario::LocalFile);
     let paths = resolve_app_paths(app)?;
     let blocked = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let allowed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -90,7 +98,16 @@ async fn preview(app: &tauri::AppHandle, local: bool, kind: KernelKind) -> TestR
     check_destination(mixed, &allowed, true).await?;
     check_destination(mixed, &blocked, false).await?;
     if let Some(change) = plan {
-        verify_rollback(app, change, run, mixed, diagnostic, &allowed, &blocked).await?;
+        verify_rollback(
+            app,
+            change,
+            run,
+            mixed,
+            diagnostic,
+            (&allowed, &blocked),
+            scenario,
+        )
+        .await?;
     }
     if local {
         crate::core_manager::core::subscription::restore_live::isolated(app, &proxy).await?;
@@ -114,9 +131,10 @@ async fn verify_rollback(
     run: crate::kernel::state::RunRef,
     mixed: u16,
     diagnostic: u16,
-    allowed: &tokio::net::TcpListener,
-    blocked: &tokio::net::TcpListener,
+    receivers: (&tokio::net::TcpListener, &tokio::net::TcpListener),
+    scenario: Scenario,
 ) -> TestResult {
+    let (allowed, blocked) = receivers;
     let target = plan.plan.target();
     let host = app.clone();
     let receipt = tokio::task::spawn_blocking(move || plan.run(&host))
@@ -139,7 +157,11 @@ async fn verify_rollback(
         KernelKind::Mihomo => unreachable!("expected an extension"),
     };
     check_http_route(mixed, blocked, denied).await?;
-    crash_extension(&app.state::<CoreState>().0, trial)?;
+    match scenario {
+        Scenario::Undo => undo_stable(app, trial, mixed, allowed).await?,
+        Scenario::Crash => crash_extension(&app.state::<CoreState>().0, trial)?,
+        Scenario::LocalFile => unreachable!("local files must block the switch"),
+    }
     tokio::time::timeout(Duration::from_secs(60), async {
         while startup::require_ordinary(app).is_err() {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -224,9 +246,9 @@ async fn fixture(
 async fn exercise_switch(kind: KernelKind) -> TestResult {
     let (_dir, app) = fixture(kind).await?;
     if kind == NATIVE {
-        preview(app.handle(), true, kind).await?;
+        preview(app.handle(), Scenario::LocalFile, kind).await?;
     }
-    preview(app.handle(), false, kind).await?;
+    preview(app.handle(), Scenario::Crash, kind).await?;
     Ok(())
 }
 
@@ -239,8 +261,6 @@ async fn official_cold_profile_reaches_the_remembered_member_until_static_confir
         kernel::supervisor::routed::tests::delivered,
     };
     use tokio::net::TcpListener;
-    use zephyr_kernel::recovery::Resume;
-    use zephyr_kernel_install::recovery::Store;
 
     let (dir, app) = fixture(KernelKind::Xray).await?;
     app.manage(crate::prism::PrismState::new(app.handle()));
@@ -282,22 +302,7 @@ rules: ['MATCH,Pick']\n",
             .map_err(io::Error::other)
     };
     deliver(&b).await?;
-    tokio::time::timeout(Duration::from_secs(45), async {
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if Store::existing(&home)
-                .ok()
-                .flatten()
-                .and_then(|store| store.read().ok())
-                .is_some_and(|journal| {
-                    journal.active().is_some() && journal.resume() == Resume::Normal
-                })
-            {
-                break;
-            }
-        }
-    })
-    .await?;
+    wait_for_stable(&home).await?;
     let ready = check::preflight(
         app.handle().clone(),
         check::Intent::Select {
@@ -327,5 +332,81 @@ rules: ['MATCH,Pick']\n",
     let state = app.state::<CoreState>();
     let child = state.0.lock().unwrap().take_process().ok_or("retired")?;
     child.terminate()?;
+    Ok(())
+}
+
+async fn wait_for_stable(home: &Path) -> TestResult {
+    use zephyr_kernel::recovery::Resume;
+    use zephyr_kernel_install::recovery::Store;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if Store::existing(home)
+                .ok()
+                .flatten()
+                .and_then(|store| store.read().ok())
+                .is_some_and(|journal| {
+                    journal.active().is_some() && journal.resume() == Resume::Normal
+                })
+            {
+                break;
+            }
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and the pinned Linux mihomo and Xray builds"]
+async fn official_user_undo_rechecks_the_previous_build_and_keeps_the_live_route_on_conflict(
+) -> TestResult {
+    let kind = KernelKind::Xray;
+    let (_dir, app) = fixture(kind).await?;
+    preview(app.handle(), Scenario::Undo, kind).await
+}
+
+async fn undo_stable(
+    app: &tauri::AppHandle,
+    trial: crate::kernel::state::RunRef,
+    mixed: u16,
+    allowed: &tokio::net::TcpListener,
+) -> TestResult {
+    use super::super::{undo::Undo, Issue};
+    let home = resolve_app_paths(app)?.app_data_dir.join("kernels");
+    wait_for_stable(&home).await?;
+    let expected = serde_json::from_value(serde_json::to_value(trial)?)?;
+    assert!(matches!(
+        Undo::prepare(app, &expected, |_| false),
+        Err(Issue::Cancelled)
+    ));
+    let state = app.state::<SettingsState>();
+    let host = app.clone();
+    let stale = Undo::prepare(app, &expected, |_| true).map_err(|_| "unavailable")?;
+    let previous = {
+        let mut settings = state.0.lock().unwrap();
+        settings.tun_enabled.replace(true)
+    };
+    assert!(tokio::task::spawn_blocking(move || stale.run(&host))
+        .await?
+        .is_err());
+    assert_eq!(
+        app.state::<CoreState>().0.lock().unwrap().run_ref(),
+        Some(trial)
+    );
+    assert_eq!(state.0.lock().unwrap().kernel.kind, KernelKind::Xray);
+    check_destination(mixed, allowed, true).await?;
+    state.0.lock().unwrap().tun_enabled = previous;
+    let plan = Undo::prepare(app, &expected, |message| message.contains("mihomo"))
+        .map_err(|_| "missing predecessor")?;
+    let host = app.clone();
+    let restored = tokio::task::spawn_blocking(move || plan.run(&host))
+        .await?
+        .map_err(|issue| io::Error::other(format!("undo {issue:?}")))?;
+    assert_eq!(
+        app.state::<CoreState>().0.lock().unwrap().run_ref(),
+        Some(restored)
+    );
+    assert!(Undo::prepare(app, &expected, |_| panic!("stale undo")).is_err());
     Ok(())
 }

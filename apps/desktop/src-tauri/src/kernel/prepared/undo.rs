@@ -1,0 +1,233 @@
+//! A user undo has its own operation and admission. The old process stays
+//! live through confirmation and the full offline self-check. Neither the
+//! destination nor the settings to reverse can come from the webview.
+use super::{
+    admission::{HandoffError, Lifecycle},
+    cold, install, native,
+    previous::Origin,
+    providers::recovery::Binding,
+    AppHandle, Base, CoreState, Issue, Previews, RunRef, Uuid,
+};
+use crate::{
+    core_manager::core::{
+        core_process::user_stopped_since,
+        crypto,
+        session::{NativeOwner, RecoveryAccess, RecoveryFallback, RecoverySource},
+    },
+    kernel::{
+        commands::ExpectedRun,
+        supervisor::{
+            recovery::{Failure, Rollback},
+            retry::{FallbackCheck, Standby},
+            OwnedPid, ProcessOwner, Supervisor,
+        },
+    },
+};
+use std::{path::Path, sync::Arc, time::Instant};
+use tauri::Manager as _;
+use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
+use zephyr_kernel::recovery::{Journal, Snapshot};
+use zephyr_kernel_install::{plans::PLAN_TTL, recovery::Store};
+
+pub(super) struct Undo {
+    base: Base,
+    current: Snapshot,
+    fallback: Arc<RecoverySource>,
+    reversal: Option<Binding>,
+    expires: Instant,
+}
+
+enum Destination {
+    Previous(Standby),
+    Reversing(Box<cold::ReturnToBundled>),
+}
+
+impl Undo {
+    pub(super) fn prepare(
+        app: &AppHandle,
+        expected: &ExpectedRun,
+        ask: impl FnOnce(String) -> bool,
+    ) -> Result<Self, Issue> {
+        native::eligible(app)?;
+        let state = app.state::<CoreState>();
+        let core = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
+        let base = Base::capture(&core)?;
+        let session = core.extension_session().ok_or(Issue::Stale)?;
+        if base.run != Some(session.owner.run) || !expected.matches(session.owner.run) {
+            return Err(Issue::Stale);
+        }
+        let current = session.snapshot;
+        let sources = session.sources();
+        drop(core);
+        let Some(RecoveryFallback::Live(fallback)) = sources.fallback else {
+            return Err(Issue::Recovery);
+        };
+        let reversal = match &sources.current.access {
+            RecoveryAccess::Managed { binding, .. } if binding.preference.is_some() => {
+                if !matches!(fallback.access, RecoveryAccess::Bundled(_)) {
+                    return Err(Issue::Recovery);
+                }
+                Some(binding.clone())
+            }
+            _ => None,
+        };
+        let name = match &fallback.access {
+            RecoveryAccess::Bundled(_) => "mihomo",
+            RecoveryAccess::Native(_) => "the previous native sing-box configuration",
+            RecoveryAccess::Managed { binding, .. } => binding.build.kind.id(),
+        };
+        let edit = if reversal.is_some() {
+            "The kernel preference saved by this switch will also be restored."
+        } else {
+            "Kernel preferences will stay unchanged."
+        };
+        let expires = Instant::now() + PLAN_TTL;
+        let _dialog = Arc::clone(&app.state::<Previews>().picker)
+            .try_lock_owned()
+            .map_err(|_busy| Issue::Busy)?;
+        if !ask(format!("Return to {name}? Zephyr will verify the previous configuration first. Restarting will interrupt current connections. {edit}")) {
+            return Err(Issue::Cancelled);
+        }
+        base.require(Base::read(app)?)?;
+        Ok(Self {
+            base,
+            current,
+            fallback,
+            reversal,
+            expires,
+        })
+    }
+
+    pub(super) fn prompt(app: &AppHandle, expected: &ExpectedRun) -> Result<Self, Issue> {
+        Self::prepare(app, expected, |message| {
+            app.dialog()
+                .message(message)
+                .title("Zephyr")
+                .buttons(MessageDialogButtons::OkCancel)
+                .blocking_show()
+        })
+    }
+
+    fn check(&self, app: &AppHandle) -> Result<(), Issue> {
+        if Instant::now() >= self.expires {
+            return Err(Issue::Expired);
+        }
+        if !native::startup::can_enter(app) {
+            return Err(Issue::Recovery);
+        }
+        self.base.require(Base::read(app)?)?;
+        native::eligible(app)
+    }
+
+    fn destination(
+        &self,
+        app: &AppHandle,
+        store: &Store,
+        journal: &Journal,
+        home: &Path,
+        key: &[u8; 32],
+    ) -> Result<Destination, Issue> {
+        let tx = journal.active().ok_or(Issue::Stale)?;
+        let old = self.fallback.snapshot;
+        if tx.current() != Some(self.current) || tx.fallback != Some(old) {
+            return Err(Issue::Stale);
+        }
+        if let Some(binding) = &self.reversal {
+            let active = || {
+                !user_stopped_since(self.base.stop_epoch)
+                    && self.base.network == crate::kernel::supervisor::network::revision()
+                    && Instant::now() < self.expires
+            };
+            let standby = cold::ReturnToBundled::prepare(app, store, key, old, &active, binding)
+                .map_err(|_check| Issue::Recovery)?;
+            return Ok(Destination::Reversing(Box::new(standby)));
+        }
+        FallbackCheck {
+            root: home,
+            key,
+            source: Some(&self.fallback),
+            authorize: &|binding| native::authorize(app, binding),
+        }
+        .prepare(store, old)
+        .map(Destination::Previous)
+        .map_err(|_check| Issue::Recovery)
+    }
+
+    fn admit(&self, app: &AppHandle, origin: &Origin, plan: Destination) -> Result<Standby, Issue> {
+        let slot = app.state::<CoreState>();
+        let core = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
+        if Instant::now() >= self.expires || origin.current(&core)? != Some(self.current) {
+            return Err(Issue::Stale);
+        }
+        let retiring: OwnedPid = core
+            .process()
+            .and_then(crate::kernel::supervisor::ManagedChild::identity)
+            .ok_or(Issue::Unconfirmed)?;
+        drop(core);
+        match plan {
+            Destination::Reversing(plan) => plan
+                .admit(app, self.reversal.as_ref().ok_or(Issue::Stale)?, retiring)
+                .map_err(|_check| Issue::Stale),
+            Destination::Previous(plan) => {
+                plan.confirm(Some(retiring))
+                    .map_err(|_check| Issue::Stale)?;
+                Ok(plan)
+            }
+        }
+    }
+
+    pub(super) fn run(self, app: &AppHandle) -> Result<RunRef, HandoffError> {
+        let blocked = |issue: Issue| HandoffError::Admission(issue.into());
+        self.check(app).map_err(blocked)?;
+        let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
+        let home = install::root(app).map_err(|_paths| Failure::Frozen)?;
+        let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
+        let (origin, _) = Origin::prepare(app, self.base, &home, &key).map_err(blocked)?;
+        let mut store = Store::acquire(&home).map_err(|_lock| Failure::Busy)?;
+        let journal = store.read().map_err(|_disk| Failure::Frozen)?;
+        let plan = self
+            .destination(app, &store, &journal, &home, &key)
+            .map_err(blocked)?;
+        let owner = ProcessOwner {
+            operation: Uuid::new_v4().as_u64_pair().0,
+            ..ProcessOwner::primary(self.base.instance.checked_add(2).ok_or(Failure::Frozen)?)
+        };
+        let slot = app.state::<CoreState>();
+        let stopping = || user_stopped_since(self.base.stop_epoch);
+        let allowed = |binding: &_| native::authorize(app, binding);
+        let host = NativeOwner::capture_for(
+            &slot.0,
+            self.base.instance,
+            &stopping,
+            &allowed,
+            Some(self.current),
+        )
+        .map_err(|_owner| Failure::Stale)?;
+        let lifecycle = tokio::runtime::Handle::current()
+            .block_on(Lifecycle::acquire(app))
+            .map_err(blocked)?;
+        self.check(app).map_err(blocked)?;
+        origin.reconfirm().map_err(blocked)?;
+        let (standby, claim) = lifecycle
+            .with_config(|| {
+                let standby = self.admit(app, &origin, plan)?;
+                let claim = Rollback {
+                    store: &mut store,
+                    expected: &journal,
+                    owner,
+                    supervisor,
+                }
+                .undo(self.current, &stopping);
+                Ok((standby, claim))
+            })
+            .map_err(HandoffError::Admission)?;
+        let restored = native::restore(app, Some(standby), claim?, host, || {
+            if let Some(binding) = &self.reversal {
+                cold::preference::rollback(app, &lifecycle, binding)?;
+            }
+            Ok(())
+        })?;
+        native::startup::released(app, &mut store, restored)?;
+        Ok(owner.run)
+    }
+}
