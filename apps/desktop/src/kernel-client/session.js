@@ -43,3 +43,37 @@ export function validSession(response) {
     return info.kind === 'mihomo' ? info.caps.control === 'ClashMihomo' && level === 'applied'
         : info.caps.control === 'ClashSingBox' && level === 'managed_ready';
 }
+
+/** @typedef {{slot:number, name:number, members:readonly number[], kind:'balancer'|'static', selected?:number}} RoutedGroup */
+/** @typedef {{names:readonly string[], groups:readonly RoutedGroup[]}} RoutedMenu */
+
+/** Keep source labels off the public status and event objects. Invalid slot
+ * tables disable only this control, never a confirmed transport.
+ * @param {any} response
+ * @returns {RoutedMenu|null}
+ */
+export function routedMenu(response) {
+    const { names, groups } = response?.routedMenu ?? {};
+    if (response?.info?.caps?.control !== 'LocalRpc' || response.info.evidence?.level !== 'routed_ready'
+        || !Array.isArray(names) || !Array.isArray(groups) || !groups.length
+        || !names.every(name => typeof name === 'string' && name.trim())
+        || new Set(names).size !== names.length) return null;
+    /** @param {number} index */
+    const named = index => Number.isSafeInteger(index) && index >= 0 && index < names.length;
+    let previous = -1;
+    let budget = 100000;
+    const rows = [];
+    for (const row of groups) {
+        const { slot, name, members, kind, selected } = row ?? {};
+        if (!Number.isSafeInteger(slot) || slot <= previous || !named(name) || !Array.isArray(members)
+            || !members.length || members.length > budget || !members.every(named)
+            || new Set(members).size !== members.length) return null;
+        if (kind === 'balancer') {
+            if (members.length < 2 || selected !== undefined) return null;
+        } else if (kind !== 'static' || !Number.isSafeInteger(selected) || selected < 0 || selected >= members.length) return null;
+        previous = slot;
+        budget -= members.length;
+        rows.push(Object.freeze({ slot, name, members: Object.freeze(members.slice()), kind, selected }));
+    }
+    return Object.freeze({ names: Object.freeze(names.slice()), groups: Object.freeze(rows) });
+}

@@ -6,7 +6,7 @@ import { COMMANDS } from '@zephyr/shared';
 import { apiLogger } from './utils/logger.js';
 import { appStore } from './ui/state.js';
 import { hasGlobalSelector, normalize } from './kernel-client/normalize.js';
-import { covers, validController, validRun, validSession } from './kernel-client/session.js';
+import { covers, routedMenu, validController, validRun, validSession } from './kernel-client/session.js';
 import { Bus, Events } from './ui/events.js';
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -25,7 +25,7 @@ let sessionRead = 0;
 let pendingSessionRead = 0;
 /** @type {import('./kernel-client/session.js').RunRef|null} */
 let latestRun = null;
-/** @type {{info: any, facts: any, activeConfig: string|null}|null} Controller credentials stay private. */
+/** @type {{info: any, facts: any, activeConfig: string|null, routedMenu?: import('./kernel-client/session.js').RoutedMenu}|null} Controller credentials stay private. */
 let published = null;
 
 /** @type {boolean} 内核是否可达（连接未被拒绝） */
@@ -553,7 +553,8 @@ async function readKernelSession(read, invalidate, notify, previous, preferenceO
       : control === 'ClashMihomo');
     if (run) latestRun = Object.freeze(run);
     const activeConfig = typeof response.activeConfig === 'string' ? response.activeConfig : null;
-    published = Object.freeze({ info: Object.freeze(info), facts: Object.freeze(facts), activeConfig });
+    const menu = routedMenu(response);
+    published = Object.freeze({ info: Object.freeze(info), facts: Object.freeze(facts), activeConfig, ...(menu && { routedMenu: menu }) });
     const sameProcess = !invalidate && sameTransport && control === 'ClashMihomo'
       && previous?.run?.instance === run?.instance;
     if (!unchanged && (controller || BASE_URL)) replaceTransport(controller, control !== 'ClashMihomo', sameProcess);

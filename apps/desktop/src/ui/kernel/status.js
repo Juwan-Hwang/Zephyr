@@ -33,7 +33,7 @@ export function kernelStatus(info) {
         return { fallback, current, profile: t('kernelNative'), evidence };
     }
     const evidence = level === 'applied' ? t('kernelApplied')
-        : level === 'managed_ready' ? t('kernelReady') : unknown;
+        : ['managed_ready', 'routed_ready'].includes(level) ? t('kernelReady') : unknown;
     const profile = info.profileOverrideKnown !== true ? unknown
         : info.profileOverride === null ? t('kernelInherited') : family(info.profileOverride);
     return { fallback, current, profile, evidence };
