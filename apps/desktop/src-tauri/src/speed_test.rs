@@ -1446,15 +1446,15 @@ pub async fn speed_test_download(
 }
 
 /// What sites see for traffic through the proxy. `ip` and `country` are
-/// always set; the rest only come from ip-info.com, never from the
-/// Cloudflare fallback, and every one of them may be missing. Kept in memory
-/// by the frontend only.
+/// always set; the rest come from ip-info.com, or in part from Cloudflare's
+/// speed-test metadata (never from its trace), and every one of them may be
+/// missing. Kept in memory by the frontend only.
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
 pub struct ExitIp {
     pub ip: String,
     /// ISO 3166 country code, upper case; empty when unknown.
     pub country: String,
-    /// "ip-info.com" or "cloudflare".
+    /// "ip-info.com" or "cloudflare" (its metadata or its trace).
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub country_name: Option<String>,
@@ -1521,6 +1521,55 @@ pub fn parse_trace(body: &str) -> Option<ExitIp> {
     }
     "cloudflare".clone_into(&mut out.source);
     out.ip.parse::<std::net::IpAddr>().ok().map(|_| out)
+}
+
+/// Parse the body of Cloudflare's speed-test metadata
+/// (`speed.cloudflare.com/meta`): the address, country, region, city,
+/// postal code, coordinates (as strings) and AS. Every field but the address
+/// may be missing; `colo` is Cloudflare's own data centre, not the exit's.
+#[must_use]
+pub fn parse_cf_meta(body: &str) -> Option<ExitIp> {
+    use serde_json::Value;
+    let v: Value = serde_json::from_str(body).ok()?;
+    let obj = v.as_object()?;
+    let text = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let coord = |k: &str, limit: f64| {
+        let n = match obj.get(k)? {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => s.trim().parse::<f64>().ok(),
+            Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
+        }?;
+        (n.is_finite() && n.abs() <= limit).then_some(n)
+    };
+    let ip = text("clientIp")?;
+    ip.parse::<std::net::IpAddr>().ok()?;
+    let asn = obj
+        .get("asn")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    Some(ExitIp {
+        ip,
+        country: text("country")
+            .as_deref()
+            .map(country_code)
+            .unwrap_or_default(),
+        source: "cloudflare".to_owned(),
+        region: text("region"),
+        city: text("city"),
+        postal: text("postalCode"),
+        latitude: coord("latitude", 90.0),
+        longitude: coord("longitude", 180.0),
+        asn,
+        as_name: text("asOrganization"),
+        ..ExitIp::default()
+    })
 }
 
 /// Parse ip-info.com's `/json` body. Every field may be null or missing.
@@ -1690,9 +1739,51 @@ fn lookup_cancelled(gen: u64) -> bool {
     LOOKUP_GEN.load(Ordering::SeqCst) != gen
 }
 
-/// ip-info.com through `client`, with at most three retries (1 s, 2 s, 4 s
-/// apart); none once the lookup started at `gen` was cancelled.
-async fn ip_info(
+/// One ip-info.com request through `client`: the answer, or whether its
+/// failure is worth another try ([`worth_retrying`]).
+async fn ip_info_once(client: &reqwest::Client) -> Result<ExitIp, bool> {
+    match client.get("https://ip-info.com/json").send().await {
+        Ok(resp) if resp.status().is_success() => read_capped(resp)
+            .await
+            .ok()
+            .and_then(|b| parse_ip_info(&b))
+            .ok_or(false),
+        Ok(resp) => Err(worth_retrying(Some(resp.status().as_u16()))),
+        Err(_) => Err(worth_retrying(None)),
+    }
+}
+
+/// Cloudflare's speed-test metadata through `client`. The endpoint answers
+/// 403 without the speed-test page as the referrer.
+async fn cf_meta(client: &reqwest::Client) -> Option<ExitIp> {
+    let resp = client
+        .get("https://speed.cloudflare.com/meta")
+        .header(reqwest::header::REFERER, "https://speed.cloudflare.com/")
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    parse_cf_meta(&read_capped(resp).await.ok()?)
+}
+
+/// Cloudflare's trace through `client`: the address and country only.
+async fn cf_trace(client: &reqwest::Client) -> Option<ExitIp> {
+    let body = fetch_text(client, "https://www.cloudflare.com/cdn-cgi/trace")
+        .await
+        .ok()?;
+    parse_trace(&body)
+}
+
+/// The exit address through `client`: ip-info.com first, then at once
+/// Cloudflare's metadata, then its trace. A node whose proxy refuses
+/// ip-info.com (a whitelisting HTTP proxy, say) but lets Cloudflare through
+/// is answered right away instead of after ip-info.com's retries. Only when
+/// every source failed and ip-info.com's failure looked transient is the
+/// round tried again, up to three times (1 s, 2 s, 4 s apart), within
+/// [`LOOKUP_DEADLINE`] in all. An error once the lookup started at `gen` was
+/// cancelled.
+async fn exit_ip_sources(
     client: &reqwest::Client,
     app: &tauri::AppHandle,
     leaf: &str,
@@ -1700,14 +1791,28 @@ async fn ip_info(
 ) -> Result<Option<ExitIp>, String> {
     for wait in [1, 2, 4, 0] {
         confirm_selected_leaf(app, leaf, gen).await?;
-        let status = match client.get("https://ip-info.com/json").send().await {
-            Ok(resp) if resp.status().is_success() => {
-                return Ok(read_capped(resp).await.ok().and_then(|b| parse_ip_info(&b)));
-            }
-            Ok(resp) => Some(resp.status().as_u16()),
-            Err(_) => None,
+        let retry = match ip_info_once(client).await {
+            Ok(found) => return Ok(Some(found)),
+            Err(retry) => retry,
         };
-        if wait == 0 || !worth_retrying(status) {
+        if lookup_cancelled(gen) {
+            return Err("cancelled".to_owned());
+        }
+        confirm_selected_leaf(app, leaf, gen).await?;
+        if let Some(found) = cf_meta(client).await {
+            return Ok(Some(found));
+        }
+        if lookup_cancelled(gen) {
+            return Err("cancelled".to_owned());
+        }
+        confirm_selected_leaf(app, leaf, gen).await?;
+        if let Some(found) = cf_trace(client).await {
+            return Ok(Some(found));
+        }
+        if lookup_cancelled(gen) {
+            return Err("cancelled".to_owned());
+        }
+        if wait == 0 || !retry {
             return Ok(None);
         }
         tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -1715,7 +1820,22 @@ async fn ip_info(
     Ok(None)
 }
 
-/// Largest exit-IP answer read: both services send well under 2 KiB.
+/// The longest one exit-IP request may take.
+const LOOKUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The longest one exit-IP lookup may take, retries included. It holds the
+/// hidden speed-test group the whole time, so a node whose requests all time
+/// out must not keep a queued download test waiting through every round:
+/// this leaves room for one full round (three requests) and part of the next.
+const LOOKUP_DEADLINE: Duration = Duration::from_secs(30);
+// Room for ip-info.com, Cloudflare's metadata and its trace all timing out,
+// but well short of the four rounds a node that never answers would take.
+const _: () = assert!(
+    LOOKUP_DEADLINE.as_secs() > 3 * LOOKUP_REQUEST_TIMEOUT.as_secs()
+        && LOOKUP_DEADLINE.as_secs() < 2 * 3 * LOOKUP_REQUEST_TIMEOUT.as_secs()
+);
+
+/// Largest exit-IP answer read: every service sends well under 2 KiB.
 const MAX_LOOKUP_BODY: usize = 64 * 1024;
 
 /// The body of `resp` as text, or an error once it passes [`MAX_LOOKUP_BODY`].
@@ -1748,9 +1868,10 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, Strin
 }
 
 /// The address sites see for traffic through the local proxy on `port`:
-/// ip-info.com first (location, network), Cloudflare's trace (IP and
-/// country) when that fails. Always through the proxy: with no port there is
-/// no lookup, never a direct request that would show the real address.
+/// ip-info.com first (location, network), then Cloudflare's speed-test
+/// metadata (location, AS), then its trace (IP and country), for at most
+/// [`LOOKUP_DEADLINE`]. Always through the proxy: with no port there is no
+/// lookup, never a direct request that would show the real address.
 #[tauri::command]
 pub async fn lookup_exit_ip(
     app: tauri::AppHandle,
@@ -1773,20 +1894,15 @@ pub async fn lookup_exit_ip(
     let proxy = listener_proxy(&listener)?;
     let client = reqwest::Client::builder()
         .proxy(proxy)
-        .timeout(Duration::from_secs(8))
+        .timeout(LOOKUP_REQUEST_TIMEOUT)
         .user_agent(concat!("Zephyr/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
     let lookup = async {
-        if let Some(found) = ip_info(&client, &app, &leaf, gen).await? {
-            return Ok(found);
-        }
-        if lookup_cancelled(gen) {
-            return Err("cancelled".to_owned());
-        }
-        confirm_selected_leaf(&app, &leaf, gen).await?;
-        let body = fetch_text(&client, "https://www.cloudflare.com/cdn-cgi/trace").await?;
-        parse_trace(&body).ok_or_else(|| "unexpected response".to_owned())
+        tokio::time::timeout(LOOKUP_DEADLINE, exit_ip_sources(&client, &app, &leaf, gen))
+            .await
+            .map_err(|_elapsed| "the lookup timed out".to_owned())??
+            .ok_or_else(|| "no lookup service answered".to_owned())
     };
     // A cancel ends the request in flight (and its retry wait) too, so the
     // download queue behind it is not held until a timeout.
@@ -3162,6 +3278,40 @@ mod tests {
         assert_eq!(parse_trace("ip=2001:db8::1\nloc=XX\n").unwrap().country, "");
         assert_eq!(parse_trace("ip=not-an-ip\n"), None);
         assert_eq!(parse_trace(""), None);
+    }
+
+    #[test]
+    fn cf_meta_parsing() {
+        let body = r#"{"hostname":"speed.cloudflare.com","clientIp":"203.0.113.9","httpProtocol":"HTTP/1.1","asn":9121,"asOrganization":"ADSL Static Pool","country":"tr","city":"Trabzon","region":"Trabzon","postalCode":"61040","latitude":"40.9833","longitude":"39.6667","colo":{"iata":"IST","cca2":"TR","city":"Arnavutkoy"}}"#;
+        assert_eq!(
+            parse_cf_meta(body),
+            Some(ExitIp {
+                ip: "203.0.113.9".into(),
+                country: "TR".into(),
+                source: "cloudflare".into(),
+                region: Some("Trabzon".into()),
+                city: Some("Trabzon".into()),
+                postal: Some("61040".into()),
+                latitude: Some(40.9833),
+                longitude: Some(39.6667),
+                asn: Some(9121),
+                as_name: Some("ADSL Static Pool".into()),
+                ..ExitIp::default()
+            })
+        );
+        // Only the address is required; junk in the rest is dropped.
+        let sparse = parse_cf_meta(
+            r#"{"clientIp":"2001:db8::1","country":"XX","latitude":"200","longitude":"x","asn":0,"city":" "}"#,
+        )
+        .unwrap();
+        assert_eq!(sparse.country, "");
+        assert_eq!(
+            (sparse.latitude, sparse.longitude, sparse.asn, sparse.city),
+            (None, None, None, None)
+        );
+        assert_eq!(parse_cf_meta(r#"{"clientIp":"not-an-ip"}"#), None);
+        assert_eq!(parse_cf_meta("<html>403 Forbidden</html>"), None);
+        assert_eq!(parse_cf_meta(""), None);
     }
 
     #[test]
