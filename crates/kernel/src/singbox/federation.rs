@@ -1,6 +1,7 @@
 //! Compile a matched primary and helper from the same immutable source. No I/O,
 //! port allocation, launch authorization or automatic selection happens here.
 mod activation;
+mod selection;
 use super::{render, NativeOutbound, NativeTrust};
 use crate::{
     bridge::{assign_nodes, Assignment, BridgeMap, NodeFacts, SourceId},
@@ -487,6 +488,32 @@ rules: ['NETWORK,UDP,REJECT','DOMAIN,test.invalid,extra','MATCH,team']
         assert_eq!(helper["outbounds"][1]["server"], "2001:db8::10");
         assert_eq!(helper["route"]["rules"][2], json!({"action":"reject"}));
         assert!(helper.get("dns").is_none() && helper.get("experimental").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn selection_requires_the_actual_member_and_resolves_live_nested_choices(
+    ) -> Result<(), BridgeIssue> {
+        let plan = prepare(SOURCE)?;
+        let sample = r#"{"proxies":{
+            "GLOBAL":{"name":"GLOBAL","provider-name":"","dialer-proxy":"","type":"Selector","all":["team","main"],"now":"main"},
+            "team":{"name":"team","provider-name":"","dialer-proxy":"","type":"Selector","all":["main","extra","private"],"now":"extra"},
+            "main":{"name":"main","provider-name":"","dialer-proxy":"","type":"Http"},
+            "extra":{"name":"extra","provider-name":"","dialer-proxy":"","type":"Socks5"},
+            "private":{"name":"private","provider-name":"","dialer-proxy":"","type":"Socks5"}
+        }}"#;
+        let resolve = |group, member, live: &str| {
+            plan.selection_source(group, member, live.as_bytes(), br#"{"providers":{}}"#)
+        };
+        assert_eq!(resolve("team", "main", sample)?, None);
+        assert_eq!(resolve("team", "private", sample)?, SourceId::proxy_slot(2));
+        assert_eq!(resolve("GLOBAL", "team", sample)?, SourceId::proxy_slot(1));
+        let changed = sample.replace(r#""now":"extra""#, r#""now":"main""#);
+        assert_eq!(resolve("GLOBAL", "team", &changed)?, None);
+        assert!(resolve("GLOBAL", "private", sample).is_err());
+        assert!(resolve("main", "private", sample).is_err());
+        assert!(resolve("team", "extra", &sample.replace("Socks5", "Direct")).is_err());
+        assert!(resolve("team", "extra", &sample.replace("team", "stale")).is_err());
         Ok(())
     }
 
