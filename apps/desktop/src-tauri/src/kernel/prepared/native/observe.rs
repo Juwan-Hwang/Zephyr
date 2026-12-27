@@ -201,7 +201,13 @@ fn finish(
                 Err(managed::Error::State(Issue::Stale)) => return Ok(Action::Recheck),
                 Err(_) => return Err(Failure::Frozen),
             };
-            let restored = super::restore(app, standby.take(), claim, host)?;
+            let restored = super::restore(app, standby.take(), claim, host, || {
+                #[cfg(target_os = "linux")]
+                if let RecoveryAccess::Managed { binding, .. } = &access {
+                    super::super::cold::preference::rollback(app, lifecycle, binding)?;
+                }
+                Ok(())
+            })?;
             super::startup::released(app, &mut store, restored)?;
             notify(app, change, "rolled_back");
         }

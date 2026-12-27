@@ -16,7 +16,14 @@ use crate::{
     KernelChannel, Settings, SettingsState,
 };
 use sha2::{Digest as _, Sha256};
-use std::{io, path::Path, sync::Arc};
+use std::{
+    io,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 use tauri::Manager as _;
 use zephyr_core::config::sanitizer::sanitize_config_file_name;
 use zephyr_kernel::{control::Mode, recovery::Snapshot, KernelKind};
@@ -25,7 +32,7 @@ use zephyr_kernel_install::{read_provider_file, ProviderFile, VerifiedBuild};
 
 type Revision = [u8; 32];
 
-mod preference;
+pub(super) mod preference;
 
 fn fingerprint(
     settings: &Settings,
@@ -204,6 +211,49 @@ pub(super) fn access(
     binding: &Binding,
     active: &dyn Fn() -> bool,
 ) -> io::Result<ManagedAccess> {
+    // A replay can never exercise the admission grant of a previous process.
+    policy(app, binding, active, None)
+}
+
+pub(super) struct LaunchAccess {
+    pub policy: ManagedAccess,
+    pending: Arc<AtomicBool>,
+}
+
+impl LaunchAccess {
+    pub fn prepare(
+        app: &AppHandle,
+        binding: &Binding,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
+        let pending = Arc::new(AtomicBool::new(binding.preference.is_some()));
+        let policy = policy(app, binding, active, Some(Arc::clone(&pending)))?;
+        Ok(Self { policy, pending })
+    }
+
+    pub fn verified(
+        &self,
+        app: &AppHandle,
+        lifecycle: &super::admission::Lifecycle,
+        binding: &Binding,
+    ) -> io::Result<()> {
+        if binding.preference.is_some() {
+            lifecycle
+                .with_config(|| Ok(preference::commit(app, binding)))
+                .map_err(|_lock| io::ErrorKind::WouldBlock)??;
+            self.pending.store(false, Ordering::Release);
+            (self.policy.authorize)(binding)?;
+        }
+        Ok(())
+    }
+}
+
+fn policy(
+    app: &AppHandle,
+    binding: &Binding,
+    active: &dyn Fn() -> bool,
+    pending: Option<Arc<AtomicBool>>,
+) -> io::Result<ManagedAccess> {
     let expected = binding.host_revision.ok_or_else(denied)?;
     let preference = binding.preference;
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
@@ -224,11 +274,17 @@ pub(super) fn access(
             }
             let choice = family(&paths, &profile).map_err(|_invalid| denied())?;
             let guard = settings.lock().map_err(|_lock| denied())?;
-            let current = fingerprint(&guard, &profile, choice);
             let authorized = if let Some(commit) = preference {
-                current == Some(commit.after)
+                if pending
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    preference::permitted(&guard, &profile, choice, commit, expected)
+                } else {
+                    fingerprint(&guard, &profile, choice) == Some(commit.after)
+                }
             } else {
-                current.or_else(|| {
+                fingerprint(&guard, &profile, choice).or_else(|| {
                     saved
                         .selection_revision
                         .and_then(|_| switch_revision(&guard, &profile, choice))

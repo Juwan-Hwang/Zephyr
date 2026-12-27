@@ -2,6 +2,7 @@
 //! authorization. No caller can promote a read-only preview into a restart.
 use super::{
     admission::{HandoffError, HandoffResult, Lifecycle},
+    cold::{preference, LaunchAccess},
     install,
     managed::{Error, Request},
     native::{self, eligible, observe, startup},
@@ -10,7 +11,7 @@ use super::{
     AppHandle, Base, CoreState, Delivery, Issue, NativeDraft, PreparedChange, ProviderFile, Uuid,
 };
 use crate::{
-    core_manager::core::{core_process::user_stopped_since, crypto, session::ManagedAccess},
+    core_manager::core::{core_process::user_stopped_since, crypto},
     kernel::supervisor::{
         observe::StabilityWindow,
         recovery::{
@@ -93,8 +94,8 @@ impl ManagedPlan {
         })
     }
 
-    pub(super) fn access(&self, app: &AppHandle) -> Result<ManagedAccess, Issue> {
-        let access = super::cold::access(app, &self.binding, &|| self.ticket.check().is_ok());
+    pub(super) fn access(&self, app: &AppHandle) -> Result<LaunchAccess, Issue> {
+        let access = LaunchAccess::prepare(app, &self.binding, &|| self.ticket.check().is_ok());
         self.ticket.check().map_err(Issue::from)?;
         access.map_err(|_denied| Issue::Privilege)
     }
@@ -177,11 +178,11 @@ impl ManagedPlan {
     /// The callback confirms already prepared host state under the file
     /// lock. Authorization runs outside that lock. A new source or intent
     /// invalidates this operation even if the active process did not change.
-    pub fn run(
+    pub(super) fn run(
         self,
         app: &AppHandle,
         confirm: impl FnOnce(Base, &Request) -> Result<(), Issue>,
-        access: ManagedAccess,
+        access: LaunchAccess,
     ) -> Result<HandoffResult, HandoffError> {
         if !startup::can_enter(app) {
             return Err(Failure::Frozen.into());
@@ -192,7 +193,8 @@ impl ManagedPlan {
         let base = self.base;
         let state = app.state::<CoreState>();
         let stopping = || user_stopped_since(base.stop_epoch);
-        let authorize = Arc::clone(&access.authorize);
+        let proposed = self.binding.clone();
+        let authorize = Arc::clone(&access.policy.authorize);
         let allowed = |binding: &Binding| {
             eligible(app).map_err(|_guard| io::ErrorKind::PermissionDenied)?;
             authorize(binding)
@@ -228,11 +230,15 @@ impl ManagedPlan {
         startup::handoff(app);
         let change = applying.change();
         let standby = applying.take_standby();
-        if let Ok(live) = applying.launch(&mut store, supervisor, &mut host) {
+        let started = applying.launch_committing(&mut store, supervisor, &mut host, |verified| {
+            access.verified(app, &lifecycle, verified)
+        });
+        if let Ok(live) = started {
             let run = live.owner.run;
-            if let Some(window) = StabilityWindow::managed(&live)
-                .filter(|_| host.publish_replacing(live, access, fallback).is_ok())
-            {
+            if let Some(window) = StabilityWindow::managed(&live).filter(|_| {
+                host.publish_replacing(live, access.policy, fallback)
+                    .is_ok()
+            }) {
                 drop(store);
                 drop(lifecycle);
                 observe::schedule(app.clone(), window, base.stop_epoch, standby);
@@ -270,7 +276,9 @@ impl ManagedPlan {
             supervisor,
         }
         .claim(&mut host, false)?;
-        let restored = native::restore(app, standby, claim, host)?;
+        let restored = native::restore(app, standby, claim, host, || {
+            preference::rollback(app, &lifecycle, &proposed)
+        })?;
         startup::released(app, &mut store, restored)?;
         drop(store);
         drop(lifecycle);

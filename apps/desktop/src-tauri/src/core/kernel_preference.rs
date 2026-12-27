@@ -163,19 +163,62 @@ fn apply(
             if family.is_none() && self::family(paths, profile)?.is_none() {
                 return Ok(Outcome::Saved);
             }
-            save_subscription_metadata_field_raw(
-                paths,
-                profile,
-                "kernel",
-                serde_json::json!(family),
-                None,
-                "Profile kernel",
-            )
-            .map_err(|_save| STORAGE)?;
+            save_override(paths, profile, family)?;
         }
         Intent::Activate(_) => return Err(STALE),
     }
     Ok(Outcome::Saved)
+}
+
+fn save_override(
+    paths: &AppPaths,
+    profile: &str,
+    family: Option<KernelKind>,
+) -> Result<(), &'static str> {
+    save_subscription_metadata_field_raw(
+        paths,
+        profile,
+        "kernel",
+        serde_json::json!(family),
+        None,
+        "Profile kernel",
+    )
+    .map_err(|_save| STORAGE)
+}
+
+/// Called only under start, mode and run-config ownership. Re-read both
+/// fields inside the write guards. Never replace a full settings snapshot
+/// captured before the target was checked or while it was starting.
+#[cfg(target_os = "linux")]
+pub(crate) fn publish(
+    app: &AppHandle,
+    profile: &str,
+    decide: impl FnOnce(&crate::Settings, Option<KernelKind>) -> zephyr_kernel::selection::Write,
+) -> Result<(), &'static str> {
+    use zephyr_kernel::selection::Write;
+    let paths = resolve_app_paths(app).map_err(|_paths| STORAGE)?;
+    let _transform = crate::lock_profile_transform_within(Duration::ZERO).ok_or(BUSY)?;
+    let _metadata = lock_metadata();
+    let choice = Choice::load(&paths, profile)?;
+    let state = app.state::<crate::SettingsState>();
+    let mut settings = state.0.try_lock().map_err(|_lock| BUSY)?;
+    if choice.name != profile || settings.last_config.as_deref() != Some(profile) {
+        return Err(STALE);
+    }
+    let result = match decide(&settings, choice.family) {
+        Write::Unchanged => Ok(()),
+        Write::Conflict => Err(STALE),
+        Write::Override(kind) => save_override(&paths, profile, kind),
+        Write::Default(target) => {
+            let mut next = settings.clone();
+            next.kernel = target;
+            crate::persist_settings(app, &next).map_err(|_save| STORAGE)?;
+            *settings = next;
+            Ok(())
+        }
+    };
+    drop(settings);
+    result
 }
 
 /// A live action is only a routing decision here. Do not persist it until

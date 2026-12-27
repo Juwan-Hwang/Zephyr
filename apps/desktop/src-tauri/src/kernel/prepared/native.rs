@@ -295,7 +295,7 @@ impl NativePlan {
             supervisor,
         }
         .claim(&mut host, false)?;
-        let restored = restore(app, standby, claim, host)?;
+        let restored = restore(app, standby, claim, host, || Ok(()))?;
         startup::released(app, &mut store, restored)?;
         Ok(HandoffResult::RolledBack { run: owner.run })
     }
@@ -306,13 +306,23 @@ pub(super) fn restore<R: crate::core_manager::core::session::ForegroundRun>(
     standby: Option<Standby>,
     claim: crate::kernel::supervisor::recovery::ClaimedRollback<'_>,
     host: crate::core_manager::core::session::SessionOwner<'_, R>,
+    before_authorize: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<Option<Snapshot>, Failure> {
+    // The claim has retired the target by the time the fallback first asks
+    // for authorization. A failed reverse edit must fail the durable restore.
+    let pending = std::cell::Cell::new(Some(before_authorize));
     Standby::restore(
         standby,
         claim,
         host,
         &|binding| authorize(app, binding),
-        &|| eligible(app).map_err(|_guard| std::io::ErrorKind::PermissionDenied.into()),
+        &|| {
+            eligible(app).map_err(|_guard| std::io::ErrorKind::PermissionDenied)?;
+            if let Some(undo) = pending.take() {
+                undo()?;
+            }
+            Ok(())
+        },
     )
 }
 

@@ -97,23 +97,44 @@ impl super::Ready<Binding, providers::Candidate> {
 }
 
 impl ManagedApplying {
+    #[cfg(test)]
     pub fn launch(
         self,
         store: &mut Store,
         supervisor: &Supervisor,
         host: &mut impl SessionHost<Binding, ManagedRun>,
     ) -> io::Result<ManagedRun> {
+        self.launch_committing(store, supervisor, host, |_| Ok(()))
+    }
+
+    /// A failed save leaves the journal in Applying. Never publish or mark
+    /// Observing until the host has committed the exact verified delivery.
+    pub(crate) fn launch_committing(
+        self,
+        store: &mut Store,
+        supervisor: &Supervisor,
+        host: &mut impl SessionHost<Binding, ManagedRun>,
+        commit: impl FnOnce(&Binding) -> io::Result<()>,
+    ) -> io::Result<ManagedRun> {
         self.launch_with(
             store,
             host,
             |candidate, binding, owner, snapshot, lifecycle| {
-                supervisor.start_managed(
+                let live = supervisor.start_managed(
                     candidate.into_delivery(),
                     binding,
                     owner,
                     snapshot,
                     lifecycle,
-                )
+                )?;
+                if lifecycle.stopping() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                commit(&live.binding)?;
+                if !live.current() {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(live)
             },
         )
     }

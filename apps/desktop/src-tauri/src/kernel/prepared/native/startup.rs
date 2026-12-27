@@ -244,8 +244,17 @@ fn recover_ordinary(
     {
         return Err(Failure::Stale);
     }
-    let (standby, access) = super::super::cold::reopen(app, store, key, snapshot, &|| !stopping())
-        .map_err(|_check| Failure::Frozen)?;
+    // An intact original choice needs no authority from the failed target.
+    // Preserve that recovery path even if the new image is unreadable.
+    let reopen = || super::super::cold::reopen(app, store, key, snapshot, &|| !stopping());
+    let (standby, access) = match reopen() {
+        Ok(ready) => ready,
+        Err(_) if !matches!(transition.stage, Stage::Restored(_)) => {
+            recover_preference(app, store, key, transition.change.target, stopping)?;
+            reopen().map_err(|_check| Failure::Frozen)?
+        }
+        Err(_) => return Err(Failure::Frozen),
+    };
     let lifecycle = tokio::runtime::Handle::current()
         .block_on(Lifecycle::acquire(app))
         .map_err(|_lock| Failure::Frozen)?;
@@ -299,6 +308,41 @@ fn recover_ordinary(
     // durable release. Only the synchronous config guard ended at admission.
     drop(lifecycle);
     Ok(true)
+}
+
+/// Only an interrupted transition with a bundled predecessor may undo a
+/// switch. Retain the journal writer throughout, but keep decryption and
+/// profile verification outside the lifecycle and synchronous file guards.
+#[cfg(target_os = "linux")]
+fn recover_preference(
+    app: &AppHandle,
+    store: &Store,
+    key: &[u8; 32],
+    target: zephyr_kernel::recovery::Snapshot,
+    stopping: &dyn Fn() -> bool,
+) -> Result<(), Failure> {
+    use crate::kernel::providers::recovery::Saved;
+    use zephyr_kernel_install::recovery::ExtensionImage;
+    let image = ExtensionImage::open(store, key, target.id).map_err(|_io| Failure::Frozen)?;
+    let ExtensionImage::Managed(managed) = image else {
+        return Err(Failure::Frozen);
+    };
+    let saved = Saved::from_image(managed).map_err(|_invalid| Failure::Frozen)?;
+    let binding = saved.binding();
+    if binding.preference.is_none() {
+        return Err(Failure::Frozen);
+    }
+    let policy = super::super::cold::preference::recovery_source(app, binding, &|| !stopping())
+        .map_err(|_source| Failure::Frozen)?;
+    let lifecycle = tokio::runtime::Handle::current()
+        .block_on(Lifecycle::acquire(app))
+        .map_err(|_lock| Failure::Frozen)?;
+    if stopping() || store.stop_requested().map_err(|_io| Failure::Frozen)? {
+        return Err(Failure::Stopped);
+    }
+    store.require_retired().map_err(|_io| Failure::Frozen)?;
+    super::super::cold::preference::rollback_checked(app, &lifecycle, binding, policy)
+        .map_err(|_conflict| Failure::Frozen)
 }
 
 #[cfg(test)]

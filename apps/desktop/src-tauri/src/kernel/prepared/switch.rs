@@ -10,7 +10,7 @@ use super::{
     providers::Decision,
     AppHandle, Base, CoreState, Delivery, Issue, PreparedChange, Previews, Uuid, NATIVE,
 };
-use crate::{core_manager::core::session::ManagedAccess, kernel::state::AcceptedText};
+use crate::kernel::state::AcceptedText;
 use std::{sync::Arc, time::Duration};
 use tauri::Manager as _;
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
@@ -18,7 +18,7 @@ use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
 pub(super) struct Switch {
     plan: ManagedPlan,
     text: Arc<AcceptedText>,
-    access: ManagedAccess,
+    access: cold::LaunchAccess,
 }
 
 fn consent(
