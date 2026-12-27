@@ -27,6 +27,100 @@ impl SourceId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Bind an ephemeral assignment to one proxy slot in its immutable plan.
+    #[must_use]
+    pub fn proxy_slot(index: usize) -> Option<Self> {
+        Self::new(format!("proxy:{index}"))
+    }
+}
+
+/// Credentials and port for one authenticated loopback ingress. Deliberately
+/// has no `Debug`, `Serialize` or `Clone` implementation.
+pub struct BridgeEntry {
+    port: u16,
+    username: String,
+    password: String,
+    udp: bool,
+}
+
+impl BridgeEntry {
+    /// Construct an entry only for a usable loopback SOCKS listener.
+    #[must_use]
+    pub fn new(port: u16, username: String, password: String, udp: bool) -> Option<Self> {
+        let valid_secret = |value: &str| {
+            !value.is_empty()
+                && value.len() <= u8::MAX as usize
+                && !value.bytes().any(|byte| byte.is_ascii_control())
+        };
+        (port != 0 && valid_secret(&username) && valid_secret(&password)).then_some(Self {
+            port,
+            username,
+            password,
+            udp,
+        })
+    }
+
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    #[must_use]
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    #[must_use]
+    pub fn password(&self) -> &str {
+        &self.password
+    }
+
+    #[must_use]
+    pub const fn udp(&self) -> bool {
+        self.udp
+    }
+}
+
+/// Per-render bridge assignments. The caller must bind this map to the exact
+/// canonical revision and verified helper build before passing it to render.
+pub struct BridgeMap {
+    helper: KernelKind,
+    entries: BTreeMap<SourceId, BridgeEntry>,
+}
+
+impl BridgeMap {
+    /// Create a map from source proxy slots; duplicate slots are rejected.
+    #[must_use]
+    pub fn new(
+        helper: KernelKind,
+        entries: impl IntoIterator<Item = (usize, BridgeEntry)>,
+    ) -> Option<Self> {
+        let mut mapped = BTreeMap::new();
+        for (index, entry) in entries {
+            if mapped.insert(SourceId::proxy_slot(index)?, entry).is_some() {
+                return None;
+            }
+        }
+        (!mapped.is_empty()).then_some(Self {
+            helper,
+            entries: mapped,
+        })
+    }
+
+    #[must_use]
+    pub const fn helper(&self) -> KernelKind {
+        self.helper
+    }
+
+    #[must_use]
+    pub fn entry_for_proxy(&self, index: usize) -> Option<&BridgeEntry> {
+        self.entries.get(&SourceId::proxy_slot(index)?)
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&SourceId, &BridgeEntry)> {
+        self.entries.iter()
+    }
 }
 
 /// Facts required before a node can be assigned to the single helper.
@@ -169,7 +263,6 @@ pub struct BridgeLifecycle {
     pending_requests: BTreeSet<RequestToken>,
     last_demand_ms: u64,
 }
-
 
 impl BridgeLifecycle {
     fn next_request(&mut self) -> Option<RequestToken> {
@@ -378,6 +471,30 @@ mod tests {
     }
 
     #[test]
+    fn bridge_entry_and_map_validate_safely() {
+        let entry = || {
+            BridgeEntry::new(1080, "user".into(), "secret".into(), true)
+                .expect("valid bridge fixture")
+        };
+        assert_eq!(entry().port(), 1080);
+        assert_eq!(entry().username(), "user");
+        assert_eq!(entry().password(), "secret");
+        assert!(entry().udp());
+        assert!(BridgeEntry::new(0, "user".into(), "secret".into(), false).is_none());
+        assert!(BridgeEntry::new(1080, String::new(), "secret".into(), false).is_none());
+        assert!(BridgeEntry::new(1080, "user".into(), "secret\nvalue".into(), false).is_none());
+        assert!(BridgeEntry::new(1080, "x".repeat(256), "secret".into(), false).is_none());
+        assert!(BridgeMap::new(KernelKind::SingBox, []).is_none());
+        assert!(BridgeMap::new(KernelKind::SingBox, [(3, entry()), (3, entry())]).is_none());
+        let map = BridgeMap::new(KernelKind::SingBox, [(3, entry()), (7, entry())])
+            .expect("distinct slots form a bridge map");
+        assert_eq!(map.helper(), KernelKind::SingBox);
+        assert!(map.entry_for_proxy(3).is_some());
+        assert!(map.entry_for_proxy(4).is_none());
+        assert_eq!(map.entries().count(), 2);
+    }
+
+    #[test]
     fn assignment_keeps_native_nodes_and_rejects_unsafe_helper_facts() {
         let mut nodes = BTreeMap::new();
         let safe = NodeFacts {
@@ -551,7 +668,11 @@ mod tests {
     #[test]
     fn unknown_reclaim_result_fails_closed() {
         let mut lifecycle = BridgeLifecycle::default();
-        let Demand::StartHelper { generation, request } = lifecycle.demand(0) else {
+        let Demand::StartHelper {
+            generation,
+            request,
+        } = lifecycle.demand(0)
+        else {
             panic!("first hit starts helper")
         };
         assert!(lifecycle.finish_start(generation, true));
