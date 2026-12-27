@@ -1,3 +1,4 @@
+pub(super) mod answers;
 mod private;
 use std::time::Duration;
 use tauri::{AppHandle, Manager as _, State};
@@ -12,9 +13,7 @@ use zephyr_core::config::subscription::{
 };
 
 use super::core_process::ensure_app_storage;
-use super::crypto::{
-    load_metadata, lock_metadata, require_persistent_machine_key, write_profile_file,
-};
+use super::crypto::{lock_metadata, require_persistent_machine_key, write_profile_file};
 use super::{CoreState, MAX_RESPONSE_SIZE};
 #[allow(unused_imports)]
 use crate::emit_warn;
@@ -2179,6 +2178,8 @@ impl Drop for ModeRestoreGuard {
 pub struct DownloadSubResult {
     pub name: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) graft: Option<answers::Report>,
 }
 
 /// Join per-tier failures with `"; "`, the separator `classify_sub_error` and
@@ -3473,26 +3474,13 @@ fn migrate_settings_keys_after_overwrite(
     // lock's temporary outlives `mihomo`, and rustc rejects it (E0597).
 }
 
-/// Whether the saved subscription `safe_name` has the per-subscription
-/// "allow local network addresses" switch (#284) on. The name is resolved to
-/// its profile file the same way the save step below does; any failure to read
-/// it counts as off, which keeps the default SSRF checks.
-fn subscription_allows_private_network(app: &AppHandle, safe_name: &str) -> bool {
+fn profile_name(safe_name: &str) -> String {
     let lower = safe_name.to_lowercase();
-    let requested = if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") {
         safe_name.to_owned()
     } else {
         format!("{safe_name}.yaml")
-    };
-    let Ok(file_name) = zephyr_core::config::sanitizer::sanitize_config_file_name(requested) else {
-        return false;
-    };
-    let Ok(paths) = ensure_app_storage(app) else {
-        return false;
-    };
-    let metadata = load_metadata(&paths);
-    super::crypto::metadata_for_config(&metadata, &paths.profiles_dir, &file_name)
-        .is_some_and(|meta| meta.allow_private_network)
+    }
 }
 
 /// Address to pin for a subscription host that opted in to local network
@@ -4052,56 +4040,32 @@ async fn download_sub_inner_raw(
     total_deadline: std::time::Instant,
     save_admission: std::sync::Arc<SubscriptionSaveAdmission>,
 ) -> Result<DownloadSubResult, String> {
-    let DownloadSubOptions {
-        user_agent,
-        overwrite,
-        new_allow_private_network,
-    } = options;
+    let overwrite = options.overwrite;
+    let new_allow_private_network = options.new_allow_private_network;
     let trimmed = url.trim();
     if trimmed.len() != url.len() {
         url = trimmed.to_owned();
     }
     let safe_name = validate_subscription_name(&name).map_err(|e| e.to_string())?;
-
-    // Every subscription saves an encrypted URL in metadata, even when its
-    // profile itself is plaintext. Fail before network work or mode changes.
     require_persistent_machine_key()?;
-    // Per-subscription opt-in (#284): an update reads the saved record; a new
-    // subscription takes the choice made in the add dialog (off by default),
-    // and that choice is saved with it below.
-    let allow_private_network = if overwrite {
-        subscription_allows_private_network(app, &safe_name)
-    } else {
-        new_allow_private_network
-    };
-    let (bytes, sub_info_header, requested_url, disp_filename) = download_answer(
-        app,
-        &url,
-        user_agent.as_deref(),
-        allow_private_network,
-        total_deadline,
-    )
+    let mut clean_name = profile_name(&safe_name);
+    let host = app.clone();
+    let (plan, allow_private_network) =
+        tokio::task::spawn_blocking(move || answers::plan(&host, &safe_name, options))
+            .await
+            .map_err(|_error| "Cannot load subscription preferences")??;
+    let answers::Subscription {
+        content,
+        parsed: content_is_parsed_yaml,
+        info: sub_info_header,
+        url: requested_url,
+        filename: disp_filename,
+        report: graft,
+    } = answers::fetch(&plan, total_deadline, |agent, until| {
+        download_answer(app, &url, agent, allow_private_network, until)
+    })
     .await?;
-    let body = subscription_body(bytes)?;
-
-    // Reject empty responses — typically caused by expired subscriptions,
-    // server-side errors, or CDN edge returning an empty 200.
-    if body.trim().is_empty() {
-        return Err(
-            "Subscription returned empty content. The subscription may have expired or the server is unavailable.".to_owned(),
-        );
-    }
-
-    let (content, content_is_parsed_yaml) = normalize_subscription_content(body)?;
-
     let paths = ensure_app_storage(app)?;
-
-    let lower_safe = safe_name.to_lowercase();
-    let mut clean_name = if lower_safe.ends_with(".yaml") || lower_safe.ends_with(".yml") {
-        safe_name.clone()
-    } else {
-        format!("{safe_name}.yaml")
-    };
 
     // Only apply enhanced naming (Content-Disposition / rules) for new subscriptions.
     // When updating (overwrite == true), always use the frontend-provided name directly.
@@ -4467,6 +4431,7 @@ async fn download_sub_inner_raw(
         }
 
         Ok(DownloadSubResult {
+            graft,
             message: format!("Config saved as {clean_name}"),
             name: clean_name,
         })
@@ -4624,6 +4589,8 @@ pub struct BatchUpdateResult {
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) graft: Option<answers::Report>,
 }
 
 /// Tauri command: batch update multiple subscriptions without per-item rate limiting.
@@ -4634,10 +4601,6 @@ pub async fn download_sub_batch(
     items: Vec<BatchUpdateItem>,
     user_agent: Option<String>,
 ) -> Result<Vec<BatchUpdateResult>, String> {
-    // Load metadata once to resolve per-subscription UA overrides
-    let paths = ensure_app_storage(&app)?;
-    let metadata = load_metadata(&paths);
-
     let mut results = Vec::with_capacity(items.len());
     for item in items {
         let name = item.name.clone();
@@ -4648,31 +4611,25 @@ pub async fn download_sub_batch(
                 results.push(BatchUpdateResult {
                     name,
                     success: false,
+                    graft: None,
                     error: Some(redact_url_in_string(e)),
                 });
                 continue;
             }
         };
-        // Per-subscription UA takes priority over global user_agent.
-        // Resolve through `metadata_for_config` (like the URL above),
-        // not an exact key: a differently-cased or NFC/NFD spelling
-        // would otherwise drop the per-sub UA and fall back to global,
-        // while the list page (which does resolve it) shows one.
-        let ua_for_this = super::crypto::metadata_for_config(&metadata, &paths.profiles_dir, &name)
-            .and_then(|m| m.user_agent.as_ref().filter(|s| !s.is_empty()).cloned())
-            .or_else(|| user_agent.clone());
         let result = download_sub_inner_with_budget(
             &app,
             resolved_url,
             name.clone(),
-            ua_for_this,
+            user_agent.clone(),
             true,
             false,
             Duration::from_millis(25000),
         )
         .await;
         match result {
-            Ok(_) => results.push(BatchUpdateResult {
+            Ok(saved) => results.push(BatchUpdateResult {
+                graft: saved.graft,
                 name,
                 success: true,
                 error: None,
@@ -4682,6 +4639,7 @@ pub async fn download_sub_batch(
                 results.push(BatchUpdateResult {
                     name,
                     success: false,
+                    graft: None,
                     error: Some(e),
                 });
             }

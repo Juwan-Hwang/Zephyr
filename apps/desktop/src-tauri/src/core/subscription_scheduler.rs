@@ -46,6 +46,8 @@ pub struct SubscriptionUpdated {
     /// Whether the profile itself changed, not only its usage figures: only
     /// then does a core running it need the new content.
     pub profile_changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) graft: Option<super::subscription::answers::Report>,
 }
 
 /// The profile as YAML, with comments and layout set aside: a provider that
@@ -557,6 +559,7 @@ async fn check_and_update_subscriptions(
                 let payload = SubscriptionUpdated {
                     profile_changed: profile_changed(before.as_ref(), after.as_ref()),
                     name: saved.name,
+                    graft: saved.graft,
                 };
                 crate::backend_event::emit_to_main(app, SUBSCRIPTION_UPDATED_EVENT, payload);
                 updated += 1;
@@ -659,6 +662,7 @@ mod tests {
         let payload = SubscriptionUpdated {
             name: "a.yaml".to_owned(),
             profile_changed: true,
+            graft: None,
         };
         assert_eq!(
             serde_json::to_value(&payload).unwrap(),
