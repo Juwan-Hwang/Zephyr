@@ -76,6 +76,76 @@ fn interrupted_boundaries_restore_only_a_verified_new_instance() -> Test {
 }
 
 #[test]
+fn undo_claim_owns_the_verified_predecessor_and_excludes_late_recovery() -> Test {
+    let old = change(1).target;
+    let current = change(2);
+    let run = change(4).target.run;
+    let undo = Change {
+        operation: 5,
+        ..current
+    };
+    let observing = Journal::default()
+        .prepare(current, Some(old))?
+        .apply(current, Some(old))?
+        .verified(current)?;
+    let now = Instant::now();
+    let mut window = Observation::new(current, now);
+    window.sample(current, now + Duration::from_secs(10), true)?;
+    let stable = observing.promote(&window)?;
+    for invalid in [
+        stable.stop()?,
+        stable.prepare(change(3), Some(current.target))?,
+        stable.claim_restart(current.target.run, change(3).target.run)?,
+        Journal::default()
+            .prepare(current, None)?
+            .apply(current, None)?
+            .verified(current)?,
+    ] {
+        assert_eq!(
+            invalid.undo(current, undo.operation, run),
+            Err(Error::Stale)
+        );
+    }
+    for ready in [observing, stable] {
+        for (prior, id, process) in [
+            (change(1), undo.operation, run),
+            (current, current.operation, run),
+            (current, undo.operation, current.target.run),
+            (
+                current,
+                undo.operation,
+                Run {
+                    session: [2; 16],
+                    ..run
+                },
+            ),
+        ] {
+            assert_eq!(ready.undo(prior, id, process), Err(Error::Stale));
+        }
+        let claimed = ready.undo(current, undo.operation, run)?;
+        restart(&claimed, Resume::VerifyRestore(run))?;
+        assert_eq!(claimed.snapshot_ids(), ready.snapshot_ids());
+        assert_eq!(claimed.promote(&window), Err(Error::Stale));
+        assert_eq!(
+            claimed.finish_restore(current, run, None),
+            Err(Error::Stale)
+        );
+        restart(&claimed.finish_restore(undo, run, None)?, Resume::Repair)?;
+        let restored = Snapshot { run, ..old };
+        let finished = claimed.finish_restore(undo, run, Some(restored))?;
+        assert_eq!(
+            finished.active().and_then(Transition::current),
+            Some(restored)
+        );
+        assert_eq!(
+            finished.undo(undo, 6, change(6).target.run),
+            Err(Error::Stale)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn ordinary_release_requires_the_exact_verified_restoration() -> Test {
     let old = change(1).target;
     let b = change(2);

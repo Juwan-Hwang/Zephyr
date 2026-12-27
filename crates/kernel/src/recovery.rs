@@ -433,6 +433,27 @@ impl Journal {
         self.advance(window.change, Stage::Observing, Stage::Stable)
     }
 
+    /// Explicitly return to the last verified snapshot. The caller has to
+    /// prove both the live generation and the destination before retirement.
+    /// A separate operation owns completion, including after an interruption.
+    /// Keep the displaced target so its conditional edit can be reversed.
+    pub fn undo(&self, change: Change, operation: u64, run: Run) -> Result<Self, Error> {
+        let active = self.active.ok_or(Error::Stale)?;
+        if self.prepared.is_some()
+            || active.attempted.is_some()
+            || active.fallback.is_none()
+            || !matches!(active.stage, Stage::Stable | Stage::Observing)
+            || change.operation == operation
+            || change.target.run.session != run.session
+            || !active.fresh_process(run)
+        {
+            return Err(Error::Stale);
+        }
+        let mut next = self.advance(change, active.stage, Stage::Restoring(run))?;
+        next.active.as_mut().ok_or(Error::Stale)?.change.operation = operation;
+        Ok(next)
+    }
+
     /// Claim the sole recovery attempt. A stable crash loop can use the
     /// previous snapshot only after the host rechecks intent and protection.
     pub fn restore(&self, change: Change, run: Run, crash_loop: bool) -> Result<Self, Error> {
