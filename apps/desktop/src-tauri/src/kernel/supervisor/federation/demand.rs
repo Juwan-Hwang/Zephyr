@@ -313,6 +313,14 @@ impl Worker {
                 if ready.is_none() {
                     self.failed = Some((operation, Instant::now()));
                 }
+                #[cfg(test)]
+                if ready.is_some() && generation == 1 {
+                    let _ = self
+                        .scope
+                        .supervisor
+                        .first_helper_ready
+                        .set(request.created.elapsed());
+                }
                 if !self.lifecycle.finish_start(generation, ready.is_some()) {
                     return;
                 }

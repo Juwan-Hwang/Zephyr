@@ -699,6 +699,8 @@ type ChildRegistry = Mutex<Vec<Weak<Mutex<Process>>>>;
 pub struct Supervisor {
     children: Arc<ChildRegistry>,
     exits: mpsc::UnboundedSender<PendingExit>,
+    #[cfg(all(test, target_os = "linux"))]
+    first_helper_ready: Arc<OnceLock<Duration>>,
 }
 
 static SUPERVISOR: OnceLock<Supervisor> = OnceLock::new();
@@ -710,6 +712,8 @@ impl Supervisor {
             Self {
                 children: Arc::default(),
                 exits,
+                #[cfg(all(test, target_os = "linux"))]
+                first_helper_ready: Arc::default(),
             },
             rx,
         )

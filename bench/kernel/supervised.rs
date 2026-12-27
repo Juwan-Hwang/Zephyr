@@ -12,6 +12,13 @@ use tokio::{
 use zephyr_kernel::{extension::pinned_plan, managed::NativeTrust, Kernel, KernelKind, Platform};
 use zephyr_kernel_install::{recovery::BundledLaunch, StagedBuild};
 
+mod measurement {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../bench/kernel/measurement.rs"
+    ));
+}
+
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
@@ -47,8 +54,13 @@ async fn receiver(ip: Ipv4Addr, target: u16, marker: u8) -> io::Result<u16> {
                 if stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_err() {
                     return;
                 }
-                while matches!(stream.read_u8().await, Ok(b'?')) {
-                    if stream.write_u8(marker).await.is_err() {
+                while let Ok(op) = stream.read_u8().await {
+                    let sent = match op {
+                        b'?' => stream.write_u8(marker).await,
+                        b'!' => measurement::send(&mut stream, marker).await,
+                        _ => break,
+                    };
+                    if sent.is_err() {
                         break;
                     }
                 }
@@ -116,9 +128,9 @@ struct Targets {
 
 impl Targets {
     async fn config(&self, count: usize, ip: Ipv4Addr) -> io::Result<String> {
-        let native = receiver(LOCAL, self.native, b'N').await?;
+        let native = receiver(ip, self.native, b'N').await?;
         let mut proxies =
-            vec![serde_json::json!({"name":"native","type":"http","server":LOCAL,"port":native})];
+            vec![serde_json::json!({"name":"native","type":"http","server":ip,"port":native})];
         let mut rules = vec![
             "NETWORK,UDP,REJECT".to_owned(),
             format!("DST-PORT,{},native", self.native),
@@ -145,17 +157,26 @@ impl Targets {
     }
 }
 
-async fn exercise(supervisor: &Supervisor, targets: &Targets, count: usize) -> Result {
+async fn exercise(
+    supervisor: &Supervisor,
+    primary: &ManagedChild,
+    targets: &Targets,
+    count: usize,
+) -> Result<serde_json::Value> {
+    let native_start = Instant::now();
     let mut old = hit(targets.mixed, targets.native, b'N')
         .await
         .map_err(|err| format!("initial native request: {}", err.kind()))?;
     assert!(helpers(supervisor).is_empty());
+    let mut sample = serde_json::json!({"slots": count, "helpers_before": 0,
+        "native_first_us": native_start.elapsed().as_micros()});
     if count == 0 {
-        return Ok(());
+        return Ok(sample);
     }
     let demand = || hit(targets.mixed, targets.extra, b'R');
     let started = Instant::now();
-    let (a, b, native) = tokio::join!(demand(), demand(), ping(&mut old, b'N'));
+    let timed = || async { (demand().await, started.elapsed()) };
+    let ((a, ta), (b, tb), native) = tokio::join!(timed(), timed(), ping(&mut old, b'N'));
     native?;
     let cold_error = |err: io::Error| {
         format!(
@@ -166,7 +187,11 @@ async fn exercise(supervisor: &Supervisor, targets: &Targets, count: usize) -> R
     };
     let mut quiet = a.map_err(cold_error)?;
     let other = b.map_err(cold_error)?;
-    let first_ms = started.elapsed().as_millis();
+    let first_ms = ta.max(tb).as_millis();
+    let ready = supervisor
+        .first_helper_ready
+        .get()
+        .ok_or("missing readiness time")?;
     drop(other);
     assert_eq!(helpers(supervisor).len(), 1);
     let warm = Instant::now();
@@ -176,6 +201,12 @@ async fn exercise(supervisor: &Supervisor, targets: &Targets, count: usize) -> R
             .map_err(|err| format!("warm request: {}", err.kind()))?,
     );
     let warm_us = warm.elapsed().as_micros();
+    let helper = helpers(supervisor).pop().ok_or("missing helper")?;
+    let owner = helper.identity().ok_or("helper identity")?;
+    if std::env::var_os("ZEPHYR_BRIDGE_MEASURE").is_some() {
+        sample["paired"] = measurement::paired(primary, &helper, targets).await?;
+    }
+    drop(helper);
     let reclaim = std::env::var_os("ZEPHYR_VERIFY_RECLAIM").is_some();
     if reclaim {
         sleep(Duration::from_secs(62)).await;
@@ -185,13 +216,26 @@ async fn exercise(supervisor: &Supervisor, targets: &Targets, count: usize) -> R
     drop(quiet);
     if reclaim {
         let closed = Instant::now();
+        let mut idle_peak = 0;
         timeout(Duration::from_secs(70), async {
             while !helpers(supervisor).is_empty() {
+                if closed.elapsed() >= Duration::from_secs(2)
+                    && closed.elapsed() < Duration::from_secs(60)
+                {
+                    let (rss, _, _) = measurement::memory(owner)?;
+                    idle_peak = idle_peak.max(rss);
+                }
                 sleep(Duration::from_millis(200)).await;
             }
+            Ok::<(), Box<dyn std::error::Error>>(())
         })
-        .await?;
+        .await??;
         assert!(closed.elapsed() >= Duration::from_secs(60));
+        assert!(idle_peak > 0);
+        assert_ne!(super::super::linux::identity(owner.pid), Some(owner));
+        sample["idle_rss_kib"] = idle_peak.into();
+        sample["helpers_reclaimed"] = 0.into();
+        sample["release_ms"] = serde_json::json!(closed.elapsed().as_millis());
         drop(demand().await?);
     }
     let failed = helpers(supervisor).pop().ok_or("helper disappeared")?;
@@ -216,11 +260,10 @@ async fn exercise(supervisor: &Supervisor, targets: &Targets, count: usize) -> R
     let recovery_ms = recovery.elapsed().as_millis();
     ping(&mut old, b'N').await?;
     assert_eq!(helpers(supervisor).len(), 1);
-    println!(
-        "{}",
-        serde_json::json!({"slots":count,"cold_pair_ms":first_ms,"warm_us":warm_us,"recovery_ms":recovery_ms,"reclaimed":reclaim,"native_survived":true})
-    );
-    Ok(())
+    sample["traffic"] = serde_json::json!({"cold_pair_ms":first_ms,"warm_us":warm_us,
+        "cold_spawn_us":ready.as_micros(),"first_request_us":ta.min(tb).as_micros(),
+        "recovery_ms":recovery_ms,"reclaimed":reclaim,"native_survived":true});
+    Ok(sample)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -242,6 +285,8 @@ async fn official_supervised_federation() -> Result {
         .join(descriptor.primary_binary_name(Platform::current()));
     fs::copy(releases.join(descriptor.kind.id()), &exe)?;
     let launch = BundledLaunch::verify(home.path(), &exe, &[], &|| true)?;
+    let primary_build = launch.identity().clone();
+    let mut helper_build = None;
     let mut command = crate::kernel::launch::command(launch.run());
     command
         .stdin(Stdio::null())
@@ -275,6 +320,7 @@ async fn official_supervised_federation() -> Result {
         let filename = pin.url.path().rsplit('/').next().ok_or("archive")?;
         let helper = StagedBuild::pinned(root.path(), kind, &fs::read(releases.join(filename))?)?
             .install()?;
+        helper_build = Some(helper.build.identity().clone());
         let plan = PreparedBridge::prepare(
             &source,
             launch,
@@ -335,9 +381,9 @@ async fn official_supervised_federation() -> Result {
                 .ok_or("activation")
         })
         .transpose()?;
-    timeout(
-        Duration::from_secs(180),
-        exercise(&supervisor, &targets, count),
+    let mut sample = timeout(
+        Duration::from_secs(240),
+        exercise(&supervisor, &child, &targets, count),
     )
     .await??;
     assert!(child.bundled_current(applied.run));
@@ -351,5 +397,9 @@ async fn official_supervised_federation() -> Result {
         }
     })
     .await?;
+    sample["primary"] = serde_json::to_value(primary_build)?;
+    sample["helper"] = serde_json::to_value(helper_build)?;
+    sample["mode"] = "linux-ordinary-rule-tcp4".into();
+    println!("B16_SAMPLE {sample}");
     Ok(())
 }
