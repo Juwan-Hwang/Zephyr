@@ -178,6 +178,8 @@ pub(crate) const SELECTABLE: [KernelKind; 2] = [KernelKind::Mihomo, KernelKind::
 #[serde(rename_all = "camelCase")]
 pub(crate) struct KernelInfo {
     families: [Family; SELECTABLE.len()],
+    /// Host lifecycle eligibility only. Each target still needs preflight.
+    handoff_targets: Vec<KernelKind>,
     kind: KernelKind,
     display_name: &'static str,
     default: KernelSelection,
@@ -202,6 +204,7 @@ impl KernelInfo {
     pub(super) fn snapshot(core: &CoreData, default: KernelSelection) -> Self {
         let mut info = Self {
             families: SELECTABLE.map(Family::describe),
+            handoff_targets: Vec::new(),
             kind: core.kernel(),
             display_name: Family::describe(core.kernel()).display_name,
             default,
@@ -241,6 +244,10 @@ impl KernelInfo {
                 };
                 info.diagnostic_count =
                     core.applied().map(|config| config.report.diagnostics.len());
+                #[cfg(target_os = "linux")]
+                if info.run.is_some() && !info.federated && core.profile_input().is_some() {
+                    info.handoff_targets = vec![KernelKind::SingBox, KernelKind::Xray];
+                }
             }
         }
         info
@@ -423,6 +430,7 @@ impl Session {
         if info.run.is_some() && !info.native && !routed && controller.is_none() {
             info.run = None;
             info.caps = None;
+            info.handoff_targets.clear();
             info.evidence = Evidence::Unconfirmed;
             info.runtime_unconfirmed = true;
         }
@@ -897,6 +905,7 @@ mod tests {
         assert!(initial.version.is_none());
         assert!(initial.run.is_none());
         assert_eq!(initial.evidence, Evidence::Stopped);
+        assert!(initial.handoff_targets.is_empty());
         core.set_started_at(Some(std::time::Instant::now()));
         assert_eq!(SessionHint::sample(&core), Some(SessionHint::Unconfirmed));
         core.set_last_secret("private-token".to_owned());
@@ -917,6 +926,7 @@ mod tests {
         assert!(lost.runtime_unconfirmed);
         assert!(lost.run.is_none());
         assert_eq!(lost.evidence, Evidence::Unconfirmed);
+        assert!(lost.handoff_targets.is_empty());
         assert!(lost.diagnostic_count.is_none());
         Ok(())
     }

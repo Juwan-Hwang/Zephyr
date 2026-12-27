@@ -106,7 +106,7 @@ impl Pending {
 impl ManagedCandidate {
     /// Seal on the blocking pool, before admission. The caller retains the
     /// plan's cancellation, source and dependency guards through admission.
-#[cfg(test)]
+    #[cfg(test)]
     pub fn prepare(
         original: &[u8],
         checked: providers::Candidate,

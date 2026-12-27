@@ -315,10 +315,12 @@ export function preflightKernel(kind, signal) {
 
 /** Preview the active profile and its live choices for a later switch.
  * @param {string} kind
+ * @param {import('./kernel-client/session.js').RunRef} run
  * @param {AbortSignal} [signal]
  */
-export function preflightKernelSwitch(kind, signal) {
-    return managedPreflight({ action: 'switch', kind }, signal);
+export function preflightKernelSwitch(kind, run, signal) {
+    if (!validRun(run)) return Promise.reject(new Error('Stale kernel session'));
+    return managedPreflight({ action: 'switch', kind, run }, signal);
 }
 
 /** A static choice requires a distinct preview and a fresh process. The
@@ -349,7 +351,7 @@ async function discardPreflight(id) {
     catch { return false; } // The host expires abandoned plans independently.
 }
 
-/** @param {{action: 'check' | 'switch', kind: Family} | {action: 'select', group: number, member: number, run: import('./kernel-client/session.js').RunRef} | {action: 'preference', change: Preference, run: import('./kernel-client/session.js').RunRef}} intent
+/** @param {{action: 'check', kind: Family} | {action: 'switch', kind: Family, run: import('./kernel-client/session.js').RunRef} | {action: 'select', group: number, member: number, run: import('./kernel-client/session.js').RunRef} | {action: 'preference', change: Preference, run: import('./kernel-client/session.js').RunRef}} intent
  * @param {AbortSignal} [signal]
  */
 async function managedPreflight(intent, signal) {

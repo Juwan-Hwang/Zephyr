@@ -186,6 +186,14 @@ describe('direct Clash controller', () => {
 });
 
 describe('managed kernel preflight', () => {
+    const run = { session: 'local', instance: 5, apply: 0 };
+    it('does not request a switch without the displayed generation', async () => {
+        const { invoke } = await setup();
+        const { preflightKernelSwitch } = await import('../kernel-client.js');
+        await expect(preflightKernelSwitch('sing-box', { ...run, apply: -1 })).rejects.toThrow('Stale');
+        expect(invoke).not.toHaveBeenCalled();
+    });
+
     async function setup(method = 'preflightKernel') {
         const pending = Promise.withResolvers();
         const invoke = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(true);
@@ -195,7 +203,7 @@ describe('managed kernel preflight', () => {
         vi.resetModules();
         const preflight = (await import('../kernel-client.js'))[method];
         const controller = new AbortController();
-        const check = () => preflight('sing-box', controller.signal);
+        const check = () => method === 'preflightKernelSwitch' ? preflight('sing-box', run, controller.signal) : preflight('sing-box', controller.signal);
         const send = frame => transformCallback.mock.calls[0][0](frame);
         return { pending, invoke, unregisterCallback, controller, check, send, transformCallback };
     }
@@ -218,7 +226,7 @@ describe('managed kernel preflight', () => {
         pending.resolve({ planId: 'opaque' });
         const { planId } = await preview;
         expect(invoke.mock.calls).toEqual([['preflight_kernel', {
-            ...preflightArgs, intent: { action: 'switch', kind: 'sing-box' },
+            ...preflightArgs, intent: { action: 'switch', kind: 'sing-box', run },
         }]]);
         expect(unregisterCallback.mock.calls).toEqual([[17]]);
         const live = { status: 'observing', run: { session: 'local', instance: 6, apply: 0 } };

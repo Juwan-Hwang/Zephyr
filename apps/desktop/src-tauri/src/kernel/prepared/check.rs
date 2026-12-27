@@ -1,5 +1,5 @@
 //! Check a confirmed injected profile. IPC carries intent, the expected
-//! generation for preference changes and a channel for cancellation.
+//! generation for every live handoff and a channel for cancellation.
 use super::{managed, providers, AppHandle, Base, CoreData, CoreState, Issue, Ready};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -16,8 +16,10 @@ pub(crate) enum Intent {
     Check {
         kind: KernelKind,
     },
+    #[cfg(target_os = "linux")]
     Switch {
         kind: KernelKind,
+        run: crate::kernel::commands::ExpectedRun,
     },
     #[cfg(target_os = "linux")]
     Select {
@@ -371,12 +373,14 @@ pub(super) async fn preflight(
         #[cfg(target_os = "linux")]
         Intent::Check {
             kind: KernelKind::Xray,
-        }
-        | Intent::Switch {
-            kind: KernelKind::Xray | KernelKind::SingBox,
         } => None,
         #[cfg(target_os = "linux")]
-        Intent::Preference { run, .. } | Intent::Select { run, .. } => Some(run),
+        Intent::Preference { run, .. }
+        | Intent::Select { run, .. }
+        | Intent::Switch {
+            kind: KernelKind::Xray | KernelKind::SingBox,
+            run,
+        } => Some(run),
         _ => return Err(Blocked::UnsupportedTarget),
     };
     let operation = managed::Operation::begin(&app, expected)?;
@@ -406,7 +410,7 @@ pub(super) async fn preflight(
             let target = match &intent {
                 Intent::Preference { change, .. } => Target::Preference(change),
                 Intent::Select { .. } => return Err(Issue::Selection),
-                Intent::Check { kind } | Intent::Switch { kind } => Target::Exact(*kind),
+                Intent::Check { kind } | Intent::Switch { kind, .. } => Target::Exact(*kind),
             };
             let (mut request, _) = switch_request(&app, target, base, &active)?;
             if matches!(intent, Intent::Check { .. }) {
@@ -524,7 +528,14 @@ mod tests {
     fn check_accepts_only_a_target_and_reports_indices_without_payloads(
     ) -> Result<(), serde_json::Error> {
         for action in ["check", "switch"] {
-            let check = json!({"action": action, "kind": super::super::NATIVE.id()});
+            if action == "switch" && !cfg!(target_os = "linux") {
+                continue;
+            }
+            let mut check = json!({"action": action, "kind": super::super::NATIVE.id()});
+            if action == "switch" {
+                assert!(serde_json::from_value::<Intent>(check.clone()).is_err());
+                check["run"] = json!({"session":"live", "instance":1, "apply":0});
+            }
             assert!(serde_json::from_value::<Intent>(check.clone()).is_ok());
             for key in [
                 "profile",
