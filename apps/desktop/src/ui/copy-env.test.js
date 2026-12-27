@@ -46,7 +46,6 @@ vi.mock('../api.js', () => ({
     testProxy: vi.fn(),
     getProxyProviders: vi.fn(),
     clearProviderCache: vi.fn(),
-    reloadConfig: vi.fn(),
     setCoreReachable: vi.fn(),
     isConnectionRefusedError: vi.fn(),
     SPECIAL_PROXY_NAMES: new Set(),

@@ -1521,24 +1521,6 @@ export async function patchConfig(payload, { signal } = {}) {
   return true;
 }
 
-/**
- * 从磁盘热重载核心配置文件
- * @param {string} [_path='run_config.yaml'] - 配置文件名（仅用于语义，实际由 core 决定）
- * @returns {Promise<boolean>} 是否成功
- */
-export async function reloadConfig(_path = 'run_config.yaml') {
-  try {
-    const res = await apiFetch('/configs?force=true', {
-      method: 'PUT',
-      body: JSON.stringify({ path: '', payload: '' }),
-    });
-    return res.ok;
-  } catch (err) {
-    apiLogger.debug('reloadConfig failed:', err);
-    return false;
-  }
-}
-
 // ═══════════════════════════════════════════════════════════════════════════════
 //  REST API — Connections
 // ═══════════════════════════════════════════════════════════════════════════════

@@ -1934,6 +1934,12 @@ mod tests {
         assert_eq!(value["mode"], YamlValue::from("global"));
     }
 
+    fn test_reload(client: &reqwest::Client, port: u16) -> reqwest::RequestBuilder {
+        let source = zephyr_kernel::ReloadSource::File(Path::new("run_config.yaml"));
+        let request = ClashDialect::Mihomo.put_configs(source).unwrap();
+        crate::kernel::control::ClashApi::new(port, "").request(client, &request)
+    }
+
     #[tokio::test]
     async fn reload_gives_up_on_a_core_that_never_answers() {
         // The OS accepts the connection, but nothing ever reads or answers it:
@@ -1942,12 +1948,7 @@ mod tests {
         let port = silent.local_addr().unwrap().port();
         let client = reload_client(std::time::Duration::from_millis(200)).unwrap();
         let started = std::time::Instant::now();
-        let err = client
-            .put(format!("http://127.0.0.1:{port}/configs?force=true"))
-            .json(&serde_json::json!({ "path": "run_config.yaml" }))
-            .send()
-            .await
-            .unwrap_err();
+        let err = test_reload(&client, port).send().await.unwrap_err();
         assert!(err.is_timeout(), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         // Reported as not confirmed, not as an unreachable core.
@@ -1970,12 +1971,7 @@ mod tests {
             drop(socket);
         });
         let client = reload_client(std::time::Duration::from_secs(10)).unwrap();
-        let err = client
-            .put(format!("http://127.0.0.1:{port}/configs?force=true"))
-            .json(&serde_json::json!({ "path": "run_config.yaml" }))
-            .send()
-            .await
-            .unwrap_err();
+        let err = test_reload(&client, port).send().await.unwrap_err();
         assert!(!err.is_timeout(), "{err:?}");
         assert!(reload_may_still_land(&err), "{err:?}");
         server.await.unwrap();
@@ -1990,11 +1986,7 @@ mod tests {
         // retries (about 2 s): refused or timed out while connecting, the
         // request never reached a core either way.
         let client = reload_client(std::time::Duration::from_secs(10)).unwrap();
-        let err = client
-            .put(format!("http://127.0.0.1:{port}/configs?force=true"))
-            .send()
-            .await
-            .unwrap_err();
+        let err = test_reload(&client, port).send().await.unwrap_err();
         assert!(!reload_may_still_land(&err), "{err:?}");
         assert_eq!(
             reload_error_message(reload_may_still_land(&err)),

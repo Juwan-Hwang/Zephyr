@@ -14,7 +14,6 @@ import {
     switchProxy,
     getConfig,
     patchConfig,
-    reloadConfig,
     closeAllConnections,
     getConnections,
     closeConnection,
@@ -222,8 +221,9 @@ describe('API exports', () => {
         expect(typeof patchConfig).toBe('function');
     });
 
-    it('exports reloadConfig as async function', () => {
-        expect(typeof reloadConfig).toBe('function');
+    it('keeps file reloads behind host preflight', async () => {
+        expect(await import('./api.js')).not.toHaveProperty('reloadConfig');
+        expect(await import('./kernel-client.js')).not.toHaveProperty('reloadConfig');
     });
 
     it('exports closeAllConnections as async function', () => {
@@ -1340,24 +1340,6 @@ describe('patchConfig', () => {
         }));
 
         await expect(patchConfig({ mode: 'rule' })).rejects.toThrow();
-        vi.unstubAllGlobals();
-    });
-});
-
-describe('reloadConfig', () => {
-    it('returns true on success', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }));
-
-        const result = await reloadConfig();
-        expect(result).toBe(true);
-        vi.unstubAllGlobals();
-    });
-
-    it('returns false on network error', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Network error')));
-
-        const result = await reloadConfig();
-        expect(result).toBe(false);
         vi.unstubAllGlobals();
     });
 });

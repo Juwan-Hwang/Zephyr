@@ -259,7 +259,7 @@ impl std::fmt::Display for ReloadError {
     }
 }
 
-/// Send `PUT /configs?force=true` on a blocking thread.
+/// Dispatch a checked reload through the adapter on a blocking thread.
 fn send_hot_reload(
     app: &AppHandle,
     port: u16,
