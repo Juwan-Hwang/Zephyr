@@ -316,7 +316,7 @@ const RESTORE_DEFERRAL_ERROR: &str =
 /// auto-update interval in seconds, last update timestamp).
 type SubscriptionCandidate = (String, Option<String>, Option<String>, u64, u64);
 
-fn collect_due_subscription_updates(
+pub(super) fn collect_due_subscription_updates(
     metadata: &super::crypto::ProfilesMetadata,
     profiles_dir: &std::path::Path,
     global_user_agent: &Option<String>,

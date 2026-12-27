@@ -929,7 +929,7 @@ pub(crate) fn lock_metadata() -> std::sync::MutexGuard<'static, ()> {
 ///
 /// Safe to call without [`lock_metadata`] for read-only access (atomic
 /// write ensures no torn reads). Must hold [`lock_metadata`] if the loaded
-/// data will be modified and saved back via [`save_metadata`].
+/// data will be modified and saved back to disk.
 pub(super) fn read_metadata_raw(
     paths: &AppPaths,
 ) -> Result<Option<(serde_json::Value, bool)>, String> {
@@ -1127,6 +1127,7 @@ impl ListingMetadata {
 ///
 /// Callers must hold [`lock_metadata`] before calling this function
 /// to prevent Lost Update races.
+#[cfg(test)]
 pub(super) fn save_metadata(paths: &AppPaths, meta: &ProfilesMetadata) -> Result<(), String> {
     let mut obf_meta = ProfilesMetadata::default();
     #[allow(clippy::iter_over_hash_type)]

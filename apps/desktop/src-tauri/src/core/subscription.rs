@@ -13,7 +13,7 @@ use zephyr_core::config::subscription::{
 
 use super::core_process::ensure_app_storage;
 use super::crypto::{
-    load_metadata, lock_metadata, require_persistent_machine_key, save_metadata, write_profile_file,
+    load_metadata, lock_metadata, require_persistent_machine_key, write_profile_file,
 };
 use super::{CoreState, MAX_RESPONSE_SIZE};
 #[allow(unused_imports)]
@@ -2939,32 +2939,84 @@ fn save_dropped_profile_with_key_status(
         let free_target = paths.profiles_dir.join(free_name);
         return write_profile_file(&free_target, content, false);
     }
-    let mut metadata = load_metadata(paths);
+    // A decode failure is never evidence that a subscription name is free.
+    let document = super::crypto::read_metadata_raw(paths)
+        .map_err(|_invalid| "Cannot verify subscription name reservations")?;
+    if document.as_ref().is_some_and(|(_, recovered)| *recovered)
+        && paths
+            .profiles_dir
+            .join("metadata.json")
+            .try_exists()
+            .unwrap_or(true)
+    {
+        return Err("Repair subscription metadata before importing a local profile".to_owned());
+    }
+    if target != paths.profiles_dir.join(name)
+        || !matches!(target.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err("Profile name is no longer available".to_owned());
+    }
     write_profile_file(target, content, encrypt)?;
-    let written = target.canonicalize().ok();
-    let before = metadata.configs.len();
-    metadata.configs.retain(|key, _| {
-        if key == name {
-            return false;
-        }
-        let path = paths.profiles_dir.join(key);
-        let is_link = path
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink());
-        is_link || written.is_none() || path.canonicalize().ok() != written
-    });
-    if metadata.configs.len() != before {
-        if let Err(e) = save_metadata(paths, &metadata) {
-            // The stale entry still points at this name: take the file back
-            // out, so no profile is left that an update would overwrite
-            // from the old URL. The drop can be retried later.
+    if let Some((raw, recovered)) = document {
+        if let Err(error) = detach_dropped_profile(paths, target, name, raw, recovered) {
+            // Never expose a local file as the target of an old scheduled URL.
             return Err(match std::fs::remove_file(target) {
-                Ok(()) => e,
-                Err(remove) => format!("{e}; the dropped profile could not be removed: {remove}"),
+                Ok(()) => error,
+                Err(_) => "Subscription metadata and imported file require repair".to_owned(),
             });
         }
     }
     Ok(())
+}
+
+fn detach_dropped_profile(
+    paths: &super::AppPaths,
+    target: &std::path::Path,
+    name: &str,
+    mut raw: serde_json::Value,
+    recovered: bool,
+) -> Result<(), String> {
+    const UNKNOWN: &str = "Cannot verify subscription name reservations";
+    let written = target.canonicalize().map_err(|_io| UNKNOWN)?;
+    let records = raw
+        .get_mut("configs")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or(UNKNOWN)?;
+    let before = records.len();
+    let mut aliases = Vec::new();
+    for key in records.keys() {
+        if key == name {
+            aliases.push(key.clone());
+            continue;
+        }
+        let path = paths.profiles_dir.join(key);
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                if path.canonicalize().map_err(|_io| UNKNOWN)? == written {
+                    aliases.push(key.clone());
+                }
+            }
+            Ok(_) => (), // A symlink retains its own subscription.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(UNKNOWN.to_owned()),
+        }
+    }
+    for alias in aliases {
+        records.remove(&alias);
+    }
+    if records.len() != before || recovered {
+        let bytes = serde_json::to_string_pretty(&raw).map_err(|_invalid| UNKNOWN)?;
+        super::secure_io::write_file_secure_atomic(
+            &paths.profiles_dir.join("metadata.json"),
+            &bytes,
+        )?;
+    }
+    // A later recovery must not pair an old backup URL with this new file.
+    match std::fs::remove_file(paths.profiles_dir.join("metadata.json.bak")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(UNKNOWN.to_owned()),
+    }
 }
 
 fn dropped_profile_name_without_metadata(
@@ -5421,6 +5473,61 @@ mod tests {
             true
         ));
         assert!(!is_reserved_subscription_name(dir.path(), "sub.yaml", true));
+    }
+
+    #[test]
+    fn profile_kernel_drop_cannot_inherit_a_scheduled_url_after_metadata_repair() {
+        use super::super::{
+            crypto, subscription_scheduler::collect_due_subscription_updates, AppPaths,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            app_data_dir: dir.path().to_owned(),
+            profiles_dir: dir.path().to_owned(),
+            core_dir: dir.path().to_owned(),
+        };
+        let path = dir.path().join("metadata.json");
+        let backup = dir.path().join("metadata.json.bak");
+        let target = dir.path().join("b.yaml");
+        std::fs::write(dir.path().join("a.yaml"), "rules: []").unwrap();
+        let mut document = serde_json::json!({"future": 7, "configs": {
+            "a.yaml": {"kernel": "singbox", "url": "opaque", "future": true},
+            "b.yaml": {"url":"https://example.org/stale", "auto_update_interval":300},
+        }});
+        let import = || {
+            super::save_dropped_profile_with_key_status(
+                &paths,
+                &target,
+                "b.yaml",
+                "rules: []",
+                false,
+                || true,
+            )
+        };
+        let original = document.to_string();
+        std::fs::write(&path, &original).unwrap();
+        std::fs::write(&backup, r#"{"configs":{}}"#).unwrap();
+        assert!(import().is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(backup.exists());
+        document["configs"]["a.yaml"]["kernel"] =
+            serde_json::json!(zephyr_kernel::KernelKind::SingBox);
+        std::fs::write(&path, document.to_string()).unwrap();
+        import().unwrap();
+        assert!(!backup.exists());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "rules: []");
+        document["configs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("b.yaml");
+        assert_eq!(
+            crypto::read_metadata_raw(&paths).unwrap().unwrap().0,
+            document
+        );
+        crypto::cleanup_metadata_cache(&paths);
+        let metadata = crypto::load_metadata_strict(&paths).unwrap();
+        assert!(collect_due_subscription_updates(&metadata, dir.path(), &None, 1000).is_empty());
     }
 
     #[test]
