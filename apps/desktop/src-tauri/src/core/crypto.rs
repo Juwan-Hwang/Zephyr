@@ -969,6 +969,11 @@ fn read_metadata_raw_once(paths: &AppPaths) -> Result<Option<(serde_json::Value,
     let selected = match parse_metadata_raw(&content) {
         Ok(value) => (value, recovered_missing),
         Err(error) if recovered_missing => return Err(primary_read_error.unwrap_or(error)),
+        Err(_) if has_unsupported_family(&content) => {
+            // A newer family may be valid for another build. A stale backup
+            // cannot authorize overwriting it or silently clearing its choice.
+            return Err("Unknown profile kernel family".to_owned());
+        }
         Err(primary) => {
             let backup = fs::read(paths.profiles_dir.join("metadata.json.bak"))
                 .map_err(|error| format!("{primary}; metadata backup unavailable: {error}"))?;
@@ -976,6 +981,28 @@ fn read_metadata_raw_once(paths: &AppPaths) -> Result<Option<(serde_json::Value,
         }
     };
     Ok(Some(selected))
+}
+
+fn has_unsupported_family(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    let records = value
+        .get("configs")
+        .or_else(|| value.get(0))
+        .and_then(serde_json::Value::as_object);
+    records.is_some_and(|records| {
+        records.values().any(|record| {
+            record
+                .get("kernel")
+                .or_else(|| record.get(6))
+                .is_some_and(|kind| {
+                    !kind.is_null()
+                        && serde_json::from_value::<zephyr_kernel::KernelKind>(kind.clone())
+                            .is_err()
+                })
+        })
+    })
 }
 
 fn parse_metadata_raw(bytes: &[u8]) -> Result<serde_json::Value, String> {
@@ -1002,7 +1029,18 @@ fn parse_metadata_raw(bytes: &[u8]) -> Result<serde_json::Value, String> {
 /// Select the same recoverable document as raw mutations, then decode secrets
 /// for callers that use subscription URLs and usage data.
 pub(super) fn load_metadata(paths: &AppPaths) -> ProfilesMetadata {
-    let selected = read_metadata_raw(paths).and_then(|document| {
+    load_metadata_strict(paths).unwrap_or_else(|_error| {
+        emit_warn!(
+            Core,
+            CORE_CRASHED,
+            "Metadata unavailable. Using default metadata."
+        );
+        ProfilesMetadata::default()
+    })
+}
+
+pub(super) fn load_metadata_strict(paths: &AppPaths) -> Result<ProfilesMetadata, String> {
+    let mut meta = read_metadata_raw(paths).and_then(|document| {
         let Some((raw, recovered)) = document else {
             return Ok(ProfilesMetadata::default());
         };
@@ -1015,14 +1053,7 @@ pub(super) fn load_metadata(paths: &AppPaths) -> ProfilesMetadata {
         }
         serde_json::from_value::<ProfilesMetadata>(raw)
             .map_err(|error| format!("Failed to decode metadata: {error}"))
-    });
-    let mut meta = match selected {
-        Ok(meta) => meta,
-        Err(error) => {
-            emit_warn!(Core, CORE_CRASHED, "{error}. Using default metadata.");
-            return ProfilesMetadata::default();
-        }
-    };
+    })?;
     #[allow(clippy::iter_over_hash_type)]
     for config in meta.configs.values_mut() {
         if let Some(url) = &config.url {
@@ -1036,7 +1067,7 @@ pub(super) fn load_metadata(paths: &AppPaths) -> ProfilesMetadata {
             }
         }
     }
-    meta
+    Ok(meta)
 }
 
 /// # Concurrency

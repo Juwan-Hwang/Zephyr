@@ -1389,7 +1389,7 @@ fn is_ascii_digits(s: &str) -> bool {
 }
 
 /// Parse the owning process ID from a runtime core log filename emitted by Zephyr:
-/// - current: `zephyr-mihomo-<pid>-<timestamp_ms>-<seq>-(run|retry).log`
+/// - current: `zephyr-mihomo-<pid>-<timestamp_ms>-<seq>-(run|retry|service).log`
 /// - legacy:  `zephyr-mihomo-<pid>-<timestamp_ms>-(run|retry).log`
 ///
 /// Rejects arbitrary or user-created files sharing only the `zephyr-mihomo-` prefix,
@@ -1423,6 +1423,9 @@ pub(crate) fn parse_runtime_log_pid(filename: &str) -> Option<u32> {
             let _seq = third.parse::<u64>().ok()?;
             if parts.next().is_some() {
                 return None;
+            }
+            if fourth == "service" {
+                return Some(pid);
             }
             fourth
         }

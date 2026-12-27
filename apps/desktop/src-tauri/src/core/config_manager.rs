@@ -7,7 +7,7 @@ use tauri_plugin_dialog::DialogExt as _;
 use super::core_process::ensure_app_storage;
 use super::crypto::{
     cleanup_metadata_cache, load_metadata, lock_metadata, metadata_for_config, read_profile_file,
-    save_metadata, save_profile_file,
+    save_profile_file,
 };
 use super::secure_io::write_file_secure;
 use super::ConfigInfo;
@@ -55,7 +55,7 @@ fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
 
     let metadata = {
         let _metadata = lock_metadata();
-        load_metadata(&paths)
+        super::crypto::load_metadata_strict(&paths)?
     };
 
     let Ok(entries) = fs::read_dir(&paths.profiles_dir) else {
@@ -129,7 +129,7 @@ fn is_profile_entry(path: &std::path::Path) -> bool {
 
 /// The subscription URL and info from the `# URL:` / `# SUB_INFO:` comments
 /// older versions wrote into the first lines of a profile.
-pub(super) fn legacy_header_info(path: &std::path::Path) -> (Option<String>, Option<String>) {
+fn legacy_header_info(path: &std::path::Path) -> (Option<String>, Option<String>) {
     use std::io::{BufRead as _, BufReader};
     let mut url = None;
     let mut sub_info = None;
@@ -187,8 +187,6 @@ pub async fn update_config_url(
     name: String,
     new_url: String,
 ) -> Result<(), String> {
-    let (paths, safe_name) = validate_config_for_update(&app, &name)?;
-
     // Trim whitespace before validation and storage
     let trimmed_url = new_url.trim();
 
@@ -198,24 +196,26 @@ pub async fn update_config_url(
         return Err("URL must use http:// or https://".to_owned());
     }
 
-    let _guard = lock_metadata();
-    let mut metadata = load_metadata(&paths);
-    // Update the entry the file is already stored under, if any: on a
-    // case-insensitive volume it may sit under a different spelling
-    // (`work.yaml` for `Work.yaml`), and inserting under the request
-    // spelling would leave a second record beside it — the listing
-    // would then prefer the new, empty record and hide the saved
-    // interval and subscription info. Same rule as
-    // `update_subscription_ua`.
-    let entry_key =
-        super::crypto::metadata_key_for_config(&metadata, &paths.profiles_dir, &safe_name)
-            .map(str::to_owned)
-            .unwrap_or_else(|| safe_name.clone());
-    let entry = metadata.configs.entry(entry_key).or_default();
-    entry.url = Some(trimmed_url.to_owned());
-    save_metadata(&paths, &metadata)?;
+    let url = trimmed_url.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _transform = crate::lock_profile_transform();
+        let (paths, safe_name) = validate_config_for_update(&app, &name)?;
+        let _guard = lock_metadata();
+        save_subscription_url_raw(&paths, &safe_name, &url)
+    })
+    .await
+    .map_err(|_worker| "Subscription URL save task failed".to_owned())?
+}
 
-    Ok(())
+fn save_subscription_url_raw(paths: &super::AppPaths, name: &str, url: &str) -> Result<(), String> {
+    save_subscription_metadata_field_raw(
+        paths,
+        name,
+        "url",
+        serde_json::Value::String(super::crypto::obfuscate_string(url)?),
+        None,
+        "Subscription URL",
+    )
 }
 
 /// Update the auto-update interval for a subscription.
@@ -251,8 +251,18 @@ pub(super) fn save_subscription_metadata_field_raw(
     fallback_url: Option<&str>,
     backup_warn_subject: &str,
 ) -> Result<(), String> {
-    let (mut raw, _recovered_backup) = read_deletion_metadata(paths)?
+    let (mut raw, recovered_backup) = read_deletion_metadata(paths)?
         .unwrap_or_else(|| (serde_json::json!({ "configs": {} }), false));
+    if field == "url"
+        && recovered_backup
+        && paths
+            .profiles_dir
+            .join("metadata.json")
+            .try_exists()
+            .map_err(|_io| "Metadata unavailable")?
+    {
+        return Err("Cannot replace URL until primary metadata is repaired".to_owned());
+    }
     let metadata: super::crypto::ProfilesMetadata = serde_json::from_value(raw.clone())
         .map_err(|error| format!("Failed to read typed metadata: {error}"))?;
     let entry_key = super::crypto::metadata_key_for_config(&metadata, &paths.profiles_dir, name)
@@ -263,10 +273,23 @@ pub(super) fn save_subscription_metadata_field_raw(
         .and_then(serde_json::Value::as_object_mut)
         .ok_or("Metadata configs must be an object")?;
     if !configs.contains_key(&entry_key) {
-        let url = fallback_url
+        let (legacy_url, info) = legacy_header_info(&paths.profiles_dir.join(name));
+        let url = if field == "url" {
+            None
+        } else {
+            fallback_url
+                .or(legacy_url.as_deref())
+                .map(super::crypto::obfuscate_string)
+                .transpose()?
+        };
+        let sub_info = info
+            .as_deref()
             .map(super::crypto::obfuscate_string)
             .transpose()?;
-        configs.insert(entry_key.clone(), serde_json::json!({ "url": url }));
+        configs.insert(
+            entry_key.clone(),
+            serde_json::json!({ "url": url, "sub_info": sub_info }),
+        );
     }
     let value = configs
         .get_mut(&entry_key)
@@ -2113,6 +2136,49 @@ port: 7890
         assert_eq!(saved["configs"]["other.yaml"]["url"], "opaque-ciphertext");
         assert_eq!(saved["configs"]["first.yaml"]["auto_update_interval"], 120);
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn profile_kernel_url_edit_rejects_unknown_family_and_preserves_both_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::core_manager::AppPaths {
+            app_data_dir: dir.path().to_path_buf(),
+            core_dir: dir.path().to_path_buf(),
+            profiles_dir: dir.path().to_path_buf(),
+        };
+        let primary = dir.path().join("metadata.json");
+        let backup = dir.path().join("metadata.json.bak");
+        let original = r#"{"future":7,"configs":{"a.yaml":{"kernel":"singbox","url":"opaque"},"b.yaml":{"user_agent":"ua","auto_update_interval":60,"extra":true}}}"#;
+        let _guard = lock_metadata();
+        fs::write(&primary, original).unwrap();
+        let next = "https://example.org/private";
+        for fallback in [None, Some(r#"{"configs":{}}"#)] {
+            if let Some(doc) = fallback {
+                fs::write(&backup, doc).unwrap();
+            }
+            assert!(save_subscription_url_raw(&paths, "b.yaml", next).is_err());
+            assert!(super::super::crypto::load_metadata_strict(&paths).is_err());
+            assert_eq!(fs::read_to_string(&primary).unwrap(), original);
+            assert_eq!(fs::read_to_string(&backup).ok().as_deref(), fallback);
+        }
+        let valid = original.replace("singbox", "sing-box");
+        fs::write(&primary, &valid).unwrap();
+        save_subscription_url_raw(&paths, "b.yaml", next).unwrap();
+        let (mut saved, _) = read_deletion_metadata(&paths).unwrap().unwrap();
+        let url = saved["configs"]["b.yaml"]
+            .as_object_mut()
+            .unwrap()
+            .remove("url")
+            .unwrap();
+        assert_ne!(url, next);
+        assert_eq!(
+            super::super::crypto::deobfuscate_string(url.as_str().unwrap()).unwrap(),
+            next
+        );
+        assert_eq!(
+            saved,
+            serde_json::from_str::<serde_json::Value>(&valid).unwrap()
+        );
     }
 
     #[test]

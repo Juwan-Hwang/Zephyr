@@ -285,6 +285,62 @@ mod tests {
     }
 
     #[test]
+    fn service_diagnostic_logs_are_pruned_in_both_directories_and_guard_live_owners() {
+        use super::super::core_process::{
+            cleanup_stale_runtime_core_logs_with_fallback, is_pid_alive,
+            open_core_log_for_start_with_fallback, parse_runtime_log_pid, runtime_core_logs_dir,
+        };
+        assert_eq!(
+            parse_runtime_log_pid("zephyr-mihomo-12-34-service.log"),
+            None
+        );
+        assert_eq!(
+            parse_runtime_log_pid("zephyr-mihomo-12-34-1-other.log"),
+            None
+        );
+        assert_eq!(
+            parse_runtime_log_pid("zephyr-mihomo-12-34-1-service.log"),
+            Some(12)
+        );
+        for fallback in [false, true] {
+            let app = tempfile::tempdir().unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let runtime = runtime_core_logs_dir(app.path());
+            let dir = if fallback {
+                std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+                std::fs::write(&runtime, "block").unwrap();
+                temp.path()
+            } else {
+                std::fs::create_dir_all(&runtime).unwrap();
+                runtime.as_path()
+            };
+            let live = (1..=65_536)
+                .find(|pid| *pid != std::process::id() && is_pid_alive(*pid))
+                .unwrap();
+            let sibling = dir.join(format!("zephyr-mihomo-{live}-1-1-service.log"));
+            std::fs::write(&sibling, "live").unwrap();
+            for _ in 0..10 {
+                drop(
+                    open_core_log_for_start_with_fallback(
+                        app.path(),
+                        temp.path(),
+                        "service",
+                        false,
+                    )
+                    .unwrap(),
+                );
+            }
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 6);
+            let stale = dir.join(format!("zephyr-mihomo-{}-1-1-service.log", find_dead_pid()));
+            std::fs::write(&stale, "stale").unwrap();
+            cleanup_stale_runtime_core_logs_with_fallback(app.path(), temp.path());
+            assert!(!stale.exists());
+            assert!(sibling.exists());
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 6);
+        }
+    }
+
+    #[test]
     fn test_ephemeral_core_log_uses_runtime_dir_and_cleans_stale_sessions() {
         use super::super::core_process::{
             cleanup_stale_runtime_core_logs_with_fallback, open_core_log_for_start_with_fallback,

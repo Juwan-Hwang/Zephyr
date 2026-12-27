@@ -160,14 +160,15 @@ fn apply(
     match intent {
         Intent::SetDefault(selection) => save_default(selection)?,
         Intent::SetOverride { profile, family } => {
-            let fallback =
-                super::config_manager::legacy_header_info(&paths.profiles_dir.join(profile)).0;
+            if family.is_none() && self::family(paths, profile)?.is_none() {
+                return Ok(Outcome::Saved);
+            }
             save_subscription_metadata_field_raw(
                 paths,
                 profile,
                 "kernel",
                 serde_json::json!(family),
-                fallback.as_deref(),
+                None,
                 "Profile kernel",
             )
             .map_err(|_save| STORAGE)?;
@@ -324,6 +325,52 @@ mod tests {
             Ok(Outcome::RequiresHandoff { target })
         );
         assert_eq!(family(&paths, "live.yaml"), Ok(None));
+    }
+
+    #[test]
+    fn profile_kernel_legacy_usage_survives_first_override_and_clear() {
+        let (_dir, paths) = fixture();
+        let name = "live.yaml";
+        let path = paths.profiles_dir.join(name);
+        let url = "https://example.org/subscription";
+        let usage = "upload=1; download=2; expire=2000000000";
+        let source = format!("# URL: {url}\n# SUB_INFO: {usage}\nrules: []\n");
+        std::fs::write(&path, &source).unwrap();
+        let _guard = lock_metadata();
+        let edit = |change| {
+            apply(
+                &paths,
+                &Active::Stopped,
+                KernelSelection::MIHOMO,
+                &change,
+                |_| panic!(),
+            )
+        };
+        let clear = || Change::ClearOverride {
+            profile: name.to_owned(),
+        };
+        assert_eq!(edit(clear()), Ok(Outcome::Saved));
+        assert!(read_metadata_raw(&paths).unwrap().is_none());
+        for (change, expected) in [
+            (
+                Change::SetOverride {
+                    profile: name.to_owned(),
+                    kind: SingBox,
+                },
+                Some(SingBox),
+            ),
+            (clear(), None),
+        ] {
+            assert_eq!(edit(change), Ok(Outcome::Saved));
+            let metadata = super::super::crypto::load_metadata_strict(&paths).unwrap();
+            let listed = metadata_for_config(&metadata, &paths.profiles_dir, name).unwrap();
+            assert_eq!(listed.kernel, expected);
+            assert_eq!(listed.url.as_deref(), Some(url));
+            assert_eq!(listed.sub_info.as_deref(), Some(usage));
+            let (raw, _) = read_metadata_raw(&paths).unwrap().unwrap();
+            assert!(!raw.to_string().contains(url) && !raw.to_string().contains(usage));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
     }
 
     #[test]
