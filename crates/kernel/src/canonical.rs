@@ -10,6 +10,8 @@
 //! a kernel cannot keep all of the original outbounds.
 
 mod dependencies;
+#[cfg(feature = "singbox")]
+pub mod graft;
 mod projection;
 #[cfg(feature = "singbox")]
 mod variant;

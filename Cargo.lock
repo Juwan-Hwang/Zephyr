@@ -7308,6 +7308,7 @@ dependencies = [
  "hex",
  "insta",
  "memchr",
+ "saphyr-parser",
  "semver",
  "serde",
  "serde_json",
