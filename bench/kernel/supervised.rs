@@ -146,7 +146,9 @@ impl Targets {
 }
 
 async fn exercise(supervisor: &Supervisor, targets: &Targets, count: usize) -> Result {
-    let mut old = hit(targets.mixed, targets.native, b'N').await?;
+    let mut old = hit(targets.mixed, targets.native, b'N')
+        .await
+        .map_err(|err| format!("initial native request: {}", err.kind()))?;
     assert!(helpers(supervisor).is_empty());
     if count == 0 {
         return Ok(());
@@ -155,12 +157,24 @@ async fn exercise(supervisor: &Supervisor, targets: &Targets, count: usize) -> R
     let started = Instant::now();
     let (a, b, native) = tokio::join!(demand(), demand(), ping(&mut old, b'N'));
     native?;
-    let (mut quiet, other) = (a?, b?);
+    let cold_error = |err: io::Error| {
+        format!(
+            "first helper request after {} ms: {}",
+            started.elapsed().as_millis(),
+            err.kind()
+        )
+    };
+    let mut quiet = a.map_err(cold_error)?;
+    let other = b.map_err(cold_error)?;
     let first_ms = started.elapsed().as_millis();
     drop(other);
     assert_eq!(helpers(supervisor).len(), 1);
     let warm = Instant::now();
-    drop(demand().await?);
+    drop(
+        demand()
+            .await
+            .map_err(|err| format!("warm request: {}", err.kind()))?,
+    );
     let warm_us = warm.elapsed().as_micros();
     let reclaim = std::env::var_os("ZEPHYR_VERIFY_RECLAIM").is_some();
     if reclaim {
@@ -191,7 +205,11 @@ async fn exercise(supervisor: &Supervisor, targets: &Targets, count: usize) -> R
     assert!(demand().await.is_err(), "failure must close dependent path");
     ping(&mut old, b'N').await?;
     drop(hit(targets.mixed, targets.native, b'N').await?);
-    drop(demand().await?);
+    drop(
+        demand()
+            .await
+            .map_err(|err| format!("recovery request: {}", err.kind()))?,
+    );
     ping(&mut old, b'N').await?;
     assert_eq!(helpers(supervisor).len(), 1);
     println!(
@@ -294,6 +312,19 @@ async fn official_supervised_federation() -> Result {
         }
     })
     .await?;
+    // The controller can be healthy before the mixed listener has bound.
+    // Prove ownership before counting any traffic. Never retry a failed hit.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child
+        .connect_loopback(targets.mixed, deadline)
+        .await
+        .is_none()
+    {
+        if Instant::now() >= deadline || child.try_wait()?.is_some() {
+            return Err("mixed listener not ready".into());
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
     pending
         .map(|plan| {
             plan.publish(&supervisor, &child, &applied)

@@ -20,6 +20,7 @@ pub struct PreparedBridge {
     primary: BundledLaunch,
     plan: Arc<BridgePlan>,
     helper: VerifiedBuild,
+    checked: zephyr_kernel_install::CheckedConfig,
     revision: u64,
 }
 
@@ -107,9 +108,8 @@ impl PreparedBridge {
             current,
         )
         .map_err(|_error| BridgeIssue::Delivery)?;
-        // Check the exact helper bytes in its isolated home. The resulting
-        // check receipt is deliberately not an enduring launch capability.
-        helper
+        // Keep the isolated document for a fresh, byte-identical demand check.
+        let checked = helper
             .build
             .recheck_helper(&plan, source, &current)
             .map_err(|_error| BridgeIssue::Delivery)?;
@@ -122,6 +122,7 @@ impl PreparedBridge {
             primary,
             plan: Arc::new(plan),
             helper: helper.build,
+            checked,
             revision,
         })
     }
@@ -155,6 +156,7 @@ impl PreparedBridge {
             applied,
             self.plan,
             self.helper,
+            self.checked,
         )?;
         let mut process = primary.0.lock().ok()?;
         if self.revision != network::revision()

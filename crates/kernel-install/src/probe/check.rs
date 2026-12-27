@@ -24,6 +24,7 @@ use zephyr_kernel::{BuildIdentity, KernelKind, NativeConfig};
 pub(crate) const MAX_DEPENDENCIES: usize = 256;
 pub(crate) const MAX_TOTAL: u64 = 128 * 1024 * 1024;
 
+#[derive(Clone)]
 struct BoundFile {
     len: u64,
     digest: [u8; 32],
@@ -295,6 +296,67 @@ impl CheckedConfig {
             && self.candidate.dependencies.is_empty()
             && self.candidate.config.digest == <[u8; 32]>::from(Sha256::digest(plan.helper()))
             && self.probed.evidence.features() == plan.build()
+    }
+
+    /// Repeat the exact external check on demand, reusing only the immutable
+    /// helper document and the probe evidence for this build. No lifecycle
+    /// lock is crossed here. The supervisor runs a second full digest and
+    /// privilege check in `run_command` immediately before every spawn.
+    #[cfg(feature = "singbox")]
+    pub fn renew_helper(
+        &self,
+        plan: &zephyr_kernel::bridge::BridgePlan,
+        source: &str,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
+        check_active(active)?;
+        if !self.checked_helper(plan) || !plan.matches(source, plan.build()) {
+            return Err(invalid());
+        }
+        let build = &self.probed.build;
+        let spec = build
+            .identity()
+            .kind
+            .extension_probe()
+            .ok_or_else(invalid)?;
+        let lease =
+            crate::lease::acquire(&build.root.join(build.identity().kind.id()), &build.plan)?;
+        self.verify()?;
+        check_active(active)?;
+        run(
+            &build.executable().canonicalize()?,
+            self.working_directory(),
+            spec.check_args,
+            PROBE_TIMEOUT,
+            active,
+        )?;
+        check_active(active)?;
+        self.candidate.verify()?;
+        Ok(Self {
+            probed: ProbedBuild {
+                build: crate::VerifiedBuild {
+                    root: build.root.clone(),
+                    _lease: lease,
+                    dir: build.dir.clone(),
+                    plan: build.plan.clone(),
+                    identity: build.identity.clone(),
+                },
+                evidence: self.probed.evidence.clone(),
+            },
+            policy: CheckPolicy::Helper,
+            native_probes: Vec::new(),
+            guard: None,
+            pool: None,
+            database: None,
+            binding: None,
+            launch: None,
+            candidate: Candidate {
+                directory: Arc::clone(&self.candidate.directory),
+                filename: self.candidate.filename,
+                config: self.candidate.config.clone(),
+                dependencies: BTreeMap::new(),
+            },
+        })
     }
 
     #[cfg(feature = "singbox")]
@@ -887,7 +949,16 @@ mod tests {
         assert!(checked.run_command().is_err());
         drop(first);
         drop(checked.run_command()?);
+        assert!(checked.renew_helper(&rotated, &source, &|| true).is_err());
+        assert!(checked.renew_helper(&delivery, "other", &|| true).is_err());
+        assert!(checked.renew_helper(&delivery, &source, &|| false).is_err());
+        let mut renewed = checked.renew_helper(&delivery, &source, &|| true)?;
+        assert_eq!(renewed.path(), checked.path());
+        assert!(renewed.primary_command().is_err());
+        drop(renewed.run_command()?);
         fs::write(checked.path(), rotated.helper())?;
+        assert!(checked.renew_helper(&delivery, &source, &|| true).is_err());
+        assert!(renewed.run_command().is_err());
         assert!(checked.run_command().is_err());
         Ok(())
     }

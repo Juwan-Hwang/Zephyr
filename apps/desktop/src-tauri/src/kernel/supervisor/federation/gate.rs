@@ -41,6 +41,7 @@ impl LiveBridge {
         applied: &AppliedConfig,
         plan: Arc<BridgePlan>,
         build: VerifiedBuild,
+        checked: zephyr_kernel_install::CheckedConfig,
     ) -> Option<Self> {
         let address = listener.local_addr().ok()?;
         if address.ip() != Ipv4Addr::LOCALHOST || address.port() != plan.dial_gate()?.port() {
@@ -53,6 +54,7 @@ impl LiveBridge {
             applied,
             Arc::clone(&plan),
             build,
+            checked,
             authorization,
         )?);
         let gate = Arc::new(Gate {

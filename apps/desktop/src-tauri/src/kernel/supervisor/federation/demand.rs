@@ -76,6 +76,7 @@ struct Scope {
     plan: Arc<BridgePlan>,
     source: Arc<str>,
     build: VerifiedBuild,
+    checked: zephyr_kernel_install::CheckedConfig,
     grant: watch::Receiver<()>,
     network: watch::Receiver<u64>,
     queue: mpsc::WeakSender<Request>,
@@ -125,11 +126,10 @@ impl Scope {
             if !active() {
                 return None;
             }
-            let mut checked = scope
-                .build
-                .recheck_helper(&scope.plan, &scope.source, &active)
+            let checked = scope
+                .checked
+                .renew_helper(&scope.plan, &scope.source, &active)
                 .ok()?;
-            checked.verify_for_admission().ok()?;
             if !active() {
                 return None;
             }
@@ -171,11 +171,13 @@ impl HelperQueue {
         applied: &AppliedConfig,
         plan: Arc<BridgePlan>,
         build: VerifiedBuild,
+        checked: zephyr_kernel_install::CheckedConfig,
         grant: watch::Receiver<()>,
     ) -> Option<Self> {
         let run = applied.run;
         let source = applied.text.effective();
         if !primary.bundled_current(run)
+            || !checked.checked_helper(&plan)
             || build.identity() != &plan.build().identity
             || applied.text.delivered().as_bytes() != plan.primary()
             || !plan.matches(source, plan.build())
@@ -189,6 +191,7 @@ impl HelperQueue {
             plan,
             source: Arc::from(source),
             build,
+            checked,
             grant,
             network: network::observe(),
             queue: requests.downgrade(),
