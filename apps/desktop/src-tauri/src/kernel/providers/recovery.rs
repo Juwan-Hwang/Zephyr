@@ -45,6 +45,15 @@ pub struct Binding {
 }
 
 impl Binding {
+    /// A verified preference edit supersedes the source host stamp. Profile
+    /// activations already carry the destination's committed stamp.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn committed_host(&self) -> Option<[u8; 32]> {
+        self.preference
+            .map(|change| change.after)
+            .or(self.host_revision)
+    }
+
     fn verify(&self, profile: &str, original: &[u8]) -> io::Result<()> {
         if profile != self.profile
             || self.source_revision != <[u8; 32]>::from(Sha256::digest(original))

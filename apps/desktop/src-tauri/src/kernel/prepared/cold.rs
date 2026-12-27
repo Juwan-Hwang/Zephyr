@@ -34,7 +34,7 @@ use zephyr_kernel_install::{read_provider_file, ProviderFile, VerifiedBuild};
 
 type Revision = [u8; 32];
 
-mod activation;
+pub(super) mod activation;
 pub(super) mod preference;
 
 #[cfg(test)]

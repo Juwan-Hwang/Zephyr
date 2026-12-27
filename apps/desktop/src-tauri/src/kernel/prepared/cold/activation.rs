@@ -41,7 +41,7 @@ pub(in crate::kernel::prepared) fn project(
         settings,
         &edit.previous,
         previous_choice,
-        KernelKind::Mihomo,
+        settings.kernel.for_profile(previous_choice).kind,
     )?;
     if old != edit.previous_host {
         return None;
@@ -105,6 +105,79 @@ fn decide(
     Ok(Some(previous))
 }
 
+// Projection can only preflight a previous managed delivery. The old
+// session's normal policy must still authorize launch after reversal.
+fn validate_return(
+    settings: &Settings,
+    binding: &Binding,
+    prior: &Binding,
+    previous_choice: Option<KernelKind>,
+    choice: Option<KernelKind>,
+) -> io::Result<()> {
+    let edit = binding.activation.as_ref().ok_or_else(denied)?;
+    if prior.profile != edit.previous
+        || prior.build.kind == KernelKind::Mihomo
+        || prior.build.kind != settings.kernel.for_profile(previous_choice).kind
+        || prior.committed_host() != Some(edit.previous_host)
+        || decide(settings, binding, previous_choice, choice, true)?.is_none()
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+pub(in crate::kernel::prepared) struct Return {
+    paths: super::AppPaths,
+    files: [super::ProviderFile; 2],
+    current: Binding,
+    prior: Binding,
+}
+
+impl Return {
+    pub(in crate::kernel::prepared) fn prepare(
+        app: &AppHandle,
+        current: &Binding,
+        prior: &Binding,
+        active: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
+        let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
+        let pin = |binding: &Binding| {
+            super::source(
+                &paths.profiles_dir,
+                &binding.profile,
+                binding.source_revision,
+                active,
+            )
+        };
+        let files = [pin(current)?, pin(prior)?];
+        let projection = Self {
+            paths,
+            files,
+            current: current.clone(),
+            prior: prior.clone(),
+        };
+        projection.confirm(app, prior)?;
+        Ok(projection)
+    }
+
+    pub(in crate::kernel::prepared) fn confirm(
+        &self,
+        app: &AppHandle,
+        prior: &Binding,
+    ) -> io::Result<()> {
+        if prior != &self.prior {
+            return Err(denied());
+        }
+        let old = family(&self.paths, &prior.profile).map_err(|_meta| denied())?;
+        let new = family(&self.paths, &self.current.profile).map_err(|_meta| denied())?;
+        let state = app.state::<SettingsState>();
+        let settings = state.0.try_lock().map_err(|_lock| denied())?;
+        validate_return(&settings, &self.current, prior, old, new)?;
+        drop(settings);
+        super::ProviderFile::confirm_batch(&self.files, &self.paths.profiles_dir)
+    }
+}
+
 pub(super) fn publish(app: &AppHandle, binding: &Binding, reverse: bool) -> io::Result<()> {
     let edit = binding.activation.as_ref().ok_or_else(denied)?;
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
@@ -127,6 +200,60 @@ pub(super) fn publish(app: &AppHandle, binding: &Binding, reverse: bool) -> io::
 mod tests {
     use super::*;
     use zephyr_kernel::{BuildIdentity, KernelVersion, Platform};
+
+    #[test]
+    fn profile_kernel_reversal_requires_the_committed_managed_host_and_both_choices() {
+        for previous in [KernelKind::Xray, KernelKind::SingBox] {
+            for target in [KernelKind::SingBox, KernelKind::Xray] {
+                let original = Settings {
+                    last_config: Some("first.yaml".into()),
+                    ..Settings::default()
+                };
+                let old = Some(previous);
+                let new = Some(target);
+                let previous_host = host_revision(&original, "first.yaml", old, previous).unwrap();
+                let edit = ProfileEdit {
+                    previous: "first.yaml".into(),
+                    previous_host,
+                };
+                let binding = Binding {
+                    profile: "second.yaml".to_owned(),
+                    build: Box::new(BuildIdentity {
+                        kind: target,
+                        version: KernelVersion::parse_token("1.0.0").unwrap(),
+                        platform: Platform::current(),
+                        executable_sha256: "a".repeat(64),
+                        archive_sha256: "b".repeat(64),
+                    }),
+                    scope: [1; 32],
+                    host_revision: project(&original, "second.yaml", new, target, old, &edit),
+                    activation: Some(edit),
+                    preference: None,
+                    source_revision: [2; 32],
+                    selection_revision: None,
+                    intent_revision: 2,
+                };
+                let mut prior = binding.clone();
+                prior.profile = "first.yaml".into();
+                prior.build.kind = previous;
+                prior.activation = None;
+                prior.host_revision = Some(previous_host);
+                let active = decide(&original, &binding, old, new, false)
+                    .unwrap()
+                    .unwrap();
+                assert!(validate_return(&active, &binding, &prior, old, new).is_ok());
+                assert!(validate_return(&original, &binding, &prior, old, new).is_err());
+                assert!(validate_return(&active, &binding, &prior, None, new).is_err());
+                assert!(validate_return(&active, &binding, &prior, old, None).is_err());
+                assert_eq!(
+                    super::previous_host(&active, "first.yaml", old, &binding),
+                    None
+                );
+                prior.host_revision = Some([0; 32]);
+                assert!(validate_return(&active, &binding, &prior, old, new).is_err());
+            }
+        }
+    }
 
     #[test]
     fn profile_kernel_activation_has_one_conditional_write_and_reversible_owner() {

@@ -40,6 +40,7 @@ pub(super) struct Undo {
 enum Destination {
     Previous(Standby),
     Reversing(Box<cold::ReturnToBundled>),
+    Managed(Standby, Box<cold::activation::Return>),
 }
 
 impl Undo {
@@ -66,7 +67,17 @@ impl Undo {
             RecoveryAccess::Managed { binding, .. }
                 if binding.preference.is_some() || binding.activation.is_some() =>
             {
-                if !matches!(fallback.access, RecoveryAccess::Bundled(_)) {
+                let reversible = match &fallback.access {
+                    RecoveryAccess::Bundled(_) => true,
+                    RecoveryAccess::Managed { binding: old, .. } => {
+                        binding.activation.as_ref().is_some_and(|edit| {
+                            edit.previous == old.profile
+                                && old.committed_host() == Some(edit.previous_host)
+                        })
+                    }
+                    RecoveryAccess::Native(_) => false,
+                };
+                if !reversible {
                     return Err(Issue::Recovery);
                 }
                 Some(binding.clone())
@@ -139,25 +150,35 @@ impl Undo {
         if tx.current() != Some(self.current) || tx.fallback != Some(old) {
             return Err(Issue::Stale);
         }
+        let authorize = |binding: &_| native::authorize(app, binding);
+        let check = FallbackCheck {
+            root: home,
+            key,
+            source: Some(&self.fallback),
+            authorize: &authorize,
+        };
         if let Some(binding) = &self.reversal {
             let active = || {
                 !user_stopped_since(self.base.stop_epoch)
                     && self.base.network == crate::kernel::supervisor::network::revision()
                     && Instant::now() < self.expires
             };
+            if let RecoveryAccess::Managed { binding: prior, .. } = &self.fallback.access {
+                let projection = cold::activation::Return::prepare(app, binding, prior, &active)
+                    .map_err(|_check| Issue::Stale)?;
+                let standby = check
+                    .prepare_with(store, old, Some(&|saved| projection.confirm(app, saved)))
+                    .map_err(|_check| Issue::Recovery)?;
+                return Ok(Destination::Managed(standby, Box::new(projection)));
+            }
             let standby = cold::ReturnToBundled::prepare(app, store, key, old, &active, binding)
                 .map_err(|_check| Issue::Recovery)?;
             return Ok(Destination::Reversing(Box::new(standby)));
         }
-        FallbackCheck {
-            root: home,
-            key,
-            source: Some(&self.fallback),
-            authorize: &|binding| native::authorize(app, binding),
-        }
-        .prepare(store, old)
-        .map(Destination::Previous)
-        .map_err(|_check| Issue::Recovery)
+        check
+            .prepare(store, old)
+            .map(Destination::Previous)
+            .map_err(|_check| Issue::Recovery)
     }
 
     fn admit(&self, app: &AppHandle, origin: &Origin, plan: Destination) -> Result<Standby, Issue> {
@@ -175,6 +196,14 @@ impl Undo {
             Destination::Reversing(plan) => plan
                 .admit(app, self.reversal.as_ref().ok_or(Issue::Stale)?, retiring)
                 .map_err(|_check| Issue::Stale),
+            Destination::Managed(plan, projection) => {
+                plan.confirm_with(
+                    Some(retiring),
+                    Some(&|saved| projection.confirm(app, saved)),
+                )
+                .map_err(|_check| Issue::Stale)?;
+                Ok(plan)
+            }
             Destination::Previous(plan) => {
                 plan.confirm(Some(retiring))
                     .map_err(|_check| Issue::Stale)?;

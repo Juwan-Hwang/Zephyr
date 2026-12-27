@@ -533,17 +533,11 @@ fn native_matches(current: &NativeBinding, old: &NativeBinding) -> bool {
 
 #[cfg(target_os = "linux")]
 fn managed_matches(current: &Binding, old: &Binding) -> bool {
-    let committed = |binding: &Binding| {
-        binding
-            .preference
-            .map(|change| change.after)
-            .or(binding.host_revision)
-    };
     current.profile == old.profile
         && current.source_revision == old.source_revision
         && current.build.kind == old.build.kind
         && current.scope == old.scope
-        && committed(current) == committed(old)
+        && current.committed_host() == old.committed_host()
         && current.selection_revision == old.selection_revision
 }
 
@@ -671,8 +665,27 @@ pub(crate) struct FallbackCheck<'a> {
     pub authorize: &'a dyn Fn(&NativeBinding) -> std::io::Result<()>,
 }
 
+// Only preflight may project a pending profile reversal. Never put a
+// projected policy into the standby or pass it to the process launcher.
+#[cfg(target_os = "linux")]
+type Projection<'a> = &'a dyn Fn(&Binding) -> std::io::Result<()>;
+
 impl FallbackCheck<'_> {
     pub(crate) fn prepare(&self, store: &Store, old: Snapshot) -> std::io::Result<Standby> {
+        self.prepare_with(
+            store,
+            old,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    pub(crate) fn prepare_with(
+        &self,
+        store: &Store,
+        old: Snapshot,
+        #[cfg(target_os = "linux")] projection: Option<Projection<'_>>,
+    ) -> std::io::Result<Standby> {
         use std::io::ErrorKind;
         let policy = self
             .source
@@ -680,6 +693,10 @@ impl FallbackCheck<'_> {
             .ok_or(ErrorKind::InvalidData)?;
         let file = store.hold_snapshot(old.id)?;
         let active = || matches!(store.stop_requested(), Ok(false));
+        #[cfg(target_os = "linux")]
+        if projection.is_some() && !matches!(policy.access, RecoveryAccess::Managed { .. }) {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let delivery = match &policy.access {
             #[cfg(target_os = "linux")]
             RecoveryAccess::Bundled(access) => {
@@ -706,7 +723,10 @@ impl FallbackCheck<'_> {
                 if saved.binding() != binding {
                     return Err(ErrorKind::InvalidData.into());
                 }
-                (access.authorize)(binding)?;
+                match projection {
+                    Some(check) => check(binding)?,
+                    None => (access.authorize)(binding)?,
+                }
                 let material = managed_material(
                     saved,
                     |b| VerifiedBuild::reopen(self.root, &b.build, Some(receipt)),
@@ -737,6 +757,22 @@ impl Standby {
     }
 
     pub(crate) fn confirm(&self, retiring: Option<super::OwnedPid>) -> std::io::Result<()> {
+        self.confirm_with(
+            retiring,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    pub(crate) fn confirm_with(
+        &self,
+        retiring: Option<super::OwnedPid>,
+        #[cfg(target_os = "linux")] projection: Option<Projection<'_>>,
+    ) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if projection.is_some() && !matches!(self.delivery, StandbyDelivery::Managed(..)) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
         let (files, sockets) = match &self.delivery {
             #[cfg(target_os = "linux")]
             StandbyDelivery::Bundled(plan, access) => {
@@ -746,7 +782,10 @@ impl Standby {
             StandbyDelivery::Native(plan) => (&plan.files, &plan.sockets),
             #[cfg(target_os = "linux")]
             StandbyDelivery::Managed(plan, access) => {
-                (access.authorize)(&plan.binding)?;
+                match projection {
+                    Some(check) => check(&plan.binding)?,
+                    None => (access.authorize)(&plan.binding)?,
+                }
                 plan.checked.verify_policy()?;
                 (&plan.files, &plan.sockets)
             }
