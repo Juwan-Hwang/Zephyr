@@ -5,7 +5,7 @@
  * Host commands unrelated to the kernel stay in api.js.
  */
 import { COMMANDS } from '@zephyr/shared';
-import { validRun, covers } from './kernel-client/session.js';
+import { confirmedStopped, validRun, covers } from './kernel-client/session.js';
 import {
     invoke, invokeWithStartTicket, refreshKernelSession, currentKernelSession,
     readingKernelSession, coreReplacementInProgress, canFollowRun, replaceControllerSession,
@@ -123,7 +123,7 @@ async function editPreference(change, preview) {
     const info = session?.info;
     if (editingPreference || readingKernelSession() || coreReplacementInProgress() || !info
         || info.runtimeUnconfirmed || info.profileOverrideKnown !== true
-        || (info.run === null ? info.evidence?.level !== 'stopped' : !validRun(info.run))) {
+        || (!confirmedStopped(info) && !validRun(info.run))) {
         throw new Error('KERNEL_PREFERENCE_BUSY');
     }
     if (change.action === 'set_federation' && info.nodeFederation !== change.previous) {
@@ -153,7 +153,7 @@ async function editPreference(change, preview) {
         const run = updated?.info.run;
         if (!updated || currentKernelSession() !== updated || coreReplacementInProgress()
             || (change.action === 'set_federation' && updated.info.nodeFederation !== change.enabled)
-            || (info.run ? !validRun(run) || !covers(run, info.run) || !covers(info.run, run) : run !== null || updated.info.runtimeUnconfirmed)) {
+            || (info.run ? !validRun(run) || !covers(run, info.run) || !covers(info.run, run) : !confirmedStopped(updated.info))) {
             throw new Error('KERNEL_PREFERENCE_STALE');
         }
         return result;
@@ -192,13 +192,14 @@ export function setProfileKernel(profile, kind) {
 /** A subscription card may be older than the session, or than another
  * profile edit. The host compares the stored family inside its write guard.
  * @param {string} profile @param {Family|null} before @param {Family|null} after
- * @param {import('./kernel-client/session.js').RunRef} run
+ * @param {import('./kernel-client/session.js').RunRef|null} run
  */
 export async function editInactiveKernel(profile, before, after, run) {
     const session = currentKernelSession();
     const live = session?.info.run;
-    if (!session || !validRun(run) || !validRun(live) || !covers(live, run) || !covers(run, live)
-        || session.activeConfig === profile || before === after) throw new Error('KERNEL_PREFERENCE_STALE');
+    const matches = run === null ? confirmedStopped(session?.info)
+        : validRun(run) && validRun(live) && covers(live, run) && covers(run, live);
+    if (!matches || !session || session.activeConfig === profile || before === after) throw new Error('KERNEL_PREFERENCE_STALE');
     return editPreference({ action: 'edit_inactive', profile, before, after });
 }
 

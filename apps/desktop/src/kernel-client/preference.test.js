@@ -328,3 +328,27 @@ it('submits an inactive edit with the previous value and refuses any handoff or 
     await expect(client.editInactiveKernel('home.yaml', null, 'sing-box', { ...run, apply: 0 })).rejects.toThrow('STALE');
     expect(invoke).toHaveBeenCalledTimes(3);
 });
+
+it.each([null, run])('saves and clears an inactive override without a handoff with run %o', async captured => {
+    const initial = live(captured);
+    Object.assign(initial.info, {
+        handoffTargets: [], activationTargets: [], kind: 'sing-box',
+        caps: { kind: 'sing-box', control: 'ClashSingBox' }, evidence: { level: captured ? 'managed_ready' : 'stopped' },
+    });
+    if (!captured) initial.controller = null;
+    const { client, invoke } = await setup(initial);
+    for (const [before, after] of [[null, 'sing-box'], ['sing-box', null]]) {
+        invoke.mockResolvedValueOnce(saved).mockResolvedValueOnce(initial);
+        await expect(client.editInactiveKernel('home.yaml', before, after, captured)).resolves.toEqual(saved);
+        expect(invoke.mock.calls).toEqual([
+            ['set_kernel_preference', { change: { action: 'edit_inactive', profile: 'home.yaml', before, after }, run: captured }],
+            ['get_kernel_session', undefined],
+        ]);
+        invoke.mockClear();
+    }
+    invoke.mockResolvedValueOnce({ ...live(), activeConfig: 'home.yaml' });
+    await client.refreshKernelSession();
+    await expect(client.editInactiveKernel('home.yaml', null, 'sing-box', captured)).rejects.toThrow('STALE');
+    await expect(client.editInactiveKernel('other.yaml', null, 'sing-box', null)).rejects.toThrow('STALE');
+    expect(invoke).toHaveBeenCalledTimes(1);
+});

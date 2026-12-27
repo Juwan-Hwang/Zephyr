@@ -322,22 +322,33 @@ fn wait_for_predecessor(
     }
 }
 
-fn claim(
+// Refuse a partial activation before taking any lifecycle guard. A retry
+// must resolve the intent and check fresh inputs. No plan ID leaves here.
+async fn claim(
     app: &AppHandle,
-    ready: &super::Ready,
+    ready: super::Ready,
+    text: Arc<AcceptedText>,
+) -> Result<(ManagedPlan, cold::LaunchAccess), super::check::Blocked> {
+    let id = Uuid::parse_str(&ready.plan_id).map_err(|_id| Issue::Stale)?;
+    let blocker = match ready.managed {
+        Some(review) => review.activation_blocker(),
+        None => Some(Issue::CheckOnly.into()),
+    };
+    if let Some(reason) = blocker {
+        PreparedChange::cancel(app, id)?;
+        return Err(reason);
+    }
+    let host = app.clone();
+    super::worker(move || verify(&host, id, text))
+        .await
+        .map_err(Into::into)
+}
+
+fn verify(
+    app: &AppHandle,
+    id: Uuid,
     text: Arc<AcceptedText>,
 ) -> Result<(ManagedPlan, cold::LaunchAccess), Issue> {
-    let id = Uuid::parse_str(&ready.plan_id).map_err(|_id| Issue::Stale)?;
-    // A cold launch has no interactive review either. Neither entry may
-    // silently promote an expired dependency or an incomplete translation.
-    if ready
-        .managed
-        .as_ref()
-        .is_none_or(managed::Review::needs_confirmation)
-    {
-        let _ = PreparedChange::cancel(app, id);
-        return Err(Issue::CheckOnly);
-    }
     let previews = app.state::<Previews>();
     let claim = previews.plans.claim(NATIVE, id.as_u128())?;
     let current = match &claim.candidate().delivery {
@@ -388,8 +399,13 @@ pub(super) async fn start(
         .prepare(request, None)
         .await
         .map_err(preparation_issue)?;
-    let host = app.clone();
-    let (plan, access) = super::worker(move || claim(&host, &ready, text)).await?;
+    let (plan, access) = claim(&app, ready, text).await.map_err(|blocker| {
+        if let super::check::Blocked::State(issue) = blocker {
+            issue
+        } else {
+            Issue::CheckOnly
+        }
+    })?;
     let outcome =
         super::worker(move || plan.run(&app, access).map_err(|_handoff| Issue::Recovery)).await?;
     let HandoffResult::Observing { run } = outcome else {
@@ -433,10 +449,9 @@ pub(super) async fn activate(
             .map_err(|issue| ActivationFailure::Blocked {
                 reason: issue.into(),
             })?;
-    let host = app.clone();
-    let (plan, access) = super::worker(move || claim(&host, &ready, text))
+    let (plan, access) = claim(&app, ready, text)
         .await
-        .map_err(blocked)?;
+        .map_err(|reason| ActivationFailure::Blocked { reason })?;
     tokio::task::spawn_blocking(move || plan.run(&app, access))
         .await
         .map_err(|_worker| ActivationFailure::Frozen)?

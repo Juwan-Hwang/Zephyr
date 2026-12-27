@@ -1,6 +1,6 @@
 // @ts-check
 import { cancelKernelPreflight, currentKernelSession, preflightKernelPreference, preflightKernelSwitch, setDefaultKernel, undoKernelSwitch } from '../../kernel-client.js';
-import { validRun } from '../../kernel-client/session.js';
+import { confirmedStopped, validRun } from '../../kernel-client/session.js';
 import { t } from '../../i18n.js';
 import { appStore } from '../state.js';
 import { Bus, Events } from '../events.js';
@@ -33,9 +33,10 @@ export function initKernelPreferences() {
         const session = currentKernelSession();
         if (!session || session.info !== appStore.get('kernelInfo')) return;
         const { info, activeConfig } = session;
-        if (info.runtimeUnconfirmed !== false || !validRun(info.run)) return;
+        const stopped = confirmedStopped(info);
+        if (info.runtimeUnconfirmed !== false || (!stopped && !validRun(info.run))) return;
         const current = () => generation === epoch && session === currentKernelSession();
-        if (info.canUndoSwitch === true) {
+        if (!stopped && info.canUndoSwitch === true) {
             const undo = document.createElement('button');
             undo.type = 'button';
             undo.className = 'btn btn-secondary mb-2';
@@ -59,11 +60,11 @@ export function initKernelPreferences() {
             root.hidden = false;
         }
         if (info.profileOverrideKnown !== true || !Array.isArray(info.families)
-            || !Array.isArray(info.handoffTargets) || info.native || !activeConfig) return;
+            || info.native || (!stopped && (!Array.isArray(info.handoffTargets) || !activeConfig))) return;
         /** @type {Family[]} */
         const families = info.families.filter((/** @type {Family} */ f) => typeof f?.kind === 'string' && f.kind && f.displayName);
-        const targets = families.filter(f => info.handoffTargets.includes(f.kind) && f.kind !== info.kind);
-        const independent = info.profileOverride !== null;
+        const targets = stopped ? [] : families.filter(f => info.handoffTargets.includes(f.kind) && f.kind !== info.kind);
+        const independent = stopped || info.profileOverride !== null;
         const defaults = (independent ? families.filter(f => f.independentDefault) : targets).filter(f => f.kind !== info.default?.kind);
         if (!targets.length && !defaults.length) return;
         const details = document.createElement('details');
@@ -97,7 +98,7 @@ export function initKernelPreferences() {
             const save = independent && scope.value === 'default';
             for (const item of scope.value === 'default' ? defaults : targets) add(family, item.kind, item.displayName);
             submit.textContent = t(save ? 'save' : 'ruleLibraryPreview');
-            hint.textContent = save ? t('kernelDefaultOnly') : t('kernelPreviewHint');
+            hint.textContent = stopped ? t('kernelStopped') : save ? t('kernelDefaultOnly') : t('kernelPreviewHint');
         };
         scope.addEventListener('change', choose);
         choose();
@@ -115,6 +116,7 @@ export function initKernelPreferences() {
                 }).finally(() => { if (current()) disable(false); });
                 return;
             }
+            if (stopped || !activeConfig) { disable(false); return; }
             discard = reviewSwitch(review, current, async signal => {
                 try {
                     const prepared = action === 'switch' ? await preflightKernelSwitch(kind, info.run, signal)

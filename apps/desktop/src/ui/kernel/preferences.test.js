@@ -16,14 +16,14 @@ const ready = {
     managed: { intent: 'activate', selectorDefaults: { status: 'compared', changed: 1, missing: 0 }, dropped: 0 },
 };
 let dispose;
-function mount(override = {}) {
+function mount(override = {}, activeConfig = 'private.yaml') {
     const info = {
         families: ['first', 'next', 'other', 'unknown'].map(kind => ({ kind, displayName: '<i>' + kind, independentDefault: ['first', 'next'].includes(kind) })),
         native: false, kind: 'first', handoffTargets: ['next', 'other'], default: { kind: 'first' },
         run, profileOverrideKnown: true, profileOverride: null, runtimeUnconfirmed: false, ...override,
     };
     client.cancelKernelPreflight.mockResolvedValue(true);
-    client.currentKernelSession.mockReturnValue({ info, activeConfig: 'private.yaml' });
+    client.currentKernelSession.mockReturnValue({ info, activeConfig });
     appStore.set('kernelInfo', info);
     document.body.innerHTML = '<div id="kernel-preferences"></div>';
     dispose = initKernelPreferences();
@@ -125,4 +125,16 @@ it('discards an unrelated target and never shows it as an actionable restart', a
     expect(client.cancelKernelPreflight.mock.calls).toEqual([['local-id']]);
     expect(client.switchKernel).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith('kernelExtOperationError', 'error');
+});
+
+it('offers only independent defaults while stopped, without a profile or live actions', async () => {
+    const { scope, family, submit } = mount({ run: null, evidence: { level: 'stopped' }, canUndoSwitch: true }, null);
+    expect([...scope.options].map(item => item.value)).toEqual(['default']);
+    expect([...family.options].map(item => item.value)).toEqual(['next']);
+    expect(document.querySelector('p').textContent).toBe('kernelStopped');
+    client.setDefaultKernel.mockResolvedValue({ status: 'saved' });
+    submit.click();
+    await vi.waitFor(() => expect(submit.disabled).toBe(false));
+    expect(client.setDefaultKernel.mock.calls).toEqual([['next']]);
+    expect(client.preflightKernelPreference).not.toHaveBeenCalled();
 });

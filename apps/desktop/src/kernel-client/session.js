@@ -9,6 +9,13 @@ export function validRun(run) {
         && Number.isSafeInteger(run.apply) && run.apply >= 0;
 }
 
+/** A missing generation by itself may also mean unknown ownership.
+ * @param {any} info
+ */
+export function confirmedStopped(info) {
+    return info?.run === null && info.runtimeUnconfirmed === false && info.evidence?.level === 'stopped';
+}
+
 /** One WebView belongs to a single application process. Never order UUIDs.
  * @param {RunRef} candidate @param {RunRef} previous
  */

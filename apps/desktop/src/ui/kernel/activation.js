@@ -2,7 +2,7 @@
 import { activateExtensionProfile, currentKernelSession, listKernels } from '../../kernel-client.js';
 import { t } from '../../i18n.js';
 import { Bus, Events } from '../events.js';
-import { showNotification } from '../notifications.js';
+import { showConfirmModal, showNotification } from '../notifications.js';
 import { transferProgress } from './progress.js';
 
 /** Each switch owns only its preparation ticket. Cancelling here never
@@ -45,8 +45,53 @@ function progress(kind, controller) {
     };
 }
 
+/** Only counts and known categories may reach this dialog. The host has
+ * already discarded the plan. Retry starts at intent resolution again.
+ * @param {any} reason
+ */
+function repairMessage(reason) {
+    const loss = reason?.profile_loss;
+    const audit = reason?.audit;
+    const lines = [];
+    if (loss && typeof loss.retain === 'boolean'
+        && [loss.dropped, loss.stale, loss.impacts].every(n => Number.isSafeInteger(n) && n >= 0)) {
+        if (loss.dropped) lines.push(t('kernelExtDropped', { n: loss.dropped }));
+        if (loss.stale) lines.push(t('kernelExtStale', { n: loss.stale }));
+        if (loss.impacts) lines.push(t('kernelExtImpacts', { n: loss.impacts }));
+        if (loss.retain && !lines.length) lines.push(t('kernelExtIncomplete'));
+    } else if (audit?.section === 'rule' && Number.isSafeInteger(audit.index) && audit.index >= 0
+        && ['implicit_direct', 'protection_lost', 'rejection_weakened', 'rule_target_lost', 'path_unknown'].includes(audit.code)) {
+        lines.push(t('kernelExtUnsafeRule', { n: audit.index + 1 }));
+    }
+    return lines.join(' · ');
+}
+
 /** @param {string} profile */
 export async function activateWithProgress(profile) {
+    const before = currentKernelSession();
+    for (;;) {
+        try {
+            return await attempt(profile);
+        } catch (error) {
+            const reason = error && typeof error === 'object' && 'reason' in error ? error.reason : null;
+            const message = repairMessage(reason);
+            if (message && before && before === currentKernelSession()) {
+                const retry = await showConfirmModal(t('kernelExtIncomplete'), message, { confirmText: t('kernelExtRetry') });
+                if (before !== currentKernelSession()) throw new Error(t('kernelExtOperationError'));
+                if (!retry) return { session: before, fallbackOccurred: true };
+                continue;
+            }
+            const state = reason && typeof reason === 'object' && 'state' in reason ? reason.state : null;
+            if (state === 'rebuild_profile') throw new Error(t('kernelReapplyProfile'));
+            if (state === 'build') throw new Error(t('kernelExtRepair'));
+            if (state === 'missing_build') throw new Error(t('kernelExtMissing'));
+            throw new Error(t('kernelExtOperationError'));
+        }
+    }
+}
+
+/** @param {string} profile */
+async function attempt(profile) {
     const controller = new AbortController();
     const before = currentKernelSession();
     /** @type {(() => void) | undefined} */
@@ -66,14 +111,7 @@ export async function activateWithProgress(profile) {
             showNotification(t('kernelRolledBack'), 'warning');
             return { session: current, fallbackOccurred: true };
         }
-        // A profile or transport can supply arbitrary error text. Display
-        // only locally translated categories, including in tray notifications.
-        const reason = error && typeof error === 'object' && 'reason' in error ? error.reason : null;
-        const state = reason && typeof reason === 'object' && 'state' in reason ? reason.state : null;
-        if (state === 'rebuild_profile') throw new Error(t('kernelReapplyProfile'));
-        if (state === 'build') throw new Error(t('kernelExtRepair'));
-        if (state === 'missing_build') throw new Error(t('kernelExtMissing'));
-        throw new Error(t('kernelExtOperationError'));
+        throw error;
     } finally {
         close?.();
     }

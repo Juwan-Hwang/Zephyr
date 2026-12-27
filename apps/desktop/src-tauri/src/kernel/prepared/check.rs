@@ -38,6 +38,13 @@ pub(crate) enum Intent {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Blocked {
     State(Issue),
+    #[cfg(target_os = "linux")]
+    ProfileLoss {
+        dropped: usize,
+        stale: usize,
+        impacts: usize,
+        retain: bool,
+    },
     UnsupportedTarget,
     Source,
     DnsEnhancedMode,

@@ -106,12 +106,21 @@ pub(super) struct Review {
 
 impl Review {
     #[cfg(target_os = "linux")]
-    pub(super) fn needs_confirmation(&self) -> bool {
-        self.intent != Intent::Activate
-            || self.retain
+    pub(super) fn activation_blocker(&self) -> Option<super::check::Blocked> {
+        use super::check::Blocked;
+        if self.intent != Intent::Activate {
+            return Some(Issue::CheckOnly.into());
+        }
+        (self.retain
             || self.dropped > 0
             || !self.stale_seconds.is_empty()
-            || !self.impacts.is_empty()
+            || !self.impacts.is_empty())
+        .then_some(Blocked::ProfileLoss {
+            dropped: self.dropped,
+            stale: self.stale_seconds.len(),
+            impacts: self.impacts.len(),
+            retain: self.retain,
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -498,7 +507,7 @@ mod tests {
     #[test]
     fn automatic_profile_start_requires_an_unqualified_activation() {
         let mut review = Review::routed(Intent::Activate, 1, 0);
-        assert!(!review.needs_confirmation());
+        assert!(review.activation_blocker().is_none());
         let changes: [fn(&mut Review); 5] = [
             |r| r.intent = Intent::Check,
             |r| r.retain = true,
@@ -508,7 +517,19 @@ mod tests {
         ];
         for change in changes {
             change(&mut review);
-            assert!(review.needs_confirmation());
+            let reason = review.activation_blocker().expect("unsafe launch");
+            let value = serde_json::to_value(reason).unwrap();
+            if review.intent == Intent::Activate {
+                assert_eq!(
+                    value,
+                    serde_json::json!({"profile_loss": {
+                        "dropped": review.dropped, "stale": review.stale_seconds.len(),
+                        "impacts": review.impacts.len(), "retain": review.retain,
+                    }})
+                );
+            } else {
+                assert_eq!(value, serde_json::json!({"state":"check_only"}));
+            }
             review = Review::routed(Intent::Activate, 1, 0);
         }
     }

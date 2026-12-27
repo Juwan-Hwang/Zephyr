@@ -1,6 +1,6 @@
 // @ts-check
 import { editInactiveKernel } from '../../kernel-client.js';
-import { validRun } from '../../kernel-client/session.js';
+import { confirmedStopped, validRun } from '../../kernel-client/session.js';
 import { t } from '../../i18n.js';
 import { appStore } from '../state.js';
 import { showNotification } from '../notifications.js';
@@ -11,13 +11,12 @@ import { showNotification } from '../notifications.js';
  */
 export function inactiveKernelEditor(name, before, refresh) {
     const info = appStore.get('kernelInfo');
-    if (!info || info.runtimeUnconfirmed !== false || !validRun(info.run) || info.native
-        || info.profileOverrideKnown !== true || !Array.isArray(info.families)
-        || !Array.isArray(info.activationTargets) || !info.activationTargets.length) return null;
+    if (!info || info.runtimeUnconfirmed !== false || info.native || info.profileOverrideKnown !== true
+        || (!validRun(info.run) && !confirmedStopped(info)) || !Array.isArray(info.families)) return null;
     const choices = new Map();
     for (const family of info.families) {
         if (typeof family?.kind !== 'string' || !family.kind || typeof family.displayName !== 'string') continue;
-        if (family.independentDefault === true && (family.kind === info.kind || info.activationTargets.includes(family.kind))) {
+        if (family.independentDefault === true) {
             choices.set(family.kind, family.displayName);
         }
     }

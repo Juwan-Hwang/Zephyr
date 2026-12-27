@@ -35,6 +35,9 @@ describe('translations', () => {
                 expect(messages[key], locale + ' ' + key).toBeTruthy();
                 if (locale !== 'en') expect(messages[key]).not.toBe(translations.en[key]);
             }
+            for (const field of ['Dropped', 'Stale', 'Impacts', 'UnsafeRule']) {
+                expect(messages['kernelExt' + field]).toContain('@@n@@');
+            }
             expect(messages.kernelExtDownloading).toContain('@@percent@@');
             for (const field of ['changed', 'missing', 'dropped']) {
                 expect(messages.kernelChoiceCounts).toContain('@@' + field + '@@');
