@@ -219,10 +219,10 @@ impl KernelInfo {
     async fn attribute(
         &mut self,
         app: tauri::AppHandle,
-        profile: Option<String>,
+        active_profile: Option<String>,
         state: &CoreState,
     ) -> Result<(), &'static str> {
-        let Some(profile) = profile else {
+        let Some(profile) = active_profile else {
             self.profile_override_known = !self.runtime_unconfirmed;
             return Ok(());
         };
@@ -610,6 +610,7 @@ pub(crate) async fn get_kernel_info(
             .map_err(|_error| "Kernel state unavailable")?;
         let info = KernelInfo::snapshot(&core, default);
         let profile = info.profile(&core);
+        drop(core);
         (info, profile)
     };
     info.attribute(app, profile, &state).await?;

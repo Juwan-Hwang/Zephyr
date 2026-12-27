@@ -337,10 +337,14 @@ impl From<Child> for ManagedChild {
         let identity = macos_root::identity(child.id());
         #[cfg(target_os = "windows")]
         let identity = windows::identity(&child);
+        #[cfg(target_os = "windows")]
+        let handle = ProcessHandle::from(child);
+        #[cfg(not(target_os = "windows"))]
+        let handle = child;
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let identity = None;
         Self(Arc::new(Mutex::new(Process {
-            child: child.into(),
+            child: handle,
             identity,
             registration: None,
             checked: None,

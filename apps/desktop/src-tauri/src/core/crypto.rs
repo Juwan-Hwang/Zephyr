@@ -991,8 +991,8 @@ fn has_unsupported_family(bytes: &[u8]) -> bool {
         .get("configs")
         .or_else(|| value.get(0))
         .and_then(serde_json::Value::as_object);
-    records.is_some_and(|records| {
-        records.values().any(|record| {
+    records.is_some_and(|configs| {
+        configs.values().any(|record| {
             record
                 .get("kernel")
                 .or_else(|| record.get(6))

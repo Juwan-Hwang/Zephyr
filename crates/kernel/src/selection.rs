@@ -1,6 +1,8 @@
 //! Resolve a user's requested change against backend-owned profile facts.
 //! A target describes work to prepare. It never authorizes a write or a launch.
 use crate::{KernelKind, KernelSelection};
+mod edit;
+pub use edit::{PreferenceEdit, Preferences, Write};
 
 /// Canonical profile name and its stored family, both read by the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
