@@ -1545,7 +1545,7 @@ mod tests {
     #[test]
     fn fresh_profile_must_prove_remembered_member_before_first_use() -> Result<(), PathIssue> {
         let (audit, choices) = bound(SOURCE)?
-            .finish_profile(Some(("G", "DIRECT")))
+            .finish_profile(Some((Some("G"), "DIRECT")))
             .map_err(|_audit| PathIssue::Graph)?;
         let pair = choices.first().ok_or(PathIssue::Graph)?.pair();
         assert_eq!((pair.group, pair.member), ("G", "DIRECT"));
@@ -1554,7 +1554,18 @@ mod tests {
             .finish(&choices)
             .map_err(|_audit| PathIssue::Graph)?;
         assert!(audit.bytes() == replay.bytes());
-        for missing in [("G", "B"), ("other", "DIRECT")] {
+        let (inferred, _) = bound(SOURCE)?
+            .finish_profile(Some((None, "DIRECT")))
+            .map_err(|_| PathIssue::Graph)?;
+        assert!(audit.bytes() == inferred.bytes());
+        let ambiguous = SOURCE.replace(
+            "[{type: select",
+            "[{type: select, name: Other, proxies: [DIRECT]}, {type: select",
+        );
+        assert!(bound(&ambiguous)?
+            .finish_profile(Some((None, "DIRECT")))
+            .is_err());
+        for missing in [(Some("G"), "B"), (Some("other"), "DIRECT"), (None, "B")] {
             assert!(bound(SOURCE)?.finish_profile(Some(missing)).is_err());
         }
         Ok(())

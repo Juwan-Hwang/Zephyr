@@ -293,7 +293,7 @@ impl Store {
 pub enum Selections {
     /// A new profile can name a remembered path but cannot supply a receipt.
     #[cfg(target_os = "linux")]
-    Profile(Option<(String, String)>),
+    Profile(Option<(Option<String>, String)>),
     Managed(Arc<[managed::VerifiedSelection]>),
     Bundled(Arc<managed::BundledSelections>),
 }

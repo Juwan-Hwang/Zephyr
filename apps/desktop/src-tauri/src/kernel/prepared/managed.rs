@@ -305,7 +305,7 @@ impl Operation {
                     {
                         let pair = saved
                             .as_ref()
-                            .map(|(group, member)| (group.as_str(), member.as_str()));
+                            .map(|(group, member)| (group.as_deref(), member.as_str()));
                         zephyr_kernel::xray::render::profile_input(
                             &request.input.source,
                             speed.as_ref(),

@@ -143,7 +143,7 @@ impl KeyInputs {
             super::Selections::Profile(saved) => {
                 let pair = saved
                     .as_ref()
-                    .map(|(group, member)| (group.as_str(), member.as_str()));
+                    .map(|(group, member)| (group.as_deref(), member.as_str()));
                 let (audit, verified) = bound.finish_profile(pair).map_err(Issue::Audit)?;
                 (audit, verified.into())
             }

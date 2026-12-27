@@ -65,7 +65,7 @@ pub(crate) fn serialize(doc: &Value) -> Option<String> {
 pub fn profile_input(
     effective: &str,
     speed: Option<&SpeedTest<'_>>,
-    remembered: Option<(&str, &str)>,
+    remembered: Option<(Option<&str>, &str)>,
 ) -> Option<(String, u16, BTreeMap<usize, usize>)> {
     let (doc, mixed) = document(effective, speed)?;
     if crate::mihomo::configured_mode(doc.as_mapping()?)? != crate::control::Mode::Rule {
@@ -73,6 +73,7 @@ pub fn profile_input(
     }
     let mut pins = BTreeMap::new();
     if let Some((group, member)) = remembered {
+        let group = group.or_else(|| crate::mihomo::remembered_group(&doc, member, false))?;
         let (index, entry) = unique(
             doc.get("proxy-groups")?.as_sequence()?,
             |entry| entry.get("name")?.as_str(),
@@ -117,8 +118,16 @@ rules: ['MATCH,Pick']
         assert_eq!(port, 7892);
         assert!(choices.is_empty());
         assert!(text.contains("MATCH,Pick") && !text.contains("private"));
-        let pinned = |source: &str| profile_input(source, None, Some(("Pick", "Remote")));
+        let pinned = |source: &str| profile_input(source, None, Some((Some("Pick"), "Remote")));
         assert_eq!(pinned(DOC).ok_or("saved")?.2, BTreeMap::from([(0, 1)]));
+        let infer = |source: &str| profile_input(source, None, Some((None, "Remote")));
+        assert_eq!(infer(DOC).ok_or("inferred")?.2, BTreeMap::from([(0, 1)]));
+        let ambiguous = DOC.replace(
+            "[{name: Pick",
+            "[{name: Other, type: select, proxies: [Remote]}, {name: Pick",
+        );
+        assert!(infer(&ambiguous).is_none());
+        assert!(pinned(&ambiguous).is_some());
         for invalid in [
             DOC.replace("Remote", "Different"),
             DOC.replace("DIRECT", "Remote"),

@@ -22,7 +22,7 @@ use zephyr_kernel::{Flavor, KernelKind};
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Remembered {
-    group: String,
+    group: Option<String>,
     node: String,
 }
 
@@ -31,7 +31,12 @@ fn selections(settings: &Settings, profile: &str) -> Result<providers::Selection
         return Ok(providers::Selections::Profile(None));
     };
     let saved: Remembered = serde_json::from_str(value).map_err(|_| Issue::Selection)?;
-    if saved.group.trim().is_empty() || saved.node.trim().is_empty() {
+    if saved
+        .group
+        .as_deref()
+        .is_some_and(|name| name.trim().is_empty())
+        || saved.node.trim().is_empty()
+    {
         return Err(Issue::Selection);
     }
     Ok(providers::Selections::Profile(Some((
@@ -230,6 +235,26 @@ pub(super) async fn start(
 mod tests {
     use super::*;
     use zephyr_kernel::KernelSelection;
+
+    #[test]
+    fn node_only_memory_accepts_null_or_absent_group_but_not_an_empty_label() {
+        let mut settings = Settings::default();
+        let name = "home.yaml";
+        for raw in [r#"{"node":"a","group":null}"#, r#"{"node":"a"}"#] {
+            settings
+                .last_proxy_selection
+                .insert(name.to_owned(), raw.to_owned());
+            assert!(
+                matches!(selections(&settings, name), Ok(providers::Selections::Profile(Some((None, node)))) if node == "a")
+            );
+        }
+        for raw in [r#"{"node":"a","group":" "}"#, r#"{"group":null,"node":""}"#] {
+            settings
+                .last_proxy_selection
+                .insert(name.to_owned(), raw.to_owned());
+            assert!(selections(&settings, name).is_err());
+        }
+    }
 
     #[test]
     fn cold_activation_is_scoped_to_the_stored_profile_and_resolved_family() {

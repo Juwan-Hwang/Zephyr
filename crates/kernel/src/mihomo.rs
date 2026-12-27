@@ -290,6 +290,30 @@ impl Mihomo {
     }
 }
 
+/// A node-only memory is usable only in a single source selector. Never
+/// infer intent from a synthetic GLOBAL, a diagnostic group or a default
+/// chosen by a translator after it dropped another group.
+#[cfg(any(feature = "singbox", feature = "xray"))]
+pub(crate) fn remembered_group<'a>(
+    source: &'a serde_yaml::Value,
+    member: &str,
+    diagnostic: bool,
+) -> Option<&'a str> {
+    let mut found = None;
+    for entry in source.get("proxy-groups")?.as_sequence()? {
+        let name = entry.get("name")?.as_str()?;
+        if (diagnostic && name == speed::GROUP) || entry.get("type")?.as_str()? != "select" {
+            continue;
+        }
+        for item in entry.get("proxies")?.as_sequence()? {
+            if item.as_str()? == member && found.replace(name).is_some() {
+                return None;
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

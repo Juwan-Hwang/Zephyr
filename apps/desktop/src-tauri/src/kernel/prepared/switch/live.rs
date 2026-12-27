@@ -287,7 +287,7 @@ rules: ['MATCH,Pick']\n",
         settings.kernel.kind = KernelKind::Xray;
         settings.last_proxy_selection.insert(
             profile.to_owned(),
-            r#"{"group":"Pick","node":"aa"}"#.to_owned(),
+            r#"{"group":null,"node":"aa"}"#.to_owned(),
         );
     }
     let start =

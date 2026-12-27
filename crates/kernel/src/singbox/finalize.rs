@@ -270,13 +270,33 @@ impl BoundRules {
     /// against the full source and delivery graph before its first use.
     pub fn finish_profile(
         self,
-        remembered: Option<(&str, &str)>,
+        remembered: Option<(Option<&str>, &str)>,
     ) -> Result<(AuditedConfig, Vec<VerifiedSelection>), AuditIssue> {
-        let choice = remembered.map(|(group, member)| Selection {
-            group,
-            member,
-            origin: super::paths::SelectionOrigin::Remembered,
-        });
+        let inferred;
+        let choice = if let Some((group, member)) = remembered {
+            let group = if let Some(explicit) = group {
+                explicit
+            } else {
+                inferred = crate::mihomo::remembered_group(
+                    &self.managed.0.source,
+                    member,
+                    self.managed.2.is_some(),
+                )
+                .ok_or(AuditIssue::Path(PathIssue::Selection(
+                    0,
+                    ImpactCode::SelectionLost,
+                )))?
+                .to_owned();
+                &inferred
+            };
+            Some(Selection {
+                group,
+                member,
+                origin: super::paths::SelectionOrigin::Remembered,
+            })
+        } else {
+            None
+        };
         let pairs = choice.as_slice();
         self.finish_with(pairs, |graph| graph.record(pairs))
     }
