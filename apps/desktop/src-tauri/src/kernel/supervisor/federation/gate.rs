@@ -132,11 +132,55 @@ impl Gate {
         let mut response = Vec::with_capacity(2 + answer.len());
         response.extend(length.to_be_bytes());
         response.extend(answer);
+        write_response(&socket, &response, usize::MAX, || {
+            self.primary.current() && (!ready || permit.as_ref().is_some_and(HelperPermit::current))
+        })
+        .await
+    }
+}
+
+async fn write_response(
+    socket: &TcpStream,
+    response: &[u8],
+    max_chunk: usize,
+    current: impl Fn() -> bool,
+) -> Option<()> {
+    let mut offset = 0;
+    while offset < response.len() {
         socket.writable().await.ok()?;
-        if !self.primary.current() || ready && !permit.as_ref()?.current() {
+        if !current() {
             return None;
         }
-        // No await between the final generation check and sending the frame.
-        (socket.try_write(&response).ok()? == response.len()).then_some(())
+        let end = offset.saturating_add(max_chunk.max(1)).min(response.len());
+        match socket.try_io(tokio::io::Interest::WRITABLE, || {
+            socket.try_write(&response[offset..end])
+        }) {
+            Ok(0) => return None,
+            Ok(written) => offset += written,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn completes_a_frame_across_forced_short_writes() -> std::io::Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut peer = TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await?;
+        let expected = b"\0\x05ready";
+        assert!(write_response(&socket, expected, 1, || true)
+            .await
+            .is_some());
+        let mut received = vec![0; expected.len()];
+        peer.read_exact(&mut received).await?;
+        assert_eq!(received, expected);
+        Ok(())
     }
 }
