@@ -38,6 +38,24 @@ describe('direct Clash controller', () => {
         expect(invoke).toHaveBeenLastCalledWith('check_kernel_update', { kind: 'sing-box' });
     });
 
+    it('keeps Windows service connection and lifecycle out of inventory and accepts no paths', async () => {
+        const invoke = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce({ state: 'not_installed' })
+            .mockResolvedValueOnce({ state: 'ready' }).mockResolvedValueOnce(true);
+        vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+        vi.resetModules();
+        const bridge = await import('../kernel-client.js');
+        await bridge.listKernels();
+        expect(invoke).toHaveBeenCalledTimes(1);
+        expect(await bridge.connectTunService()).toEqual({ state: 'not_installed' });
+        expect(await bridge.installTunService()).toEqual({ state: 'ready' });
+        expect(await bridge.uninstallTunService()).toBe(true);
+        expect(invoke.mock.calls.slice(1)).toEqual([
+            ['get_tun_service_status', undefined],
+            ['install_tun_service', undefined],
+            ['uninstall_tun_service', undefined],
+        ]);
+    });
+
     it('identifies installations by family and cancels only the issued ticket', async () => {
         const invoke = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce('ticket').mockResolvedValueOnce(true);
         vi.stubGlobal('__TAURI_INTERNALS__', { invoke });

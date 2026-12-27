@@ -134,6 +134,20 @@ export function listKernels() {
     return invoke(COMMANDS.LIST_KERNELS);
 }
 
+/** A connection attempt can start an installed Windows service. Only call
+ * on an explicit request. Inventory and preflight must stay read-only. */
+export function connectTunService() {
+    return invoke(COMMANDS.GET_TUN_SERVICE_STATUS);
+}
+
+export function installTunService() {
+    return invoke(COMMANDS.INSTALL_TUN_SERVICE);
+}
+
+export function uninstallTunService() {
+    return invoke(COMMANDS.UNINSTALL_TUN_SERVICE);
+}
+
 /** @param {string} kind */
 export function checkKernelUpdate(kind) {
     return invoke(COMMANDS.CHECK_KERNEL_UPDATE, { kind });

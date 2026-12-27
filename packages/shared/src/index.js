@@ -106,6 +106,9 @@ const tunCommands = {
     KILL_ALL_AS_ROOT: "kill_all_mihomo_as_root_cmd",
     DISABLE_CMD: "disable_tun_cmd",
     GRANT_LINUX_PERMISSION: "grant_linux_tun_permission",
+    GET_TUN_SERVICE_STATUS: "get_tun_service_status",
+    INSTALL_TUN_SERVICE: "install_tun_service",
+    UNINSTALL_TUN_SERVICE: "uninstall_tun_service",
     // Windows: TUN needs an elevated process, so the app relaunches itself
     // through UAC (the counterpart of the two commands above).
     IS_PROCESS_ELEVATED: "is_process_elevated",
