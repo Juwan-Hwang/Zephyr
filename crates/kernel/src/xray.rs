@@ -11,6 +11,24 @@ mod routes;
 
 use crate::{BuildFeatures, BuildIdentity, KernelKind, KernelVersion, Platform, ProbeSpec};
 
+/// Platform ceiling only. No installation grants live write authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BalancerAccess {
+    RequiresRuntimeVerification,
+    NoPrivateTransport,
+}
+
+impl BalancerAccess {
+    #[must_use]
+    pub const fn for_platform(platform: Platform) -> Self {
+        match platform {
+            Platform::Linux | Platform::MacOs => Self::RequiresRuntimeVerification,
+            Platform::Windows => Self::NoPrivateTransport,
+        }
+    }
+}
+
 pub(crate) const PROBE: ProbeSpec = ProbeSpec {
     version_args: &["version"],
     check_args: &["run", "-test", "-c", "config.json"],
@@ -54,6 +72,20 @@ fn parse_features(stdout: &str, expected: &BuildIdentity, arch: &str) -> Option<
 mod tests {
     use super::*;
     use crate::extension::pinned_plan_for;
+
+    #[test]
+    fn private_control_is_never_an_installed_capability() {
+        assert_eq!(
+            BalancerAccess::for_platform(Platform::Windows),
+            BalancerAccess::NoPrivateTransport
+        );
+        for platform in [Platform::Linux, Platform::MacOs] {
+            assert_eq!(
+                BalancerAccess::for_platform(platform),
+                BalancerAccess::RequiresRuntimeVerification
+            );
+        }
+    }
 
     #[test]
     fn pinned_desktop_builds_have_complete_members_and_no_implicit_rpc_grants(

@@ -25,6 +25,19 @@ function mount() {
     return document.getElementById('kernel-extensions');
 }
 
+it('explains unavailable balancer controls independently of installation status', async () => {
+    const root = mount();
+    api.list.mockResolvedValue([
+        { kind: 'example', installed: true, balancerAccess: 'no_private_transport' },
+        { kind: 'another', installed: false, balancerAccess: 'requires_runtime_verification' },
+    ]);
+    const dispose = initKernelExtensions();
+    await vi.waitFor(() => expect(root.children).toHaveLength(2));
+    expect(root.firstElementChild.textContent).toContain('kernelExtNoPrivateTransport');
+    expect(root.lastElementChild.textContent).not.toContain('kernelExtNoPrivateTransport');
+    dispose();
+});
+
 it('lists only extensions and starts the pinned install operation', async () => {
     const root = mount();
     api.list.mockResolvedValue([

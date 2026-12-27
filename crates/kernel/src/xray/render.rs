@@ -3,10 +3,11 @@
 use super::{
     control::Group,
     groups::{Issue, Projection, Target},
+    BalancerAccess,
 };
 use crate::{
     compat::{renderer_supports, Compatibility},
-    BuildFeatures, KernelKind, Platform,
+    BuildFeatures, KernelKind,
 };
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
@@ -281,7 +282,11 @@ pub fn prepare(
     {
         return Err(Failure::Build);
     }
-    if mixed == 0 || (build.identity.platform == Platform::Windows && socket.is_some()) {
+    if mixed == 0
+        || (socket.is_some()
+            && BalancerAccess::for_platform(build.identity.platform)
+                == BalancerAccess::NoPrivateTransport)
+    {
         return Err(Failure::Host);
     }
     let mut config = decode(text, mixed)?;
@@ -337,7 +342,7 @@ pub fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BuildIdentity, KernelVersion};
+    use crate::{BuildIdentity, KernelVersion, Platform};
 
     const SOURCE: &str = r"
 proxies:
@@ -410,6 +415,16 @@ rules:
         }
         let restricted = prepare(SOURCE, &build, 7891, None, &BTreeMap::new())?;
         assert!(restricted.controls().is_empty());
+        let mut windows = build;
+        windows.identity.platform = Platform::Windows;
+        assert_eq!(
+            prepare(SOURCE, &windows, 7891, Some(socket), &BTreeMap::new()).err(),
+            Some(Failure::Host)
+        );
+        let restricted = prepare(SOURCE, &windows, 7891, None, &BTreeMap::new())?;
+        let doc: Value =
+            serde_json::from_slice(restricted.bytes()).map_err(|_error| Failure::Output)?;
+        assert!(doc.get("api").is_none() && restricted.controls().is_empty());
         Ok(())
     }
 

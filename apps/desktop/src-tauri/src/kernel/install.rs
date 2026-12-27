@@ -315,6 +315,8 @@ pub(crate) struct Listing {
     kind: KernelKind,
     bundled: bool,
     federation_helper: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balancer_access: Option<zephyr_kernel::xray::BalancerAccess>,
     pinned_version: String,
     compatibility: Compatibility,
     latest: Option<ReleaseHint>,
@@ -405,6 +407,12 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
             kind,
             bundled: entry.bundled,
             federation_helper: cfg!(target_os = "linux") && kind == KernelKind::SingBox,
+            balancer_access:
+                (kind == KernelKind::Xray).then(|| {
+                    zephyr_kernel::xray::BalancerAccess::for_platform(
+                        zephyr_kernel::Platform::current(),
+                    )
+                }),
             pinned_version: entry.version.clone(),
             compatibility: renderer_supports(kind, &version),
             latest,

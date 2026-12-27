@@ -81,6 +81,12 @@ export function initKernelExtensions() {
                     state.textContent = row.installed ? t('kernelExtInstalled') : t('kernelExtMissing');
                 }
                 details.append(title, state);
+                if (row.balancerAccess === 'no_private_transport') {
+                    const notice = document.createElement('p');
+                    notice.className = 'text-xs text-[var(--text-secondary)]';
+                    notice.textContent = t('kernelExtNoPrivateTransport');
+                    details.append(notice);
+                }
                 const action = document.createElement('button');
                 action.type = 'button';
                 action.className = 'btn btn-secondary';
