@@ -112,8 +112,8 @@ impl PrismState {
             .ok()
             .map(|paths| paths.app_data_dir.join("prism"));
 
-        // Initialize SmartState using tauri::async_runtime::block_on
-        // This works regardless of whether a tokio runtime is already active
+        // Called during synchronous app setup. Async callers must move
+        // construction to a blocking worker before driving the runtime.
         let smart_state = prism_dir.as_ref().and_then(|dir| {
             std::fs::create_dir_all(dir).ok()?;
             let config = smart_state::SmartStateConfig::new(dir);

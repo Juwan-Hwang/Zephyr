@@ -243,6 +243,17 @@ async fn fixture(
     Ok((dir, app))
 }
 
+async fn init_prism(app: &tauri::AppHandle) -> TestResult {
+    // Match the synchronous setup hook. SmartState initialization drives
+    // the Tauri runtime and must run outside the Tokio test executor.
+    let handle = app.clone();
+    tokio::task::spawn_blocking(move || {
+        assert!(handle.manage(crate::prism::PrismState::new(&handle)));
+    })
+    .await?;
+    Ok(())
+}
+
 async fn exercise_switch(kind: KernelKind) -> TestResult {
     let (_dir, app) = fixture(kind).await?;
     if kind == NATIVE {
@@ -263,7 +274,7 @@ async fn official_cold_profile_reaches_the_remembered_member_until_static_confir
     use tokio::net::TcpListener;
 
     let (dir, app) = fixture(KernelKind::Xray).await?;
-    app.manage(crate::prism::PrismState::new(app.handle()));
+    init_prism(app.handle()).await?;
     let paths = resolve_app_paths(app.handle())?;
     let home = dir.path().join("kernels");
     let a = TcpListener::bind("127.0.0.1:0").await?;
@@ -433,7 +444,7 @@ async fn activate_and_undo(kind: KernelKind) -> TestResult {
 
     let (_dir, app) = fixture(kind).await?;
     let host = app.handle();
-    app.manage(crate::prism::PrismState::new(host));
+    init_prism(host).await?;
     let paths = resolve_app_paths(host)?;
     let blocked = TcpListener::bind("127.0.0.1:0").await?;
     let allowed = TcpListener::bind("127.0.0.1:0").await?;
