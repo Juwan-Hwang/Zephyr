@@ -15,6 +15,10 @@ fn condition(rule: &Rule, last: bool) -> Option<Condition> {
     if rule.src || last != matches!(rule.matcher, Matcher::Match) {
         return None;
     }
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "unverified submorph matchers always block delivery"
+    )]
     let (field, value, merge) = match &rule.matcher {
         Matcher::Match => ("network", "tcp,udp".to_owned(), false),
         Matcher::Network(s) if s.eq_ignore_ascii_case("udp") || s.eq_ignore_ascii_case("tcp") => {
@@ -25,10 +29,6 @@ fn condition(rule: &Rule, last: bool) -> Option<Condition> {
         Matcher::DomainKeyword(s) => ("domain", format!("keyword:{s}"), true),
         Matcher::IpCidr(s) if rule.no_resolve => ("ip", s.clone(), true),
         Matcher::DstPort(s) if s.parse::<u16>().is_ok_and(|p| p != 0) => ("port", s.clone(), false),
-        #[allow(
-            clippy::wildcard_enum_match_arm,
-            reason = "unverified submorph matchers always block delivery"
-        )]
         _ => return None,
     };
     Some(Condition {

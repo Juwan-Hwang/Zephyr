@@ -103,6 +103,10 @@ impl Graph<'_> {
         if targets.is_empty() {
             return Err(invalid);
         }
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "deny all unverified submorph group types"
+        )]
         let (target, selection) = match &group.kind {
             GroupKind::Select => {
                 let selected = self.choices.get(&index).copied().unwrap_or(0);
@@ -142,10 +146,6 @@ impl Graph<'_> {
                     _ => (item, Selection::Balancer { members }),
                 }
             }
-            #[allow(
-                clippy::wildcard_enum_match_arm,
-                reason = "deny all other current and future submorph group types"
-            )]
             _ => return Err(Issue::UnsupportedGroup(index)),
         };
         self.visiting.remove(&index);
@@ -249,7 +249,13 @@ impl Projection {
                         .ok_or(Issue::InvalidChoice(index))?;
                     vec![graph.names.get(name.as_str()).ok_or(Issue::Name)?.tag()]
                 }
-                Selection::Single | Selection::Balancer { .. } => original
+                // Expand the already audited members exactly once. Letting
+                // the converter do another recursive expansion both emits
+                // a loss diagnostic and can choose a different member order.
+                Selection::Balancer { members } => {
+                    members.iter().copied().map(Target::tag).collect()
+                }
+                Selection::Single => original
                     .members
                     .iter()
                     .map(|m| {
@@ -346,12 +352,18 @@ impl Projection {
                 .get("selector")
                 .and_then(Value::as_array)
                 .ok_or(invalid)?;
+            let fallback = actual.get("fallbackTag");
+            let unprobed = output.get("observatory").is_none()
+                && actual.pointer("/strategy/type").and_then(Value::as_str) == Some("roundRobin");
             if !selectors
                 .iter()
                 .map(Value::as_str)
                 .eq(tags.iter().map(|s| Some(s.as_str())))
-                || actual.get("fallbackTag").and_then(Value::as_str)
-                    != tags.first().map(String::as_str)
+                || if unprobed {
+                    fallback.is_some()
+                } else {
+                    fallback.and_then(Value::as_str) != tags.first().map(String::as_str)
+                }
             {
                 return Err(invalid);
             }
