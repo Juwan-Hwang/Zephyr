@@ -36,6 +36,9 @@ export function validSession(response) {
     if (!validRun(info.run) || info.runtimeUnconfirmed) return false;
     if (info.native) return controller === null && info.caps === null
         && (level === 'process_only' || level === 'local_handshakes');
+    if (info.caps?.control === 'LocalRpc') {
+        return controller === null && info.caps.kind === info.kind && level === 'routed_ready';
+    }
     if (!validController(controller) || info.caps?.kind !== info.kind) return false;
     return info.kind === 'mihomo' ? info.caps.control === 'ClashMihomo' && level === 'applied'
         : info.caps.control === 'ClashSingBox' && level === 'managed_ready';

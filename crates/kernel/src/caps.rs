@@ -64,7 +64,9 @@ pub enum ControlDialect {
     ClashMihomo,
     /// sing-box's Clash-compatible REST API.
     ClashSingBox,
-    /// No HTTP control API.
+    /// Private process-bound RPCs. The webview gets no controller address.
+    LocalRpc,
+    /// No control API.
     None,
 }
 
@@ -102,6 +104,8 @@ pub enum RulesView {
 /// The geo databases a kernel reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum GeoData {
+    /// DAT pair supplied by the extension, without an MMDB.
+    Dat,
     /// `geoip.dat`, `geosite.dat` and `Country.mmdb`.
     DatMmdb,
     /// Remote `.srs` rule-sets.
@@ -111,6 +115,7 @@ pub enum GeoData {
 /// The kernel's log line format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum LogFormat {
+    Disabled,
     Mihomo,
     SingBox,
 }

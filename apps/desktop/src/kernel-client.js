@@ -77,6 +77,35 @@ export function getKernelInfo() {
     return invoke(COMMANDS.GET_KERNEL_INFO);
 }
 
+/** The caller retains the run that supplied its visible group list. Never
+ * resubmit an old member index to a replacement process or retry a write
+ * after an ambiguous response.
+ * @param {import('./kernel-client/session.js').RunRef} run
+ * @param {{action: 'read' | 'automatic', group: number} | {action: 'pin', group: number, member: number}} request
+ * @returns {Promise<number | null>}
+ */
+export async function kernelBalancer(run, request) {
+    const session = currentKernelSession();
+    const info = session?.info;
+    const current = () => session === currentKernelSession() && !coreReplacementInProgress()
+        && !readingKernelSession() && validRun(run) && validRun(info?.run)
+        && covers(run, info.run) && covers(info.run, run)
+        && info.caps?.control === 'LocalRpc' && info.evidence?.level === 'routed_ready'
+        && info.runtimeUnconfirmed === false && info.native === false;
+    if (!current()) throw new Error('Stale kernel session');
+    if (!Number.isSafeInteger(request.group) || request.group < 0
+        || !['pin', 'read', 'automatic'].includes(request.action)
+        || (request.action === 'pin' && (!Number.isSafeInteger(request.member) || request.member < 0))) {
+        throw new Error('Invalid selection');
+    }
+    const result = await invoke(COMMANDS.KERNEL_BALANCER, { run, request });
+    if (!current()) throw new Error('Stale kernel session');
+    if (result !== null && (!Number.isSafeInteger(result) || result < 0)) throw new Error('Unconfirmed selection');
+    if ((request.action === 'pin' && result !== request.member)
+        || (request.action === 'automatic' && result !== null)) throw new Error('Unconfirmed selection');
+    return result;
+}
+
 /** @typedef {string} Family A family ID supplied by KernelInfo.families. */
 /** @typedef {{action: 'set_default', kind: Family} | {action: 'set_override', profile: string, kind: Family} | {action: 'clear_override', profile: string}} PreferenceEdit */
 /** @typedef {PreferenceEdit | {action: 'activate', profile: string}} Preference */

@@ -164,3 +164,47 @@ it('binds the local federation grant to the visible setting and run and checks i
     invoke.mockResolvedValueOnce(saved).mockResolvedValueOnce({ ...state, info: { ...state.info, nodeFederation: true } });
     await expect(client.setNodeFederation(true)).resolves.toEqual(saved);
 });
+
+function routed(current = run) {
+    const result = live(current);
+    result.info.kind = 'example';
+    result.info.caps = { kind: 'example', control: 'LocalRpc' };
+    result.info.evidence = { level: 'routed_ready' };
+    result.controller = null;
+    return result;
+}
+
+it('uses local IPC alone and checks the acknowledged balancer state', async () => {
+    const { client, invoke } = await setup(routed());
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const pin = { action: 'pin', group: 3, member: 1 };
+    invoke.mockResolvedValueOnce(1).mockResolvedValueOnce(null).mockResolvedValueOnce(0);
+    expect(await client.kernelBalancer(run, pin)).toBe(1);
+    expect(await client.kernelBalancer(run, { action: 'automatic', group: 3 })).toBeNull();
+    await expect(client.kernelBalancer(run, pin)).rejects.toThrow('Unconfirmed');
+    expect(invoke).toHaveBeenCalledWith('kernel_balancer', { run, request: pin });
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(fetch).not.toHaveBeenCalled();
+});
+
+it('discards late observations and rejects writes for a previous run', async () => {
+    const { client, invoke } = await setup(routed());
+    const pending = Promise.withResolvers();
+    invoke.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(routed({ ...run, apply: run.apply + 1 }));
+    const read = client.kernelBalancer(run, { action: 'read', group: 0 });
+    await client.refreshKernelSession();
+    pending.resolve(null);
+    await expect(read).rejects.toThrow('Stale');
+    await expect(client.kernelBalancer(run, { action: 'automatic', group: 0 })).rejects.toThrow('Stale');
+    expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it('cannot dispatch a balancer request on a Clash or malformed control session', async () => {
+    const { client, invoke } = await setup();
+    await expect(client.kernelBalancer(run, { action: 'read', group: 0 })).rejects.toThrow('Stale');
+    expect(invoke).not.toHaveBeenCalled();
+    const { validSession } = await import('./session.js');
+    expect(validSession({ ...routed(), controller: live().controller })).toBe(false);
+    expect(validSession({ ...routed(), info: { ...routed().info, evidence: { level: 'applied' } } })).toBe(false);
+});

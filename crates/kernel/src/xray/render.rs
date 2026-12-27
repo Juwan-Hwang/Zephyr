@@ -36,11 +36,49 @@ pub struct Audited {
     bytes: Vec<u8>,
     controls: BTreeMap<usize, Group>,
     projection: Projection,
+    private_control: bool,
     ranges: Vec<(usize, usize)>,
     mixed: u16,
 }
 
 impl Audited {
+    /// The static ceiling does not attest live stats or balancer members.
+    /// Static selections can only be changed through another preview.
+    #[must_use]
+    pub const fn static_caps(&self) -> crate::KernelCaps {
+        use crate::{
+            ConfigFormat, ControlDialect, GeoData, GroupKind, KernelCaps, LogFormat, ReloadKind,
+            RulesView,
+        };
+        KernelCaps {
+            kind: KernelKind::Xray,
+            config_format: ConfigFormat::Json,
+            control: if self.private_control {
+                ControlDialect::LocalRpc
+            } else {
+                ControlDialect::None
+            },
+            reload: ReloadKind::Restart,
+            reload_is_disruptive: true,
+            runtime_mode_switch: false,
+            runtime_tun_toggle: false,
+            configs_reports_listeners: false,
+            configs_reports_tun: false,
+            group_kinds: &[GroupKind::LoadBalance],
+            proxy_providers_api: false,
+            provider_healthcheck: false,
+            rules_view: RulesView::Canonical,
+            dns_query_api: false,
+            delay_accepts_http_url: false,
+            geodata: GeoData::Dat,
+            log_format: LogFormat::Disabled,
+            tunnels: false,
+            diagnostic_listener: false,
+            unified_delay: false,
+            unsupported_proxy_types: &[],
+        }
+    }
+
     #[must_use]
     pub const fn build(&self) -> &BuildFeatures {
         &self.build
@@ -330,6 +368,7 @@ pub fn prepare(
     }
     let bytes = serde_json::to_vec(&output).map_err(|_error| Failure::Output)?;
     Ok(Audited {
+        private_control: socket.is_some(),
         build: build.clone(),
         bytes,
         controls,
@@ -390,6 +429,11 @@ rules:
                 rendered.controls().keys().copied().collect::<Vec<_>>(),
                 [1, 2]
             );
+            let caps = rendered.static_caps();
+            assert_eq!(caps.control, crate::ControlDialect::LocalRpc);
+            assert_eq!(caps.reload, crate::ReloadKind::Restart);
+            assert_eq!(caps.group_kinds, [crate::GroupKind::LoadBalance]);
+            assert!(!caps.runtime_mode_switch && !caps.runtime_tun_toggle && !caps.dns_query_api);
             assert_eq!(rendered.source_ranges(), [(0, 0), (1, 1), (2, 2)]);
             assert_eq!(
                 rendered.projection().rules,
@@ -425,6 +469,10 @@ rules:
         let doc: Value =
             serde_json::from_slice(restricted.bytes()).map_err(|_error| Failure::Output)?;
         assert!(doc.get("api").is_none() && restricted.controls().is_empty());
+        assert_eq!(
+            restricted.static_caps().control,
+            crate::ControlDialect::None
+        );
         Ok(())
     }
 
