@@ -7,7 +7,7 @@
  */
 
 import { abortLatencyTests, invoke, proxySwitchMark, proxySwitchedSince, coreReplacements, settleProxySwitches } from '../api.js';
-import { restartCore } from '../kernel-client.js';
+import { activateExtensionProfile, restartCore } from '../kernel-client.js';
 import { COMMANDS } from '@zephyr/shared';
 import { appStore } from './state.js';
 import { invalidateSettingsCache, invalidateProxiesCache, invalidateConfigCache } from './cache.js';
@@ -212,6 +212,19 @@ export async function switchToConfig(configName, customArgs = []) {
 
   // 切换前保存当前代理选择
   await saveCurrentSelection();
+
+  // The managed handoff already commits the profile, choices and delivery.
+  // Reapplying ordinary controller recovery would write to another dialect.
+  const info = appStore.get('kernelInfo');
+  if (info?.handoffTargets?.length && !customArgs.length) {
+    const session = await activateExtensionProfile(configName);
+    if (session) {
+      noteActiveProfile(configName, true);
+      invalidateSettingsCache();
+      appStore.set('noSubscription', false);
+      return { managed: true, run: session.info.run, active_config: configName, actualConfig: configName, fallbackOccurred: false };
+    }
+  }
 
   // 重启核心
   const coreResult = await restartCore(configName, customArgs);

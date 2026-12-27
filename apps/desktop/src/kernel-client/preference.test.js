@@ -225,3 +225,37 @@ it('binds static selection to the original menu and submits no group names or RP
     await expect(client.preflightStaticChoice(run, 2, 0)).rejects.toThrow('Stale');
     expect(invoke).toHaveBeenLastCalledWith('cancel_kernel_preflight', { id: 'ticket' });
 });
+
+it('activates a different managed profile only after resolving it against the current owner', async () => {
+    const old = live();
+    old.info.handoffTargets = ['sing-box'];
+    const { client, invoke } = await setup(old);
+    const next = live({ ...run, instance: 4, apply: 0 });
+    next.activeConfig = 'home.yaml';
+    Object.assign(next.info, {
+        kind: 'sing-box', profileOverride: 'sing-box', evidence: { level: 'managed_ready' },
+        caps: { kind: 'sing-box', control: 'ClashSingBox' },
+    });
+    invoke.mockResolvedValueOnce(handoff).mockResolvedValueOnce({ status: 'observing', run: next.info.run }).mockResolvedValueOnce(next);
+    const activated = await client.activateExtensionProfile('home.yaml');
+    expect(activated).toBe(client.currentKernelSession());
+    expect(activated.activeConfig).toBe('home.yaml');
+    expect(invoke.mock.calls).toEqual([
+        ['set_kernel_preference', { change: { action: 'activate', profile: 'home.yaml' }, run }],
+        ['activate_kernel_profile', { profile: 'home.yaml', kind: 'sing-box', run, onStarted: '__CHANNEL__:19' }],
+        ['get_kernel_session', undefined],
+    ]);
+});
+
+it('leaves ordinary activation to the profile loader and never starts a cancelled extension', async () => {
+    const old = live();
+    old.info.handoffTargets = ['sing-box'];
+    const { client, invoke } = await setup(old);
+    invoke.mockResolvedValueOnce({ ...handoff, target: old.info.default }).mockResolvedValueOnce(handoff);
+    expect(await client.activateExtensionProfile('home.yaml')).toBeNull();
+    const abort = new AbortController();
+    const pending = client.activateExtensionProfile('home.yaml', abort.signal);
+    abort.abort();
+    await expect(pending).rejects.toThrow('STALE');
+    expect(invoke.mock.calls.map(([name]) => name)).toEqual(['set_kernel_preference', 'set_kernel_preference']);
+});

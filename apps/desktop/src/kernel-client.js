@@ -194,6 +194,45 @@ export function resolveProfileActivation(profile) {
     return editPreference({ action: 'activate', profile });
 }
 
+/** Resolve a profile once at the shared subscription, home and tray entry.
+ * Only the host can commit the profile and its session. A null result leaves
+ * same-family activation with the ordinary profile loader.
+ * @param {string} profile @param {AbortSignal} [signal]
+ */
+export async function activateExtensionProfile(profile, signal) {
+    const session = currentKernelSession();
+    const info = session?.info;
+    if (!session || !validRun(info.run) || !info.handoffTargets?.length || session.activeConfig === profile) return null;
+    const result = await resolveProfileActivation(profile);
+    const kind = result?.target?.kind;
+    if (result?.status !== 'requires_handoff' || !kind || result.target.flavor !== 'release'
+        || currentKernelSession() !== session || signal?.aborted) throw new Error('KERNEL_PREFERENCE_STALE');
+    if (kind === info.kind) return null;
+    if (!info.handoffTargets.includes(kind)) throw new Error('KERNEL_PREFERENCE_UNSUPPORTED');
+    let cancel = () => {};
+    const abort = () => cancel();
+    signal?.addEventListener('abort', abort, { once: true });
+    let receipt;
+    try {
+        receipt = await invokeWithStartTicket(COMMANDS.ACTIVATE_KERNEL_PROFILE, { profile, kind, run: info.run }, ticket => {
+            cancel = () => { void discardPreflight(ticket); };
+            if (signal?.aborted) cancel();
+        });
+        if (!validRun(receipt?.run) || receipt.run.session !== info.run.session || receipt.run.instance <= info.run.instance) {
+            throw new Error('Invalid profile receipt');
+        }
+    } catch (error) {
+        if (currentKernelSession() === session) await refreshKernelSession({ notify: true });
+        throw error;
+    } finally {
+        signal?.removeEventListener('abort', abort);
+    }
+    const next = await refreshKernelSession({ invalidate: true, receipt: receipt.run, notify: true });
+    if (receipt.status !== 'observing' || next?.activeConfig !== profile || next?.info.kind !== kind
+        || !validRun(next.info.run) || !covers(receipt.run, next.info.run)) throw new Error('KERNEL_PROFILE_ACTIVATION_FAILED');
+    return next;
+}
+
 export function listKernels() {
     return invoke(COMMANDS.LIST_KERNELS);
 }
