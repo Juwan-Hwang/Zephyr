@@ -136,6 +136,8 @@ pub(crate) mod pool;
 pub(crate) mod receipt;
 pub mod recovery;
 pub mod retry;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod routed;
 #[cfg(target_os = "linux")]
 pub mod signal;
 #[cfg(unix)]
@@ -235,6 +237,8 @@ struct Process {
     // Keep the directory and full build pinned until the child has stopped,
     // even if start was cancelled while the monitor held the process lock.
     checked: Option<Arc<CheckedConfig>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    routed: Option<Arc<routed::Control>>,
     writer: Option<RuntimeLease>,
     pool: Option<BundledWriter>,
     // Only the rollback launcher may replace the fixed final -f operand.
@@ -272,6 +276,10 @@ impl Process {
             self.checked = None;
         }
         self.writer = None;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.routed = None;
+        }
         #[cfg(target_os = "linux")]
         {
             self.bridge = None;
@@ -356,6 +364,8 @@ impl From<Child> for ManagedChild {
             identity,
             registration: None,
             checked: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            routed: None,
             writer: None,
             pool: None,
             #[cfg(target_os = "linux")]
@@ -568,9 +578,11 @@ impl PrimaryPeer {
                     return false;
                 }
                 !process.requested
-                    // A native document can declare its own private controller.
-                    // It never participates in the managed control plane.
-                    && process.checked.as_ref().is_none_or(|c| c.native_probes().is_none())
+                    // Only the managed Clash dialect can use this transport.
+                    // Native controllers and local RPCs have separate authority.
+                    && process.checked.as_ref().is_none_or(|c| {
+                        c.identity().kind == KernelKind::SingBox && c.native_probes().is_none()
+                    })
                     && process.registration.as_ref().is_some_and(|r| {
                         r.owner.role == ProcessRole::Primary && r.owner.run == self.run
                     })

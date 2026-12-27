@@ -38,15 +38,25 @@ impl Endpoint {
             directory,
             path,
         };
-        endpoint.owner().ok_or(io::ErrorKind::PermissionDenied)?;
         if !endpoint.path.is_absolute()
             || endpoint.path.as_os_str().len() >= 104
             || endpoint.path.to_str().is_none()
-            || endpoint.path.try_exists()?
+            || !endpoint.vacant()
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(endpoint)
+    }
+
+    /// Check the directory entry itself. A dangling symlink must not be
+    /// interpreted as an unused name when the candidate is admitted.
+    #[must_use]
+    pub fn vacant(&self) -> bool {
+        self.owner().is_some()
+            && self
+                .path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     }
 
     fn owner(&self) -> Option<u32> {
@@ -223,6 +233,10 @@ mod tests {
     fn unsafe_or_replaced_socket_directory_is_not_authorized() -> Result {
         let endpoint = Endpoint::reserve()?;
         let home = endpoint.directory.path();
+        assert!(endpoint.vacant());
+        std::os::unix::fs::symlink(home.join("missing"), endpoint.path())?;
+        assert!(!endpoint.vacant());
+        fs::remove_file(endpoint.path())?;
         fs::set_permissions(home, fs::Permissions::from_mode(0o750))?;
         assert_eq!(endpoint.owner(), None);
         fs::set_permissions(home, fs::Permissions::from_mode(0o700))?;
@@ -231,6 +245,7 @@ mod tests {
         fs::create_dir(home)?;
         fs::set_permissions(home, fs::Permissions::from_mode(0o700))?;
         assert_eq!(endpoint.owner(), None);
+        assert!(!endpoint.vacant());
         Ok(())
     }
 
