@@ -13,11 +13,11 @@ export function inactiveKernelEditor(name, before, refresh) {
     const info = appStore.get('kernelInfo');
     if (!info || info.runtimeUnconfirmed !== false || !validRun(info.run) || info.native
         || info.profileOverrideKnown !== true || !Array.isArray(info.families)
-        || !Array.isArray(info.handoffTargets) || !info.handoffTargets.length) return null;
+        || !Array.isArray(info.activationTargets) || !info.activationTargets.length) return null;
     const choices = new Map();
     for (const family of info.families) {
         if (typeof family?.kind !== 'string' || !family.kind || typeof family.displayName !== 'string') continue;
-        if (family.independentDefault === true && (family.kind === info.kind || info.handoffTargets.includes(family.kind))) {
+        if (family.independentDefault === true && (family.kind === info.kind || info.activationTargets.includes(family.kind))) {
             choices.set(family.kind, family.displayName);
         }
     }

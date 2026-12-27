@@ -211,13 +211,15 @@ export async function switchToConfig(configName, customArgs = []) {
   // current profile must keep serving traffic until native admission.
   abortLatencyTests();
 
-  // 切换前保存当前代理选择
-  await saveCurrentSelection();
+  // An extension owns a sealed selection snapshot. Reading it through
+  // the ordinary controller could overwrite the authorization for undo.
+  const level = appStore.get('kernelInfo')?.evidence?.level;
+  if (level !== 'managed_ready' && level !== 'routed_ready') await saveCurrentSelection();
 
   // The managed handoff already commits the profile, choices and delivery.
   // Reapplying ordinary controller recovery would write to another dialect.
   const info = appStore.get('kernelInfo');
-  if (info?.handoffTargets?.length && !customArgs.length) {
+  if (info?.activationTargets?.length && !customArgs.length) {
     const result = await activateWithProgress(configName);
     if (result) {
       const { session, fallbackOccurred } = result;

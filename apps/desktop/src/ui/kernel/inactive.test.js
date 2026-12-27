@@ -17,7 +17,7 @@ it.each([[null, 'next'], ['next', null]])('isolates the editor from profile acti
     appStore.set('kernelInfo', {
         run, kind: 'here', runtimeUnconfirmed: false, profileOverrideKnown: true,
         families: ['here', 'next', 'locked'].map(kind => ({ kind, displayName: '<b>' + kind, independentDefault: kind !== 'locked' })),
-        handoffTargets: ['next', 'locked'],
+        activationTargets: ['next', 'locked'],
     });
     const refresh = vi.fn();
     const card = document.createElement('div');

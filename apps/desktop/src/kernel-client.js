@@ -216,13 +216,13 @@ export function resolveProfileActivation(profile) {
 export async function activateExtensionProfile(profile, signal, preparing) {
     const session = currentKernelSession();
     const info = session?.info;
-    if (!session || !validRun(info.run) || !info.handoffTargets?.length || session.activeConfig === profile) return null;
+    if (!session || !validRun(info.run) || !info.activationTargets?.length || session.activeConfig === profile) return null;
     const result = await resolveProfileActivation(profile);
     const kind = result?.target?.kind;
     if (result?.status !== 'requires_handoff' || !kind || result.target.flavor !== 'release'
         || currentKernelSession() !== session || signal?.aborted) throw new Error('KERNEL_PREFERENCE_STALE');
-    if (kind === info.kind) return null;
-    if (!info.handoffTargets.includes(kind)) throw new Error('KERNEL_PREFERENCE_UNSUPPORTED');
+    if (kind === info.kind && info.evidence?.level === 'applied') return null;
+    if (!info.activationTargets.includes(kind)) throw new Error('KERNEL_PREFERENCE_UNSUPPORTED');
     preparing?.(kind);
     /** @type {Promise<boolean> | undefined} */
     let cancellation;

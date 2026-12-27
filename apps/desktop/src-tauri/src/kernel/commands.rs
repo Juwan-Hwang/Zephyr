@@ -190,6 +190,9 @@ pub(crate) struct KernelInfo {
     families: [Family; SELECTABLE.len()],
     /// Host lifecycle eligibility only. Each target still needs preflight.
     handoff_targets: Vec<KernelKind>,
+    /// Loading a different profile never implies that the current one can
+    /// be re-rendered for that target. Includes same-family activations.
+    activation_targets: Vec<KernelKind>,
     /// Availability of a predecessor only. Undo always rechecks its policy.
     can_undo_switch: bool,
     kind: KernelKind,
@@ -217,6 +220,7 @@ impl KernelInfo {
         let mut info = Self {
             families: SELECTABLE.map(Family::describe),
             handoff_targets: Vec::new(),
+            activation_targets: Vec::new(),
             can_undo_switch: false,
             kind: core.kernel(),
             display_name: Family::describe(core.kernel()).display_name,
@@ -260,6 +264,7 @@ impl KernelInfo {
                 #[cfg(target_os = "linux")]
                 if info.run.is_some() && !info.federated && core.profile_input().is_some() {
                     info.handoff_targets = vec![KernelKind::SingBox, KernelKind::Xray];
+                    info.activation_targets.clone_from(&info.handoff_targets);
                 }
             }
         }
@@ -361,6 +366,9 @@ impl KernelInfo {
         #[cfg(target_os = "linux")]
         {
             self.can_undo_switch = session.has_live_fallback();
+            if !self.native && !self.federated {
+                self.activation_targets = vec![KernelKind::SingBox, KernelKind::Xray];
+            }
         }
         Some(())
     }
@@ -448,6 +456,7 @@ impl Session {
             info.run = None;
             info.caps = None;
             info.handoff_targets.clear();
+            info.activation_targets.clear();
             info.can_undo_switch = false;
             info.evidence = Evidence::Unconfirmed;
             info.runtime_unconfirmed = true;
@@ -924,6 +933,7 @@ mod tests {
         assert!(initial.run.is_none());
         assert_eq!(initial.evidence, Evidence::Stopped);
         assert!(initial.handoff_targets.is_empty());
+        assert!(initial.activation_targets.is_empty());
         core.set_started_at(Some(std::time::Instant::now()));
         assert_eq!(SessionHint::sample(&core), Some(SessionHint::Unconfirmed));
         core.set_last_secret("private-token".to_owned());
@@ -945,6 +955,7 @@ mod tests {
         assert!(lost.run.is_none());
         assert_eq!(lost.evidence, Evidence::Unconfirmed);
         assert!(lost.handoff_targets.is_empty());
+        assert!(lost.activation_targets.is_empty());
         assert!(lost.diagnostic_count.is_none());
         Ok(())
     }

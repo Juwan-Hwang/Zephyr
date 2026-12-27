@@ -269,8 +269,15 @@ fn apply(
         if matches!(change, Change::EditInactive { .. }) {
             return Err(STALE);
         }
+        #[cfg(target_os = "linux")]
+        let managed_activation =
+            matches!(active, Active::Extension(_)) && matches!(intent, Intent::Activate(_));
+        #[cfg(not(target_os = "linux"))]
+        let managed_activation = false;
         if !SELECTABLE.contains(&target.kind)
-            || (target.kind == KernelKind::Xray && !matches!(active, Active::Profile(_)))
+            || (target.kind == KernelKind::Xray
+                && !matches!(active, Active::Profile(_))
+                && !managed_activation)
         {
             return Err(UNSUPPORTED);
         }
@@ -622,6 +629,19 @@ mod tests {
         let activate = Change::Activate {
             profile: "live.yaml".into(),
         };
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            apply(
+                &paths,
+                &Active::Extension("other.yml".into()),
+                default.for_profile(Some(kind)),
+                &activate,
+                |_| panic!("unexpected write")
+            ),
+            Ok(Outcome::RequiresHandoff {
+                target: default.for_profile(Some(kind))
+            })
+        );
         assert_eq!(
             apply(
                 &paths,

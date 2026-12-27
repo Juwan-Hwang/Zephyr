@@ -228,7 +228,7 @@ it('binds static selection to the original menu and submits no group names or RP
 
 it('activates a different managed profile only after resolving it against the current owner', async () => {
     const old = live();
-    old.info.handoffTargets = ['sing-box'];
+    old.info.activationTargets = ['sing-box'];
     const { client, invoke } = await setup(old);
     const next = live({ ...run, instance: 4, apply: 0 });
     next.activeConfig = 'home.yaml';
@@ -247,9 +247,26 @@ it('activates a different managed profile only after resolving it against the cu
     ]);
 });
 
+it.each(['managed_ready', 'routed_ready'])('prepares a separate profile even for a running %s extension', async level => {
+    const old = live();
+    const kind = level === 'managed_ready' ? 'sing-box' : 'example';
+    Object.assign(old.info, {
+        kind, evidence: { level }, profileOverride: kind, activationTargets: [kind], handoffTargets: [],
+        caps: { kind, control: level === 'managed_ready' ? 'ClashSingBox' : 'LocalRpc' },
+    });
+    if (level === 'routed_ready') old.controller = null;
+    const { client, invoke } = await setup(old);
+    const next = { ...old, activeConfig: 'home.yaml', info: { ...old.info, run: { ...run, instance: 4, apply: 0 } } };
+    const decision = { ...handoff, target: { ...handoff.target, kind } };
+    invoke.mockResolvedValueOnce(decision).mockResolvedValueOnce({ status: 'observing', run: next.info.run }).mockResolvedValueOnce(next);
+    const activated = await client.activateExtensionProfile('home.yaml');
+    expect(activated.activeConfig).toBe('home.yaml');
+    expect(invoke.mock.calls[1]).toEqual(['activate_kernel_profile', { profile: 'home.yaml', kind, run, onStarted: '__CHANNEL__:19' }]);
+});
+
 it('leaves ordinary activation to the profile loader and never starts a cancelled extension', async () => {
     const old = live();
-    old.info.handoffTargets = ['sing-box'];
+    old.info.activationTargets = ['sing-box'];
     const { client, invoke } = await setup(old);
     invoke.mockResolvedValueOnce({ ...handoff, target: old.info.default }).mockResolvedValueOnce(handoff);
     expect(await client.activateExtensionProfile('home.yaml')).toBeNull();
@@ -262,7 +279,7 @@ it('leaves ordinary activation to the profile loader and never starts a cancelle
 
 it('keeps the original transport and cancels only its own activation ticket before admission', async () => {
     const old = live();
-    old.info.handoffTargets = ['sing-box'];
+    old.info.activationTargets = ['sing-box'];
     const { client, invoke } = await setup(old);
     const before = client.currentKernelSession();
     const signal = new AbortController();
@@ -287,7 +304,7 @@ it('keeps the original transport and cancels only its own activation ticket befo
 
 it.each([true, false])('only reports a rollback when the same original profile is verified (%s)', async matching => {
     const old = live();
-    old.info.handoffTargets = ['sing-box'];
+    old.info.activationTargets = ['sing-box'];
     const { client, invoke } = await setup(old);
     const next = live({ ...run, instance: 6, apply: 0 });
     if (!matching) next.activeConfig = 'third.yaml';
