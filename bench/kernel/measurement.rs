@@ -100,7 +100,8 @@ pub(super) async fn paired(
         let native = latency(targets.mixed, targets.native, b'N');
         let bridge = latency(targets.mixed, targets.extra, b'R');
         let pair = if index % 2 == 0 {
-            (native.await?, bridge.await?)
+            let n = native.await?;
+            (n, bridge.await?)
         } else {
             let b = bridge.await?;
             (native.await?, b)
