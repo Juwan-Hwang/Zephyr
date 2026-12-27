@@ -6,7 +6,10 @@ use super::super::{
 };
 use crate::kernel::state::AppliedConfig;
 use std::{
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+    },
     time::Duration,
 };
 use tokio::{
@@ -17,7 +20,15 @@ use zephyr_kernel::bridge::{
     Assignment, BridgeLifecycle, BridgePlan, Demand, HelperStopStatus, ReclaimOutcome,
     SessionToken, SourceId,
 };
-use zephyr_kernel_install::VerifiedBuild;
+use zephyr_kernel_install::{recovery::Retry, VerifiedBuild};
+
+// The queue-local lifecycle generation starts over after replacement. Never
+// reuse it as a process operation or durable retry key in the same GUI session.
+fn operation() -> Option<u64> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .ok()
+}
 
 /// Dropping the owner revokes outstanding admissions. No caller-supplied
 /// address, credentials, command line or controller request reaches this API.
@@ -26,6 +37,7 @@ pub struct HelperQueue {
 }
 
 struct Request {
+    created: Instant,
     source: SourceId,
     deadline: Instant,
     reply: oneshot::Sender<HelperPermit>,
@@ -59,6 +71,7 @@ impl Drop for HelperPermit {
 }
 
 struct Scope {
+    supervisor: Supervisor,
     primary: PrimaryPeer,
     plan: Arc<BridgePlan>,
     source: Arc<str>,
@@ -76,11 +89,35 @@ impl Scope {
             && self.primary.current()
     }
 
-    async fn launch(self: &Arc<Self>, generation: u64, deadline: Instant) -> Option<Running> {
+    async fn retry(self: &Arc<Self>, previous: u64, request: &Request) -> Option<Retry> {
+        let mut failed = self.primary.run.durable().ok()?;
+        failed.apply = previous;
+        let scope = Arc::clone(self);
+        let ticket = tokio::task::spawn_blocking(move || scope.build.helper_retry(failed))
+            .await
+            .ok()?
+            .ok()?
+            .ok()?;
+        let due = Instant::from_std(ticket.due());
+        if due >= request.deadline {
+            return None;
+        }
+        sleep_until(due).await;
+        (!request.reply.is_closed() && self.current() && Instant::now() < request.deadline)
+            .then_some(ticket)
+    }
+
+    async fn launch(
+        self: &Arc<Self>,
+        generation: u64,
+        operation: u64,
+        ticket: Option<Retry>,
+        deadline: Instant,
+    ) -> Option<Running> {
         let owner = ProcessOwner {
             run: self.primary.run,
             role: ProcessRole::Helper,
-            operation: generation,
+            operation,
         };
         let scope = Arc::clone(self);
         let launch = tokio::task::spawn_blocking(move || {
@@ -96,18 +133,29 @@ impl Scope {
             if !active() {
                 return None;
             }
-            let child = Supervisor::spawn_checked(checked, owner).ok()?;
+            if let Some(permit) = ticket {
+                scope.build.charge_helper_retry(permit).ok()?;
+                if !active() {
+                    return None;
+                }
+            }
+            let child = scope.supervisor.monitored(checked, owner).ok()?;
             active().then_some(child)
         });
         // If the caller times out, an unclaimed result owns and reaps any
         // late child. The exclusive descriptor prevents overlapping starts.
         let child = timeout_at(deadline, launch).await.ok()?.ok()??;
         child.confirm_helper(owner, &self.plan, deadline).await?;
-        self.current().then_some(Running { child, owner })
+        self.current().then_some(Running {
+            child,
+            owner,
+            generation,
+        })
     }
 }
 
 struct Running {
+    generation: u64,
     child: ManagedChild,
     owner: ProcessOwner,
 }
@@ -118,6 +166,7 @@ impl HelperQueue {
     /// No helper process is launched during binding.
     #[must_use]
     pub fn bind(
+        supervisor: &Supervisor,
         primary: &ManagedChild,
         applied: &AppliedConfig,
         plan: Arc<BridgePlan>,
@@ -135,6 +184,7 @@ impl HelperQueue {
         }
         let (requests, inbox) = mpsc::channel(128);
         let scope = Arc::new(Scope {
+            supervisor: supervisor.clone(),
             primary: primary.primary_peer(run),
             plan,
             source: Arc::from(source),
@@ -160,6 +210,7 @@ impl HelperQueue {
         timeout_at(deadline, async {
             self.requests
                 .send(Request {
+                    created: Instant::now(),
                     source,
                     deadline,
                     reply,
@@ -179,6 +230,7 @@ struct Worker {
     scope: Arc<Scope>,
     lifecycle: BridgeLifecycle,
     running: Option<Running>,
+    failed: Option<(u64, Instant)>,
     epoch: Instant,
     idle: Option<Instant>,
     confirmed_idle: bool,
@@ -196,6 +248,15 @@ impl Worker {
             .then(|| Instant::now() + Duration::from_secs(1));
     }
 
+    fn failed(&mut self) {
+        if let Some(running) = self.running.take() {
+            if self.lifecycle.helper_failed(running.generation) {
+                self.failed = Some((running.owner.operation, Instant::now()));
+            }
+        }
+        self.idle = None;
+    }
+
     async fn request(&mut self, request: Request) {
         if request.reply.is_closed()
             || request.deadline <= Instant::now()
@@ -209,12 +270,27 @@ impl Worker {
         }
         if let Some(running) = &self.running {
             if !running.child.owns_helper(running.owner) {
-                self.lifecycle.helper_failed(running.owner.operation);
-                self.running = None;
-                self.idle = None;
+                self.failed();
                 return;
             }
         }
+        let ticket = if let Some((previous, when)) = self.failed {
+            // Already queued hits belong to the failed attempt. Only a new
+            // selection or business dial can request another admission.
+            if request.created <= when {
+                return;
+            }
+            let Some(ticket) = self.scope.retry(previous, &request).await else {
+                return;
+            };
+            if !self.lifecycle.retry_after_revalidation() {
+                return;
+            }
+            self.failed = None;
+            Some(ticket)
+        } else {
+            None
+        };
         let session = match self.lifecycle.demand(self.now()) {
             Demand::StartHelper {
                 generation,
@@ -223,7 +299,17 @@ impl Worker {
                 let limit = request
                     .deadline
                     .min(Instant::now() + Duration::from_secs(30));
-                let ready = self.scope.launch(generation, limit).await;
+                let Some(operation) = operation() else {
+                    self.lifecycle.finish_start(generation, false);
+                    return;
+                };
+                let ready = self
+                    .scope
+                    .launch(generation, operation, ticket, limit)
+                    .await;
+                if ready.is_none() {
+                    self.failed = Some((operation, Instant::now()));
+                }
                 if !self.lifecycle.finish_start(generation, ready.is_some()) {
                     return;
                 }
@@ -265,8 +351,7 @@ impl Worker {
             return;
         };
         if !running.child.owns_helper(running.owner) {
-            self.lifecycle.helper_failed(running.owner.operation);
-            self.running = None;
+            self.failed();
             return;
         }
         let owner = running.child.identity();
@@ -288,8 +373,7 @@ impl Worker {
         } else if running.child.owns_helper(running.owner) {
             self.retire().await;
         } else {
-            self.lifecycle.helper_failed(running.owner.operation);
-            self.running = None;
+            self.failed();
         }
     }
 
@@ -325,6 +409,7 @@ async fn serve(scope: Arc<Scope>, mut inbox: mpsc::Receiver<Request>) {
         scope,
         lifecycle: BridgeLifecycle::default(),
         running: None,
+        failed: None,
         epoch: Instant::now(),
         idle: None,
         confirmed_idle: false,
@@ -355,6 +440,13 @@ async fn serve(scope: Arc<Scope>, mut inbox: mpsc::Receiver<Request>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_queues_cannot_reuse_operation_ids() {
+        let first = operation().unwrap();
+        let second = operation().unwrap();
+        assert!(first > 0 && first < second);
+    }
 
     #[tokio::test]
     async fn expired_and_abandoned_waiters_cannot_authorize_a_launch() {

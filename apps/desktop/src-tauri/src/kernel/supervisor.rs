@@ -681,8 +681,11 @@ fn lock<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+type ChildRegistry = Mutex<Vec<Weak<Mutex<Process>>>>;
+
+#[derive(Clone)]
 pub struct Supervisor {
-    children: Mutex<Vec<Weak<Mutex<Process>>>>,
+    children: Arc<ChildRegistry>,
     exits: mpsc::UnboundedSender<PendingExit>,
 }
 
@@ -693,7 +696,7 @@ impl Supervisor {
         let (exits, rx) = mpsc::unbounded_channel();
         (
             Self {
-                children: Mutex::new(Vec::new()),
+                children: Arc::default(),
                 exits,
             },
             rx,

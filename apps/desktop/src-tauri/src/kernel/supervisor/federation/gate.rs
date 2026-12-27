@@ -1,6 +1,6 @@
 //! A dedicated, bounded TCP DNS listener for the primary's per-slot proxy
 //! lookups. It never sees a client destination or forwards application data.
-use super::super::{linux, ManagedChild, PrimaryPeer};
+use super::super::{linux, ManagedChild, PrimaryPeer, Supervisor};
 use super::{HelperPermit, HelperQueue};
 use crate::kernel::state::AppliedConfig;
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
@@ -35,6 +35,7 @@ impl LiveBridge {
     /// the helper. The run owner must drop this handle when retiring the run.
     #[must_use]
     pub fn activate(
+        supervisor: &Supervisor,
         listener: TcpListener,
         primary: &ManagedChild,
         applied: &AppliedConfig,
@@ -47,6 +48,7 @@ impl LiveBridge {
         }
         let (grant, authorization) = watch::channel(());
         let queue = Arc::new(HelperQueue::bind(
+            supervisor,
             primary,
             applied,
             Arc::clone(&plan),

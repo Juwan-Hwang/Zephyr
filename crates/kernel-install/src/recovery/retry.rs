@@ -76,6 +76,24 @@ impl History {
     }
 }
 
+// Bind both halves of helper recovery to the leased build's installation.
+// Never take a caller-supplied history directory or charge a primary ticket.
+#[cfg(feature = "singbox")]
+impl crate::VerifiedBuild {
+    pub fn helper_retry(&self, failed: Run) -> io::Result<Result<Retry, Limit>> {
+        Store::acquire(&self.root)?.retry(self.identity().kind, RetryRole::HelperDemand, failed)
+    }
+
+    pub fn charge_helper_retry(&self, ticket: Retry) -> io::Result<()> {
+        if ticket.role != RetryRole::HelperDemand
+            || ticket.slot != format!("retry-{}-helper.v1", self.identity().kind.id())
+        {
+            return Err(invalid());
+        }
+        Store::acquire(&self.root)?.charge(ticket)
+    }
+}
+
 impl Store {
     fn history(&self, slot: &str, run: Run, now: u64) -> io::Result<History> {
         let Some(data) = self.read_slot(slot)? else {
