@@ -1,11 +1,13 @@
 //! Compile a matched primary and helper from the same immutable source. No I/O,
 //! port allocation, launch authorization or automatic selection happens here.
+mod activation;
 use super::{render, NativeOutbound, NativeTrust};
 use crate::{
     bridge::{assign_nodes, Assignment, BridgeMap, NodeFacts, SourceId},
     canonical::{analyze_dependencies, target_form, Projection, VARIANT_KEYS},
     BuildFeatures, Canonical, KernelKind, Mihomo, NativeConfig,
 };
+pub use activation::{DialGate, DialQuery};
 use serde_json::{json, Value as Json};
 use serde_yaml::Value as Yaml;
 use sha2::{Digest as _, Sha256};
@@ -35,6 +37,7 @@ pub struct BridgePlan {
     primary: Vec<u8>,
     helper: Vec<u8>,
     bindings: BridgeMap,
+    gate: Option<DialGate>,
     assignments: BTreeMap<SourceId, Assignment>,
 }
 
@@ -122,6 +125,7 @@ impl BridgePlan {
             primary: bytes,
             helper,
             bindings,
+            gate: None,
             assignments,
         })
     }
@@ -483,6 +487,62 @@ rules: ['NETWORK,UDP,REJECT','DOMAIN,test.invalid,extra','MATCH,team']
         assert_eq!(helper["outbounds"][1]["server"], "2001:db8::10");
         assert_eq!(helper["route"]["rules"][2], json!({"action":"reject"}));
         assert!(helper.get("dns").is_none() && helper.get("experimental").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn private_lookup_cannot_override_existing_resolvers_or_answer_other_questions(
+    ) -> Result<(), BridgeIssue> {
+        let dns = "dns: {enable: true, use-hosts: false, use-system-hosts: false, proxy-server-nameserver: ['127.0.0.1:1234']}";
+        let text = format!("{SOURCE}{dns}");
+        let plan = prepare(&text)?.with_dial_gate(19053, [7; 16])?;
+        let primary: Yaml =
+            serde_yaml::from_slice(plan.primary()).map_err(|_error| BridgeIssue::Delivery)?;
+        assert_eq!(primary["proxies"][0]["server"], "192.0.2.10");
+        assert_eq!(
+            primary["dns"]["proxy-server-nameserver"][0],
+            "127.0.0.1:1234"
+        );
+        let host = primary["proxies"][1]["server"]
+            .as_str()
+            .ok_or(BridgeIssue::Delivery)?;
+        assert_eq!(
+            primary["dns"]["proxy-server-nameserver-policy"][host][0],
+            "tcp://127.0.0.1:19053"
+        );
+        let gate = plan.dial_gate().ok_or(BridgeIssue::Mapping)?;
+        let mut wire = vec![18, 52, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in host.split('.') {
+            wire.push(u8::try_from(label.len()).map_err(|_error| BridgeIssue::Mapping)?);
+            wire.extend_from_slice(label.as_bytes());
+        }
+        wire.extend([0, 0, 1, 0, 1]);
+        let query = gate.query(&wire).ok_or(BridgeIssue::Mapping)?;
+        assert_eq!(Some(query.source()), SourceId::proxy_slot(1).as_ref());
+        assert_eq!(
+            &query.answer(false)[..12],
+            &[18, 52, 129, 131, 0, 1, 0, 0, 0, 0, 0, 0]
+        );
+        let answer = query.answer(true);
+        assert_eq!(
+            &answer[wire.len()..],
+            &[192, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 0, 1]
+        );
+        for i in 2..wire.len() {
+            wire[i] ^= 128;
+            assert!(gate.query(&wire).is_none());
+            wire[i] ^= 128;
+        }
+        assert!(prepare(&text)?.with_dial_gate(18081, [7; 16]).is_err());
+        assert!(prepare(SOURCE)?.with_dial_gate(19053, [7; 16]).is_err());
+        for setting in [
+            "use-hosts: true",
+            "use-hosts: false, proxy-server-nameserver-policy: {}",
+        ] {
+            assert!(prepare(&text.replace("use-hosts: false", setting))?
+                .with_dial_gate(19053, [7; 16])
+                .is_err());
+        }
         Ok(())
     }
 

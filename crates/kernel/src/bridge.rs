@@ -4,7 +4,7 @@
 //! desktop supervisor must bind every transition to a checked build, profile,
 //! authorization and generation before performing I/O.
 #[cfg(feature = "singbox")]
-pub use crate::singbox::federation::{BridgeIssue, BridgePlan};
+pub use crate::singbox::federation::{BridgeIssue, BridgePlan, DialGate, DialQuery};
 use crate::KernelKind;
 use std::collections::{BTreeMap, BTreeSet};
 
