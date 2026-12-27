@@ -146,7 +146,25 @@ impl From<NativeObservation> for Evidence {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct Family {
+    kind: KernelKind,
+    display_name: &'static str,
+}
+
+impl Family {
+    fn describe(kind: KernelKind) -> Self {
+        let display_name = match kind {
+            KernelKind::Mihomo => Kernel::default().descriptor().display_name,
+            KernelKind::SingBox => kind.id(),
+        };
+        Self { kind, display_name }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct KernelInfo {
+    families: [Family; KernelKind::ALL.len()],
     kind: KernelKind,
     display_name: &'static str,
     default: KernelSelection,
@@ -166,8 +184,9 @@ pub(crate) struct KernelInfo {
 impl KernelInfo {
     pub(super) fn snapshot(core: &CoreData, default: KernelSelection) -> Self {
         let mut info = Self {
+            families: KernelKind::ALL.map(Family::describe),
             kind: core.kernel(),
-            display_name: core.kernel().id(),
+            display_name: Family::describe(core.kernel()).display_name,
             default,
             profile_override: None,
             profile_override_known: false,
@@ -185,7 +204,6 @@ impl KernelInfo {
                 info.run = None;
             }
         } else if core.kernel() == KernelKind::Mihomo {
-            info.display_name = Kernel::default().descriptor().display_name;
             info.caps = Some(zephyr_kernel::Mihomo::default().static_caps());
             info.runtime_unconfirmed = core.runtime_reload_unconfirmed()
                 || core.started_at().is_some() != info.run.is_some();

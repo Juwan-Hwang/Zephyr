@@ -4,19 +4,20 @@ import { validRun } from '../../kernel-client/session.js';
 import { appStore } from '../state.js';
 import { Bus, Events } from '../events.js';
 
-/** @param {unknown} kind */
-function family(kind) {
-    return kind === 'mihomo' || kind === 'sing-box' ? kind : t('unknown');
-}
-
 /** A native process can have no listeners. Never promote an observed process
  * or local handshake to evidence about remote destinations.
  * @param {any} info */
 export function kernelStatus(info) {
+    const unknown = t('kernelUnconfirmed');
+    /** @param {unknown} kind */
+    const family = kind => {
+        if (typeof kind !== 'string' || !Array.isArray(info?.families)) return unknown;
+        const label = info.families.find((/** @type {any} */ entry) => entry?.kind === kind)?.displayName;
+        return typeof label === 'string' && label ? label : unknown;
+    };
     const fallback = family(info?.default?.kind);
     const level = info?.evidence?.level;
     const idle = info?.run === null && !info.runtimeUnconfirmed && level === 'stopped';
-    const unknown = t('kernelUnconfirmed');
     if (idle) return { fallback, current: t('kernelStopped'), profile: '—', evidence: '' };
     if (!validRun(info?.run) || info.runtimeUnconfirmed) {
         return { fallback, current: unknown, profile: '—', evidence: '' };

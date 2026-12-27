@@ -77,7 +77,7 @@ export function getKernelInfo() {
     return invoke(COMMANDS.GET_KERNEL_INFO);
 }
 
-/** @typedef {'mihomo'|'sing-box'} Family */
+/** @typedef {string} Family A family ID supplied by KernelInfo.families. */
 /** @typedef {{action: 'set_default', kind: Family} | {action: 'set_override', profile: string, kind: Family} | {action: 'clear_override'|'activate', profile: string}} Preference */
 let editingPreference = false;
 

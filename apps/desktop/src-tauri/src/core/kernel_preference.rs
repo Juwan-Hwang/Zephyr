@@ -363,7 +363,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&saved).unwrap();
         assert_eq!(
             value["configs"]["live.yaml"],
-            serde_json::json!({"future":true,"url":"opaque","kernel":"sing-box"})
+            serde_json::json!({"future":true,"url":"opaque","kernel":SingBox})
         );
         assert_eq!(value["configs"]["other.yml"]["user_agent"], "ua");
         let clear = Change::ClearOverride {
@@ -495,11 +495,11 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(path).unwrap(), "broken");
         for json in [
-            r#"{"action":"activate","profile":"live.yaml","kind":"mihomo"}"#,
-            r#"{"action":"set_override","profile":"live.yaml"}"#,
-            r#"{"action":"set_default","kind":"sing-box","url":"invalid"}"#,
+            serde_json::json!({"action":"activate","profile":"live.yaml","kind":Mihomo}),
+            serde_json::json!({"action":"set_override","profile":"live.yaml"}),
+            serde_json::json!({"action":"set_default","kind":SingBox,"url":"invalid"}),
         ] {
-            assert!(serde_json::from_str::<Change>(json).is_err());
+            assert!(serde_json::from_value::<Change>(json).is_err());
         }
         let stale =
             serde_json::from_str::<ExpectedRun>(r#"{"session":"old","instance":1,"apply":0}"#)

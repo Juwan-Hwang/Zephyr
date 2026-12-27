@@ -5,6 +5,7 @@ import { appStore } from '../state.js';
 import { initKernelStatus, kernelStatus } from './status.js';
 
 const live = {
+    families: [{ kind: 'mihomo', displayName: 'Mihomo' }, { kind: 'sing-box', displayName: 'sing-box' }],
     kind: 'sing-box', run: { session: 'local', instance: 1, apply: 0 },
     default: { kind: 'mihomo' }, profileOverride: 'sing-box', profileOverrideKnown: true,
     native: false, runtimeUnconfirmed: false, evidence: { level: 'managed_ready' },
@@ -19,7 +20,10 @@ afterEach(() => {
 
 it('shows the active family independently from its source and global preference', () => {
     setLanguage('en');
-    expect(kernelStatus(live)).toEqual({ current: 'sing-box', profile: 'sing-box', fallback: 'mihomo', evidence: 'Local controller ready' });
+    expect(kernelStatus(live)).toEqual({ current: 'sing-box', profile: 'sing-box', fallback: 'Mihomo', evidence: 'Local controller ready' });
+    expect(kernelStatus({ ...live, kind: 'future' }).current).toBe('Unconfirmed');
+    expect(kernelStatus({ ...live, families: null }).fallback).toBe('Unconfirmed');
+    expect(kernelStatus({ ...live, kind: 'future', families: [{ kind: 'future', displayName: 'Example' }] }).current).toBe('Example');
     expect(kernelStatus({ ...live, profileOverride: null }).profile).toBe('Use global default');
     expect(kernelStatus({ ...live, profileOverrideKnown: false }).profile).toBe('Unconfirmed');
     expect(kernelStatus({ ...live, runtimeUnconfirmed: true }).current).toBe('Unconfirmed');
@@ -40,9 +44,9 @@ it('replaces metadata together on session updates and repaints translated labels
     setLanguage('en');
     initKernelStatus();
     appStore.set('kernelInfo', { ...live, displayName: 'private', token: 'secret' });
-    expect(document.body.textContent).toBe('sing-boxsing-boxmihomoLocal controller ready');
+    expect(document.body.textContent).toBe('sing-boxsing-boxMihomoLocal controller ready');
     setLanguage('zh');
-    expect(document.body.textContent).toBe('sing-boxsing-boxmihomo本地控制器已就绪');
+    expect(document.body.textContent).toBe('sing-boxsing-boxMihomo本地控制器已就绪');
     appStore.set('kernelInfo', null);
     expect(document.body.textContent).not.toContain('sing-box');
     for (const locale of locales) {

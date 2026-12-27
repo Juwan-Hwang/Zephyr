@@ -1684,7 +1684,7 @@ mod tests {
             ..Default::default()
         };
         let value = serde_json::to_value(&record).unwrap();
-        assert_eq!(value["kernel"], "sing-box");
+        assert_eq!(value["kernel"], zephyr_kernel::KernelKind::SingBox.id());
         let decoded: super::ConfigMetadata = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.kernel, Some(zephyr_kernel::KernelKind::SingBox));
     }

@@ -2161,7 +2161,7 @@ port: 7890
             assert_eq!(fs::read_to_string(&primary).unwrap(), original);
             assert_eq!(fs::read_to_string(&backup).ok().as_deref(), fallback);
         }
-        let valid = original.replace("singbox", "sing-box");
+        let valid = original.replace("singbox", zephyr_kernel::KernelKind::SingBox.id());
         fs::write(&primary, &valid).unwrap();
         save_subscription_url_raw(&paths, "b.yaml", next).unwrap();
         let (mut saved, _) = read_deletion_metadata(&paths).unwrap().unwrap();
