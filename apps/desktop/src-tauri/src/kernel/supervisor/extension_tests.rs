@@ -1612,13 +1612,26 @@ pub(in crate::kernel) async fn check_destination(
     receiver: &tokio::net::TcpListener,
     allowed: bool,
 ) -> std::io::Result<()> {
+    let expected = if allowed {
+        b"HTTP/1.1 204"
+    } else {
+        b"HTTP/1.1 502"
+    };
+    check_http_route(mixed, receiver, expected).await
+}
+
+pub(in crate::kernel) async fn check_http_route(
+    mixed: u16,
+    receiver: &tokio::net::TcpListener,
+    expected: &[u8; 12],
+) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let destination = receiver.local_addr()?;
     let mut client = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, mixed)).await?;
     let request = format!("GET http://{destination}/verify HTTP/1.1\r\nHost: {destination}\r\nConnection: close\r\n\r\n");
     client.write_all(request.as_bytes()).await?;
     let limit = Instant::now() + Duration::from_secs(5);
-    if allowed {
+    if expected == b"HTTP/1.1 204" {
         let (mut peer, _) = tokio::time::timeout_at(limit, receiver.accept()).await??;
         let mut head = [0; 12];
         tokio::time::timeout_at(limit, peer.read_exact(&mut head)).await??;
@@ -1628,14 +1641,7 @@ pub(in crate::kernel) async fn check_destination(
     }
     let mut status = [0; 12];
     tokio::time::timeout_at(limit, client.read_exact(&mut status)).await??;
-    assert_eq!(
-        &status,
-        if allowed {
-            b"HTTP/1.1 204"
-        } else {
-            b"HTTP/1.1 502"
-        }
-    );
+    assert_eq!(&status, expected);
     assert!(timeout(Duration::from_millis(150), receiver.accept())
         .await
         .is_err());

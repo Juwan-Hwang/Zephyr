@@ -5,7 +5,9 @@ use crate::{
     core_manager::{resolve_app_paths, CoreData, CoreState},
     kernel::supervisor::{
         bundled::tests::{restart_switch_fixture, switch_fixture},
-        extension_tests::{check_destination, crash_extension, preserved_stream, prove_stream},
+        extension_tests::{
+            check_destination, check_http_route, crash_extension, preserved_stream, prove_stream,
+        },
         Supervisor,
     },
     Settings, SettingsState,
@@ -129,7 +131,14 @@ async fn verify_rollback(
         target
     );
     check_destination(mixed, allowed, true).await?;
-    check_destination(mixed, blocked, false).await?;
+    // Xray's HTTP inbound reports a blackholed route as 503. Keep the
+    // exact status and the independent zero-accept assertion for each core.
+    let denied = match target {
+        KernelKind::Xray => b"HTTP/1.1 503",
+        KernelKind::SingBox => b"HTTP/1.1 502",
+        KernelKind::Mihomo => unreachable!("expected an extension"),
+    };
+    check_http_route(mixed, blocked, denied).await?;
     crash_extension(&app.state::<CoreState>().0, trial)?;
     tokio::time::timeout(Duration::from_secs(60), async {
         while startup::require_ordinary(app).is_err() {
