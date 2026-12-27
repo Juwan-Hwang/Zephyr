@@ -353,6 +353,7 @@ async fn official_supervised_federation() -> Result {
             &child,
             targets.control,
             &targets.secret,
+            Some(zephyr_kernel::control::ProxyEndpoint::http(targets.mixed)),
             Duration::from_secs(2),
         )
         .await
@@ -362,19 +363,6 @@ async fn official_supervised_federation() -> Result {
         }
     })
     .await?;
-    // The controller can be healthy before the mixed listener has bound.
-    // Prove ownership before counting any traffic. Never retry a failed hit.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while child
-        .connect_loopback(targets.mixed, deadline)
-        .await
-        .is_none()
-    {
-        if Instant::now() >= deadline || child.try_wait()?.is_some() {
-            return Err("mixed listener not ready".into());
-        }
-        sleep(Duration::from_millis(10)).await;
-    }
     pending
         .map(|plan| {
             plan.publish(&supervisor, &child, &applied)

@@ -10,7 +10,7 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 use zephyr_kernel::{
-    control::{Fact, ProxyScheme, RuntimeFacts},
+    control::{Fact, ProxyEndpoint, ProxyScheme, RuntimeFacts},
     managed::AuditedConfig,
     ClashDialect, ClashRequest, HttpMethod,
 };
@@ -175,24 +175,79 @@ pub(crate) async fn root_health(
         || owner.current_root(),
     )
     .await
+    .is_some()
 }
 
-/// The process has not been published or registered yet. Only its original
-/// child handle can authorize the two connections used for the startup probe.
+/// Only the original child handle can authorize the controller challenges
+/// and the destination-free proxy handshake before publication.
 pub(crate) async fn child_health(
     child: &ManagedChild,
     port: u16,
     secret: &str,
+    proxy: Option<ProxyEndpoint>,
     timeout: std::time::Duration,
 ) -> bool {
     let until = Instant::now() + timeout;
-    health(
-        secret,
-        until,
-        || child.connect_loopback(port, until),
-        || matches!(child.try_wait(), Ok(None)),
-    )
+    let current = || matches!(child.try_wait(), Ok(None));
+    timeout_at(until, async {
+        let (facts, authentication) = health(
+            secret,
+            until,
+            || child.connect_loopback(port, until),
+            current,
+        )
+        .await?;
+        if facts.endpoint != Fact::Kernel(proxy) {
+            return None;
+        }
+        if let Some(endpoint) = proxy {
+            bundled_handshake(
+                child.connect_loopback(endpoint.port, until).await?,
+                endpoint.scheme,
+                authentication,
+            )
+            .await?;
+        }
+        (current() && Instant::now() < until).then_some(())
+    })
     .await
+    .is_ok_and(|result| result.is_some())
+}
+
+pub(crate) async fn bundled_handshake(
+    mut stream: TcpStream,
+    scheme: ProxyScheme,
+    authentication: bool,
+) -> Option<()> {
+    const CHALLENGE: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\n";
+    if scheme == ProxyScheme::Socks5h {
+        if !authentication {
+            return handshake(stream, scheme).await;
+        }
+        // Offer both methods. Loopback may be exempt from authentication.
+        stream.write_all(&[5, 2, 0, 2]).await.ok()?;
+        let mut response = [0; 2];
+        stream.read_exact(&mut response).await.ok()?;
+        return matches!(response, [5, 0 | 2]).then_some(());
+    }
+    // Read just the status line. No host or destination can trigger an
+    // outbound dial or start the helper.
+    stream
+        .write_all(b"OPTIONS * HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .await
+        .ok()?;
+    let expected = b"HTTP/1.1 400 Bad Request\r\n";
+    let mut response = [0; CHALLENGE.len()];
+    let (first, rest) = response.split_at_mut(expected.len());
+    stream.read_exact(first).await.ok()?;
+    if first == expected {
+        return Some(());
+    }
+    if !authentication || !CHALLENGE.starts_with(first) {
+        return None;
+    }
+    stream.read_exact(rest).await.ok()?;
+    (response.as_slice() == CHALLENGE).then_some(())
 }
 
 async fn health<F: std::future::Future<Output = Option<TcpStream>> + Send>(
@@ -200,19 +255,19 @@ async fn health<F: std::future::Future<Output = Option<TcpStream>> + Send>(
     until: Instant,
     connect: impl Fn() -> F + Send + Sync,
     current: impl Fn() -> bool + Send + Sync,
-) -> bool {
+) -> Option<(RuntimeFacts, bool)> {
     let live = || current() && Instant::now() < until;
     if secret.is_empty() || !live() {
-        return false;
+        return None;
     }
     timeout_at(until, async {
-        let request = ClashRequest::version();
-        get(
+        let request = ClashRequest::get_configs();
+        let bytes = get(
             connect().await?,
             secret,
             &request,
             StatusCode::OK,
-            4096,
+            64 * 1024,
             live,
         )
         .await?;
@@ -225,10 +280,21 @@ async fn health<F: std::future::Future<Output = Option<TcpStream>> + Send>(
             live,
         )
         .await?;
-        live().then_some(())
+        let configs = serde_json::from_slice(&bytes).ok()?;
+        (live() && zephyr_kernel::mihomo::initial_routes_loaded(&configs)).then(|| {
+            let authentication = configs
+                .get("authentication")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|users| !users.is_empty());
+            (
+                RuntimeFacts::UNKNOWN.read_configs(ClashDialect::Mihomo, &configs),
+                authentication,
+            )
+        })
     })
     .await
-    .is_ok_and(|result| result.is_some())
+    .ok()
+    .flatten()
 }
 
 /// Preview is optional. Do not fall back to a port-only request if this
@@ -500,6 +566,44 @@ mod tests {
             .await
             .is_none());
             assert_eq!(peer.read_to_end(&mut Vec::new()).await?, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bundled_challenge_needs_evidence_and_sends_no_credentials() -> io::Result<()> {
+        for authentication in [false, true] {
+            for (scheme, request, reply) in [
+                (
+                    ProxyScheme::Http,
+                    b"OPTIONS * HTTP/1.1\r\nConnection: close\r\n\r\n".as_slice(),
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n".as_slice(),
+                ),
+                (
+                    ProxyScheme::Socks5h,
+                    if authentication {
+                        [5, 2, 0, 2].as_slice()
+                    } else {
+                        [5, 1, 0].as_slice()
+                    },
+                    &[5, 2],
+                ),
+            ] {
+                let (client, mut peer) = pair().await?;
+                let server = async {
+                    let mut bytes = vec![0; request.len()];
+                    peer.read_exact(&mut bytes).await?;
+                    assert_eq!(bytes, request);
+                    peer.write_all(reply).await?;
+                    peer.read_to_end(&mut Vec::new()).await
+                };
+                let (extra, result) =
+                    tokio::join!(server, bundled_handshake(client, scheme, authentication));
+                assert_eq!(result.is_some(), authentication);
+                if authentication {
+                    assert_eq!(extra?, 0);
+                }
+            }
         }
         Ok(())
     }

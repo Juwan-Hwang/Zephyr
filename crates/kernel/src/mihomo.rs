@@ -28,6 +28,22 @@ use crate::version::KernelVersion;
 use crate::{KernelPaths, LaunchError, LaunchMode, LaunchSpec};
 use std::path::Path;
 
+/// Only for a newly spawned process. In v1.19.35 hub/executor.ApplyConfig
+/// binds listeners before provider loading and calls updateUpdater only after
+/// tunnel.OnRunning. Both updater fields start at zero. A value from an older
+/// generation can persist on reload, so this cannot prove a reload.
+#[must_use]
+pub fn initial_routes_loaded(configs: &serde_json::Value) -> bool {
+    configs
+        .get("geo-update-interval")
+        .and_then(serde_json::Value::as_i64)
+        .is_some_and(|n| n != 0)
+        || configs
+            .get("geo-auto-update")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
 /// Resolve sources before their consumers for rollback inspections only.
 /// A top-down merge loses keys inherited by the first source when the next
 /// source spells out a conflicting value. Never serialize this inspection
@@ -277,6 +293,21 @@ impl Mihomo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_and_bound_port_can_precede_initial_route_dispatch() {
+        use serde_json::json;
+        let loaded = |interval, enabled| {
+            initial_routes_loaded(&json!({
+                "mixed-port":7890, "mode":"rule", "geo-auto-update":enabled, "geo-update-interval":interval
+            }))
+        };
+        for pending in [json!(null), json!(0), json!("24"), json!(false)] {
+            assert!(!loaded(pending, false));
+        }
+        assert!(loaded(json!(24), false));
+        assert!(loaded(json!(0), true));
+    }
 
     #[test]
     fn version_text_keeps_the_printed_token() {

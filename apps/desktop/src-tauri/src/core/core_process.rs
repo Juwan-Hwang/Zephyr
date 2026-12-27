@@ -1121,6 +1121,17 @@ pub fn prepare_runtime_config_with_live_proxies(
     // are intentionally left alone here.
     zephyr_core::config::sanitizer::remove_control_plane_keys(&mut yaml_val);
 
+    // An explicit zero while updates are disabled is inert, but masks the
+    // fresh process's post-provider marker. Use the bundled default in the
+    // runtime copy only. Never schedule a previously invalid enabled job.
+    if resolved_entry(&yaml_val, "geo-update-interval")
+        .is_some_and(|v| unwrap_yaml_tags(v).as_i64() == Some(0))
+        && resolved_entry(&yaml_val, "geo-auto-update")
+            .is_none_or(|v| unwrap_yaml_tags(v).as_bool() == Some(false))
+    {
+        insert_yaml(yaml_val.as_mapping_mut()?, "geo-update-interval", 24.into());
+    }
+
     let config_port = parse_external_controller_port(&yaml_val);
     if let Some(mapping) = yaml_val.as_mapping_mut() {
         insert_yaml(
@@ -2118,9 +2129,10 @@ async fn authenticated_health_check(
     child: &ManagedChild,
     port: u16,
     secret: &str,
+    proxy: Option<ProxyEndpoint>,
 ) -> Result<(), String> {
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let _ = (child, port, secret);
+    let _ = (child, port, secret, proxy);
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let mut interval = std::time::Duration::from_millis(HEALTH_CHECK_INITIAL_INTERVAL_MS);
@@ -2129,7 +2141,8 @@ async fn authenticated_health_check(
         for _ in 0..HEALTH_CHECK_MAX_RETRIES {
             let timeout = std::time::Duration::from_millis(500);
             let healthy =
-                crate::kernel::control::ready::child_health(child, port, secret, timeout).await;
+                crate::kernel::control::ready::child_health(child, port, secret, proxy, timeout)
+                    .await;
             if healthy {
                 return Ok(());
             }
@@ -4134,7 +4147,14 @@ async fn start_core_locked(
     // Use config port directly, rely on health check to verify
     let port = config_port;
 
-    if let Err(e) = Box::pin(authenticated_health_check(&child, port, &resolved_secret)).await {
+    if let Err(e) = Box::pin(authenticated_health_check(
+        &child,
+        port,
+        &resolved_secret,
+        proxy_port,
+    ))
+    .await
+    {
         #[cfg(windows)]
         capture
             .start_failed(
@@ -5260,6 +5280,25 @@ mod tests {
         assert!(config.contains("MATCH,DIRECT"));
         assert!(config.contains("mode: global"));
         assert!(config.contains("mixed-port: 7892"));
+    }
+
+    #[test]
+    fn only_normalize_a_zero_interval_when_updates_are_disabled() {
+        for (text, interval) in [
+            ("geo-update-interval: 0", 24),
+            ("<<: {geo-auto-update: false, geo-update-interval: 0}", 24),
+            ("geo-auto-update: true\ngeo-update-interval: 0", 0),
+            ("geo-update-interval: 48", 48),
+        ] {
+            let (prepared, _, _) = prepare_runtime_config(text, "s", None).unwrap();
+            let config: serde_yaml::Value = serde_yaml::from_str(&prepared).unwrap();
+            assert_eq!(
+                resolved_entry(&config, "geo-update-interval")
+                    .unwrap()
+                    .as_i64(),
+                Some(interval)
+            );
+        }
     }
 
     #[test]

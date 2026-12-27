@@ -17,7 +17,7 @@ use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeMap, io, path::Path, sync::Arc};
 use tokio::time::{timeout_at, Instant};
 use zephyr_kernel::{
-    control::{Fact, Mode, ProxyEndpoint, ProxyScheme, RuntimeFacts},
+    control::{Fact, Mode, ProxyEndpoint, RuntimeFacts},
     mihomo::Choices,
     recovery::Snapshot,
     ClashDialect, ClashRequest, Kernel,
@@ -215,29 +215,17 @@ impl Verified {
                 return None;
             }
             if serving {
-                let mut stream = peer.connect(capture.proxy.port, deadline).await?;
-                match capture.proxy.scheme {
-                    ProxyScheme::Socks5h => ready::handshake(stream, ProxyScheme::Socks5h).await?,
-                    ProxyScheme::Http => {
-                        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                        // The bundled HTTP adapter closes after the status line.
-                        // No host or destination can trigger an outbound dial.
-                        stream
-                            .write_all(b"OPTIONS * HTTP/1.1\r\nConnection: close\r\n\r\n")
-                            .await
-                            .ok()?;
-                        let expected = b"HTTP/1.1 400 Bad Request\r\n";
-                        let mut response = [0; 26];
-                        stream.read_exact(&mut response).await.ok()?;
-                        if &response != expected {
-                            return None;
-                        }
-                    }
-                }
+                ready::bundled_handshake(
+                    peer.connect(capture.proxy.port, deadline).await?,
+                    capture.proxy.scheme,
+                    false,
+                )
+                .await?;
                 facts.endpoint = Fact::Observed(Some(capture.proxy));
-            } else if ["port", "socks-port", "mixed-port"]
-                .iter()
-                .any(|name| configs.get(*name).and_then(serde_json::Value::as_u64) != Some(0))
+            } else if !zephyr_kernel::mihomo::initial_routes_loaded(&configs)
+                || ["port", "socks-port", "mixed-port"]
+                    .iter()
+                    .any(|name| configs.get(*name).and_then(serde_json::Value::as_u64) != Some(0))
             {
                 return None;
             }
@@ -1041,6 +1029,7 @@ pub(crate) mod tests {
             &child,
             core.last_port().ok_or_else(stale)?,
             core.last_secret(),
+            core.last_proxy_endpoint(),
             Duration::from_secs(2),
         )
         .await
@@ -1234,6 +1223,7 @@ pub(crate) mod tests {
                 core.process().ok_or_else(stale)?,
                 port,
                 secret,
+                core.last_proxy_endpoint(),
                 Duration::from_secs(5),
             )
             .await

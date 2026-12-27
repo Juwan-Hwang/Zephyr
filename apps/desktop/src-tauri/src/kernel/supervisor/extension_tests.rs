@@ -2974,6 +2974,7 @@ async fn official_bundled_pool_restart_never_reassigns_a_denied_address() -> Tes
                     &child,
                     port,
                     "fixture",
+                    Some(zephyr_kernel::control::ProxyEndpoint::http(mixed)),
                     Duration::from_secs(2),
                 )
                 .await
