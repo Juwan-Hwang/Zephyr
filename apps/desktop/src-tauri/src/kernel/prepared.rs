@@ -423,8 +423,11 @@ async fn worker<T: Send + 'static>(
 }
 
 #[tauri::command]
-pub(crate) async fn preview_native_kernel(app: AppHandle) -> Result<Preview, Issue> {
-    install::developer_access().map_err(|_error| Issue::Unavailable)?;
+pub(crate) async fn preview_native_kernel(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> Result<Preview, Issue> {
+    require_main(&window)?;
     let store = app.state::<Previews>();
     let picker = Arc::clone(&store.picker)
         .try_lock_owned()
@@ -454,11 +457,12 @@ pub(crate) async fn preview_native_kernel(app: AppHandle) -> Result<Preview, Iss
 
 #[tauri::command]
 pub(crate) async fn preflight_native_kernel(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     operation_id: String,
 ) -> Result<Ready, Issue> {
+    require_main(&window)?;
     let id = Uuid::parse_str(&operation_id).map_err(|_error| Issue::Stale)?;
-    install::developer_access().map_err(|_error| Issue::Unavailable)?;
     let store = app.state::<Previews>();
     let plan_id = Uuid::new_v4();
     let (operation, approved) =
@@ -481,7 +485,7 @@ pub(crate) async fn preflight_native_kernel(
     Ok(summary)
 }
 
-fn require_main(window: &tauri::WebviewWindow) -> Result<(), Issue> {
+pub(super) fn require_main(window: &tauri::WebviewWindow) -> Result<(), Issue> {
     let url = window.url().map_err(|_url| Issue::Privilege)?;
     if super::commands::main_document(window.label(), &url) {
         Ok(())

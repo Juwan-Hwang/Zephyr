@@ -79,7 +79,6 @@ impl NativePlan {
     /// Blocking pool, with no lifecycle or writer guards held. No user input
     /// is accepted as a profile identifier, revision or executable path.
     pub fn prepare(app: &AppHandle, id: Uuid) -> Result<Self, managed::Error> {
-        install::developer_access().map_err(|_disabled| Issue::Unavailable)?;
         eligible(app)?;
         let admission = PreparedChange::verify(app, id, None, false)?;
         let (change, ticket) = admission.claim.split();
@@ -357,9 +356,13 @@ impl From<HandoffError> for ActivationFailure {
 
 #[tauri::command]
 pub(crate) async fn activate_native_kernel(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     plan_id: String,
 ) -> Result<HandoffResult, ActivationFailure> {
+    super::require_main(&window).map_err(|reason| ActivationFailure::Blocked {
+        reason: reason.into(),
+    })?;
     activate(app, &plan_id, NativePlan::prepare, NativePlan::run).await
 }
 

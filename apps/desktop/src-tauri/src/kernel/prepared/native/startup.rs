@@ -146,7 +146,6 @@ fn reconcile(
     if stopping() {
         return Err(Failure::Stopped);
     }
-    install::developer_access().map_err(|_disabled| Failure::Frozen)?;
     eligible(app).map_err(|_permission| Failure::Frozen)?;
     let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
     #[cfg(target_os = "linux")]
