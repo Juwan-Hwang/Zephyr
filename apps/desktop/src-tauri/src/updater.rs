@@ -11,8 +11,8 @@ use tauri::{command, Manager as _, State, Window};
 use zephyr_core::updater::is_trusted_update_url;
 use zephyr_kernel::dist::{ArchiveKind, Channel, GithubAsset, GithubRelease, InstallPlan};
 use zephyr_kernel::mihomo::dist::{
-    atom_feed, build_asset_download_url, construct_release_from_tag, parse_github_release_info,
-    release_api, release_asset,
+    atom_feed, build_asset_download_url, construct_release_from_tag, geodata_urls,
+    parse_github_release_info, release_api, release_asset,
 };
 use zephyr_kernel::{KernelVersion, Mihomo};
 
@@ -1735,13 +1735,8 @@ pub async fn update_geo_data(window: Window) -> Result<String, String> {
     // streamed-asset ceiling before either data file starts downloading.
     let meta_client = build_metadata_client(Some(app)).await?;
 
-    let geoip_url =
-        "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geoip.dat";
-    let geoip_sha_url =
-        "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geoip.dat.sha256sum";
-    let geosite_url =
-        "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat";
-    let geosite_sha_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat.sha256sum";
+    let (geoip_url, geoip_sha_url) = geodata_urls("geoip.dat").map_err(|e| e.to_string())?;
+    let (geosite_url, geosite_sha_url) = geodata_urls("geosite.dat").map_err(|e| e.to_string())?;
 
     // Fetch hashes first
     emit_download_status_ext(
@@ -1752,7 +1747,7 @@ pub async fn update_geo_data(window: Window) -> Result<String, String> {
     );
 
     let geoip_sha_text = meta_client
-        .get_text(geoip_sha_url)
+        .get_text(&geoip_sha_url)
         .await
         .map_err(|e| format!("Failed to fetch GeoIP hash: {e}"))?;
     let geoip_expected_hash = geoip_sha_text
@@ -1762,7 +1757,7 @@ pub async fn update_geo_data(window: Window) -> Result<String, String> {
         .to_owned();
 
     let geosite_sha_text = meta_client
-        .get_text(geosite_sha_url)
+        .get_text(&geosite_sha_url)
         .await
         .map_err(|e| format!("Failed to fetch GeoSite hash: {e}"))?;
     let geosite_expected_hash = geosite_sha_text
@@ -1792,7 +1787,7 @@ pub async fn update_geo_data(window: Window) -> Result<String, String> {
     let _temp_files = TempFileGuard(vec![geoip_path.clone(), geosite_path.clone()]);
     stream_asset_to_file(
         &client,
-        geoip_url,
+        &geoip_url,
         &geoip_path,
         GEO_DATA_MAX_BYTES,
         "Failed to create geoip temp file",
@@ -1817,7 +1812,7 @@ pub async fn update_geo_data(window: Window) -> Result<String, String> {
     );
     stream_asset_to_file(
         &client,
-        geosite_url,
+        &geosite_url,
         &geosite_path,
         GEO_DATA_MAX_BYTES,
         "Failed to create geosite temp file",
@@ -2979,9 +2974,10 @@ mod tests {
 
     #[test]
     fn test_is_trusted_update_url_requires_https() {
-        assert!(is_trusted_update_url(
-            "https://github.com/MetaCubeX/mihomo/releases/download/v1.18.0/mihomo-linux-amd64.gz"
-        ));
+        assert!(is_trusted_update_url(&build_asset_download_url(
+            "v1.18.0",
+            "mihomo-linux-amd64.gz"
+        )));
         assert!(is_trusted_update_url(
             "https://objects.githubusercontent.com/asset.zip"
         ));

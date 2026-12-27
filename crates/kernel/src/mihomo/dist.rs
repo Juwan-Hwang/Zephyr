@@ -29,6 +29,30 @@ pub fn build_asset_download_url(version: &str, asset_name: &str) -> String {
     )
 }
 
+/// Resolve the data file and its verification sidecar as a pair.
+///
+/// # Errors
+/// Reject a missing, unlisted or unsupported geodata source or file.
+pub fn geodata_urls(file: &str) -> Result<(String, String), ManifestError> {
+    let spec = Manifest::embedded()?
+        .kernels
+        .get(&KernelKind::Mihomo)
+        .and_then(|entry| entry.geodata.as_ref())
+        .ok_or(ManifestError)?;
+    if spec.source != "MetaCubeX/meta-rules-dat"
+        || !matches!(file, "geoip.dat" | "geosite.dat" | "Country.mmdb")
+        || !spec.files.iter().any(|name| name == file)
+    {
+        return Err(ManifestError);
+    }
+    let asset = format!(
+        "https://github.com/{}/releases/latest/download/{file}",
+        spec.source
+    );
+    let checksum = format!("{asset}.sha256sum");
+    Ok((asset, checksum))
+}
+
 #[must_use]
 pub fn validate_version_format(version: &str) -> bool {
     version.len() <= 64
@@ -296,6 +320,24 @@ fn supports_v3() -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[test]
+    fn geodata_and_digest_share_one_declared_release() -> Result<(), ManifestError> {
+        for file in ["geoip.dat", "geosite.dat", "Country.mmdb"] {
+            let (asset, checksum) = geodata_urls(file)?;
+            assert_eq!(
+                asset,
+                format!(
+                    "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/{file}"
+                )
+            );
+            assert_eq!(checksum, format!("{asset}.sha256sum"));
+        }
+        for name in ["../geoip.dat", "geoip.dat?x", "", "geoip.dat.sha256sum"] {
+            assert!(geodata_urls(name).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn every_plan_has_a_matching_platform_and_archive() -> Result<(), DistError> {
         for os in ["darwin", "linux", "windows"] {

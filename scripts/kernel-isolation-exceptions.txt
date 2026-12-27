@@ -1,5 +1,4 @@
 # Reviewed Phase 0 exceptions; remove entries as their owning phase migrates them.
-apps/desktop/src-tauri/src/updater.rs
 apps/desktop/src-tauri/src/kernel/reload.rs
 apps/desktop/src-tauri/src/kernel/control.rs
 apps/desktop/src-tauri/src/core/subscription.rs

@@ -291,7 +291,7 @@ fn has_general_settings(text: &str) -> bool {
 }
 
 // Exhaustive so a new model field requires a decision before it can be lost.
-fn routing_only(config: &Config) -> bool {
+const fn routing_only(config: &Config) -> bool {
     matches!(
         config.general,
         submorph::model::General {
