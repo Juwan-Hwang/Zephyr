@@ -1054,6 +1054,11 @@ pub(super) fn load_metadata_strict(paths: &AppPaths) -> Result<ProfilesMetadata,
         serde_json::from_value::<ProfilesMetadata>(raw)
             .map_err(|error| format!("Failed to decode metadata: {error}"))
     })?;
+    decode_listing_fields(&mut meta);
+    Ok(meta)
+}
+
+fn decode_listing_fields(meta: &mut ProfilesMetadata) {
     #[allow(clippy::iter_over_hash_type)]
     for config in meta.configs.values_mut() {
         if let Some(url) = &config.url {
@@ -1067,7 +1072,55 @@ pub(super) fn load_metadata_strict(paths: &AppPaths) -> Result<ProfilesMetadata,
             }
         }
     }
-    Ok(meta)
+}
+
+/// A partial view never escapes into a writer, scheduler or launch policy.
+/// Keep invalid keys in alias resolution so a stale alias cannot fill in a
+/// damaged profile's URL or make its kernel look inherited.
+#[derive(Default)]
+pub(super) struct ListingMetadata {
+    data: ProfilesMetadata,
+    unavailable: std::collections::BTreeSet<String>,
+}
+
+impl ListingMetadata {
+    pub(super) fn read(paths: &AppPaths) -> Option<Self> {
+        if let Ok(data) = load_metadata_strict(paths) {
+            return Some(Self {
+                data,
+                ..Self::default()
+            });
+        }
+        let bytes = fs::read(paths.profiles_dir.join("metadata.json")).ok()?;
+        let mut raw = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+        let configs = if raw.is_array() {
+            raw.get_mut(0)
+        } else {
+            raw.get_mut("configs")
+        }?;
+        let records = std::mem::take(configs.as_object_mut()?);
+        let mut listing = Self::default();
+        for (name, value) in records {
+            let record = serde_json::from_value(value).unwrap_or_else(|_invalid| {
+                listing.unavailable.insert(name.clone());
+                ConfigMetadata::default()
+            });
+            listing.data.configs.insert(name, record);
+        }
+        decode_listing_fields(&mut listing.data);
+        Some(listing)
+    }
+
+    pub(super) fn lookup(
+        &self,
+        profiles_dir: &Path,
+        name: &str,
+    ) -> Option<Option<&ConfigMetadata>> {
+        let Some(key) = metadata_key_for_config(&self.data, profiles_dir, name) else {
+            return Some(None);
+        };
+        (!self.unavailable.contains(key)).then(|| self.data.configs.get(key))
+    }
 }
 
 /// # Concurrency

@@ -37,7 +37,7 @@ vi.mock('../cache.js', () => ({
 
 import { COMMANDS } from '@zephyr/shared';
 import { invoke, restartCore } from '../../api.js';
-import { postRestartRecovery, persistActiveConfig } from '../lifecycle.js';
+import { postRestartRecovery, persistActiveConfig, switchToConfig } from '../lifecycle.js';
 import { appStore } from '../state.js';
 import { translations } from '../../i18n.js';
 import { Bus, Events } from '../events.js';
@@ -47,6 +47,25 @@ const names = (/** @type {HTMLElement} */ list) => [...list.querySelectorAll('[d
 
 describe('subscription card reorder', () => {
     beforeEach(() => { document.body.replaceChildren(); settings.config_order = ['a.yaml', 'b.yaml', 'c.yaml']; });
+
+    it('keeps all filenames visible and flags only unreadable metadata', async () => {
+        const list = document.createElement('div');
+        document.body.appendChild(list);
+        const ctl = initSubscriptionSettings({ subAddBtn: null, updateAllSubBtn: null, configsList: list });
+        for (const all of [false, true]) {
+            vi.mocked(invoke).mockResolvedValueOnce(settings).mockResolvedValueOnce(configs.map((entry, i) => ({
+                ...entry, metadata_unavailable: all || i === 1,
+            })));
+            await ctl.renderConfigs(true);
+            expect(names(list)).toEqual(['a.yaml', 'b.yaml', 'c.yaml']);
+            expect(list.querySelectorAll('.sub-metadata-warning')).toHaveLength(all ? 3 : 1);
+            const affected = list.querySelector('[data-config-name="b.yaml"]');
+            expect(affected.querySelector('.sub-metadata-warning').textContent).toBeTruthy();
+            affected.click();
+            expect(switchToConfig).not.toHaveBeenCalled();
+        }
+        ctl.destroy();
+    });
 
     it('cards are focusable, have a drag handle, and Alt+↓ / Alt+↑ move and save', async () => {
         const list = document.createElement('div');

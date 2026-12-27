@@ -47,19 +47,22 @@ pub async fn list_configs(app: AppHandle) -> Result<Vec<ConfigInfo>, String> {
 }
 
 fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
-    let mut configs = Vec::new();
     let paths = ensure_app_storage(app)?;
 
     // Clean up stale metadata entries
     cleanup_metadata_cache(&paths);
+    Ok(list_profiles(&paths))
+}
 
+fn list_profiles(paths: &super::AppPaths) -> Vec<ConfigInfo> {
+    let mut configs = Vec::new();
     let metadata = {
         let _metadata = lock_metadata();
-        super::crypto::load_metadata_strict(&paths)?
+        super::crypto::ListingMetadata::read(paths)
     };
 
     let Ok(entries) = fs::read_dir(&paths.profiles_dir) else {
-        return Ok(configs);
+        return configs;
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -72,8 +75,11 @@ fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
         if name == "run_config.yaml" {
             continue;
         }
+        let record = metadata
+            .as_ref()
+            .and_then(|view| view.lookup(&paths.profiles_dir, name));
         let (url, sub_info, last_updated, auto_update_interval, user_agent, allow_private_network) =
-            if let Some(meta) = metadata_for_config(&metadata, &paths.profiles_dir, name) {
+            if let Some(Some(meta)) = record {
                 (
                     meta.url.clone(),
                     meta.sub_info.clone(),
@@ -82,14 +88,15 @@ fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
                     meta.user_agent.clone(),
                     meta.allow_private_network,
                 )
-            } else {
+            } else if record.is_some() {
                 // Fallback to reading old comments
                 let (url, sub_info) = legacy_header_info(&path);
                 (url, sub_info, None, None, None, false)
+            } else {
+                (None, None, None, None, None, false)
             };
 
-        let kernel =
-            metadata_for_config(&metadata, &paths.profiles_dir, name).and_then(|meta| meta.kernel);
+        let kernel = record.flatten().and_then(|meta| meta.kernel);
         let url_display = url.as_ref().map(|u| mask_url(u));
 
         configs.push(ConfigInfo {
@@ -102,10 +109,11 @@ fn list_configs_blocking(app: &AppHandle) -> Result<Vec<ConfigInfo>, String> {
             user_agent,
             allow_private_network,
             kernel,
+            metadata_unavailable: record.is_none(),
         });
     }
     configs.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(configs)
+    configs
 }
 
 /// Whether a `profiles` directory entry is a YAML profile.
@@ -1596,6 +1604,50 @@ fn rename_config_blocking(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_kernel_listing_preserves_files_and_isolates_unknown_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::super::AppPaths {
+            profiles_dir: dir.path().to_owned(),
+            core_dir: dir.path().to_owned(),
+            app_data_dir: dir.path().to_owned(),
+        };
+        let names = ["a.yaml", "b.yml", "c.yaml"];
+        for name in names {
+            fs::write(dir.path().join(name), "# URL: https://example.org/old").unwrap();
+        }
+        let path = dir.path().join("metadata.json");
+        let family = zephyr_kernel::KernelKind::SingBox;
+        let mixed = serde_json::json!({"configs": {
+            "a.yaml": {"kernel":"unknown"}, "b.yml": {"user_agent":"fixture"},
+            "c.yaml": {"kernel":family}
+        }})
+        .to_string();
+        for text in [mixed.as_str(), "broken"] {
+            fs::write(&path, text).unwrap();
+            let rows = list_profiles(&paths);
+            assert_eq!(
+                rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+                names
+            );
+            let [a, b, c] = rows.as_slice() else {
+                panic!("missing profile")
+            };
+            assert!(a.metadata_unavailable && a.url.is_none());
+            if text == "broken" {
+                assert!(rows
+                    .iter()
+                    .all(|row| row.metadata_unavailable && row.url.is_none()));
+            } else {
+                assert!(!b.metadata_unavailable && !c.metadata_unavailable);
+                assert_eq!(b.user_agent.as_deref(), Some("fixture"));
+                assert_eq!(c.kernel, Some(family));
+            }
+            assert!(super::super::crypto::load_metadata_strict(&paths).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
 
     // ── mask_url tests ─────────────────────────────────────────────────────
 

@@ -96,6 +96,7 @@ pub struct ConfigInfo {
     /// Explicit kernel family override for this profile, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kernel: Option<zephyr_kernel::KernelKind>,
+    pub metadata_unavailable: bool,
 }
 
 pub use zephyr_kernel::control::{ProxyEndpoint, ProxyScheme};

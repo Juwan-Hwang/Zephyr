@@ -2950,6 +2950,10 @@ export function initSubscriptionSettings({
 
             const switchConfig = async () => {
                 if (isCurrent || appStore.get('isNetworkUpdating')) return;
+                if (configInfo.metadata_unavailable) {
+                    showNotification(t.subMetadataUnavailable, 'error');
+                    return;
+                }
 
                 appStore.set('isNetworkUpdating', true);
                 item.classList.add('opacity-50', 'pointer-events-none');
@@ -3001,6 +3005,13 @@ export function initSubscriptionSettings({
             row.appendChild(left);
             row.appendChild(actions);
             item.appendChild(row);
+
+            if (configInfo.metadata_unavailable) {
+                const warning = document.createElement('p');
+                warning.className = 'sub-metadata-warning mt-2 text-xs text-amber-500';
+                warning.textContent = t.subMetadataUnavailable;
+                item.appendChild(warning);
+            }
 
             // SubInfo (Traffic usage)
             if (configInfo.sub_info) {
