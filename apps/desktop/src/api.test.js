@@ -1589,6 +1589,30 @@ describe('testProxy', () => {
     });
 });
 
+// Provider access requires the same current capability receipt as production.
+// Keep the test's native generation replies separate from the session read.
+async function providerApi() {
+    const invoke = window.__TAURI_INTERNALS__?.invoke ?? vi.fn(async () => 7);
+    const session = {
+        info: {
+            kind: 'mihomo', native: false, runtimeUnconfirmed: false,
+            run: { session: 'fixtures', instance: 1, apply: 1 },
+            caps: { kind: 'mihomo', control: 'ClashMihomo', proxyProvidersApi: true,
+                providerHealthcheck: true, delayAcceptsHttpUrl: true },
+            evidence: { level: 'applied' },
+        },
+        facts: {}, controller: { port: 9090, secret: 'fixture' },
+    };
+    vi.stubGlobal('__TAURI_INTERNALS__', {
+        invoke: (command, ...args) => command === 'get_kernel_session' ? Promise.resolve(session) : invoke(command, ...args),
+        transformCallback: vi.fn(),
+    });
+    vi.resetModules();
+    const api = await import('./api.js');
+    expect(await api.refreshKernelSession()).not.toBeNull();
+    return api;
+}
+
 describe('proxy reads used by serialized actions', () => {
     afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
@@ -1632,7 +1656,7 @@ describe('proxy reads used by serialized actions', () => {
         }));
         vi.resetModules();
         try {
-            const api = await import('./api.js');
+            const api = await providerApi();
             await expect(api.getProxyRecord('node')).rejects.toMatchObject({ name: 'ProxyConfigurationPending' });
         } finally { vi.unstubAllGlobals(); vi.resetModules(); }
     });
@@ -1651,7 +1675,7 @@ describe('proxy reads used by serialized actions', () => {
         }));
         vi.resetModules();
         try {
-            const api = await import('./api.js');
+            const api = await providerApi();
             const expected = state === 'stable' ? { status: 404 }
                 : { name: state === 'aborted' ? 'AbortError' : 'ProxyConfigurationPending' };
             await expect(api.getProxyRecord('node', controller.signal)).rejects.toMatchObject(expected);
@@ -1659,6 +1683,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each(['.', '..', '%2E', 'node%2Fpart'])('reads the exact collection key for path-sensitive node %s', async (name) => {
+        vi.resetModules();
         const api = await import('./api.js');
         api.clearProviderCache();
         const record = { name, type: 'Shadowsocks' };
@@ -1676,7 +1701,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each([false, true])('reads path-sensitive provider names exactly and rejects duplicates: %s', async (duplicate) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         const record = { name: '.', type: 'Shadowsocks' };
         const providers = { first: { proxies: [record] }, ...(duplicate ? { second: { proxies: [record] } } : {}) };
@@ -1689,7 +1714,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it('shares a miss cooldown across different latency targets', async () => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         const request = vi.fn(async (url) => new URL(String(url)).pathname === '/providers/proxies'
             ? new Response('{"providers":{}}') : new Response('', { status: 404 }));
@@ -1699,7 +1724,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each([false, true])('backs off provider discovery failures with an expired cache: %s', async (warm) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         let now = 0;
         let unavailable = !warm;
@@ -1724,7 +1749,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it('does not measure an unverified cached provider while failed discovery backs off', async () => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         let now = 0;
         let unavailable = false;
@@ -1747,7 +1772,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each([false, true])('revalidates provider identity before a selected node read or measurement (latency=%s)', async (latency) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         let duplicate = false;
         const request = vi.fn(async (url) => {
@@ -1771,7 +1796,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it('does not retry a vanished provider route when forced discovery fails', async () => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         let vanished = false;
         let rediscovered = false;
@@ -1794,7 +1819,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each([false, true])('does not choose a provider by response order for duplicate names (reverse=%s)', async (reverse) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         const entries = [['one', { proxies: [{ name: 'node' }] }], ['two', { proxies: [{ name: 'node' }] }]];
         if (reverse) entries.reverse();
@@ -1806,7 +1831,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each(['body', 'discovery', 'provider'])('cancels a node record during %s without later fallback requests', async (stage) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         vi.useFakeTimers();
         const controller = new AbortController();
@@ -1859,7 +1884,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each([false, true])('refreshes a cached provider route after a node moves (latency=%s)', async (latency) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         let owner = 'first';
         let providerReads = 0;
@@ -1893,6 +1918,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it('releases the switch queue when the optional proxy body stalls', async () => {
+        vi.resetModules();
         const api = await import('./api.js');
         vi.useFakeTimers();
         vi.stubGlobal('fetch', vi.fn(async (_url, init) => init.method === 'PUT'
@@ -1904,7 +1930,7 @@ describe('proxy reads used by serialized actions', () => {
     });
 
     it.each([false, true])('aborts a stalled node-record body (provider=%s)', async (provider) => {
-        const api = await import('./api.js');
+        const api = await providerApi();
         api.clearProviderCache();
         vi.useFakeTimers();
         let bodySignal;
@@ -2072,6 +2098,7 @@ describe('getProxiesMerged', () => {
     });
 
     it('merges provider-backed nodes missing from /proxies', async () => {
+        const api = await providerApi();
         const data = {
             proxies: {
                 'GLOBAL': { name: 'GLOBAL', all: ['provider-node'] },
@@ -2083,7 +2110,7 @@ describe('getProxiesMerged', () => {
             json: async () => ({ providers: { 'p1': { proxies: [providerNode] } } }),
         }));
 
-        const result = await getProxiesMerged(data);
+        const result = await api.getProxiesMerged(data);
 
         expect(result.proxies['provider-node']).toEqual(providerNode);
         // Original data must not be mutated.
