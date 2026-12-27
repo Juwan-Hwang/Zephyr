@@ -411,7 +411,7 @@ async fn official_profile_activation_routed_preserves_both_profiles_through_undo
 }
 
 #[tokio::test]
-#[ignore = "requires Xvfb and pinned Linux mihomo and sing-box builds"]
+#[ignore = "requires Xvfb and both pinned Linux release builds"]
 async fn official_profile_activation_managed_preserves_both_profiles_through_undo() -> TestResult {
     activate_and_undo(KernelKind::SingBox).await
 }

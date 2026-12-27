@@ -43,6 +43,11 @@ pub(crate) enum Change {
     ClearOverride {
         profile: String,
     },
+    EditInactive {
+        profile: String,
+        before: Option<KernelKind>,
+        after: Option<KernelKind>,
+    },
     Activate {
         profile: String,
     },
@@ -96,6 +101,7 @@ impl Change {
             #[cfg(target_os = "linux")]
             Self::SetFederation { .. } => Err(STALE),
             Self::SetOverride { profile, .. }
+            | Self::EditInactive { profile, .. }
             | Self::ClearOverride { profile }
             | Self::Activate { profile } => Choice::load(paths, profile).map(Some),
         }
@@ -115,6 +121,20 @@ impl Change {
                 flavor: Flavor::Release,
             }),
             Self::Activate { .. } => Intent::Activate(selected.ok_or(PROFILE)?),
+            Self::EditInactive {
+                profile,
+                before,
+                after,
+            } => {
+                let stored = selected.ok_or(PROFILE)?;
+                if stored.name != profile || stored.family != *before || before == after {
+                    return Err(STALE);
+                }
+                Intent::SetOverride {
+                    profile: stored.name,
+                    family: *after,
+                }
+            }
             Self::SetOverride { .. } | Self::ClearOverride { .. } => Intent::SetOverride {
                 profile: selected.ok_or(PROFILE)?.name,
                 family: if let Self::SetOverride { kind, .. } = self {
@@ -133,6 +153,9 @@ impl Change {
         active: Profile<'_>,
         default: KernelSelection,
     ) -> Option<(zephyr_kernel::selection::PreferenceEdit, KernelSelection)> {
+        if matches!(self, Self::EditInactive { .. }) {
+            return None;
+        }
         let choice = self.choice(paths).ok()?;
         let intent = self.intent(choice.as_ref().map(Choice::profile)).ok()?;
         zephyr_kernel::selection::PreferenceEdit::prepare(intent, default, active)
@@ -216,6 +239,9 @@ fn apply(
     let choice = change.choice(paths)?;
     let intent = change.intent(choice.as_ref().map(Choice::profile))?;
     if let Resolution::Prepare { target, .. } = intent.resolve(default, session) {
+        if matches!(change, Change::EditInactive { .. }) {
+            return Err(STALE);
+        }
         if !SELECTABLE.contains(&target.kind)
             || (target.kind == KernelKind::Xray && !matches!(active, Active::Profile(_)))
         {
@@ -453,6 +479,33 @@ mod tests {
         }
         std::fs::remove_file(dir.join("live.yaml")).unwrap();
         assert_eq!(canonical_family(&paths, "live.yaml"), Err(PROFILE));
+    }
+
+    #[test]
+    fn profile_kernel_inactive_editor_cannot_replace_newer_metadata_or_handoff() {
+        let (_dir, paths) = fixture();
+        let _metadata = lock_metadata();
+        let name = "other.yml";
+        let edit = |active: &str, before, after| {
+            apply(
+                &paths,
+                &Active::Profile(active.to_owned()),
+                KernelSelection::MIHOMO,
+                &Change::EditInactive {
+                    profile: name.to_owned(),
+                    before,
+                    after,
+                },
+                |_| panic!("saved default"),
+            )
+        };
+        assert_eq!(edit(name, None, Some(SingBox)), Err(STALE));
+        assert_eq!(edit("live.yaml", None, Some(SingBox)), Ok(Outcome::Saved));
+        assert_eq!(edit("live.yaml", None, Some(Mihomo)), Err(STALE));
+        assert_eq!(edit(name, Some(SingBox), None), Err(STALE));
+        assert_eq!(family(&paths, name), Ok(Some(SingBox)));
+        assert_eq!(edit("live.yaml", Some(SingBox), None), Ok(Outcome::Saved));
+        assert_eq!(family(&paths, name), Ok(None));
     }
 
     #[test]

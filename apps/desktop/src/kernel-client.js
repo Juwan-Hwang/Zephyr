@@ -108,7 +108,7 @@ export async function kernelBalancer(run, request) {
 
 /** @typedef {string} Family A family ID supplied by KernelInfo.families. */
 /** @typedef {{action: 'set_default', kind: Family} | {action: 'set_override', profile: string, kind: Family} | {action: 'clear_override', profile: string}} PreferenceEdit */
-/** @typedef {PreferenceEdit | {action: 'activate', profile: string}} Preference */
+/** @typedef {PreferenceEdit | {action: 'activate', profile: string} | {action: 'edit_inactive', profile: string, before: Family|null, after: Family|null}} Preference */
 /** @typedef {{action: 'set_federation', previous: boolean, enabled: boolean}} FederationEdit */
 let editingPreference = false;
 
@@ -136,7 +136,7 @@ async function editPreference(change, preview) {
             throw new Error('KERNEL_PREFERENCE_STALE');
         }
         if (result?.status === 'requires_handoff') {
-            if (change.action === 'set_federation') throw new Error('KERNEL_PREFERENCE_UNKNOWN');
+            if (change.action === 'set_federation' || change.action === 'edit_inactive') throw new Error('KERNEL_PREFERENCE_UNKNOWN');
             if (!preview) return result;
             if (!validRun(info.run)) throw new Error('KERNEL_PREFERENCE_STALE');
             const ready = await managedPreflight({ action: 'preference', change, run: info.run }, preview.signal);
@@ -187,6 +187,19 @@ export function setProfileKernel(profile, kind) {
     return editPreference(kind === null
         ? { action: 'clear_override', profile }
         : { action: 'set_override', profile, kind });
+}
+
+/** A subscription card may be older than the session, or than another
+ * profile edit. The host compares the stored family inside its write guard.
+ * @param {string} profile @param {Family|null} before @param {Family|null} after
+ * @param {import('./kernel-client/session.js').RunRef} run
+ */
+export async function editInactiveKernel(profile, before, after, run) {
+    const session = currentKernelSession();
+    const live = session?.info.run;
+    if (!session || !validRun(run) || !validRun(live) || !covers(live, run) || !covers(run, live)
+        || session.activeConfig === profile || before === after) throw new Error('KERNEL_PREFERENCE_STALE');
+    return editPreference({ action: 'edit_inactive', profile, before, after });
 }
 
 /** @param {string} profile */

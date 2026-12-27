@@ -9,6 +9,7 @@
  */
 
 import { invoke, abortLatencyTests } from '../../api.js';
+import { inactiveKernelEditor } from '../kernel/inactive.js';
 import { getConfig, restartCore } from '../../kernel-client.js';
 import { switchToConfig, postRestartRecovery, restartedProfile, persistActiveConfig } from '../lifecycle.js';
 import { beginProfileRename, currentProfile, followProfileName, isMinimalConfigRunning, noteProfileRenamed, profileRenamesSettled } from '../active-profile.js';
@@ -3033,6 +3034,14 @@ export function initSubscriptionSettings({
             } else if (configInfo.url_display && configInfo.graft) {
                 const report = subscriptionReport(configInfo.graft);
                 if (report) item.appendChild(report);
+            }
+
+            if (!isCurrent && !configInfo.metadata_unavailable) {
+                const editor = inactiveKernelEditor(name, configInfo.kernel ?? null, () => {
+                    invalidateConfigsCache();
+                    void renderConfigs(true);
+                });
+                if (editor) item.appendChild(editor);
             }
 
             // SubInfo (Traffic usage)

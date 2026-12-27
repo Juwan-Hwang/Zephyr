@@ -296,3 +296,18 @@ it.each([true, false])('only reports a rollback when the same original profile i
         ? 'KERNEL_PROFILE_ROLLED_BACK' : 'KERNEL_PROFILE_ACTIVATION_FAILED');
     expect(client.currentKernelSession().activeConfig).toBe(next.activeConfig);
 });
+
+it('submits an inactive edit with the previous value and refuses any handoff or stale run', async () => {
+    const { client, invoke } = await setup();
+    const pick = () => client.editInactiveKernel('home.yaml', null, 'sing-box', run);
+    invoke.mockResolvedValueOnce(saved).mockResolvedValueOnce(live());
+    await expect(pick()).resolves.toEqual(saved);
+    expect(invoke).toHaveBeenCalledWith('set_kernel_preference', {
+        change: { action: 'edit_inactive', profile: 'home.yaml', before: null, after: 'sing-box' }, run,
+    });
+    invoke.mockResolvedValueOnce(handoff);
+    await expect(pick()).rejects.toThrow('UNKNOWN');
+    await expect(client.editInactiveKernel('work.yaml', null, 'sing-box', run)).rejects.toThrow('STALE');
+    await expect(client.editInactiveKernel('home.yaml', null, 'sing-box', { ...run, apply: 0 })).rejects.toThrow('STALE');
+    expect(invoke).toHaveBeenCalledTimes(3);
+});
