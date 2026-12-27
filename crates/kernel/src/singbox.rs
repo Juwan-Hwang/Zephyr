@@ -9,6 +9,8 @@ mod domains;
 #[cfg(feature = "singbox")]
 mod fallback;
 #[cfg(feature = "singbox")]
+pub(crate) mod federation;
+#[cfg(feature = "singbox")]
 pub use fallback::ModePolicy;
 #[cfg(feature = "singbox")]
 mod finalize;

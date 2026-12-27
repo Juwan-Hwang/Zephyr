@@ -3,6 +3,8 @@
 //! This module does not spawn a process or create forwarding listeners. The
 //! desktop supervisor must bind every transition to a checked build, profile,
 //! authorization and generation before performing I/O.
+#[cfg(feature = "singbox")]
+pub use crate::singbox::federation::{BridgeIssue, BridgePlan};
 use crate::KernelKind;
 use std::collections::{BTreeMap, BTreeSet};
 
