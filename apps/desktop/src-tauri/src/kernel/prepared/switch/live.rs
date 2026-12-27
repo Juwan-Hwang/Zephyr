@@ -17,6 +17,8 @@ use tauri::Manager as _;
 use zephyr_kernel::{extension::pinned_plan, KernelKind};
 use zephyr_kernel_install::StagedBuild;
 
+mod interrupted;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn install(root: &Path, kind: KernelKind) -> TestResult {
@@ -214,6 +216,14 @@ async fn official_routed_switch_reverts_the_preference_and_routes_after_a_crash(
 fn fixture(
     kind: KernelKind,
 ) -> Result<(tempfile::TempDir, tauri::App), Box<dyn std::error::Error>> {
+    let (dir, app) = unstarted(kind)?;
+    startup::begin(app.handle(), true);
+    Ok((dir, app))
+}
+
+fn unstarted(
+    kind: KernelKind,
+) -> Result<(tempfile::TempDir, tauri::App), Box<dyn std::error::Error>> {
     let data = std::env::var_os("XDG_DATA_HOME").ok_or("isolated data home")?;
     let dir = tempfile::Builder::new()
         .prefix("org.zephyr.test.")
@@ -243,7 +253,6 @@ fn fixture(
     fs::create_dir_all(&paths.profiles_dir)?;
     install(&dir.path().join("kernels"), kind)?;
     Supervisor::install(app.handle());
-    startup::begin(app.handle(), true);
     Ok((dir, app))
 }
 
@@ -587,4 +596,77 @@ async fn check_activation(
     );
     assert!(start(kind).await.is_err());
     Ok(trial)
+}
+
+#[tokio::test]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and the pinned Linux Xray build"]
+async fn official_managed_profile_round_trip_preserves_the_original_route() -> TestResult {
+    use super::super::{profile, undo::Undo};
+    use crate::{
+        core_manager::core::core_process::user_stop_count,
+        kernel::supervisor::routed::tests::delivered,
+    };
+    use tokio::net::TcpListener;
+
+    let (dir, app) = fixture(KernelKind::Xray)?;
+    let host = app.handle();
+    startup::wait_for_ordinary(host).await?;
+    init_prism(host).await?;
+    let paths = resolve_app_paths(host)?;
+    let a = TcpListener::bind("127.0.0.1:0").await?;
+    let b = TcpListener::bind("127.0.0.1:0").await?;
+    let mixed = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+    for (profile, first, second) in [("test.yaml", &a, &b), ("next.yaml", &b, &a)] {
+        fs::write(
+            paths.profiles_dir.join(profile),
+            selector_source(
+                mixed,
+                first.local_addr()?.port(),
+                second.local_addr()?.port(),
+            ),
+        )?;
+    }
+    let settings = host.state::<SettingsState>();
+    settings.0.lock().unwrap().kernel.kind = KernelKind::Xray;
+    let active = || settings.0.lock().unwrap().last_config.clone();
+    let original = profile::start(host.clone(), "test.yaml".to_owned(), user_stop_count())
+        .await
+        .map_err(|issue| io::Error::other(format!("initial {issue:?}")))?
+        .run
+        .ok_or("no initial receipt")?;
+    delivered(mixed, b"one.invalid", &a)
+        .await
+        .map_err(io::Error::other)?;
+    // Do not wait for promotion here. Preparation is allowed to overlap the
+    // first observation, but the durable fallback must be the exact A image.
+    let expected = serde_json::from_value(serde_json::to_value(original)?)?;
+    let outcome = profile::activate(
+        host.clone(),
+        "next.yaml".to_owned(),
+        &expected,
+        KernelKind::Xray,
+        tauri::ipc::Channel::new(|_| Ok(())),
+    )
+    .await
+    .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+    let HandoffResult::Observing { run: trial } = outcome else {
+        panic!("second profile failed to start")
+    };
+    assert_eq!(active().as_deref(), Some("next.yaml"));
+    delivered(mixed, b"one.invalid", &b)
+        .await
+        .map_err(io::Error::other)?;
+    let seen = serde_json::from_value(serde_json::to_value(trial)?)?;
+    let undo = Undo::prepare(host, &seen, |message| message.contains("profile"))
+        .map_err(|issue| io::Error::other(format!("preview {issue:?}")))?;
+    let handle = host.clone();
+    let restored = tokio::task::spawn_blocking(move || undo.run(&handle))
+        .await?
+        .map_err(|issue| io::Error::other(format!("undo {issue:?}")))?;
+    assert!(restored.instance > trial.instance && trial.instance > original.instance);
+    assert_eq!(active().as_deref(), Some("test.yaml"));
+    delivered(mixed, b"one.invalid", &a)
+        .await
+        .map_err(io::Error::other)?;
+    stop_extension(host, &dir.path().join("kernels"))
 }
