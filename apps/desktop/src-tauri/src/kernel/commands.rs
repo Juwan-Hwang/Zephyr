@@ -1,5 +1,6 @@
 //! Discovery is public metadata. Only the main application document may
 //! retrieve the complete live session, including its controller credentials.
+pub(crate) mod balancer;
 use super::{state::RunRef, supervisor::native::NativeObservation};
 use crate::core_manager::core::session::{ExtensionSession, Mode};
 use crate::core_manager::{CoreData, CoreState};

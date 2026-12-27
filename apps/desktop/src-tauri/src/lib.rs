@@ -3628,6 +3628,7 @@ pub fn run() {
             kernel::commands::get_kernel_info,
             core_manager::core::kernel_preference::set_kernel_preference,
             kernel::commands::get_kernel_session,
+kernel::commands::balancer::kernel_balancer,
             kernel::install::list_kernels,
             kernel::install::check_kernel_update,
             kernel::install::install_kernel,

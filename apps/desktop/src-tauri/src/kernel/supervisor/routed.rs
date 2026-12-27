@@ -250,5 +250,40 @@ pub enum Action {
     Set(Option<usize>),
 }
 
+/// A published reference alone cannot keep a retired process alive.
+pub(crate) struct BalancerPeer {
+    process: std::sync::Weak<std::sync::Mutex<super::Process>>,
+    owner: ProcessOwner,
+}
+
+impl ManagedChild {
+    pub(crate) fn balancer_peer(&self, owner: ProcessOwner) -> Option<BalancerPeer> {
+        let process = self.0.try_lock().ok()?;
+        (process.routed.as_ref()?.owner == owner && !process.requested).then(|| BalancerPeer {
+            process: Arc::downgrade(&self.0),
+            owner,
+        })
+    }
+}
+
+impl BalancerPeer {
+    pub(crate) const fn owner(&self) -> ProcessOwner {
+        self.owner
+    }
+
+    pub(crate) async fn dispatch(
+        &self,
+        group: usize,
+        action: Action,
+        deadline: Instant,
+        active: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<usize>, DispatchError> {
+        let child = ManagedChild(self.process.upgrade().ok_or(DispatchError::Unsent)?);
+        child
+            .balancer(self.owner, group, action, deadline, active)
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests;
