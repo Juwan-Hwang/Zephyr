@@ -27,6 +27,7 @@ pub enum Intent {
 /// so that returning to the same profile cannot resurrect a stale plan.
 #[derive(PartialEq, Eq)]
 pub struct Request {
+    pub target: zephyr_kernel::KernelKind,
     pub intent: Intent,
     pub sequence: u64,
     pub profile: String,
@@ -174,11 +175,102 @@ impl Operation {
         self.ticket
     }
 
+    #[cfg(target_os = "linux")]
+    async fn prepare_routed(self, request: Request) -> Result<Ready, Error> {
+        use crate::kernel::supervisor::routed::{Candidate, Failure};
+        let active = self.work.observer();
+        let app = self.app.clone();
+        let base = self.base;
+        let (input, candidate) =
+            tokio::task::spawn_blocking(move || -> Result<_, Issue> {
+                if !active() {
+                    return Err(Issue::Cancelled);
+                }
+                base.require(Base::read(&app)?)?;
+                let providers::Selections::Bundled(live) = &request.input.selections else {
+                    return Err(Issue::Selection);
+                };
+                if !matches!(request.intent, Intent::Activate | Intent::Check)
+                    || request.selection_revision != Some(live.revision())
+                    || request.build.is_some()
+                    || !request.files.is_empty()
+                    || !request.private_urls.is_empty()
+                    || request.input.approved_native_revision.is_some()
+                    || request.input.launch != providers::Launch::default()
+                {
+                    return Err(Issue::Selection);
+                }
+                let speed = request.input.speed.as_ref().map(providers::Speed::proof);
+                let (text, mixed, choices) =
+                    live.routed_input(speed.as_ref()).ok_or(Issue::Selection)?;
+                let root = install::root(&app).map_err(|_root| Issue::Unavailable)?;
+                let build = VerifiedBuild::lookup(&root, request.target)
+                    .map_err(|_io| Issue::Build)?
+                    .ok_or(Issue::MissingBuild)?;
+                let candidate = Candidate::prepare(build, &text, mixed, &choices, &active)
+                    .map_err(|failure| match failure {
+                        Failure::Cancelled => Issue::Cancelled,
+                        Failure::Endpoint => Issue::Occupied,
+                        Failure::Probe => Issue::Probe,
+                        Failure::Render(_)
+                        | Failure::Check
+                        | Failure::Readiness
+                        | Failure::Launch => Issue::Check,
+                        Failure::Changed => Issue::Stale,
+                    })?;
+                Ok((request, candidate))
+            })
+            .await
+            .map_err(|_worker| Issue::Unavailable)??;
+        self.base.require(Base::read(&self.app)?)?;
+        let review = Review {
+            intent: input.intent,
+            retain: false,
+            selector_defaults: Defaults::Compared {
+                same: candidate.document().choices().len(),
+                changed: 0,
+                missing: 0,
+                unchecked: 0,
+            },
+            stale_seconds: Vec::new(),
+            providers: 0,
+            unused_providers: Vec::new(),
+            repeated_members: 0,
+            rule_sets: 0,
+            dropped: 0,
+            impacts: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let summary = Ready::new(self.plan, candidate.receipt().identity(), Some(review));
+        let deadline = self
+            .work
+            .publish(PreparedChange {
+                base: self.base,
+                delivery: Delivery::Routed {
+                    request: Arc::new(input),
+                    candidate: Box::new(candidate),
+                },
+            })
+            .map_err(Issue::from)?;
+        // All foreground plans supersede one another, including a Q7 draft.
+        self.app
+            .state::<Previews>()
+            .expire(NATIVE, self.plan.as_u128(), deadline);
+        Ok(summary)
+    }
+
     pub async fn prepare(
         self,
         request: Request,
         running: Option<&providers::Running>,
     ) -> Result<Ready, Error> {
+        #[cfg(target_os = "linux")]
+        if request.target == zephyr_kernel::KernelKind::Xray {
+            return self.prepare_routed(request).await;
+        }
+        if request.target != NATIVE {
+            return Err(Issue::Build.into());
+        }
         let store = self.app.state::<Previews>();
         let app = self.app.clone();
         let prior = store.dependencies.probe_evidence();
@@ -298,6 +390,7 @@ mod tests {
 
     fn request() -> Request {
         Request {
+            target: NATIVE,
             intent: Intent::Activate,
             sequence: 17,
             profile: "private-profile".to_owned(),
@@ -328,7 +421,8 @@ mod tests {
         let mut check = request();
         check.intent = Intent::Check;
         assert_eq!(check.require(&check), Err(Issue::CheckOnly));
-        let changes: [fn(&mut Request); 11] = [
+        let changes: [fn(&mut Request); 12] = [
+            |r| r.target = zephyr_kernel::KernelKind::Xray,
             |r| r.intent = Intent::Restart,
             |r| r.sequence += 1,
             |r| r.profile.push('2'),

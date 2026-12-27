@@ -23,6 +23,7 @@ pub(super) struct Switch {
 }
 
 fn consent(
+    target: zephyr_kernel::KernelKind,
     stale: &[Duration],
     version: &str,
     edit: Option<PreferenceEdit>,
@@ -39,7 +40,7 @@ fn consent(
         }
         check()?;
     }
-    let name = NATIVE.id();
+    let name = target.id();
     let scope = match edit {
         None => "This switch leaves the default and profile settings unchanged.",
         Some(PreferenceEdit::Default { .. }) => "After verification, this becomes the default for every profile without an override.",
@@ -60,7 +61,7 @@ impl Switch {
         Self::prepare(app, id, |message| {
             app.dialog()
                 .message(message)
-                .title(format!("Zephyr · {}", NATIVE.id()))
+                .title("Zephyr")
                 .buttons(MessageDialogButtons::OkCancel)
                 .blocking_show()
         })
@@ -75,29 +76,35 @@ impl Switch {
             .claim(NATIVE, id.as_u128())
             .map_err(Issue::from)?;
         let change = claim.candidate();
-        let Delivery::Managed {
-            request,
-            decision: Decision::CheckPassed(checked),
-        } = &change.delivery
-        else {
-            return Err(Issue::CheckOnly.into());
+        let (request, stale, version) = match &change.delivery {
+            Delivery::Managed {
+                request,
+                decision: Decision::CheckPassed(checked),
+            } => (request, checked.stale_ages(), checked.version()),
+            Delivery::Routed { request, candidate } => (
+                request,
+                Vec::new(),
+                candidate.receipt().identity().version.raw.as_str(),
+            ),
+            _ => return Err(Issue::CheckOnly.into()),
         };
         if request.intent != Intent::Activate {
             return Err(Issue::CheckOnly.into());
         }
         let base = change.base;
-        let (mut current, text) = check::switch_request(app, base, &|| claim.check().is_ok())?;
+        let (mut current, text) =
+            check::switch_request(app, request.target, base, &|| claim.check().is_ok())?;
         current.preference = request.preference;
         cold::confirm_switch(app, &current)?;
         change.require(Base::read(app)?, Some(&current))?;
         let source = text.profile.as_ref().ok_or(Issue::RebuildProfile)?;
-        let stale = checked.stale_ages();
         let dialog = Arc::clone(&previews.picker)
             .try_lock_owned()
             .map_err(|_busy| Issue::Busy)?;
         let accepted_stale = consent(
+            request.target,
             &stale,
-            checked.version(),
+            version,
             request.preference.map(|commit| commit.edit),
             || {
                 claim.check().map_err(Issue::from)?;
@@ -159,6 +166,7 @@ mod tests {
         ] {
             let shown = Cell::new(0);
             let result = consent(
+                NATIVE,
                 &stale,
                 "1.0",
                 None,
@@ -183,6 +191,7 @@ mod tests {
         }
         assert_eq!(
             consent(
+                NATIVE,
                 &[],
                 "1.0",
                 None,

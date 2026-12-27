@@ -222,7 +222,7 @@ rules: ['MATCH,Pick']
             intent_revision: 8,
             selection_revision: None,
             preference: None,
-            scope: [0; 32],
+            scope: candidate.document().source_revision(),
             host_revision: None,
         };
         let key = [38; 32];

@@ -30,6 +30,8 @@ pub enum Failure {
 }
 
 pub struct Candidate {
+    #[cfg(target_os = "linux")]
+    effective: Arc<str>,
     endpoint: Endpoint,
     document: Arc<Audited>,
     checked: CheckedConfig,
@@ -79,6 +81,8 @@ impl Candidate {
             .check_xray(&document, active)
             .map_err(|_error| Failure::Check)?;
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            effective: Arc::from(text),
             endpoint,
             document: Arc::new(document),
             checked,
@@ -153,6 +157,7 @@ impl Candidate {
             endpoint,
             document,
             checked,
+            ..
         } = self;
         let child = supervisor
             .monitored(checked, owner)

@@ -3,6 +3,7 @@
 use super::{Audited, Candidate, Endpoint};
 use crate::kernel::providers::recovery::Binding;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -63,11 +64,12 @@ impl Candidate {
         key: &[u8; 32],
         id: [u8; 16],
     ) -> io::Result<SealedSnapshot> {
-        // This adapter accepts a self-contained canonical source. Do not
-        // lose injected settings or let an unrelated original authorize it.
+        // Keep the original subscription independent of the accepted runtime
+        // input. The latter includes host rules and the active mode.
         if binding.build.as_ref() != self.checked.identity()
             || binding.build.kind != KernelKind::Xray
-            || self.document.source_revision() != binding.source_revision
+            || self.document.source_revision() != binding.scope
+            || <[u8; 32]>::from(Sha256::digest(original)) != binding.source_revision
         {
             return Err(invalid());
         }
@@ -78,7 +80,7 @@ impl Candidate {
         };
         ManagedSource {
             original,
-            effective: std::str::from_utf8(original).map_err(|_utf8| invalid())?,
+            effective: &self.effective,
             context: &serde_json::to_vec(&context)?,
             providers: &BTreeMap::new(),
         }
@@ -91,10 +93,7 @@ impl Candidate {
         probed: ProbedBuild,
         active: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
-        if image.original() != image.effective().as_bytes()
-            || context.binding.build.kind != KernelKind::Xray
-            || !active()
-        {
+        if context.binding.build.kind != KernelKind::Xray || !active() {
             return Err(invalid());
         }
         let endpoint = Endpoint::reserve()?;
@@ -107,12 +106,13 @@ impl Candidate {
         )
         .map_err(|_issue| invalid())?;
         if document.choices() != context.choices
-            || document.source_revision() != context.binding.source_revision
+            || document.source_revision() != context.binding.scope
         {
             return Err(invalid());
         }
         let checked = image.recheck_routed(probed, &document, active)?;
         Ok(Self {
+            effective: Arc::from(image.effective()),
             endpoint,
             document: Arc::new(document),
             checked,

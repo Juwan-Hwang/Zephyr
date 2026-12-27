@@ -250,6 +250,7 @@ impl Snapshot {
             )
         };
         Ok(managed::Request {
+            target: super::NATIVE,
             intent,
             sequence: self.revision,
             selection_revision,
@@ -310,6 +311,7 @@ pub(super) async fn read_selectors(
 #[cfg(target_os = "linux")]
 pub(super) fn switch_request(
     app: &AppHandle,
+    target: KernelKind,
     base: Base,
     active: &dyn Fn() -> bool,
 ) -> Result<(managed::Request, Arc<crate::kernel::state::AcceptedText>), Issue> {
@@ -319,10 +321,11 @@ pub(super) fn switch_request(
     let snapshot = Snapshot::capture(&state, base)?;
     let capture = Capture::read(&state).ok_or(Issue::RebuildProfile)?;
     drop(state);
-    let (choices, stamp) = super::cold::switch_choices(app, base, capture, active)?;
+    let (choices, stamp) = super::cold::switch_choices(app, base, capture, target, active)?;
     let paths = crate::core_manager::resolve_app_paths(app).map_err(|_error| Issue::Unavailable)?;
     let text = Arc::clone(&snapshot.text);
     let mut request = snapshot.build(paths.core_dir, Some(choices))?;
+    request.target = target;
     request.host_revision = Some(stamp);
     Ok((request, text))
 }
@@ -350,7 +353,8 @@ pub(super) async fn preflight(
         #[cfg(target_os = "linux")]
         Intent::Preference { run, .. } => (super::NATIVE, true, Some(run)),
     };
-    if kind != super::NATIVE || (switching && !cfg!(target_os = "linux")) {
+    let routed = cfg!(target_os = "linux") && kind == KernelKind::Xray;
+    if (!routed && kind != super::NATIVE) || (switching && !cfg!(target_os = "linux")) {
         return Err(Blocked::UnsupportedTarget);
     }
     let operation = managed::Operation::begin(&app, expected)?;
@@ -364,8 +368,11 @@ pub(super) async fn preflight(
             return Err(Issue::Cancelled);
         }
         #[cfg(target_os = "linux")]
-        if switching {
-            let (mut request, _) = switch_request(&app, base, &active)?;
+        if switching || routed {
+            let (mut request, _) = switch_request(&app, kind, base, &active)?;
+            if !switching {
+                request.intent = managed::Intent::Check;
+            }
             if let Intent::Preference { change, .. } = &intent {
                 super::cold::preference::bind(&app, &mut request, change)?;
             }

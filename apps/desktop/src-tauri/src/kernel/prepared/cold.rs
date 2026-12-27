@@ -49,19 +49,28 @@ fn switch_revision(
     profile: &str,
     override_kind: Option<KernelKind>,
 ) -> Option<Revision> {
-    let baseline = host_revision(settings, profile, override_kind, KernelKind::Mihomo)?;
-    switch_stamp(settings, baseline)
+    switch_to(settings, profile, override_kind, NATIVE)
 }
 
-fn switch_stamp(settings: &Settings, baseline: Revision) -> Option<Revision> {
-    if !pinned(settings, NATIVE) {
+fn switch_to(
+    settings: &Settings,
+    profile: &str,
+    override_kind: Option<KernelKind>,
+    target: KernelKind,
+) -> Option<Revision> {
+    let baseline = host_revision(settings, profile, override_kind, KernelKind::Mihomo)?;
+    switch_stamp(settings, baseline, target)
+}
+
+fn switch_stamp(settings: &Settings, baseline: Revision, target: KernelKind) -> Option<Revision> {
+    if !matches!(target, KernelKind::SingBox | KernelKind::Xray) || !pinned(settings, target) {
         return None;
     }
     Some(
         Sha256::new()
             .chain_update(b"zephyr/foreground-switch/v1")
             .chain_update(baseline)
-            .chain_update(NATIVE.id())
+            .chain_update(target.id())
             .finalize()
             .into(),
     )
@@ -141,10 +150,10 @@ pub(super) fn revision(app: &AppHandle, request: &Request) -> Option<Revision> {
     }
     let stamp = match &request.input.selections {
         super::providers::Selections::Bundled(_) => {
-            switch_revision(&settings, &request.profile, choice)
+            switch_to(&settings, &request.profile, choice, request.target)
         }
         super::providers::Selections::Managed(_) => {
-            fingerprint(&settings, &request.profile, choice)
+            host_revision(&settings, &request.profile, choice, request.target)
         }
     };
     drop(settings);
@@ -160,7 +169,8 @@ pub(super) fn confirm_switch(app: &AppHandle, request: &Request) -> Result<(), I
         std::sync::TryLockError::WouldBlock => Issue::Busy,
         std::sync::TryLockError::Poisoned(_) => Issue::Unavailable,
     })?;
-    let stamp = switch_revision(&settings, &request.profile, choice).ok_or(Issue::Stale)?;
+    let stamp =
+        switch_to(&settings, &request.profile, choice, request.target).ok_or(Issue::Stale)?;
     if !preference::valid(&settings, request, choice) {
         return Err(Issue::Stale);
     }
@@ -254,6 +264,12 @@ fn policy(
     active: &dyn Fn() -> bool,
     pending: Option<Arc<AtomicBool>>,
 ) -> io::Result<ManagedAccess> {
+    let target = binding.build.kind;
+    if !matches!(target, KernelKind::SingBox | KernelKind::Xray)
+        || (binding.preference.is_some() && target != NATIVE)
+    {
+        return Err(denied());
+    }
     let expected = binding.host_revision.ok_or_else(denied)?;
     let preference = binding.preference;
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
@@ -266,7 +282,7 @@ fn policy(
         authorize: Arc::new(move |saved| {
             if saved.profile != profile
                 || saved.source_revision != digest
-                || saved.build.kind != NATIVE
+                || saved.build.kind != target
                 || saved.host_revision != Some(expected)
                 || saved.preference != preference
             {
@@ -284,10 +300,10 @@ fn policy(
                     fingerprint(&guard, &profile, choice) == Some(commit.after)
                 }
             } else {
-                fingerprint(&guard, &profile, choice).or_else(|| {
+                host_revision(&guard, &profile, choice, target).or_else(|| {
                     saved
                         .selection_revision
-                        .and_then(|_| switch_revision(&guard, &profile, choice))
+                        .and_then(|_| switch_to(&guard, &profile, choice, target))
                 }) == Some(expected)
             };
             drop(guard);
@@ -439,6 +455,7 @@ pub(super) fn switch_choices(
     app: &AppHandle,
     base: Base,
     capture: bundled::Capture,
+    target: KernelKind,
     active: &dyn Fn() -> bool,
 ) -> Result<(zephyr_kernel::managed::BundledSelections, Revision), Issue> {
     let (host, observation) = observe_ordinary(app, base, capture, active)?;
@@ -446,8 +463,8 @@ pub(super) fn switch_choices(
     // Never attach a newer settings revision to an earlier observation.
     let choice = family(&host.paths, &host.profile).map_err(|_invalid| Issue::Stale)?;
     let settings = host.settings.lock().map_err(|_lock| Issue::Unavailable)?;
-    let stamp = switch_stamp(&settings, host.host).ok_or(Issue::Unconfirmed)?;
-    if switch_revision(&settings, &host.profile, choice) != Some(stamp) {
+    let stamp = switch_stamp(&settings, host.host, target).ok_or(Issue::Unconfirmed)?;
+    if switch_to(&settings, &host.profile, choice, target) != Some(stamp) {
         return Err(Issue::Stale);
     }
     drop(settings);
@@ -543,10 +560,17 @@ mod tests {
         let baseline =
             host_revision(&settings, profile, None, KernelKind::Mihomo).ok_or_else(denied)?;
         let explicit = switch_revision(&settings, profile, None).ok_or_else(denied)?;
-        assert_eq!(switch_stamp(&settings, baseline), Some(explicit));
+        assert_eq!(switch_stamp(&settings, baseline, NATIVE), Some(explicit));
+        let routed = switch_to(&settings, profile, None, KernelKind::Xray).ok_or_else(denied)?;
+        assert_ne!(routed, explicit);
+        assert_eq!(
+            switch_stamp(&settings, baseline, KernelKind::Xray),
+            Some(routed)
+        );
+        assert!(switch_stamp(&settings, baseline, KernelKind::Mihomo).is_none());
         settings.webrtc_leak_protection = !settings.webrtc_leak_protection;
         assert_ne!(
-            switch_stamp(&settings, baseline),
+            switch_stamp(&settings, baseline, NATIVE),
             switch_revision(&settings, profile, None)
         );
         settings.webrtc_leak_protection = !settings.webrtc_leak_protection;

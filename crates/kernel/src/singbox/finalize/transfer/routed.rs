@@ -62,6 +62,12 @@ impl BundledSelections {
                 }
             }
         }
+        let pins = self.routed_paths(&doc)?;
+        let text = serde_yaml::to_string(&doc).ok()?;
+        (serde_yaml::from_str::<Value>(&text).ok()? == doc).then_some((text, mixed, pins))
+    }
+
+    fn routed_paths(&self, root: &Value) -> Option<BTreeMap<usize, usize>> {
         let mut pins = BTreeMap::new();
         if let Some(groups) = root.get("proxy-groups") {
             for (slot, group) in groups.as_sequence()?.iter().enumerate() {
@@ -106,8 +112,7 @@ impl BundledSelections {
                 }
             }
         }
-        let text = serde_yaml::to_string(&doc).ok()?;
-        (serde_yaml::from_str::<Value>(&text).ok()? == doc).then_some((text, mixed, pins))
+        Some(pins)
     }
 }
 

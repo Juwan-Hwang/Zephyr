@@ -136,6 +136,11 @@ pub enum Delivery {
         source: NativeAttachment,
         checked: Box<CheckedConfig>,
     },
+    #[cfg(target_os = "linux")]
+    Routed {
+        request: Arc<managed::Request>,
+        candidate: Box<super::supervisor::routed::Candidate>,
+    },
     Managed {
         request: Arc<managed::Request>,
         decision: providers::Decision,
@@ -201,6 +206,8 @@ impl PreparedChange {
         match (&self.delivery, current) {
             (Delivery::Native { .. }, None) => Ok(()),
             (Delivery::Managed { request, .. }, Some(intent)) => request.require(intent),
+            #[cfg(target_os = "linux")]
+            (Delivery::Routed { request, .. }, Some(intent)) => request.require(intent),
             _ => Err(Issue::Stale),
         }
     }
@@ -232,6 +239,8 @@ impl PreparedChange {
         let mut files = Vec::new();
         let receipt = match &change.delivery {
             Delivery::Native { checked, .. } => Some(checked.as_ref()),
+            #[cfg(target_os = "linux")]
+            Delivery::Routed { candidate, .. } => Some(candidate.receipt()),
             Delivery::Managed { request, decision } => {
                 files = decision
                     .verify_files(&request.home, &request.files, &|| claim.check().is_ok())?;

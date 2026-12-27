@@ -106,6 +106,7 @@ impl Pending {
 impl ManagedCandidate {
     /// Seal on the blocking pool, before admission. The caller retains the
     /// plan's cancellation, source and dependency guards through admission.
+#[cfg(test)]
     pub fn prepare(
         original: &[u8],
         checked: providers::Candidate,
@@ -113,9 +114,6 @@ impl ManagedCandidate {
         owner: ProcessOwner,
         binding: Binding,
     ) -> io::Result<Self> {
-        if checked.audited().loopback_bindings().is_none() {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
         Self::from_pending(
             original,
             Pending::Clash(Box::new(checked)),
@@ -132,6 +130,9 @@ impl ManagedCandidate {
         owner: ProcessOwner,
         binding: Binding,
     ) -> io::Result<Self> {
+        if let Pending::Clash(checked) = &pending {
+            sockets(checked.audited())?;
+        }
         Self::prepare_with(
             owner,
             binding,
@@ -309,7 +310,7 @@ impl Supervisor {
                 };
                 let epoch = user_stop_count();
                 if binding.build.as_ref() != candidate.receipt().identity()
-                    || binding.source_revision != candidate.document().source_revision()
+                    || binding.scope != candidate.document().source_revision()
                     || host.stopping()
                 {
                     return Err(io::ErrorKind::InvalidInput.into());

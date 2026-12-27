@@ -15,7 +15,7 @@ use crate::{
     kernel::supervisor::{
         observe::StabilityWindow,
         recovery::{
-            managed::{ManagedApplying, ManagedCandidate, ManagedRun},
+            managed::{ManagedApplying, ManagedCandidate, ManagedRun, Pending},
             Failure, Rollback, SessionHost as _,
         },
         retry::FallbackCheck,
@@ -50,12 +50,13 @@ impl ManagedPlan {
         install::developer_access().map_err(|_disabled| Issue::Unavailable)?;
         eligible(app)?;
         let (change, ticket) = admission.claim.split();
-        let Delivery::Managed {
-            request,
-            decision: Decision::CheckPassed(checked),
-        } = change.delivery
-        else {
-            return Err(Issue::CheckOnly.into());
+        let (request, pending) = match change.delivery {
+            Delivery::Managed {
+                request,
+                decision: Decision::CheckPassed(checked),
+            } => (request, Pending::Clash(checked)),
+            Delivery::Routed { request, candidate } => (request, Pending::Routed(candidate)),
+            _ => return Err(Issue::CheckOnly.into()),
         };
         let base = change.base;
         let instance = base
@@ -66,22 +67,36 @@ impl ManagedPlan {
             operation: id.as_u64_pair().0,
             ..ProcessOwner::primary(instance)
         };
-        let mut binding = checked.binding(
-            request.source_revision,
-            request.selection_revision,
-            request.sequence,
-        );
+        let mut binding = match &pending {
+            Pending::Clash(checked) => checked.binding(
+                request.source_revision,
+                request.selection_revision,
+                request.sequence,
+            ),
+            Pending::Routed(candidate) => Binding {
+                profile: request.profile.clone(),
+                build: Box::new(candidate.receipt().identity().clone()),
+                scope: candidate.document().source_revision(),
+                host_revision: None,
+                preference: None,
+                source_revision: request.source_revision,
+                selection_revision: request.selection_revision,
+                intent_revision: request.sequence,
+            },
+        };
         binding.host_revision = super::cold::revision(app, &request);
         binding.preference = request.preference;
-        if binding.profile != request.profile
+        if binding.build.kind != request.target
+            || binding.profile != request.profile
             || binding.host_revision.is_none()
             || binding.host_revision != request.host_revision
         {
             return Err(Issue::Stale.into());
         }
         let key = crypto::kernel_snapshot_key().ok_or(Issue::Recovery)?;
-        let candidate = ManagedCandidate::prepare(original, *checked, &key, owner, binding.clone())
-            .map_err(|_check| Issue::Check)?;
+        let candidate =
+            ManagedCandidate::from_pending(original, pending, &key, owner, binding.clone())
+                .map_err(|_check| Issue::Check)?;
         ticket.check().map_err(Issue::from)?;
         Ok(Self {
             ticket,
