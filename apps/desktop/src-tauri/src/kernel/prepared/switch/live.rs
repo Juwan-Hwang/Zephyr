@@ -270,15 +270,7 @@ async fn official_cold_profile_reaches_the_remembered_member_until_static_confir
     let b = TcpListener::bind("127.0.0.1:0").await?;
     let mixed = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
     let profile = "test.yaml";
-    let source = format!(
-        "mixed-port: {mixed}\nmode: rule\nproxies:
-  - {{name: a, type: socks5, server: 127.0.0.1, port: {}}}
-  - {{name: aa, type: socks5, server: 127.0.0.1, port: {}}}
-proxy-groups: [{{name: Pick, type: select, proxies: [a, aa]}}]
-rules: ['MATCH,Pick']\n",
-        a.local_addr()?.port(),
-        b.local_addr()?.port(),
-    );
+    let source = selector_source(mixed, a.local_addr()?.port(), b.local_addr()?.port());
     let file = paths.profiles_dir.join(profile);
     fs::write(&file, &source)?;
     {
@@ -382,7 +374,8 @@ async fn undo_stable(
     ));
     let state = app.state::<SettingsState>();
     let host = app.clone();
-    let stale = Undo::prepare(app, &expected, |_| true).map_err(|_| "unavailable")?;
+    let stale = Undo::prepare(app, &expected, |_| true)
+        .map_err(|issue| io::Error::other(format!("undo unavailable {issue:?}")))?;
     let previous = {
         let mut settings = state.0.lock().unwrap();
         settings.tun_enabled.replace(true)
@@ -398,7 +391,7 @@ async fn undo_stable(
     check_destination(mixed, allowed, true).await?;
     state.0.lock().unwrap().tun_enabled = previous;
     let plan = Undo::prepare(app, &expected, |message| message.contains("mihomo"))
-        .map_err(|_| "missing predecessor")?;
+        .map_err(|issue| io::Error::other(format!("missing predecessor {issue:?}")))?;
     let host = app.clone();
     let restored = tokio::task::spawn_blocking(move || plan.run(&host))
         .await?
@@ -408,5 +401,133 @@ async fn undo_stable(
         Some(restored)
     );
     assert!(Undo::prepare(app, &expected, |_| panic!("stale undo")).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Xvfb and pinned Linux mihomo and Xray builds"]
+async fn official_profile_activation_routed_preserves_both_profiles_through_undo() -> TestResult {
+    activate_and_undo(KernelKind::Xray).await
+}
+
+#[tokio::test]
+#[ignore = "requires Xvfb and pinned Linux mihomo and sing-box builds"]
+async fn official_profile_activation_managed_preserves_both_profiles_through_undo() -> TestResult {
+    activate_and_undo(KernelKind::SingBox).await
+}
+
+fn selector_source(mixed: u16, first: u16, second: u16) -> String {
+    format!(
+        "mixed-port: {mixed}\nmode: rule\nproxies:
+  - {{name: a, type: socks5, server: 127.0.0.1, port: {first}}}
+  - {{name: aa, type: socks5, server: 127.0.0.1, port: {second}}}
+proxy-groups: [{{name: Pick, type: select, proxies: [a, aa]}}]
+rules: ['MATCH,Pick']\n",
+    )
+}
+
+async fn activate_and_undo(kind: KernelKind) -> TestResult {
+    use super::super::{profile, undo::Undo};
+    use crate::kernel::supervisor::routed::tests::delivered;
+    use tokio::net::TcpListener;
+
+    let (_dir, app) = fixture(kind).await?;
+    let host = app.handle();
+    app.manage(crate::prism::PrismState::new(host));
+    let paths = resolve_app_paths(host)?;
+    let blocked = TcpListener::bind("127.0.0.1:0").await?;
+    let allowed = TcpListener::bind("127.0.0.1:0").await?;
+    let first = TcpListener::bind("127.0.0.1:0").await?;
+    let second = TcpListener::bind("127.0.0.1:0").await?;
+    let core = switch_fixture(
+        &paths.core_dir,
+        blocked.local_addr()?.port(),
+        false,
+        first.local_addr()?.port(),
+    )
+    .await?;
+    let mixed = core.last_proxy_endpoint().ok_or("missing endpoint")?.port;
+    let run = core.run_ref().ok_or("missing run")?;
+    let expected = serde_json::from_value(serde_json::to_value(run)?)?;
+    let input = core.profile_input().ok_or("unconfirmed source")?;
+    let source = input.profile.as_ref().ok_or("missing profile")?;
+    let original = source.original.as_bytes().to_vec();
+    let previous = paths.profiles_dir.join(&source.name);
+    fs::write(&previous, &original)?;
+    let state = host.state::<CoreState>();
+    *state.0.lock().unwrap() = core;
+    let target = "next.yaml";
+    let text = selector_source(
+        mixed,
+        first.local_addr()?.port(),
+        second.local_addr()?.port(),
+    );
+    let next = paths.profiles_dir.join(target);
+    fs::write(&next, &text)?;
+    let meta = paths.profiles_dir.join("metadata.json");
+    let overrides =
+        serde_json::to_vec(&serde_json::json!({"configs": { (target): {"kernel": kind}}}))?;
+    fs::write(&meta, &overrides)?;
+    let settings = host.state::<SettingsState>();
+    settings.0.lock().unwrap().last_proxy_selection.insert(
+        target.to_owned(),
+        r#"{"group":null,"node":"aa"}"#.to_owned(),
+    );
+    let active = || settings.0.lock().unwrap().last_config.clone();
+    let start = |family| {
+        profile::activate(
+            host.clone(),
+            target.to_owned(),
+            &expected,
+            family,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+    };
+    let tunnel = preserved_stream(mixed).await?;
+    let other = if kind == NATIVE {
+        KernelKind::Xray
+    } else {
+        NATIVE
+    };
+    assert!(start(other).await.is_err());
+    assert_eq!(active().as_deref(), Some("test.yaml"));
+    assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+    prove_stream(tunnel).await?;
+    let outcome = start(kind)
+        .await
+        .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+    let HandoffResult::Observing { run: trial } = outcome else {
+        panic!("target failed to start")
+    };
+    assert_eq!(active().as_deref(), Some(target));
+    assert_eq!(
+        settings.0.lock().unwrap().kernel,
+        zephyr_kernel::KernelSelection::MIHOMO
+    );
+    assert!(start(kind).await.is_err());
+    delivered(mixed, b"one.invalid", &second)
+        .await
+        .map_err(io::Error::other)?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), first.accept())
+            .await
+            .is_err()
+    );
+    let seen = serde_json::from_value(serde_json::to_value(trial)?)?;
+    let undo = Undo::prepare(host, &seen, |message| message.contains("profile"))
+        .map_err(|issue| io::Error::other(format!("undo preview {issue:?}")))?;
+    let handle = host.clone();
+    let restored = tokio::task::spawn_blocking(move || undo.run(&handle))
+        .await?
+        .map_err(|issue| io::Error::other(format!("undo {issue:?}")))?;
+    assert_eq!(state.0.lock().unwrap().run_ref(), Some(restored));
+    assert_eq!(active().as_deref(), Some("test.yaml"));
+    check_destination(mixed, &blocked, false).await?;
+    check_destination(mixed, &allowed, true).await?;
+    assert_eq!(fs::read(previous)?, original);
+    assert_eq!(fs::read(next)?, text.as_bytes());
+    assert_eq!(fs::read(meta)?, overrides);
+    let child = state.0.lock().unwrap().take_process().ok_or("retired")?;
+    child.terminate()?;
     Ok(())
 }
