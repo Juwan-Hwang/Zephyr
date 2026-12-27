@@ -1543,6 +1543,24 @@ mod tests {
     }
 
     #[test]
+    fn fresh_profile_must_prove_remembered_member_before_first_use() -> Result<(), PathIssue> {
+        let (audit, choices) = bound(SOURCE)?
+            .finish_profile(Some(("G", "DIRECT")))
+            .map_err(|_audit| PathIssue::Graph)?;
+        let pair = choices.first().ok_or(PathIssue::Graph)?.pair();
+        assert_eq!((pair.group, pair.member), ("G", "DIRECT"));
+        assert!(matches!(pair.origin, SelectionOrigin::Remembered));
+        let replay = bound(SOURCE)?
+            .finish(&choices)
+            .map_err(|_audit| PathIssue::Graph)?;
+        assert!(audit.bytes() == replay.bytes());
+        for missing in [("G", "B"), ("other", "DIRECT")] {
+            assert!(bound(SOURCE)?.finish_profile(Some(missing)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bundled_choices_require_same_source_mode_and_complete_dialer_path() -> Result<(), PathIssue>
     {
         use crate::{control::Mode, managed::BundledSelections, mihomo::Choices};

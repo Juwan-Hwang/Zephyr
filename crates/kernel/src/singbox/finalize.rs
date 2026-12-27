@@ -266,6 +266,21 @@ impl BoundRules {
             .map(|(audit, ())| audit)
     }
 
+    /// For a freshly selected profile only. Validate a remembered choice
+    /// against the full source and delivery graph before its first use.
+    pub fn finish_profile(
+        self,
+        remembered: Option<(&str, &str)>,
+    ) -> Result<(AuditedConfig, Vec<VerifiedSelection>), AuditIssue> {
+        let choice = remembered.map(|(group, member)| Selection {
+            group,
+            member,
+            origin: super::paths::SelectionOrigin::Remembered,
+        });
+        let pairs = choice.as_slice();
+        self.finish_with(pairs, |graph| graph.record(pairs))
+    }
+
     /// For an authenticated local rollback image only. Rebuild the selected
     /// paths from the audited graph and withhold their receipts until even the
     /// rotated host fields reproduce the previous delivery byte for byte.

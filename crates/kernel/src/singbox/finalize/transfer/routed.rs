@@ -2,7 +2,7 @@
 //! remove identified host control surfaces. Keep every policy entry for the
 //! target adapter, including rules injected after subscription import.
 use super::{BundledSelections, Mode, Value};
-use crate::mihomo::{speed, SpeedTest};
+use crate::{mihomo::SpeedTest, xray::render::profile};
 use std::collections::BTreeMap;
 
 impl BundledSelections {
@@ -16,55 +16,9 @@ impl BundledSelections {
         if self.mode != Mode::Rule {
             return None;
         }
-        let mut doc: Value = serde_yaml::from_str(&self.target).ok()?;
-        doc.apply_merge().ok()?;
-        if let Some(proof) = speed {
-            if !proof.isolated(&self.target) || doc.get("listeners")?.as_sequence()?.len() != 1 {
-                return None;
-            }
-            let slot = speed::owned(&doc, proof)?;
-            doc.get_mut("proxy-groups")?.as_sequence_mut()?.remove(slot);
-            doc.as_mapping_mut()?.remove("listeners")?;
-        }
-        let root = doc.as_mapping_mut()?;
-        let mixed = u16::try_from(root.get("mixed-port")?.as_u64()?).ok()?;
-        if mixed == 0 {
-            return None;
-        }
-        for key in [
-            "external-controller",
-            "secret",
-            "unified-delay",
-            "tcp-concurrent",
-            "keep-alive-interval",
-            "keep-alive-idle",
-            "find-process-mode",
-        ] {
-            root.remove(key);
-        }
-        if let Some(profile) = root.remove("profile") {
-            for (key, value) in profile.as_mapping()? {
-                if !matches!(key.as_str()?, "store-selected" | "store-fake-ip") || !value.is_bool()
-                {
-                    return None;
-                }
-            }
-        }
-        if let Some(tun) = root.remove("tun") {
-            if tun.as_mapping()?.len() != 1 || tun.get("enable")?.as_bool()? {
-                return None;
-            }
-        }
-        for key in ["socks-port", "port"] {
-            if let Some(port) = root.remove(key) {
-                if port.as_u64()? != 0 {
-                    return None;
-                }
-            }
-        }
+        let (doc, mixed) = profile::document(&self.target, speed)?;
         let pins = self.routed_paths(&doc)?;
-        let text = serde_yaml::to_string(&doc).ok()?;
-        (serde_yaml::from_str::<Value>(&text).ok()? == doc).then_some((text, mixed, pins))
+        Some((profile::serialize(&doc)?, mixed, pins))
     }
 
     fn routed_paths(&self, root: &Value) -> Option<BTreeMap<usize, usize>> {

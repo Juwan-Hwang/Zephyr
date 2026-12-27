@@ -1,6 +1,7 @@
 //! Isolated, offline conversion for an ordinary local Xray process. Preserve
 //! the document and keep credentials and the control socket out of diagnostics.
 mod menu;
+pub(crate) mod profile;
 use super::{
     control::Group,
     groups::{Issue, Projection, Target},
@@ -11,6 +12,7 @@ use crate::{
     BuildFeatures, KernelKind,
 };
 pub use menu::Menu;
+pub use profile::profile_input;
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 use sha2::{Digest as _, Sha256};
