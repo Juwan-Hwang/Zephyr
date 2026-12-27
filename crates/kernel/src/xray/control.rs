@@ -1,5 +1,5 @@
 //! Restricted unary gRPC messages for the pinned Xray API. Method names,
-//! members and wire tags never come from the WebView. The transport checks
+//! members and wire tags never come from the `WebView`. The transport checks
 //! OS peer identity, deadlines and gRPC status before passing bytes here.
 use prost::Message;
 use std::{collections::BTreeSet, sync::Arc};
@@ -89,7 +89,7 @@ impl Call {
         Some(frame)
     }
     #[must_use]
-    pub fn stats() -> Self {
+    pub const fn stats() -> Self {
         Self::new(
             "/xray.app.stats.command.StatsService/GetSysStats",
             Vec::new(),
@@ -97,7 +97,7 @@ impl Call {
         )
     }
     #[must_use]
-    pub fn handlers() -> Self {
+    pub const fn handlers() -> Self {
         Self::new(
             "/xray.app.proxyman.command.HandlerService/ListOutbounds",
             Vec::new(),

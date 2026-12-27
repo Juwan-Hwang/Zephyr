@@ -25,6 +25,10 @@ fn condition(rule: &Rule, last: bool) -> Option<Condition> {
         Matcher::DomainKeyword(s) => ("domain", format!("keyword:{s}"), true),
         Matcher::IpCidr(s) if rule.no_resolve => ("ip", s.clone(), true),
         Matcher::DstPort(s) if s.parse::<u16>().is_ok_and(|p| p != 0) => ("port", s.clone(), false),
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "unverified submorph matchers always block delivery"
+        )]
         _ => return None,
     };
     Some(Condition {

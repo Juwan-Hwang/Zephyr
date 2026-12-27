@@ -9,7 +9,7 @@ use super::{
     session::Mode,
     AppPaths, CoreData, CoreState, CORE_START_LOCK,
 };
-use crate::kernel::commands::{main_document, ExpectedRun, SessionHint};
+use crate::kernel::commands::{main_document, ExpectedRun, SessionHint, SELECTABLE};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tauri::{AppHandle, Manager as _};
@@ -23,6 +23,7 @@ const STALE: &str = "KERNEL_PREFERENCE_STALE";
 const BUSY: &str = "KERNEL_PREFERENCE_BUSY";
 const PROFILE: &str = "KERNEL_PROFILE_UNAVAILABLE";
 const STORAGE: &str = "KERNEL_PREFERENCE_STORAGE";
+const UNSUPPORTED: &str = "KERNEL_PREFERENCE_UNSUPPORTED";
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -101,6 +102,11 @@ impl Change {
     }
 
     fn intent<'a>(&self, selected: Option<Profile<'a>>) -> Result<Intent<'a>, &'static str> {
+        if matches!(self, Self::SetDefault { kind } | Self::SetOverride { kind, .. }
+            if !SELECTABLE.contains(kind))
+        {
+            return Err(UNSUPPORTED);
+        }
         Ok(match self {
             #[cfg(target_os = "linux")]
             Self::SetFederation { .. } => return Err(STALE),
@@ -194,6 +200,9 @@ fn apply(
     let choice = change.choice(paths)?;
     let intent = change.intent(choice.as_ref().map(Choice::profile))?;
     if let Resolution::Prepare { target, .. } = intent.resolve(default, session) {
+        if !SELECTABLE.contains(&target.kind) {
+            return Err(UNSUPPORTED);
+        }
         return Ok(Outcome::RequiresHandoff { target });
     }
     match intent {
@@ -397,6 +406,48 @@ mod tests {
             core_dir: home,
         };
         (dir, paths)
+    }
+
+    #[test]
+    fn profile_kernel_unavailable_build_cannot_be_persisted_or_activated() {
+        let (_dir, paths) = fixture();
+        let default = KernelSelection::MIHOMO;
+        let kind = KernelKind::Xray;
+        assert!(!SELECTABLE.contains(&kind));
+        for change in [
+            Change::SetDefault { kind },
+            Change::SetOverride {
+                profile: "live.yaml".into(),
+                kind,
+            },
+        ] {
+            for active in [
+                Active::Stopped,
+                Active::Profile("other.yml".into()),
+                Active::Native,
+            ] {
+                assert_eq!(
+                    apply(&paths, &active, default, &change, |_| panic!(
+                        "unexpected write"
+                    )),
+                    Err(UNSUPPORTED)
+                );
+            }
+        }
+        assert!(read_metadata_raw(&paths).unwrap().is_none());
+        let activate = Change::Activate {
+            profile: "live.yaml".into(),
+        };
+        assert_eq!(
+            apply(
+                &paths,
+                &Active::Stopped,
+                default.for_profile(Some(kind)),
+                &activate,
+                |_| panic!()
+            ),
+            Err(UNSUPPORTED)
+        );
     }
 
     #[test]

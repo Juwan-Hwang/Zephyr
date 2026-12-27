@@ -142,6 +142,10 @@ impl Graph<'_> {
                     _ => (item, Selection::Balancer { members }),
                 }
             }
+            #[allow(
+                clippy::wildcard_enum_match_arm,
+                reason = "deny all other current and future submorph group types"
+            )]
             _ => return Err(Issue::UnsupportedGroup(index)),
         };
         self.visiting.remove(&index);
@@ -207,7 +211,9 @@ impl Projection {
                 None => None,
                 Some(name) => match graph.resolve(name, Issue::Detour(i))? {
                     Target::Node(slot) => Some(slot),
-                    _ => return Err(Issue::Detour(i)),
+                    Target::Direct | Target::Reject | Target::Balancer(_) => {
+                        return Err(Issue::Detour(i))
+                    }
                 },
             };
             detours.push(hop);
@@ -243,7 +249,7 @@ impl Projection {
                         .ok_or(Issue::InvalidChoice(index))?;
                     vec![graph.names.get(name.as_str()).ok_or(Issue::Name)?.tag()]
                 }
-                _ => original
+                Selection::Single | Selection::Balancer { .. } => original
                     .members
                     .iter()
                     .map(|m| {

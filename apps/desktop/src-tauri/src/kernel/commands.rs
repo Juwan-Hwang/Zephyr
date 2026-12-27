@@ -162,10 +162,14 @@ impl Family {
     }
 }
 
+/// The installer can understand additional builds before the desktop can
+/// activate them. Preference IPC and its menu must use the same list.
+pub(crate) const SELECTABLE: [KernelKind; 2] = [KernelKind::Mihomo, KernelKind::SingBox];
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct KernelInfo {
-    families: [Family; KernelKind::ALL.len()],
+    families: [Family; SELECTABLE.len()],
     kind: KernelKind,
     display_name: &'static str,
     default: KernelSelection,
@@ -189,7 +193,7 @@ pub(crate) struct KernelInfo {
 impl KernelInfo {
     pub(super) fn snapshot(core: &CoreData, default: KernelSelection) -> Self {
         let mut info = Self {
-            families: KernelKind::ALL.map(Family::describe),
+            families: SELECTABLE.map(Family::describe),
             kind: core.kernel(),
             display_name: Family::describe(core.kernel()).display_name,
             default,
