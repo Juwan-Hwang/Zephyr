@@ -3,6 +3,8 @@
 mod demand;
 mod gate;
 mod prepare;
+mod selection;
+pub(crate) use selection::Selection;
 mod sessions;
 use super::{ManagedChild, ProcessOwner, ProcessRole};
 pub use demand::{HelperPermit, HelperQueue};

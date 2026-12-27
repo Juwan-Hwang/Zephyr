@@ -294,9 +294,9 @@ async fn official_supervised_federation() -> Result {
         }
     })
     .await?;
-    let bridge = pending
+    pending
         .map(|plan| {
-            plan.activate(&supervisor, &child, &applied)
+            plan.publish(&supervisor, &child, &applied)
                 .ok_or("activation")
         })
         .transpose()?;
@@ -309,13 +309,12 @@ async fn official_supervised_federation() -> Result {
     for listener in [&native, &extra, &dns] {
         assert_unused(listener).await;
     }
-    drop(bridge);
+    child.terminate()?;
     timeout(Duration::from_secs(3), async {
         while !helpers(&supervisor).is_empty() {
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await?;
-    child.terminate()?;
     Ok(())
 }

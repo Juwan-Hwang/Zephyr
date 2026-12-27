@@ -520,6 +520,11 @@ pub(crate) async fn switch_proxy_node(
     if crate::speed_test::speed_test_ready_generation()? != generation {
         return Err(crate::kernel::commands::STALE_WRITE.to_owned());
     }
+    #[cfg(target_os = "linux")]
+    let selection = crate::kernel::supervisor::federation::Selection::prepare(
+        &app, &window, &run, &group, &name,
+    )
+    .await?;
     crate::kernel::commands::write_bundled(
         app,
         window,
@@ -534,6 +539,10 @@ pub(crate) async fn switch_proxy_node(
             }
             validate_selection_group_name(&group)?;
             crate::speed_test::check_user_selection(owner, &group, &name)?;
+            #[cfg(target_os = "linux")]
+            if let Some(guard) = &selection {
+                guard.confirm(controller, &group, &name)?;
+            }
             let switched = match controller
                 .send(&ClashRequest::select(&group, &name), Duration::from_secs(5))
             {

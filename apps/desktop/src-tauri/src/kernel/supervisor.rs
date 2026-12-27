@@ -243,6 +243,8 @@ struct Process {
     recovery_file: Option<std::ffi::OsString>,
     #[cfg(target_os = "linux")]
     delivery: signal::Delivery,
+    #[cfg(target_os = "linux")]
+    bridge: Option<federation::LiveBridge>,
     requested: bool,
 }
 
@@ -270,6 +272,10 @@ impl Process {
             self.checked = None;
         }
         self.writer = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.bridge = None;
+        }
         if let Some(reg) = self.registration.take() {
             let _ = reg.exits.send(PendingExit {
                 report: ExitReport {
@@ -356,6 +362,8 @@ impl From<Child> for ManagedChild {
             recovery_file: None,
             #[cfg(target_os = "linux")]
             delivery: signal::Delivery::default(),
+            #[cfg(target_os = "linux")]
+            bridge: None,
             requested: false,
         })))
     }
@@ -670,6 +678,10 @@ impl ManagedChild {
                 && current.apply < run.apply
             {
                 reg.owner.run = run;
+                #[cfg(target_os = "linux")]
+                {
+                    process.bridge = None;
+                }
             }
         }
     }

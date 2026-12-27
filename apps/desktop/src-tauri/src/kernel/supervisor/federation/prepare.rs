@@ -134,12 +134,12 @@ impl PreparedBridge {
     /// After authenticated primary readiness. The held TCP listener becomes
     /// the resolver, without closing and rebinding its port in between.
     #[must_use]
-    pub fn activate(
+    pub fn publish(
         self,
         supervisor: &Supervisor,
         primary: &ManagedChild,
         applied: &AppliedConfig,
-    ) -> Option<LiveBridge> {
+    ) -> Option<()> {
         if self.revision != network::revision()
             || self.primary.confirm().is_err()
             || !linux::owns_launch(primary.identity()?, self.primary.run())
@@ -156,6 +156,17 @@ impl PreparedBridge {
             self.plan,
             self.helper,
         )?;
-        (self.revision == network::revision()).then_some(bridge)
+        let mut process = primary.0.lock().ok()?;
+        if self.revision != network::revision()
+            || process.requested
+            || process.bridge.is_some()
+            || process.delivery.frozen()
+            || process.registration.as_ref()?.owner.run != applied.run
+            || process.try_wait().ok()?.is_some()
+        {
+            return None;
+        }
+        process.bridge = Some(bridge);
+        Some(())
     }
 }

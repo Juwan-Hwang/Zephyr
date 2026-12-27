@@ -20,7 +20,7 @@ use zephyr_kernel_install::VerifiedBuild;
 pub struct LiveBridge {
     service: JoinHandle<()>,
     grant: watch::Sender<()>,
-    queue: Arc<HelperQueue>,
+    pub(super) access: super::selection::Access,
 }
 
 impl Drop for LiveBridge {
@@ -57,14 +57,14 @@ impl LiveBridge {
         )?);
         let gate = Arc::new(Gate {
             primary: primary.primary_peer(applied.run),
-            plan,
+            plan: Arc::clone(&plan),
             queue: Arc::clone(&queue),
         });
         let service = tokio::spawn(gate.serve(listener));
         Some(Self {
             service,
             grant,
-            queue,
+            access: super::selection::Access { plan, queue },
         })
     }
 
@@ -73,7 +73,7 @@ impl LiveBridge {
         if self.service.is_finished() {
             return None;
         }
-        self.queue.acquire(source, deadline).await
+        self.access.queue.acquire(source, deadline).await
     }
 }
 
