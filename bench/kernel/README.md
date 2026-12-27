@@ -57,3 +57,16 @@ ZEPHYR_RELEASE_DIR=/workspace/tools/kernels ZEPHYR_SINGBOX_DIR=/path/to/verified
 ```
 
 测试覆盖启动和枚举不唤起、两个并发请求首次成功、后续请求重新查询、辅助进程强杀与拒绝、重启后原出口恢复、主核新旧连接连续性。此测试以受控应答模拟就绪信号。桌面进程归属、完整会话计数、回收和授权失效需单独验证，不作为默认开启的证据。
+
+## Linux 桌面监督与联邦故障
+
+在隔离的 Linux 测试环境运行。设置 ZEPHYR_RELEASE_DIR 指向含清单固定的 mihomo 可执行文件和辅助核归档的目录，ZEPHYR_BRIDGE_LOCAL_IP 指向该测试网络命名空间的私有 IPv4 地址。测试只在本机收发数据，拒绝转发。辅助出口需要非回环地址，以实际验证联邦防递归约束。使用普通用户执行。
+
+```sh
+for slots in 0 1 10 100; do
+  ZEPHYR_BRIDGE_SLOTS=$slots cargo test --locked -p Zephyr --lib -j 1 -- \
+    supervisor::federation::supervised::official_supervised_federation --ignored --nocapture --test-threads=1 || exit 1
+done
+```
+
+设置 ZEPHYR_VERIFY_RECLAIM=1 还会保持低流量会话 62 秒，随后验证关闭连接满 60 秒才回收，再发送新请求。测试用注册的进程句柄强制终止辅助核，验证故障请求受阻、主核原生长连接和新流量继续工作、按需重试仍命中指定出口。禁止直连的两个端口及意外 TCP DNS 监听均须零连接。cold_pair_ms 包含两个首请求完成时间，warm_us 为单次热请求耗时。它们只供功能诊断，发布预算需要受控机器上的重复测量。

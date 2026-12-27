@@ -192,3 +192,11 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod supervised {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../bench/kernel/supervised.rs"
+    ));
+}

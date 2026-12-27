@@ -26,7 +26,7 @@ use zephyr_kernel_install::{recovery::Retry, VerifiedBuild};
 // reuse it as a process operation or durable retry key in the same GUI session.
 fn operation() -> Option<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .ok()
 }
 
