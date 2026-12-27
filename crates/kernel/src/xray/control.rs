@@ -2,7 +2,7 @@
 //! members and wire tags never come from the WebView. The transport checks
 //! OS peer identity, deadlines and gRPC status before passing bytes here.
 use prost::Message;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 // Field numbers from XTLS/Xray-core v26.12.22 app/{router,proxyman,stats}/
 // command/command.proto and core/configpb/config.proto. Deliberately do not
@@ -136,12 +136,20 @@ fn tag_ok(tag: &str) -> bool {
 pub struct Group {
     tag: String,
     members: Vec<String>,
-    handlers: BTreeSet<String>,
+    handlers: Arc<BTreeSet<String>>,
 }
 
 impl Group {
     #[must_use]
     pub fn checked(tag: String, members: Vec<String>, handlers: BTreeSet<String>) -> Option<Self> {
+        Self::shared(tag, members, Arc::new(handlers))
+    }
+
+    pub(super) fn shared(
+        tag: String,
+        members: Vec<String>,
+        handlers: Arc<BTreeSet<String>>,
+    ) -> Option<Self> {
         if !tag_ok(&tag)
             || members.len() < 2
             || members.len() > handlers.len()
@@ -180,7 +188,7 @@ impl Group {
     pub fn observe(&self, handlers: &[u8], info: &[u8]) -> Option<Observation<'_>> {
         let names = Handlers::decode(payload(handlers)?).ok()?.entries;
         if names.len() != self.handlers.len()
-            || names.into_iter().map(|h| h.value).collect::<BTreeSet<_>>() != self.handlers
+            || names.into_iter().map(|h| h.value).collect::<BTreeSet<_>>() != *self.handlers
         {
             return None;
         }
