@@ -47,7 +47,11 @@ impl Federation {
         let before = self.before.as_ref().map_err(|_issue| Issue::Conflict)?;
         let after = BridgePlan::classify_source(document, self.primary, true)
             .map_err(|_issue| Issue::Conflict)?;
+        let adds_helper = after.iter().any(|(id, assignment)| {
+            !before.contains_key(id) && matches!(assignment, Assignment::Helper { .. })
+        });
         if before.iter().any(|(id, old)| after.get(id) != Some(old))
+            || (adds_helper && !BridgePlan::supports_dial_gate(document))
             || after
                 .values()
                 .any(|assignment| matches!(assignment, Assignment::Unavailable { .. }))

@@ -78,6 +78,12 @@ impl DialQuery<'_> {
 }
 
 impl BridgePlan {
+    /// Do not commit an optional subscription edit that depends on changing
+    /// native DNS precedence. The final runtime projection is checked again.
+    pub(crate) fn supports_dial_gate(document: &Value) -> bool {
+        document.as_mapping().and_then(check_resolver).is_some()
+    }
+
     #[must_use]
     pub const fn dial_gate(&self) -> Option<&DialGate> {
         self.gate.as_ref()
@@ -99,8 +105,10 @@ impl BridgePlan {
         }
         let mut document: Value =
             serde_yaml::from_slice(&self.primary).map_err(|_error| BridgeIssue::Delivery)?;
+        if !Self::supports_dial_gate(&document) {
+            return Err(BridgeIssue::DynamicPolicy);
+        }
         let root = document.as_mapping_mut().ok_or(BridgeIssue::Delivery)?;
-        check_resolver(root).ok_or(BridgeIssue::DynamicPolicy)?;
         let nodes = root
             .get_mut("proxies")
             .and_then(Value::as_sequence_mut)

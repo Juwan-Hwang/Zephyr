@@ -482,13 +482,17 @@ rules: ['NETWORK,UDP,REJECT','DOMAIN,test.invalid,extra','MATCH,team']
     fn multi_ua_reassigns_only_the_new_node_before_projection(
     ) -> Result<(), Box<dyn std::error::Error>> {
         use crate::canonical::graft::{Base, Issue};
-        let original = "proxies: [{name: home, type: http, server: 192.0.2.10, port: 80}]\nproxy-groups: [{name: team, type: select, proxies: [home]}]\nrules: ['NETWORK,UDP,REJECT', 'MATCH,team']\n";
+        let original = "dns: {enable: true, use-hosts: false, use-system-hosts: false, proxy-server-nameserver: [192.0.2.53]}\nproxies: [{name: home, type: http, server: 192.0.2.10, port: 80}]\nproxy-groups: [{name: team, type: select, proxies: [home]}]\nrules: ['NETWORK,UDP,REJECT', 'MATCH,team']\n";
         let second = r#"{"outbounds":[{"type":"naive","tag":"home","server":"192.0.2.20","server_port":443,"username":"demo","password":"private","tls":{"enabled":true,"server_name":"edge.invalid"}}]}"#;
         let merge = |base: &str, extra: &str| {
             Base::parse(base.to_owned())?
                 .with_federation(Some(Mihomo::default()))
                 .graft_variants(extra)
         };
+        let (_, no_resolver) = original.split_once('\n').ok_or("fixture")?;
+        assert!(matches!(merge(no_resolver, second), Err(Issue::Conflict)));
+        let native = r#"{"outbounds":[{"type":"http","tag":"peer","server":"192.0.2.20","server_port":80}]}"#;
+        assert_eq!(merge(no_resolver, native)?.added, 1);
         let merged = merge(original, second)?;
         assert_eq!(merged.added, 1);
         let source: Yaml = serde_yaml::from_str(&merged.text)?;
@@ -505,8 +509,11 @@ rules: ['NETWORK,UDP,REJECT','DOMAIN,test.invalid,extra','MATCH,team']
             map,
         )
         .map_err(|issue| format!("{issue:?}"))?;
-        let primary: Yaml = serde_yaml::from_slice(compiled.primary())?;
-        let helper: Json = serde_json::from_slice(compiled.helper())?;
+        let armed = compiled
+            .with_dial_gate(18082, [5; 16])
+            .map_err(|issue| format!("{issue:?}"))?;
+        let primary: Yaml = serde_yaml::from_slice(armed.primary())?;
+        let helper: Json = serde_json::from_slice(armed.helper())?;
         assert_eq!(primary["proxies"][0], source["proxies"][0]);
         assert_eq!(primary["proxies"][1]["type"], "socks5");
         assert_eq!(primary["proxy-groups"][0]["proxies"][1], "home 2");
@@ -527,6 +534,9 @@ rules: ['NETWORK,UDP,REJECT','DOMAIN,test.invalid,extra','MATCH,team']
         for unsafe_policy in [
             original.replace("NETWORK,UDP,REJECT", "NETWORK,UDP,DIRECT"),
             original.replace("select", "fallback"),
+            original.replace("use-hosts: false", "use-hosts: true"),
+            original.replace("use-system-hosts: false", "use-system-hosts: true"),
+            original.replace("enable: true", "enable: false"),
         ] {
             assert!(matches!(
                 merge(&unsafe_policy, second),
