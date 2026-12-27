@@ -256,6 +256,34 @@ describe('managed controller fixtures shared with Rust', () => {
         }
     });
 
+    it('resolves the saved HTTP address per run while keeping explicit comparisons exact', async () => {
+        const managed = snapshot();
+        managed.info.caps.delayAcceptsHttpUrl = false;
+        const ordinary = snapshot(4);
+        Object.assign(ordinary.info, { kind: 'mihomo', evidence: { level: 'applied' },
+            caps: { kind: 'mihomo', control: 'ClashMihomo', delayAcceptsHttpUrl: true } });
+        const client = await setup(vi.fn().mockResolvedValueOnce(managed).mockResolvedValueOnce(ordinary));
+        const api = await import('../api.js');
+        api.setLatencyTestUrl('http://local.invalid/ping');
+        await client.refreshKernelSession();
+        expect(api.getLatencyTestUrl()).toBe(api.DEFAULT_LATENCY_TEST_URL);
+        fetch.mockResolvedValueOnce(new Response('{"delay":5}'));
+        expect(await client.testProxy('A')).toBe(5);
+        expect(new URL(fetch.mock.calls[0][0]).searchParams.get('url')).toBe(api.DEFAULT_LATENCY_TEST_URL);
+        await client.refreshKernelSession();
+        expect(api.getLatencyTestUrl()).toBe('http://local.invalid/ping');
+    });
+
+    it('does not discover missing provider nodes when health checks are unavailable', async () => {
+        const current = snapshot();
+        Object.assign(current.info.caps, { proxyProvidersApi: true, providerHealthcheck: false });
+        const client = await setup(vi.fn().mockResolvedValueOnce(current));
+        await client.refreshKernelSession();
+        fetch.mockResolvedValueOnce(new Response('', { status: 404 }));
+        expect(await client.testProxy('A')).toBe(-1);
+        expect(fetch).toHaveBeenCalledOnce();
+    });
+
     it('never queries unsupported provider routes or measures a different latency URL', async () => {
         const client = await setup(vi.fn().mockResolvedValueOnce(snapshot()).mockResolvedValue(1));
         await client.refreshKernelSession();

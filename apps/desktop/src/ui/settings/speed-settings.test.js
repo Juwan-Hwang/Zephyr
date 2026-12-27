@@ -8,7 +8,7 @@ vi.mock('../cache.js', () => ({ getSettingsCached: mocks.read }));
 vi.mock('../settings-helpers.js', () => ({ saveSettingsChecked: mocks.save }));
 vi.mock('../notifications.js', () => ({ showNotification: mocks.notify }));
 vi.mock('../exit-ip.js', () => ({ resetExitIp: vi.fn() }));
-vi.mock('../state.js', () => ({ appStore: { get: (k) => mocks.store.get(k), set: (k, v) => mocks.store.set(k, v) } }));
+vi.mock('../state.js', () => ({ appStore: { watchEach: () => () => {}, get: (k) => mocks.store.get(k), set: (k, v) => mocks.store.set(k, v) } }));
 vi.mock('../speed-test.js', () => ({
     SPEED_TEST_FILES: [], SPEED_TEST_SECS: [10, 20], DEFAULT_SPEED_TEST_URL: 'https://download.example/file',
     speedTestSettingsOf: vi.fn(() => ({ url: 'https://download.example/file', maxSecs: 10, file: null })),

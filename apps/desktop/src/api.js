@@ -1,5 +1,6 @@
 // @ts-check
-import { DEFAULT_LATENCY_TEST_URL, normalizeLatencyTestUrl } from './latency-defaults.js';
+import { supportsRead } from './kernel-client/capabilities.js';
+import { DEFAULT_LATENCY_TEST_URL, normalizeLatencyTestUrl, effectiveLatencyUrl } from './latency-defaults.js';
 import { replaceTrafficSession } from './websocket.js';
 import { COMMANDS } from '@zephyr/shared';
 import { apiLogger } from './utils/logger.js';
@@ -738,7 +739,7 @@ export function stripSpeedTestGroup(data, owned = false) {
  * @throws {ApiError}
  */
 export async function getProxyProviders() {
-  if (dialect() === 'ClashSingBox') return normalize({}, dialect(), 'providers');
+  if (!supportsRead(published?.info, 'proxyProvidersApi')) return { providers: {} };
   return apiJson('/providers/proxies');
 }
 
@@ -822,7 +823,7 @@ function loadNodeProviders() {
  * @returns {Promise<string | null>}
  */
 async function providerOfNode(name, refresh = false, verify = false) {
-  if (dialect() === 'ClashSingBox') return null;
+  if (!supportsRead(published?.info, 'proxyProvidersApi')) return null;
   const generation = _providerGen;
   const current = () => (_nodeProviders && _nodeProviders.gen === _providerGen ? _nodeProviders : null);
   const age = () => performance.now() - (current()?.ts ?? 0);
@@ -963,7 +964,7 @@ export async function getProxiesMerged(existingData) {
   const session = requests.signal;
   const data = existingData || await getProxies();
   if (session.aborted) throw new ProxyConfigurationPending();
-  if (!data?.proxies) return data;
+  if (!data?.proxies || !supportsRead(published?.info, 'proxyProvidersApi')) return data;
 
   const allNames = collectAllProxyNames(data.proxies);
   const missingNames = [...allNames].filter(
@@ -1654,7 +1655,7 @@ export function setLatencyTestUrl(url) {
 
 /** @returns {string} */
 export function getLatencyTestUrl() {
-  return _latencyTestUrl;
+  return effectiveLatencyUrl(_latencyTestUrl, published?.info);
 }
 
 /**
@@ -1671,9 +1672,9 @@ export function getLatencyTestUrl() {
  *   signal; a node switch on Home must not skip its nodes)
  * @returns {Promise<number>} 延迟（ms），失败或中止时返回 -1
  */
-export async function testProxy(name, customTimeout = 5000, signal = undefined, { shared = true, url = _latencyTestUrl } = {}) {
+export async function testProxy(name, customTimeout = 5000, signal = undefined, { shared = true, url = getLatencyTestUrl() } = {}) {
   // Ignoring a user-specified HTTP destination would measure a different URL.
-  if (dialect() === 'ClashSingBox' && !url.toLowerCase().startsWith('https://')) return -1;
+  if (!supportsRead(published?.info, 'delayAcceptsHttpUrl') && !url.toLowerCase().startsWith('https://')) return -1;
   const generation = _providerGen;
   const localController = new AbortController();
   const timeout = setTimeout(() => localController.abort(), customTimeout + 1000);
@@ -1704,7 +1705,8 @@ export async function testProxy(name, customTimeout = 5000, signal = undefined, 
     } catch (err) {
       // A proxy-provider's node: `/proxies/:name` does not know it.
       // Stop and the test's deadline end this wait too.
-      let provider = !localController.signal.aborted && isNotFound(err) && generation === _providerGen
+      let provider = supportsRead(published?.info, 'providerHealthcheck')
+        && !localController.signal.aborted && isNotFound(err) && generation === _providerGen
         ? await Promise.race([providerOfNode(name, false, true), whenAborted(localController.signal)]) : null;
       if (!provider || localController.signal.aborted || generation !== _providerGen) throw err;
       const providerRequest = (/** @type {string} */ owner) => read(`/providers/proxies/${controllerPathSegment(owner)}/${controllerPathSegment(name)}/healthcheck?timeout=${customTimeout}&url=${encodeURIComponent(testUrl)}`);
@@ -2061,7 +2063,7 @@ function controllerPathSegment(name) {
 
 /** @param {string} name @param {AbortSignal} [signal] */
 async function providerRecordFromCollection(name, signal) {
-  if (dialect() === 'ClashSingBox') throw new ApiError('Proxy not found', { status: 404 });
+  if (!supportsRead(published?.info, 'proxyProvidersApi')) throw new ApiError('Proxy not found', { status: 404 });
   const data = await apiJson('/providers/proxies', signal);
   const matches = Object.values(data?.providers || {}).flatMap((/** @type {any} */ provider) =>
     Array.isArray(provider?.proxies) ? provider.proxies.filter((/** @type {any} */ proxy) => proxy?.name === name) : []);
