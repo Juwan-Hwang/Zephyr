@@ -487,7 +487,6 @@ pub fn run_elevated_and_wait(
     timeout: std::time::Duration,
 ) -> Result<u32, String> {
     use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
         WAIT_TIMEOUT,

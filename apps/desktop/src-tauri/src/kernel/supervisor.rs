@@ -43,13 +43,14 @@ impl ProcessHandle {
         match self {
             Self::Local(child) => child.try_wait(),
             Self::Service(process) => {
-                use windows_sys::Win32::System::Threading::{GetExitCodeProcess, STILL_ACTIVE};
+                use windows_sys::Win32::Foundation::STILL_ACTIVE;
+                use windows_sys::Win32::System::Threading::GetExitCodeProcess;
                 let mut code = 0_u32;
                 // SAFETY: the duplicated handle is owned for the lifetime of this process.
                 if unsafe { GetExitCodeProcess(process.process.as_raw_handle(), &mut code) } == 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if code == STILL_ACTIVE {
+                if code == STILL_ACTIVE as u32 {
                     Ok(None)
                 } else {
                     Ok(Some(ExitStatus::from_raw(code)))
@@ -99,6 +100,13 @@ impl ProcessHandle {
                 })
             }
         }
+    }
+}
+
+#[cfg(windows)]
+impl From<Child> for ProcessHandle {
+    fn from(child: Child) -> Self {
+        Self::Local(child)
     }
 }
 use zephyr_kernel_install::{BundledPool, BundledWriter, CheckedConfig, RuntimeLease};

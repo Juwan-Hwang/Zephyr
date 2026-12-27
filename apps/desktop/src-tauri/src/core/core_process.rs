@@ -3085,25 +3085,25 @@ async fn start_core_locked(
                     custom
                 };
             #[cfg(target_os = "windows")]
-            let service_identity =
-                if !crate::elevation::is_process_elevated()
-                    && zephyr_core::config::tun::extract_tun_enabled_from_yaml(&config_to_write) {
-                    Some(
-                        zephyr_kernel_install::recovery::BundledLaunch::verify(
-                            &worker_paths.core_dir,
-                            &exe,
-                            &custom,
-                            &active,
-                        )
-                        .map_err(|_error| {
-                            "Kernel build could not be verified for privileged TUN".to_owned()
-                        })?
-                        .identity()
-                        .clone(),
+            let service_identity = if !crate::elevation::is_process_elevated()
+                && zephyr_core::config::tun::extract_tun_enabled_from_yaml(&config_to_write)
+            {
+                Some(
+                    zephyr_kernel_install::recovery::BundledLaunch::verify(
+                        &worker_paths.core_dir,
+                        &exe,
+                        &custom,
+                        &active,
                     )
-                } else {
-                    None
-                };
+                    .map_err(|_error| {
+                        "Kernel build could not be verified for privileged TUN".to_owned()
+                    })?
+                    .identity()
+                    .clone(),
+                )
+            } else {
+                None
+            };
             #[cfg(not(target_os = "windows"))]
             let service_identity: Option<zephyr_kernel::BuildIdentity> = None;
             crate::kernel::launch::check_candidate(
@@ -3392,6 +3392,7 @@ async fn start_core_locked(
     let preserve_rule_attribution = false;
     let projection = tokio::task::spawn_blocking({
         let run_config_path_for_write = run_config_path.clone();
+        let config_for_write = config_to_write.clone();
         move || {
             let _config = crate::prism::pipeline::RUN_CONFIG_LOCK
                 .lock()
@@ -3403,12 +3404,12 @@ async fn start_core_locked(
             if user_stopped_since(startup_stop_epoch) {
                 return Err(CORE_STOPPED_BEFORE_START.to_owned());
             }
-            write_file_secure(&run_config_path_for_write, &config_to_write)?;
+            write_file_secure(&run_config_path_for_write, &config_for_write)?;
             if !preserve_rule_attribution {
                 crate::prism::host::invalidate_rule_insert_cache();
                 crate::prism::host::set_rule_annotations_confirmed(false);
             }
-            Ok::<_, String>(projected.then_some(config_to_write))
+            Ok::<_, String>(projected.then_some(config_for_write))
         }
     })
     .await
