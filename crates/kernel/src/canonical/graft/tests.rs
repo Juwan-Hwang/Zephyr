@@ -92,3 +92,47 @@ fn compact_nodes_and_block_groups_only_extend_all_member_groups() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn managed_import_preserves_the_primary_route_and_discards_no_rejections() -> Test {
+    let source = r#"{"outbounds":[{"tag":"choose","type":"selector","outbounds":["bypass","n"],"default":"n"},{"tag":"bypass","type":"direct"},{"type":"naive","tag":"n","server":"n.test","server_port":443,"username":"u","password":"p","tls":{"enabled":true}}],"route":{"rules":[{"domain":"blocked.test","action":"reject"}]}}"#;
+    let text = super::managed_subscription(source)?;
+    let root: Value = serde_yaml::from_str(&text)?;
+    assert_eq!(field(&root, "proxies", 0, "type")?, "naive");
+    assert_eq!(field(&root, "proxies", 0, "x-origin")?, "sing-box");
+    assert_eq!(
+        field(&root, "proxy-groups", 0, "proxies")?,
+        &serde_yaml::to_value(["n", "DIRECT"])?
+    );
+    assert_eq!(
+        root.get("rules").ok_or("rules")?,
+        &serde_yaml::to_value(["DOMAIN,blocked.test,REJECT", "MATCH,choose"])?
+    );
+    for bad in [
+        source.replace("\"route\":", "\"inbounds\":[],\"route\":"),
+        source.replace("\"domain\":", "\"protocol\":\"dns\",\"domain\":"),
+        source.replace("\"default\":\"n\"", "\"default\":\"missing\""),
+        source.replace("\"bypass\",\"type\"", "\"n\",\"type\""),
+    ] {
+        assert!(super::managed_subscription(&bad).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn managed_ini_sources_preserve_their_group_and_rule() -> Test {
+    for (family, proxy) in [
+        ("surge", "http, a.test, 80"),
+        ("loon", "Shadowsocks,a.test,443,aes-128-gcm,\"example\""),
+    ] {
+        let text = format!("[Proxy]\nA = {proxy}\n[Proxy Group]\nG = select, A\n[Rule]\nFINAL,G\n");
+        let yaml = super::managed_subscription(&text)?;
+        let root: Value = serde_yaml::from_str(&yaml)?;
+        assert_eq!(field(&root, "proxies", 0, "x-origin")?, family);
+        assert_eq!(
+            root.get("rules").ok_or("rules")?,
+            &serde_yaml::to_value(["MATCH,G"])?
+        );
+    }
+    Ok(())
+}

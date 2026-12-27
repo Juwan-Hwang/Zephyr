@@ -2,6 +2,8 @@
 //! provides endpoint and chain correspondence. It never supplies the base
 //! document or the fields of an existing node.
 mod edits;
+mod import;
+pub use import::managed_subscription;
 
 use serde_yaml::{Mapping, Value};
 use std::collections::{BTreeMap, BTreeSet};
