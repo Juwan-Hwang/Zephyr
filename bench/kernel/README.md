@@ -37,3 +37,13 @@ ZEPHYR_SINGBOX_DIR="$KERNEL_DIR" python3 -B -m unittest discover -s bench/kernel
 ~~~
 
 `test_resolution.py` 使用仅返回 ::1 的回环 DNS 上游和 IPv6 HTTP 接收端。四种入站与拨号 IPv6 组合各测直连、显式解析、HTTP 节点，核对 AAAA 应答、上游查询、代理 CONNECT 和实际到达次数。此处为固定版本手写配置实验，渲染器单测另核对两层开关缺省值和显式值的组合。
+
+## B16 辅助核基准
+
+用清单钉住的 sing-box 程序运行本机 SOCKS 辅助核基准。传入包含 `sing-box` 与其配套库的已校验目录：
+
+```sh
+python3 -B bench/kernel/federation.py /path/to/verified/sing-box-dir --rounds 30 > /workspace/tools/logs/mk/b16-singbox.json
+```
+
+工具对 0、1、10、100 个 direct 出站分别运行；0 节点用例执行配置检查但不启动辅助核。其它规模各执行 30 次独立启动，首次真实请求前才启动进程，每次启动后另发 30 个 warm 认证 SOCKS 请求。另在 1 节点样本中强杀辅助进程，确认新请求失败且接收端没有收到旁路请求，再重启并核对原接收端恢复。输出冷启动至监听、首个业务应答、warm 请求分位数、RSS 快照、失败数和接收端计数。最后的进程终止是测试清理，不计作 60 秒空闲回收。该工具测量 sing-box 进程及本机链路，不代表 Zephyr supervisor/data plane 的惰性调度、回收、主核连续性、UDP/DNS/TUN、吞吐或故障恢复已通过；JSON 会明确列出未测项。共享机结果只排查功能，不作默认开启或性能放行证据。
