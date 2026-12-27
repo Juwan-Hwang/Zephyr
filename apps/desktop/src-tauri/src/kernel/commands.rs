@@ -17,6 +17,10 @@ pub(crate) struct ExpectedRun {
 }
 
 impl ExpectedRun {
+    pub(crate) fn matches(&self, run: RunRef) -> bool {
+        self.session == run.session && self.instance == run.instance && self.apply == run.apply
+    }
+
     pub(crate) fn bundled(&self, core: &CoreData) -> Option<RunRef> {
         let run = core.run_ref()?;
         (core.kernel() == KernelKind::Mihomo
@@ -24,10 +28,8 @@ impl ExpectedRun {
             && !core.runtime_reload_unconfirmed()
             && core.started_at().is_some()
             && core.instance_revision() == run.instance
-            && self.session == run.session
-            && self.instance == run.instance
-            && self.apply == run.apply)
-            .then_some(run)
+            && self.matches(run))
+        .then_some(run)
     }
 }
 

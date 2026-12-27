@@ -1,0 +1,385 @@
+//! Keep preference writes and profile activation on the same host resolver.
+//! A request that affects the live delivery must pass through preflight.
+use super::{
+    config_manager::{
+        actual_entry_name, is_reserved_config_name, save_subscription_metadata_field_raw,
+    },
+    crypto::{lock_metadata, metadata_for_config, read_metadata_raw, ProfilesMetadata},
+    resolve_app_paths,
+    session::Mode,
+    AppPaths, CoreData, CoreState, CORE_START_LOCK,
+};
+use crate::kernel::commands::{main_document, ExpectedRun, SessionHint};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tauri::{AppHandle, Manager as _};
+use zephyr_core::config::sanitizer::{sanitize_config_file_name, validate_path_within_dir};
+use zephyr_kernel::{
+    selection::{Intent, Profile, Resolution, Session},
+    Flavor, KernelKind, KernelSelection,
+};
+
+const STALE: &str = "KERNEL_PREFERENCE_STALE";
+const BUSY: &str = "KERNEL_PREFERENCE_BUSY";
+const PROFILE: &str = "KERNEL_PROFILE_UNAVAILABLE";
+const STORAGE: &str = "KERNEL_PREFERENCE_STORAGE";
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Change {
+    SetDefault { kind: KernelKind },
+    SetOverride { profile: String, kind: KernelKind },
+    ClearOverride { profile: String },
+    Activate { profile: String },
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum Outcome {
+    Saved,
+    RequiresHandoff { target: KernelSelection },
+}
+
+struct Choice {
+    name: String,
+    family: Option<KernelKind>,
+}
+
+impl Choice {
+    fn profile(&self) -> Profile<'_> {
+        Profile {
+            name: &self.name,
+            family: self.family,
+        }
+    }
+
+    fn load(paths: &AppPaths, name: &str) -> Result<Self, &'static str> {
+        let clean = sanitize_config_file_name(name.to_owned()).map_err(|_invalid| PROFILE)?;
+        if clean != name || is_reserved_config_name(name) {
+            return Err(PROFILE);
+        }
+        let path = paths.profiles_dir.join(name);
+        validate_path_within_dir(&path, &paths.profiles_dir).map_err(|_invalid| PROFILE)?;
+        if !path.symlink_metadata().is_ok_and(|entry| entry.is_file()) {
+            return Err(PROFILE);
+        }
+        let stored = actual_entry_name(&paths.profiles_dir, name);
+        if is_reserved_config_name(&stored) {
+            return Err(PROFILE);
+        }
+        Ok(Self {
+            family: family(paths, &stored)?,
+            name: stored,
+        })
+    }
+}
+
+/// Reading a preference never decrypts a subscription URL. Corrupt metadata
+/// cannot be treated as consent to follow a different default.
+pub(crate) fn family(paths: &AppPaths, name: &str) -> Result<Option<KernelKind>, &'static str> {
+    let Some((raw, _backup)) = read_metadata_raw(paths).map_err(|_invalid| STORAGE)? else {
+        return Ok(None);
+    };
+    let metadata: ProfilesMetadata = serde_json::from_value(raw).map_err(|_invalid| STORAGE)?;
+    Ok(metadata_for_config(&metadata, &paths.profiles_dir, name).and_then(|record| record.kernel))
+}
+
+enum Active {
+    Stopped,
+    Builtin,
+    Profile(String),
+    Native,
+}
+
+impl Active {
+    fn capture(core: &CoreData, expected: Option<&ExpectedRun>) -> Result<Self, &'static str> {
+        match (SessionHint::sample(core), expected) {
+            (Some(SessionHint::Stopped), None) => Ok(Self::Stopped),
+            (Some(SessionHint::Active { run }), Some(seen)) if seen.matches(run) => Ok(match core
+                .extension_session()
+                .map(|session| &session.mode)
+            {
+                Some(Mode::Native { .. }) => Self::Native,
+                #[cfg(target_os = "linux")]
+                Some(Mode::Managed { binding, .. }) => Self::Profile(binding.profile.clone()),
+                None => core
+                    .last_config_path()
+                    .map_or(Self::Builtin, |name| Self::Profile(name.to_owned())),
+            }),
+            _ => Err(STALE),
+        }
+    }
+}
+
+fn apply(
+    paths: &AppPaths,
+    active: &Active,
+    default: KernelSelection,
+    change: &Change,
+    save_default: impl FnOnce(KernelSelection) -> Result<(), &'static str>,
+) -> Result<Outcome, &'static str> {
+    let live;
+    let session = match active {
+        Active::Stopped => Session::Stopped,
+        Active::Native => Session::Native,
+        Active::Builtin => Session::Running(None),
+        Active::Profile(name) => {
+            live = Choice::load(paths, name)?;
+            Session::Running(Some(live.profile()))
+        }
+    };
+    let choice;
+    let intent = match change {
+        Change::SetDefault { kind } => Intent::SetDefault(KernelSelection {
+            kind: *kind,
+            flavor: Flavor::Release,
+        }),
+        Change::Activate { profile } => {
+            choice = Choice::load(paths, profile)?;
+            Intent::Activate(choice.profile())
+        }
+        Change::SetOverride { profile, .. } | Change::ClearOverride { profile } => {
+            choice = Choice::load(paths, profile)?;
+            Intent::SetOverride {
+                profile: &choice.name,
+                family: if let Change::SetOverride { kind, .. } = change {
+                    Some(*kind)
+                } else {
+                    None
+                },
+            }
+        }
+    };
+    if let Resolution::Prepare { target, .. } = intent.resolve(default, session) {
+        return Ok(Outcome::RequiresHandoff { target });
+    }
+    match intent {
+        Intent::SetDefault(selection) => save_default(selection)?,
+        Intent::SetOverride { profile, family } => {
+            let fallback =
+                super::config_manager::legacy_header_info(&paths.profiles_dir.join(profile)).0;
+            save_subscription_metadata_field_raw(
+                paths,
+                profile,
+                "kernel",
+                serde_json::json!(family),
+                fallback.as_deref(),
+                "Profile kernel",
+            )
+            .map_err(|_save| STORAGE)?;
+        }
+        Intent::Activate(_) => return Err(STALE),
+    }
+    Ok(Outcome::Saved)
+}
+
+/// A live action is only a routing decision here. Do not persist it until
+/// the handoff has a verified result. A stale webview cannot edit a new run.
+#[tauri::command]
+pub(crate) async fn set_kernel_preference(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    change: Change,
+    run: Option<ExpectedRun>,
+) -> Result<Outcome, &'static str> {
+    if !main_document(window.label(), &window.url().map_err(|_url| STALE)?) {
+        return Err("denied");
+    }
+    let start = CORE_START_LOCK.try_lock().map_err(|_busy| BUSY)?;
+    let mode = super::subscription::lock_mode_for_user()
+        .await
+        .map_err(|_busy| BUSY)?;
+    tokio::task::spawn_blocking(move || {
+        let _start = start;
+        let _mode = mode;
+        let paths = resolve_app_paths(&app).map_err(|_paths| STORAGE)?;
+        let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(1))
+            .map_err(|_busy| BUSY)?;
+        let _transform = crate::lock_profile_transform_within(Duration::ZERO).ok_or(BUSY)?;
+        let _metadata = lock_metadata();
+        let state = app.state::<CoreState>();
+        let active = {
+            let core = state.0.try_lock().map_err(|_lock| BUSY)?;
+            Active::capture(&core, run.as_ref())?
+        };
+        let settings = app.state::<crate::SettingsState>();
+        let default = settings.0.try_lock().map_err(|_lock| BUSY)?.kernel;
+        apply(&paths, &active, default, &change, |target| {
+            crate::commit_settings(&app, |settings| settings.kernel = target)
+                .map_err(|_storage| STORAGE)
+        })
+    })
+    .await
+    .map_err(|_worker| STORAGE)?
+}
+
+/// Ordinary launch is never an implicit fallback for another family. Sample
+/// once before a reuse shortcut and again after lock-free preparation.
+pub(super) async fn require_ordinary(app: &AppHandle, name: &str) -> Result<(), String> {
+    let host = app.clone();
+    let profile = name.to_owned();
+    let target = tokio::task::spawn_blocking(move || {
+        let paths = resolve_app_paths(&host).map_err(|_paths| STORAGE)?;
+        let default = host
+            .state::<crate::SettingsState>()
+            .0
+            .lock()
+            .map_err(|_lock| BUSY)?
+            .kernel;
+        let family = family(&paths, &profile)?;
+        Ok::<_, &'static str>(default.for_profile(family))
+    })
+    .await
+    .map_err(|_worker| STORAGE)??;
+    if target == KernelSelection::MIHOMO {
+        Ok(())
+    } else {
+        Err("KERNEL_HANDOFF_REQUIRED".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use KernelKind::{Mihomo, SingBox};
+
+    fn fixture() -> (tempfile::TempDir, AppPaths) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        for name in ["live.yaml", "other.yml", "run_config.yaml"] {
+            std::fs::write(home.join(name), "rules: []").unwrap();
+        }
+        let paths = AppPaths {
+            profiles_dir: home.clone(),
+            app_data_dir: home.clone(),
+            core_dir: home,
+        };
+        (dir, paths)
+    }
+
+    #[test]
+    fn profile_kernel_field_is_atomic_and_an_active_edit_is_only_a_plan() {
+        let (_dir, paths) = fixture();
+        let path = paths.profiles_dir.join("metadata.json");
+        std::fs::write(&path, r#"{"configs":{"live.yaml":{"future":true,"url":"opaque"},"other.yml":{"user_agent":"ua"}}}"#).unwrap();
+        let change = Change::SetOverride {
+            profile: "live.yaml".to_owned(),
+            kind: SingBox,
+        };
+        let default = KernelSelection::MIHOMO;
+        let active = Active::Profile("live.yaml".to_owned());
+        let edit = |session: &Active, request: &Change| {
+            apply(&paths, session, default, request, |_| {
+                panic!("wrote global")
+            })
+        };
+        assert_eq!(
+            edit(&Active::Profile("other.yml".to_owned()), &change),
+            Ok(Outcome::Saved)
+        );
+        let saved = std::fs::read(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            value["configs"]["live.yaml"],
+            serde_json::json!({"future":true,"url":"opaque","kernel":"sing-box"})
+        );
+        assert_eq!(value["configs"]["other.yml"]["user_agent"], "ua");
+        let clear = Change::ClearOverride {
+            profile: "live.yaml".to_owned(),
+        };
+        assert_eq!(
+            edit(&active, &clear),
+            Ok(Outcome::RequiresHandoff { target: default })
+        );
+        let activate = Change::Activate {
+            profile: "live.yaml".to_owned(),
+        };
+        let target = default.for_profile(Some(SingBox));
+        assert_eq!(
+            edit(&active, &activate),
+            Ok(Outcome::RequiresHandoff { target })
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(edit(&Active::Stopped, &clear), Ok(Outcome::Saved));
+        assert_eq!(family(&paths, "live.yaml"), Ok(None));
+        assert_eq!(
+            edit(&active, &change),
+            Ok(Outcome::RequiresHandoff { target })
+        );
+        assert_eq!(family(&paths, "live.yaml"), Ok(None));
+    }
+
+    #[test]
+    fn profile_kernel_default_write_is_scoped_and_persistence_failure_propagates() {
+        let (_dir, paths) = fixture();
+        let path = paths.profiles_dir.join("metadata.json");
+        let live = Active::Profile("live.yaml".to_owned());
+        let default = KernelSelection::MIHOMO;
+        let change = Change::SetDefault { kind: SingBox };
+        let target = default.for_profile(Some(SingBox));
+        assert_eq!(
+            apply(&paths, &live, default, &change, |_| panic!(
+                "persisted early"
+            )),
+            Ok(Outcome::RequiresHandoff { target })
+        );
+        std::fs::write(&path, r#"{"configs":{"live.yaml":{"kernel":"mihomo"}}}"#).unwrap();
+        let mut written = None;
+        assert_eq!(
+            apply(&paths, &live, default, &change, |value| {
+                written = Some(value);
+                Ok(())
+            }),
+            Ok(Outcome::Saved)
+        );
+        assert_eq!(written, Some(target));
+        assert_eq!(family(&paths, "live.yaml"), Ok(Some(Mihomo)));
+        assert_eq!(
+            apply(&paths, &Active::Stopped, default, &change, |_| Err(STORAGE)),
+            Err(STORAGE)
+        );
+    }
+
+    #[test]
+    fn profile_kernel_unknown_metadata_and_untrusted_input_cannot_change_intent() {
+        let (_dir, paths) = fixture();
+        let path = paths.profiles_dir.join("metadata.json");
+        std::fs::write(&path, "broken").unwrap();
+        for (name, reason) in [
+            ("../live.yaml", PROFILE),
+            ("run_config.yaml", PROFILE),
+            ("gone.yaml", PROFILE),
+            ("live.yaml", STORAGE),
+        ] {
+            let change = Change::ClearOverride {
+                profile: name.to_owned(),
+            };
+            assert_eq!(
+                apply(
+                    &paths,
+                    &Active::Stopped,
+                    KernelSelection::MIHOMO,
+                    &change,
+                    |_| panic!()
+                ),
+                Err(reason)
+            );
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "broken");
+        for json in [
+            r#"{"action":"activate","profile":"live.yaml","kind":"mihomo"}"#,
+            r#"{"action":"set_override","profile":"live.yaml"}"#,
+            r#"{"action":"set_default","kind":"sing-box","url":"invalid"}"#,
+        ] {
+            assert!(serde_json::from_str::<Change>(json).is_err());
+        }
+        let stale =
+            serde_json::from_str::<ExpectedRun>(r#"{"session":"old","instance":1,"apply":0}"#)
+                .unwrap();
+        let mut core = CoreData::new();
+        assert!(matches!(Active::capture(&core, None), Ok(Active::Stopped)));
+        assert!(Active::capture(&core, Some(&stale)).is_err());
+        core.set_started_at(Some(std::time::Instant::now()));
+        assert!(Active::capture(&core, None).is_err());
+    }
+}

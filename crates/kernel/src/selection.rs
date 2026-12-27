@@ -14,6 +14,8 @@ pub struct Profile<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Session<'a> {
     Stopped,
+    /// An isolated native attachment keeps its own fixed family.
+    Native,
     Running(Option<Profile<'a>>),
 }
 
@@ -106,6 +108,10 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            Intent::SetDefault(BOX).resolve(MAIN, Session::Native),
+            Resolution::PreferenceOnly
+        );
         for active in [Some(FOLLOW), None] {
             assert_eq!(
                 Intent::SetDefault(BOX).resolve(MAIN, Session::Running(active)),
@@ -125,6 +131,7 @@ mod tests {
         };
         for session in [
             Session::Stopped,
+            Session::Native,
             Session::Running(None),
             Session::Running(Some(FOLLOW)),
         ] {

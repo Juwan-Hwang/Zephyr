@@ -129,7 +129,7 @@ fn is_profile_entry(path: &std::path::Path) -> bool {
 
 /// The subscription URL and info from the `# URL:` / `# SUB_INFO:` comments
 /// older versions wrote into the first lines of a profile.
-fn legacy_header_info(path: &std::path::Path) -> (Option<String>, Option<String>) {
+pub(super) fn legacy_header_info(path: &std::path::Path) -> (Option<String>, Option<String>) {
     use std::io::{BufRead as _, BufReader};
     let mut url = None;
     let mut sub_info = None;
@@ -243,7 +243,7 @@ pub async fn update_subscription_interval(
     .map_err(|error| format!("Subscription interval save task failed: {error}"))?
 }
 
-fn save_subscription_metadata_field_raw(
+pub(super) fn save_subscription_metadata_field_raw(
     paths: &super::AppPaths,
     name: &str,
     field: &str,
@@ -471,7 +471,7 @@ fn delete_fallback_names(clean_name: &str) -> Vec<String> {
 /// (creation and listing both treat only the exact `run_config.yaml`
 /// as reserved), while the runtime config's own spelling stays
 /// protected.
-fn is_reserved_config_name(stored_name: &str) -> bool {
+pub(super) fn is_reserved_config_name(stored_name: &str) -> bool {
     stored_name == "run_config.yaml"
 }
 

@@ -2885,6 +2885,10 @@ async fn start_core_locked(
         }
     }
 
+    if resolved_profile.is_some() {
+        super::kernel_preference::require_ordinary(&app, &requested_name).await?;
+    }
+
     // A macOS root TUN core has no `Child` handle (`record_root_tun_state`
     // clears it), so the same-config shortcut below cannot see it and a
     // repeated start would go through the privileged restart (another
@@ -3177,6 +3181,7 @@ async fn start_core_locked(
             return Err(CORE_START_SUPERSEDED.to_owned());
         }
     }
+    super::kernel_preference::require_ordinary(&app, &requested_name).await?;
     // Serialize with mode and restore writes before draining Prism writers.
     // A cold start must be able to bring up the controller to replay a marker.
     let _mode_guard = if basis.live {
