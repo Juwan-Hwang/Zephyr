@@ -132,8 +132,12 @@ enum Evidence {
     Unconfirmed,
     Applied,
     ProcessOnly,
-    LocalHandshakes { count: usize },
+    LocalHandshakes {
+        count: usize,
+    },
     ManagedReady,
+    #[cfg(target_os = "linux")]
+    RoutedReady,
 }
 
 impl From<NativeObservation> for Evidence {
@@ -243,7 +247,9 @@ impl KernelInfo {
         self.run?;
         match core.extension_session().map(|s| &s.mode) {
             #[cfg(target_os = "linux")]
-            Some(Mode::Managed { binding, .. }) => Some(binding.profile.clone()),
+            Some(Mode::Managed { binding, .. } | Mode::Routed { binding, .. }) => {
+                Some(binding.profile.clone())
+            }
             Some(Mode::Native { .. }) => None,
             None => core.last_config_path().map(str::to_owned),
         }
@@ -307,6 +313,17 @@ impl KernelInfo {
                 self.evidence = (*evidence).into();
             }
             #[cfg(target_os = "linux")]
+            Mode::Routed { document, .. } => {
+                if core.kernel() != KernelKind::Xray
+                    || !child.routed_current(session.owner, document)
+                {
+                    return None;
+                }
+                self.version = Some(document.build().identity.version.raw.clone());
+                self.caps = Some(document.static_caps());
+                self.evidence = Evidence::RoutedReady;
+            }
+            #[cfg(target_os = "linux")]
             Mode::Managed { audited, .. } => {
                 if !child.managed_current(session.owner, audited) {
                     return None;
@@ -359,6 +376,8 @@ impl Controller {
         match core.extension_session().map(|s| &s.mode) {
             Some(Mode::Native { .. }) => None,
             #[cfg(target_os = "linux")]
+            Some(Mode::Routed { .. }) => None,
+            #[cfg(target_os = "linux")]
             Some(Mode::Managed { audited, .. }) => {
                 let host = audited.host()?;
                 Self::new(host.controller_port, host.secret)
@@ -381,13 +400,17 @@ impl Session {
     }
 
     fn compose(core: &CoreData, mut info: KernelInfo, controller: Option<Controller>) -> Self {
-        if info.run.is_some() && !info.native && controller.is_none() {
+        #[cfg(target_os = "linux")]
+        let routed = info.evidence == Evidence::RoutedReady;
+        #[cfg(not(target_os = "linux"))]
+        let routed = false;
+        if info.run.is_some() && !info.native && !routed && controller.is_none() {
             info.run = None;
             info.caps = None;
             info.evidence = Evidence::Unconfirmed;
             info.runtime_unconfirmed = true;
         }
-        let facts = if controller.is_some() {
+        let facts = if controller.is_some() || routed {
             core.runtime_facts()
         } else {
             zephyr_kernel::control::RuntimeFacts::UNKNOWN

@@ -1451,7 +1451,7 @@ fn check_managed_restart(
     assert_eq!(replacement.snapshot.id, snapshot.id);
     let run = replacement.owner.run;
     assert!(run.instance > owner.run.instance);
-    let current = Arc::clone(&replacement.audited);
+    let current = Arc::clone(replacement.clash().0);
     assert_rotation(previous, &current);
     host.publish_with(replacement, access)?;
     assert!(RetryRequest::schedule(&writer, &exit).is_err());
@@ -1559,7 +1559,7 @@ fn resume_managed_claim(
         Stage::Restored(restored.snapshot.run)
     );
     assert_eq!(count.load(Ordering::SeqCst), 1);
-    assert_rotation(archived, &restored.audited);
+    assert_rotation(archived, restored.clash().0);
     host.publish_with(restored, access.clone())?;
     let stop = slot
         .lock()
@@ -1888,7 +1888,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         let mut window = super::observe::StabilityWindow::managed(&live).unwrap();
         let base = live.snapshot;
         let first_run = live.owner.run;
-        let archived = Arc::clone(&live.audited);
+        let archived = Arc::clone(live.clash().0);
         let access = crate::core_manager::core::session::ManagedAccess {
             authorize: Arc::new(allowed),
             resolve: Arc::new(|_| panic!("live retry must use its own receipt")),
@@ -2354,7 +2354,7 @@ async fn official_cold_retry_reauthorizes_previous_snapshot_at_limit() -> TestRe
             .unwrap();
         let owner = live.owner;
         assert_eq!(live.snapshot.id, [93; 16]);
-        let current = Arc::clone(&live.audited);
+        let current = Arc::clone(live.clash().0);
         host.publish_retry(live, access.clone(), fallback)?;
         let sources = slot.lock().unwrap().extension_session().unwrap().sources();
         let exit = crash_primary(&slot, &mut exits, owner)?;
@@ -2406,7 +2406,7 @@ async fn official_cold_retry_reauthorizes_previous_snapshot_at_limit() -> TestRe
             .unwrap();
         assert_eq!(restored.snapshot.id, [92; 16]);
         assert_eq!(restored.binding.intent_revision, 5);
-        assert_rotation(&current, &restored.audited);
+        assert_rotation(&current, restored.clash().0);
         let run = restored.snapshot.run;
         host.publish_retry(restored, prior.clone(), None)?;
         assert_eq!(writer.read()?.active().unwrap().stage, Stage::Restored(run));
@@ -2878,7 +2878,7 @@ async fn bundled_handoff(mode: zephyr_kernel::control::Mode) -> TestResult {
                 .launch(&mut store, &supervisor, &mut host)?;
         assert_eq!(live.facts.mode, Fact::Kernel(mode));
         let saved = Saved::open(&store, &key, live.snapshot.id)?;
-        let prior_identity = Arc::clone(&live.effective);
+        let prior_identity = Arc::clone(live.clash().1);
         host.publish_replacing(
             live,
             ManagedAccess {
@@ -2906,6 +2906,9 @@ async fn bundled_handoff(mode: zephyr_kernel::control::Mode) -> TestResult {
         stop.execute(&mut store, &state)?;
         store.require_retired()?;
         let replay = saved.replay(VerifiedBuild::open(root.path(), kind)?, &binding, &|| true)?;
+        let crate::kernel::providers::recovery::Delivery::Clash(replay) = replay else {
+            panic!("wrong replay protocol")
+        };
         assert!(replay.effective == prior_identity);
         Ok(())
     })

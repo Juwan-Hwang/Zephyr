@@ -8,6 +8,8 @@ use zephyr_kernel::recovery::{Change, Health, Observation, Snapshot};
 enum Evidence {
     Native(NativeObservation),
     #[cfg(target_os = "linux")]
+    Routed(std::sync::Weak<zephyr_kernel::xray::render::Audited>),
+    #[cfg(target_os = "linux")]
     Managed {
         config: std::sync::Weak<zephyr_kernel::managed::AuditedConfig>,
         facts: zephyr_kernel::control::RuntimeFacts,
@@ -19,6 +21,10 @@ impl Evidence {
         match self {
             Self::Native(_) => child.native_current(owner),
             #[cfg(target_os = "linux")]
+            Self::Routed(config) => config
+                .upgrade()
+                .is_some_and(|document| child.routed_current(owner, &document)),
+            #[cfg(target_os = "linux")]
             Self::Managed { config, .. } => config
                 .upgrade()
                 .is_some_and(|audit| child.managed_current(owner, &audit)),
@@ -27,6 +33,8 @@ impl Evidence {
 
     async fn healthy(&self, child: &ManagedChild, owner: ProcessOwner, deadline: Instant) -> bool {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Routed(_) => child.sample_routed(owner, deadline).await,
             Self::Native(expected) => {
                 child.confirm_native(owner, deadline).await == Some(*expected)
             }
@@ -72,9 +80,14 @@ impl StabilityWindow {
             &live.child,
             live.owner,
             live.snapshot,
-            Evidence::Managed {
-                config: Arc::downgrade(&live.audited),
-                facts: live.facts,
+            match &live.protocol {
+                super::recovery::managed::Protocol::Clash { audited, .. } => Evidence::Managed {
+                    config: Arc::downgrade(audited),
+                    facts: live.facts,
+                },
+                super::recovery::managed::Protocol::Routed(document) => {
+                    Evidence::Routed(Arc::downgrade(document))
+                }
             },
         )
     }

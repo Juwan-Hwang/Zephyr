@@ -161,3 +161,161 @@ rules: ['DOMAIN,one.invalid,Pick','MATCH,Both']
     assert!(!socket.exists());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires ZEPHYR_RELEASE_DIR with the pinned Xray archive"]
+async fn official_routed_journal_replays_the_checked_selection_with_a_fresh_endpoint() -> TestResult
+{
+    use crate::{
+        core_manager::{
+            core::session::{ManagedAccess, SessionOwner},
+            CoreData,
+        },
+        kernel::{
+            commands,
+            providers::recovery::{Binding, Delivery, Saved},
+            supervisor::{
+                observe::StabilityWindow,
+                recovery::managed::{ManagedCandidate, ManagedRun, Pending},
+                retry::FallbackCheck,
+            },
+        },
+    };
+    use zephyr_kernel::{recovery::Journal, KernelSelection};
+    use zephyr_kernel_install::recovery::Store;
+
+    let dir = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+    let plan = pinned_plan(KernelKind::Xray)?;
+    let name = plan.url.path().rsplit('/').next().ok_or("archive")?;
+    let archive = fs::read(Path::new(&dir).join(name))?;
+    let root = tempfile::tempdir()?;
+    let installed = StagedBuild::pinned(root.path(), plan.kind, &archive)?.install()?;
+    let receiver = TcpListener::bind("127.0.0.1:0").await?;
+    let local = TcpListener::bind("127.0.0.1:0").await?;
+    let mixed = local.local_addr()?.port();
+    let text = format!(
+        r"
+proxies:
+  - {{name: a, type: socks5, server: 127.0.0.1, port: 1}}
+  - {{name: b, type: socks5, server: 127.0.0.1, port: {}}}
+proxy-groups:
+  - {{name: Pick, type: select, proxies: [a, b]}}
+rules: ['MATCH,Pick']
+",
+        receiver.local_addr()?.port()
+    );
+    tokio::task::spawn_blocking(move || -> TestResult {
+        let candidate = Candidate::prepare(
+            installed.build,
+            &text,
+            mixed,
+            &BTreeMap::from([(0, 1)]),
+            &|| true,
+        )
+        .map_err(|issue| format!("preflight {issue:?}"))?;
+        let socket = candidate.endpoint.path().to_owned();
+        let binding = Binding {
+            profile: "test.yaml".to_owned(),
+            build: Box::new(candidate.receipt().identity().clone()),
+            source_revision: candidate.document().source_revision(),
+            intent_revision: 8,
+            selection_revision: None,
+            preference: None,
+            scope: [0; 32],
+            host_revision: None,
+        };
+        let key = [38; 32];
+        assert!(candidate
+            .seal(b"wrong source", &binding, &key, [52; 16])
+            .is_err());
+        let target = ManagedCandidate::from_pending(
+            text.as_bytes(),
+            Pending::Routed(Box::new(candidate)),
+            &key,
+            ProcessOwner::primary(1),
+            binding.clone(),
+        )?;
+        let (supervisor, _exits) = Supervisor::channel();
+        let state = std::sync::Mutex::new(CoreData::new());
+        let allowed = |saved: &Binding| {
+            assert!(saved == &binding);
+            Ok(())
+        };
+        let mut host = SessionOwner::<ManagedRun>::capture(&state, 0, &|| false, &allowed)?;
+        let mut store = Store::acquire(root.path())?;
+        let ready = target
+            .reserve(&mut store, &Journal::default(), None, None)?
+            .preflight(
+                &mut store,
+                &FallbackCheck {
+                    root: root.path(),
+                    key: &key,
+                    source: None,
+                    authorize: &|_| panic!("no fallback"),
+                },
+                false,
+            )?;
+        drop(local);
+        let run =
+            ready
+                .begin(&mut store, None, false)?
+                .launch(&mut store, &supervisor, &mut host)?;
+        let mut window = StabilityWindow::managed(&run).ok_or("window")?;
+        let snapshot = run.snapshot;
+        let runtime = tokio::runtime::Handle::current();
+        assert_eq!(
+            runtime.block_on(window.tick()),
+            Some(zephyr_kernel::recovery::Health::Pending)
+        );
+        host.publish_with(
+            run,
+            ManagedAccess {
+                authorize: Arc::new(|_| Ok(())),
+                resolve: Arc::new(|_| panic!("unexpected resolve")),
+            },
+        )?;
+        let session = serde_json::to_value(commands::Session::snapshot(
+            &state.lock().unwrap(),
+            KernelSelection::MIHOMO,
+        ))?;
+        assert_eq!(session["info"]["evidence"]["level"], "routed_ready");
+        assert_eq!(session["info"]["caps"]["control"], "LocalRpc");
+        assert_eq!(session["facts"]["endpoint"]["source"], "observed");
+        assert_eq!(session["activeConfig"], "test.yaml");
+        assert!(session["controller"].is_null());
+        assert!(!session
+            .to_string()
+            .contains(socket.to_str().ok_or("socket")?));
+        runtime.block_on(delivered(mixed, b"before.invalid", &receiver))?;
+        let saved = Saved::open(&store, &key, snapshot.id)?;
+        let stop = state
+            .lock()
+            .unwrap()
+            .extension_session()
+            .unwrap()
+            .stop_request();
+        stop.execute(&mut store, &state)?;
+        assert!(!socket.exists());
+        let delivery = saved.replay(
+            VerifiedBuild::open(root.path(), KernelKind::Xray)?,
+            &binding,
+            &|| true,
+        )?;
+        let Delivery::Routed(replay) = delivery else {
+            return Err("wrong delivery".into());
+        };
+        assert_ne!(replay.endpoint.path(), socket);
+        let next = replay
+            .admit()
+            .map_err(|error| format!("admission {error:?}"))?;
+        let child = runtime
+            .block_on(next.launch(&supervisor, ProcessOwner::primary(3), deadline(), &|| true))
+            .map_err(|error| format!("restore {error:?}"))?;
+        runtime.block_on(delivered(mixed, b"after.invalid", &receiver))?;
+        child.terminate()?;
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}

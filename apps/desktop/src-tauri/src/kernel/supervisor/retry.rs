@@ -566,9 +566,8 @@ fn managed_material(
     let mut checked = saved
         .replay(build, &binding, active)
         .map_err(|_io| Failure::Frozen)?;
-    let sockets = checked.audited.loopback_bindings().ok_or(Failure::Frozen)?;
+    let sockets = checked.sockets().map_err(|_io| Failure::Frozen)?;
     let launch = checked
-        .checked
         .verify_for_admission()
         .map_err(|_io| Failure::Frozen)?;
     Ok(Material {
@@ -678,7 +677,7 @@ impl Standby {
             #[cfg(target_os = "linux")]
             StandbyDelivery::Managed(plan, access) => {
                 (access.authorize)(&plan.binding)?;
-                plan.checked.checked.verify_cache_policy()?;
+                plan.checked.verify_policy()?;
                 (&plan.files, &plan.sockets)
             }
         };

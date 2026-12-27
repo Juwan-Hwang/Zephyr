@@ -9,7 +9,7 @@ use crate::kernel::supervisor::{
 #[cfg(target_os = "linux")]
 use crate::kernel::{
     providers::{recovery::Binding, Effective},
-    supervisor::recovery::managed::ManagedRun,
+    supervisor::recovery::managed::{ManagedRun, Protocol},
 };
 use std::sync::Arc;
 use zephyr_kernel::{
@@ -51,6 +51,13 @@ pub enum Mode {
         receipt: std::sync::Arc<zephyr_kernel_install::BuildReceipt>,
         audited: std::sync::Arc<zephyr_kernel::managed::AuditedConfig>,
         effective: std::sync::Arc<Effective>,
+    },
+    #[cfg(target_os = "linux")]
+    Routed {
+        binding: Binding,
+        access: ManagedAccess,
+        receipt: Arc<zephyr_kernel_install::BuildReceipt>,
+        document: Arc<zephyr_kernel::xray::render::Audited>,
     },
 }
 
@@ -121,6 +128,12 @@ impl ExtensionSession {
                 receipt,
                 access,
                 ..
+            }
+            | Mode::Routed {
+                binding,
+                receipt,
+                access,
+                ..
             } => RecoveryAccess::Managed {
                 binding: binding.clone(),
                 receipt: std::sync::Arc::clone(receipt),
@@ -176,7 +189,7 @@ impl ForegroundRun for ManagedRun {
     type Binding = Binding;
     type Access = ManagedAccess;
     fn accepts(mode: &Mode) -> bool {
-        matches!(mode, Mode::Managed { .. })
+        matches!(mode, Mode::Managed { .. } | Mode::Routed { .. })
     }
     fn identity(&self) -> (ProcessOwner, Snapshot, &Binding) {
         (self.owner, self.snapshot, &self.binding)
@@ -185,11 +198,26 @@ impl ForegroundRun for ManagedRun {
         self.current()
     }
     fn into_state(self, access: ManagedAccess) -> CoreData {
-        // Keep the rotated credential in the checked configuration. Legacy
-        // port-only requests must never acquire it or modify this process.
+        // Keep the per-process transport out of legacy port-only requests.
+        let kernel = self.binding.build.kind;
+        let mode = match self.protocol {
+            Protocol::Clash { audited, effective } => Mode::Managed {
+                binding: self.binding,
+                receipt: self.receipt,
+                access,
+                audited,
+                effective,
+            },
+            Protocol::Routed(document) => Mode::Routed {
+                binding: self.binding,
+                receipt: self.receipt,
+                access,
+                document,
+            },
+        };
         CoreData {
             process: Some(self.child),
-            kernel: KernelKind::SingBox,
+            kernel,
             instance_revision: self.owner.run.instance,
             started_at: Some(self.started_at),
             runtime_facts: self.facts,
@@ -197,13 +225,7 @@ impl ForegroundRun for ManagedRun {
                 owner: self.owner,
                 snapshot: self.snapshot,
                 fallback: None,
-                mode: Mode::Managed {
-                    binding: self.binding,
-                    receipt: self.receipt,
-                    access,
-                    audited: self.audited,
-                    effective: self.effective,
-                },
+                mode,
             }),
             ..CoreData::new()
         }

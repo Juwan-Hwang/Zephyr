@@ -11,10 +11,22 @@ use crate::kernel::{
         recovery::{Binding, Delivery, Saved},
         Effective,
     },
-    supervisor::{native::check_listeners, ManagedChild, OwnedPid},
+    supervisor::{native::check_listeners, routed, ManagedChild, OwnedPid},
 };
-use std::{io, sync::Arc, time::Duration};
-use zephyr_kernel::{control::RuntimeFacts, managed::AuditedConfig};
+use std::{collections::BTreeSet, io, net::SocketAddr, sync::Arc, time::Duration};
+use zephyr_kernel::{
+    control::{Fact, ProxyEndpoint, RuntimeFacts},
+    managed::AuditedConfig,
+    NativeTransport,
+};
+
+pub enum Protocol {
+    Clash {
+        audited: Arc<AuditedConfig>,
+        effective: Arc<Effective>,
+    },
+    Routed(Arc<zephyr_kernel::xray::render::Audited>),
+}
 
 pub struct ManagedRun {
     pub started_at: std::time::Instant,
@@ -23,19 +35,72 @@ pub struct ManagedRun {
     pub snapshot: Snapshot,
     pub binding: Binding,
     pub receipt: Arc<zephyr_kernel_install::BuildReceipt>,
-    pub audited: Arc<AuditedConfig>,
-    pub effective: Arc<Effective>,
+    pub protocol: Protocol,
     pub facts: RuntimeFacts,
 }
 
-pub type ManagedCandidate = Candidate<Binding, providers::Candidate>;
-pub type ManagedApplying = Applying<Binding, providers::Candidate>;
+pub enum Pending {
+    Clash(Box<providers::Candidate>),
+    Routed(Box<routed::Candidate>),
+}
 
-fn local(config: &AuditedConfig, retiring: Option<OwnedPid>) -> io::Result<()> {
-    let required = config
+pub type ManagedCandidate = Candidate<Binding, Pending>;
+pub type ManagedApplying = Applying<Binding, Pending>;
+
+type Sockets = BTreeSet<(SocketAddr, NativeTransport)>;
+
+fn sockets(config: &AuditedConfig) -> io::Result<Sockets> {
+    config
         .loopback_bindings()
-        .ok_or(io::ErrorKind::Unsupported)?;
-    check_listeners(&required, retiring)
+        .ok_or_else(|| io::ErrorKind::Unsupported.into())
+}
+
+impl Delivery {
+    pub(in crate::kernel::supervisor) fn sockets(&self) -> io::Result<Sockets> {
+        match self {
+            Self::Clash(delivery) => sockets(&delivery.audited),
+            Self::Routed(candidate) => Ok(candidate.bindings()),
+        }
+    }
+    pub(in crate::kernel::supervisor) fn verify_policy(&self) -> io::Result<()> {
+        match self {
+            Self::Clash(delivery) => delivery.checked.verify_cache_policy(),
+            Self::Routed(candidate) => candidate.check_endpoint(),
+        }
+    }
+    pub(in crate::kernel::supervisor) fn verify_for_admission(
+        &mut self,
+    ) -> io::Result<zephyr_kernel_install::LaunchCheck> {
+        match self {
+            Self::Clash(delivery) => delivery.checked.verify_for_admission(),
+            Self::Routed(candidate) => candidate.receipt_mut()?.verify_for_admission(),
+        }
+    }
+}
+
+impl Pending {
+    fn into_delivery(self) -> Delivery {
+        match self {
+            Self::Clash(candidate) => candidate.into_delivery(),
+            Self::Routed(candidate) => Delivery::Routed(candidate),
+        }
+    }
+    fn confirm(&self, accepted_stale: bool, retiring: Option<OwnedPid>) -> io::Result<()> {
+        let bindings = match self {
+            Self::Clash(candidate) => {
+                candidate
+                    .checked(accepted_stale)
+                    .map_err(|_issue| io::ErrorKind::InvalidData)?
+                    .verify_cache_policy()?;
+                sockets(candidate.audited())?
+            }
+            Self::Routed(candidate) => {
+                candidate.check_endpoint()?;
+                candidate.bindings()
+            }
+        };
+        check_listeners(&bindings, retiring)
+    }
 }
 
 impl ManagedCandidate {
@@ -51,28 +116,51 @@ impl ManagedCandidate {
         if checked.audited().loopback_bindings().is_none() {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        Self::prepare_with(owner, binding, checked, |metadata, candidate, id| {
-            candidate.seal(original, metadata, key, id)
-        })
+        Self::from_pending(
+            original,
+            Pending::Clash(Box::new(checked)),
+            key,
+            owner,
+            binding,
+        )
+    }
+
+    pub(crate) fn from_pending(
+        original: &[u8],
+        pending: Pending,
+        key: &[u8; 32],
+        owner: ProcessOwner,
+        binding: Binding,
+    ) -> io::Result<Self> {
+        Self::prepare_with(
+            owner,
+            binding,
+            pending,
+            |metadata, candidate, id| match candidate {
+                Pending::Clash(clash) => clash.seal(original, metadata, key, id),
+                Pending::Routed(routed) => routed.seal(original, metadata, key, id),
+            },
+        )
     }
 }
 
-impl super::Reservation<Binding, providers::Candidate> {
+impl super::Reservation<Binding, Pending> {
     pub(crate) fn preflight(
         self,
         store: &mut Store,
         check: &super::FallbackCheck<'_>,
         accepted_stale: bool,
-    ) -> io::Result<super::Ready<Binding, providers::Candidate>> {
-        self.preflight_with(store, check, |candidate| {
-            candidate
+    ) -> io::Result<super::Ready<Binding, Pending>> {
+        self.preflight_with(store, check, |candidate| match candidate {
+            Pending::Clash(clash) => clash
                 .checked_mut(accepted_stale)
-                .map_err(|_stale| io::ErrorKind::InvalidData.into())
+                .map_err(|_stale| io::ErrorKind::InvalidData.into()),
+            Pending::Routed(routed) => routed.receipt_mut(),
         })
     }
 }
 
-impl super::Ready<Binding, providers::Candidate> {
+impl super::Ready<Binding, Pending> {
     /// Only a verified handle for the process being replaced may excuse
     /// an occupied endpoint. Check again after the process has retired.
     pub fn begin(
@@ -81,13 +169,7 @@ impl super::Ready<Binding, providers::Candidate> {
         retiring: Option<OwnedPid>,
         accepted_stale: bool,
     ) -> io::Result<ManagedApplying> {
-        let ready = self
-            .pending
-            .checked
-            .checked(accepted_stale)
-            .map_err(|_stale| io::Error::from(io::ErrorKind::InvalidData))
-            .and_then(zephyr_kernel_install::CheckedConfig::verify_cache_policy)
-            .and_then(|_| local(self.pending.checked.audited(), retiring));
+        let ready = self.pending.checked.confirm(accepted_stale, retiring);
         if let Err(issue) = ready {
             self.cancel(store)?;
             return Err(issue);
@@ -191,32 +273,69 @@ impl Supervisor {
         if owner.role != ProcessRole::Primary
             || owner.run != RunRef::new(snapshot.run.instance, 0)
             || owner.run.durable().ok() != Some(snapshot.run)
-            || binding.profile != delivery.audited.profile_id()
-            || binding.build.as_ref() != delivery.checked.identity()
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        local(&delivery.audited, None)?;
+        check_listeners(&delivery.sockets()?, None)?;
+        delivery.verify_policy()?;
         host.authorize(&binding)?;
         if host.stopping() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let receipt = Arc::new(delivery.checked.receipt());
-        let child = self.monitored(delivery.checked, owner)?;
         let started_at = std::time::Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let facts = tokio::runtime::Handle::current()
-            .block_on(child.confirm_managed(owner, Arc::clone(&delivery.audited), deadline))
-            .ok_or(io::ErrorKind::TimedOut)?;
+        let runtime = tokio::runtime::Handle::current();
+        let (child, receipt, protocol, facts) = match delivery {
+            Delivery::Clash(delivery) => {
+                if binding.profile != delivery.audited.profile_id()
+                    || binding.build.as_ref() != delivery.checked.identity()
+                {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                let receipt = delivery.checked.receipt();
+                let child = self.monitored(delivery.checked, owner)?;
+                let facts = runtime
+                    .block_on(child.confirm_managed(owner, Arc::clone(&delivery.audited), deadline))
+                    .ok_or(io::ErrorKind::TimedOut)?;
+                let protocol = Protocol::Clash {
+                    audited: delivery.audited,
+                    effective: delivery.effective,
+                };
+                (child, receipt, protocol, facts)
+            }
+            Delivery::Routed(candidate) => {
+                use crate::core_manager::core::core_process::{
+                    user_stop_count, user_stopped_since,
+                };
+                let epoch = user_stop_count();
+                if binding.build.as_ref() != candidate.receipt().identity()
+                    || binding.source_revision != candidate.document().source_revision()
+                    || host.stopping()
+                {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                let receipt = candidate.receipt().receipt();
+                let document = candidate.audit();
+                let child = runtime
+                    .block_on(
+                        candidate.start(self, owner, deadline, &|| !user_stopped_since(epoch)),
+                    )
+                    .map_err(|_failure| io::ErrorKind::ConnectionAborted)?;
+                let facts = RuntimeFacts {
+                    endpoint: Fact::Observed(Some(ProxyEndpoint::socks5h(document.mixed()))),
+                    ..RuntimeFacts::UNKNOWN
+                };
+                (child, receipt, Protocol::Routed(document), facts)
+            }
+        };
         let live = ManagedRun {
             started_at,
             child,
             owner,
             snapshot,
             binding,
-            receipt,
-            audited: delivery.audited,
-            effective: delivery.effective,
+            receipt: Arc::new(receipt),
+            protocol,
             facts,
         };
         host.authorize(&live.binding)?;
@@ -232,9 +351,20 @@ impl Supervisor {
 }
 
 impl ManagedRun {
+    #[cfg(test)]
+    pub(in crate::kernel::supervisor) fn clash(&self) -> (&Arc<AuditedConfig>, &Arc<Effective>) {
+        let Protocol::Clash { audited, effective } = &self.protocol else {
+            panic!("expected a managed Clash session")
+        };
+        (audited, effective)
+    }
+
     #[must_use]
     pub fn current(&self) -> bool {
         self.owner.run.durable().ok() == Some(self.snapshot.run)
-            && self.child.managed_current(self.owner, &self.audited)
+            && match &self.protocol {
+                Protocol::Clash { audited, .. } => self.child.managed_current(self.owner, audited),
+                Protocol::Routed(document) => self.child.routed_current(self.owner, document),
+            }
     }
 }

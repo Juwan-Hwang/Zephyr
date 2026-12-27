@@ -1095,6 +1095,11 @@ mod tests {
         newer.intent_revision += 1;
         assert!(read()?.replay(build()?, &newer, &|| true).is_err());
         let delivery = read()?.replay(build()?, &binding, &|| true)?;
+        let delivery = match delivery {
+            recovery::Delivery::Clash(delivery) => delivery,
+            #[cfg(target_os = "linux")]
+            recovery::Delivery::Routed(_) => return Err(std::io::ErrorKind::InvalidData.into()),
+        };
         assert!(delivery.effective == first.effective());
         assert!(delivery.audited.bytes() != first.audited().bytes());
         let current = delivery

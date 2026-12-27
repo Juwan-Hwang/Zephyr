@@ -170,7 +170,9 @@ impl Active {
             {
                 Some(Mode::Native { .. }) => Self::Native,
                 #[cfg(target_os = "linux")]
-                Some(Mode::Managed { binding, .. }) => Self::Profile(binding.profile.clone()),
+                Some(Mode::Managed { binding, .. } | Mode::Routed { binding, .. }) => {
+                    Self::Profile(binding.profile.clone())
+                }
                 None => core
                     .last_config_path()
                     .map_or(Self::Builtin, |name| Self::Profile(name.to_owned())),
