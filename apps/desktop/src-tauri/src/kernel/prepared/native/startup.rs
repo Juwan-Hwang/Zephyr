@@ -157,7 +157,7 @@ fn reconcile(
         return Ok(Status::Ordinary);
     }
     let request = if journal.resume() == Resume::Normal {
-        RetryRequest::startup(&store, journal)?
+        RetryRequest::startup(&store, journal, &key)?
     } else {
         RetryRequest::interrupted(&store, journal)?
     };

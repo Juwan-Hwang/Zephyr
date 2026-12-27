@@ -1082,7 +1082,7 @@ async fn official_cold_recovery_stop_during_last_authorization() -> TestResult {
     writer.update(&watching, |j| j.promote(&window))?;
     drop(writer);
     let (store, stable) = Store::startup(root.path())?.unwrap();
-    let retry = RetryRequest::startup(&store, stable).unwrap();
+    let retry = RetryRequest::startup(&store, stable, &key).unwrap();
     drop(store);
     tokio::time::sleep_until(retry.due().unwrap().into()).await;
     let (supervisor, mut exits) = Supervisor::channel();
@@ -1129,7 +1129,7 @@ async fn official_cold_recovery_stop_during_last_authorization() -> TestResult {
     assert_eq!(exit.owner, owner);
     let (lease, record) = Store::startup(root.path())?.unwrap();
     assert_eq!(record.resume(), Resume::Stopped);
-    assert!(RetryRequest::startup(&lease, record).is_err());
+    assert!(RetryRequest::startup(&lease, record, &key).is_err());
     Ok(())
 }
 
@@ -2321,7 +2321,7 @@ async fn official_cold_retry_reauthorizes_previous_snapshot_at_limit() -> TestRe
             }
         };
         let (store, stable) = Store::startup(root)?.unwrap();
-        let request = RetryRequest::startup(&store, stable).unwrap();
+        let request = RetryRequest::startup(&store, stable, &key).unwrap();
         let fallback = request.cold_fallback();
         drop(store);
         std::thread::sleep(

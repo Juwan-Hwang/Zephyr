@@ -31,7 +31,7 @@ impl ExitReport {
     #[must_use]
     pub fn abrupt_primary(&self) -> bool {
         !self.requested
-            && self.kind == KernelKind::SingBox
+            && matches!(self.kind, KernelKind::SingBox | KernelKind::Xray)
             && self.owner.role == ProcessRole::Primary
             && self.class == ExitClass::Unknown
             && (self.code.is_none() || (cfg!(windows) && self.code.is_some_and(|c| c < 0)))
@@ -56,10 +56,11 @@ impl Restart {
             #[cfg(target_os = "linux")]
             Self::Managed(plan, _) => (&mut plan.request, plan.revision),
         };
-        if request
-            .due()
-            .is_some_and(|due| due.elapsed() >= std::time::Duration::from_secs(20))
-        {
+        let Purpose::Restart(kind, permit) = &request.purpose else {
+            return Ok(self);
+        };
+        let kind = *kind;
+        if permit.due().elapsed() >= std::time::Duration::from_secs(20) {
             let writer = Store::existing(root)
                 .map_err(|_io| Failure::Frozen)?
                 .ok_or(Failure::Stale)?;
@@ -68,11 +69,7 @@ impl Restart {
             }
             writer.require_retired().map_err(|_io| Failure::Frozen)?;
             let permit = writer
-                .retry(
-                    KernelKind::SingBox,
-                    RetryRole::Primary,
-                    request.previous.run,
-                )
+                .retry(kind, RetryRole::Primary, request.previous.run)
                 .map_err(|_io| Failure::Frozen)?
                 .map_err(|_limit| Failure::Stale)?;
             drop(writer);
@@ -80,7 +77,7 @@ impl Restart {
             if !active() || network::revision() != revision {
                 return Err(Failure::Stale);
             }
-            request.purpose = Purpose::Restart(permit);
+            request.purpose = Purpose::Restart(kind, permit);
         }
         Ok(self)
     }
@@ -99,10 +96,56 @@ pub struct RetryRequest {
     previous: Snapshot,
     owner: ProcessOwner,
     purpose: Purpose,
+    // A cold restart authenticates the family before choosing a budget.
+    // Retain the pinned image across backoff rather than decrypting twice.
+    cold: Option<Box<ColdImage>>,
+}
+
+struct ColdImage {
+    snapshot: Snapshot,
+    file: AdmissionFiles,
+    delivery: Archived,
+}
+
+enum Archived {
+    Native(NativeImage),
+    #[cfg(target_os = "linux")]
+    Managed(Box<Saved>),
+}
+
+impl ColdImage {
+    fn open(store: &Store, key: &[u8; 32], snapshot: Snapshot) -> Result<Self, Failure> {
+        let file = store
+            .hold_snapshot(snapshot.id)
+            .map_err(|_io| Failure::Frozen)?;
+        let delivery =
+            match ExtensionImage::open(store, key, snapshot.id).map_err(|_io| Failure::Frozen)? {
+                ExtensionImage::Native(image) => Archived::Native(image),
+                #[cfg(target_os = "linux")]
+                ExtensionImage::Managed(image) => Archived::Managed(Box::new(
+                    Saved::from_image(image).map_err(|_io| Failure::Frozen)?,
+                )),
+                #[cfg(not(target_os = "linux"))]
+                ExtensionImage::Managed(_) => return Err(Failure::Frozen),
+            };
+        Ok(Self {
+            snapshot,
+            file,
+            delivery,
+        })
+    }
+
+    fn kind(&self) -> KernelKind {
+        match &self.delivery {
+            Archived::Native(_) => KernelKind::SingBox,
+            #[cfg(target_os = "linux")]
+            Archived::Managed(saved) => saved.binding().build.kind,
+        }
+    }
 }
 
 enum Purpose {
-    Restart(Retry),
+    Restart(KernelKind, Retry),
     Restore { crash_loop: bool },
     Repair,
 }
@@ -132,7 +175,20 @@ impl RetryRequest {
     /// A clean application exit persists a stop. An interrupted session must
     /// prove retirement and use the same durable limits as a live retry.
     /// Never treat a second call in this session as an application restart.
-    pub fn startup(store: &Store, expected: Journal) -> Result<Self, Failure> {
+    pub fn startup(store: &Store, expected: Journal, key: &[u8; 32]) -> Result<Self, Failure> {
+        let source = expected
+            .active()
+            .and_then(zephyr_kernel::recovery::Transition::current)
+            .ok_or(Failure::Stale)?;
+        let cold = ColdImage::open(store, key, source)?;
+        let mut request = Self::startup_for(store, expected, cold.kind())?;
+        if matches!(request.purpose, Purpose::Restart(..)) {
+            request.cold = Some(Box::new(cold));
+        }
+        Ok(request)
+    }
+
+    fn startup_for(store: &Store, expected: Journal, kind: KernelKind) -> Result<Self, Failure> {
         if expected.resume() != Resume::Normal
             || store.read().map_err(|_io| Failure::Frozen)? != expected
         {
@@ -147,7 +203,7 @@ impl RetryRequest {
         if owner.run.durable().map_err(|_id| Failure::Frozen)?.session == previous.run.session {
             return Err(Failure::Stale);
         }
-        Self::issue(store, expected, previous, owner)
+        Self::issue(store, expected, previous, owner, kind)
     }
 
     /// The previous application died during handoff. The target cannot
@@ -174,6 +230,7 @@ impl RetryRequest {
             previous: change.target,
             owner,
             purpose: Purpose::Restore { crash_loop: false },
+            cold: None,
         })
     }
 
@@ -200,7 +257,7 @@ impl RetryRequest {
                     .ok_or(Failure::Frozen)?,
             )
         };
-        Self::issue(store, expected, previous, owner)
+        Self::issue(store, expected, previous, owner, exit.kind)
     }
 
     fn issue(
@@ -208,16 +265,17 @@ impl RetryRequest {
         expected: Journal,
         previous: Snapshot,
         owner: ProcessOwner,
+        kind: KernelKind,
     ) -> Result<Self, Failure> {
         store.require_retired().map_err(|_io| Failure::Frozen)?;
         if store.stop_requested().map_err(|_io| Failure::Frozen)? {
             return Err(Failure::Stopped);
         }
         let limit = store
-            .retry(KernelKind::SingBox, RetryRole::Primary, previous.run)
+            .retry(kind, RetryRole::Primary, previous.run)
             .map_err(|_error| Failure::Frozen)?;
         let purpose = match limit {
-            Ok(ticket) => Purpose::Restart(ticket),
+            Ok(ticket) => Purpose::Restart(kind, ticket),
             Err(_) if expected.active().is_some_and(|t| t.stage == Stage::Stable) => {
                 Purpose::Restore { crash_loop: true }
             }
@@ -228,13 +286,14 @@ impl RetryRequest {
             previous,
             owner,
             purpose,
+            cold: None,
         })
     }
 
     #[must_use]
     pub const fn due(&self) -> Option<Instant> {
         match &self.purpose {
-            Purpose::Restart(ticket) => Some(ticket.due()),
+            Purpose::Restart(_, ticket) => Some(ticket.due()),
             Purpose::Repair | Purpose::Restore { .. } => None,
         }
     }
@@ -242,7 +301,7 @@ impl RetryRequest {
     /// Never substitute the interrupted target for a missing fallback.
     fn image(&self) -> Option<Snapshot> {
         match self.purpose {
-            Purpose::Restart(_) => Some(self.previous),
+            Purpose::Restart(..) => Some(self.previous),
             Purpose::Restore { .. } => self.expected.active()?.fallback,
             Purpose::Repair => None,
         }
@@ -252,7 +311,7 @@ impl RetryRequest {
     /// A restored run is already using its predecessor and cannot re-arm it.
     pub(crate) fn cold_fallback(&self) -> Option<RecoveryFallback> {
         let transition = self.expected.active()?;
-        if transition.stage != Stage::Stable || !matches!(self.purpose, Purpose::Restart(_)) {
+        if transition.stage != Stage::Stable || !matches!(self.purpose, Purpose::Restart(..)) {
             return None;
         }
         transition.fallback.map(RecoveryFallback::Archived)
@@ -375,7 +434,7 @@ impl RetryRequest {
     /// installation receipt. Decode the authenticated image once, then let
     /// the host establish fresh authority before any managed probe runs.
     pub(crate) fn prepare_cold(
-        self,
+        mut self,
         store: Store,
         root: &Path,
         key: &[u8; 32],
@@ -390,9 +449,13 @@ impl RetryRequest {
                 material: None,
             })));
         };
-        let snapshot = store
-            .hold_snapshot(source.id)
-            .map_err(|_io| Failure::Frozen)?;
+        let archived = match self.cold.take() {
+            Some(image) if image.snapshot == source => *image,
+            Some(_) => return Err(Failure::Stale),
+            None => ColdImage::open(&store, key, source)?,
+        };
+        let snapshot = archived.file;
+        snapshot.confirm().map_err(|_io| Failure::Stale)?;
         // When the previous build already passed observation, its old
         // fallback must still serve the same profile, source and protection
         // choices. Interrupted handoffs deliberately restore a different intent.
@@ -401,11 +464,9 @@ impl RetryRequest {
         } else {
             None
         };
-        let image =
-            ExtensionImage::open(&store, key, source.id).map_err(|_image| Failure::Frozen)?;
         drop(store);
-        match image {
-            ExtensionImage::Native(native) => {
+        match archived.delivery {
+            Archived::Native(native) => {
                 if let Some(intent) = previous {
                     let binding: NativeBinding = serde_json::from_slice(native.context())
                         .map_err(|_json| Failure::Frozen)?;
@@ -421,11 +482,8 @@ impl RetryRequest {
                     material: Some(Box::new(material)),
                 })))
             }
-            #[cfg(not(target_os = "linux"))]
-            ExtensionImage::Managed(_) => Err(Failure::Frozen),
             #[cfg(target_os = "linux")]
-            ExtensionImage::Managed(managed) => {
-                let saved = Saved::from_image(managed).map_err(|_image| Failure::Frozen)?;
+            Archived::Managed(saved) => {
                 if let Some(intent) = previous {
                     if !matches!(&intent, ArchivedIntent::Managed(prior) if managed_matches(prior, saved.binding()))
                     {
@@ -433,7 +491,7 @@ impl RetryRequest {
                     }
                 }
                 let access = authorize(saved.binding()).map_err(|_permission| Failure::Frozen)?;
-                let material = managed_material(saved, access.resolve.as_ref(), snapshot, active)?;
+                let material = managed_material(*saved, access.resolve.as_ref(), snapshot, active)?;
                 Ok(Restart::Managed(
                     Box::new(PreparedRetry {
                         request: self,
@@ -483,6 +541,7 @@ fn managed_matches(current: &Binding, old: &Binding) -> bool {
     };
     current.profile == old.profile
         && current.source_revision == old.source_revision
+        && current.build.kind == old.build.kind
         && current.scope == old.scope
         && committed(current) == committed(old)
         && current.selection_revision == old.selection_revision
@@ -773,6 +832,7 @@ impl<B, D> PreparedRetry<B, D> {
             previous,
             owner,
             purpose,
+            cold: _,
         } = self.request;
         let transition = expected.active().ok_or(Failure::Stale)?;
         if store.read().map_err(|_error| Failure::Frozen)? != expected
@@ -795,7 +855,7 @@ impl<B, D> PreparedRetry<B, D> {
             }
         }
         let action = match purpose {
-            Purpose::Restart(permit) => {
+            Purpose::Restart(_, permit) => {
                 let material = self.material.ok_or(Failure::Frozen)?;
                 let run = owner.run.durable().map_err(|_id| Failure::Frozen)?;
                 let claimed = store
@@ -1037,12 +1097,12 @@ mod tests {
         let pending = store.reserve(&Journal::default(), change, Some(old), &[backup, image])?;
         let applying = store.update(&pending, |j| j.apply(change, Some(old)))?;
         let watching = store.update(&applying, |j| j.verified(change))?;
-        assert!(RetryRequest::startup(&store, watching.clone()).is_err());
+        assert!(RetryRequest::startup_for(&store, watching.clone(), KernelKind::SingBox).is_err());
         let now = Instant::now();
         let mut observation = Observation::new(change, now);
         observation.sample(change, now + Duration::from_secs(10), true)?;
         let stable = store.update(&watching, |j| j.promote(&observation))?;
-        let retry = RetryRequest::startup(&store, stable.clone()).unwrap();
+        let retry = RetryRequest::startup_for(&store, stable.clone(), KernelKind::SingBox).unwrap();
         assert!(
             matches!(retry.cold_fallback(), Some(RecoveryFallback::Archived(archived)) if archived == old)
         );
@@ -1056,11 +1116,11 @@ mod tests {
         let claimed = store.update(&stable, |j| j.claim_restart(target.run, verified.run))?;
         let current = store.update(&claimed, |j| j.restarted(target, verified))?;
         assert!(matches!(
-            RetryRequest::startup(&store, stable),
+            RetryRequest::startup_for(&store, stable, KernelKind::SingBox),
             Err(Failure::Stale)
         ));
         assert!(matches!(
-            RetryRequest::startup(&store, current),
+            RetryRequest::startup_for(&store, current, KernelKind::SingBox),
             Err(Failure::Stale)
         ));
         Store::request_stop(home.path())?;
@@ -1070,7 +1130,7 @@ mod tests {
         ));
         let (writer, stopped) = Store::startup(home.path())?.unwrap();
         assert!(matches!(
-            RetryRequest::startup(&writer, stopped),
+            RetryRequest::startup_for(&writer, stopped, KernelKind::SingBox),
             Err(Failure::Stale)
         ));
         Ok(())
@@ -1148,6 +1208,17 @@ mod tests {
             let mut samples = Observation::new(a, now);
             samples.sample(a, now + Duration::from_secs(10), true)?;
             store.update(&observing, |j| j.promote(&samples))?;
+            let mut routed = exit.clone();
+            routed.kind = KernelKind::Xray;
+            assert!(matches!(
+                RetryRequest::schedule(&store, &routed).unwrap().purpose,
+                Purpose::Restart(KernelKind::Xray, _)
+            ));
+            routed.requested = true;
+            assert!(!routed.abrupt_primary());
+            routed.requested = false;
+            routed.kind = KernelKind::Mihomo;
+            assert!(!routed.abrupt_primary());
             drop(store);
             let rounds = Cell::new(0);
             let result = RetryRequest::reschedule(|| async {

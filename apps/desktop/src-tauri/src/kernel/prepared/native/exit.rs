@@ -33,6 +33,7 @@ impl ExtensionExit {
         let state = slot.0.lock().map_err(|_lock| Failure::Frozen)?;
         let active = state.extension_session().ok_or(Failure::Stale)?;
         if active.owner != self.report.owner
+            || state.kernel() != self.report.kind
             || state.run_ref() != Some(active.owner.run)
             || state.runtime_reload_unconfirmed()
         {
