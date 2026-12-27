@@ -342,12 +342,25 @@ impl KernelInfo {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct RoutedMenu(std::sync::Arc<zephyr_kernel::xray::render::Audited>);
+
+#[cfg(target_os = "linux")]
+impl Serialize for RoutedMenu {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.menu().serialize(serializer)
+    }
+}
+
 /// IPC response only. Never log, persist, broadcast or derive Debug.
 #[derive(Serialize)]
 pub(crate) struct Session {
     info: KernelInfo,
     facts: zephyr_kernel::control::RuntimeFacts,
     controller: Option<Controller>,
+    #[cfg(target_os = "linux")]
+    #[serde(rename = "routedMenu", skip_serializing_if = "Option::is_none")]
+    routed_menu: Option<RoutedMenu>,
     /// Profile metadata stays on the authorized IPC channel as well.
     #[serde(rename = "activeConfig")]
     active_config: Option<String>,
@@ -425,6 +438,13 @@ impl Session {
             info,
             facts,
             controller,
+            #[cfg(target_os = "linux")]
+            routed_menu: match core.extension_session().map(|s| &s.mode) {
+                Some(Mode::Routed { document, .. }) if routed => {
+                    Some(RoutedMenu(std::sync::Arc::clone(document)))
+                }
+                _ => None,
+            },
             active_config,
             dns_overlay,
         }

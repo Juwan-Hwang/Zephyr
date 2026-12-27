@@ -1,5 +1,6 @@
 //! Isolated, offline conversion for an ordinary local Xray process. Preserve
 //! the document and keep credentials and the control socket out of diagnostics.
+mod menu;
 use super::{
     control::Group,
     groups::{Issue, Projection, Target},
@@ -9,6 +10,7 @@ use crate::{
     compat::{renderer_supports, Compatibility},
     BuildFeatures, KernelKind,
 };
+pub use menu::Menu;
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 use sha2::{Digest as _, Sha256};
@@ -37,6 +39,7 @@ pub struct Audited {
     bytes: Vec<u8>,
     controls: BTreeMap<usize, Group>,
     projection: Projection,
+    menu: Menu,
     private_control: bool,
     source_revision: [u8; 32],
     ranges: Vec<(usize, usize)>,
@@ -44,6 +47,12 @@ pub struct Audited {
 }
 
 impl Audited {
+    /// For the owning session only. Never include labels in diagnostics.
+    #[must_use]
+    pub const fn menu(&self) -> &Menu {
+        &self.menu
+    }
+
     #[must_use]
     pub const fn source_revision(&self) -> [u8; 32] {
         self.source_revision
@@ -351,6 +360,7 @@ pub fn prepare(
         return Err(Failure::Host);
     }
     let mut config = decode(text, mixed)?;
+    let mut menu = Menu::source(&config)?;
     let projection = Projection::project(&mut config, choices).map_err(Failure::Policy)?;
     let mut options = ConvertOptions::default();
     options.add_defaults = false;
@@ -371,6 +381,7 @@ pub fn prepare(
     if socket.is_none() {
         controls.clear();
     }
+    menu.bind(&projection, &controls)?;
     let ranges = projection
         .verify_rules(&config.rules, &output)
         .map_err(Failure::Policy)?;
@@ -396,6 +407,7 @@ pub fn prepare(
         build: build.clone(),
         bytes,
         controls,
+        menu,
         projection,
         ranges,
         mixed,
@@ -502,6 +514,27 @@ rules:
             restricted.static_caps().control,
             crate::ControlDialect::None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn menu_uses_source_order_for_static_and_expanded_order_for_balancers() -> Result<(), Failure> {
+        let source = SOURCE.replace("192.0.2.1", "192.0.2.11");
+        let choices = BTreeMap::from([(0, 1)]);
+        for socket in [None, Some(Path::new("/private/runtime/api"))] {
+            let rendered = prepare(&source, &build()?, 7891, socket, &choices)?;
+            let data = serde_json::to_value(rendered.menu()).map_err(|_error| Failure::Output)?;
+            let mut rows =
+                vec![json!({"slot":0,"name":5,"members":[2,3],"kind":"static","selected":1})];
+            if socket.is_some() {
+                rows.push(json!({"slot":1,"name":6,"members":[3,4],"kind":"balancer"}));
+                rows.push(json!({"slot":2,"name":7,"members":[3,4,2],"kind":"balancer"}));
+            }
+            assert_eq!(
+                data,
+                json!({"names":["DIRECT","REJECT","a","aa","leaf","Pick","Pair","Combined"],"groups":rows})
+            );
+        }
         Ok(())
     }
 

@@ -284,6 +284,8 @@ rules: ['MATCH,Pick']
         assert_eq!(session["facts"]["endpoint"]["source"], "observed");
         assert_eq!(session["activeConfig"], "test.yaml");
         assert!(session["controller"].is_null());
+        assert_eq!(session["routedMenu"]["groups"][0]["selected"], 1);
+        assert!(session["info"].get("routedMenu").is_none());
         assert!(!session
             .to_string()
             .contains(socket.to_str().ok_or("socket")?));
