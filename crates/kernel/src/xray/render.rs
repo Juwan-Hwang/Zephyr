@@ -523,6 +523,9 @@ rules:
         let choices = BTreeMap::from([(0, 1)]);
         for socket in [None, Some(Path::new("/private/runtime/api"))] {
             let rendered = prepare(&source, &build()?, 7891, socket, &choices)?;
+            assert!(rendered.menu().allows_static(0, 1));
+            assert!(!rendered.menu().allows_static(0, 2));
+            assert!(!rendered.menu().allows_static(1, 0));
             let data = serde_json::to_value(rendered.menu()).map_err(|_error| Failure::Output)?;
             let mut rows =
                 vec![json!({"slot":0,"name":5,"members":[2,3],"kind":"static","selected":1})];

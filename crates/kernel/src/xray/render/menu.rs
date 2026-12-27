@@ -27,6 +27,15 @@ enum Control {
 }
 
 impl Menu {
+    #[must_use]
+    pub fn allows_static(&self, slot: usize, member: usize) -> bool {
+        self.groups.iter().any(|row| {
+            row.slot == slot
+                && matches!(row.control, Control::Static { .. })
+                && member < row.members.len()
+        })
+    }
+
     /// Preserve original positions for static choices, including nested groups.
     /// The temporary converter copy will replace them with private wire tags.
     pub(super) fn source(config: &Config) -> Result<Self, Failure> {

@@ -27,12 +27,20 @@ use tauri::Manager as _;
 use zephyr_kernel::recovery::{Journal, Resume};
 use zephyr_kernel_install::{plans::AdmissionTicket, recovery::Store};
 
+enum Source {
+    Bundled {
+        request: Arc<Request>,
+        files: Vec<ProviderFile>,
+        text: Arc<crate::kernel::state::AcceptedText>,
+    },
+    Routed(zephyr_kernel::recovery::Snapshot),
+}
+
 pub(super) struct ManagedPlan {
     ticket: AdmissionTicket<PreparedChange, NativeDraft>,
     base: Base,
-    request: Arc<Request>,
+    source: Source,
     binding: Binding,
-    files: Vec<ProviderFile>,
     accepted_stale: bool,
     candidate: ManagedCandidate,
 }
@@ -40,7 +48,7 @@ pub(super) struct ManagedPlan {
 impl ManagedPlan {
     #[cfg(test)]
     pub(super) fn target(&self) -> zephyr_kernel::KernelKind {
-        self.request.target
+        self.binding.build.kind
     }
 
     /// On a blocking worker after consent. Bind the unmodified source and
@@ -49,19 +57,11 @@ impl ManagedPlan {
         app: &AppHandle,
         id: Uuid,
         admission: super::Admission,
-        original: &[u8],
+        text: Option<Arc<crate::kernel::state::AcceptedText>>,
         accepted_stale: bool,
     ) -> Result<Self, Error> {
         eligible(app)?;
         let (change, ticket) = admission.claim.split();
-        let (request, pending) = match change.delivery {
-            Delivery::Managed {
-                request,
-                decision: Decision::CheckPassed(checked),
-            } => (request, Pending::Clash(checked)),
-            Delivery::Routed { request, candidate } => (request, Pending::Routed(candidate)),
-            _ => return Err(Issue::CheckOnly.into()),
-        };
         let base = change.base;
         let instance = base
             .instance
@@ -70,6 +70,44 @@ impl ManagedPlan {
         let owner = ProcessOwner {
             operation: id.as_u64_pair().0,
             ..ProcessOwner::primary(instance)
+        };
+        let key = crypto::kernel_snapshot_key().ok_or(Issue::Recovery)?;
+        if let Delivery::Reselect(plan) = change.delivery {
+            if text.is_some() || accepted_stale || !admission.files.is_empty() {
+                return Err(Issue::Stale.into());
+            }
+            let candidate = ManagedCandidate::from_pending(
+                &plan.original,
+                Pending::Routed(plan.candidate),
+                &key,
+                owner,
+                plan.binding.clone(),
+            )
+            .map_err(|_check| Issue::Check)?;
+            ticket.check().map_err(Issue::from)?;
+            return Ok(Self {
+                ticket,
+                base,
+                source: Source::Routed(plan.snapshot),
+                binding: plan.binding,
+                accepted_stale,
+                candidate,
+            });
+        }
+        let text = text.ok_or(Issue::RebuildProfile)?;
+        let original = text
+            .profile
+            .as_ref()
+            .ok_or(Issue::RebuildProfile)?
+            .original
+            .as_bytes();
+        let (request, pending) = match change.delivery {
+            Delivery::Managed {
+                request,
+                decision: Decision::CheckPassed(checked),
+            } => (request, Pending::Clash(checked)),
+            Delivery::Routed { request, candidate } => (request, Pending::Routed(candidate)),
+            _ => return Err(Issue::CheckOnly.into()),
         };
         let mut binding = match &pending {
             Pending::Clash(checked) => checked.binding(
@@ -97,7 +135,6 @@ impl ManagedPlan {
         {
             return Err(Issue::Stale.into());
         }
-        let key = crypto::kernel_snapshot_key().ok_or(Issue::Recovery)?;
         let candidate =
             ManagedCandidate::from_pending(original, pending, &key, owner, binding.clone())
                 .map_err(|_check| Issue::Check)?;
@@ -105,9 +142,12 @@ impl ManagedPlan {
         Ok(Self {
             ticket,
             base,
-            request,
+            source: Source::Bundled {
+                request,
+                files: admission.files,
+                text,
+            },
             binding,
-            files: admission.files,
             accepted_stale,
             candidate,
         })
@@ -125,14 +165,12 @@ impl ManagedPlan {
         store: &mut Store,
         prior: Previous<'_>,
         authorize: &dyn Fn(&Binding) -> io::Result<()>,
-        confirm: impl FnOnce(Base, &Request) -> Result<(), Issue>,
     ) -> Result<(Lifecycle, ManagedApplying), Error> {
         let Self {
             ticket,
             base,
-            request,
+            source,
             binding,
-            files,
             accepted_stale,
             candidate,
         } = self;
@@ -145,6 +183,11 @@ impl ManagedPlan {
             store.reconcile_stop()
         }
         .map_err(|_disk| Issue::Recovery)?;
+        if let Source::Routed(snapshot) = &source {
+            if previous != Some(*snapshot) || journal.resume() != Resume::Normal {
+                return Err(Issue::Stale.into());
+            }
+        }
         let mut reserved = Some(
             candidate
                 .reserve(store, &journal, previous, prior.sealed)
@@ -156,10 +199,21 @@ impl ManagedPlan {
             authorize(&binding).map_err(|_denied| Issue::Privilege)?;
             prior.origin.reconfirm()?;
             let applying = lifecycle.with_config(|| {
-                confirm(base, &request)?;
-                ProviderFile::confirm_batch(&files, &request.home).map_err(|_file| Issue::Stale)?;
+                if let Source::Bundled { request, files, .. } = &source {
+                    super::cold::confirm_switch(app, request)?;
+                    ProviderFile::confirm_batch(files, &request.home)
+                        .map_err(|_file| Issue::Stale)?;
+                }
                 let slot = app.state::<CoreState>();
                 let state = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
+                if let Source::Bundled { text, .. } = &source {
+                    if !state
+                        .profile_input()
+                        .is_some_and(|live| Arc::ptr_eq(&live, text))
+                    {
+                        return Err(Issue::Stale.into());
+                    }
+                }
                 if prior.origin.current(&state)? != previous {
                     return Err(Issue::Stale.into());
                 }
@@ -194,13 +248,12 @@ impl ManagedPlan {
         result
     }
 
-    /// The callback confirms already prepared host state under the file
+    /// Confirm the already prepared host state under the file
     /// lock. Authorization runs outside that lock. A new source or intent
     /// invalidates this operation even if the active process did not change.
     pub(super) fn run(
         self,
         app: &AppHandle,
-        confirm: impl FnOnce(Base, &Request) -> Result<(), Issue>,
         access: LaunchAccess,
     ) -> Result<HandoffResult, HandoffError> {
         if !startup::can_enter(app) {
@@ -220,9 +273,11 @@ impl ManagedPlan {
         };
         let (origin, sealed) = Origin::prepare(app, base, &home, &key)
             .map_err(|issue| HandoffError::Admission(issue.into()))?;
-        origin
-            .require_selections(&self.request)
-            .map_err(|issue| HandoffError::Admission(issue.into()))?;
+        if let Source::Bundled { request, .. } = &self.source {
+            origin
+                .require_selections(request)
+                .map_err(|issue| HandoffError::Admission(issue.into()))?;
+        }
         let mut store = Store::acquire(&home).map_err(|_disk| Failure::Frozen)?;
         let journal_before = store.read().map_err(|_disk| Failure::Frozen)?;
         let (mut host, fallback) =
@@ -243,7 +298,6 @@ impl ManagedPlan {
                     },
                 },
                 &allowed,
-                confirm,
             )
             .map_err(HandoffError::Admission)?;
         startup::handoff(app);

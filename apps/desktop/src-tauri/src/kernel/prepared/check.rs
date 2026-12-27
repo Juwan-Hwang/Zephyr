@@ -20,6 +20,12 @@ pub(crate) enum Intent {
         kind: KernelKind,
     },
     #[cfg(target_os = "linux")]
+    Select {
+        group: usize,
+        member: usize,
+        run: crate::kernel::commands::ExpectedRun,
+    },
+    #[cfg(target_os = "linux")]
     Preference {
         change: crate::core_manager::core::kernel_preference::Change,
         run: crate::kernel::commands::ExpectedRun,
@@ -370,13 +376,20 @@ pub(super) async fn preflight(
             kind: KernelKind::Xray | KernelKind::SingBox,
         } => None,
         #[cfg(target_os = "linux")]
-        Intent::Preference { run, .. } => Some(run),
+        Intent::Preference { run, .. } | Intent::Select { run, .. } => Some(run),
         _ => return Err(Blocked::UnsupportedTarget),
     };
     let operation = managed::Operation::begin(&app, expected)?;
     on_started
         .send(operation.ticket().to_string())
         .map_err(|_error| Issue::Cancelled)?;
+    #[cfg(target_os = "linux")]
+    if let Intent::Select { group, member, .. } = &intent {
+        return operation
+            .reselect(*group, *member)
+            .await
+            .map_err(Into::into);
+    }
     let base = operation.base;
     let active = operation.work.observer();
     let request = super::worker(move || {
@@ -392,6 +405,7 @@ pub(super) async fn preflight(
         ) {
             let target = match &intent {
                 Intent::Preference { change, .. } => Target::Preference(change),
+                Intent::Select { .. } => return Err(Issue::Selection),
                 Intent::Check { kind } | Intent::Switch { kind } => Target::Exact(*kind),
             };
             let (mut request, _) = switch_request(&app, target, base, &active)?;

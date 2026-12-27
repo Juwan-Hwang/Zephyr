@@ -1,10 +1,8 @@
 //! The production preflight and claim with the native consent dialog supplied
 //! by the test. Neither the webview nor this test grants access to local files.
-use super::{
-    super::native::startup, check, CoreState, HandoffResult, Previews, Switch, Uuid, NATIVE,
-};
+use super::{super::native::startup, check, HandoffResult, Previews, Switch, Uuid, NATIVE};
 use crate::{
-    core_manager::{resolve_app_paths, CoreData},
+    core_manager::{resolve_app_paths, CoreData, CoreState},
     kernel::supervisor::{
         bundled::tests::{restart_switch_fixture, switch_fixture},
         extension_tests::{check_destination, crash_extension, preserved_stream, prove_stream},

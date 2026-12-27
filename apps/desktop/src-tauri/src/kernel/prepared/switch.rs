@@ -7,9 +7,8 @@ use super::{
     managed::{Error, Intent},
     native::eligible,
     providers::Decision,
-    AppHandle, Base, CoreState, Delivery, Issue, PreparedChange, Previews, Uuid, NATIVE,
+    AppHandle, Base, Delivery, Issue, PreparedChange, Previews, Uuid, NATIVE,
 };
-use crate::kernel::state::AcceptedText;
 use std::{sync::Arc, time::Duration};
 use tauri::Manager as _;
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
@@ -17,7 +16,6 @@ use zephyr_kernel::selection::PreferenceEdit;
 
 pub(super) struct Switch {
     plan: ManagedPlan,
-    text: Arc<AcceptedText>,
     access: cold::LaunchAccess,
 }
 
@@ -74,6 +72,23 @@ impl Switch {
             .claim(NATIVE, id.as_u128())
             .map_err(Issue::from)?;
         let change = claim.candidate();
+        if let Delivery::Reselect(plan) = &change.delivery {
+            let base = change.base;
+            change.require(Base::read(app)?, None)?;
+            let dialog = Arc::clone(&previews.picker)
+                .try_lock_owned()
+                .map_err(|_busy| Issue::Busy)?;
+            claim.check().map_err(Issue::from)?;
+            if !ask(format!("Restart the current kernel with member {} of static group {}? This interrupts existing connections. Zephyr will keep the previous configuration for recovery. The subscription and kernel preferences stay unchanged.", plan.member.saturating_add(1), plan.group.saturating_add(1))) {
+                return Err(Issue::Cancelled.into());
+            }
+            drop(dialog);
+            base.require(Base::read(app)?)?;
+            let admission = PreparedChange::verify_claim(app, claim, None, false)?;
+            let plan = ManagedPlan::prepare(app, id, admission, None, false)?;
+            let access = plan.access(app)?;
+            return Ok(Self { plan, access });
+        }
         let (request, stale, version) = match &change.delivery {
             Delivery::Managed {
                 request,
@@ -97,7 +112,6 @@ impl Switch {
         current.preference = request.preference;
         cold::confirm_switch(app, &current)?;
         change.require(Base::read(app)?, Some(&current))?;
-        let source = text.profile.as_ref().ok_or(Issue::RebuildProfile)?;
         let dialog = Arc::clone(&previews.picker)
             .try_lock_owned()
             .map_err(|_busy| Issue::Busy)?;
@@ -114,37 +128,13 @@ impl Switch {
         )?;
         drop(dialog);
         let admission = PreparedChange::verify_claim(app, claim, Some(&current), accepted_stale)?;
-        let plan = ManagedPlan::prepare(
-            app,
-            id,
-            admission,
-            source.original.as_bytes(),
-            accepted_stale,
-        )?;
+        let plan = ManagedPlan::prepare(app, id, admission, Some(text), accepted_stale)?;
         let access = plan.access(app)?;
-        Ok(Self { plan, text, access })
+        Ok(Self { plan, access })
     }
 
     pub(super) fn run(self, app: &AppHandle) -> Result<HandoffResult, HandoffError> {
-        let Self { plan, text, access } = self;
-        plan.run(
-            app,
-            |base, request| {
-                cold::confirm_switch(app, request)?;
-                let slot = app.state::<CoreState>();
-                let core = slot.0.lock().map_err(|_lock| Issue::Unavailable)?;
-                base.require(Base::capture(&core)?)?;
-                if !core
-                    .profile_input()
-                    .is_some_and(|live| Arc::ptr_eq(&live, &text))
-                {
-                    return Err(Issue::Stale);
-                }
-                drop(core);
-                Ok(())
-            },
-            access,
-        )
+        self.plan.run(app, self.access)
     }
 }
 

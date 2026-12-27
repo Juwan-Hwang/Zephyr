@@ -104,6 +104,28 @@ pub(super) struct Review {
 }
 
 impl Review {
+    #[cfg(target_os = "linux")]
+    fn routed(intent: Intent, count: usize, changed: usize) -> Self {
+        Self {
+            intent,
+            retain: false,
+            selector_defaults: Defaults::Compared {
+                same: count.saturating_sub(changed),
+                changed,
+                missing: 0,
+                unchecked: 0,
+            },
+            stale_seconds: Vec::new(),
+            providers: 0,
+            unused_providers: Vec::new(),
+            repeated_members: 0,
+            rule_sets: 0,
+            dropped: 0,
+            impacts: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
     fn new(intent: Intent, decision: &providers::Decision) -> Self {
         let (audit, stale_seconds) = match decision {
             providers::Decision::CheckPassed(candidate) => (
@@ -176,6 +198,36 @@ impl Operation {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) async fn reselect(self, group: usize, member: usize) -> Result<Ready, Issue> {
+        let app = self.app.clone();
+        let active = self.work.observer();
+        let base = self.base;
+        let selection = super::worker(move || {
+            super::reselect::Plan::prepare(&app, base, group, member, &active)
+        })
+        .await?;
+        let review = Review::routed(
+            Intent::Restart,
+            selection.candidate.document().choices().len(),
+            1,
+        );
+        let summary = Ready::new(
+            self.plan,
+            selection.candidate.receipt().identity(),
+            Some(review),
+        );
+        base.require(Base::read(&self.app)?)?;
+        let deadline = self.work.publish(PreparedChange {
+            base,
+            delivery: Delivery::Reselect(Box::new(selection)),
+        })?;
+        self.app
+            .state::<Previews>()
+            .expire(NATIVE, self.plan.as_u128(), deadline);
+        Ok(summary)
+    }
+
+    #[cfg(target_os = "linux")]
     async fn prepare_routed(self, request: Request) -> Result<Ready, Error> {
         use crate::kernel::supervisor::routed::{Candidate, Failure};
         let active = self.work.observer();
@@ -223,24 +275,7 @@ impl Operation {
             .await
             .map_err(|_worker| Issue::Unavailable)??;
         self.base.require(Base::read(&self.app)?)?;
-        let review = Review {
-            intent: input.intent,
-            retain: false,
-            selector_defaults: Defaults::Compared {
-                same: candidate.document().choices().len(),
-                changed: 0,
-                missing: 0,
-                unchecked: 0,
-            },
-            stale_seconds: Vec::new(),
-            providers: 0,
-            unused_providers: Vec::new(),
-            repeated_members: 0,
-            rule_sets: 0,
-            dropped: 0,
-            impacts: Vec::new(),
-            diagnostics: Vec::new(),
-        };
+        let review = Review::routed(input.intent, candidate.document().choices().len(), 0);
         let summary = Ready::new(self.plan, candidate.receipt().identity(), Some(review));
         let deadline = self
             .work

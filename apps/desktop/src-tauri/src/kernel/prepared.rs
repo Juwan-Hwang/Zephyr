@@ -10,6 +10,8 @@ pub mod managed;
 pub mod native;
 mod previous;
 #[cfg(target_os = "linux")]
+mod reselect;
+#[cfg(target_os = "linux")]
 mod switch;
 use super::{install, providers, state::RunRef};
 use crate::core_manager::{CoreData, CoreState};
@@ -137,6 +139,8 @@ pub enum Delivery {
         checked: Box<CheckedConfig>,
     },
     #[cfg(target_os = "linux")]
+    Reselect(Box<reselect::Plan>),
+    #[cfg(target_os = "linux")]
     Routed {
         request: Arc<managed::Request>,
         candidate: Box<super::supervisor::routed::Candidate>,
@@ -205,6 +209,8 @@ impl PreparedChange {
         self.base.require(base)?;
         match (&self.delivery, current) {
             (Delivery::Native { .. }, None) => Ok(()),
+            #[cfg(target_os = "linux")]
+            (Delivery::Reselect(_), None) => Ok(()),
             (Delivery::Managed { request, .. }, Some(intent)) => request.require(intent),
             #[cfg(target_os = "linux")]
             (Delivery::Routed { request, .. }, Some(intent)) => request.require(intent),
@@ -241,6 +247,8 @@ impl PreparedChange {
             Delivery::Native { checked, .. } => Some(checked.as_ref()),
             #[cfg(target_os = "linux")]
             Delivery::Routed { candidate, .. } => Some(candidate.receipt()),
+            #[cfg(target_os = "linux")]
+            Delivery::Reselect(selection) => Some(selection.candidate.receipt()),
             Delivery::Managed { request, decision } => {
                 files = decision
                     .verify_files(&request.home, &request.files, &|| claim.check().is_ok())?;
