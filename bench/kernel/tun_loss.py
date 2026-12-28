@@ -80,12 +80,7 @@ def probe(stage, seq, sockets, tun, wan):
           file=sys.stderr, flush=True)
 
 
-def main():
-    if os.geteuid() == 0:
-        raise PermissionError('traffic must run unprivileged')
-    tun, wan = 3, 4
-    attach(wan, b'z-wan')
-    attach(tun, b'z-tun')
+def connect_clients():
     sockets = []
     for family, host in [(socket.AF_INET, '192.0.2.99'), (socket.AF_INET6, '2001:db8::99')]:
         clients = {}
@@ -94,11 +89,25 @@ def main():
             client.connect((host, port))
             clients[port] = client
         sockets.append((socket.inet_pton(family, host), clients))
+    return sockets
+
+
+def main():
+    if os.geteuid() == 0:
+        raise PermissionError('traffic must run unprivileged')
+    if input() != 'attach':
+        raise RuntimeError('expected initial devices')
+    tun, wan = 3, 4
+    attach(wan, b'z-wan')
+    attach(tun, b'z-tun')
+    print('ok', flush=True)
     stages = ('active', 'lost', 'recovered', 'misrouted', 'repaired', 'released')
     for seq, stage in enumerate(stages, 1):
         if input() != stage:
             raise RuntimeError('unexpected stage')
-        if stage == 'lost':
+        if stage == 'active':
+            sockets = connect_clients()
+        elif stage == 'lost':
             os.close(tun)
             tun = None
         probe(stage, seq, sockets, tun, wan)
