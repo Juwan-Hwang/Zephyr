@@ -419,6 +419,9 @@ impl ActivationPlan {
 pub(super) struct RejectBundledPublication(pub std::sync::atomic::AtomicBool);
 
 #[cfg(all(test, target_os = "linux"))]
+pub(super) struct ActivationBarrier(pub Box<dyn Fn() -> std::io::Result<()> + Send + Sync>);
+
+#[cfg(all(test, target_os = "linux"))]
 #[derive(Default)]
 pub(super) struct AdmissionFault {
     pub replace: std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>,
@@ -859,6 +862,10 @@ pub(super) async fn activate(
     let (plan, access) = claim(&app, ready, text)
         .await
         .map_err(|reason| ActivationFailure::Blocked { reason })?;
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(barrier) = app.try_state::<ActivationBarrier>() {
+        (barrier.0)().map_err(|_disconnect| blocked(Issue::Cancelled))?;
+    }
     tokio::task::spawn_blocking(move || plan.run(&app, access))
         .await
         .map_err(|_worker| ActivationFailure::Frozen)?

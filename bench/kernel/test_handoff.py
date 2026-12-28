@@ -2,15 +2,49 @@ import json
 import os
 from pathlib import Path
 import platform
+import socket
+import struct
 import tempfile
 import time
 import tomllib
 import unittest
+from unittest.mock import patch
 
 from baseline import config, handoff, PERIOD, replace
+from desktop_handoff import drive
 from handoff import failed, measure
 from handoff_report import check, report
 from test_managed import HEALTH_RULE, MANIFEST, SECRET, ports, run, unpack
+
+
+class Driver(unittest.TestCase):
+    def test_rejects_missing_or_duplicate_ports_before_sampling(self):
+        for endpoints in [(1, 2, 1), (0, 2, 3)]:
+            client, server = socket.socketpair()
+            with client, server, self.assertRaises(ValueError):
+                server.sendall(struct.pack('!HHH', *endpoints))
+                drive(client, None, None)
+
+    def test_apply_requires_prepared_ack_and_finish_follows_measurement(self):
+        def sample(root, mixed, a, b, scenario, action):
+            self.assertEqual((mixed, a, b), (1, 2, 3))
+            action('prepare')
+            action('apply')
+            return {'survived': True}
+
+        for reply in (b'PA', b'AP'):
+            client, server = socket.socketpair()
+            with client, server, patch('desktop_handoff.measure', sample):
+                server.sendall(struct.pack('!HHH', 1, 2, 3) + reply)
+                if reply == b'PA':
+                    row = drive(client, None, None)
+                    self.assertTrue(failed(dict(row, driver_error='TestFailed')))
+                    sent = b'PAF'
+                else:
+                    with self.assertRaises(ValueError):
+                        drive(client, None, None)
+                    sent = b'P'
+                self.assertEqual(server.recv(4), sent)
 
 
 class Batch(unittest.TestCase):

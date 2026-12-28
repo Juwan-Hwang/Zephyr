@@ -58,6 +58,16 @@ python3 -B bench/kernel/handoff.py "$PID" --proxy "$PROXY" --old "$OLD" --new "$
 
 将同一场景同一次开机的轮次按时间顺序传给 `python3 -B bench/kernel/handoff_report.py "$LOG_DIR"/trial-*.json`（文件名数字补零）。复核前后构建、单调时钟、逐次应答与接收次数；原始证据缺失、驱动异常或不足 30 轮退出 2，不得删去后重算。单列所有可测轮次及无失败轮次的 p50/p95、失败请求、超时与存活数；任一失败退出 1。此工具不做跨平台预算判定。
 
+### Zephyr 宿主实核夹具
+
+`desktop_handoff.py` 单独测量桌面后端，不包含 WebView、对话框或点击时间，不能当成 GUI 排名。`DESKTOP_TEST` 指向 Linux 桌面 `cargo test -p Zephyr --lib --no-run` 生成的测试程序。`ZEPHYR_RELEASE_DIR` 须含清单固定的本机 mihomo 归档和解出的 `mihomo`，以及选定扩展的原始归档。使用支持匿名临时文件的隔离 `TMPDIR`，每轮自动创建独立 XDG 目录。分别以 `sing-box` 和 `xray` 为来源，切换到带有 Mihomo 覆盖和已记忆选择的另一配置。
+
+```sh
+xvfb-run -a python3 -B bench/kernel/desktop_handoff.py "$DESKTOP_TEST" --source sing-box --scenario "$SCENARIO" > "$LOG_DIR/trial-$ROUND.json"
+```
+
+源配置稳定后启动采样，测试专用同步点位于 `profile::activate` 领取计划后、提交前。采样端通过继承的本地套接字同步，不读取控制器。`ack_ms` 截止新代进入观察期，不代表稳定窗口结束。退出 0 表示该轮未观察到中断，1 表示有失败，2 表示测量未完成或记录无效。用上面的报告命令分来源复算；不得把交接丢失的流当成预期成功。
+
 ## Linux 选组与模式切换
 
 将 ZEPHYR_RELEASE_DIR 指向清单指定的本机 mihomo 归档所在目录，再执行上面的命令。test_mode.py 校验归档并在临时目录启动内核。先设置目标组再切模式，逐次核实控制器读数、长连接原路存活和新连接到达方，同时断言直连收集端零次接收。该测试覆盖裸核控制顺序，桌面命令和界面的时序需要单独验证。

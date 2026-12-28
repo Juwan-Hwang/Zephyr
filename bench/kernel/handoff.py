@@ -103,7 +103,7 @@ def measure(root, proxy, old_port, new_port, scenario, action):
 def failed(row):
     return not row['survived'] or any(row.get(k) for k in (
         'failed', 'error', 'sampling_error', 'ownership_error', 'failures', 'preparation_failures',
-        'bypass', 'rejected'))
+        'bypass', 'rejected', 'driver_error'))
 
 
 def main():

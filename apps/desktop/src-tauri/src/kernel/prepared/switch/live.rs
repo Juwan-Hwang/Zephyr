@@ -844,6 +844,76 @@ mod bundled_cases {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    #[ignore = "requires bench/kernel/desktop_handoff.py, Xvfb and pinned Linux kernels"]
+    async fn measured_activation() -> TestResult {
+        use std::{
+            io::{Read as _, Write as _},
+            os::{fd::AsFd as _, unix::net::UnixStream},
+        };
+
+        // The sampler owns the other end of this inherited socket. No
+        // controller, kernel credentials or paths cross this boundary.
+        fn expect(mut pipe: &UnixStream, command: u8) -> io::Result<()> {
+            let mut byte = [0];
+            pipe.read_exact(&mut byte)?;
+            if byte != [command] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        }
+
+        let kind = match std::env::var("ZEPHYR_HANDOFF_SOURCE")?.as_str() {
+            "sing-box" => KernelKind::SingBox,
+            "xray" => KernelKind::Xray,
+            _ => return Err("unknown source".into()),
+        };
+        let mut pipe = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+        pipe.set_read_timeout(Some(Duration::from_secs(30)))?;
+        pipe.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let (dir, app) = fixture(kind)?;
+        let host = app.handle();
+        let (receivers, original) = start_source(host, kind).await?;
+        let expected = serde_json::from_value(serde_json::to_value(original)?)?;
+        wait_for_stable(&dir.path().join("kernels")).await?;
+        let ports = [
+            receivers.mixed,
+            receivers.first.local_addr()?.port(),
+            receivers.second.local_addr()?.port(),
+        ];
+        drop(receivers);
+        let barrier = pipe.try_clone()?;
+        assert!(host.manage(profile::ActivationBarrier(Box::new(move || {
+            (&barrier).write_all(b"P")?;
+            expect(&barrier, b'A')
+        }))));
+        for port in ports {
+            pipe.write_all(&port.to_be_bytes())?;
+        }
+        expect(&pipe, b'P')?;
+        let result = profile::activate(
+            host.clone(),
+            "next.yaml".to_owned(),
+            &expected,
+            KernelKind::Mihomo,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+        .await
+        .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+        let HandoffResult::Observing { run } = result else {
+            return Err("activation rolled back".into());
+        };
+        let state = host.state::<CoreState>();
+        assert_ne!(run, original);
+        assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+        assert_eq!(state.0.lock().unwrap().kernel(), KernelKind::Mihomo);
+        pipe.write_all(b"A")?;
+        expect(&pipe, b'F')?;
+        let child = state.0.lock().unwrap().take_process().ok_or("retired")?;
+        child.terminate()?;
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires Xvfb and pinned Xray and Mihomo builds"]
     async fn official_bundled_global_from_xray() -> TestResult {
         let (_dir, app) = fixture(KernelKind::Xray)?;
