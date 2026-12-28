@@ -13,7 +13,8 @@ vi.mock('../notifications.js', () => ({ showNotification: notify }));
 const run = { session: 'here', instance: 3, apply: 7 };
 const ready = {
     planId: 'local-id', version: 'v1', kind: 'next', expiresInSeconds: 30,
-    managed: { intent: 'activate', selectorDefaults: { status: 'compared', changed: 1, missing: 0 }, dropped: 0 },
+    managed: { intent: 'activate', retain: false, staleSeconds: [], impacts: [], dropped: 0,
+        selectorDefaults: { status: 'compared', changed: 1, missing: 0, unchecked: 0 } },
 };
 let dispose;
 function mount(override = {}, activeConfig = 'private.yaml') {
@@ -85,6 +86,31 @@ it.each(['profile', 'default', 'switch'])('prepares %s once and commits only the
     expect(client.switchKernel.mock.calls).toEqual([['local-id']]);
     expect(notify).toHaveBeenCalledWith('kernelRolledBack', 'warning');
     expect(client.cancelKernelPreflight).not.toHaveBeenCalled();
+});
+
+it.each([{ intent: 'check' }, { retain: true }, { dropped: -1 }, { staleSeconds: ['secret'] },
+    { selectorDefaults: { status: 'compared', changed: 1, missing: 0, unchecked: -1 } }])(
+    'discards an unusable review before offering a restart (%j)', async override => {
+        const { submit } = mount();
+        client.preflightKernelPreference.mockResolvedValue({ status: 'prepared', ready: {
+            ...ready, managed: { ...ready.managed, ...override },
+        } });
+        submit.click();
+        await vi.waitFor(() => expect(submit.disabled).toBe(false));
+        expect(client.cancelKernelPreflight.mock.calls).toEqual([['local-id']]);
+        expect(client.switchKernel).not.toHaveBeenCalled();
+        expect(document.body.textContent).not.toContain('secret');
+    });
+
+it('surfaces a blocked rule from a direct preflight error without exposing the host message', async () => {
+    const { submit } = mount();
+    client.preflightKernelPreference.mockRejectedValue({ audit: {
+        section: 'rule', index: 4, code: 'implicit_direct', message: 'private',
+    } });
+    submit.click();
+    await vi.waitFor(() => expect(submit.disabled).toBe(false));
+    expect(notify.mock.calls).toEqual([['kernelExtUnsafeRule', 'error']]);
+    expect(client.switchKernel).not.toHaveBeenCalled();
 });
 
 it('saves an independent default without offering restart or cancellation', async () => {

@@ -4,6 +4,7 @@ import { t } from '../../i18n.js';
 import { Bus, Events } from '../events.js';
 import { showConfirmModal, showNotification } from '../notifications.js';
 import { transferProgress } from './progress.js';
+import { repairMessage } from './review-details.js';
 
 /** Each switch owns only its preparation ticket. Cancelling here never
  * cancels an independent install or assumes a handoff has been reversed.
@@ -43,27 +44,6 @@ function progress(kind, controller) {
         card.remove();
         Bus.emit(Events.KERNEL_INVENTORY_CHANGED);
     };
-}
-
-/** Only counts and known categories may reach this dialog. The host has
- * already discarded the plan. Retry starts at intent resolution again.
- * @param {any} reason
- */
-function repairMessage(reason) {
-    const loss = reason?.profile_loss;
-    const audit = reason?.audit;
-    const lines = [];
-    if (loss && typeof loss.retain === 'boolean'
-        && [loss.dropped, loss.stale, loss.impacts].every(n => Number.isSafeInteger(n) && n >= 0)) {
-        if (loss.dropped) lines.push(t('kernelExtDropped', { n: loss.dropped }));
-        if (loss.stale) lines.push(t('kernelExtStale', { n: loss.stale }));
-        if (loss.impacts) lines.push(t('kernelExtImpacts', { n: loss.impacts }));
-        if (loss.retain && !lines.length) lines.push(t('kernelExtIncomplete'));
-    } else if (audit?.section === 'rule' && Number.isSafeInteger(audit.index) && audit.index >= 0
-        && ['implicit_direct', 'protection_lost', 'rejection_weakened', 'rule_target_lost', 'path_unknown'].includes(audit.code)) {
-        lines.push(t('kernelExtUnsafeRule', { n: audit.index + 1 }));
-    }
-    return lines.join(' · ');
 }
 
 /** @param {string} profile */

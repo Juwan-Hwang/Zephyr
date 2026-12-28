@@ -39,6 +39,7 @@ describe('translations', () => {
                 expect(messages['kernelExt' + field]).toContain('@@n@@');
             }
             expect(messages.kernelExtDownloading).toContain('@@percent@@');
+            expect(messages.kernelExtUnsafePath).toContain('@@path@@');
             for (const field of ['changed', 'missing', 'dropped']) {
                 expect(messages.kernelChoiceCounts).toContain('@@' + field + '@@');
             }

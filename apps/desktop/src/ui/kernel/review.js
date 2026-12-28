@@ -3,6 +3,7 @@ import { cancelKernelPreflight, switchKernel } from '../../kernel-client.js';
 import { t } from '../../i18n.js';
 import { showNotification } from '../notifications.js';
 import { comparisonControls } from './comparison.js';
+import { repairMessage, switchSummary } from './review-details.js';
 
 /** Preparation never grants launch authority. A session change, timeout or
  * dismissal discards the plan. Once submitted, only the host can reconcile it.
@@ -12,7 +13,7 @@ import { comparisonControls } from './comparison.js';
 export function reviewSwitch(root, current, prepare, reset) {
     const abort = new AbortController();
     const status = document.createElement('p');
-    status.className = 'text-xs text-[var(--text-secondary)]';
+    status.className = 'whitespace-pre-line break-words text-xs text-[var(--text-secondary)]';
     status.setAttribute('role', 'status');
     status.textContent = t('checking');
     const buttons = document.createElement('div');
@@ -33,8 +34,11 @@ export function reviewSwitch(root, current, prepare, reset) {
     let timer;
     /** @param {any} error */
     const report = error => {
-        const reason = error?.reason?.state ?? error?.state;
-        if (reason !== 'cancelled') showNotification(t(reason === 'rebuild_profile' ? 'kernelReapplyProfile' : 'kernelExtOperationError'), 'error');
+        const reason = error?.reason ?? error;
+        if (reason?.state === 'cancelled') return;
+        const message = repairMessage(reason) || t(reason?.state === 'rebuild_profile' ? 'kernelReapplyProfile'
+            : reason?.state === 'build' ? 'kernelExtRepair' : reason?.state === 'missing_build' ? 'kernelExtMissing' : 'kernelExtOperationError');
+        showNotification(message, 'error');
     };
     const active = () => !abort.signal.aborted && current();
     const dismiss = () => {
@@ -69,13 +73,7 @@ export function reviewSwitch(root, current, prepare, reset) {
         if (ready?.status === 'saved') return dismiss();
         id = ready?.planId;
         if (!id || !Number.isSafeInteger(ready.expiresInSeconds) || ready.expiresInSeconds < 1) throw new Error('Invalid plan');
-        const summary = [ready.kind, ready.version, t('updCoreHint')];
-        const choices = ready.managed?.selectorDefaults;
-        const dropped = ready.managed?.dropped;
-        if (choices?.status === 'compared' && [choices.changed, choices.missing, dropped].every(Number.isSafeInteger)) {
-            summary.push(t('kernelChoiceCounts', { changed: choices.changed, missing: choices.missing, dropped }));
-        }
-        status.textContent = summary.join(' · ');
+        status.textContent = switchSummary(ready);
         const comparison = comparisonControls(ready, apply, () => active() && !submitted);
         if (comparison) root.insertBefore(comparison, buttons);
         apply.hidden = false;

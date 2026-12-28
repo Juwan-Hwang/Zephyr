@@ -14,7 +14,9 @@ const result = {
 
 async function preview(probeSlots = [2, 9]) {
     const root = document.createElement('div');
-    const ready = { planId: 'opaque', kind: 'sing-box', version: '4.5.6', expiresInSeconds: 30, managed: { probeSlots } };
+    const ready = { planId: 'opaque', kind: 'sing-box', version: '4.5.6', expiresInSeconds: 30,
+        managed: { probeSlots, intent: 'activate', retain: false, staleSeconds: [], impacts: [], dropped: 0,
+            selectorDefaults: { status: 'unchecked' } } };
     const dismiss = reviewSwitch(root, () => true, async () => ready, vi.fn());
     await vi.waitFor(() => expect(root.querySelector('.btn-primary').hidden).toBe(false));
     const [start, cancel, apply] = root.querySelectorAll('button');

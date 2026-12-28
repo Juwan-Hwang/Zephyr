@@ -83,7 +83,9 @@ it('does not retry an unknown write or publish a late read into another session'
 });
 
 it('previews static edits without RPC, cancels the first plan and explicitly applies only the second', async () => {
-    const plan = { planId: 'one', kind: 'example', version: '1', expiresInSeconds: 60 };
+    const plan = { planId: 'one', kind: 'example', version: '1', expiresInSeconds: 60,
+        managed: { intent: 'restart', retain: false, staleSeconds: [], impacts: [], dropped: 0,
+            selectorDefaults: { status: 'compared', changed: 1, missing: 0, unchecked: 0 } } };
     client.preflightStaticChoice.mockResolvedValueOnce(plan).mockResolvedValueOnce({ ...plan, planId: 'two' });
     client.cancelKernelPreflight.mockResolvedValue(true);
     client.switchKernel.mockResolvedValue({ status: 'observing' });
