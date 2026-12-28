@@ -59,6 +59,25 @@ struct Samples {
     delays: Vec<u32>,
 }
 
+// A prerelease can contain private build identifiers. Only expose conventional
+// channel names and a short optional sequence number, never the raw token.
+fn report_version(v: &semver::Version) -> String {
+    let base = format!("{}.{}.{}", v.major, v.minor, v.patch);
+    let pre = v.pre.as_str();
+    if pre.is_empty() {
+        return base;
+    }
+    let (channel, sequence) = pre.split_once('.').unwrap_or((pre, ""));
+    if matches!(channel, "alpha" | "beta" | "rc")
+        && sequence.len() <= 4
+        && sequence.bytes().all(|b| b.is_ascii_digit())
+    {
+        format!("{base}-{pre}")
+    } else {
+        format!("{base}-prerelease")
+    }
+}
+
 impl Samples {
     fn summary(mut self, build: &BuildIdentity) -> Summary {
         self.delays.sort_unstable();
@@ -68,10 +87,9 @@ impl Samples {
             [_, middle, _] => Some(*middle),
             _ => None,
         };
-        let v = &build.version.version;
         Summary {
             kind: build.kind,
-            version: format!("{}.{}.{}", v.major, v.minor, v.patch),
+            version: report_version(&build.version.version),
             attempts: self.attempts,
             successes: self.delays.len(),
             median_ms,
@@ -234,6 +252,29 @@ mod tests {
             target: Url::parse("https://private.invalid/check")?,
             timeout_ms: 2000,
         })
+    }
+
+    #[test]
+    fn report_distinguishes_release_channels_without_build_metadata() -> Result {
+        let mut current = build(KernelKind::Mihomo)?;
+        current.version = KernelVersion::parse_token("1.19.35")?;
+        let mut candidate = build(KernelKind::SingBox)?;
+        for (token, expected) in [
+            ("v1.19.35-alpha.1+private", "1.19.35-alpha.1"),
+            ("1.19.35-beta", "1.19.35-beta"),
+            ("1.19.35-rc.12", "1.19.35-rc.12"),
+            ("1.19.35-private.1", "1.19.35-prerelease"),
+            ("1.19.35-alpha.1.private", "1.19.35-prerelease"),
+            ("1.19.35-rc.12345", "1.19.35-prerelease"),
+        ] {
+            candidate.version = KernelVersion::parse_token(token)?;
+            let pair = Pair::new(scope()?, &current, &candidate).ok_or("pair")?;
+            let report = pair.finish(0, false, true);
+            assert_eq!(report.current.version, "1.19.35");
+            assert_eq!(report.candidate.version, expected);
+            assert!(!serde_json::to_string(&report)?.contains("private"));
+        }
+        Ok(())
     }
 
     #[test]
