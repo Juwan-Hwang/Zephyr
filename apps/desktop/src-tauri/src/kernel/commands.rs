@@ -264,7 +264,7 @@ impl KernelInfo {
                     core.applied().map(|config| config.report.diagnostics.len());
                 #[cfg(target_os = "linux")]
                 if info.run.is_some() && !info.federated && core.profile_input().is_some() {
-                    info.handoff_targets = vec![KernelKind::SingBox, KernelKind::Xray];
+                    info.handoff_targets = vec![KernelKind::Mihomo, KernelKind::SingBox, KernelKind::Xray];
                     info.activation_targets.clone_from(&info.handoff_targets);
                 }
             }

@@ -378,6 +378,87 @@ impl Observation {
     }
 }
 
+/// Prepare a new bundled primary from a profile while another kernel owns the
+/// foreground slot. The candidate is sealed before lifecycle admission; the
+/// old extension remains untouched until the journal admits this delivery.
+pub(crate) fn prepare_target(
+    root: &Path,
+    launch: Arc<BundledLaunch>,
+    snapshot: Snapshot,
+    host: [u8; 32],
+    profile: String,
+    original: String,
+    text: Arc<AcceptedText>,
+    dependencies: BTreeMap<String, [u8; 32]>,
+    port: u16,
+    secret: String,
+    proxy: ProxyEndpoint,
+    speed: Option<Speed>,
+    key: &[u8; 32],
+    active: &dyn Fn() -> bool,
+) -> io::Result<(Fallback, SealedSnapshot)> {
+    if snapshot.run.session == [0; 16]
+        || snapshot.run.instance == 0
+        || host == [0; 32]
+        || profile.is_empty()
+        || original.is_empty()
+        || port == 0
+        || proxy.port == 0
+        || secret.is_empty()
+        || !active()
+    {
+        return Err(stale());
+    }
+    let mode = zephyr_kernel::mihomo::profile_mode(text.delivered()).ok_or_else(stale)?;
+    let yaml = serde_yaml::from_str(text.delivered()).map_err(|_yaml| stale())?;
+    let dns = EffectiveDns::read(&yaml, false);
+    let pool = dns
+        .checked_pool(root, &launch.paths().home)
+        .map_err(|_error| stale())?;
+    let binding = Binding {
+        snapshot,
+        host,
+        dependencies: dependencies.clone(),
+        port,
+        secret,
+        proxy,
+        mode,
+        overlay: false,
+        speed,
+        topology: [0; 32],
+        selections: BTreeMap::new(),
+    };
+    let context = binding.encode()?;
+    let source = BundledSource {
+        profile: &profile,
+        context: &context,
+        original: original.as_bytes(),
+        base: text.base(),
+        effective: text.effective(),
+        delivered: text.delivered().as_bytes(),
+    };
+    let check = BundledCheck::prepare(
+        root,
+        Arc::clone(&launch),
+        &source,
+        &dependencies,
+        binding.speed.as_ref().map(Speed::proof).as_ref(),
+        active,
+    )?;
+    let sealed = check.seal(&source, key, snapshot.id)?;
+    let fallback = Fallback {
+        pool,
+        binding,
+        check,
+        text,
+        network: network::revision(),
+    };
+    if !active() {
+        return Err(stale());
+    }
+    Ok((fallback, sealed))
+}
+
 fn topology(choices: &Choices) -> io::Result<[u8; 32]> {
     let bytes = serde_json::to_vec(&choices.topology()).map_err(|_json| stale())?;
     Ok(Sha256::digest(bytes).into())
@@ -438,6 +519,28 @@ impl Fallback {
     #[must_use]
     pub const fn snapshot(&self) -> Snapshot {
         self.binding.snapshot
+    }
+
+    pub(crate) fn binding(&self) -> Binding {
+        self.binding.clone()
+    }
+
+    pub(crate) fn seal(&self, key: &[u8; 32], id: [u8; 16]) -> io::Result<SealedSnapshot> {
+        let profile = self.text.profile.as_ref().ok_or_else(stale)?;
+        let context = self.binding.encode()?;
+        let source = BundledSource {
+            profile: &profile.name,
+            context: &context,
+            original: profile.original.as_bytes(),
+            base: self.text.base(),
+            effective: self.text.effective(),
+            delivered: self.check.delivered(),
+        };
+        self.check.seal(&source, key, id)
+    }
+
+    pub(crate) fn verify_for_admission(&self) -> io::Result<()> {
+        self.check.confirm()
     }
 
     /// Before stopping the old process, prove that the reserved image
@@ -760,7 +863,7 @@ impl Standby {
         Ok(confirmed.facts)
     }
 
-    fn launch(
+    pub(crate) fn launch(
         mut self,
         supervisor: &Supervisor,
         owner: ProcessOwner,
@@ -892,6 +995,39 @@ impl ClaimedRollback<'_> {
             }
             Ok((live.snapshot, live))
         })
+    }
+}
+
+impl super::Supervisor {
+    pub(crate) fn start_bundled(
+        &self,
+        fallback: Fallback,
+        binding: Binding,
+        owner: ProcessOwner,
+        snapshot: Snapshot,
+        store: &Store,
+        key: &[u8; 32],
+        host: &mut impl SessionHost<Binding, Restored>,
+    ) -> io::Result<Restored> {
+        if fallback.snapshot() != snapshot || fallback.binding() != binding {
+            return Err(stale());
+        }
+        host.authorize(&binding)?;
+        if host.stopping() || store.stop_requested()? {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let standby = fallback.bind(store, key, &|| {
+            !host.stopping() && matches!(store.stop_requested(), Ok(false))
+        })?;
+        let live = standby.launch(self, owner, snapshot, store, &|| {
+            !host.stopping() && matches!(store.stop_requested(), Ok(false))
+        })?;
+        host.authorize(&live.binding)?;
+        host.commit(&live)?;
+        if !live.current() || live.child.try_wait()?.is_some() {
+            return Err(stale());
+        }
+        Ok(live)
     }
 }
 

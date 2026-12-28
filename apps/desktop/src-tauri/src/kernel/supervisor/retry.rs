@@ -600,7 +600,10 @@ fn native_material(
         .verify_for_admission()
         .map_err(|_io| Failure::Frozen)?;
     Ok(Material {
-        files: super::recovery::Admission { snapshot, launch },
+        files: super::recovery::Admission {
+            snapshot,
+            launch: Some(launch),
+        },
         checked,
         binding,
         sockets,
@@ -624,7 +627,10 @@ fn managed_material(
         .verify_for_admission()
         .map_err(|_io| Failure::Frozen)?;
     Ok(Material {
-        files: super::recovery::Admission { snapshot, launch },
+        files: super::recovery::Admission {
+            snapshot,
+            launch: Some(launch),
+        },
         checked,
         binding,
         sockets,

@@ -14,10 +14,20 @@ use crate::{
     prism::{self, host::current_prism_input_generation},
     Settings, SettingsState,
 };
+use crate::kernel::supervisor::{
+    bundled,
+    recovery::{Candidate, SessionHost},
+    retry::FallbackCheck,
+    ProcessOwner, Supervisor,
+};
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 use tauri::Manager as _;
 use zephyr_kernel::{Flavor, KernelKind};
+#[cfg(target_os = "linux")]
+use zephyr_kernel::{recovery::Snapshot, control::ProxyEndpoint};
+#[cfg(target_os = "linux")]
+use zephyr_kernel_install::recovery::{BundledLaunch, SealedSnapshot, Store};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]

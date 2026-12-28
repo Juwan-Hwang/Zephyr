@@ -155,8 +155,13 @@ impl super::Reservation<Binding, Pending> {
         self.preflight_with(store, check, |candidate| match candidate {
             Pending::Clash(clash) => clash
                 .checked_mut(accepted_stale)
-                .map_err(|_stale| io::ErrorKind::InvalidData.into()),
-            Pending::Routed(routed) => routed.receipt_mut(),
+                .map_err(|_stale| io::Error::from(io::ErrorKind::InvalidData))?
+                .verify_for_admission()
+                .map(Some),
+            Pending::Routed(routed) => routed
+                .receipt_mut()?
+                .verify_for_admission()
+                .map(Some),
         })
     }
 }
@@ -202,7 +207,7 @@ impl ManagedApplying {
         self.launch_with(
             store,
             host,
-            |candidate, binding, owner, snapshot, lifecycle| {
+            |candidate, binding, owner, snapshot, _store, lifecycle| {
                 let live = supervisor.start_managed(
                     candidate.into_delivery(),
                     binding,

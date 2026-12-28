@@ -107,7 +107,7 @@ impl NativeCandidate {
 }
 
 impl<B, D> Candidate<B, D> {
-    fn prepare_with(
+    pub(crate) fn prepare_with(
         owner: ProcessOwner,
         binding: B,
         checked: D,
@@ -120,6 +120,22 @@ impl<B, D> Candidate<B, D> {
             id: uuid::Uuid::new_v4().into_bytes(),
             run: owner.run.durable().map_err(io::Error::other)?,
         };
+        Self::prepare_with_target(owner, binding, checked, target, seal)
+    }
+
+    pub(crate) fn prepare_with_target(
+        owner: ProcessOwner,
+        binding: B,
+        checked: D,
+        target: Snapshot,
+        seal: impl FnOnce(&B, &D, [u8; 16]) -> io::Result<SealedSnapshot>,
+    ) -> io::Result<Self> {
+        if owner.role != ProcessRole::Primary
+            || owner.run != RunRef::new(owner.run.instance, 0)
+            || target.run != owner.run.durable().map_err(io::Error::other)?
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let material = seal(&binding, &checked, target.id)?;
         Ok(Self {
             change: Change {
@@ -181,13 +197,15 @@ pub struct Reservation<B, D> {
 
 pub(super) struct Admission {
     pub(super) snapshot: AdmissionFiles,
-    pub(super) launch: zephyr_kernel_install::LaunchCheck,
+    pub(super) launch: Option<zephyr_kernel_install::LaunchCheck>,
 }
 
 impl Admission {
     pub(super) fn confirm(&self) -> io::Result<()> {
         self.snapshot.confirm()?;
-        self.launch.confirm()
+        self.launch
+            .as_ref()
+            .map_or(Ok(()), zephyr_kernel_install::LaunchCheck::confirm)
     }
 }
 
@@ -203,7 +221,7 @@ impl<B, D> Reservation<B, D> {
         mut self,
         store: &mut Store,
         check: &FallbackCheck<'_>,
-        checked: impl FnOnce(&mut D) -> io::Result<&mut CheckedConfig>,
+        checked: impl FnOnce(&mut D) -> io::Result<Option<zephyr_kernel_install::LaunchCheck>>,
     ) -> io::Result<Ready<B, D>> {
         let verify = || -> io::Result<(Admission, Option<Standby>)> {
             if store.stop_requested()? || store.read()? != self.expected {
@@ -214,7 +232,7 @@ impl<B, D> Reservation<B, D> {
                 .apply(self.change, self.base)
                 .map_err(io::Error::other)?;
             let transition = next.active().ok_or(io::ErrorKind::InvalidData)?;
-            let launch = checked(&mut self.checked)?.verify_for_admission()?;
+            let launch = checked(&mut self.checked)?;
             let target = self.change.target.id;
             let files = Admission {
                 snapshot: store.hold_snapshot(target)?,
@@ -291,7 +309,9 @@ impl Reservation<NativeBinding, CheckedConfig> {
         store: &mut Store,
         check: &FallbackCheck<'_>,
     ) -> io::Result<Ready<NativeBinding, CheckedConfig>> {
-        self.preflight_with(store, check, |receipt| Ok(receipt))
+        self.preflight_with(store, check, |receipt| {
+            receipt.verify_for_admission().map(Some)
+        })
     }
 }
 
@@ -302,6 +322,19 @@ impl Ready<NativeBinding, CheckedConfig> {
         retiring: Option<super::OwnedPid>,
     ) -> io::Result<NativeApplying> {
         self.apply(store, retiring)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Reservation<super::bundled::Binding, super::bundled::Fallback> {
+    pub(crate) fn preflight_bundled(
+        self,
+        store: &mut Store,
+        check: &FallbackCheck<'_>,
+    ) -> io::Result<Ready<super::bundled::Binding, super::bundled::Fallback>> {
+        self.preflight_with(store, check, |fallback| {
+            fallback.verify_for_admission().map(|()| None)
+        })
     }
 }
 
@@ -327,7 +360,7 @@ impl<B, D> Applying<B, D> {
         self,
         store: &mut Store,
         host: &mut H,
-        start: impl FnOnce(D, B, ProcessOwner, Snapshot, &mut H) -> io::Result<R>,
+        start: impl FnOnce(D, B, ProcessOwner, Snapshot, &Store, &mut H) -> io::Result<R>,
     ) -> io::Result<R> {
         let Reservation {
             owner,
@@ -349,7 +382,7 @@ impl<B, D> Applying<B, D> {
             if store.stop_requested()? {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            start(checked, binding, owner, change.target, host)
+            start(checked, binding, owner, change.target, store, host)
         };
         let result = launch();
         if host.stopping() || store.stop_requested()? {
@@ -369,8 +402,23 @@ impl NativeApplying {
         supervisor: &Supervisor,
         host: &mut impl SessionHost,
     ) -> io::Result<NativeRun> {
-        self.launch_with(store, host, |checked, binding, owner, target, lifecycle| {
+        self.launch_with(store, host, |checked, binding, owner, target, _store, lifecycle| {
             supervisor.start_native(checked, binding, owner, target, lifecycle)
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Applying<super::bundled::Binding, super::bundled::Fallback> {
+    pub(crate) fn launch_bundled(
+        self,
+        store: &mut Store,
+        supervisor: &Supervisor,
+        key: &[u8; 32],
+        host: &mut impl SessionHost<super::bundled::Binding, super::bundled::Restored>,
+    ) -> io::Result<super::bundled::Restored> {
+        self.launch_with(store, host, |fallback, binding, owner, snapshot, store, lifecycle| {
+            supervisor.start_bundled(fallback, binding, owner, snapshot, store, key, lifecycle)
         })
     }
 }

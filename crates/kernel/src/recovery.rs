@@ -433,6 +433,23 @@ impl Journal {
         self.advance(window.change, Stage::Observing, Stage::Stable)
     }
 
+    /// A bundled replacement has already completed its independent readiness
+    /// probe before publication. Release its observing transition only after
+    /// the ordinary foreground slot contains that exact run.
+    pub fn release_observing(&self, published: Snapshot) -> Result<Self, Error> {
+        let active = self.active.ok_or(Error::Stale)?;
+        if self.resume() != Resume::Normal
+            || active.stage != Stage::Observing
+            || active.current() != Some(published)
+            || active.attempted.is_some()
+        {
+            return Err(Error::Stale);
+        }
+        let mut next = self.next()?;
+        next.active = None;
+        Ok(next)
+    }
+
     /// Explicitly return to the last verified snapshot. The caller has to
     /// prove both the live generation and the destination before retirement.
     /// A separate operation owns completion, including after an interruption.
