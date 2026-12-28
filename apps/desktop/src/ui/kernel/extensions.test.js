@@ -11,7 +11,7 @@ vi.mock('../../kernel-client.js', () => ({
     cancelKernelInstall: api.cancel,
     uninstallKernel: api.uninstall,
 }));
-vi.mock('../../i18n.js', () => ({ t: key => key }));
+vi.mock('../../i18n.js', () => ({ t: (key, vars) => vars ? JSON.stringify([key, vars]) : key }));
 vi.mock('../../api.js', () => ({ openUrl: api.open }));
 vi.mock('../notifications.js', () => ({ showNotification: notify }));
 
@@ -120,6 +120,36 @@ it('blocks downloads independently of helper support and preserves local removal
     appStore.set('kernelInfo', { disconnectProtection: 'unsupported' });
     expect(add.disabled).toBe(false);
     expect(repair.disabled).toBe(true);
+    dispose();
+    appStore.set('kernelInfo', null);
+});
+
+it('shows only the active mapping and clears it on retirement or uncertainty', async () => {
+    const { appStore } = await import('../state.js');
+    const root = mount();
+    root.insertAdjacentHTML('afterend', '<div id="kernel-federation" hidden><input type="checkbox"><p id="kernel-node-assignments"></p></div>');
+    const summary = document.getElementById('kernel-node-assignments');
+    const info = {
+        nodeFederation: false, federated: true, runtimeUnconfirmed: false,
+        run: { session: 'current', instance: 1, apply: 2 },
+        nodeAssignments: { primary: 98, helper: 2, node: 'private' },
+    };
+    api.list.mockResolvedValue([]);
+    appStore.set('kernelInfo', info);
+    const dispose = initKernelExtensions();
+    expect(summary.hidden).toBe(false);
+    expect(JSON.parse(summary.textContent)).toEqual(['kernelNodeAssignments', { primary: 98, helper: 2 }]);
+    for (const patch of [
+        { run: null }, { runtimeUnconfirmed: true }, { nodeFederation: true, federated: false },
+        { nodeAssignments: undefined }, { nodeAssignments: { primary: -1, helper: 2 } },
+    ]) {
+        appStore.set('kernelInfo', { ...info, ...patch });
+        await vi.waitFor(() => expect(summary.hidden).toBe(true));
+        expect(summary.textContent).toBe('');
+        appStore.set('kernelInfo', info);
+        await vi.waitFor(() => expect(summary.hidden).toBe(false));
+    }
+    expect(api.grant).not.toHaveBeenCalled();
     dispose();
     appStore.set('kernelInfo', null);
 });

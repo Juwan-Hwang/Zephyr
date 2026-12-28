@@ -20,6 +20,14 @@ use tokio::{
 };
 use zephyr_kernel::bridge::{BridgeEntry, BridgePlan};
 
+/// Counts describe the delivered mapping, including after revocation.
+/// They make no assertion about a running helper or reachable destinations.
+#[derive(Clone, Copy, serde::Serialize)]
+pub(crate) struct NodeAssignments {
+    pub(crate) primary: usize,
+    pub(crate) helper: usize,
+}
+
 /// Reject an operation which could replace the paired delivery or bypass
 /// its rule-mode, ordinary-process proof. Call under the existing write guard.
 pub(crate) fn require_standalone(app: &tauri::AppHandle) -> Result<(), String> {
@@ -34,6 +42,13 @@ pub(crate) fn require_standalone(app: &tauri::AppHandle) -> Result<(), String> {
 }
 
 impl ManagedChild {
+    pub(crate) fn node_assignments(&self) -> Option<NodeAssignments> {
+        super::lock(&self.0)
+            .bridge
+            .as_ref()
+            .map(|bridge| bridge.assignments)
+    }
+
     pub(crate) fn federation_revoker(&self) -> Option<impl FnOnce() + 'static> {
         super::lock(&self.0)
             .bridge

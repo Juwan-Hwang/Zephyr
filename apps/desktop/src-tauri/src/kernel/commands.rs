@@ -216,6 +216,9 @@ pub(crate) struct KernelInfo {
     evidence: Evidence,
     native: bool,
     federated: bool,
+    #[cfg(target_os = "linux")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_assignments: Option<super::supervisor::federation::NodeAssignments>,
     /// Opt-in for future starts, independent of the current delivery.
     #[serde(skip_serializing_if = "Option::is_none")]
     node_federation: Option<bool>,
@@ -226,6 +229,10 @@ pub(crate) struct KernelInfo {
 
 impl KernelInfo {
     pub(super) fn snapshot(core: &CoreData, default: KernelSelection) -> Self {
+        #[cfg(target_os = "linux")]
+        let node_assignments = core
+            .process()
+            .and_then(super::supervisor::ManagedChild::node_assignments);
         let mut info = Self {
             families: SELECTABLE.map(Family::describe),
             handoff_targets: Vec::new(),
@@ -244,9 +251,9 @@ impl KernelInfo {
             node_federation: None,
             disconnect_protection: None,
             #[cfg(target_os = "linux")]
-            federated: core
-                .process()
-                .is_some_and(super::supervisor::ManagedChild::federated),
+            federated: node_assignments.is_some(),
+            #[cfg(target_os = "linux")]
+            node_assignments,
             #[cfg(not(target_os = "linux"))]
             federated: false,
             runtime_unconfirmed: true,

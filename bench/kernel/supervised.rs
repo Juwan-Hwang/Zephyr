@@ -797,6 +797,15 @@ async fn supervised_trial(trial: Trial) -> Result {
                 .ok_or("activation")
         })
         .transpose()?;
+    if let Some(assigned) = child.node_assignments() {
+        assert!(count > 0);
+        assert_eq!(
+            serde_json::to_value(assigned)?,
+            serde_json::json!({"primary": 1, "helper": count})
+        );
+    } else {
+        assert_eq!(count, 0);
+    }
     let mut sample = trial
         .run(&supervisor, &child, applied.run, &targets, count, naive)
         .await?;

@@ -18,6 +18,7 @@ use zephyr_kernel_install::VerifiedBuild;
 /// Revocation also cancels in-flight requests, including work on blocking
 /// threads which may outlive the task waiting for their result.
 pub struct LiveBridge {
+    pub(super) assignments: super::NodeAssignments,
     service: JoinHandle<()>,
     grant: watch::Sender<()>,
     pub(super) access: super::selection::Access,
@@ -54,6 +55,13 @@ impl LiveBridge {
         if address.ip() != Ipv4Addr::LOCALHOST || address.port() != plan.dial_gate()?.port() {
             return None;
         }
+        // Paired compilation requires exactly one binding per helper slot.
+        // Count once here, never by scanning nodes on session refresh.
+        let helper = plan.bindings().entries().count();
+        let assignments = super::NodeAssignments {
+            primary: plan.assignments().len().checked_sub(helper)?,
+            helper,
+        };
         let (grant, authorization) = watch::channel(());
         let queue = Arc::new(HelperQueue::bind(
             supervisor,
@@ -71,6 +79,7 @@ impl LiveBridge {
         });
         let service = tokio::spawn(gate.serve(listener));
         Some(Self {
+            assignments,
             service,
             grant,
             access: super::selection::Access { plan, queue },

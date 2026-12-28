@@ -40,6 +40,7 @@ export function initKernelExtensions() {
     const tickets = new Map();
     const federation = document.getElementById('kernel-federation');
     const toggle = federation?.querySelector('input');
+    const assignments = document.getElementById('kernel-node-assignments');
     let installed = false;
     let saving = false;
     let busy = false;
@@ -57,6 +58,15 @@ export function initKernelExtensions() {
         }
         if (!toggle || !federation) return;
         federation.hidden = typeof info?.nodeFederation !== 'boolean';
+        if (assignments) {
+            const counts = info?.nodeAssignments;
+            const current = !federation.hidden && info?.federated === true && info.run
+                && info.runtimeUnconfirmed === false && Number.isSafeInteger(counts?.primary)
+                && counts.primary >= 0 && Number.isSafeInteger(counts.helper) && counts.helper > 0;
+            assignments.textContent = current
+                ? t('kernelNodeAssignments', { primary: counts.primary, helper: counts.helper }) : '';
+            assignments.hidden = !current;
+        }
         toggle.checked = info?.nodeFederation === true;
         toggle.disabled = saving || federation.hidden || info?.runtimeUnconfirmed !== false
             || info?.profileOverrideKnown !== true || ((!installed || blocked) && !toggle.checked);
@@ -185,12 +195,14 @@ export function initKernelExtensions() {
         }
     };
     const off = Bus.on(Events.KERNEL_INVENTORY_CHANGED, render);
+    const offLanguage = Bus.on(Events.LANGUAGE_CHANGED, syncGrant);
     root.addEventListener('click', click);
     void render();
     return () => {
         disposed = true;
         unwatch();
         off();
+        offLanguage();
         toggle?.removeEventListener('change', changeGrant);
         if (timer) clearTimeout(timer);
         root.removeEventListener('click', click);
