@@ -37,6 +37,10 @@ const C: &str = "other.yaml";
 const KIND: KernelKind = KernelKind::Xray;
 const MARKER: &str = "zephyr-interrupted-trial-fixture-";
 
+#[allow(
+    clippy::filetype_is_file,
+    reason = "scan regular files only; never follow symlinks or open a FIFO"
+)]
 fn assert_no_named_config(home: &Path) -> TestResult {
     for entry in fs::read_dir(home)? {
         let item = entry?;
