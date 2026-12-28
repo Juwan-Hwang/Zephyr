@@ -374,6 +374,19 @@ impl<B, D> Applying<B, D> {
         host: &mut H,
         start: impl FnOnce(D, B, ProcessOwner, Snapshot, &Store, &mut H) -> io::Result<R>,
     ) -> io::Result<R> {
+        let change = self.change();
+        let (live, expected) = self.launch_pending(store, host, start)?;
+        store.update(&expected, |j| j.verified(change))?;
+        Ok(live)
+    }
+
+    /// Keep Applying until the caller commits the conditional settings edit.
+    fn launch_pending<R, H: SessionHost<B, R>>(
+        self,
+        store: &mut Store,
+        host: &mut H,
+        start: impl FnOnce(D, B, ProcessOwner, Snapshot, &Store, &mut H) -> io::Result<R>,
+    ) -> io::Result<(R, Journal)> {
         let Reservation {
             owner,
             checked,
@@ -401,9 +414,7 @@ impl<B, D> Applying<B, D> {
             store.update(&self.expected, Journal::stop)?;
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let live = result?;
-        store.update(&self.expected, |j| j.verified(change))?;
-        Ok(live)
+        Ok((result?, self.expected))
     }
 }
 
@@ -432,8 +443,8 @@ impl Applying<super::bundled::Binding, super::bundled::Fallback> {
         supervisor: &Supervisor,
         key: &[u8; 32],
         host: &mut impl SessionHost<super::bundled::Binding, super::bundled::Restored>,
-    ) -> io::Result<super::bundled::Restored> {
-        self.launch_with(
+    ) -> io::Result<(super::bundled::Restored, Journal)> {
+        self.launch_pending(
             store,
             host,
             |fallback, binding, owner, snapshot, journal_store, lifecycle| {

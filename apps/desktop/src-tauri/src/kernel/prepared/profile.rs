@@ -641,14 +641,14 @@ impl BundledPlan {
         let started = applying
             .launch_bundled(&mut store, supervisor, &key, &mut host)
             .ok()
-            .and_then(|live| {
+            .and_then(|(live, expected)| {
                 let window = crate::kernel::supervisor::observe::StabilityWindow::bundled(
                     &live,
                     self.activation.clone(),
                 )?;
-                Some((live, window))
+                Some((live, window, expected))
             });
-        if let Some((live, window)) = started {
+        if let Some((live, mut window, expected)) = started {
             let run = live.owner.run;
             let publication = lifecycle_guard.with_config(|| {
                 if stopping() || !matches!(store.stop_requested(), Ok(false)) {
@@ -661,7 +661,10 @@ impl BundledPlan {
                 cold::activation::publish(app, &self.activation, false)
                     .map_err(|_settings| Issue::Recovery)?;
                 pending.store(false, std::sync::atomic::Ordering::Release);
-                if !matches!(store.stop_requested(), Ok(false))
+                if stopping()
+                    || !matches!(store.stop_requested(), Ok(false))
+                    || store.update(&expected, |j| j.verified(change)).is_err()
+                    || !matches!(store.stop_requested(), Ok(false))
                     || host.publish_with(live, ()).is_err()
                 {
                     cold::activation::publish(app, &self.activation, true)
@@ -671,6 +674,7 @@ impl BundledPlan {
                 Ok(())
             });
             if publication.is_ok() {
+                window.restart_observation();
                 drop(store);
                 drop(lifecycle_guard);
                 native::observe::schedule(app.clone(), window, base.stop_epoch, standby);
