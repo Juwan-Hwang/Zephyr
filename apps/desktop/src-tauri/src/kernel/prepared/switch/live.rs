@@ -29,8 +29,8 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
     };
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
-    let (_dir, app) = fixture(NATIVE)?;
-    let app = app.handle();
+    let (_dir, app_owner) = fixture(NATIVE)?;
+    let app = app_owner.handle();
     startup::wait_for_ordinary(app).await?;
     let paths = resolve_app_paths(app)?;
     // A route lookup only, no packet. Loopback proxy targets are deliberately
@@ -63,6 +63,25 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
         probe(app.clone(), id, 1).await,
         Err(Issue::Selection)
     ));
+    let failed_probe = async {
+        probe(app.clone(), id, 1)
+            .await
+            .map(|_| ())
+            .map_err(|issue| io::Error::other(format!("{issue:?}")))
+    };
+    let waiting_receiver = async {
+        receiver
+            .accept()
+            .await
+            .map(|_| ())
+            .map_err(io::Error::other)
+    };
+    let failure = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::try_join!(failed_probe, waiting_receiver)
+    })
+    .await?
+    .expect_err("the probe error must cancel its pending receiver future");
+    assert!(failure.to_string().contains("Selection"));
     let accept = || async {
         let (socket, from) = receiver.accept().await?;
         assert_eq!(from.ip(), *address.ip());
@@ -89,16 +108,25 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
             .await
             .map_err(|issue| io::Error::other(format!("{issue:?}")))
     };
-    let (report, ()) = tokio::time::timeout(Duration::from_secs(100), async {
+    let (comparison_report, ()) = tokio::time::timeout(Duration::from_secs(100), async {
         tokio::try_join!(compare, receive)
     })
     .await??;
-    assert_eq!((report.current.attempts, report.candidate.attempts), (3, 3));
     assert_eq!(
-        (report.current.successes, report.candidate.successes),
+        (
+            comparison_report.current.attempts,
+            comparison_report.candidate.attempts
+        ),
+        (3, 3)
+    );
+    assert_eq!(
+        (
+            comparison_report.current.successes,
+            comparison_report.candidate.successes
+        ),
         (0, 0)
     );
-    assert!(report.faster.is_none());
+    assert!(comparison_report.faster.is_none());
     // Keep the next CONNECT unanswered. Cancellation must tear down the
     // actual socket and retire the inspection without starting its peer.
     let pending = probe(app.clone(), id, 0);
@@ -110,7 +138,8 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
     assert!(PreparedChange::cancel(app, id).unwrap());
     tokio::time::timeout(Duration::from_secs(5), async {
         assert!(matches!(pending.await, Err(Issue::Cancelled)));
-        assert_eq!(socket.read(&mut [0]).await?, 0);
+        let mut received = [0; 1];
+        assert_eq!(socket.read(&mut received).await?, 0);
         Ok::<_, io::Error>(())
     })
     .await??;

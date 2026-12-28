@@ -113,12 +113,12 @@ use zephyr_kernel_install::{BundledPool, BundledWriter, CheckedConfig, RuntimeLe
 
 #[cfg(target_os = "linux")]
 pub mod bundled;
+#[cfg(target_os = "linux")]
+pub(crate) mod comparison;
 #[cfg(any(test, target_os = "macos"))]
 mod darwin;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod extension_tests;
-#[cfg(target_os = "linux")]
-pub(crate) mod comparison;
 #[cfg(target_os = "linux")]
 pub mod federation;
 #[cfg(target_os = "linux")]
