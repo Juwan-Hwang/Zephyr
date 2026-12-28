@@ -762,7 +762,7 @@ mod bundled_cases {
                 .state::<profile::RejectBundledPublication>()
                 .0
                 .load(std::sync::atomic::Ordering::Acquire));
-            let saved: Settings = serde_json::from_slice(&fs::read(file)?)?;
+            let saved: Settings = serde_json::from_slice(&fs::read(&file)?)?;
             assert_eq!(saved.last_config.as_deref(), Some("test.yaml"));
         } else {
             assert!(file.is_dir());
@@ -771,7 +771,30 @@ mod bundled_cases {
             host.state::<CoreState>().0.lock().unwrap().run_ref(),
             Some(run)
         );
-        verify_restored(host, &receivers, original, KernelKind::Xray, &home).await
+        verify_restored(host, &receivers, original, KernelKind::Xray, &home).await?;
+        if reject_publication {
+            return stop_extension(host, &home);
+        }
+        fs::remove_dir(file)?;
+        let prior = root.join("prior-settings.json");
+        if prior.is_file() {
+            fs::rename(prior, root.join("settings.json"))?;
+        }
+        let expected = serde_json::from_value(serde_json::to_value(run)?)?;
+        let outcome = profile::activate(
+            host.clone(),
+            "next.yaml".to_owned(),
+            &expected,
+            KernelKind::Mihomo,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+        .await
+        .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+        let HandoffResult::Observing { run: retried } = outcome else {
+            panic!("retry could not replace the failed target")
+        };
+        assert!(retried.instance > run.instance);
+        stable(host, &receivers, retried, BundledCase::Stable).await
     }
 
     #[derive(Clone, Copy)]
@@ -992,7 +1015,8 @@ mod bundled_cases {
         } else {
             crate::kernel::supervisor::extension_tests::crash_foreground(&state.0, run, false)?;
         }
-        verify_restored(host, receivers, run, kind, &home).await
+        verify_restored(host, receivers, run, kind, &home).await?;
+        stop_extension(host, &home)
     }
 
     async fn verify_restored(
@@ -1005,6 +1029,8 @@ mod bundled_cases {
         let state = host.state::<CoreState>();
         let settings = host.state::<SettingsState>();
         wait_for_stable(home).await?;
+        let rendered = resolve_app_paths(host)?.core_dir.join("run_config.yaml");
+        assert!(!rendered.try_exists()?);
         assert_eq!(state.0.lock().unwrap().kernel(), kind);
         assert!(state
             .0
@@ -1020,7 +1046,7 @@ mod bundled_cases {
         delivered(receivers.mixed, b"one.invalid", &receivers.first)
             .await
             .map_err(io::Error::other)?;
-        stop_extension(host, home)
+        Ok(())
     }
 
     async fn stable(

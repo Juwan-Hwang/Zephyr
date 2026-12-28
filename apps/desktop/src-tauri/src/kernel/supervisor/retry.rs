@@ -756,7 +756,7 @@ impl Standby {
         if let StandbyDelivery::Bundled(plan, _) = &self.delivery {
             // A changed draft is not ours. It will block a future activation,
             // but cannot invalidate the already promoted extension.
-            let _ = plan.retire_run_file();
+            let _ = plan.run_file().retire();
         }
     }
 

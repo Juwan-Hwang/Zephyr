@@ -3,7 +3,7 @@
 //! candidate. All methods are blocking and belong on the blocking pool.
 mod bundled;
 #[cfg(target_os = "linux")]
-pub use bundled::{BundledCheck, BundledDelivery};
+pub use bundled::{BundledCheck, BundledDelivery, BundledRunFile};
 pub use bundled::{BundledImage, BundledLaunch, BundledReplay, BundledSource, OrdinaryLaunch};
 pub(crate) mod codec;
 #[cfg(feature = "singbox")]

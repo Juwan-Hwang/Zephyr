@@ -458,6 +458,10 @@ impl NativeApplying {
 
 #[cfg(target_os = "linux")]
 impl Applying<super::bundled::Binding, super::bundled::Standby> {
+    pub(crate) fn run_file(&self) -> zephyr_kernel_install::recovery::BundledRunFile {
+        self.candidate.checked.run_file().clone()
+    }
+
     pub(crate) fn launch_bundled(
         self,
         store: &mut Store,

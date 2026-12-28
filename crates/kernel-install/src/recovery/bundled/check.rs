@@ -303,7 +303,26 @@ impl BundledCheck {
 /// an exact private copy or recreate a missing one, never displace a draft.
 pub struct BundledDelivery {
     check: BundledCheck,
-    file: Option<ProviderFile>,
+    file: BundledRunFile,
+}
+
+/// The handoff owner retains this receipt even if startup fails after
+/// installing the file but before returning a live process.
+#[derive(Clone)]
+pub struct BundledRunFile {
+    launch: Arc<BundledLaunch>,
+    pin: Arc<std::sync::OnceLock<ProviderFile>>,
+}
+
+impl BundledRunFile {
+    /// Only after confirmed retirement, under the configuration writer.
+    pub fn retire(&self) -> io::Result<()> {
+        if let Some(file) = self.pin.get() {
+            self.launch.confirm()?;
+            file.retire_private(&self.launch.paths().home)?;
+        }
+        Ok(())
+    }
 }
 
 impl BundledCheck {
@@ -323,10 +342,14 @@ impl BundledCheck {
     /// A different draft blocks the operation while the old process is live.
     pub fn bind(self, active: &dyn Fn() -> bool) -> io::Result<BundledDelivery> {
         self.confirm()?;
-        let file = match self.pin(active) {
-            Ok(file) => Some(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        let pin = match self.pin(active) {
+            Ok(file) => std::sync::OnceLock::from(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => std::sync::OnceLock::new(),
             Err(error) => return Err(error),
+        };
+        let file = BundledRunFile {
+            launch: Arc::clone(&self.launch),
+            pin: Arc::new(pin),
         };
         let delivery = BundledDelivery { check: self, file };
         delivery.confirm()?;
@@ -335,14 +358,9 @@ impl BundledCheck {
 }
 
 impl BundledDelivery {
-    /// After extension promotion the encrypted fallback is authoritative.
-    /// A subsequent ordinary activation must be able to install a fresh secret.
-    pub fn retire_run_file(&self) -> io::Result<()> {
-        if let Some(file) = &self.file {
-            self.check.launch.confirm()?;
-            file.retire_private(&self.check.launch.paths().home)?;
-        }
-        Ok(())
+    #[must_use]
+    pub const fn run_file(&self) -> &BundledRunFile {
+        &self.file
     }
 
     /// The caller keeps the private startup file alive through the first
@@ -390,7 +408,7 @@ impl BundledDelivery {
     pub fn confirm(&self) -> io::Result<()> {
         self.check.confirm()?;
         let paths = self.check.launch.paths();
-        if let Some(file) = &self.file {
+        if let Some(file) = self.file.pin.get() {
             file.require_private()?;
             ProviderFile::confirm_batch(std::slice::from_ref(file), &paths.home)
         } else {
@@ -427,7 +445,7 @@ impl BundledDelivery {
             }
         }
         self.confirm()?;
-        if self.file.is_none() {
+        if self.file.pin.get().is_none() {
             let paths = self.check.launch.paths();
             let mut temp = tempfile::NamedTempFile::new_in(&paths.home)?;
             temp.write_all(&self.check.delivered)?;
@@ -452,7 +470,7 @@ impl BundledDelivery {
             if !pinned.same_file(&installed)? {
                 return Err(invalid());
             }
-            self.file = Some(pinned);
+            self.file.pin.set(pinned).map_err(|_existing| invalid())?;
         }
         self.confirm()
     }
@@ -462,7 +480,7 @@ impl BundledDelivery {
         if self.check.files.values().any(|pin| !pin.installed()) {
             return Err(invalid());
         }
-        self.file.as_ref().ok_or_else(invalid)?;
+        self.file.pin.get().ok_or_else(invalid)?;
         self.confirm()?;
         Ok(&self.check.launch)
     }

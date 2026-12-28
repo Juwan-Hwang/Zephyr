@@ -4,7 +4,7 @@
 #[cfg(target_os = "linux")]
 mod check;
 #[cfg(target_os = "linux")]
-pub use check::{BundledCheck, BundledDelivery};
+pub use check::{BundledCheck, BundledDelivery, BundledRunFile};
 mod image;
 #[cfg(target_os = "linux")]
 mod missing;

@@ -853,8 +853,8 @@ impl Restored {
 }
 
 impl Standby {
-    pub(super) fn retire_run_file(&self) -> io::Result<()> {
-        self.delivery.retire_run_file()
+    pub(super) const fn run_file(&self) -> &zephyr_kernel_install::recovery::BundledRunFile {
+        self.delivery.run_file()
     }
 
     pub(crate) fn admit(&self, retiring: Option<super::OwnedPid>) -> io::Result<()> {

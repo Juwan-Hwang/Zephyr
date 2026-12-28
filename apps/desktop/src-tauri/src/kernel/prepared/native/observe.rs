@@ -233,6 +233,10 @@ fn finish(
                 }
                 Ok(())
             })?;
+            #[cfg(target_os = "linux")]
+            if let Some(file) = window.rolled_back_file() {
+                let _ = lifecycle.with_config(|| Ok(file.retire()));
+            }
             super::startup::released(app, &mut store, restored)?;
             notify(app, change, "rolled_back");
         }

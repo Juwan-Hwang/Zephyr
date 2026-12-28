@@ -11,6 +11,7 @@ enum Evidence {
         Box<(
             super::bundled::Observation,
             crate::kernel::providers::recovery::Binding,
+            zephyr_kernel_install::recovery::BundledRunFile,
         )>,
     ),
     Native(NativeObservation),
@@ -78,13 +79,24 @@ impl StabilityWindow {
     pub(crate) fn bundled(
         live: &super::bundled::Restored,
         binding: crate::kernel::providers::recovery::Binding,
+        file: zephyr_kernel_install::recovery::BundledRunFile,
     ) -> Option<Self> {
         Self::begin(
             &live.child,
             live.owner,
             live.snapshot,
-            Evidence::Bundled(Box::new((live.observation.clone(), binding))),
+            Evidence::Bundled(Box::new((live.observation.clone(), binding, file))),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn rolled_back_file(
+        &self,
+    ) -> Option<&zephyr_kernel_install::recovery::BundledRunFile> {
+        match &self.evidence {
+            Evidence::Bundled(proof) => Some(&proof.2),
+            Evidence::Native(_) | Evidence::Routed(_) | Evidence::Managed { .. } => None,
+        }
     }
 
     #[cfg(target_os = "linux")]
