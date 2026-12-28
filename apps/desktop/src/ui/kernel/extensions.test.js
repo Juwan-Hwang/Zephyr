@@ -79,6 +79,25 @@ it('shows failed installs without exposing details and keeps retry available', a
     dispose();
 });
 
+it('blocks downloads independently of helper support and preserves local removal and repair state', async () => {
+    const { appStore } = await import('../state.js');
+    const root = mount();
+    appStore.set('kernelInfo', { disconnectProtection: 'required_unavailable' });
+    api.list.mockResolvedValue([{ kind: 'new' }, { kind: 'broken', inventoryIssue: true }, { kind: 'local', installed: true }]);
+    const dispose = initKernelExtensions();
+    await vi.waitFor(() => expect(root.children).toHaveLength(3));
+    const [add, repair, remove] = root.querySelectorAll('button');
+    expect(add.disabled).toBe(true);
+    expect(remove.disabled).toBe(false);
+    add.click();
+    expect(api.install).not.toHaveBeenCalled();
+    appStore.set('kernelInfo', { disconnectProtection: 'unsupported' });
+    expect(add.disabled).toBe(false);
+    expect(repair.disabled).toBe(true);
+    dispose();
+    appStore.set('kernelInfo', null);
+});
+
 it('requires a local build to enable and allows revocation after removal', async () => {
     const { appStore } = await import('../state.js');
     const root = mount();

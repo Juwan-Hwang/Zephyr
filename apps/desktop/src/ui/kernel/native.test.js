@@ -22,6 +22,20 @@ function button() {
     return /** @type {HTMLButtonElement} */ (document.getElementById('kernel-run-native'));
 }
 
+it('does not open the native picker when required protection is unavailable', async () => {
+    const { appStore } = await import('../state.js');
+    const control = button();
+    appStore.set('kernelInfo', { disconnectProtection: 'required_unavailable' });
+    const dispose = initNativeKernelAction();
+    expect(control.disabled).toBe(true);
+    control.click();
+    expect(api.preview).not.toHaveBeenCalled();
+    appStore.set('kernelInfo', { disconnectProtection: 'unsupported' });
+    expect(control.disabled).toBe(false);
+    dispose();
+    appStore.set('kernelInfo', null);
+});
+
 it('checks and activates only the opaque plan returned by the host', async () => {
     const control = button();
     api.preview.mockResolvedValue({ operationId: 'operation' });

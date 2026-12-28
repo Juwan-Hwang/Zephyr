@@ -39,6 +39,20 @@ it('only shows observed local evidence for native documents', () => {
         .toMatchObject({ profile: 'Native configuration', evidence: 'Local listeners verified · 2' });
 });
 
+it('distinguishes a blocked start from an unsupported feature and never infers system protection', () => {
+    document.body.innerHTML = '<dl id="kernel-status"><dd data-kernel-status="protection"></dd></dl>';
+    setLanguage('en');
+    initKernelStatus();
+    appStore.set('kernelInfo', { ...live, disconnectProtection: 'unsupported' });
+    expect(document.body.textContent).toBe(translations.en.kernelProtectionUnsupported);
+    appStore.set('kernelInfo', { ...live, run: null, disconnectProtection: 'required_unavailable' });
+    expect(document.body.textContent).toBe(translations.en.kernelProtectionBlocked);
+    setLanguage('zh');
+    expect(document.body.textContent).toBe(translations.zh.kernelProtectionBlocked);
+    appStore.set('kernelInfo', { ...live, disconnectProtection: 'protected' });
+    expect(document.body.textContent).toBe(translations.zh.kernelUnconfirmed);
+});
+
 it('replaces metadata together on session updates and repaints translated labels without IPC', () => {
     document.body.innerHTML = '<dl id="kernel-status"><dd data-kernel-status="current"></dd><dd data-kernel-status="profile"></dd><dd data-kernel-status="fallback"></dd><dd data-kernel-status="evidence"></dd></dl>';
     setLanguage('en');

@@ -186,6 +186,13 @@ pub(crate) const SELECTABLE: [KernelKind; 3] = KernelKind::ALL;
 pub(crate) const SELECTABLE: [KernelKind; 2] = [KernelKind::Mihomo, KernelKind::SingBox];
 
 #[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DisconnectProtection {
+    Unsupported,
+    RequiredUnavailable,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct KernelInfo {
     families: [Family; SELECTABLE.len()],
@@ -212,6 +219,7 @@ pub(crate) struct KernelInfo {
     /// Opt-in for future starts, independent of the current delivery.
     #[serde(skip_serializing_if = "Option::is_none")]
     node_federation: Option<bool>,
+    disconnect_protection: Option<DisconnectProtection>,
     runtime_unconfirmed: bool,
     diagnostic_count: Option<usize>,
 }
@@ -234,6 +242,7 @@ impl KernelInfo {
             evidence: Evidence::Unconfirmed,
             native: false,
             node_federation: None,
+            disconnect_protection: None,
             #[cfg(target_os = "linux")]
             federated: core
                 .process()
@@ -293,12 +302,19 @@ impl KernelInfo {
         active_profile: Option<String>,
         state: &CoreState,
     ) -> Result<(), &'static str> {
-        #[cfg(target_os = "linux")]
         {
             use tauri::Manager as _;
             let settings = app.state::<crate::SettingsState>();
             let guard = settings.0.try_lock().map_err(|_busy| "busy")?;
-            self.node_federation = Some(guard.node_federation == Some(true));
+            self.disconnect_protection = Some(if guard.protect_during_disconnect {
+                DisconnectProtection::RequiredUnavailable
+            } else {
+                DisconnectProtection::Unsupported
+            });
+            #[cfg(target_os = "linux")]
+            {
+                self.node_federation = Some(guard.node_federation == Some(true));
+            }
         }
         let Some(profile) = active_profile else {
             self.profile_override_known = !self.runtime_unconfirmed;

@@ -24,12 +24,17 @@ export function initKernelExtensions() {
     let timer;
 
     const syncGrant = () => {
-        if (!toggle || !federation || disposed) return;
+        if (disposed) return;
         const info = appStore.get('kernelInfo');
+        const blocked = info?.disconnectProtection === 'required_unavailable';
+        for (const button of root.querySelectorAll('button[data-action="install"]')) {
+            if (button instanceof HTMLButtonElement) button.disabled = blocked || button.dataset.unavailable === 'true' || button.dataset.pending === 'true';
+        }
+        if (!toggle || !federation) return;
         federation.hidden = typeof info?.nodeFederation !== 'boolean';
         toggle.checked = info?.nodeFederation === true;
         toggle.disabled = saving || federation.hidden || info?.runtimeUnconfirmed !== false
-            || info?.profileOverrideKnown !== true || (!installed && !toggle.checked);
+            || info?.profileOverrideKnown !== true || ((!installed || blocked) && !toggle.checked);
     };
     const changeGrant = async () => {
         if (!toggle || toggle.disabled || saving) return;
@@ -59,7 +64,6 @@ export function initKernelExtensions() {
             const rows = await listKernels();
             if (!Array.isArray(rows) || disposed) return;
             installed = rows.some(row => row?.federationHelper === true && row.installed === true && !row.inventoryIssue);
-            syncGrant();
             root.replaceChildren();
             for (const row of rows) {
                 if (!row || row.bundled || typeof row.kind !== 'string') continue;
@@ -105,13 +109,14 @@ export function initKernelExtensions() {
                 } else {
                     action.dataset.action = 'install';
                     action.textContent = t('kernelExtInstall');
-                    action.disabled = Boolean(row.inventoryIssue);
+                    action.dataset.unavailable = String(Boolean(row.inventoryIssue));
                 }
                 line.append(details, action);
                 root.append(line);
                 if (['downloading', 'verifying', 'publishing', 'inspecting'].includes(progress)) polling = true;
                 else if (ticket) tickets.delete(row.kind);
             }
+            syncGrant();
         } catch {
             if (!disposed) showNotification(t('kernelExtInventoryError'), 'error');
         } finally {
@@ -124,10 +129,11 @@ export function initKernelExtensions() {
     /** @param {MouseEvent} event */
     const click = async (event) => {
         const target = event.target instanceof Element ? event.target.closest('button[data-action][data-kind]') : null;
-        if (!(target instanceof HTMLButtonElement)) return;
+        if (!(target instanceof HTMLButtonElement) || target.disabled) return;
         const kind = target.dataset.kind;
         const action = target.dataset.action;
         if (!kind || !action) return;
+        target.dataset.pending = 'true';
         target.disabled = true;
         try {
             if (action === 'install') tickets.set(kind, await installKernel(kind));
@@ -140,7 +146,9 @@ export function initKernelExtensions() {
         } catch {
             showNotification(t('kernelExtOperationError'), 'error');
         } finally {
+            delete target.dataset.pending;
             target.disabled = false;
+            syncGrant();
         }
     };
     const off = Bus.on(Events.KERNEL_INVENTORY_CHANGED, render);

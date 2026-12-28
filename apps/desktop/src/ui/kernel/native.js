@@ -1,6 +1,7 @@
 import { activateNativeKernel, preflightNativeKernel, previewNativeKernel } from '../../kernel-client.js';
 import { t } from '../../i18n.js';
 import { showNotification } from '../notifications.js';
+import { appStore } from '../state.js';
 
 /** Run an explicitly selected native document through its host-owned checks. */
 export function initNativeKernelAction() {
@@ -8,8 +9,13 @@ export function initNativeKernelAction() {
     if (!(button instanceof HTMLButtonElement)) return () => {};
 
     let active = false;
+    const sync = () => {
+        button.disabled = active || appStore.get('kernelInfo')?.disconnectProtection === 'required_unavailable';
+    };
+    const unwatch = appStore.watchEach('kernelInfo', sync);
+    sync();
     const run = async () => {
-        if (active) return;
+        if (button.disabled || active) return;
         active = true;
         button.disabled = true;
         try {
@@ -22,10 +28,13 @@ export function initNativeKernelAction() {
             showNotification(t('kernelNativeFailed'), 'error');
         } finally {
             active = false;
-            button.disabled = false;
+            sync();
         }
     };
 
     button.addEventListener('click', run);
-    return () => button.removeEventListener('click', run);
+    return () => {
+        unwatch();
+        button.removeEventListener('click', run);
+    };
 }

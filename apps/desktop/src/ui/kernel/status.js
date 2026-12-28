@@ -46,7 +46,10 @@ export function initKernelStatus() {
     const root = document.getElementById('kernel-status');
     if (!root) return;
     const render = () => {
-        const status = kernelStatus(appStore.get('kernelInfo'));
+        const info = appStore.get('kernelInfo');
+        const protection = info?.disconnectProtection === 'required_unavailable' ? t('kernelProtectionBlocked')
+            : info?.disconnectProtection === 'unsupported' ? t('kernelProtectionUnsupported') : t('kernelUnconfirmed');
+        const status = { ...kernelStatus(info), protection };
         for (const [field, value] of Object.entries(status)) {
             const element = root.querySelector('[data-kernel-status="' + field + '"]');
             if (element) element.textContent = value;
