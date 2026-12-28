@@ -431,6 +431,9 @@ impl BundledPlan {
             .ok_or(Issue::RebuildProfile)?
             .original
             .clone();
+        let providers::Selections::Profile(remembered) = &request.input.selections else {
+            return Err(Issue::Selection);
+        };
         let target = bundled::TargetInput {
             root: paths.app_data_dir.join("kernels"),
             launch,
@@ -443,6 +446,7 @@ impl BundledPlan {
             secret: request.input.secret.clone(),
             proxy,
             controller_port: request.input.controller_port,
+            remembered: remembered.clone(),
             speed: request.input.speed.clone(),
         };
         let (fallback, _) =
@@ -543,6 +547,7 @@ impl BundledPlan {
                 .and_then(|pending| {
                     pending.preflight_bundled(
                         &mut store,
+                        retiring,
                         &FallbackCheck {
                             key: &key,
                             root: &home,

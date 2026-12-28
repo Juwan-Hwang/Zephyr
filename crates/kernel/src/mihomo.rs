@@ -293,7 +293,6 @@ impl Mihomo {
 /// A node-only memory is usable only in a single source selector. Never
 /// infer intent from a synthetic GLOBAL, a diagnostic group or a default
 /// chosen by a translator after it dropped another group.
-#[cfg(any(feature = "singbox", feature = "xray"))]
 pub(crate) fn remembered_group<'a>(
     source: &'a serde_yaml::Value,
     member: &str,
@@ -314,9 +313,72 @@ pub(crate) fn remembered_group<'a>(
     found
 }
 
+/// Resolve a fresh profile against its declared manual selectors, never the
+/// synthetic GLOBAL group or a cached choice from another profile.
+#[must_use]
+pub fn profile_selectors(
+    source: &serde_yaml::Value,
+    diagnostic: bool,
+    saved: Option<(Option<&str>, &str)>,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let mut pins = std::collections::BTreeMap::new();
+    let mut wanted = match saved {
+        Some((group, node)) => Some((
+            group.or_else(|| remembered_group(source, node, diagnostic))?,
+            node,
+        )),
+        None => None,
+    };
+    if let Some(groups) = source.get("proxy-groups") {
+        for entry in groups.as_sequence()? {
+            let name = entry.get("name")?.as_str()?;
+            if (diagnostic && name == speed::GROUP) || entry.get("type")?.as_str()? != "select" {
+                continue;
+            }
+            let members = entry.get("proxies")?.as_sequence()?;
+            let member = if let Some((_, node)) = wanted.filter(|(group, _)| *group == name) {
+                if members
+                    .iter()
+                    .filter(|item| item.as_str() == Some(node))
+                    .count()
+                    != 1
+                {
+                    return None;
+                }
+                wanted = None;
+                node
+            } else {
+                members.first()?.as_str()?
+            };
+            if pins.insert(name.to_owned(), member.to_owned()).is_some() {
+                return None;
+            }
+        }
+    }
+    wanted.is_none().then_some(pins)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_selectors_keep_order_and_reject_ambiguous_or_missing_pins(
+    ) -> Result<(), serde_yaml::Error> {
+        let doc = serde_yaml::from_str("proxy-groups: [{name: A, type: select, proxies: [x, y]}, {name: B, type: select, proxies: [z, y]}]")?;
+        assert_eq!(
+            profile_selectors(&doc, false, Some((Some("A"), "y"))),
+            Some(std::collections::BTreeMap::from([
+                ("A".into(), "y".into()),
+                ("B".into(), "z".into())
+            ]))
+        );
+        assert!(profile_selectors(&doc, false, Some((None, "z"))).is_some());
+        for pin in [(None, "y"), (Some("A"), "z"), (Some("GLOBAL"), "x")] {
+            assert!(profile_selectors(&doc, false, Some(pin)).is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn controller_and_bound_port_can_precede_initial_route_dispatch() {

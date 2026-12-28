@@ -346,7 +346,7 @@ impl Observation {
             proxy: saved.proxy,
             overlay: saved.overlay,
             speed: saved.text.speed.as_deref().cloned(),
-            topology: topology(&self.choices)?,
+            topology: Some(topology(&self.choices)?),
             selections: self.choices.selections(),
         };
         let bound = binding.encode()?;
@@ -398,6 +398,7 @@ pub(crate) struct TargetInput {
     pub(crate) secret: String,
     pub(crate) proxy: ProxyEndpoint,
     pub(crate) controller_port: u16,
+    pub(crate) remembered: Option<(Option<String>, String)>,
     pub(crate) speed: Option<Speed>,
 }
 
@@ -418,6 +419,7 @@ pub(crate) fn prepare_target(
         secret,
         proxy,
         controller_port: port,
+        remembered,
         speed,
     } = target;
     if snapshot.run.session == [0; 16]
@@ -433,7 +435,17 @@ pub(crate) fn prepare_target(
         return Err(stale());
     }
     let mode = zephyr_kernel::mihomo::profile_mode(text.delivered()).ok_or_else(stale)?;
-    let yaml = serde_yaml::from_str(text.delivered()).map_err(|_yaml| stale())?;
+    let mut yaml: serde_yaml::Value =
+        serde_yaml::from_str(text.delivered()).map_err(|_yaml| stale())?;
+    yaml.apply_merge().map_err(|_merge| stale())?;
+    let selections = zephyr_kernel::mihomo::profile_selectors(
+        &yaml,
+        speed.is_some(),
+        remembered
+            .as_ref()
+            .map(|(group, node)| (group.as_deref(), node.as_str())),
+    )
+    .ok_or_else(stale)?;
     let dns = EffectiveDns::read(&yaml, false);
     let pool = dns
         .checked_pool(&root, &launch.paths().home)
@@ -448,9 +460,10 @@ pub(crate) fn prepare_target(
         mode,
         overlay: false,
         speed,
-        topology: [0; 32],
-        selections: BTreeMap::new(),
+        topology: None,
+        selections,
     };
+    listeners(&text, &binding)?;
     let context = binding.encode()?;
     let source = BundledSource {
         profile: &profile,
@@ -501,7 +514,7 @@ pub struct Binding {
     pub(crate) mode: Mode,
     overlay: bool,
     pub(crate) speed: Option<Speed>,
-    topology: [u8; 32],
+    topology: Option<[u8; 32]>,
     selections: BTreeMap<String, String>,
 }
 
@@ -562,7 +575,8 @@ impl Fallback {
         self.check.seal(&source, key, id)
     }
 
-    pub(crate) fn verify_for_admission(&self) -> io::Result<()> {
+    pub(crate) fn verify_for_admission(&self, retiring: Option<super::OwnedPid>) -> io::Result<()> {
+        super::native::check_listeners(&listeners(&self.text, &self.binding)?, retiring)?;
         self.check.confirm()
     }
 
@@ -828,10 +842,12 @@ impl Standby {
             return Err(stale());
         }
         let observed_topology = topology(&sample.choices)?;
-        let (target_topology, target_selections) = if expected.topology == [0; 32] {
-            (observed_topology, sample.choices.selections())
+        let (target_topology, target_selections) = if let Some(saved) = expected.topology {
+            (saved, expected.selections.clone())
         } else {
-            (expected.topology, expected.selections.clone())
+            let mut selections = sample.choices.selections();
+            selections.extend(expected.selections.clone());
+            (observed_topology, selections)
         };
         if observed_topology != target_topology {
             return Err(stale());

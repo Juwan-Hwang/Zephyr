@@ -674,7 +674,7 @@ async fn official_managed_profile_round_trip_preserves_the_original_route() -> T
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and the pinned Linux Xray build"]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
 async fn official_managed_profile_activation_to_bundled_mihomo_keeps_old_session_on_preflight_failure(
 ) -> TestResult {
     use super::super::profile;
@@ -687,6 +687,13 @@ async fn official_managed_profile_activation_to_bundled_mihomo_keeps_old_session
     startup::wait_for_ordinary(host).await?;
     init_prism(host).await?;
     let paths = resolve_app_paths(host)?;
+    let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+    fs::copy(
+        Path::new(&releases).join("mihomo"),
+        paths
+            .core_dir
+            .join(crate::core_manager::core::core_process::core_binary_name()),
+    )?;
     let first = TcpListener::bind("127.0.0.1:0").await?;
     let second = TcpListener::bind("127.0.0.1:0").await?;
     let mixed = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
@@ -695,12 +702,7 @@ async fn official_managed_profile_activation_to_bundled_mihomo_keeps_old_session
         first.local_addr()?.port(),
         second.local_addr()?.port(),
     );
-    let next = selector_source(
-        mixed,
-        second.local_addr()?.port(),
-        first.local_addr()?.port(),
-    )
-    .replace("'MATCH,Pick'", "'NETWORK,UDP,REJECT','MATCH,Pick'");
+    let next = previous.replace("'MATCH,Pick'", "'NETWORK,UDP,REJECT','MATCH,Pick'");
     fs::write(paths.profiles_dir.join("test.yaml"), &previous)?;
     fs::write(paths.profiles_dir.join("next.yaml"), &next)?;
     let metadata = paths.profiles_dir.join("metadata.json");
@@ -711,6 +713,10 @@ async fn official_managed_profile_activation_to_bundled_mihomo_keeps_old_session
 
     let settings = host.state::<SettingsState>();
     settings.0.lock().unwrap().kernel.kind = KernelKind::Xray;
+    settings.0.lock().unwrap().last_proxy_selection.insert(
+        "next.yaml".to_owned(),
+        r#"{"group":"Pick","node":"aa"}"#.to_owned(),
+    );
     let original = profile::start(host.clone(), "test.yaml".to_owned(), user_stop_count())
         .await
         .map_err(|issue| io::Error::other(format!("initial {issue:?}")))?

@@ -330,10 +330,11 @@ impl Reservation<super::bundled::Binding, super::bundled::Fallback> {
     pub(crate) fn preflight_bundled(
         self,
         store: &mut Store,
+        retiring: Option<super::OwnedPid>,
         check: &FallbackCheck<'_>,
     ) -> io::Result<Ready<super::bundled::Binding, super::bundled::Fallback>> {
         self.preflight_with(store, check, |fallback| {
-            fallback.verify_for_admission().map(|()| None)
+            fallback.verify_for_admission(retiring).map(|()| None)
         })
     }
 }
