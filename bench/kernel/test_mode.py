@@ -11,6 +11,7 @@ import threading
 import time
 import tomllib
 import unittest
+from unittest.mock import Mock, patch
 
 from baseline import config
 from loopback import HOST, TIMEOUT, receiver, request, tunnel
@@ -25,6 +26,53 @@ def change(port, method, path, body):
         with client.getresponse() as response:
             if response.status != 204:
                 raise ValueError(f'controller refused {method} with {response.status}')
+
+
+def initial_routes_loaded(configs):
+    # Match mihomo::initial_routes_loaded for a fresh v1.19.35 process only.
+    # Proxies and rules are visible before OnRunning; reloads can retain old values.
+    interval = configs.get('geo-update-interval')
+    return (type(interval) is int and -(2**63) <= interval < 2**63 and interval != 0
+            or configs.get('geo-auto-update') is True)
+
+
+def wait_for_closed_routes(child, control, proxy, rules):
+    deadline = time.monotonic() + 45
+    while child.poll() is None and time.monotonic() < deadline:
+        try:
+            configs = controller(control, '/configs')
+            ports_closed = [configs.get(key) for key in ('port', 'socks-port', 'mixed-port')]
+            if any(type(port) is not int or port != 0 for port in ports_closed):
+                raise AssertionError('unexpected open inbound before route verification')
+            if (initial_routes_loaded(configs) and proxy in controller(control, '/proxies')['proxies']
+                    and len(controller(control, '/rules')['rules']) == rules):
+                return
+        except OSError:
+            pass
+        time.sleep(.01)
+    raise AssertionError('controller-only startup failed')
+
+
+class InitialRoutes(unittest.TestCase):
+    def test_visible_rules_do_not_authorize_early_opening(self):
+        closed = {'port': 0, 'socks-port': 0, 'mixed-port': 0}
+        intervals = iter([0, False, '24', 24])
+
+        def read(_port, path):
+            if path == '/configs':
+                return {**closed, 'geo-update-interval': next(intervals)}
+            return {'/proxies': {'proxies': {'A': {}}}, '/rules': {'rules': [{}, {}]}}[path]
+
+        child = Mock()
+        child.poll.return_value = None
+        with patch(__name__ + '.controller', side_effect=read):
+            wait_for_closed_routes(child, 1, 'A', 2)
+        self.assertEqual(child.poll.call_count, 4)
+        self.assertTrue(initial_routes_loaded({'geo-auto-update': True}))
+        for key in closed:
+            with patch(__name__ + '.controller', return_value={**closed, key: 1080}):
+                with self.assertRaisesRegex(AssertionError, 'open inbound'):
+                    wait_for_closed_routes(child, 1, 'A', 2)
 
 
 @unittest.skipUnless(os.environ.get('ZEPHYR_RELEASE_DIR'), 'requires pinned Linux archive')
@@ -59,20 +107,7 @@ class Mode(unittest.TestCase):
                 with subprocess.Popen([binary, '-d', '.', '-f', 'closed.yaml'], cwd=directory,
                                       env={}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
                     try:
-                        deadline = time.monotonic() + 45
-                        while child.poll() is None and time.monotonic() < deadline:
-                            try:
-                                self.assertEqual(controller(control, '/configs')['mixed-port'], 0)
-                                # The API can answer before the core finishes
-                                # installing its routing table and listeners.
-                                if ('A' in controller(control, '/proxies')['proxies'] and
-                                        len(controller(control, '/rules')['rules']) == 2):
-                                    break
-                            except OSError:
-                                pass
-                            time.sleep(.01)
-                        else:
-                            self.fail('controller-only startup failed')
+                        wait_for_closed_routes(child, control, 'A', 2)
                         change(control, 'PATCH', '/configs', json.loads((directory / 'ports.json').read_text()))
                         with tunnel(mixed, direct.port) as client:
                             self.assertEqual(request(client), expected)
@@ -117,16 +152,7 @@ class Mode(unittest.TestCase):
                     worker = threading.Thread(target=first_flow)
                     worker.start()
                     try:
-                        deadline = time.monotonic() + 45
-                        while process.poll() is None and time.monotonic() < deadline:
-                            try:
-                                if 'choice' in controller(control, '/proxies')['proxies']:
-                                    break
-                            except OSError:
-                                pass
-                            time.sleep(.01)
-                        else:
-                            self.fail('controller-only startup failed')
+                        wait_for_closed_routes(process, control, 'choice', len(source['rules']))
                         self.assertEqual(controller(control, '/configs')['mode'], 'direct')
                         self.assertEqual(controller(control, '/configs')['mixed-port'], 0)
                         change(control, 'PUT', '/proxies/' + group, {'name': target})
