@@ -385,6 +385,8 @@ struct BundledPlan {
     ticket: AdmissionTicket<PreparedChange, super::NativeDraft>,
     base: Base,
     request: Arc<managed::Request>,
+    profile_file: zephyr_kernel_install::ProviderFile,
+    profiles_dir: std::path::PathBuf,
     candidate: Candidate<bundled::Binding, bundled::Fallback>,
 }
 
@@ -406,6 +408,12 @@ impl BundledPlan {
         let key =
             crate::core_manager::core::crypto::kernel_snapshot_key().ok_or(Issue::Recovery)?;
         let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
+        let (source, profile_file) =
+            cold::read_profile(&paths.profiles_dir, &request.profile, &|| true)
+                .map_err(|_error| Issue::Stale)?;
+        if <[u8; 32]>::from(Sha256::digest(source.as_bytes())) != request.source_revision {
+            return Err(Issue::Stale);
+        }
         let exe = core_process::get_core_exe_path(app).map_err(|_path| Issue::Unavailable)?;
         let launch = Arc::new(
             BundledLaunch::verify(&paths.core_dir, &exe, &[], &|| true)
@@ -452,6 +460,8 @@ impl BundledPlan {
             ticket,
             base,
             request,
+            profile_file,
+            profiles_dir: paths.profiles_dir,
             candidate,
         })
     }
@@ -470,6 +480,9 @@ impl BundledPlan {
             crate::core_manager::core::crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
         let base = self.base;
         let request = self.request;
+        self.profile_file
+            .revalidate(&self.profiles_dir, &|| !user_stopped_since(base.stop_epoch))
+            .map_err(|_error| HandoffError::Admission(Issue::Stale.into()))?;
         let pending = Arc::new(std::sync::atomic::AtomicBool::new(
             request.activation.is_some(),
         ));
@@ -539,26 +552,47 @@ impl BundledPlan {
                 })
                 .map_err(|_error| HandoffError::Transition(Failure::Frozen))?,
         );
-        let lifecycle_guard = tokio::runtime::Handle::current()
-            .block_on(Lifecycle::acquire(app))
-            .map_err(|issue| HandoffError::Admission(issue.into()))?;
-        let mut applying = lifecycle_guard
-            .with_config(|| {
-                origin.reconfirm()?;
-                let current = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
-                if origin.current(&current)? != host.snapshot() {
-                    return Err(Issue::Stale.into());
+        let lifecycle_guard =
+            match tokio::runtime::Handle::current().block_on(Lifecycle::acquire(app)) {
+                Ok(guard) => guard,
+                Err(issue) => {
+                    if let Some(unused) = reserved.take() {
+                        unused
+                            .cancel(&mut store)
+                            .map_err(|_error| Failure::Frozen)?;
+                    }
+                    return Err(HandoffError::Admission(issue.into()));
                 }
-                drop(current);
-                self.ticket.admit().map_err(Issue::from)?;
-                Ok(reserved
-                    .take()
-                    .ok_or(Issue::Stale)?
-                    .begin(&mut store, retiring)
-                    .map_err(|_error| Issue::Recovery)?)
-            })
-            .map_err(HandoffError::Admission)?;
+            };
+        let admission = lifecycle_guard.with_config(|| {
+            self.profile_file
+                .revalidate(&self.profiles_dir, &|| !stopping())
+                .map_err(|_error| Issue::Stale)?;
+            origin.reconfirm()?;
+            let current = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
+            if origin.current(&current)? != host.snapshot() {
+                return Err(Issue::Stale.into());
+            }
+            drop(current);
+            self.ticket.admit().map_err(Issue::from)?;
+            Ok(reserved
+                .take()
+                .ok_or(Issue::Stale)?
+                .begin(&mut store, retiring)
+                .map_err(|_error| Issue::Recovery)?)
+        });
         drop(lifecycle_guard);
+        let mut applying = match admission {
+            Ok(applying) => applying,
+            Err(issue) => {
+                if let Some(unused) = reserved.take() {
+                    unused
+                        .cancel(&mut store)
+                        .map_err(|_error| Failure::Frozen)?;
+                }
+                return Err(HandoffError::Admission(issue.into()));
+            }
+        };
         startup::handoff(app);
         let standby = applying.take_standby();
         let change = applying.change();
@@ -566,10 +600,11 @@ impl BundledPlan {
         if let Ok(live) = started {
             let run = live.owner.run;
             let published = host.publish_with(live, ()).is_ok();
-            let settings_committed = request
-                .activation
-                .as_ref()
-                .is_none_or(|_| commit_profile_activation(app, &request).is_ok());
+            let settings_committed = published
+                && request
+                    .activation
+                    .as_ref()
+                    .is_none_or(|_| commit_profile_activation(app, &request).is_ok());
             if published && settings_committed {
                 pending.store(false, std::sync::atomic::Ordering::Release);
                 let journal = store.read().map_err(|_disk| Failure::Frozen)?;
