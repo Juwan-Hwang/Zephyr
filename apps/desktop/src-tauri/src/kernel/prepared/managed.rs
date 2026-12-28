@@ -196,6 +196,7 @@ impl Operation {
         app: &AppHandle,
         expected: Option<&crate::kernel::commands::ExpectedRun>,
     ) -> Result<Self, Issue> {
+        super::native::startup::require_network(app).map_err(|_guard| Issue::Unconfirmed)?;
         let base = Base::read(app)?;
         if expected.is_some_and(|seen| base.run.is_none_or(|run| !seen.matches(run))) {
             return Err(Issue::Stale);

@@ -436,6 +436,7 @@ pub(crate) async fn check_kernel_update(
     app: AppHandle,
     kind: KernelKind,
 ) -> Result<ReleaseHint, &'static str> {
+    super::prepared::native::startup::require_network(&app)?;
     let store = app.state::<Installations>();
     let request = uuid::Uuid::new_v4();
     {
@@ -469,6 +470,7 @@ fn subscribe(
     kind: KernelKind,
     latest_tag: Option<String>,
 ) -> Result<(uuid::Uuid, watch::Receiver<bool>), &'static str> {
+    super::prepared::native::startup::require_network(&app)?;
     let plan = pinned_plan(kind).map_err(|_error| "KERNEL_NO_EXTENSION")?;
     if renderer_supports(kind, &plan.version) != Compatibility::Supported {
         return Err("KERNEL_RENDERER_UNSUPPORTED");

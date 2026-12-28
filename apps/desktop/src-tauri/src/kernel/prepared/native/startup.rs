@@ -18,13 +18,17 @@ enum Status {
     Extension,
     Stopped,
     Repair,
+    ProtectionUnavailable,
 }
 
 pub(crate) struct Startup(watch::Sender<Status>);
 
 impl Startup {
     fn can_enter(&self) -> bool {
-        !matches!(*self.0.borrow(), Status::Checking | Status::Repair)
+        matches!(
+            *self.0.borrow(),
+            Status::Ordinary | Status::Stopped | Status::Extension
+        )
     }
 
     // After journal promotion there is no longer a rollback claim. A failed
@@ -47,6 +51,14 @@ impl Default for Startup {
 }
 
 pub(crate) fn begin(app: &AppHandle, settings_authoritative: bool) {
+    // No independent platform guard has yet supplied verifiable evidence.
+    // Decide before journal recovery, which can itself start a process.
+    if require_network(app).is_err() {
+        app.state::<Startup>()
+            .0
+            .send_replace(Status::ProtectionUnavailable);
+        return;
+    }
     let handle = app.clone();
     let worker = app.clone();
     let stop_epoch = user_stop_count();
@@ -70,6 +82,19 @@ pub(crate) fn begin(app: &AppHandle, settings_authoritative: bool) {
     });
 }
 
+pub(crate) fn require_network(app: &AppHandle) -> Result<(), &'static str> {
+    let settings = app.state::<crate::SettingsState>();
+    let strict = settings
+        .0
+        .lock()
+        .map_err(|_lock| "KERNEL_SETTINGS_UNAVAILABLE")?
+        .protect_during_disconnect;
+    if strict {
+        return Err("KERNEL_PROTECTION_UNAVAILABLE");
+    }
+    Ok(())
+}
+
 /// Only wait outside lifecycle ownership. A failed worker must not authorize
 /// ordinary startup by merely dropping the sender.
 pub(crate) async fn wait_for_scheduler(app: &AppHandle) -> bool {
@@ -80,7 +105,8 @@ async fn settled(mut rx: watch::Receiver<Status>, scheduler: bool) -> bool {
     let result = rx
         .wait_for(|state| *state != Status::Checking && (!scheduler || *state != Status::Repair))
         .await;
-    matches!(result, Ok(status) if scheduler || *status == Status::Ordinary)
+    matches!(result, Ok(status) if *status == Status::Ordinary
+        || (scheduler && matches!(*status, Status::Stopped | Status::Extension)))
 }
 
 const BLOCKED: &str = "Kernel requires a prepared handoff or recovery";
@@ -462,6 +488,15 @@ mod tests {
         fresh.published(Ok(())).unwrap();
         assert!(fresh.can_enter());
         assert!(settled(fresh.0.subscribe(), false).await);
+    }
+
+    #[tokio::test]
+    async fn unavailable_protection_blocks_both_starts_and_background_network() {
+        let gate = Startup::default();
+        gate.0.send_replace(Status::ProtectionUnavailable);
+        assert!(!gate.can_enter());
+        assert!(!settled(gate.0.subscribe(), false).await);
+        assert!(!settled(gate.0.subscribe(), true).await);
     }
 
     #[tokio::test]

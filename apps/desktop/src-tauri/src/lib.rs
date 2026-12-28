@@ -1850,6 +1850,7 @@ fn keep_backend_owned(next: &mut Settings, current: &Settings) {
     // A stale full UI snapshot cannot undo a confirmed kernel preference.
     next.kernel = current.kernel;
     next.node_federation = current.node_federation;
+    next.protect_during_disconnect = current.protect_during_disconnect;
     next.last_config.clone_from(&current.last_config);
     next.last_proxy_selection
         .clone_from(&current.last_proxy_selection);
@@ -4006,6 +4007,7 @@ mod tests {
         };
         current.kernel.kind = zephyr_kernel::KernelKind::SingBox;
         current.node_federation = Some(false);
+        current.protect_during_disconnect = true;
         next.node_federation = Some(true);
         current.last_config = Some("b.yaml".to_owned());
         next.last_proxy_selection
@@ -4015,6 +4017,7 @@ mod tests {
         keep_backend_owned(&mut next, &current);
         assert_eq!(next.kernel, current.kernel);
         assert_eq!(next.node_federation, current.node_federation);
+        assert!(next.protect_during_disconnect);
         assert_eq!(next.last_config.as_deref(), Some("b.yaml"));
         assert_eq!(
             next.subscription_user_agent.as_deref(),

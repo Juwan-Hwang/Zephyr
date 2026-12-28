@@ -534,6 +534,7 @@ pub(crate) async fn probe_kernel(
     node: usize,
 ) -> Result<zephyr_kernel::comparison::Report, Issue> {
     require_main(&window)?;
+    native::startup::require_network(&app).map_err(|_guard| Issue::Unconfirmed)?;
     #[cfg(target_os = "linux")]
     {
         comparison::probe(
