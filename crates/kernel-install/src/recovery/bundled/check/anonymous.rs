@@ -17,6 +17,13 @@ fn descriptor(file: &File) -> String {
     format!("/proc/self/fd/{}", file.as_raw_fd())
 }
 
+// Some FUSE servers acknowledge linkat and fsync, then delete the linked
+// O_TMPFILE inode on last close. Refuse before writing secrets or retiring
+// the predecessor. An immediate stat can still hit a positive dentry cache.
+fn is_fuse(home: &File) -> io::Result<bool> {
+    Ok(fs::fstatfs(home)?.f_type == 0x6573_5546) // FUSE_SUPER_MAGIC
+}
+
 pub(super) struct Trial {
     file: File,
     expected: Arc<[u8]>,
@@ -24,6 +31,9 @@ pub(super) struct Trial {
 
 impl Trial {
     pub(super) fn new(home: &File, expected: Arc<[u8]>) -> io::Result<Self> {
+        if is_fuse(home)? {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let mut file = File::from(fs::openat(
             home,
             ".",
@@ -129,9 +139,13 @@ mod tests {
         const CHILD: &str = "ZEPHYR_ANONYMOUS_TEST_CHILD";
         if env::var_os(CHILD).is_some() {
             let dir = File::open(".")?;
-            let staged = Trial::new(&dir, MARKER.into())?;
+            let staged = Trial::new(&dir, MARKER.into());
+            if is_fuse(&dir)? {
+                assert!(matches!(staged, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+            } else {
+                staged.as_ref().map_err(io::Error::kind)?.confirm()?;
+            }
             let closed = Startup::new(MARKER)?;
-            staged.confirm()?;
             closed.confirm()?;
             assert!(closed.reader()?.write_all(b"log").is_err());
             std::process::exit(37);
@@ -157,12 +171,20 @@ mod tests {
         let home = tempfile::tempdir()?;
         let dir = File::open(home.path())?;
         let draft = home.path().join("run_config.yaml");
+        if is_fuse(&dir)? {
+            let result = Trial::new(&dir, MARKER.into());
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+            assert_eq!(home.path().read_dir()?.count(), 0);
+            return Ok(());
+        }
         let altered = Trial::new(&dir, MARKER.into())?;
         altered.file.write_all_at(b"X", 0)?;
         assert!(altered.publish(&dir, &draft).is_err());
         assert!(!draft.try_exists()?);
         let staged = Trial::new(&dir, MARKER.into())?;
         staged.publish(&dir, &draft)?;
+        drop(staged);
+        assert_eq!(home.path().read_dir()?.count(), 1);
         let other = Trial::new(&dir, b"other".as_slice().into())?;
         assert!(other.publish(&dir, &draft).is_err());
         assert_eq!(std::fs::read(draft)?, MARKER);
