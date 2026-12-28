@@ -335,6 +335,16 @@ impl BundledCheck {
 }
 
 impl BundledDelivery {
+    /// After extension promotion the encrypted fallback is authoritative.
+    /// A subsequent ordinary activation must be able to install a fresh secret.
+    pub fn retire_run_file(&self) -> io::Result<()> {
+        if let Some(file) = &self.file {
+            self.check.launch.confirm()?;
+            file.retire_private(&self.check.launch.paths().home)?;
+        }
+        Ok(())
+    }
+
     /// The caller keeps the private startup file alive through the first
     /// authenticated readback. The accepted run file remains unchanged.
     pub fn controller_only(&self, active: &dyn Fn() -> bool) -> io::Result<ControllerOnly> {

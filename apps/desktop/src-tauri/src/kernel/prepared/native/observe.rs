@@ -154,6 +154,12 @@ fn finish(
                     drop(slot);
                 }
                 let result = window.promote(&mut store);
+                #[cfg(target_os = "linux")]
+                if result.is_ok() && access.is_some() && !stopping() {
+                    if let Some(old) = standby.as_ref() {
+                        old.release_bundled_file();
+                    }
+                }
                 if result.is_ok() && access.is_none() && !stopping() {
                     super::startup::ordinary(app);
                 }

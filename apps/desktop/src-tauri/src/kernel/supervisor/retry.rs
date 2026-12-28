@@ -752,6 +752,15 @@ impl FallbackCheck<'_> {
 
 impl Standby {
     #[cfg(target_os = "linux")]
+    pub(crate) fn release_bundled_file(&self) {
+        if let StandbyDelivery::Bundled(plan, _) = &self.delivery {
+            // A changed draft is not ours. It will block a future activation,
+            // but cannot invalidate the already promoted extension.
+            let _ = plan.retire_run_file();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn bundled(
         plan: Box<super::bundled::Standby>,
         access: std::sync::Arc<super::bundled::Access>,

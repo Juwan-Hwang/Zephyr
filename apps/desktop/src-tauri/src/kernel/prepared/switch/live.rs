@@ -396,6 +396,8 @@ async fn undo_stable(
     use super::super::{undo::Undo, Issue};
     let home = resolve_app_paths(app)?.app_data_dir.join("kernels");
     wait_for_stable(&home).await?;
+    let rendered = resolve_app_paths(app)?.core_dir.join("run_config.yaml");
+    assert!(!rendered.try_exists()?);
     let expected = serde_json::from_value(serde_json::to_value(trial)?)?;
     assert!(matches!(
         Undo::prepare(app, &expected, |_| false),
@@ -430,6 +432,7 @@ async fn undo_stable(
         Some(restored)
     );
     assert!(Undo::prepare(app, &expected, |_| panic!("stale undo")).is_err());
+    assert!(rendered.is_file());
     Ok(())
 }
 

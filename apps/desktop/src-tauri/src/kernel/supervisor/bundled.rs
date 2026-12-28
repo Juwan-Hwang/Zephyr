@@ -853,6 +853,10 @@ impl Restored {
 }
 
 impl Standby {
+    pub(super) fn retire_run_file(&self) -> io::Result<()> {
+        self.delivery.retire_run_file()
+    }
+
     pub(crate) fn admit(&self, retiring: Option<super::OwnedPid>) -> io::Result<()> {
         super::native::check_listeners(&self.sockets, retiring)?;
         self.confirm()

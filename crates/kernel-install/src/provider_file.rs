@@ -254,6 +254,50 @@ impl Version {
 }
 
 impl ProviderFile {
+    /// The caller holds the configuration writer and has proved retirement.
+    /// Move first, then check the displaced object before unlinking anything.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retire_private(&self, home: &Path) -> io::Result<()> {
+        use rustix::fs::{renameat_with, RenameFlags};
+        use std::os::unix::fs::MetadataExt as _;
+
+        let name = self.source.relative.as_str();
+        if components(name)?.len() != 1 {
+            return Err(invalid());
+        }
+        self.require_private()?;
+        self.revalidate(home, &|| true)?;
+        let parent = File::open(home)?;
+        let dir = tempfile::Builder::new()
+            .prefix(".retired-")
+            .tempdir_in(home)?;
+        let private = File::open(dir.path())?;
+        // No recursive cleanup: if a concurrent edit also claims the original
+        // name, preserve both files instead of clobbering either one.
+        let path = dir.keep();
+        let result = (|| -> io::Result<()> {
+            renameat_with(&parent, name, &private, name, RenameFlags::NOREPLACE)?;
+            let verified = Self::verify(&path, name, self.digest, &|| true).and_then(|moved| {
+                moved.require_private()?;
+                let meta = moved.source.held.metadata()?;
+                if (meta.dev(), meta.ino()) != self.source.version.id {
+                    return Err(invalid());
+                }
+                moved.source.confirm(&path)
+            });
+            if let Err(error) = verified {
+                renameat_with(&private, name, &parent, name, RenameFlags::NOREPLACE)?;
+                return Err(error);
+            }
+            rustix::fs::unlinkat(&private, name, rustix::fs::AtFlags::empty())?;
+            Ok(())
+        })();
+        let removed = std::fs::remove_dir(path);
+        result?;
+        removed?;
+        parent.sync_all()
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn same_file(&self, other: &File) -> io::Result<bool> {
         Ok(self.source.version == Version::read(other)?)
@@ -331,6 +375,36 @@ impl ProviderFile {
 mod tests {
     use super::*;
     use std::{cell::Cell, fs};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retire_only_the_pinned_private_delivery() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir()?;
+        let name = "run_config.yaml";
+        let path = root.path().join(name);
+        let pin = || {
+            fs::write(&path, b"accepted")?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            ProviderFile::verify(
+                root.path(),
+                name,
+                Sha256::digest(b"accepted").into(),
+                &|| true,
+            )
+        };
+        let first = pin()?;
+        fs::rename(&path, root.path().join("prior"))?;
+        let replacement = pin()?;
+        assert!(first.retire_private(root.path()).is_err());
+        assert_eq!(fs::read(&path)?, b"accepted");
+        fs::write(&path, b"new draft")?;
+        assert!(replacement.retire_private(root.path()).is_err());
+        assert_eq!(fs::read(&path)?, b"new draft");
+        pin()?.retire_private(root.path())?;
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn source_read_is_confined_cancellable_and_bound_to_the_original_object() -> io::Result<()> {
