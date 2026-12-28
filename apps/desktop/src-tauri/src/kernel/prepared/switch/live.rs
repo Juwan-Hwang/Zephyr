@@ -79,7 +79,8 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
     let failure = tokio::time::timeout(Duration::from_secs(1), async {
         tokio::try_join!(failed_probe, waiting_receiver)
     })
-    .await?
+    .await
+    .map_err(|_elapsed| "invalid slot did not cancel the pending receiver")?
     .expect_err("the probe error must cancel its pending receiver future");
     assert!(failure.to_string().contains("Selection"));
     let accept = || async {
@@ -94,9 +95,11 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
         assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
         Ok::<_, io::Error>(input.into_inner().into_inner())
     };
+    let received = std::cell::Cell::new(0);
     let receive = async {
-        for _ in 0..6 {
+        for index in 1..=6 {
             let mut socket = accept().await?;
+            received.set(index);
             socket
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 .await?;
@@ -108,10 +111,24 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
             .await
             .map_err(|issue| io::Error::other(format!("{issue:?}")))
     };
-    let (comparison_report, ()) = tokio::time::timeout(Duration::from_secs(100), async {
-        tokio::try_join!(compare, receive)
+    let comparison_report = tokio::time::timeout(Duration::from_secs(100), async {
+        tokio::pin!(compare);
+        // A completed report can contain failed attempts that never reached
+        // the receiver. No subsequent CONNECT can arrive once probes retire.
+        tokio::select! {
+            biased;
+            done = receive => {
+                done?;
+                compare.await
+            }
+            outcome = &mut compare => {
+                outcome?;
+                Err(io::Error::other(format!("comparison retired after {}/6 CONNECTs", received.get())))
+            }
+        }
     })
-    .await??;
+    .await
+    .map_err(|_elapsed| format!("comparison timed out after {}/6 CONNECTs", received.get()))??;
     assert_eq!(
         (
             comparison_report.current.attempts,
@@ -132,17 +149,20 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
     let pending = probe(app.clone(), id, 0);
     tokio::pin!(pending);
     let mut socket = tokio::select! {
-        socket = tokio::time::timeout(Duration::from_secs(60), accept()) => socket??,
+        socket = tokio::time::timeout(Duration::from_secs(60), accept()) => {
+            socket.map_err(|_elapsed| "cancellation probe never reached the receiver")??
+        },
         result = &mut pending => panic!("probe ended before CONNECT: {:?}", result.err()),
     };
     assert!(PreparedChange::cancel(app, id).unwrap());
     tokio::time::timeout(Duration::from_secs(5), async {
         assert!(matches!(pending.await, Err(Issue::Cancelled)));
-        let mut received = [0; 1];
-        assert_eq!(socket.read(&mut received).await?, 0);
+        let mut byte = [0; 1];
+        assert_eq!(socket.read(&mut byte).await?, 0);
         Ok::<_, io::Error>(())
     })
-    .await??;
+    .await
+    .map_err(|_elapsed| "cancelled probe did not close its socket")??;
     assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
     prove_stream(stream).await?;
     assert!(
@@ -915,7 +935,8 @@ mod bundled_cases {
         let home = paths.app_data_dir.join("kernels");
         let target = paths.profiles_dir.join("next.yaml");
         let replacement = paths.profiles_dir.join(".replacement");
-        let source = fs::read_to_string(&target)?;
+        let source = fs::read_to_string(&target)
+            .map_err(|error| format!("target before stale admission: {}", error.kind()))?;
         fs::write(&replacement, source.replace("MATCH,Pick", "MATCH,REJECT"))?;
         assert!(host.manage(profile::AdmissionFault::default()));
         let fault = host.state::<profile::AdmissionFault>();
@@ -1322,7 +1343,8 @@ mod bundled_cases {
             .read()?
             .active()
             .is_none());
-        let content = fs::read(paths.core_dir.join("run_config.yaml"))?;
+        let content = fs::read(paths.core_dir.join("run_config.yaml"))
+            .map_err(|error| format!("published config after stable handoff: {}", error.kind()))?;
         let accepted = state
             .0
             .lock()
