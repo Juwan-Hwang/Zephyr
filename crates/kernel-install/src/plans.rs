@@ -92,6 +92,43 @@ pub struct Claim<T, D = ()> {
     candidate: T,
 }
 
+/// Exclusive, read-only access during a user-requested probe. Hold this
+/// until the temporary process has exited, not just until it is spawned.
+pub struct Inspection<T, D = ()> {
+    ticket: AdmissionTicket<T, D>,
+    candidate: Option<T>,
+}
+
+impl<T, D> Inspection<T, D> {
+    pub fn candidate(&self) -> Result<&T, PlanError> {
+        self.ticket.check()?;
+        self.candidate.as_ref().ok_or(PlanError::Superseded)
+    }
+}
+
+impl<T, D> Drop for Inspection<T, D> {
+    fn drop(&mut self) {
+        let guard = &self.ticket.guard;
+        let Ok(mut plans) = guard.plans.0.lock() else {
+            return;
+        };
+        let Some(entry) = plans.get_mut(&guard.operation.target) else {
+            return;
+        };
+        let Stage::Claimed(deadline) = entry.stage else {
+            return;
+        };
+        if Arc::ptr_eq(&entry.owner, &guard.operation.owner) && Instant::now() < deadline {
+            if let Some(candidate) = self.candidate.take() {
+                // A new claim may start before our Work destructor runs.
+                // Give it a fresh owner so the old guard cannot discard it.
+                entry.owner = Arc::new(());
+                entry.stage = Stage::Ready(deadline, candidate);
+            }
+        }
+    }
+}
+
 impl<T, D> Claim<T, D> {
     #[must_use]
     pub const fn candidate(&self) -> &T {
@@ -411,6 +448,20 @@ impl<T, D> Plans<T, D> {
         Ok(removed.is_some())
     }
 
+    /// A probe cannot consume or extend a plan. Cancellation and replacement
+    /// remain available while the candidate is out of the table.
+    pub fn inspect(
+        self: &Arc<Self>,
+        target: KernelKind,
+        id: u128,
+    ) -> Result<Inspection<T, D>, PlanError> {
+        let Claim { ticket, candidate } = self.claim(target, id)?;
+        Ok(Inspection {
+            ticket,
+            candidate: Some(candidate),
+        })
+    }
+
     /// Claim without holding the table mutex across disk or authorization
     /// checks. Dropping the claim discards only this operation's entry.
     pub fn claim(self: &Arc<Self>, target: KernelKind, id: u128) -> Result<Claim<T, D>, PlanError> {
@@ -477,6 +528,49 @@ impl<T, D> Plans<T, D> {
 mod tests {
     use super::*;
     const TARGET: KernelKind = KernelKind::SingBox;
+
+    #[test]
+    fn inspection_excludes_apply_and_preserves_the_review_deadline() -> Result<(), PlanError> {
+        let plans = Arc::new(Plans::<u32>::default());
+        let deadline = plans.begin_work(TARGET, 1, 2)?.publish(42)?;
+        for _ in 0..2 {
+            let read = plans.inspect(TARGET, 2)?;
+            assert_eq!(read.candidate()?, &42);
+            assert!(matches!(plans.claim(TARGET, 2), Err(PlanError::Busy)));
+            assert!(matches!(plans.inspect(TARGET, 2), Err(PlanError::Busy)));
+            assert_eq!(plans.take(TARGET, 2), Err(PlanError::Busy));
+        }
+        assert_eq!(plans.take_at(TARGET, 2, deadline), Err(PlanError::Expired));
+        plans.begin_work(TARGET, 3, 4)?.publish(43)?;
+        drop(plans.inspect(TARGET, 4)?);
+        assert_eq!(plans.claim(TARGET, 4)?.admit()?, 43);
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_never_revives_cancelled_expired_or_replaced_plans() -> Result<(), PlanError> {
+        let plans = Arc::new(Plans::<u32>::default());
+        for expire in [true, false] {
+            let deadline = plans.begin_work(TARGET, 1, 2)?.publish(42)?;
+            let read = plans.inspect(TARGET, 2)?;
+            if expire {
+                assert!(plans.expire(TARGET, 2, deadline)?);
+            } else {
+                assert!(plans.cancel(TARGET, 1)?);
+            }
+            assert_eq!(read.candidate(), Err(PlanError::Superseded));
+            drop(read);
+            assert_eq!(plans.take(TARGET, 2), Err(PlanError::Superseded));
+        }
+        plans.begin_work(TARGET, 1, 2)?.publish(42)?;
+        let old = plans.inspect(TARGET, 2)?;
+        plans.begin_work(TARGET, 1, 2)?.publish(43)?;
+        let new = plans.claim(TARGET, 2)?;
+        assert_eq!(old.candidate(), Err(PlanError::Superseded));
+        drop(old);
+        assert_eq!(new.admit()?, 43);
+        Ok(())
+    }
 
     #[test]
     fn queued_picker_cannot_supersede_a_later_delivery() -> Result<(), PlanError> {
