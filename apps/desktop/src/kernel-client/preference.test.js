@@ -28,6 +28,17 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
+it('requests a localized host decision without supplying the warning or consent', async () => {
+    const { client, invoke } = await setup();
+    invoke.mockResolvedValueOnce('true').mockResolvedValueOnce(true);
+    expect(await client.releaseDisconnectRequirement('ja')).toBe(false);
+    expect(await client.releaseDisconnectRequirement('zh')).toBe(true);
+    expect(invoke.mock.calls).toEqual([
+        ['release_disconnect_requirement', { language: 'ja' }],
+        ['release_disconnect_requirement', { language: 'zh' }],
+    ]);
+});
+
 it('saves only the default under an override without aborting an outstanding controller read', async () => {
     const { client, invoke, appStore } = await setup();
     const pending = Promise.withResolvers();

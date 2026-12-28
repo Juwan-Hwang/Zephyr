@@ -662,7 +662,7 @@ async function initApp() {
   // A failed start shows an error card with Retry instead of a native alert;
   // startup continues from here once a retry succeeds.
   while (!(await startCoreAndConfigure())) {
-    await showCoreStartError(lastCoreStartError, releaseDisconnectRequirement);
+    await showCoreStartError(lastCoreStartError, () => releaseDisconnectRequirement(appStore.get('currentLang')));
   }
   hideCoreStartError();
 

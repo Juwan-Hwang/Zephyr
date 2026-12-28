@@ -123,10 +123,31 @@ fn start_reconciliation(app: &AppHandle, settings_authoritative: bool, stop_epoc
 
 const PROTECTION_UNAVAILABLE: &str = "KERNEL_PROTECTION_UNAVAILABLE";
 
+// The WebView can select a locale, never the contents of the consent dialog.
+fn disconnect_warning(language: &str) -> &'static str {
+    match language {
+        "zh" => "要在本机解除 TUN 断线保护要求并继续启动吗？隧道断开时，流量可能绕过代理。",
+        "ja" => "この端末で TUN 切断時の保護を必須とせずに起動を続けますか？トンネルが切断されると、通信がプロキシを経由しない場合があります。",
+        "ko" => "이 기기에서 TUN 연결 해제 시 보호를 필수로 요구하지 않고 시작을 계속할까요? 터널 연결이 끊기면 트래픽이 프록시를 우회할 수 있습니다.",
+        "ru" => "Отменить требование защиты при обрыве TUN на этом устройстве и продолжить запуск? При разрыве туннеля трафик может пойти в обход прокси.",
+        "es" => "¿Quitar el requisito de protección ante desconexiones de TUN en este dispositivo y continuar el inicio? Si se desconecta el túnel, el tráfico podría salir sin pasar por el proxy.",
+        "fa" => "الزام محافظت هنگام قطع TUN در این دستگاه برداشته شود و راه‌اندازی ادامه یابد؟ اگر تونل قطع شود، ممکن است ترافیک از پراکسی عبور نکند.",
+        "tk" => "Bu enjamda TUN birikmesi kesilende gorag talaby aýrylsynmy we işe girizmek dowam etdirilsinmi? Tunel kesilse, trafik proksiden geçmän biler.",
+        "my" => "ဤစက်တွင် TUN ချိတ်ဆက်မှု ပြတ်တောက်ချိန် ကာကွယ်မှု လိုအပ်ချက်ကို ဖယ်ရှားပြီး ဆက်လက်စတင်မလား။ ဥမင်လိုင်း ပြတ်တောက်ပါက ဒေတာများသည် ပရောက်စီကို မဖြတ်ဘဲ သွားနိုင်သည်။",
+        "ar" => "هل تريد إلغاء اشتراط الحماية عند انقطاع TUN على هذا الجهاز ومتابعة التشغيل؟ قد تتجاوز حركة البيانات الوكيل إذا انقطع النفق.",
+        "ur" => "کیا اس آلے پر TUN منقطع ہونے کی صورت میں تحفظ کی شرط ہٹا کر آغاز جاری رکھیں؟ اگر ٹنل منقطع ہو جائے تو ٹریفک پراکسی کو نظر انداز کر سکتی ہے۔",
+        "sw" => "Uondoe sharti la ulinzi TUN inapokatika kwenye kifaa hiki na uendelee kuanzisha programu? Muunganisho wa handaki ukikatika, data inaweza kupita bila kutumia seva mbadala.",
+        "tr" => "Bu cihazda TUN bağlantısı koptuğunda koruma zorunluluğu kaldırılsın ve başlatmaya devam edilsin mi? Tünel bağlantısı koparsa trafik proxy üzerinden geçmeyebilir.",
+        "vi" => "Bỏ yêu cầu bảo vệ khi TUN ngắt kết nối trên thiết bị này và tiếp tục khởi động? Nếu đường hầm bị ngắt, lưu lượng có thể không đi qua proxy.",
+        _ => "Disable the TUN disconnect protection requirement on this device and resume startup? Traffic may bypass the proxy if the tunnel disconnects.",
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn release_disconnect_requirement(
     window: tauri::WebviewWindow,
     app: AppHandle,
+    language: String,
 ) -> Result<bool, super::Issue> {
     use super::{Issue, Previews};
     use std::sync::Arc;
@@ -141,13 +162,16 @@ pub(crate) async fn release_disconnect_requirement(
     }
     let stop = user_stop_count();
     let host = app.clone();
+    let warning = disconnect_warning(&language);
     let confirmed = super::super::worker(move || {
-        Ok(host.dialog()
-            .message("Disable the TUN disconnect protection requirement on this device and resume startup? Traffic may bypass the proxy if the tunnel disconnects.")
+        Ok(host
+            .dialog()
+            .message(warning)
             .title("Zephyr")
             .buttons(MessageDialogButtons::OkCancel)
             .blocking_show())
-    }).await?;
+    })
+    .await?;
     if !confirmed {
         return Ok(false);
     }
@@ -565,6 +589,22 @@ fn recover_preference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnect_warning_accepts_only_known_locales() {
+        let english = disconnect_warning("en");
+        assert_eq!(disconnect_warning("zh\nOK"), english);
+        assert_eq!(disconnect_warning(""), english);
+        for lang in [
+            "zh", "ja", "ko", "ru", "es", "fa", "tk", "my", "ar", "ur", "sw", "tr", "vi",
+        ] {
+            let warning = disconnect_warning(lang);
+            assert_ne!(warning, english);
+            assert!(warning.contains("TUN"));
+        }
+        let chinese = disconnect_warning("zh");
+        assert!(chinese.contains("本机") && chinese.contains("绕过代理"));
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
