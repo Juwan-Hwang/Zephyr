@@ -2,6 +2,8 @@
 //! not observations of a running controller or validation of a user's profile.
 
 #[cfg(feature = "singbox")]
+pub mod comparison;
+#[cfg(feature = "singbox")]
 mod dns;
 mod document;
 #[cfg(feature = "singbox")]
