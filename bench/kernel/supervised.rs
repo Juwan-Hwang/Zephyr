@@ -3,6 +3,7 @@
 use super::super::{lock, ManagedChild, ProcessOwner, ProcessRole, Supervisor};
 use super::PreparedBridge;
 use crate::kernel::state::{AcceptedText, AppliedConfig, EffectiveDns, RunRef};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fs, io, net::Ipv4Addr, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -33,13 +34,32 @@ async fn header(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[derive(Default)]
+struct Arrivals {
+    native: AtomicUsize,
+    extra: AtomicUsize,
+    unexpected: AtomicUsize,
+}
+
 // An HTTP CONNECT receiver with a fixed marker, no forwarding or DNS. The
 // non-loopback helper outbound must be a local interface in the test namespace.
-async fn receiver(ip: Ipv4Addr, target: u16, marker: u8) -> io::Result<u16> {
+async fn receiver(
+    ip: Ipv4Addr,
+    target: u16,
+    marker: u8,
+    arrivals: Arc<Arrivals>,
+) -> io::Result<u16> {
     let listener = TcpListener::bind((ip, 0)).await?;
     let port = listener.local_addr()?.port();
     tokio::spawn(async move {
         while let Ok((mut stream, remote)) = listener.accept().await {
+            // A malformed or aborted CONNECT still reached this exit.
+            let count = match marker {
+                b'N' => &arrivals.native,
+                b'R' => &arrivals.extra,
+                _ => &arrivals.unexpected,
+            };
+            count.fetch_add(1, Ordering::SeqCst);
             if remote.ip() != ip {
                 continue;
             }
@@ -118,6 +138,7 @@ async fn assert_unused(listener: &TcpListener) {
 }
 
 struct Targets {
+    arrivals: Arc<Arrivals>,
     mixed: u16,
     control: u16,
     native: u16,
@@ -127,8 +148,17 @@ struct Targets {
 }
 
 impl Targets {
+    async fn native_pair(&self, old: &mut TcpStream) -> io::Result<()> {
+        let (fresh, existing) = tokio::join!(
+            hit(self.mixed, self.native, b'N'),
+            timeout(Duration::from_secs(8), ping(old, b'N')),
+        );
+        drop(fresh?);
+        existing.map_err(|_elapsed| io::ErrorKind::TimedOut)?
+    }
+
     async fn config(&self, count: usize, ip: Ipv4Addr) -> io::Result<String> {
-        let native = receiver(ip, self.native, b'N').await?;
+        let native = receiver(ip, self.native, b'N', Arc::clone(&self.arrivals)).await?;
         let mut proxies =
             vec![serde_json::json!({"name":"native","type":"http","server":ip,"port":native})];
         let mut rules = vec![
@@ -137,7 +167,7 @@ impl Targets {
         ];
         for index in 0..count {
             let marker = if index + 1 == count { b'R' } else { b'X' };
-            let port = receiver(ip, self.extra, marker).await?;
+            let port = receiver(ip, self.extra, marker, Arc::clone(&self.arrivals)).await?;
             proxies.push(serde_json::json!({"name":format!("aux{index}"),"type":"x-native","kernel":KernelKind::SingBox.id(),
                 "outbound":{"type":"http","server":ip,"server_port":port}}));
         }
@@ -168,6 +198,7 @@ async fn exercise(
         .await
         .map_err(|err| format!("initial native request: {}", err.kind()))?;
     assert!(helpers(supervisor).is_empty());
+    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 0);
     let mut sample = serde_json::json!({"slots": count, "helpers_before": 0,
         "native_first_us": native_start.elapsed().as_micros()});
     if count == 0 {
@@ -176,7 +207,7 @@ async fn exercise(
     let demand = || hit(targets.mixed, targets.extra, b'R');
     let started = Instant::now();
     let timed = || async { (demand().await, started.elapsed()) };
-    let ((a, ta), (b, tb), native) = tokio::join!(timed(), timed(), ping(&mut old, b'N'));
+    let ((a, ta), (b, tb), native) = tokio::join!(timed(), timed(), targets.native_pair(&mut old));
     native?;
     let cold_error = |err: io::Error| {
         format!(
@@ -187,6 +218,7 @@ async fn exercise(
     };
     let mut quiet = a.map_err(cold_error)?;
     let other = b.map_err(cold_error)?;
+    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 2);
     let first_ms = ta.max(tb).as_millis();
     let ready = supervisor
         .first_helper_ready
@@ -236,7 +268,9 @@ async fn exercise(
         sample["idle_rss_kib"] = idle_peak.into();
         sample["helpers_reclaimed"] = 0.into();
         sample["release_ms"] = serde_json::json!(closed.elapsed().as_millis());
-        drop(demand().await?);
+        let (again, native) = tokio::join!(demand(), targets.native_pair(&mut old));
+        native?;
+        drop(again?);
     }
     let failed = helpers(supervisor).pop().ok_or("helper disappeared")?;
     {
@@ -246,18 +280,40 @@ async fn exercise(
         process.publish(status);
     }
     drop(failed);
-    assert!(demand().await.is_err(), "failure must close dependent path");
-    ping(&mut old, b'N').await?;
-    drop(hit(targets.mixed, targets.native, b'N').await?);
+    let arrivals = &targets.arrivals;
+    let previous = arrivals.extra.load(Ordering::SeqCst);
+    let initial = arrivals.native.load(Ordering::SeqCst);
+    let (blocked, native) = tokio::join!(demand(), targets.native_pair(&mut old));
+    native?;
+    assert!(
+        blocked.is_err_and(|error| matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionAborted
+        )),
+        "expected explicit dependent-path rejection"
+    );
+    assert_eq!(arrivals.extra.load(Ordering::SeqCst), previous);
+    assert_eq!(arrivals.native.load(Ordering::SeqCst), initial + 1);
     let recovery = Instant::now();
-    drop(demand().await.map_err(|err| {
+    let ((restored, elapsed), native) = tokio::join!(
+        async { (demand().await, recovery.elapsed()) },
+        targets.native_pair(&mut old),
+    );
+    native?;
+    drop(restored.map_err(|err| {
         format!(
             "recovery request after {} ms: {}",
-            recovery.elapsed().as_millis(),
+            elapsed.as_millis(),
             err.kind()
         )
     })?);
-    let recovery_ms = recovery.elapsed().as_millis();
+    let recovery_ms = elapsed.as_millis();
+    assert_eq!(arrivals.extra.load(Ordering::SeqCst), previous + 1);
+    assert_eq!(arrivals.native.load(Ordering::SeqCst), initial + 2);
     ping(&mut old, b'N').await?;
     assert_eq!(helpers(supervisor).len(), 1);
     sample["traffic"] = serde_json::json!({"cold_pair_ms":first_ms,"warm_us":warm_us,
@@ -302,6 +358,7 @@ async fn official_supervised_federation() -> Result {
         bind().await?,
     );
     let targets = Targets {
+        arrivals: Arc::default(),
         mixed: mixed.local_addr()?.port(),
         control: control.local_addr()?.port(),
         native: native.local_addr()?.port(),
@@ -378,6 +435,7 @@ async fn official_supervised_federation() -> Result {
     for listener in [&native, &extra, &dns] {
         assert_unused(listener).await;
     }
+    assert_eq!(targets.arrivals.unexpected.load(Ordering::SeqCst), 0);
     child.terminate()?;
     timeout(Duration::from_secs(3), async {
         while !helpers(&supervisor).is_empty() {
