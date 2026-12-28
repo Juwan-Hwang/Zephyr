@@ -24,6 +24,18 @@ enum Status {
 pub(crate) struct Startup(watch::Sender<Status>);
 
 impl Startup {
+    fn finish_reconciliation(&self, status: Status, stopped: impl FnOnce() -> bool) {
+        // Even a missing journal can finish after Stop, before the UI has
+        // submitted its first ordinary start and captured a fresh stop epoch.
+        self.0.send_modify(|current| {
+            *current = if status == Status::Ordinary && stopped() {
+                Status::Stopped
+            } else {
+                status
+            };
+        });
+    }
+
     fn protection_blocked(&self) -> bool {
         *self.0.borrow() == Status::ProtectionUnavailable
     }
@@ -96,7 +108,9 @@ fn start_reconciliation(app: &AppHandle, settings_authoritative: bool, stop_epoc
             Ok(Err(Failure::Stopped)) => Status::Stopped,
             Ok(Err(_)) | Err(_) => Status::Repair,
         };
-        handle.state::<Startup>().0.send_replace(status);
+        handle
+            .state::<Startup>()
+            .finish_reconciliation(status, || user_stopped_since(stop_epoch));
         if status == Status::Repair {
             crate::backend_event::emit_to_main(
                 &handle,
@@ -570,6 +584,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_during_reconciliation_prevents_automatic_start_even_without_a_journal() {
+        let gate = Startup::default();
+        gate.finish_reconciliation(Status::Ordinary, || true);
+        assert!(!settled(gate.0.subscribe(), false).await);
+        assert!(*gate.0.borrow() == Status::Stopped);
+        gate.finish_reconciliation(Status::Repair, || true);
+        assert!(!gate.can_enter());
+    }
+
+    #[tokio::test]
     async fn unavailable_protection_blocks_both_starts_and_background_network() {
         let gate = Startup::default();
         gate.0.send_replace(Status::ProtectionUnavailable);
@@ -606,7 +630,7 @@ mod tests {
             _ = &mut scheduler => panic!("scheduler must wait for recovery"),
             () = std::future::ready(()) => (),
         }
-        gate.0.send_replace(Status::Ordinary);
+        gate.finish_reconciliation(Status::Ordinary, || false);
         assert!(scheduler.await);
     }
 
