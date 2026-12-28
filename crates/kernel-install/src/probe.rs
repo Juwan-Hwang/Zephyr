@@ -53,6 +53,20 @@ impl ProbeEvidence {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "singbox"))]
+impl ProbedBuild {
+    pub(crate) fn verify_ordinary(&self) -> io::Result<()> {
+        let current = permissions(&self.build.dir, &self.build.plan)?;
+        current.require_native()?;
+        if current != self.evidence.permissions
+            || self.build.identity() != &self.evidence.features.identity
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Permissions {
     #[cfg(target_os = "linux")]

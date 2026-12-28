@@ -18,6 +18,10 @@ use zephyr_kernel::{mihomo::RollbackPorts, Kernel, LaunchMode};
 
 mod anonymous;
 use anonymous::{Startup, Trial};
+#[cfg(feature = "singbox")]
+mod comparison;
+#[cfg(feature = "singbox")]
+pub use comparison::ProbeLaunch;
 
 /// Non-serializable. Only this delivery and the files checked with it may
 /// take part in the handoff. Staging disappears before returning the receipt.

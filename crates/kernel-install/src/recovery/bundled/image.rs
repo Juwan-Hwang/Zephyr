@@ -485,6 +485,44 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", feature = "singbox"))]
+    #[test]
+    #[ignore = "requires official Mihomo and sing-box archives and unprivileged bubblewrap"]
+    fn official_comparison_checks() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{recovery::ProbeLaunch, StagedBuild};
+        use std::{fs, path::PathBuf, sync::Arc};
+        use zephyr_kernel::{singbox::comparison::ProbePath, KernelKind};
+
+        const SECRET: &str = "abcdefghijklmnopqrstuvwxyz012345";
+        let assets = PathBuf::from(std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?);
+        let root = tempfile::tempdir()?;
+        let live = tempfile::tempdir()?;
+        let exe = official(live.path())?;
+        let bundled = Arc::new(BundledLaunch::verify(live.path(), &exe, &[], &|| true)?);
+        let plan = crate::pinned_plan(KernelKind::SingBox)?;
+        let archive = fs::read(assets.join(plan.url.path().rsplit('/').next().ok_or("archive")?))?;
+        let extension = Arc::new(StagedBuild::pinned(root.path(), plan.kind, &archive)?.install()?);
+        let source = "proxies: [{name: a, type: socks5, server: 192.0.2.1, port: 1080, dialer-proxy: b}, {name: b, type: http, server: 192.0.2.2, port: 8080}]";
+        let path = ProbePath::compile(source, 0, extension.evidence.features()).ok_or("compile")?;
+        let work = tempfile::tempdir()?;
+        let first = ProbeLaunch::bundled(work.path(), bundled, &path, 1234, SECRET, &|| true)?;
+        let second = ProbeLaunch::extension(work.path(), extension, &path, 1235, SECRET, &|| true)?;
+        assert_ne!(first.identity().kind, second.identity().kind);
+        assert_eq!(work.path().read_dir()?.count(), 2);
+        for launch in [first, second] {
+            assert!(launch.command(&|| false).is_err());
+            let command = launch.command(&|| true)?;
+            assert!(command
+                .get_args()
+                .all(|arg| !arg.to_string_lossy().contains(SECRET)));
+            let dir = command.get_current_dir().ok_or("home")?;
+            assert_eq!(dir.parent(), Some(work.path()));
+            assert_eq!(dir.read_dir()?.count(), 0);
+        }
+        assert_eq!(work.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires the official baseline archive and unprivileged bubblewrap"]

@@ -2,6 +2,8 @@
 //! journal. Hold this lease through reconciliation, never while preparing a
 //! candidate. All methods are blocking and belong on the blocking pool.
 mod bundled;
+#[cfg(all(target_os = "linux", feature = "singbox"))]
+pub use bundled::ProbeLaunch;
 #[cfg(target_os = "linux")]
 pub use bundled::{BundledCheck, BundledDelivery, BundledRunFile};
 pub use bundled::{BundledImage, BundledLaunch, BundledReplay, BundledSource, OrdinaryLaunch};

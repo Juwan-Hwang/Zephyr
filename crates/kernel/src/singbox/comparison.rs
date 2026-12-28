@@ -18,6 +18,7 @@ pub struct ProbePath {
     singbox: Vec<Json>,
     source: SourceId,
     revision: [u8; 32],
+    build: BuildFeatures,
 }
 
 fn label(index: usize) -> String {
@@ -170,12 +171,18 @@ impl ProbePath {
             singbox,
             source: SourceId::proxy_slot(slot)?,
             revision: Sha256::digest(source.as_bytes()).into(),
+            build: build.clone(),
         })
     }
 
     #[must_use]
     pub const fn source(&self) -> &SourceId {
         &self.source
+    }
+
+    #[must_use]
+    pub const fn build(&self) -> &BuildFeatures {
+        &self.build
     }
 
     #[must_use]
