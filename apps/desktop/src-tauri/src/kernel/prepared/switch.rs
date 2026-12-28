@@ -101,6 +101,7 @@ impl Switch {
             ),
             Delivery::Native { .. }
             | Delivery::Reselect(_)
+            | Delivery::Bundled { .. }
             | Delivery::Managed {
                 decision: Decision::Retain(_),
                 ..

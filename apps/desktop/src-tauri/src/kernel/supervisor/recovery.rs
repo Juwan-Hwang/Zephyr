@@ -338,6 +338,17 @@ impl Reservation<super::bundled::Binding, super::bundled::Fallback> {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Ready<super::bundled::Binding, super::bundled::Fallback> {
+    pub(crate) fn begin(
+        self,
+        store: &mut Store,
+        retiring: Option<super::OwnedPid>,
+    ) -> io::Result<Applying<super::bundled::Binding, super::bundled::Fallback>> {
+        self.apply(store, retiring)
+    }
+}
+
 pub struct Applying<B, D> {
     standby: Option<Standby>,
     expected: Journal,
@@ -402,9 +413,13 @@ impl NativeApplying {
         supervisor: &Supervisor,
         host: &mut impl SessionHost,
     ) -> io::Result<NativeRun> {
-        self.launch_with(store, host, |checked, binding, owner, target, _store, lifecycle| {
-            supervisor.start_native(checked, binding, owner, target, lifecycle)
-        })
+        self.launch_with(
+            store,
+            host,
+            |checked, binding, owner, target, _store, lifecycle| {
+                supervisor.start_native(checked, binding, owner, target, lifecycle)
+            },
+        )
     }
 }
 
@@ -417,9 +432,13 @@ impl Applying<super::bundled::Binding, super::bundled::Fallback> {
         key: &[u8; 32],
         host: &mut impl SessionHost<super::bundled::Binding, super::bundled::Restored>,
     ) -> io::Result<super::bundled::Restored> {
-        self.launch_with(store, host, |fallback, binding, owner, snapshot, store, lifecycle| {
-            supervisor.start_bundled(fallback, binding, owner, snapshot, store, key, lifecycle)
-        })
+        self.launch_with(
+            store,
+            host,
+            |fallback, binding, owner, snapshot, store, lifecycle| {
+                supervisor.start_bundled(fallback, binding, owner, snapshot, store, key, lifecycle)
+            },
+        )
     }
 }
 

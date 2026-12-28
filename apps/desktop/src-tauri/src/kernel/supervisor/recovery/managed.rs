@@ -158,10 +158,7 @@ impl super::Reservation<Binding, Pending> {
                 .map_err(|_stale| io::Error::from(io::ErrorKind::InvalidData))?
                 .verify_for_admission()
                 .map(Some),
-            Pending::Routed(routed) => routed
-                .receipt_mut()?
-                .verify_for_admission()
-                .map(Some),
+            Pending::Routed(routed) => routed.receipt_mut()?.verify_for_admission().map(Some),
         })
     }
 }

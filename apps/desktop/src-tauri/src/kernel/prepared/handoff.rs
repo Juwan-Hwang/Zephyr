@@ -113,6 +113,7 @@ impl ManagedPlan {
             Delivery::Routed { request, candidate } => (request, Pending::Routed(candidate)),
             Delivery::Native { .. }
             | Delivery::Reselect(_)
+            | Delivery::Bundled { .. }
             | Delivery::Managed {
                 decision: Decision::Retain(_),
                 ..

@@ -149,6 +149,11 @@ pub enum Delivery {
         request: Arc<managed::Request>,
         candidate: Box<super::supervisor::routed::Candidate>,
     },
+    #[cfg(target_os = "linux")]
+    Bundled {
+        request: Arc<managed::Request>,
+        text: Arc<crate::kernel::state::AcceptedText>,
+    },
     Managed {
         request: Arc<managed::Request>,
         decision: providers::Decision,
@@ -218,6 +223,8 @@ impl PreparedChange {
             (Delivery::Managed { request, .. }, Some(intent)) => request.require(intent),
             #[cfg(target_os = "linux")]
             (Delivery::Routed { request, .. }, Some(intent)) => request.require(intent),
+            #[cfg(target_os = "linux")]
+            (Delivery::Bundled { request, .. }, Some(intent)) => request.require(intent),
             _ => Err(Issue::Stale),
         }
     }
@@ -253,6 +260,8 @@ impl PreparedChange {
             Delivery::Routed { candidate, .. } => Some(candidate.receipt()),
             #[cfg(target_os = "linux")]
             Delivery::Reselect(selection) => Some(selection.candidate.receipt()),
+            #[cfg(target_os = "linux")]
+            Delivery::Bundled { .. } => None,
             Delivery::Managed { request, decision } => {
                 files = decision
                     .verify_files(&request.home, &request.files, &|| claim.check().is_ok())?;

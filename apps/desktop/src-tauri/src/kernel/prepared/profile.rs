@@ -2,8 +2,17 @@
 //! requires an explicit target, a verified foreground source and an exact run.
 //! Neither path accepts build paths or grants from the webview.
 use super::{
-    admission::HandoffResult, cold, handoff::ManagedPlan, managed, native, providers, AppHandle,
-    Base, Delivery, Issue, PreparedChange, Previews, Uuid, NATIVE,
+    admission::{HandoffError, HandoffResult},
+    cold,
+    handoff::ManagedPlan,
+    managed, native, providers, AppHandle, Base, Delivery, Issue, PreparedChange, Previews, Uuid,
+    NATIVE,
+};
+use crate::kernel::supervisor::{
+    bundled,
+    recovery::{Candidate, Failure, Rollback, SessionHost},
+    retry::FallbackCheck,
+    ProcessOwner, Supervisor,
 };
 use crate::{
     core_manager::{
@@ -14,20 +23,14 @@ use crate::{
     prism::{self, host::current_prism_input_generation},
     Settings, SettingsState,
 };
-use crate::kernel::supervisor::{
-    bundled,
-    recovery::{Candidate, SessionHost},
-    retry::FallbackCheck,
-    ProcessOwner, Supervisor,
-};
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 use tauri::Manager as _;
-use zephyr_kernel::{Flavor, KernelKind};
-#[cfg(target_os = "linux")]
-use zephyr_kernel::{recovery::Snapshot, control::ProxyEndpoint};
-#[cfg(target_os = "linux")]
-use zephyr_kernel_install::recovery::{BundledLaunch, SealedSnapshot, Store};
+use zephyr_kernel::{recovery::Snapshot, Flavor, KernelKind};
+use zephyr_kernel_install::{
+    plans::AdmissionTicket,
+    recovery::{BundledLaunch, Store},
+};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,7 +94,6 @@ fn authorized(
 ) -> Result<(KernelKind, [u8; 32]), Issue> {
     let target = settings.kernel.for_profile(family);
     if target.flavor != Flavor::Release
-        || target.kind == KernelKind::Mihomo
         || settings.dns_rewrite_enabled == Some(true)
         || !settings.custom_args.is_empty()
     {
@@ -338,11 +340,15 @@ async fn claim(
     app: &AppHandle,
     ready: super::Ready,
     text: Arc<AcceptedText>,
-) -> Result<(ManagedPlan, cold::LaunchAccess), super::check::Blocked> {
+) -> Result<(ActivationPlan, Option<cold::LaunchAccess>), super::check::Blocked> {
     let id = Uuid::parse_str(&ready.plan_id).map_err(|_id| Issue::Stale)?;
-    let blocker = match ready.managed {
-        Some(review) => review.activation_blocker(),
-        None => Some(Issue::CheckOnly.into()),
+    let blocker = match ready.kind {
+        #[cfg(target_os = "linux")]
+        KernelKind::Mihomo => None,
+        _ => match ready.managed {
+            Some(review) => review.activation_blocker(),
+            None => Some(Issue::CheckOnly.into()),
+        },
     };
     if let Some(reason) = blocker {
         PreparedChange::cancel(app, id)?;
@@ -354,16 +360,294 @@ async fn claim(
         .map_err(Into::into)
 }
 
+enum ActivationPlan {
+    Managed(ManagedPlan),
+    Bundled(BundledPlan),
+}
+
+impl ActivationPlan {
+    fn run(
+        self,
+        app: &AppHandle,
+        access: Option<cold::LaunchAccess>,
+    ) -> Result<HandoffResult, HandoffError> {
+        match self {
+            Self::Managed(plan) => plan.run(
+                app,
+                access.ok_or(HandoffError::Admission(Issue::Privilege.into()))?,
+            ),
+            Self::Bundled(plan) => plan.run(app),
+        }
+    }
+}
+
+struct BundledPlan {
+    ticket: AdmissionTicket<PreparedChange, super::NativeDraft>,
+    base: Base,
+    request: Arc<managed::Request>,
+    candidate: Candidate<bundled::Binding, bundled::Fallback>,
+}
+
+impl BundledPlan {
+    fn prepare(app: &AppHandle, id: Uuid, admission: super::Admission) -> Result<Self, Issue> {
+        let (change, ticket) = admission.claim.split();
+        let Delivery::Bundled { request, text } = change.delivery else {
+            return Err(Issue::Selection);
+        };
+        let base = change.base;
+        let instance = base
+            .instance
+            .checked_add(if base.run.is_some() { 2 } else { 1 })
+            .ok_or(Issue::Stale)?;
+        let owner = ProcessOwner {
+            operation: id.as_u64_pair().0,
+            ..ProcessOwner::primary(instance)
+        };
+        let key =
+            crate::core_manager::core::crypto::kernel_snapshot_key().ok_or(Issue::Recovery)?;
+        let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
+        let exe = core_process::get_core_exe_path(app).map_err(|_path| Issue::Unavailable)?;
+        let launch = Arc::new(
+            BundledLaunch::verify(&paths.core_dir, &exe, &[], &|| true)
+                .map_err(|_error| Issue::Build)?,
+        );
+        let proxy =
+            core_process::extract_configured_proxy_endpoint(text.delivered()).ok_or(Issue::Read)?;
+        let snapshot = Snapshot {
+            id: uuid::Uuid::new_v4().into_bytes(),
+            run: owner.run.durable().map_err(|_error| Issue::Recovery)?,
+        };
+        let original = text
+            .profile
+            .as_ref()
+            .ok_or(Issue::RebuildProfile)?
+            .original
+            .clone();
+        let (fallback, _) = bundled::prepare_target(
+            &paths.app_data_dir.join("kernels"),
+            launch,
+            snapshot,
+            request.host_revision.ok_or(Issue::Stale)?,
+            request.profile.clone(),
+            original,
+            text,
+            std::collections::BTreeMap::new(),
+            proxy.port,
+            request.input.secret.clone(),
+            proxy,
+            request.input.speed.clone(),
+            &key,
+            &|| true,
+        )
+        .map_err(|_error| Issue::Check)?;
+        let binding = fallback.binding();
+        let candidate = Candidate::prepare_with_target(
+            owner,
+            binding,
+            fallback,
+            snapshot,
+            |_binding, fallback, id| fallback.seal(&key, id),
+        )
+        .map_err(|_error| Issue::Check)?;
+        ticket.check().map_err(Issue::from)?;
+        Ok(Self {
+            ticket,
+            base,
+            request,
+            candidate,
+        })
+    }
+
+    fn run(self, app: &AppHandle) -> Result<HandoffResult, HandoffError> {
+        use crate::core_manager::core::core_process::user_stopped_since;
+        use crate::core_manager::CoreState;
+        use crate::kernel::prepared::admission::Lifecycle;
+        use crate::kernel::prepared::native::startup;
+        if !startup::can_enter(app) {
+            return Err(Failure::Frozen.into());
+        }
+        let supervisor = Supervisor::installed().map_err(|_missing| Failure::Frozen)?;
+        let home = super::install::root(app).map_err(|_root| Failure::Frozen)?;
+        let key =
+            crate::core_manager::core::crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
+        let base = self.base;
+        let request = self.request;
+        let pending = Arc::new(std::sync::atomic::AtomicBool::new(
+            request.activation.is_some(),
+        ));
+        let allowed = {
+            let app = app.clone();
+            let request = Arc::clone(&request);
+            let pending = Arc::clone(&pending);
+            move |binding: &bundled::Binding| {
+                if binding.host
+                    != request
+                        .host_revision
+                        .ok_or(std::io::ErrorKind::InvalidData)?
+                {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                if pending.load(std::sync::atomic::Ordering::Acquire) {
+                    confirm(&app, &request)
+                        .map_err(|_issue| std::io::ErrorKind::PermissionDenied.into())
+                } else {
+                    let paths = resolve_app_paths(&app)
+                        .map_err(|_paths| std::io::ErrorKind::PermissionDenied)?;
+                    let settings = app.state::<SettingsState>();
+                    let guard = settings
+                        .0
+                        .lock()
+                        .map_err(|_lock| std::io::ErrorKind::PermissionDenied)?;
+                    let family = kernel_preference::canonical_family(&paths, &request.profile)
+                        .map_err(|_profile| std::io::ErrorKind::PermissionDenied)?;
+                    let (kind, host) = authorized(&guard, &request.profile, family)
+                        .map_err(|_issue| std::io::ErrorKind::PermissionDenied)?;
+                    (kind == KernelKind::Mihomo && Some(host) == request.host_revision)
+                        .then_some(())
+                        .ok_or(std::io::ErrorKind::PermissionDenied.into())
+                }
+            }
+        };
+        let (origin, sealed) = super::previous::Origin::prepare(app, base, &home, &key)
+            .map_err(|issue| HandoffError::Admission(issue.into()))?;
+        let state = app.state::<CoreState>();
+        let mut store = Store::acquire(&home).map_err(|_disk| Failure::Frozen)?;
+        let journal_before = store.read().map_err(|_disk| Failure::Frozen)?;
+        let stopping = || user_stopped_since(base.stop_epoch);
+        let (mut host, fallback) = origin
+            .capture::<bundled::Restored>(&state.0, &stopping, &allowed, &journal_before)
+            .map_err(|failure| HandoffError::Transition(failure))?;
+        let retiring = {
+            let state = state.0.lock().map_err(|_lock| Failure::Frozen)?;
+            state
+                .process()
+                .and_then(crate::kernel::supervisor::ManagedChild::identity)
+        };
+        let mut reserved = Some(
+            self.candidate
+                .reserve(&mut store, &journal_before, host.snapshot(), sealed)
+                .and_then(|pending| {
+                    pending.preflight_bundled(
+                        &mut store,
+                        &FallbackCheck {
+                            key: &key,
+                            root: &home,
+                            source: fallback.as_deref(),
+                            authorize: &|_| Ok(()),
+                        },
+                    )
+                })
+                .map_err(|_error| HandoffError::Transition(Failure::Frozen))?,
+        );
+        let lifecycle = tokio::runtime::Handle::current()
+            .block_on(Lifecycle::acquire(app))
+            .map_err(|issue| HandoffError::Admission(issue.into()))?;
+        let mut applying = lifecycle
+            .with_config(|| {
+                origin.reconfirm()?;
+                let current = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
+                if origin.current(&current)? != host.snapshot() {
+                    return Err(Issue::Stale.into());
+                }
+                drop(current);
+                self.ticket.admit().map_err(Issue::from)?;
+                Ok(reserved
+                    .take()
+                    .ok_or(Issue::Stale)?
+                    .begin(&mut store, retiring)
+                    .map_err(|_error| Issue::Recovery)?)
+            })
+            .map_err(HandoffError::Admission)?;
+        startup::handoff(app);
+        let standby = applying.take_standby();
+        let change = applying.change();
+        let started = applying.launch_bundled(&mut store, supervisor, &key, &mut host);
+        if let Ok(live) = started {
+            let run = live.owner.run;
+            let published = host.publish_with(live, ()).is_ok();
+            let settings_committed = request
+                .activation
+                .as_ref()
+                .is_none_or(|_| commit_profile_activation(app, &request).is_ok());
+            if published && settings_committed {
+                pending.store(false, std::sync::atomic::Ordering::Release);
+                let journal = store.read().map_err(|_disk| Failure::Frozen)?;
+                let released = journal
+                    .release_observing(change.target)
+                    .map_err(|_state| Failure::Frozen)?;
+                store
+                    .update(&journal, |_| Ok(released))
+                    .map_err(|_disk| Failure::Frozen)?;
+                return Ok(HandoffResult::Observing { run });
+            }
+        }
+        let journal = store.read().map_err(|_disk| Failure::Frozen)?;
+        let transition = journal
+            .active()
+            .filter(|active| active.change == change)
+            .ok_or(Failure::Frozen)?;
+        if stopping() || journal.resume() == zephyr_kernel::recovery::Resume::Stopped {
+            if journal.resume() != zephyr_kernel::recovery::Resume::Stopped {
+                store
+                    .update(&journal, zephyr_kernel::recovery::Journal::stop)
+                    .map_err(|_disk| Failure::Frozen)?;
+            }
+            host.retire(transition).map_err(|_retire| Failure::Frozen)?;
+            return Err(Failure::Stopped.into());
+        }
+        let instance = change
+            .target
+            .run
+            .instance
+            .checked_add(1)
+            .ok_or(Failure::Frozen)?;
+        let owner = ProcessOwner {
+            operation: change.operation,
+            ..ProcessOwner::primary(instance)
+        };
+        let standby = standby.ok_or(Failure::RecoveryFailed)?;
+        let claim = Rollback {
+            store: &mut store,
+            expected: &journal,
+            owner,
+            supervisor,
+        }
+        .claim(&mut host, false)?;
+        let restored = native::restore(app, Some(standby), claim, host, || Ok(()))?;
+        startup::released(app, &mut store, restored)?;
+        Ok(HandoffResult::RolledBack { run: owner.run })
+    }
+}
+
+fn commit_profile_activation(app: &AppHandle, request: &managed::Request) -> Result<(), Issue> {
+    let Some(edit) = &request.activation else {
+        return Ok(());
+    };
+    let state = app.state::<SettingsState>();
+    let mut settings = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
+    if settings.last_config.as_deref() != Some(edit.previous.as_str()) {
+        return Err(Issue::Stale);
+    }
+    let mut next = settings.clone();
+    next.last_config = Some(request.profile.clone());
+    crate::persist_settings(app, &next).map_err(|_disk| Issue::Recovery)?;
+    *settings = next;
+    Ok(())
+}
+
 fn verify(
     app: &AppHandle,
     id: Uuid,
     text: Arc<AcceptedText>,
-) -> Result<(ManagedPlan, cold::LaunchAccess), Issue> {
+) -> Result<(ActivationPlan, Option<cold::LaunchAccess>), Issue> {
     let previews = app.state::<Previews>();
     let claim = previews.plans.claim(NATIVE, id.as_u128())?;
+    let bundled = matches!(claim.candidate().delivery, Delivery::Bundled { .. });
     let current = match &claim.candidate().delivery {
         Delivery::Managed { request, .. } | Delivery::Routed { request, .. } => Arc::clone(request),
         Delivery::Native { .. } | Delivery::Reselect(_) => return Err(Issue::Selection),
+        #[cfg(target_os = "linux")]
+        Delivery::Bundled { request, .. } => Arc::clone(request),
     };
     if current.activation.is_some() {
         wait_for_predecessor(app, claim.candidate().base, || {
@@ -374,10 +658,15 @@ fn verify(
     confirm(app, &current)?;
     let admission = PreparedChange::verify_claim(app, claim, Some(&current), false)
         .map_err(preparation_issue)?;
-    let plan =
-        ManagedPlan::prepare(app, id, admission, Some(text), false).map_err(preparation_issue)?;
-    let access = plan.access(app)?;
-    Ok((plan, access))
+    if bundled {
+        let plan = BundledPlan::prepare(app, id, admission)?;
+        Ok((ActivationPlan::Bundled(plan), None))
+    } else {
+        let plan = ManagedPlan::prepare(app, id, admission, Some(text), false)
+            .map_err(preparation_issue)?;
+        let access = plan.access(app)?;
+        Ok((ActivationPlan::Managed(plan), Some(access)))
+    }
 }
 
 pub(crate) async fn launch(

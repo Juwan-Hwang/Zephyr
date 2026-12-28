@@ -383,11 +383,66 @@ impl Operation {
         Ok(summary)
     }
 
+    #[cfg(target_os = "linux")]
+    async fn prepare_bundled(self, request: Request) -> Result<Ready, Error> {
+        use crate::core_manager::{core::core_process::get_core_exe_path, resolve_app_paths};
+        use crate::kernel::state::{AcceptedText, ProfileSource};
+        use sha2::{Digest as _, Sha256};
+        use zephyr_kernel_install::recovery::BundledLaunch;
+
+        let active = self.work.observer();
+        let app = self.app.clone();
+        let base = self.base;
+        let plan = self.plan;
+        let (request, text, identity) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+            if !active() {
+                return Err(Issue::Cancelled.into());
+            }
+            base.require(Base::read(&app)?)?;
+            let paths = resolve_app_paths(&app).map_err(|_paths| Issue::Unavailable)?;
+            let exe = get_core_exe_path(&app).map_err(|_path| Issue::Unavailable)?;
+            let launch = BundledLaunch::verify(&paths.core_dir, &exe, &[], &active)
+                .map_err(|_error| Issue::Build)?;
+            let (original, _file) =
+                super::cold::read_profile(&paths.profiles_dir, &request.profile, &active)
+                    .map_err(|_error| Issue::Read)?;
+            if Sha256::digest(original.as_bytes()).as_slice() != request.source_revision {
+                return Err(Issue::Stale.into());
+            }
+            let mut text = AcceptedText::new(Arc::clone(&request.input.source));
+            text.profile = Some(Arc::new(ProfileSource {
+                name: request.profile.clone(),
+                original,
+            }));
+            Ok((request, Arc::new(text), launch.identity().clone()))
+        })
+        .await
+        .map_err(|_worker| Issue::Unavailable)??;
+        base.require(Base::read(&self.app)?)?;
+        let deadline = self
+            .work
+            .publish(PreparedChange {
+                base,
+                delivery: Delivery::Bundled {
+                    request: Arc::new(request),
+                    text,
+                },
+            })
+            .map_err(Issue::from)?;
+        self.app
+            .state::<Previews>()
+            .expire(NATIVE, plan.as_u128(), deadline);
+        Ok(Ready::new(plan, &identity, None))
+    }
     pub async fn prepare(
         self,
         proposed: Request,
         running: Option<&providers::Running>,
     ) -> Result<Ready, Error> {
+        #[cfg(target_os = "linux")]
+        if proposed.target == zephyr_kernel::KernelKind::Mihomo {
+            return self.prepare_bundled(proposed).await;
+        }
         #[cfg(target_os = "linux")]
         if proposed.target == zephyr_kernel::KernelKind::Xray {
             return self.prepare_routed(proposed).await;
