@@ -12,6 +12,9 @@ from idle_tree import executable_digest, identity, sample, tree
 from loopback import TIMEOUT, receiver, request, tunnel
 from traffic import listener
 
+ACK_LIMIT = 10
+APPLY_OBSERVATION = 45
+
 
 def snapshot(root, proxy, scenario):
     members = tree(root)
@@ -72,7 +75,7 @@ def observe(proxy, dest, action):
                 raise ValueError('lost during preparation')
             stage = 'apply'
             sent = clock()
-            deadline = sent + 10_000_000_000
+            deadline = sent + ACK_LIMIT * 1_000_000_000
             action(stage)
             ack = clock()
             while clock() < deadline:
@@ -108,7 +111,10 @@ def observe(proxy, dest, action):
 
 def measure(root, proxy, old_port, new_port, scenario, action):
     before, start = snapshot(root, proxy, scenario)
-    with receiver(b'D') as direct, receiver(b'A', direct.port, port=old_port, idle_timeout=35) as a, \
+    # The last old-flow request precedes apply. Keep the receiver alive even
+    # through a late acknowledgement and the final survival check.
+    idle = APPLY_OBSERVATION + ACK_LIMIT + TIMEOUT
+    with receiver(b'D') as direct, receiver(b'A', direct.port, port=old_port, idle_timeout=idle) as a, \
             receiver(b'B', direct.port, port=new_port) as b:
         row = observe(proxy, direct.port, action)
         try:
@@ -146,7 +152,7 @@ def main():
 
     def action(stage):
         subprocess.run([args.driver, stage], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=10, check=True)
+                       stderr=subprocess.DEVNULL, timeout=ACK_LIMIT, check=True)
 
     try:
         row = measure(Path('/proc') / str(args.pid), args.proxy, args.old, args.new, args.scenario, action)

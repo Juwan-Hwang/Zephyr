@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 from baseline import pinned
-from handoff import failed, measure
+from handoff import ACK_LIMIT, APPLY_OBSERVATION, failed, measure
 from handoff_report import check
 from loopback import receive
 
@@ -27,7 +27,7 @@ def drive(pipe, root, scenario):
         command = {'prepare': b'P', 'apply': b'A'}[stage]
         # Keep sampling a slow debug build after the 10 s acceptance deadline.
         # handoff.observe still marks a late acknowledgement as a failure.
-        pipe.settimeout(45 if stage == 'apply' else 10)
+        pipe.settimeout(APPLY_OBSERVATION if stage == 'apply' else ACK_LIMIT)
         pipe.sendall(command)
         if receive(pipe, 1) != command:
             raise ValueError('unexpected activation stage')

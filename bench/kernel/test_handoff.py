@@ -17,10 +17,29 @@ from baseline import config, handoff, PERIOD, replace, tick
 from desktop_handoff import drive, main as desktop_main
 from handoff import failed, measure
 from handoff_report import check, report
+from loopback import TIMEOUT, receiver
 from test_managed import HEALTH_RULE, MANIFEST, SECRET, ports, run, unpack
 
 
 class Driver(unittest.TestCase):
+    def test_old_receiver_outlives_the_entire_apply_observation(self):
+        client, server = socket.socketpair()
+        identity = dict(scenario='a', session='b', build='c', hz=100)
+
+        def sample(proxy, destination, action):
+            action('prepare')
+            self.assertEqual(client.gettimeout(), 10)
+            action('apply')
+            self.assertEqual(client.gettimeout(), 45)
+            old = next(call for call in listen.call_args_list if call.args[0] == b'A')
+            self.assertGreater(old.kwargs['idle_timeout'], client.gettimeout() + TIMEOUT)
+            return dict(requests=[], failures=1)
+
+        with client, server, patch('handoff.receiver', wraps=receiver) as listen, \
+                patch('handoff.snapshot', return_value=(identity, 1)), patch('handoff.observe', sample):
+            server.sendall(struct.pack('!HHH', *ports(3)) + b'PA')
+            drive(client, None, None)
+
     def test_disconnect_after_sampling_keeps_request_evidence(self):
         client, server = socket.socketpair()
         with client, server, patch('desktop_handoff.measure', return_value={'requests': [1]}):

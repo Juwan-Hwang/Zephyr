@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from baseline import handoff
-from handoff import failed, receiver_error, window
+from handoff import ACK_LIMIT, failed, receiver_error, window
 from idle_tree import validate_readings
 
 
@@ -42,7 +42,7 @@ def check(row):
                 or r['route'] not in ('A', 'B', 'D', 'failed')
                 or (r['route'] == 'failed') != (r['failure'] is not None)):
             raise ValueError('invalid request')
-    result = handoff([dict(r) for r in rows], sent, ack, sent + 10_000_000_000)
+    result = handoff([dict(r) for r in rows], sent, ack, sent + ACK_LIMIT * 1_000_000_000)
     result.update(prepare_ms=(ready - begin) / 1e6, ack_ms=(ack - sent) / 1e6,
                   preparation_failures=sum(begin <= r['end'] < sent and r['route'] != 'A' for r in rows),
                   timeouts=sum(r['failure'] == 'TimeoutError' for r in rows))
