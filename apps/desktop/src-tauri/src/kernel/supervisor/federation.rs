@@ -8,6 +8,7 @@ pub(crate) use selection::Selection;
 mod sessions;
 use super::{ManagedChild, ProcessOwner, ProcessRole};
 pub use demand::{HelperPermit, HelperQueue};
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 pub use gate::LiveBridge;
 pub(crate) use prepare::needs_helper;
 pub use prepare::PreparedBridge;
@@ -73,26 +74,47 @@ impl ManagedChild {
             return None;
         }
         timeout_at(deadline, async {
+            // Overlap independent socket ownership checks without spawning
+            // one task per node. A failed proof drops all outstanding sockets.
+            let mut pending = FuturesUnordered::new();
             for (_, entry) in plan.bindings().entries() {
-                let mut stream = loop {
-                    if !self.owns_helper(owner) || Instant::now() >= deadline {
-                        return None;
-                    }
-                    if let Some(socket) = self.connect_loopback(entry.port(), deadline).await {
-                        break socket;
-                    }
-                    sleep(Duration::from_millis(5)).await;
-                };
-                exchange(&mut stream, &[5, 1, 0], [5, 255]).await?;
-                drop(stream);
-                let mut authenticated = self.connect_loopback(entry.port(), deadline).await?;
-                authenticate(&mut authenticated, entry).await?;
+                pending.push(self.confirm_entry(owner, entry, deadline));
+                if pending.len() == 4 {
+                    pending.next().await??;
+                }
+            }
+            while let Some(confirmed) = pending.next().await {
+                confirmed?;
             }
             (self.owns_helper(owner) && Instant::now() < deadline).then_some(())
         })
         .await
         .ok()
         .flatten()
+    }
+
+    async fn confirm_entry(
+        &self,
+        owner: ProcessOwner,
+        entry: &BridgeEntry,
+        deadline: Instant,
+    ) -> Option<()> {
+        let mut stream = loop {
+            if !self.owns_helper(owner) || Instant::now() >= deadline {
+                return None;
+            }
+            if let Some(socket) = self.connect_loopback(entry.port(), deadline).await {
+                break socket;
+            }
+            sleep(Duration::from_millis(5)).await;
+        };
+        exchange(&mut stream, &[5, 1, 0], [5, 255]).await?;
+        drop(stream);
+        let mut authenticated = self.connect_loopback(entry.port(), deadline).await?;
+        if !self.owns_helper(owner) || Instant::now() >= deadline {
+            return None;
+        }
+        authenticate(&mut authenticated, entry).await
     }
 }
 
