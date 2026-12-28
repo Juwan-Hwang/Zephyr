@@ -1333,13 +1333,28 @@ pub(crate) mod tests {
         local_rule: bool,
         proxy_port: u16,
     ) -> io::Result<CoreData> {
+        switch_fixture_at(
+            home,
+            blocked,
+            local_rule,
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, proxy_port),
+        )
+        .await
+    }
+
+    pub(crate) async fn switch_fixture_at(
+        home: &Path,
+        blocked: u16,
+        local_rule: bool,
+        proxy: std::net::SocketAddrV4,
+    ) -> io::Result<CoreData> {
         let (supervisor, _events) = Supervisor::channel();
         let (core, previous) = start_fixture(
             home,
             &supervisor,
             0,
             Some(blocked),
-            Some((local_rule, proxy_port)),
+            Some((local_rule, proxy)),
         )
         .await?;
         let until = Instant::now() + Duration::from_secs(5);
@@ -1352,7 +1367,7 @@ pub(crate) mod tests {
         supervisor: &Supervisor,
         mixed_port: u16,
         protected: Option<u16>,
-        switch: Option<(bool, u16)>,
+        switch: Option<(bool, std::net::SocketAddrV4)>,
     ) -> io::Result<(CoreData, Observation)> {
         let descriptor = Kernel::default().descriptor();
         let name = descriptor.primary_binary_name(Platform::current());
@@ -1367,7 +1382,10 @@ pub(crate) mod tests {
         let rules = RULES;
         let local = home.join("local.yaml");
         let switch_local_rule = switch.map(|(local, _)| local);
-        let other = switch.map_or(1, |(_, port)| port);
+        let other = switch.map_or_else(
+            || std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+            |(_, endpoint)| endpoint,
+        );
         let pins = if switch_local_rule == Some(false) {
             BTreeMap::new()
         } else {
@@ -1376,7 +1394,7 @@ pub(crate) mod tests {
         };
         let (profile, secret, config) = if let Some(blocked) = protected {
             let secret = "abcdefghijklmnopqrstuvwxyz012345";
-            let text = format!("external-controller: 127.0.0.1:{port}\nsecret: {secret}\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nproxies: [{{name: Other, type: http, server: 127.0.0.1, port: {other}}}]\nproxy-groups: [{{name: Route, type: select, proxies: [Other,DIRECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: ./local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','DST-PORT,{blocked},REJECT','NETWORK,UDP,REJECT','MATCH,Route']\n", proxy.port);
+            let text = format!("external-controller: 127.0.0.1:{port}\nsecret: {secret}\nmixed-port: {}\nallow-lan: false\nprofile: {{store-selected: false}}\nmode: rule\nproxies: [{{name: Other, type: http, server: {}, port: {}}}]\nproxy-groups: [{{name: Route, type: select, proxies: [Other,DIRECT]}}]\nrule-providers: {{local: {{type: file, behavior: domain, path: ./local.yaml}}}}\nrules: ['RULE-SET,local,REJECT','DST-PORT,{blocked},REJECT','NETWORK,UDP,REJECT','MATCH,Route']\n", proxy.port, other.ip(), other.port());
             let profile = if switch_local_rule.is_some() {
                 "test.yaml"
             } else {

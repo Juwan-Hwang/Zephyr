@@ -20,6 +20,91 @@ use zephyr_kernel_install::StagedBuild;
 #[cfg(target_os = "linux")]
 mod interrupted;
 
+#[tokio::test]
+#[ignore = "requires isolated XDG_DATA_HOME, Xvfb, local IPv4 and pinned Mihomo and sing-box"]
+async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResult {
+    use crate::kernel::{
+        prepared::{comparison::probe, PreparedChange},
+        supervisor::bundled::tests::switch_fixture_at,
+    };
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let (_dir, app) = fixture(NATIVE)?;
+    let app = app.handle();
+    startup::wait_for_ordinary(app).await?;
+    let paths = resolve_app_paths(app)?;
+    // A route lookup only, no packet. Loopback proxy targets are deliberately
+    // excluded by ProbePath, so use a receiver on our own interface.
+    let route = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    route.connect("192.0.2.1:9")?;
+    let receiver = tokio::net::TcpListener::bind((route.local_addr()?.ip(), 0)).await?;
+    let std::net::SocketAddr::V4(address) = receiver.local_addr()? else {
+        return Err("IPv4 required".into());
+    };
+    let core = switch_fixture_at(&paths.core_dir, 1, false, address).await?;
+    let run = core.run_ref().ok_or("no run")?;
+    let mixed = core.last_proxy_endpoint().ok_or("no proxy")?.port;
+    let state = app.state::<CoreState>();
+    *state.0.lock().unwrap() = core;
+    let stream = preserved_stream(mixed).await?;
+    let ready = check::preflight(
+        app.clone(),
+        check::Intent::Check { kind: NATIVE },
+        tauri::ipc::Channel::new(|_| Ok(())),
+    )
+    .await
+    .map_err(|issue| io::Error::other(serde_json::to_string(&issue).unwrap()))?;
+    let id = Uuid::parse_str(&ready.plan_id)?;
+    assert!(probe(app.clone(), id, 1).await.is_err());
+    let receive = async {
+        for _ in 0..6 {
+            let (socket, from) = receiver.accept().await?;
+            assert_eq!(from.ip(), *address.ip());
+            let mut input = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(headers.len() < 4096 && input.read_line(&mut headers).await? > 0);
+            }
+            assert!(headers.starts_with("CONNECT www.gstatic.com:443 HTTP/1."));
+            assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+            input
+                .get_mut()
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+        }
+        Ok::<_, io::Error>(())
+    };
+    let (report, received) = tokio::time::timeout(Duration::from_secs(100), async {
+        tokio::join!(probe(app.clone(), id, 0), receive)
+    })
+    .await?;
+    let report = report.map_err(|issue| io::Error::other(format!("{issue:?}")))?;
+    received?;
+    assert_eq!((report.current.attempts, report.candidate.attempts), (3, 3));
+    assert_eq!(
+        (report.current.successes, report.candidate.successes),
+        (0, 0)
+    );
+    assert!(report.faster.is_none());
+    assert!(PreparedChange::cancel(app, id).unwrap());
+    prove_stream(stream).await?;
+    assert!(
+        !fs::read_dir(paths.app_data_dir.join("kernels"))?.any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".probe-"))
+    );
+    state
+        .0
+        .lock()
+        .unwrap()
+        .take_process()
+        .ok_or("retired")?
+        .terminate()?;
+    Ok(())
+}
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn install(root: &Path, kind: KernelKind) -> TestResult {
