@@ -94,6 +94,12 @@ python3 -B bench/kernel/baseline.py "$KERNEL_DIR" --rounds 30 > "$LOG_DIR/mihomo
 
 交接截止时间从发出 PUT 算起 2 秒。只接受发出后开始、截止前或恰好截止时完成且返回 B 的请求。超时保留原始采样与长连接状态。汇总中的 all 包含所有可用数值，success 仅含无错误、未超时、无失效请求、无旁路或错误目标且旧连接存活的完整轮次。没有成功轮次时该组分位数为 null。reload_timeouts 统计超时轮次，failures 统计失败请求，两者独立。
 
+## Linux 双栈 TUN 设备故障
+
+在有 iproute2、/dev/net/tun 和免交互 sudo 的独立 Linux 环境，以普通用户执行 bash bench/kernel/tun_loss.sh。仅在新网络命名空间中创建两台模拟设备、设置路由和注入故障，收发程序先降权。保留已连接的 UDP 套接字，每阶段各发 IPv4、IPv6 数据、DNS A/AAAA 查询和合成 STUN，共 8 包。核对真实设备、目的地址、端口与完整载荷；设备消失时必须逐包明确拒绝，恢复后必须全部返回隧道。另用故意错路、修复和显式撤销验证旁路接收器。burst_ns 是本阶段发包至收齐耗时，不是断线总时长。
+
+这是 Linux 策略路由和观测器的对照实验，不运行桌面或代理内核，不测系统解析器，不证明生产环境具备独立断线保护。缺权限或设备时按未验证处理。
+
 ## Linux 双栈 STUN 路由
 
 按 CI 的固定版本准备 `ZEPHYR_RELEASE_DIR`、`ZEPHYR_SINGBOX_DIR`、`ZEPHYR_RENDER_FIXTURE`，执行 `python3 -B -m unittest discover -v -s bench/kernel -p test_datagrams.py -k stun`。要求测试通过而非跳过。分别在 mihomo 原文与 sing-box 译文下，通过 SOCKS5 发送 IPv4、IPv6 回环合成绑定请求。独立直连样例验证收集器，代理样例要求完整目的地址、事务号和指定应答均匹配，拒绝样例不得到达任一出口。测试只使用本地接收端和文档地址，不测浏览器、系统路由、TUN 或平台防火墙。
