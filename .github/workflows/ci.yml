@@ -76,6 +76,7 @@ jobs:
           grep -E '^test_first_flow_after_nested_merge_rollback .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_same_source .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_udp_policy .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
+          grep -E '^test_pinned_stun_destinations .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_shadowsocks_udp_policy .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_tunneled_udp_policy .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"
           grep -E '^test_pinned_ingress_and_intervals .* \.\.\. ok$' "$RUNNER_TEMP/kernel-traffic.log"

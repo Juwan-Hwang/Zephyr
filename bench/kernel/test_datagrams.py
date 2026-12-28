@@ -26,6 +26,47 @@ class Relay(socketserver.BaseRequestHandler):
         sock.sendto(data[:10] + b'relay', self.client_address)
 
 
+class IPv6Destination(socketserver.UDPServer):
+    address_family = socket.AF_INET6
+
+
+class BindingRelay(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sock = self.request
+        self.server.events.append(data)
+        reply = self.server.responses.get(data)
+        if reply is not None:
+            sock.sendto(reply, self.client_address)
+
+
+def binding(address, port, sequence):
+    family, kind, mapped = ((socket.AF_INET, 1, '192.0.2.1') if address == IP
+                            else (socket.AF_INET6, 4, '2001:db8::1'))
+    header = bytes([0, 0, 0, kind]) + socket.inet_pton(family, address) + struct.pack('!H', port)
+    token = bytes.fromhex('2112a442') + sequence.to_bytes(12, 'big')
+    request = struct.pack('!HH', 1, 0) + token
+    # Synthetic XOR-MAPPED-ADDRESS for the relay. No public STUN server or
+    # real interface address participates in this test.
+    encoded = bytes(a ^ b for a, b in zip(socket.inet_pton(family, mapped), token))
+    attr = struct.pack('!HHBBH', 0x20, 4 + len(encoded), 0, 1 if kind == 1 else 2, 5000 ^ 0x2112) + encoded
+    return header, request, struct.pack('!HH', 0x101, len(attr)) + token + attr
+
+
+class BindingPackets(unittest.TestCase):
+    def test_binding_vectors(self):
+        for address, destination, mapped in [
+            (IP, '01 7f000001', '000c 00200008 0001 329a e112a643'),
+            ('::1', '04 00000000000000000000000000000001',
+             '0018 00200014 0002 329a 0113a9fa000000000000000000000003'),
+        ]:
+            header, request, reply = binding(address, 3478, 2)
+            self.assertEqual(header, bytes.fromhex('000000' + destination + '0d96'))
+            transaction = '2112a442 000000000000000000000002'
+            self.assertEqual(request, bytes.fromhex('00010000' + transaction))
+            length, attributes = mapped.split(' ', 1)
+            self.assertEqual(reply, bytes.fromhex('0101' + length + transaction + attributes))
+
+
 class Association(socketserver.StreamRequestHandler):
     timeout = 5
 
@@ -71,6 +112,55 @@ def datagram(mixed, packet):
 
 @unittest.skipUnless(os.environ.get('ZEPHYR_RENDER_FIXTURE'), 'requires both pinned builds and renderer')
 class Datagrams(unittest.TestCase):
+    def test_pinned_stun_destinations(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp)
+            target = kernels(root)
+            fixture = root / 'stun'
+            fixture.mkdir()
+            relay = stack.enter_context(serve(socketserver.UDPServer((IP, 0), BindingRelay)))
+            relay.responses = {}
+            proxy = stack.enter_context(serve(socketserver.ThreadingTCPServer((IP, 0), Association)))
+            proxy.port = relay.server_address[1]
+            mixed, control = ports(2)
+            rules, cases, routes = [HEALTH_RULE], [], {}
+            for address, server in ((IP, socketserver.UDPServer), ('::1', IPv6Destination)):
+                for route in ('DIRECT', 'Relay', 'REJECT'):
+                    # Port-only rules must not alias across address families.
+                    while True:
+                        sink = stack.enter_context(serve(server((address, 0), Destination)))
+                        port = sink.server_address[1]
+                        if port not in routes:
+                            break
+                    routes[port] = route
+                    rules.append(f'DST-PORT,{port},{route}')
+                    cases.append((address, port, sink))
+            source = {'mixed-port': mixed, 'external-controller': f'{IP}:{control}', 'secret': SECRET,
+                      'ipv6': True, 'rules': [*rules, 'MATCH,REJECT'],
+                      'proxies': [dict(name='Relay', type='socks5', server=IP,
+                                       port=proxy.server_address[1], udp=True)]}
+            (fixture / 'config.yaml').write_text(json.dumps(source))
+            for directory, command in render_pair([fixture], target, control):
+                with self.subTest(kernel=command[0].name), run(directory, command, control, mixed):
+                    expected = []
+                    relay.events.clear()
+                    for _, _, sink in cases:
+                        sink.events.clear()
+                    direct = {port: [] for _, port, _ in cases}
+                    for index, (address, port, _) in enumerate(cases, 1):
+                        header, request, response = binding(address, port, index)
+                        packet = header + request
+                        reply = None
+                        if routes[port] == 'DIRECT':
+                            direct[port].append(request)
+                            reply = header + b'direct'
+                        elif routes[port] == 'Relay':
+                            expected.append(packet)
+                            reply = relay.responses[packet] = header + response
+                        self.assertEqual(datagram(mixed, packet), reply, (address, routes[port]))
+                        self.assertEqual(relay.events, expected)
+                        self.assertEqual({p: sink.events for _, p, sink in cases}, direct)
+
     def test_pinned_udp_policy(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             root = Path(tmp)
