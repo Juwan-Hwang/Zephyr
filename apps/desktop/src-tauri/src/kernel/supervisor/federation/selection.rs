@@ -58,13 +58,26 @@ impl Selection {
             return Err(STALE_WRITE.to_owned());
         }
         crate::speed_test::check_user_selection(app, group, member)?;
-        let proxies = ready::selectors(&peer, port, &secret, || peer.current())
+        Self::resolve(access, &peer, port, &secret, group, member)
+            .await
+            .map(Some)
+    }
+
+    pub(super) async fn resolve(
+        access: Access,
+        peer: &super::super::PrimaryPeer,
+        port: u16,
+        secret: &str,
+        group: &str,
+        member: &str,
+    ) -> Result<Self, String> {
+        let proxies = ready::selectors(peer, port, secret, || peer.current())
             .await
             .ok_or(STALE_WRITE)?;
         let providers = ready::read_primary(
-            &peer,
+            peer,
             port,
-            &secret,
+            secret,
             &ClashRequest::proxy_providers(),
             crate::core_manager::core::MAX_RESPONSE_SIZE,
             Instant::now() + Duration::from_secs(2),
@@ -91,11 +104,11 @@ impl Selection {
             ),
             None => None,
         };
-        Ok(Some(Self {
+        Ok(Self {
             access,
             source,
             permit,
-        }))
+        })
     }
 
     pub(crate) fn confirm(

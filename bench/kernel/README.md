@@ -145,6 +145,8 @@ done
 
 另用 `ZEPHYR_BRIDGE_SLOTS=1`，把上面的测试名替换成 `supervisor::federation::supervised::official_supervised_start_timeout`，验证启动超时。夹具只在测试构建中延迟首次认证到准入截止时间，确认辅助进程已经生成后再并发检查原生流量。必须明确拒绝依赖请求，回收超时进程，且只有下一次需求才能到达原指定出口。此故障演练不产生性能样本。
 
+用 `supervisor::federation::supervised::official_supervised_selection` 单独验证选组。夹具固定两个辅助节点，只有一个属于目标组。读取选择、拒绝非成员和解析原生成员都不得唤醒辅助进程。通过桌面选择路径解析辅助成员后，核验已认证就绪、组仍指向原生成员且辅助出口未接到业务请求，再复查并写入、读回选择，检查首个请求实际到达和原生新旧流。此用例不经过 WebView，也不计入规则命中的性能样本。
+
 设置 ZEPHYR_BRIDGE_MEASURE=1 可在首次唤起后测量成对流量。每轮按交替顺序发出 30 对 HTTP CONNECT 请求，随后在两条已建立的流上分别读取并逐字节核验 128 MiB。两端使用同一私有 IPv4 地址、同一接收器代码和不同端口。warm_pairs_ns 每对依次为原生和辅助路径。CPU 以两个内核进程的用户和系统时间之和计，不含收发测试负载的宿主进程。VmHWM 和 PSS 分进程列出。额外设置 ZEPHYR_VERIFY_RECLAIM=1 才记录空闲 RSS，从会话关闭两秒后到第 60 秒每 200 ms 取样，保留该轮最高值。进程标识以 PID 及启动 tick 核对。
 
 只有完整通过故障隔离、原连接存活和直连收集端检查的轮次才输出 B16_SAMPLE。cold_spawn_us 从首个获准的需求入队计至所有入口认证就绪，first_request_us 从发出首对请求到收到第一个正确业务字节。两项分别统计。此处使用经本地授权的合成 HTTP 出站验证桥本身，未覆盖真实订阅的所有协议或系统级保护。

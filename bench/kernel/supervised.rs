@@ -157,7 +157,7 @@ impl Targets {
         existing.map_err(|_elapsed| io::ErrorKind::TimedOut)?
     }
 
-    async fn config(&self, count: usize, ip: Ipv4Addr) -> io::Result<String> {
+    async fn config(&self, count: usize, ip: Ipv4Addr, selection: bool) -> io::Result<String> {
         let native = receiver(ip, self.native, b'N', Arc::clone(&self.arrivals)).await?;
         let mut proxies =
             vec![serde_json::json!({"name":"native","type":"http","server":ip,"port":native})];
@@ -166,23 +166,31 @@ impl Targets {
             format!("DST-PORT,{},native", self.native),
         ];
         for index in 0..count {
-            let marker = if index + 1 == count { b'R' } else { b'X' };
+            let expected = if selection { 0 } else { count - 1 };
+            let marker = if index == expected { b'R' } else { b'X' };
             let port = receiver(ip, self.extra, marker, Arc::clone(&self.arrivals)).await?;
             proxies.push(serde_json::json!({"name":format!("aux{index}"),"type":"x-native","kernel":KernelKind::SingBox.id(),
                 "outbound":{"type":"http","server":ip,"server_port":port}}));
         }
-        if count > 0 {
+        if selection {
+            rules.push(format!("DST-PORT,{},pick", self.extra));
+        } else if count > 0 {
             rules.push(format!("DST-PORT,{},aux{}", self.extra, count - 1));
         }
         rules.push("MATCH,REJECT".to_owned());
         let resolver = format!("tcp://{LOCAL}:{}", self.dns);
-        let config = serde_json::json!({
+        let mut config = serde_json::json!({
             "external-controller":format!("{LOCAL}:{}", self.control), "secret":self.secret,
             "mixed-port":self.mixed,"mode":"rule", "allow-lan":false,"log-level":"silent", "ipv6":false,
             "dns":{"enable":true,"ipv6":false,"use-hosts":false,"use-system-hosts":false,
                 "nameserver":[resolver],"proxy-server-nameserver":[resolver]},
             "proxies":proxies,"rules":rules,
         });
+        if selection {
+            config["proxy-groups"] = serde_json::json!([
+                {"name":"pick","type":"select","proxies":["native","aux0"]}
+            ]);
+        }
         Ok(config.to_string())
     }
 }
@@ -346,13 +354,99 @@ async fn exercise_crash(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires pinned releases and an isolated local IPv4 fixture address"]
 async fn official_supervised_federation() -> Result {
-    supervised_trial(false).await
+    supervised_trial(Trial::Rule).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires pinned releases and an isolated local IPv4 fixture address"]
 async fn official_supervised_start_timeout() -> Result {
-    supervised_trial(true).await
+    supervised_trial(Trial::Timeout).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned releases and an isolated local IPv4 fixture address"]
+async fn official_supervised_selection() -> Result {
+    supervised_trial(Trial::Selection).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trial {
+    Rule,
+    Timeout,
+    Selection,
+}
+
+async fn exercise_selection(
+    supervisor: &Supervisor,
+    primary: &ManagedChild,
+    run: RunRef,
+    targets: &Targets,
+) -> Result {
+    use crate::kernel::control::{ready, ClashApi, Writer};
+    use zephyr_kernel::ClashRequest;
+
+    let mut old = hit(targets.mixed, targets.native, b'N').await?;
+    let peer = primary.primary_peer(run);
+    let access = lock(&primary.0)
+        .bridge
+        .as_ref()
+        .ok_or("bridge")?
+        .access
+        .clone();
+    let resolve = |member| {
+        super::Selection::resolve(
+            access.clone(),
+            &peer,
+            targets.control,
+            &targets.secret,
+            "pick",
+            member,
+        )
+    };
+    let selected = || async {
+        let bytes = ready::selectors(&peer, targets.control, &targets.secret, || peer.current())
+            .await
+            .ok_or("selectors")?;
+        let view: serde_json::Value = serde_json::from_slice(&bytes)?;
+        Ok::<_, Box<dyn std::error::Error>>(view["proxies"]["pick"]["now"].clone())
+    };
+    assert_eq!(selected().await?, "native");
+    assert!(resolve("aux1").await.is_err());
+    drop(resolve("native").await?);
+    assert!(helpers(supervisor).is_empty());
+    assert!(supervisor.first_helper_ready.get().is_none());
+    let (pending, native) = tokio::join!(resolve("aux0"), targets.native_pair(&mut old));
+    native?;
+    let permit = pending?;
+    assert_eq!(helpers(supervisor).len(), 1);
+    assert!(supervisor.first_helper_ready.get().is_some());
+    assert_eq!(selected().await?, "native");
+    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 0);
+    tokio::task::block_in_place(|| -> Result {
+        let api = ClashApi::new(targets.control, &targets.secret);
+        let current = || peer.current();
+        let writer = Writer::new(api, &peer, &current);
+        permit.confirm(&writer, "pick", "aux0")?;
+        let (status, _) = writer
+            .send(
+                &ClashRequest::select("pick", "aux0"),
+                Duration::from_secs(5),
+            )
+            .map_err(|_error| "selection write")?;
+        assert!(status.is_success());
+        Ok(())
+    })?;
+    drop(permit);
+    assert_eq!(selected().await?, "aux0");
+    let (first, native) = tokio::join!(
+        hit(targets.mixed, targets.extra, b'R'),
+        targets.native_pair(&mut old)
+    );
+    native?;
+    drop(first?);
+    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 1);
+    assert_eq!(targets.arrivals.native.load(Ordering::SeqCst), 3);
+    Ok(())
 }
 
 async fn exercise_timeout(supervisor: &Supervisor, targets: &Targets) -> Result {
@@ -393,13 +487,19 @@ async fn exercise_timeout(supervisor: &Supervisor, targets: &Targets) -> Result 
     Ok(())
 }
 
-async fn supervised_trial(stall: bool) -> Result {
+async fn supervised_trial(trial: Trial) -> Result {
     let home = tempfile::tempdir()?;
     let root = tempfile::tempdir()?;
-    let count: usize = std::env::var("ZEPHYR_BRIDGE_SLOTS")
-        .unwrap_or_else(|_| "1".into())
-        .parse()?;
-    assert!(matches!(count, 0 | 1 | 10 | 100));
+    let count: usize = if trial == Trial::Selection {
+        // aux1 exists but is not a member of the selector.
+        2
+    } else {
+        let count = std::env::var("ZEPHYR_BRIDGE_SLOTS")
+            .unwrap_or_else(|_| "1".into())
+            .parse()?;
+        assert!(matches!(count, 0 | 1 | 10 | 100));
+        count
+    };
     let ip = std::env::var("ZEPHYR_BRIDGE_LOCAL_IP")?.parse::<Ipv4Addr>()?;
     assert!(ip.is_private());
     let releases =
@@ -435,7 +535,7 @@ async fn supervised_trial(stall: bool) -> Result {
         dns: dns.local_addr()?.port(),
         secret: uuid::Uuid::new_v4().to_string(),
     };
-    let source = targets.config(count, ip).await?;
+    let source = targets.config(count, ip, trial == Trial::Selection).await?;
     let mut text = AcceptedText::new(source.as_str());
     let pending = if count == 0 {
         crate::kernel::launch::check_candidate(&exe, home.path(), &[], source.as_bytes(), || true)?;
@@ -467,7 +567,7 @@ async fn supervised_trial(stall: bool) -> Result {
     };
     drop((mixed, control));
     let (mut supervisor, _events) = Supervisor::channel();
-    if stall {
+    if trial == Trial::Timeout {
         assert!(count > 0);
         supervisor.stall_first_helper = Some(Arc::default());
     }
@@ -499,7 +599,14 @@ async fn supervised_trial(stall: bool) -> Result {
                 .ok_or("activation")
         })
         .transpose()?;
-    let mut sample = if stall {
+    let mut sample = if trial == Trial::Selection {
+        timeout(
+            Duration::from_secs(30),
+            exercise_selection(&supervisor, &child, applied.run, &targets),
+        )
+        .await??;
+        serde_json::Value::Null
+    } else if trial == Trial::Timeout {
         timeout(
             Duration::from_secs(25),
             exercise_timeout(&supervisor, &targets),
@@ -525,7 +632,7 @@ async fn supervised_trial(stall: bool) -> Result {
         }
     })
     .await?;
-    if stall {
+    if trial != Trial::Rule {
         return Ok(());
     }
     sample["primary"] = serde_json::to_value(primary_build)?;
