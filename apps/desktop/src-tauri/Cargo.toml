@@ -77,6 +77,10 @@ minisign = "0.11"
 arboard = "3.3"
 unicode-normalization = "0.1"
 
+# Native recovery before Tauri starts its event loop or creates a webview.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
+
 [target.'cfg(unix)'.dependencies]
 # Force upgrade glib to address known vulnerability (indirect dep via webkit2gtk/gtk on Linux/macOS)
 glib = ">= 0.20, < 1"
@@ -126,6 +130,8 @@ webview2-com = "=0.39.1"
 plist = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Keep the recovery dialog on the GTK thread initialized by Tao.
+gtk = "0.19"
 # Enable Wayland clipboard support via wlr-data-control protocol
 arboard = { version = "3.3", features = ["wayland-data-control"] }
 # Note: System proxy uses gsettings for GNOME and kwriteconfig5/6 for KDE

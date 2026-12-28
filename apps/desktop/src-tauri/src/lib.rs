@@ -368,6 +368,77 @@ fn startup_settings(path: &Path) -> Result<Option<Settings>, &'static str> {
         .map_err(|_parse| "Invalid settings.json. Repair or restore the file before startup.")
 }
 
+struct StartupPolicy {
+    authoritative: bool,
+}
+
+// Tauri creates configured webviews before setup and panics on setup errors.
+// Admit the event loop only with a verified policy or a genuine first run.
+fn admit_startup(
+    path: &Path,
+    mut retry: impl FnMut(&'static str) -> bool,
+) -> Option<(StartupPolicy, Settings)> {
+    let mut repairing = false;
+    loop {
+        let message = match startup_settings(path) {
+            Ok(None) if repairing => {
+                "Missing settings.json. Restore the original file before retrying."
+            }
+            Ok(stored) => {
+                let policy = StartupPolicy {
+                    authoritative: stored.is_some(),
+                };
+                let settings = stored.unwrap_or_else(|| Settings {
+                    close_to_tray: true,
+                    ui_scale: 1.0,
+                    log_retention_days: default_log_retention_days(),
+                    log_max_file_mb: default_log_max_file_mb(),
+                    copy_env_format: default_copy_env_format(),
+                    schema_version: CURRENT_SCHEMA_VERSION,
+                    ..Default::default()
+                });
+                return Some((policy, settings));
+            }
+            Err(message) => message,
+        };
+        if !retry(message) {
+            return None;
+        }
+        repairing = true;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn retry_settings(message: &'static str) -> bool {
+    use gtk::prelude::{DialogExt as _, GtkWindowExt as _};
+    let dialog = gtk::MessageDialog::new(
+        None::<&gtk::Window>,
+        gtk::DialogFlags::MODAL,
+        gtk::MessageType::Error,
+        gtk::ButtonsType::None,
+        message,
+    );
+    dialog.set_title("Zephyr");
+    dialog.add_button("Exit", gtk::ResponseType::Cancel);
+    dialog.add_button("Retry", gtk::ResponseType::Accept);
+    let response = dialog.run();
+    dialog.close();
+    response == gtk::ResponseType::Accept
+}
+
+#[cfg(not(target_os = "linux"))]
+fn retry_settings(message: &'static str) -> bool {
+    rfd::MessageDialog::new()
+        .set_title("Zephyr")
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(format!(
+            "{message}\n\nSelect OK to retry, or Cancel to exit."
+        ))
+        .set_buttons(rfd::MessageButtons::OkCancel)
+        .show()
+        == rfd::MessageDialogResult::Ok
+}
+
 /// Retain the parsed policy in memory even if persisting a migration fails.
 pub(crate) fn migrate_settings(mut settings: Settings, settings_file: &Path) -> Settings {
     // Fast path: already up to date
@@ -3011,6 +3082,9 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             elevation::forward_to_elevated_instance();
             builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+                if app.try_state::<StartupPolicy>().is_none() {
+                    return;
+                }
                 // Focus the existing window, or recreate it if the webview is dead.
                 show_or_recreate_main_window(app);
                 // Forward deep link arguments from the second instance to the first.
@@ -3064,26 +3138,9 @@ pub fn run() {
             );
             // Initialize TUN mode flag from config (before tray init so icon is correct)
             let _ = init_tun_mode_from_config(app.handle());
-            let paths = core_manager::resolve_app_paths(app.handle())?;
             let config_dir = paths.app_data_dir;
-            let settings_file = config_dir.join("settings.json");
             // First-run defaults cannot authorize decrypting existing profiles.
-            let stored = startup_settings(&settings_file)?;
-            let settings_authoritative = stored.is_some();
-            let settings = stored.unwrap_or_else(|| Settings {
-                close_to_tray: true,
-                ui_scale: 1.0,
-                log_retention_days: default_log_retention_days(),
-                log_max_file_mb: default_log_max_file_mb(),
-                copy_env_format: default_copy_env_format(),
-                schema_version: CURRENT_SCHEMA_VERSION,
-                ..Default::default()
-            });
-
-            // Run automatic settings migration if needed
-            let migrated_settings = migrate_settings(settings, &settings_file);
-
-            app.manage(SettingsState(Arc::new(Mutex::new(migrated_settings))));
+            let settings_authoritative = app.state::<StartupPolicy>().authoritative;
 
             // Move an older install's Run entry onto the logon task.
             #[cfg(target_os = "windows")]
@@ -3789,6 +3846,24 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
+    let paths = loop {
+        match core_manager::resolve_app_paths(app.handle()) {
+            Ok(paths) => break paths,
+            Err(_)
+                if retry_settings(
+                    "Cannot locate the Zephyr data directory. Check permissions.",
+                ) => {}
+            Err(_) => return,
+        }
+    };
+    let settings_file = paths.app_data_dir.join("settings.json");
+    let Some((policy, settings)) = admit_startup(&settings_file, retry_settings) else {
+        return;
+    };
+    let migrated = migrate_settings(settings, &settings_file);
+    app.manage(SettingsState(Arc::new(Mutex::new(migrated))));
+    app.manage(policy);
+
     app.run(move |handle, event| {
         match event {
             tauri::RunEvent::ExitRequested { api, .. } => {
@@ -3936,6 +4011,46 @@ mod tests {
         std::os::unix::fs::symlink("missing-policy", &link)?;
         assert!(startup_settings(&link).is_err());
         assert_eq!(fs::read_link(link)?, Path::new("missing-policy"));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_admission_exits_or_retries_without_defaulting_a_broken_policy() -> std::io::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        let damaged = b"{\"private\":\"do-not-display\",";
+        fs::write(&path, damaged)?;
+        let mut prompts = 0;
+        let exit = admit_startup(&path, |message| {
+            assert!(message.starts_with("Invalid settings.json"));
+            assert!(!message.contains("do-not-display"));
+            prompts += 1;
+            false
+        });
+        assert!(exit.is_none());
+        assert_eq!(prompts, 1);
+        assert_eq!(fs::read(&path)?, damaged);
+
+        let restored = serde_json::to_vec(&Settings {
+            protect_during_disconnect: true,
+            ..Default::default()
+        })?;
+        let admitted = admit_startup(&path, |message| {
+            prompts += 1;
+            match prompts {
+                2 => fs::remove_file(&path).unwrap(),
+                3 => {
+                    assert!(message.starts_with("Missing settings.json"));
+                    fs::write(&path, &restored).unwrap();
+                }
+                _ => panic!("unexpected repair request"),
+            }
+            true
+        });
+        assert!(matches!(admitted, Some((policy, settings))
+            if policy.authoritative && settings.protect_during_disconnect));
+        assert_eq!(fs::read(&path)?, restored);
         Ok(())
     }
 
