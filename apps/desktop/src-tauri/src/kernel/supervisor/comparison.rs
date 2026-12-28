@@ -146,10 +146,14 @@ impl Comparison {
                 () = self.cancelled() => None,
             };
             // Wait for actual exit before opening another home, even on failure.
+            #[cfg(test)]
+            let monitor_ref = Arc::clone(&probe.child.0);
             tokio::task::spawn_blocking(move || probe.child.terminate())
                 .await
                 .ok()?
                 .ok()?;
+            #[cfg(test)]
+            assert!(lock(&monitor_ref).probe.is_none());
             if !(self.active)() {
                 return None;
             }

@@ -287,6 +287,9 @@ impl Process {
         #[cfg(target_os = "linux")]
         {
             self.bridge = None;
+            // The pidfd monitor may still hold the process Arc after wait().
+            // Retire the probe home and permit before publishing this exit.
+            self.probe = None;
         }
         if let Some(reg) = self.registration.take() {
             let _ = reg.exits.send(PendingExit {
