@@ -1359,8 +1359,19 @@ pub(in crate::kernel) fn crash_extension(
     state: &std::sync::Mutex<crate::core_manager::CoreData>,
     run: RunRef,
 ) -> std::io::Result<()> {
+    crash_foreground(state, run, true)
+}
+
+pub(in crate::kernel) fn crash_foreground(
+    state: &std::sync::Mutex<crate::core_manager::CoreData>,
+    run: RunRef,
+    extension: bool,
+) -> std::io::Result<()> {
     let slot = state.lock().unwrap();
-    assert_eq!(slot.extension_session().unwrap().owner.run, run);
+    assert_eq!(
+        slot.extension_session().map(|session| session.owner.run),
+        extension.then_some(run)
+    );
     assert_eq!(slot.run_ref(), Some(run));
     let child = Arc::clone(&slot.process().unwrap().0);
     drop(slot);

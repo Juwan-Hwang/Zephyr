@@ -677,22 +677,36 @@ async fn official_managed_profile_round_trip_preserves_the_original_route() -> T
 #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
 async fn official_managed_profile_activation_to_bundled_mihomo_keeps_old_session_on_preflight_failure(
 ) -> TestResult {
-    bundled_activation(KernelKind::Xray, false).await
+    bundled_activation(KernelKind::Xray, BundledCase::Stable).await
 }
 
 #[tokio::test]
 #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux sing-box and Mihomo builds"]
 async fn official_singbox_to_bundled_mihomo_stable() -> TestResult {
-    bundled_activation(KernelKind::SingBox, false).await
+    bundled_activation(KernelKind::SingBox, BundledCase::NetworkChange).await
 }
 
 #[tokio::test]
 #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
 async fn official_xray_to_bundled_mihomo_wrong_choice_restores_source() -> TestResult {
-    bundled_activation(KernelKind::Xray, true).await
+    bundled_activation(KernelKind::Xray, BundledCase::Drift).await
 }
 
-async fn bundled_activation(kind: KernelKind, drift: bool) -> TestResult {
+#[tokio::test]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
+async fn official_xray_to_bundled_mihomo_exit_restores_source() -> TestResult {
+    bundled_activation(KernelKind::Xray, BundledCase::Exit).await
+}
+
+#[derive(Clone, Copy)]
+enum BundledCase {
+    Stable,
+    NetworkChange,
+    Drift,
+    Exit,
+}
+
+async fn bundled_activation(kind: KernelKind, case: BundledCase) -> TestResult {
     use super::super::profile;
     use crate::core_manager::core::core_process::user_stop_count;
     use crate::kernel::supervisor::routed::tests::delivered;
@@ -816,7 +830,7 @@ async fn bundled_activation(kind: KernelKind, drift: bool) -> TestResult {
     );
 
     let home = dir.path().join("kernels");
-    if drift {
+    if matches!(case, BundledCase::Drift) {
         use crate::kernel::supervisor::bundled;
         let capture = bundled::Capture::read(&state.0.lock().unwrap()).ok_or("missing target")?;
         let exe = paths
@@ -829,6 +843,10 @@ async fn bundled_activation(kind: KernelKind, drift: bool) -> TestResult {
             tokio::time::Instant::now() + Duration::from_secs(3),
         )
         .await?;
+    } else if matches!(case, BundledCase::Exit) {
+        crate::kernel::supervisor::extension_tests::crash_foreground(&state.0, run, false)?;
+    }
+    if matches!(case, BundledCase::Drift | BundledCase::Exit) {
         wait_for_stable(&home).await?;
         assert_eq!(state.0.lock().unwrap().kernel(), kind);
         assert!(state
@@ -847,12 +865,21 @@ async fn bundled_activation(kind: KernelKind, drift: bool) -> TestResult {
             .map_err(io::Error::other)?;
         return stop_extension(host, &home);
     }
+    if matches!(case, BundledCase::NetworkChange) {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        crate::kernel::supervisor::network::invalidate();
+    }
+    let since = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(30), async {
         while startup::require_ordinary(host).is_err() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
     .await?;
+    if matches!(case, BundledCase::NetworkChange) {
+        assert!(since.elapsed() >= Duration::from_secs(10));
+    }
+    assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
     assert!(zephyr_kernel_install::recovery::Store::acquire(&home)?
         .read()?
         .active()
