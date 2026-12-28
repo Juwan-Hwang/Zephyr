@@ -627,14 +627,14 @@ pub(crate) async fn verify_proxy_destination(
 ///
 /// # Arguments
 /// * `url` - The URL to fetch
-/// * `app` - Host network policy and runtime proxy state
+/// * `host_app` - Host network policy and runtime proxy state
 ///
 /// # Returns
 /// * `Ok(String)` - The response body as a string
 /// * `Err(String)` - Error message if fetch failed
-pub async fn fetch_url_content(url: &str, app: &tauri::AppHandle) -> Result<String, String> {
-    crate::kernel::prepared::native::startup::require_network(app)?;
-    let app = Some(app);
+pub async fn fetch_url_content(url: &str, host_app: &tauri::AppHandle) -> Result<String, String> {
+    crate::kernel::prepared::native::startup::require_network(host_app)?;
+    let app = Some(host_app);
     let trimmed_url = url.trim();
     // Basic URL validation (scheme, host format) without DNS resolution
     // DNS resolution is deferred to allow proxy to handle it

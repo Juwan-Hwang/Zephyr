@@ -2495,8 +2495,7 @@ pub(crate) fn persist_settings(app: &tauri::AppHandle, settings: &Settings) -> R
     let file_path = path.join("settings.json");
     let json_str = serde_json::to_string(settings)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-    // Atomic: a truncated settings.json is read as corrupt and reset to
-    // defaults on the next start.
+    // A truncated settings.json would block the next start.
     core_manager::core::secure_io::write_file_secure_atomic(&file_path, &json_str)
         .map_err(|e| format!("Failed to write settings.json: {e}"))?;
     Ok(())
@@ -3927,6 +3926,17 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    #[cfg(unix)]
+    fn broken_policy_link_is_not_a_first_run() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink("missing-policy", &link)?;
+        assert!(startup_settings(&link).is_err());
+        assert_eq!(fs::read_link(link)?, Path::new("missing-policy"));
+        Ok(())
+    }
 
     #[test]
     fn startup_never_resets_unreadable_or_ambiguous_policy() -> std::io::Result<()> {
