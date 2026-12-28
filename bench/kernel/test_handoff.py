@@ -7,9 +7,50 @@ import time
 import tomllib
 import unittest
 
-from baseline import config, replace
+from baseline import config, handoff, PERIOD, replace
 from handoff import failed, measure
+from handoff_report import check, report
 from test_managed import HEALTH_RULE, MANIFEST, SECRET, ports, run, unpack
+
+
+class Batch(unittest.TestCase):
+    def trial(self, index, lost=False):
+        start = index * 10 * PERIOD
+        sent = start + 3 * PERIOD
+        identity = dict(session='a'*64, build='b'*64, scenario='c'*64, hz=100)
+        usage = dict(members=2, pss_kib=50, rss_kib=100, cpu_ticks=1)
+        requests = []
+        for i, route in enumerate(('A', 'A', 'failed' if lost else 'B', 'B', 'B'), 1):
+            due = start + i * PERIOD
+            requests.append(dict(due=due, start=due + 1, end=due + 1000, route=route,
+                                 failure='TimeoutError' if route == 'failed' else None))
+        return dict(handoff(requests, sent, sent + 1000, sent + 10_000_000_000),
+                    before=dict(identity, kernel='d'*64, usage=dict(usage, at_ns=start)),
+                    after=dict(identity, kernel='e'*64, usage=dict(usage, at_ns=start + 7 * PERIOD)),
+                    begin=start + PERIOD, prepared=sent - PERIOD, stopped=start + 6 * PERIOD,
+                    prepare_ms=20, ack_ms=0.001, old_connections=3, new_connections=3-int(lost),
+                    timeouts=int(lost), bypass=0, rejected=0, survived=not lost, preparation_failures=0)
+
+    def test_survival_and_timeouts_are_separate_from_success_timings(self):
+        data = report([self.trial(i, i > 28) for i in range(1, 31)])
+        self.assertEqual((data['survived'], data['failed_rounds'], data['timeouts']), (28, 2, 2))
+        self.assertEqual(data['all']['gap_ms']['p95'], 40)
+        self.assertEqual(data['success']['gap_ms']['p95'], 20)
+
+    def test_short_repeated_mismatched_and_edited_trials_are_invalid(self):
+        rows = [self.trial(i) for i in range(1, 30)]
+        with self.assertRaises(ValueError):
+            report(rows)
+        for field, value in [('gap_ms', 0), ('failures', True), ('new_connections', 4),
+                             ('timeouts', 1), ('before', rows[-1]['before'])]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                report([*rows, dict(self.trial(30), **{field: value})])
+        trial = self.trial(30)
+        trial['after']['kernel'] = 'f'*64
+        with self.assertRaises(ValueError):
+            report([*rows, trial])
+        with self.assertRaises(ValueError):
+            report([*rows, rows[-1]])
 
 
 @unittest.skipUnless(os.environ.get('ZEPHYR_RELEASE_DIR'), 'requires pinned Linux archive')
@@ -57,6 +98,7 @@ class Handoff(unittest.TestCase):
                         self.assertEqual((row['failures'], row['bypass'], row['new_connections']), (0, 0, 0))
                         self.assertNotIn('private', json.dumps(row))
                         continue
+                    check(row)
                     self.assertGreaterEqual(row['prepare_ms'], 160)
                     self.assertIn('gap_ms', row)
                     self.assertGreater(row['new_connections'], 0)
