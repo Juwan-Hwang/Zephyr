@@ -2,7 +2,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from supervised import MODE, SLOTS, metrics, pins, summarize, trial
+from supervised import MODE, SLOTS, metrics, pins, public_sample, summarize, trial
 
 
 BUILDS = pins('aarch64')
@@ -14,7 +14,7 @@ def sample(slots):
     if slots:
         row.update(helper=BUILDS[1].copy(), helpers_reclaimed=0, idle_rss_kib=65_536, release_ms=61_000,
                    traffic={'reclaimed': True, 'native_survived': True, 'cold_spawn_us': 500_000,
-                            'first_request_us': 505_010, 'cold_pair_ms': 506, 'recovery_ms': 999},
+                            'first_request_us': 505_010, 'cold_pair_ms': 506, 'recovery_ms': 999, 'warm_us': 17},
                    paired={'ticks_per_second': 100, 'warm_pairs_ns': [[51, 1_000_051]] * 30,
                            'primary_peak_kib': 9000, 'primary_pss_kib': 8192, 'helper_peak_kib': 65_536,
                            'helper_pss_kib': 8192, 'native': {'bytes': 2**27, 'cpu_ticks': 10, 'elapsed_ns': 90},
@@ -44,7 +44,24 @@ class SupervisorReport(unittest.TestCase):
         self.samples[100, 4]['paired']['native']['cpu_ticks'] = 0
         result = summarize(self.samples, 30, BUILDS)
         self.assertEqual([g['failed_or_missing'] for g in result['groups']], [1, 1, 1, 4])
+        self.assertEqual(result['groups'][0]['failure_counts'], {'missing': 1})
+        self.assertEqual(result['groups'][1]['failure_counts'], {'timeout': 1})
         self.assertFalse(any(g['within_measured_budgets'] for g in result['groups']))
+
+    def test_public_output_only_contains_checked_measurements_and_failure_categories(self):
+        row = sample(10)
+        row['primary']['version'] = {'raw': 'secret'}
+        self.assertEqual(public_sample(row, 10, BUILDS), sample(10))
+        for section in (row, row['traffic'], row['paired'], row['paired']['native']):
+            section['debug'] = 'secret'
+            self.assertEqual(public_sample(row, 10, BUILDS), {'failure': 'invalid sample'})
+            del section['debug']
+        for i, reason in enumerate(('first helper request', 'recovery request', 'secret')):
+            self.samples[10, i] = {'failure': reason, 'stderr': 'secret'}
+        group = summarize(self.samples, 30, BUILDS)['groups'][2]
+        self.assertEqual(group['failure_counts'], {
+            'first helper request': 1, 'recovery request': 1, 'invalid sample': 1})
+        self.assertNotIn('secret', str(group))
 
     def test_no_budget_can_be_hidden_by_other_slot_counts(self):
         for i in (2, 3):

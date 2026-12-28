@@ -1,6 +1,6 @@
 """Run the Linux supervisor fixture serially. This report cannot enable federation."""
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import hashlib
 import json
 import os
@@ -14,6 +14,8 @@ from federation import percentile
 
 SLOTS = (0, 1, 10, 100)
 MODE = 'linux-ordinary-rule-tcp4'
+STAGES = ('initial native request', 'first helper request', 'warm request', 'recovery request')
+FAILURES = (*STAGES, 'fixture', 'timeout', 'sample count', 'invalid sample')
 LIMITS = {'cold_spawn_us': 500_000, 'idle_rss_kib': 64 * 1024,
           'warm_added_ns': 1_000_000, 'throughput_loss_pct': 10, 'cpu_increase_pct': 20}
 
@@ -39,6 +41,10 @@ def integer(value, minimum=1):
 
 
 def metrics(row, slots, builds):
+    fields = {'mode', 'slots', 'primary', 'helper', 'helpers_before', 'native_first_us'}
+    if slots:
+        fields.update(('traffic', 'paired', 'idle_rss_kib', 'release_ms', 'helpers_reclaimed'))
+    require(isinstance(row, dict) and row.keys() == fields)
     require(row['mode'] == MODE and integer(row['slots'], 0) == slots)
     require(integer(row['helpers_before'], 0) == 0)
     for actual, expected in zip([row['primary'], row['helper']], builds, strict=True):
@@ -50,22 +56,29 @@ def metrics(row, slots, builds):
     if not slots:
         return result
     traffic, paired = row['traffic'], row['paired']
+    times = ('cold_spawn_us', 'first_request_us', 'recovery_ms', 'cold_pair_ms', 'warm_us')
+    require(isinstance(traffic, dict) and traffic.keys() == {*times, 'reclaimed', 'native_survived'})
+    memory = ('primary_peak_kib', 'primary_pss_kib', 'helper_peak_kib', 'helper_pss_kib')
+    require(isinstance(paired, dict) and paired.keys() == {
+        *memory, 'native', 'assisted', 'ticks_per_second', 'warm_pairs_ns'})
     require(traffic['reclaimed'] is True and traffic['native_survived'] is True)
     require(integer(row['helpers_reclaimed'], 0) == 0 and 60_000 <= integer(row['release_ms']) <= 70_000)
-    for key in ('cold_spawn_us', 'first_request_us', 'recovery_ms', 'cold_pair_ms'):
+    for key in times:
         result[key] = [integer(traffic[key])]
     require(traffic['cold_spawn_us'] <= traffic['first_request_us'] < (traffic['cold_pair_ms'] + 1) * 1000)
     result['idle_rss_kib'] = [integer(row['idle_rss_kib'])]
-    for key in ('primary_peak_kib', 'primary_pss_kib', 'helper_peak_kib', 'helper_pss_kib'):
+    for key in memory:
         result[key] = [integer(paired[key])]
     pairs = paired['warm_pairs_ns']
     require(isinstance(pairs, list) and len(pairs) == 30)
+    require(all(isinstance(pair, list) and len(pair) == 2 for pair in pairs))
     result['warm_added_ns'] = [integer(b) - integer(a) for a, b in pairs]
     result['warm_native_ns'] = [a for a, _ in pairs]
     result['warm_assisted_ns'] = [b for _, b in pairs]
     hz = integer(paired['ticks_per_second'])
     for path in ('native', 'assisted'):
         bulk = paired[path]
+        require(isinstance(bulk, dict) and bulk.keys() == {'bytes', 'cpu_ticks', 'elapsed_ns'})
         size = integer(bulk['bytes'])
         require(size == 128 * 1024**2)
         cpu = integer(bulk['cpu_ticks'])
@@ -78,23 +91,39 @@ def metrics(row, slots, builds):
     return result
 
 
+def public_sample(row, slots, builds):
+    # Never forward raw runner output, even on a successful exit. The build
+    # includes a free-form version token; publish only the verified pins.
+    if isinstance(row, dict) and row.get('failure') in FAILURES:
+        return {'failure': row['failure']}
+    try:
+        metrics(row, slots, builds)
+    except (KeyError, TypeError, ValueError):
+        return {'failure': 'invalid sample'}
+    return {**row, 'primary': builds[0], 'helper': builds[1] if slots else None}
+
+
 def summarize(samples, rounds, builds):
     groups = []
     for slots in SLOTS:
         values = defaultdict(list)
-        failures = 0
+        reasons = Counter()
         for index in range(rounds):
-            try:
-                result = metrics(samples[slots, index], slots, builds)
-            except (KeyError, TypeError, ValueError):
-                failures += 1
+            if (slots, index) not in samples:
+                reasons['missing'] += 1
                 continue
+            row = public_sample(samples[slots, index], slots, builds)
+            if 'failure' in row:
+                reasons[row['failure']] += 1
+                continue
+            result = metrics(row, slots, builds)
             for key, measurements in result.items():
                 values[key].extend(measurements)
         quantiles = {k: {f'p{q}': percentile(v, q) for q in (50, 95)} for k, v in values.items()}
         exceeded = [k for k, limit in LIMITS.items() if k in quantiles and quantiles[k]['p95'] > limit]
-        enough = rounds >= 30 and failures == 0 and (slots == 0 or LIMITS.keys() <= quantiles.keys())
-        groups.append({'slots': slots, 'failed_or_missing': failures, 'metrics': quantiles,
+        enough = rounds >= 30 and not reasons and (slots == 0 or LIMITS.keys() <= quantiles.keys())
+        groups.append({'slots': slots, 'failed_or_missing': reasons.total(), 'failure_counts': reasons,
+                       'metrics': quantiles,
                        'exceeded': exceeded, 'within_measured_budgets': enough and not exceeded})
     return {'groups': groups, 'rounds': rounds, 'mode': MODE, 'pins': builds, 'default_on': False,
             'unverified': ['controlled runner', 'single-kernel baseline', 'complete leak and continuity matrix',
@@ -109,7 +138,7 @@ def trial(binary, slots):
     except subprocess.TimeoutExpired:
         return {'failure': 'timeout'}
     if proc.returncode:
-        for stage in ('initial native request', 'first helper request', 'warm request', 'recovery request'):
+        for stage in STAGES:
             if stage.encode() in proc.stderr + proc.stdout:
                 return {'failure': stage}
         return {'failure': 'fixture'}
@@ -148,7 +177,7 @@ def main():
         for slots in SLOTS:
             if revision(binary.stat()) != initial:
                 raise SystemExit('test binary changed during benchmark')
-            row = trial(binary, slots)
+            row = public_sample(trial(binary, slots), slots, builds)
             if revision(binary.stat()) != initial:
                 raise SystemExit('test binary changed during benchmark')
             samples[slots, index] = row
