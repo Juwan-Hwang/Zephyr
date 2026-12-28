@@ -61,8 +61,13 @@ class Measurement(unittest.TestCase):
         self.assertFalse(confirmed(sample('B', 10, 26), 10, 25))
         late = measure(sample('B', 20, 2_000_000_011))
         self.assertNotIn('reload_ms', late)
-        self.assertEqual(summarize([late])['reload_timeouts'], 1)
-        self.assertEqual(summarize([late])['failed_rounds'], 1)
+        self.assertNotIn('gap_ms', late)
+        self.assertEqual(late['late_reload_ms'], 2000.000001)
+        self.assertEqual(late['late_gap_ms'], 2000.00001)
+        totals = summarize([late])
+        self.assertEqual((totals['reload_timeouts'], totals['late_responses'], totals['failed_rounds']),
+                         (1, 1, 1))
+        self.assertIsNone(totals['success']['late_gap_ms'])
 
     def test_timeout_retains_every_request(self):
         row = measure(*(sample('failed', i, i + 1) for i in range(30, 35)))
@@ -71,6 +76,7 @@ class Measurement(unittest.TestCase):
         self.assertEqual(row['failures'], 5)
         totals = summarize([row])
         self.assertEqual(totals['survived'], 1)
+        self.assertEqual(totals['late_responses'], 0)
         self.assertIsNone(totals['success']['request_ms'])
 
     def test_failed_rounds_cannot_improve_or_inflate_success_quantiles(self):

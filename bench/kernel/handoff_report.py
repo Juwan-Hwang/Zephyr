@@ -8,6 +8,8 @@ from baseline import handoff
 from handoff import ACK_LIMIT, failed, receiver_error, window
 from idle_tree import validate_readings
 
+TIMINGS = ('prepare_ms', 'ack_ms', 'reload_ms', 'gap_ms', 'late_reload_ms', 'late_gap_ms')
+
 
 def uint(value):
     if type(value) is not int or not 0 <= value < 2**63:
@@ -46,7 +48,8 @@ def check(row):
     result.update(prepare_ms=(ready - begin) / 1e6, ack_ms=(ack - sent) / 1e6,
                   preparation_failures=sum(begin <= r['end'] < sent and r['route'] != 'A' for r in rows),
                   timeouts=sum(r['failure'] == 'TimeoutError' for r in rows))
-    if any(row.get(k) != result.get(k) for k in (*result, 'error', 'gap_ms', 'reload_ms')):
+    if any(row.get(k) != result.get(k) or (k in row) != (k in result)
+           for k in (*result, 'error', *TIMINGS)):
         raise ValueError('contradictory timings')
     invalid = window(rows, begin, sent, ack, stop)
     if (invalid or ack > result['deadline']) and not row.get('sampling_error'):
@@ -71,7 +74,7 @@ def report(rows):
 
     def stats(group):
         output = {}
-        for key in ('prepare_ms', 'ack_ms', 'reload_ms', 'gap_ms'):
+        for key in TIMINGS:
             values = sorted(row[key] for row in group if key in row)
             output[key] = {f'p{q}': values[(len(values) * q + 99) // 100 - 1] for q in (50, 95)} if values else None
         return output
@@ -81,6 +84,8 @@ def report(rows):
                                                       'survived', 'bypass', 'rejected')}
     return dict(counts, **identity, rounds=len(rows), failed_rounds=len(rows) - len(good),
                 reload_timeouts=sum(row.get('error') == 'ReloadTimeout' for row in rows),
+                late_responses=sum('late_reload_ms' in row for row in rows),
+                late_acks=sum(row['acknowledged'] > row['deadline'] for row in rows),
                 all=stats(rows), success=stats(good))
 
 

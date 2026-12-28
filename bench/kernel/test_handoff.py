@@ -131,22 +131,47 @@ class Batch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'sampling error'):
             check(row)
 
-    def test_late_confirmation_cannot_pass_even_if_both_routes_worked(self):
-        row = self.trial(1)
+    def late_trial(self, index, *, delayed_route):
+        row = self.trial(index)
         ack = row['deadline'] + 1
         last = row['requests'][-1]
         for i in range(500):
             offset = (i + 1) * PERIOD
             row['requests'].append(dict(last, due=last['due'] + offset, start=last['start'] + offset,
                                         end=last['end'] + offset))
+        if delayed_route:
+            del row['gap_ms'], row['reload_ms']
+            for request in row['requests'][2:-3]:
+                request['route'] = 'A'
+            row['old_connections'] += 500
+        else:
+            row['new_connections'] += 500
         row.update(handoff(row['requests'], row['sent'], ack, row['deadline']),
-                   stopped=row['stopped'] + offset, ack_ms=(ack - row['sent']) / 1e6, new_connections=503)
+                   stopped=row['stopped'] + offset, ack_ms=(ack - row['sent']) / 1e6)
         row['after']['usage']['at_ns'] += offset
+        return row
+
+    def test_late_confirmation_cannot_pass_even_if_both_routes_worked(self):
+        row = self.late_trial(1, delayed_route=False)
         with self.assertRaisesRegex(ValueError, 'sampling error'):
             check(row)
         row['sampling_error'] = 'LateAck'
         check(row)
         self.assertTrue(failed(row))
+        self.assertNotIn('late_reload_ms', row)
+
+    def test_late_service_is_measured_separately_from_late_confirmation(self):
+        row = self.late_trial(30, delayed_route=True)
+        row['sampling_error'] = 'LateAck'
+        data = report([self.trial(i) for i in range(1, 30)] + [row])
+        self.assertEqual((data['failed_rounds'], data['reload_timeouts'], data['late_responses'],
+                          data['late_acks']), (1, 1, 1, 1))
+        self.assertEqual(data['all']['late_gap_ms']['p95'], 20)
+        self.assertEqual(data['all']['late_reload_ms']['p50'], 10000.001)
+        self.assertIsNone(data['success']['late_gap_ms'])
+        for field in ('gap_ms', 'late_gap_ms', 'late_reload_ms'):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'timings'):
+                check(dict(row, **{field: 0}))
 
     def test_receiver_evidence_required_even_on_loss_or_bypass(self):
         row = self.trial(1, lost=True)

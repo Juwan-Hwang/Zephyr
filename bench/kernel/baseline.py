@@ -131,10 +131,17 @@ def handoff(samples, sent, acknowledged, deadline):
         item['ok'] = request_ok(item, sent, acknowledged)
     row = {'sent': sent, 'acknowledged': acknowledged, 'deadline': deadline,
            'failures': sum(not item['ok'] for item in samples), 'requests': samples}
-    earliest = min((item['end'] for item in samples if confirmed(item, sent, deadline)), default=None)
+    earliest = min((item['end'] for item in samples
+                    if item['route'] == 'B' and item['start'] >= sent), default=None)
     if earliest is None:
         return dict(row, error='ReloadTimeout')
     previous = [item['end'] for item in samples if item['route'] == 'A' and item['end'] <= earliest]
+    if earliest > deadline:
+        # A late reply measures recovery, not compliance with the handoff budget.
+        row.update(error='ReloadTimeout', late_reload_ms=(earliest - sent) / 1e6)
+        if previous and min(previous) < sent:
+            row['late_gap_ms'] = (earliest - max(previous)) / 1e6
+        return row
     if not previous or min(previous) >= sent:
         return dict(row, error='MissingBeforeSample')
     return dict(row, reload_ms=(earliest - sent) / 1e6, gap_ms=(earliest - max(previous)) / 1e6)
@@ -255,7 +262,8 @@ def summarize(rows):
 
     def distribution(group):
         values = {key: stats(row[key] for row in group if key in row)
-                  for key in ('cold_ms', 'ack_ms', 'reload_ms', 'gap_ms', 'cpu_ms', 'Pss_KiB', 'VmHWM_KiB')}
+                  for key in ('cold_ms', 'ack_ms', 'reload_ms', 'gap_ms', 'late_reload_ms',
+                              'late_gap_ms', 'cpu_ms', 'Pss_KiB', 'VmHWM_KiB')}
         values['request_ms'] = stats((s['end'] - s['start']) / 1e6 for row in group
                                      for s in row.get('requests', []))
         return values
@@ -268,6 +276,7 @@ def summarize(rows):
     summary['incomplete_rounds'] = sum(incomplete(row) for row in rows)
     summary['sampling_errors'] = sum('sampling_error' in row for row in rows)
     summary['reload_timeouts'] = sum(row.get('error') == 'ReloadTimeout' for row in rows)
+    summary['late_responses'] = sum('late_reload_ms' in row for row in rows)
     summary['failed_rounds'] = len(rows) - len(good)
     return summary
 
