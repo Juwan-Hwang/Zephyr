@@ -337,7 +337,15 @@ fn wait_for_predecessor(
                 }
                 match journal.resume() {
                     Resume::Normal => return Ok(()),
-                    Resume::VerifyTarget => (),
+                    Resume::VerifyTarget => {
+                        #[cfg(all(test, target_os = "linux"))]
+                        if let Some((source, target)) = app
+                            .try_state::<AdmissionFault>()
+                            .and_then(|fault| fault.replace.lock().unwrap().take())
+                        {
+                            std::fs::rename(source, target).unwrap();
+                        }
+                    }
                     Resume::Stopped
                     | Resume::Discard(_)
                     | Resume::RollBack
@@ -402,6 +410,13 @@ impl ActivationPlan {
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct RejectBundledPublication(pub std::sync::atomic::AtomicBool);
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Default)]
+pub(super) struct AdmissionFault {
+    pub replace: std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>,
+    pub busy: std::sync::atomic::AtomicBool,
+}
 
 struct BundledPlan {
     activation: providers::recovery::Binding,
@@ -590,6 +605,13 @@ impl BundledPlan {
                     return Err(HandoffError::Admission(issue.into()));
                 }
             };
+        #[cfg(all(test, target_os = "linux"))]
+        let writer = app.try_state::<AdmissionFault>().and_then(|fault| {
+            fault
+                .busy
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                .then(|| crate::prism::pipeline::RUN_CONFIG_LOCK.lock().unwrap())
+        });
         let admission = origin
             .reconfirm()
             .map_err(managed::Error::from)
@@ -612,6 +634,8 @@ impl BundledPlan {
                         .map_err(|_error| Issue::Recovery)?)
                 })
             });
+        #[cfg(all(test, target_os = "linux"))]
+        drop(writer);
         let mut applying = match admission {
             Ok(applying) => applying,
             Err(issue) => {

@@ -729,6 +729,73 @@ mod bundled_cases {
         rejected_commit(app.handle(), true).await
     }
 
+    #[tokio::test]
+    #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
+    async fn official_bundled_stale_and_busy_preserve_stream_and_allow_retry() -> TestResult {
+        use crate::kernel::prepared::{native::ActivationFailure, Issue};
+        use crate::kernel::supervisor::routed::tests::connected;
+        use tokio::io::AsyncWriteExt as _;
+        use zephyr_kernel::recovery::Resume;
+        use zephyr_kernel_install::recovery::Store;
+
+        let (_dir, app) = fixture(KernelKind::Xray)?;
+        let host = app.handle();
+        let (receivers, original) = start_source(host, KernelKind::Xray).await?;
+        let expected = serde_json::from_value(serde_json::to_value(original)?)?;
+        let activate = || {
+            profile::activate(
+                host.clone(),
+                "next.yaml".to_owned(),
+                &expected,
+                KernelKind::Mihomo,
+                tauri::ipc::Channel::new(|_| Ok(())),
+            )
+        };
+        let mut tunnel = connected(receivers.mixed, b"one.invalid", &receivers.first)
+            .await
+            .map_err(io::Error::other)?;
+        tunnel.0.write_all(b"before").await?;
+        let paths = resolve_app_paths(host)?;
+        let home = paths.app_data_dir.join("kernels");
+        let target = paths.profiles_dir.join("next.yaml");
+        let replacement = paths.profiles_dir.join(".replacement");
+        let source = fs::read_to_string(&target)?;
+        fs::write(&replacement, source.replace("MATCH,Pick", "MATCH,REJECT"))?;
+        assert!(host.manage(profile::AdmissionFault::default()));
+        let fault = host.state::<profile::AdmissionFault>();
+        *fault.replace.lock().unwrap() = Some((replacement, target.clone()));
+        assert!(matches!(
+            activate().await,
+            Err(ActivationFailure::Blocked {
+                reason: check::Blocked::State(Issue::Stale),
+            })
+        ));
+        assert!(fault.replace.lock().unwrap().is_none());
+        let state = host.state::<CoreState>();
+        assert_eq!(state.0.lock().unwrap().run_ref(), Some(original));
+        fs::write(&target, source)?;
+        let before = Store::acquire(&home)?.read()?;
+        assert_eq!(before.resume(), Resume::Normal);
+        fault.busy.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            activate().await,
+            Err(ActivationFailure::Blocked {
+                reason: check::Blocked::State(Issue::Busy),
+            })
+        ));
+        let after = Store::acquire(&home)?.read()?;
+        assert_eq!(after.resume(), Resume::Normal);
+        assert_eq!(after.active(), before.active());
+        assert!(after.revision() > before.revision());
+        assert_eq!(state.0.lock().unwrap().run_ref(), Some(original));
+        prove_stream(tunnel).await?;
+        let Ok(HandoffResult::Observing { run }) = activate().await else {
+            panic!("admission retry failed")
+        };
+        assert!(run.instance > original.instance);
+        stable(host, &receivers, run, BundledCase::Stable).await
+    }
+
     async fn rejected_commit(host: &tauri::AppHandle, reject_publication: bool) -> TestResult {
         let (receivers, original) = start_source(host, KernelKind::Xray).await?;
         let expected = serde_json::from_value(serde_json::to_value(original)?)?;
