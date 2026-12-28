@@ -63,7 +63,7 @@ def main():
         except (OSError, ValueError, IndexError, KeyError, EOFError, subprocess.SubprocessError) as error:
             print(json.dumps({'round': index + 1, 'failed': type(error).__name__}), flush=True)
             return 1
-        print(json.dumps({'round': index + 1, **row}), flush=True)
+        print(json.dumps({'round': index + 1, 'rounds': args.rounds, **row}), flush=True)
     return 0 if args.rounds >= 30 else 2
 
 
