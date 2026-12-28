@@ -150,6 +150,15 @@ impl ClashRequest {
         Self::new(HttpMethod::Get, &["proxies", name])
     }
 
+    pub(crate) fn probe_delay(target: &url::Url, timeout_ms: u32) -> Self {
+        Self::new(
+            HttpMethod::Get,
+            &["proxies", crate::comparison::PROBE_TAG, "delay"],
+        )
+        .with_query("url", target.as_str())
+        .with_query("timeout", &timeout_ms.to_string())
+    }
+
     /// `PUT /proxies/{group} {"name": member}`: select a member of a group.
     /// Use [`Self::try_select`] for names originating in configuration or UI.
     #[must_use]

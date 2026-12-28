@@ -4,6 +4,15 @@ use crate::{bridge::SourceId, BuildIdentity, KernelKind};
 use serde::Serialize;
 use url::Url;
 
+pub(crate) const PROBE_TAG: &str = "zephyr-probe";
+pub const MAX_REPLY: usize = 1024;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delay {
+    delay: u32,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Scope {
     pub revision: [u8; 32],
@@ -125,9 +134,29 @@ impl<'a> Pair<'a> {
         }
     }
 
+    /// Only a validated, unfinished pair can address the isolated outbound.
+    #[must_use]
+    pub fn request(&self) -> Option<crate::ClashRequest> {
+        self.next_build()?;
+        Some(crate::ClashRequest::probe_delay(
+            &self.scope.target,
+            self.scope.timeout_ms,
+        ))
+    }
+
+    /// Supply the bounded body only on authenticated HTTP 200, otherwise None.
+    /// Deserialize directly so duplicate keys cannot overwrite an earlier delay.
+    pub fn record_reply(&mut self, scope: &Scope, build: &BuildIdentity, body: Option<&[u8]>) {
+        let ms = body
+            .filter(|b| b.len() <= MAX_REPLY && b.first() == Some(&b'{'))
+            .and_then(|b| serde_json::from_slice::<Delay>(b).ok())
+            .map(|reply| reply.delay);
+        self.record(scope, build, ms);
+    }
+
     /// Record an attempted request, including failures. A late result from a
     /// different plan invalidates the comparison instead of filling a slot.
-    pub fn record(&mut self, scope: &Scope, build: &BuildIdentity, delay_ms: Option<u32>) {
+    fn record(&mut self, scope: &Scope, build: &BuildIdentity, delay_ms: Option<u32>) {
         if self.stopped.is_some() {
             return;
         }
@@ -205,6 +234,41 @@ mod tests {
             target: Url::parse("https://private.invalid/check")?,
             timeout_ms: 2000,
         })
+    }
+
+    #[test]
+    fn delay_wire_contract_keeps_the_target_in_one_query_value() -> Result {
+        let a = build(KernelKind::Mihomo)?;
+        let b = build(KernelKind::SingBox)?;
+        let inputs = Scope {
+            target: Url::parse("https://private.invalid/check?q=a%20b&timeout=1")?,
+            ..scope()?
+        };
+        let mut pair = Pair::new(inputs.clone(), &a, &b).ok_or("pair")?;
+        let request = pair.request().ok_or("request")?;
+        assert_eq!(request.method, crate::HttpMethod::Get);
+        assert!(request.body.is_none());
+        assert_eq!(request.path_and_query(), "/proxies/zephyr-probe/delay?url=https%3A%2F%2Fprivate.invalid%2Fcheck%3Fq%3Da%2520b%26timeout%3D1&timeout=2000");
+        for body in [
+            br#"{"delay":22}"#.as_slice(),
+            br#"{"delay":1,"delay":2}"#,
+            br#"{"delay":"1"}"#,
+            br#"{"delay":2,"message":"failed"}"#,
+            b"[12]",
+            &[b'x'; MAX_REPLY + 1],
+        ] {
+            let build = pair.next_build().ok_or("side")?;
+            pair.record_reply(&inputs, build, Some(body));
+        }
+        assert!(pair.request().is_none());
+        let report = pair.finish(100, false, true);
+        assert_eq!(report.current.median_ms, Some(22));
+        assert_eq!(
+            (report.current.successes, report.candidate.successes),
+            (1, 0)
+        );
+        assert_eq!(report.outcome, Outcome::Incomplete);
+        Ok(())
     }
 
     #[test]
