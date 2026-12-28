@@ -907,6 +907,18 @@ impl Standby {
         if observed_topology != target_topology {
             return Err(stale());
         }
+        let global_verified = |choices: &Choices| {
+            expected.topology.is_some()
+                || expected.mode != Mode::Global
+                || expected.selections.get("GLOBAL").is_some_and(|target| {
+                    if target == "DIRECT" {
+                        choices.selected("GLOBAL") == Some("DIRECT")
+                    } else {
+                        choices.selector_route("GLOBAL", Some(target))
+                            == Some(zephyr_kernel::control::GlobalRoute::Confirmed)
+                    }
+                })
+        };
         let mut writes = sample
             .choices
             .restore(&target_selections)
@@ -937,6 +949,7 @@ impl Standby {
             || closed.facts.mode != Fact::Kernel(expected.mode)
             || topology(&closed.choices)? != target_topology
             || closed.choices.selections() != target_selections
+            || !global_verified(&closed.choices)
         {
             return Err(stale());
         }
@@ -958,6 +971,7 @@ impl Standby {
         if !current()
             || topology(&confirmed.choices)? != target_topology
             || confirmed.choices.selections() != target_selections
+            || !global_verified(&confirmed.choices)
         {
             return Err(stale());
         }

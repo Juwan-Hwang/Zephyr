@@ -682,6 +682,20 @@ mod bundled_cases {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    #[ignore = "requires Xvfb and pinned Xray and Mihomo builds"]
+    async fn official_bundled_global_from_xray() -> TestResult {
+        let (_dir, app) = fixture(KernelKind::Xray)?;
+        bundled_activation(app.handle(), KernelKind::Xray, BundledCase::Global).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Xvfb and pinned sing-box and Mihomo builds"]
+    async fn official_bundled_global_from_singbox() -> TestResult {
+        let (_dir, app) = fixture(KernelKind::SingBox)?;
+        bundled_activation(app.handle(), KernelKind::SingBox, BundledCase::Global).await
+    }
+
+    #[tokio::test]
     #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
     async fn official_managed_profile_activation_to_bundled_mihomo_keeps_old_session_on_preflight_failure(
     ) -> TestResult {
@@ -866,6 +880,7 @@ mod bundled_cases {
 
     #[derive(Clone, Copy)]
     enum BundledCase {
+        Global,
         Stable,
         NetworkChange,
         Drift,
@@ -1011,7 +1026,13 @@ mod bundled_cases {
         case: BundledCase,
     ) -> TestResult {
         let (receivers, original) = start_source(host, kind).await?;
-        check_conflicts(host, &receivers, original).await?;
+        if matches!(case, BundledCase::Global) {
+            let path = resolve_app_paths(host)?.profiles_dir.join("next.yaml");
+            let text = fs::read_to_string(&path)?.replace("mode: rule", "mode: global");
+            fs::write(path, text)?;
+        } else {
+            check_conflicts(host, &receivers, original).await?;
+        }
         let expected = serde_json::from_value(serde_json::to_value(original)?)?;
         let state = host.state::<CoreState>();
         let settings = host.state::<SettingsState>();
@@ -1048,6 +1069,15 @@ mod bundled_cases {
         match case {
             BundledCase::Drift | BundledCase::Exit => {
                 rollback(host, &receivers, run, kind, case).await
+            }
+            BundledCase::Global => {
+                crate::kernel::supervisor::routed::tests::no_bypass(
+                    receivers.mixed,
+                    &receivers.second,
+                )
+                .await
+                .map_err(io::Error::other)?;
+                stable(host, &receivers, run, case).await
             }
             BundledCase::Stable | BundledCase::NetworkChange => {
                 stable(host, &receivers, run, case).await
@@ -1152,6 +1182,12 @@ mod bundled_cases {
             .profile_input()
             .ok_or("unconfirmed target")?;
         assert!(content == accepted.delivered().as_bytes());
+        if matches!(case, BundledCase::Global) {
+            assert_eq!(
+                zephyr_kernel::mihomo::profile_mode(accepted.delivered()),
+                Some(zephyr_kernel::control::Mode::Global)
+            );
+        }
         delivered(receivers.mixed, b"one.invalid", &receivers.second)
             .await
             .map_err(io::Error::other)?;

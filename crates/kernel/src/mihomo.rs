@@ -313,8 +313,8 @@ pub(crate) fn remembered_group<'a>(
     found
 }
 
-/// Resolve a fresh profile against its declared manual selectors, never the
-/// synthetic GLOBAL group or a cached choice from another profile.
+/// Resolve a fresh profile against its declared manual selectors. Global
+/// requires an explicit route before the old process is retired.
 #[must_use]
 pub fn profile_selectors(
     source: &serde_yaml::Value,
@@ -322,21 +322,39 @@ pub fn profile_selectors(
     saved: Option<(Option<&str>, &str)>,
 ) -> Option<std::collections::BTreeMap<String, String>> {
     let mut pins = std::collections::BTreeMap::new();
-    let mut wanted = match saved {
+    let global = configured_mode(source.as_mapping()?)? == crate::control::Mode::Global;
+    let requested = match saved {
         Some((group, node)) => Some((
             group.or_else(|| remembered_group(source, node, diagnostic))?,
             node,
         )),
         None => None,
     };
+    let mut wanted = requested.filter(|(group, _)| !global || *group != "GLOBAL");
+    let target = if global {
+        let (group, node) = requested?;
+        Some(if group == "GLOBAL" { node } else { group })
+    } else {
+        None
+    };
     if let Some(groups) = source.get("proxy-groups") {
         for entry in groups.as_sequence()? {
             let name = entry.get("name")?.as_str()?;
             if (diagnostic && name == speed::GROUP) || entry.get("type")?.as_str()? != "select" {
+                if global && name == "GLOBAL" {
+                    return None;
+                }
                 continue;
             }
             let members = entry.get("proxies")?.as_sequence()?;
-            let member = if let Some((_, node)) = wanted.filter(|(group, _)| *group == name) {
+            let selected = if global && name == "GLOBAL" {
+                target
+            } else if wanted.is_some_and(|(group, _)| group == name) {
+                wanted.take().map(|(_, node)| node)
+            } else {
+                None
+            };
+            let member = if let Some(node) = selected {
                 if members
                     .iter()
                     .filter(|item| item.as_str() == Some(node))
@@ -345,7 +363,6 @@ pub fn profile_selectors(
                 {
                     return None;
                 }
-                wanted = None;
                 node
             } else {
                 members.first()?.as_str()?
@@ -355,12 +372,74 @@ pub fn profile_selectors(
             }
         }
     }
+    if let Some(route) = target {
+        pins.insert("GLOBAL".into(), route.to_owned());
+        if route != "DIRECT" && !global_path(source, &pins) {
+            return None;
+        }
+    }
     wanted.is_none().then_some(pins)
+}
+
+fn global_path(
+    source: &serde_yaml::Value,
+    pins: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let mut name = "GLOBAL";
+    for _ in 0..64 {
+        if let Some(next) = pins.get(name) {
+            name = next;
+            continue;
+        }
+        return !matches!(name, "DIRECT" | "REJECT" | "PASS" | "COMPATIBLE")
+            && source
+                .get("proxies")
+                .and_then(serde_yaml::Value::as_sequence)
+                .is_some_and(|nodes| {
+                    nodes
+                        .iter()
+                        .filter(|node| {
+                            node.get("name").and_then(serde_yaml::Value::as_str) == Some(name)
+                        })
+                        .count()
+                        == 1
+                });
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_never_inherits_implicit_direct() -> Result<(), serde_yaml::Error> {
+        let doc = serde_yaml::from_str("mode: global\nproxies: [{name: aa, type: socks5}]\nproxy-groups: [{name: Pick, type: select, proxies: [DIRECT, aa]}]")?;
+        let resolve = |saved| profile_selectors(&doc, false, saved);
+        assert!(resolve(None).is_none());
+        assert!(resolve(Some((Some("GLOBAL"), "Pick"))).is_none());
+        assert!(resolve(Some((Some("GLOBAL"), "missing"))).is_none());
+        let expected = Some(std::collections::BTreeMap::from([
+            ("GLOBAL".into(), "Pick".into()),
+            ("Pick".into(), "aa".into()),
+        ]));
+        for group in [None, Some("Pick")] {
+            assert_eq!(resolve(Some((group, "aa"))), expected);
+        }
+        assert_eq!(
+            resolve(Some((Some("GLOBAL"), "DIRECT"))),
+            Some(std::collections::BTreeMap::from([
+                ("GLOBAL".into(), "DIRECT".into()),
+                ("Pick".into(), "DIRECT".into()),
+            ]))
+        );
+        let explicit = serde_yaml::from_str("mode: global\nproxies: [{name: aa, type: socks5}]\nproxy-groups: [{name: GLOBAL, type: select, proxies: [DIRECT, Pick]}, {name: Pick, type: select, proxies: [DIRECT, aa]}]")?;
+        assert_eq!(
+            profile_selectors(&explicit, false, Some((Some("Pick"), "aa"))),
+            expected
+        );
+        Ok(())
+    }
 
     #[test]
     fn fresh_selectors_keep_order_and_reject_ambiguous_or_missing_pins(

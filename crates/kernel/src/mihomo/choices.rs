@@ -281,6 +281,7 @@ impl Choices {
     #[must_use]
     pub fn restore(&self, selections: &BTreeMap<String, String>) -> Option<Vec<ClashRequest>> {
         let mut writes = Vec::new();
+        let mut global = None;
         let mut found = 0;
         for (name, node) in &self.nodes {
             let wanted = selections.get(name);
@@ -310,8 +311,13 @@ impl Choices {
                 None if automatic => ClashRequest::release_pin(name),
                 None => return None,
             };
-            writes.push(request);
+            if name == "GLOBAL" {
+                global = Some(request);
+            } else {
+                writes.push(request);
+            }
         }
+        writes.extend(global);
         (found == selections.len()).then_some(writes)
     }
 
