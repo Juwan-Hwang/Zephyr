@@ -444,6 +444,21 @@ impl Trial {
         }
     }
 
+    async fn source(
+        self,
+        targets: &Targets,
+        ip: Ipv4Addr,
+        count: usize,
+    ) -> Result<(String, Option<TcpListener>)> {
+        if self == Self::Subscription {
+            let exit = TcpListener::bind((ip, 0)).await?;
+            let merged = subscription_source(targets, ip, exit.local_addr()?.port()).await?;
+            return Ok((merged, Some(exit)));
+        }
+        let source = targets.config(count, ip, self == Self::Selection).await?;
+        Ok((source, None))
+    }
+
     async fn run(
         self,
         supervisor: &Supervisor,
@@ -612,9 +627,12 @@ async fn exercise_subscription(
 ) -> Result {
     let mut old = select_helper(supervisor, primary, run, targets, "native 2").await?;
     assert_unused(&exit).await;
-    let reject = async {
+    let reject = async move {
         let (stream, peer) = exit.accept().await?;
         assert_eq!(peer.ip(), exit.local_addr()?.ip());
+        // Naive retries a failed handshake. Refuse retries instead of leaving
+        // an unread ClientHello in the accept queue until the request times out.
+        drop(exit);
         let mut handshake = tokio_rustls::LazyConfigAcceptor::new(
             tokio_rustls::rustls::server::Acceptor::default(),
             stream,
@@ -720,16 +738,7 @@ async fn supervised_trial(trial: Trial) -> Result {
         dns: dns.local_addr()?.port(),
         secret: uuid::Uuid::new_v4().to_string(),
     };
-    let (source, naive) = if trial == Trial::Subscription {
-        let exit = TcpListener::bind((ip, 0)).await?;
-        let merged = subscription_source(&targets, ip, exit.local_addr()?.port()).await?;
-        (merged, Some(exit))
-    } else {
-        (
-            targets.config(count, ip, trial == Trial::Selection).await?,
-            None,
-        )
-    };
+    let (source, naive) = trial.source(&targets, ip, count).await?;
     let mut text = AcceptedText::new(source.as_str());
     let pending = if count == 0 {
         crate::kernel::launch::check_candidate(&exe, home.path(), &[], source.as_bytes(), || true)?;
