@@ -3,11 +3,17 @@
 use super::{lock, monitor, ManagedChild, ProcessOwner, ProcessRole, Registration, Supervisor};
 use crate::kernel::control::ready::get;
 use hyper::{body::Bytes, StatusCode};
-use std::{io, net::TcpListener, path::PathBuf, sync::Arc, time::Duration};
-use tokio::{
-    sync::Semaphore,
-    time::{sleep, timeout_at, Instant},
+use std::{
+    io,
+    net::TcpListener,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
+use tokio::time::{sleep, timeout_at, Instant};
 use zephyr_kernel::{
     comparison::{Pair, Report, Scope, MAX_REPLY},
     singbox::comparison::ProbePath,
@@ -18,12 +24,29 @@ use zephyr_kernel_install::{
     ProbedBuild,
 };
 
-static SLOT: Semaphore = Semaphore::const_new(1);
-type Permit = Arc<tokio::sync::SemaphorePermit<'static>>;
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+// No queue: the last owner (comparison, launch worker or child) releases
+// the slot, including when the caller disappears during a blocking launch.
+struct Slot;
+
+impl Slot {
+    fn acquire() -> Option<Arc<Self>> {
+        BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Arc::new(Self))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
 
 pub(super) struct Lease {
     _launch: ProbeLaunch,
-    _permit: Permit,
+    _permit: Arc<Slot>,
 }
 
 pub(crate) struct Comparison {
@@ -43,7 +66,7 @@ struct Probe {
 }
 
 impl Comparison {
-    fn start(&self, kind: KernelKind, permit: Permit) -> io::Result<Probe> {
+    fn start(&self, kind: KernelKind, permit: Arc<Slot>) -> io::Result<Probe> {
         let supervisor = Supervisor::installed()?;
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
@@ -52,7 +75,7 @@ impl Comparison {
         let launch = match kind {
             KernelKind::Mihomo => ProbeLaunch::bundled(
                 &self.root,
-                self.bundled.clone(),
+                Arc::clone(&self.bundled),
                 &self.path,
                 port,
                 &secret,
@@ -60,7 +83,7 @@ impl Comparison {
             )?,
             KernelKind::SingBox => ProbeLaunch::extension(
                 &self.root,
-                self.extension.clone(),
+                Arc::clone(&self.extension),
                 &self.path,
                 port,
                 &secret,
@@ -96,7 +119,7 @@ impl Comparison {
     }
 
     pub(crate) async fn run(self: Arc<Self>, tun: bool) -> Option<Report> {
-        let permit = Arc::new(SLOT.try_acquire().ok()?);
+        let permit = Slot::acquire()?;
         let start = Instant::now();
         let mut pair = Pair::new(
             self.scope.clone(),
@@ -107,8 +130,8 @@ impl Comparison {
             if !(self.active)() {
                 return None;
             }
-            let launch = self.clone();
-            let lease = permit.clone();
+            let launch = Arc::clone(&self);
+            let lease = Arc::clone(&permit);
             let kind = build.kind;
             let probe = tokio::task::spawn_blocking(move || launch.start(kind, lease))
                 .await
@@ -139,6 +162,16 @@ impl Comparison {
             sleep(Duration::from_millis(50)).await;
         }
     }
+}
+
+#[test]
+fn cancelled_caller_cannot_release_a_launch_workers_slot() {
+    let caller = Slot::acquire().unwrap();
+    let worker = Arc::clone(&caller);
+    drop(caller);
+    assert!(Slot::acquire().is_none());
+    drop(worker);
+    assert!(Slot::acquire().is_some());
 }
 
 impl Probe {

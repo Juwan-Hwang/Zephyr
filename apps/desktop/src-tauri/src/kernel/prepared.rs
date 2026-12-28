@@ -538,7 +538,7 @@ pub(crate) async fn probe_kernel(
     {
         comparison::probe(
             app,
-            Uuid::parse_str(&plan_id).map_err(|_| Issue::Stale)?,
+            Uuid::parse_str(&plan_id).map_err(|_id| Issue::Stale)?,
             node,
         )
         .await

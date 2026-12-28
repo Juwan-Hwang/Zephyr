@@ -21,6 +21,19 @@ use zephyr_kernel_install::recovery::BundledLaunch;
 
 const TARGET: &str = "https://www.gstatic.com/generate_204";
 
+pub(super) fn current_primary(app: &AppHandle, base: Base) -> bool {
+    let Some(run) = base.run else {
+        return false;
+    };
+    app.state::<CoreState>().0.lock().is_ok_and(|core| {
+        Base::capture(&core).ok() == Some(base)
+            && core.kernel() == KernelKind::Mihomo
+            && core
+                .process()
+                .is_some_and(|child| child.bundled_current(run))
+    })
+}
+
 pub(super) async fn probe(app: AppHandle, id: Uuid, node: usize) -> Result<Report, Issue> {
     let inspection = Arc::new(
         app.state::<Previews>()
@@ -50,9 +63,9 @@ pub(super) async fn probe(app: AppHandle, id: Uuid, node: usize) -> Result<Repor
     let features = audit.build().clone();
     let receipt = candidate
         .checked(false)
-        .map_err(|_| Issue::Unconfirmed)?
+        .map_err(|_check| Issue::Unconfirmed)?
         .receipt();
-    let source = request.input.source.clone();
+    let source = Arc::clone(&request.input.source);
     let until = Instant::now() + Duration::from_secs(90);
     let epoch = tun_manager::live_tun_state_epoch();
     let tun = tun_manager::is_tun_mode();
@@ -63,30 +76,24 @@ pub(super) async fn probe(app: AppHandle, id: Uuid, node: usize) -> Result<Repor
             && epoch == tun_manager::live_tun_state_epoch()
             && !tun_manager::is_tun_toggling()
             && tun == tun_manager::is_tun_mode()
-            && handle.state::<CoreState>().0.lock().is_ok_and(|core| {
-                Base::capture(&core).ok() == Some(base)
-                    && core.kernel() == KernelKind::Mihomo
-                    && core
-                        .process()
-                        .is_some_and(|child| child.bundled_current(run))
-            })
+            && current_primary(&handle, base)
     });
-    let work = active.clone();
+    let work = Arc::clone(&active);
     let comparison = super::worker(move || {
         if !work() {
             return Err(Issue::Stale);
         }
-        let paths = resolve_app_paths(&app).map_err(|_| Issue::Unavailable)?;
+        let paths = resolve_app_paths(&app).map_err(|_paths| Issue::Unavailable)?;
         let root = paths.app_data_dir.join("kernels");
-        let exe = get_core_exe_path(&app).map_err(|_| Issue::Unavailable)?;
+        let exe = get_core_exe_path(&app).map_err(|_exe| Issue::Unavailable)?;
         let bundled = BundledLaunch::verify(&paths.core_dir, &exe, &[], work.as_ref())
-            .map_err(|_| Issue::Build)?;
+            .map_err(|_bundled| Issue::Build)?;
         let extension = receipt
             .lookup(&root)
-            .map_err(|_| Issue::Build)?
+            .map_err(|_receipt| Issue::Build)?
             .ok_or(Issue::MissingBuild)?
             .probe_native_if(work.as_ref())
-            .map_err(|_| Issue::Probe)?;
+            .map_err(|_probe| Issue::Probe)?;
         if extension.evidence.features() != &features {
             return Err(Issue::Build);
         }
@@ -98,7 +105,7 @@ pub(super) async fn probe(app: AppHandle, id: Uuid, node: usize) -> Result<Repor
             revision: path.revision(),
             source: path.source().clone(),
             network: base.network,
-            target: TARGET.parse().map_err(|_| Issue::Unavailable)?,
+            target: TARGET.parse().map_err(|_url| Issue::Unavailable)?,
             timeout_ms: 3000,
         };
         let owner = ProcessOwner {

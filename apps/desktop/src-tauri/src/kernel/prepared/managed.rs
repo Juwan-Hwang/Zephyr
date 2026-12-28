@@ -500,7 +500,9 @@ impl Operation {
             .map_err(Error::Prepare)?;
         let mut review = Review::new(input.intent, &decision);
         #[cfg(target_os = "linux")]
-        if self.base.run.is_some() && review.stale_seconds.is_empty() {
+        if review.stale_seconds.is_empty()
+            && super::comparison::current_primary(&self.app, self.base)
+        {
             if let providers::Decision::CheckPassed(candidate) = &decision {
                 let paths = candidate.audited().paths();
                 review.probe_slots = paths
