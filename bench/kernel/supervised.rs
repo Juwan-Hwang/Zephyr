@@ -98,15 +98,21 @@ async fn ping(stream: &mut TcpStream, expected: u8) -> io::Result<()> {
     Ok(())
 }
 
+const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
+
+async fn tunnel(mixed: u16, target: u16) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect((LOCAL, mixed)).await?;
+    let request = format!("CONNECT {LOCAL}:{target} HTTP/1.1\r\nHost: {LOCAL}:{target}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    if header(&mut stream).await? != ESTABLISHED {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(stream)
+}
+
 async fn hit(mixed: u16, target: u16, expected: u8) -> io::Result<TcpStream> {
     timeout(Duration::from_secs(8), async {
-        let mut stream = TcpStream::connect((LOCAL, mixed)).await?;
-        let request =
-            format!("CONNECT {LOCAL}:{target} HTTP/1.1\r\nHost: {LOCAL}:{target}\r\n\r\n");
-        stream.write_all(request.as_bytes()).await?;
-        if !header(&mut stream).await?.starts_with(b"HTTP/1.1 200 ") {
-            return Err(io::ErrorKind::ConnectionRefused.into());
-        }
+        let mut stream = tunnel(mixed, target).await?;
         ping(&mut stream, expected).await?;
         Ok(stream)
     })
@@ -287,23 +293,57 @@ async fn exercise(
     Ok(sample)
 }
 
-const fn explicit_rejection(kind: io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::ConnectionAborted
-    )
+async fn blocked_request(mixed: u16, target: u16) -> io::Result<bool> {
+    timeout(Duration::from_secs(8), async {
+        // The pinned primary acknowledges CONNECT before dialing. Only a
+        // disconnect during the payload exchange is evidence of rejection.
+        let mut stream = tunnel(mixed, target).await?;
+        match ping(&mut stream, b'R').await {
+            Ok(()) => Ok(false),
+            Err(error) => match error.kind() {
+                io::ErrorKind::ConnectionReset
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionAborted => Ok(true),
+                _ => Err(error),
+            },
+        }
+    })
+    .await
+    .map_err(|_elapsed| io::ErrorKind::TimedOut)?
 }
 
-#[test]
-fn dependent_rejection_excludes_timeouts_and_wrong_replies() {
-    assert!(explicit_rejection(io::ErrorKind::ConnectionRefused));
-    assert!(explicit_rejection(io::ErrorKind::UnexpectedEof));
-    assert!(!explicit_rejection(io::ErrorKind::TimedOut));
-    assert!(!explicit_rejection(io::ErrorKind::InvalidData));
+#[tokio::test]
+async fn dependent_rejection_requires_an_acknowledged_tunnel() -> io::Result<()> {
+    let listener = TcpListener::bind((LOCAL, 0)).await?;
+    let mixed = listener.local_addr()?.port();
+    for (reply, expected) in [
+        (&b""[..], None),
+        (b"not HTTP\r\n\r\n", None),
+        (b"HTTP/1.0 200 OK\r\n\r\nR", None),
+        (b"HTTP/1.1 502 Bad Gateway\r\n\r\n", None),
+        (b"HTTP/1.1 200 Connection established\r\n\r\nX", None),
+        (b"HTTP/1.1 200 Connection established\r\n\r\nR", Some(false)),
+        (ESTABLISHED, Some(true)),
+    ] {
+        let serve = async {
+            let (mut socket, _) = listener.accept().await?;
+            assert!(header(&mut socket)
+                .await?
+                .starts_with(b"CONNECT 127.0.0.1:42 "));
+            socket.write_all(reply).await?;
+            if reply.starts_with(ESTABLISHED) {
+                assert_eq!(socket.read_u8().await?, b'?');
+            }
+            io::Result::Ok(())
+        };
+        let (sent, blocked) = tokio::join!(serve, blocked_request(mixed, 42));
+        sent?;
+        assert_eq!(blocked.ok(), expected);
+    }
+    drop(listener);
+    assert!(blocked_request(mixed, 42).await.is_err());
+    Ok(())
 }
 
 async fn exercise_crash(
@@ -323,12 +363,12 @@ async fn exercise_crash(
     let arrivals = &targets.arrivals;
     let previous = arrivals.extra.load(Ordering::SeqCst);
     let initial = arrivals.native.load(Ordering::SeqCst);
-    let (blocked, native) = tokio::join!(demand(), targets.native_pair(old));
-    native?;
-    assert!(
-        blocked.is_err_and(|error| explicit_rejection(error.kind())),
-        "expected explicit dependent-path rejection"
+    let (blocked, native) = tokio::join!(
+        blocked_request(targets.mixed, targets.extra),
+        targets.native_pair(old)
     );
+    native?;
+    assert!(blocked?, "expected explicit dependent-path rejection");
     assert_eq!(arrivals.extra.load(Ordering::SeqCst), previous);
     assert_eq!(arrivals.native.load(Ordering::SeqCst), initial + 1);
     let recovery = Instant::now();
@@ -464,9 +504,9 @@ async fn exercise_timeout(supervisor: &Supervisor, targets: &Targets) -> Result 
         targets.native_pair(&mut old).await?;
         Ok::<_, Box<dyn std::error::Error>>(owner)
     };
-    let (blocked, owner) = tokio::join!(demand(), during);
+    let (blocked, owner) = tokio::join!(blocked_request(targets.mixed, targets.extra), during);
     let owner = owner?;
-    assert!(blocked.is_err_and(|error| explicit_rejection(error.kind())));
+    assert!(blocked?, "expected explicit dependent-path rejection");
     timeout(Duration::from_secs(6), async {
         while !helpers(supervisor).is_empty()
             || super::super::linux::identity(owner.pid) == Some(owner)
