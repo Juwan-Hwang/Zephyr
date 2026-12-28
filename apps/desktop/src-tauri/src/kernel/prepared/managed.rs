@@ -94,6 +94,8 @@ pub(super) struct Review {
     intent: Intent,
     retain: bool,
     selector_defaults: Defaults,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    probe_slots: Vec<usize>,
     stale_seconds: Vec<u64>,
     providers: usize,
     unused_providers: Vec<usize>,
@@ -128,6 +130,7 @@ impl Review {
         Self {
             intent,
             retain: false,
+            probe_slots: Vec::new(),
             selector_defaults: Defaults::Compared {
                 same: count.saturating_sub(changed),
                 changed,
@@ -164,6 +167,7 @@ impl Review {
         Self {
             intent,
             selector_defaults: Defaults::Unchecked,
+            probe_slots: Vec::new(),
             retain: matches!(decision, providers::Decision::Retain(_)),
             stale_seconds,
             providers: audit.providers().len(),
@@ -495,6 +499,19 @@ impl Operation {
             .await
             .map_err(Error::Prepare)?;
         let mut review = Review::new(input.intent, &decision);
+        #[cfg(target_os = "linux")]
+        if self.base.run.is_some() && review.stale_seconds.is_empty() {
+            if let providers::Decision::CheckPassed(candidate) = &decision {
+                let paths = candidate.audited().paths();
+                review.probe_slots = paths
+                    .proxies
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, location)| location.is_some() && !paths.providers.contains_key(i))
+                    .map(|(i, _)| i)
+                    .collect();
+            }
+        }
         if input.intent == Intent::Check {
             self.base.require(Base::read(&self.app)?)?;
             let still_current = self.work.observer();

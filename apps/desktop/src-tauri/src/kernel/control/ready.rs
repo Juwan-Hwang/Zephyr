@@ -17,7 +17,7 @@ use zephyr_kernel::{
 
 // Keep control response bytes private. Do not propagate a transport error
 // containing request headers or a body containing user-defined names.
-async fn get(
+pub(in crate::kernel) async fn get(
     stream: TcpStream,
     secret: &str,
     request: &ClashRequest,

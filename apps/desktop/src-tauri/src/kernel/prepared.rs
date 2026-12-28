@@ -5,6 +5,8 @@ pub(crate) mod check;
 #[cfg(target_os = "linux")]
 mod cold;
 #[cfg(target_os = "linux")]
+mod comparison;
+#[cfg(target_os = "linux")]
 pub mod handoff;
 pub mod managed;
 pub mod native;
@@ -521,6 +523,30 @@ pub(super) fn require_main(window: &tauri::WebviewWindow) -> Result<(), Issue> {
         Ok(())
     } else {
         Err(Issue::Privilege)
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn probe_kernel(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    plan_id: String,
+    node: usize,
+) -> Result<zephyr_kernel::comparison::Report, Issue> {
+    require_main(&window)?;
+    #[cfg(target_os = "linux")]
+    {
+        comparison::probe(
+            app,
+            Uuid::parse_str(&plan_id).map_err(|_| Issue::Stale)?,
+            node,
+        )
+        .await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, plan_id, node);
+        Err(Issue::Unavailable)
     }
 }
 

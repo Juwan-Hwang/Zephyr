@@ -118,6 +118,8 @@ mod darwin;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod extension_tests;
 #[cfg(target_os = "linux")]
+pub(crate) mod comparison;
+#[cfg(target_os = "linux")]
 pub mod federation;
 #[cfg(target_os = "linux")]
 pub(crate) mod foreground;
@@ -237,6 +239,8 @@ struct Process {
     // Keep the directory and full build pinned until the child has stopped,
     // even if start was cancelled while the monitor held the process lock.
     checked: Option<Arc<CheckedConfig>>,
+    #[cfg(target_os = "linux")]
+    probe: Option<comparison::Lease>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     routed: Option<Arc<routed::Control>>,
     writer: Option<RuntimeLease>,
@@ -364,6 +368,8 @@ impl From<Child> for ManagedChild {
             identity,
             registration: None,
             checked: None,
+            #[cfg(target_os = "linux")]
+            probe: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             routed: None,
             writer: None,
