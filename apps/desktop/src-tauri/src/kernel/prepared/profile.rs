@@ -399,6 +399,10 @@ impl ActivationPlan {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct RejectBundledPublication(pub std::sync::atomic::AtomicBool);
+
 struct BundledPlan {
     activation: providers::recovery::Binding,
     ticket: AdmissionTicket<PreparedChange, super::NativeDraft>,
@@ -520,43 +524,27 @@ impl BundledPlan {
         self.profile_file
             .revalidate(&self.profiles_dir, &|| !user_stopped_since(base.stop_epoch))
             .map_err(|_error| HandoffError::Admission(Issue::Stale.into()))?;
-        let pending = Arc::new(std::sync::atomic::AtomicBool::new(
-            request.activation.is_some(),
-        ));
-        let allowed = {
-            let authorization_app = app.clone();
-            let authorization_request = Arc::clone(&request);
-            let activation_pending = Arc::clone(&pending);
-            move |binding: &bundled::Binding| {
-                if binding.host
-                    != authorization_request
-                        .host_revision
-                        .ok_or(std::io::ErrorKind::InvalidData)?
-                {
-                    return Err(std::io::ErrorKind::InvalidData.into());
-                }
-                if activation_pending.load(std::sync::atomic::Ordering::Acquire) {
-                    confirm(&authorization_app, &authorization_request)
-                        .map_err(|_issue| std::io::ErrorKind::PermissionDenied.into())
-                } else {
-                    let paths = resolve_app_paths(&authorization_app)
-                        .map_err(|_paths| std::io::ErrorKind::PermissionDenied)?;
-                    let settings = authorization_app.state::<SettingsState>();
-                    let guard = settings
-                        .0
-                        .lock()
-                        .map_err(|_lock| std::io::ErrorKind::PermissionDenied)?;
-                    let family =
-                        kernel_preference::canonical_family(&paths, &authorization_request.profile)
-                            .map_err(|_profile| std::io::ErrorKind::PermissionDenied)?;
-                    let (kind, host) = authorized(&guard, &authorization_request.profile, family)
-                        .map_err(|_issue| std::io::ErrorKind::PermissionDenied)?;
-                    (kind == KernelKind::Mihomo
-                        && Some(host) == authorization_request.host_revision)
-                        .then_some(())
-                        .ok_or_else(|| std::io::ErrorKind::PermissionDenied.into())
-                }
+        // The session owner borrows this predicate synchronously. Switch from
+        // the projected preference to the committed host only after persistence.
+        let pending = std::cell::Cell::new(true);
+        let allowed = |binding: &bundled::Binding| {
+            if Some(binding.host) != request.host_revision {
+                return Err(std::io::ErrorKind::InvalidData.into());
             }
+            if pending.get() {
+                return confirm(app, &request)
+                    .map_err(|_issue| std::io::ErrorKind::PermissionDenied.into());
+            }
+            confirm_published(app, &self.activation)
+                .map_err(|_issue| std::io::ErrorKind::PermissionDenied)?;
+            #[cfg(test)]
+            if let Some(rejection) = app.try_state::<RejectBundledPublication>() {
+                rejection
+                    .0
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
         };
         let (origin, sealed) = super::previous::Origin::prepare(app, base, &home, &key)
             .map_err(|issue| HandoffError::Admission(issue.into()))?;
@@ -660,7 +648,7 @@ impl BundledPlan {
                 confirm(app, &request)?;
                 cold::activation::publish(app, &self.activation, false)
                     .map_err(|_settings| Issue::Recovery)?;
-                pending.store(false, std::sync::atomic::Ordering::Release);
+                pending.set(false);
                 if stopping()
                     || !matches!(store.stop_requested(), Ok(false))
                     || store.update(&expected, |j| j.verified(change)).is_err()

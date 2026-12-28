@@ -716,18 +716,32 @@ mod bundled_cases {
     #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
     async fn official_bundled_settings_write_failure_restores_xray() -> TestResult {
         let (_dir, app) = fixture(KernelKind::Xray)?;
-        let host = app.handle();
+        rejected_commit(app.handle(), false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
+    async fn official_bundled_publication_rejection_restores_xray() -> TestResult {
+        let (_dir, app) = fixture(KernelKind::Xray)?;
+        rejected_commit(app.handle(), true).await
+    }
+
+    async fn rejected_commit(host: &tauri::AppHandle, reject_publication: bool) -> TestResult {
         let (receivers, original) = start_source(host, KernelKind::Xray).await?;
         let expected = serde_json::from_value(serde_json::to_value(original)?)?;
         let root = resolve_app_paths(host)?.app_data_dir;
         let home = root.join("kernels");
         wait_for_stable(&home).await?;
-        // Force the real atomic rename to fail even when running as root.
         let file = root.join("settings.json");
-        if file.is_file() {
-            fs::rename(&file, root.join("prior-settings.json"))?;
+        if reject_publication {
+            assert!(host.manage(profile::RejectBundledPublication::default()));
+        } else {
+            // Force the real atomic rename to fail even when running as root.
+            if file.is_file() {
+                fs::rename(&file, root.join("prior-settings.json"))?;
+            }
+            fs::create_dir(&file)?;
         }
-        fs::create_dir(&file)?;
         let outcome = profile::activate(
             host.clone(),
             "next.yaml".to_owned(),
@@ -738,9 +752,18 @@ mod bundled_cases {
         .await
         .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
         let HandoffResult::RolledBack { run } = outcome else {
-            panic!("failed settings write published the bundled target")
+            panic!("failed commit published the bundled target")
         };
-        assert!(file.is_dir());
+        if reject_publication {
+            assert!(host
+                .state::<profile::RejectBundledPublication>()
+                .0
+                .load(std::sync::atomic::Ordering::Acquire));
+            let saved: Settings = serde_json::from_slice(&fs::read(file)?)?;
+            assert_eq!(saved.last_config.as_deref(), Some("test.yaml"));
+        } else {
+            assert!(file.is_dir());
+        }
         assert_eq!(
             host.state::<CoreState>().0.lock().unwrap().run_ref(),
             Some(run)
@@ -786,7 +809,13 @@ mod bundled_cases {
             second.local_addr()?.port(),
         );
         let next = previous.replace("'MATCH,Pick'", "'NETWORK,UDP,REJECT','MATCH,Pick'");
-        fs::write(paths.profiles_dir.join("test.yaml"), &previous)?;
+        // sing-box requires explicit UDP rejection for the TCP-only selector.
+        let source = if kind == KernelKind::SingBox {
+            &next
+        } else {
+            &previous
+        };
+        fs::write(paths.profiles_dir.join("test.yaml"), source)?;
         fs::write(paths.profiles_dir.join("next.yaml"), &next)?;
         let metadata = paths.profiles_dir.join("metadata.json");
         let metadata_bytes = serde_json::to_vec(
@@ -852,6 +881,13 @@ mod bundled_cases {
         receivers: &Receivers,
         original: RunRef,
     ) -> TestResult {
+        use crate::kernel::supervisor::routed::tests::connected;
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut tunnel = connected(receivers.mixed, b"one.invalid", &receivers.first)
+            .await
+            .map_err(io::Error::other)?;
+        tunnel.0.write_all(b"before").await?;
         let paths = resolve_app_paths(host)?;
         let path = paths.profiles_dir.join("next.yaml");
         let next = fs::read(&path)?;
@@ -872,6 +908,7 @@ mod bundled_cases {
         rejected(host, receivers, original).await?;
         assert!(fs::read(&draft)? == b"# unapplied draft\n");
         fs::remove_file(&draft)?;
+        prove_stream(tunnel).await?;
         Ok(())
     }
 

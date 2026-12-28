@@ -7,9 +7,9 @@ use tokio::{
 use zephyr_kernel::extension::pinned_plan;
 use zephyr_kernel_install::StagedBuild;
 
-type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-async fn upstream(listener: &TcpListener, domain: &[u8]) -> TestResult {
+async fn upstream(listener: &TcpListener, domain: &[u8]) -> TestResult<TcpStream> {
     let (mut stream, _) = listener.accept().await?;
     assert_eq!(stream.read_u8().await?, 5);
     let mut methods = vec![0; usize::from(stream.read_u8().await?)];
@@ -26,10 +26,10 @@ async fn upstream(listener: &TcpListener, domain: &[u8]) -> TestResult {
     stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).await?;
     assert_eq!(stream.read_u8().await?, 42);
     stream.write_all(&[43]).await?;
-    Ok(())
+    Ok(stream)
 }
 
-async fn request(port: u16, domain: &[u8]) -> TestResult {
+async fn request(port: u16, domain: &[u8]) -> TestResult<TcpStream> {
     let mut proxy = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     proxy.write_all(&[5, 1, 0]).await?;
     assert_eq!(proxy.read_u16().await?, 0x0500);
@@ -42,7 +42,18 @@ async fn request(port: u16, domain: &[u8]) -> TestResult {
     assert!(reply.starts_with(&[5, 0, 0, 1]));
     proxy.write_all(&[42]).await?;
     assert_eq!(proxy.read_u8().await?, 43);
-    Ok(())
+    Ok(proxy)
+}
+
+pub(in crate::kernel) async fn connected(
+    port: u16,
+    domain: &[u8],
+    listener: &TcpListener,
+) -> TestResult<(TcpStream, TcpStream)> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(request(port, domain), upstream(listener, domain))
+    })
+    .await?
 }
 
 pub(in crate::kernel) async fn delivered(
@@ -50,11 +61,7 @@ pub(in crate::kernel) async fn delivered(
     domain: &[u8],
     listener: &TcpListener,
 ) -> TestResult {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::try_join!(upstream(listener, domain), request(port, domain))
-    })
-    .await??;
-    Ok(())
+    connected(port, domain, listener).await.map(drop)
 }
 
 fn deadline() -> Instant {
