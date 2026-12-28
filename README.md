@@ -3,13 +3,13 @@
 <h1>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="apps/desktop/src-tauri/icons/lockup-white.svg">
-  <img src="apps/desktop/src-tauri/icons/lockup.svg" alt="Zephyr - 现代 Mihomo GUI 客户端 Logo" width="420">
+  <img src="apps/desktop/src-tauri/icons/lockup.svg" alt="Zephyr 多内核桌面代理客户端" width="420">
 </picture>
 </h1>
 
 **安全至上 · 极简美学 · 轻量高效**
 
-*一款 Mihomo GUI。*
+*多内核桌面代理客户端，默认使用 Mihomo。*
 
 [![Stars](https://badgen.net/github/stars/Juwan-Hwang/Zephyr?icon=github&color=blue)](https://github.com/Juwan-Hwang/Zephyr/stargazers)
 [![Release](https://badgen.net/github/release/Juwan-Hwang/Zephyr?icon=git&color=cyan)](https://github.com/Juwan-Hwang/Zephyr/releases)
@@ -83,13 +83,24 @@ Zephyr 正受到开发者与用户的关注。
 
 ### 核心能力
 
-- **Mihomo 核心管理** — 启动、停止、重启代理核心
+- **内核管理** — 默认使用 Mihomo，按需安装 sing-box 和 Xray 扩展
 - **多配置管理** — 创建、编辑、切换 YAML 配置
 - **订阅管理** — URL、文件、拖拽导入，Base64 自动解码
 - **代理模式切换** — 规则、全局、直连三种模式
 - **系统代理** — Windows / macOS / Linux 原生系统代理管理
 - **TUN 模式** — 系统级代理
 - **连接与流量** — 实时连接列表、连接关闭、上下行速度、历史趋势
+
+### 选择与切换内核
+
+在**设置 → 内核**查看运行状态、配置覆盖和全局默认值。Full 仅随附 Mihomo，Lite 需已有内核资源。扩展独立运行，按 [kernels.toml](kernels.toml) 固定的版本和 SHA-256 校验下载包、可执行文件与配套库。已安装不代表当前配置可用，本机握手成功也不代表外网可达。
+
+- **托管配置**：从 Mihomo YAML 或订阅开始。有配置覆盖时，修改全局默认值不会切换当前内核。临时试用可选“仅切换，不改偏好”。可用选项取决于平台、权限和当前会话。
+- **预览**：缺少扩展时可能触发下载。确认前请检查受影响的规则、节点选择和重连提示。跨进程切换可能中断现有连接。若显示“撤销上次切换”，撤销时仍需重新验证旧配置。
+- **原生配置**：“原样运行 sing-box 配置”保留文件原始字节。仅选择可信文件，尤其要检查网络访问和外部日志输出。原生运行不自动设置系统代理，不提供托管 TUN 或提权；部分控制不可用。
+- **按需辅助内核（实验性）**：在 Linux 上安装 sing-box 后可手动开启，下一次启动 Mihomo 时对符合条件的 TCP 配置生效。仅在选中或命中依赖节点时启动，无会话和待处理请求且空闲 60 秒后回收。关闭会断开辅助连接。
+
+系统代理仅影响遵循代理设置的应用。TUN 的 DNS 劫持不等于全机防泄漏；断线保护不可用时，要求严格保护会阻止启动和下载。测试范围与中断测量见[本地验证说明](bench/kernel/README.md)。
 
 ### Prism Engine
 
@@ -114,7 +125,7 @@ Zephyr 采用纵深防御策略：
 |------|----------|----------|
 | **加密** | 机器绑定加密 | 以硬件指纹派生密钥加密订阅元数据；代理配置支持可选加密（v2.3.7+） |
 | **网络** | SSRF 防护 | 订阅与规则 URL 下载前进行 DNS 验证；重定向至内网地址将被拦截 |
-| **网络** | DNS 防泄漏 | TUN 模式自动注入 `dns-hijack`，将全部 DNS 流量劫持至 Mihomo |
+| **网络** | DNS 路由 | 托管 Mihomo TUN 使用 `dns-hijack` 处理匹配的 DNS 请求 |
 | **配置** | 配置清洗 | 递归移除危险 YAML 字段，限制 provider 路径遍历 |
 | **脚本** | 权限控制 | 脚本执行受资源限制与权限限制双重约束 |
 | **输入** | 输入验证 | IPC 命令入口进行长度、格式及 UTF-8 安全校验 |
@@ -168,7 +179,7 @@ Zephyr 采用纵深防御策略：
 | 编辑器 | CodeMirror 6 | Prism DSL 编辑体验 |
 | 规则引擎 | clash-prism-* | 规则补丁、插件、脚本沙箱、智能选择 |
 | 包管理 | pnpm workspace | `apps/*` + `packages/*` monorepo |
-| 代理核心 | Mihomo | Clash Meta 内核 |
+| 代理核心 | Mihomo、sing-box、Xray | 独立进程；只有 Mihomo 随 Full 分发 |
 
 ---
 

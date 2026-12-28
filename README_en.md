@@ -3,13 +3,13 @@
 <h1>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="apps/desktop/src-tauri/icons/lockup-white.svg">
-  <img src="apps/desktop/src-tauri/icons/lockup.svg" alt="Zephyr - Modern Mihomo GUI Client Logo" width="420">
+  <img src="apps/desktop/src-tauri/icons/lockup.svg" alt="Zephyr multi-kernel desktop proxy client" width="420">
 </picture>
 </h1>
 
 **Secure by Design · Light by Nature · Beautiful by Choice**
 
-*A Mihomo GUI.*
+*A desktop proxy client with multiple kernels. Mihomo is the default.*
 
 [![Stars](https://badgen.net/github/stars/Juwan-Hwang/Zephyr?icon=github&color=blue)](https://github.com/Juwan-Hwang/Zephyr/stargazers)
 [![Release](https://badgen.net/github/release/Juwan-Hwang/Zephyr?icon=git&color=cyan)](https://github.com/Juwan-Hwang/Zephyr/releases)
@@ -82,13 +82,24 @@ Zephyr is gaining attention from developers and users.
 
 ### Core Capabilities
 
-- **Mihomo Core Management** — Start, stop, restart the proxy core
+- **Kernel management**: Use Mihomo by default or install sing-box and Xray on demand.
 - **Multi-Config Management** — Create, edit, switch YAML configurations
 - **Subscription Management** — URL, file, drag-and-drop import, Base64 auto-decoding
 - **Proxy Mode Switching** — Rule, Global, Direct modes
 - **System Proxy** — Native system proxy management for Windows / macOS / Linux
 - **TUN Mode** — System-level proxy
 - **Connections & Traffic** — Real-time connection list, connection termination, up/down speeds, historical trends
+
+### Choosing a kernel
+
+Open **Settings → Kernels** to compare the running kernel, profile override and global default. Full bundles only Mihomo. Lite requires existing local resources. Extensions run in separate processes. Zephyr checks archives, executables and companion libraries against the version and SHA-256 pins in [kernels.toml](kernels.toml). Installation does not validate a profile, and a local handshake does not prove Internet access.
+
+- **Managed profiles**: Start with a subscription or Mihomo YAML. Changing the global default leaves an active override in effect. Choose **Switch without saving** for a temporary change. Available choices depend on the platform, permissions and current session.
+- **Preview**: This may download missing extensions. Review affected rules, node selections and reconnection costs before confirming. Switching processes can interrupt connections. When **Undo last switch** is available, Zephyr revalidates the previous configuration before restoring it.
+- **Native profiles**: **Run native sing-box config** preserves the original bytes. Only open trusted files. Check network access and external log destinations. Native sessions do not request elevation, manage TUN or set the system proxy automatically. Some controls are unavailable.
+- **On-demand helper (experimental)**: On Linux, install sing-box and opt in before starting Mihomo with an eligible TCP profile. Selecting a dependent node or matching its rule starts the helper. It exits after 60 idle seconds with no sessions or pending requests. Turning it off disconnects helper sessions.
+
+The system proxy covers only applications that respect it. TUN DNS interception alone cannot prevent all leaks. Requiring disconnect protection on an unsupported system blocks startup and downloads. See the [local verification guide](bench/kernel/README.md) for coverage and handoff measurements.
 
 ### Prism Engine
 
@@ -113,7 +124,7 @@ Zephyr implements defense-in-depth security measures:
 |-------|------------|----------------|
 | **Encryption** | Machine-bound encryption | Hardware fingerprint-derived keys for subscription metadata; proxy configs support optional encryption (v2.3.7+) |
 | **Network** | SSRF Protection | DNS validation before subscription/rule URL downloads; redirects to private addresses blocked |
-| **Network** | DNS Leak Prevention | TUN mode auto-injects `dns-hijack`, capturing all DNS traffic to Mihomo |
+| **Network** | DNS routing | Managed Mihomo TUN uses `dns-hijack` for matching DNS queries |
 | **Config** | Config Sanitization | Recursive removal of dangerous YAML fields, provider path traversal limits |
 | **Script** | Permission Control | Script execution constrained by resource limits and permission restrictions |
 | **Input** | Input Validation | IPC command entry points with length, format, and UTF-8 safety checks |
@@ -167,7 +178,7 @@ Zephyr implements defense-in-depth security measures:
 | Editor | CodeMirror 6 | Prism DSL editing experience |
 | Rule Engine | clash-prism-* | Rule patches, plugins, script sandbox, smart selection |
 | Package Manager | pnpm workspace | `apps/*` + `packages/*` monorepo |
-| Proxy Core | Mihomo | Clash Meta core |
+| Proxy kernels | Mihomo, sing-box, Xray | Separate processes; only Mihomo ships with Full |
 
 ---
 
