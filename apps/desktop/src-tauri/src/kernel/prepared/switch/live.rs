@@ -673,180 +673,250 @@ async fn official_managed_profile_round_trip_preserves_the_original_route() -> T
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
-async fn official_managed_profile_activation_to_bundled_mihomo_keeps_old_session_on_preflight_failure(
-) -> TestResult {
-    bundled_activation(KernelKind::Xray, BundledCase::Stable).await
-}
-
-#[tokio::test]
-#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux sing-box and Mihomo builds"]
-async fn official_singbox_to_bundled_mihomo_stable() -> TestResult {
-    bundled_activation(KernelKind::SingBox, BundledCase::NetworkChange).await
-}
-
-#[tokio::test]
-#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
-async fn official_xray_to_bundled_mihomo_wrong_choice_restores_source() -> TestResult {
-    bundled_activation(KernelKind::Xray, BundledCase::Drift).await
-}
-
-#[tokio::test]
-#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
-async fn official_xray_to_bundled_mihomo_exit_restores_source() -> TestResult {
-    bundled_activation(KernelKind::Xray, BundledCase::Exit).await
-}
-
-#[derive(Clone, Copy)]
-enum BundledCase {
-    Stable,
-    NetworkChange,
-    Drift,
-    Exit,
-}
-
-async fn bundled_activation(kind: KernelKind, case: BundledCase) -> TestResult {
-    use super::super::profile;
-    use crate::core_manager::core::core_process::user_stop_count;
-    use crate::kernel::supervisor::routed::tests::delivered;
+mod bundled_cases {
+    use super::*;
+    use crate::kernel::{prepared::profile, state::RunRef, supervisor::routed::tests::delivered};
     use tokio::net::TcpListener;
 
-    let (dir, app) = fixture(kind)?;
-    let host = app.handle();
-    startup::wait_for_ordinary(host).await?;
-    init_prism(host).await?;
-    let paths = resolve_app_paths(host)?;
-    let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
-    fs::copy(
-        Path::new(&releases).join("mihomo"),
-        paths
-            .core_dir
-            .join(crate::core_manager::core::core_process::core_binary_name()),
-    )?;
-    let first = TcpListener::bind("127.0.0.1:0").await?;
-    let second = TcpListener::bind("127.0.0.1:0").await?;
-    let mixed = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
-    let previous = selector_source(
-        mixed,
-        first.local_addr()?.port(),
-        second.local_addr()?.port(),
-    );
-    let next = previous.replace("'MATCH,Pick'", "'NETWORK,UDP,REJECT','MATCH,Pick'");
-    fs::write(paths.profiles_dir.join("test.yaml"), &previous)?;
-    fs::write(paths.profiles_dir.join("next.yaml"), &next)?;
-    let metadata = paths.profiles_dir.join("metadata.json");
-    let metadata_bytes = serde_json::to_vec(
-        &serde_json::json!({"configs": {"next.yaml": {"kernel": KernelKind::Mihomo}}}),
-    )?;
-    fs::write(&metadata, &metadata_bytes)?;
-
-    let settings = host.state::<SettingsState>();
-    settings.0.lock().unwrap().kernel.kind = kind;
-    settings.0.lock().unwrap().last_proxy_selection.insert(
-        "next.yaml".to_owned(),
-        r#"{"group":"Pick","node":"aa"}"#.to_owned(),
-    );
-    let original = profile::start(host.clone(), "test.yaml".to_owned(), user_stop_count())
-        .await
-        .map_err(|issue| io::Error::other(format!("initial {issue:?}")))?
-        .run
-        .ok_or("no initial run")?;
-    delivered(mixed, b"one.invalid", &first)
-        .await
-        .map_err(io::Error::other)?;
-
-    let expected = serde_json::from_value(serde_json::to_value(original)?)?;
-    fs::write(paths.profiles_dir.join("next.yaml"), "rules: [")?;
-    assert!(profile::activate(
-        host.clone(),
-        "next.yaml".to_owned(),
-        &expected,
-        KernelKind::Mihomo,
-        tauri::ipc::Channel::new(|_| Ok(())),
-    )
-    .await
-    .is_err());
-    let state = host.state::<CoreState>();
-    assert_eq!(state.0.lock().unwrap().run_ref(), Some(original));
-    assert_eq!(
-        settings.0.lock().unwrap().last_config.as_deref(),
-        Some("test.yaml")
-    );
-    delivered(mixed, b"one.invalid", &first)
-        .await
-        .map_err(io::Error::other)?;
-
-    let occupied = TcpListener::bind("127.0.0.1:0").await?;
-    let conflict = selector_source(
-        occupied.local_addr()?.port(),
-        first.local_addr()?.port(),
-        second.local_addr()?.port(),
-    );
-    fs::write(paths.profiles_dir.join("next.yaml"), conflict)?;
-    assert!(profile::activate(
-        host.clone(),
-        "next.yaml".to_owned(),
-        &expected,
-        KernelKind::Mihomo,
-        tauri::ipc::Channel::new(|_| Ok(())),
-    )
-    .await
-    .is_err());
-    assert_eq!(state.0.lock().unwrap().run_ref(), Some(original));
-    delivered(mixed, b"one.invalid", &first)
-        .await
-        .map_err(io::Error::other)?;
-    drop(occupied);
-    fs::write(paths.profiles_dir.join("next.yaml"), &next)?;
-    let outcome = profile::activate(
-        host.clone(),
-        "next.yaml".to_owned(),
-        &expected,
-        KernelKind::Mihomo,
-        tauri::ipc::Channel::new(|_| Ok(())),
-    )
-    .await
-    .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
-    let HandoffResult::Observing { run } = outcome else {
-        panic!("bundled target failed to activate")
-    };
-    assert_ne!(run, original);
-    assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
-    assert_eq!(state.0.lock().unwrap().kernel(), KernelKind::Mihomo);
-    assert_eq!(settings.0.lock().unwrap().kernel.kind, kind);
-    assert!(startup::require_ordinary(host).is_err());
-    assert_eq!(
-        settings.0.lock().unwrap().last_config.as_deref(),
-        Some("next.yaml")
-    );
-    delivered(mixed, b"one.invalid", &second)
-        .await
-        .map_err(io::Error::other)?;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), first.accept())
-            .await
-            .is_err()
-    );
-
-    let home = dir.path().join("kernels");
-    if matches!(case, BundledCase::Drift) {
-        use crate::kernel::supervisor::bundled;
-        let capture = bundled::Capture::read(&state.0.lock().unwrap()).ok_or("missing target")?;
-        let exe = paths
-            .core_dir
-            .join(crate::core_manager::core::core_process::core_binary_name());
-        let proof = capture.verify(&paths.core_dir, &exe, &|| true)?;
-        bundled::tests::write(
-            &proof,
-            &zephyr_kernel::ClashRequest::select("Pick", "a"),
-            tokio::time::Instant::now() + Duration::from_secs(3),
-        )
-        .await?;
-    } else if matches!(case, BundledCase::Exit) {
-        crate::kernel::supervisor::extension_tests::crash_foreground(&state.0, run, false)?;
+    #[tokio::test]
+    #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
+    async fn official_managed_profile_activation_to_bundled_mihomo_keeps_old_session_on_preflight_failure(
+    ) -> TestResult {
+        let (_dir, app) = fixture(KernelKind::Xray)?;
+        bundled_activation(app.handle(), KernelKind::Xray, BundledCase::Stable).await
     }
-    if matches!(case, BundledCase::Drift | BundledCase::Exit) {
+
+    #[tokio::test]
+    #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux sing-box and Mihomo builds"]
+    async fn official_singbox_to_bundled_mihomo_stable() -> TestResult {
+        let (_dir, app) = fixture(KernelKind::SingBox)?;
+        bundled_activation(
+            app.handle(),
+            KernelKind::SingBox,
+            BundledCase::NetworkChange,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
+    async fn official_xray_to_bundled_mihomo_wrong_choice_restores_source() -> TestResult {
+        let (_dir, app) = fixture(KernelKind::Xray)?;
+        bundled_activation(app.handle(), KernelKind::Xray, BundledCase::Drift).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
+    async fn official_xray_to_bundled_mihomo_exit_restores_source() -> TestResult {
+        let (_dir, app) = fixture(KernelKind::Xray)?;
+        bundled_activation(app.handle(), KernelKind::Xray, BundledCase::Exit).await
+    }
+
+    #[derive(Clone, Copy)]
+    enum BundledCase {
+        Stable,
+        NetworkChange,
+        Drift,
+        Exit,
+    }
+
+    struct Receivers {
+        mixed: u16,
+        first: TcpListener,
+        second: TcpListener,
+    }
+
+    async fn start_source(
+        host: &tauri::AppHandle,
+        kind: KernelKind,
+    ) -> Result<(Receivers, RunRef), Box<dyn std::error::Error>> {
+        use crate::core_manager::core::core_process::user_stop_count;
+        startup::wait_for_ordinary(host).await?;
+        init_prism(host).await?;
+        let paths = resolve_app_paths(host)?;
+        let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+        fs::copy(
+            Path::new(&releases).join("mihomo"),
+            paths
+                .core_dir
+                .join(crate::core_manager::core::core_process::core_binary_name()),
+        )?;
+        let first = TcpListener::bind("127.0.0.1:0").await?;
+        let second = TcpListener::bind("127.0.0.1:0").await?;
+        let mixed = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+        let previous = selector_source(
+            mixed,
+            first.local_addr()?.port(),
+            second.local_addr()?.port(),
+        );
+        let next = previous.replace("'MATCH,Pick'", "'NETWORK,UDP,REJECT','MATCH,Pick'");
+        fs::write(paths.profiles_dir.join("test.yaml"), &previous)?;
+        fs::write(paths.profiles_dir.join("next.yaml"), &next)?;
+        let metadata = paths.profiles_dir.join("metadata.json");
+        let metadata_bytes = serde_json::to_vec(
+            &serde_json::json!({"configs": {"next.yaml": {"kernel": KernelKind::Mihomo}}}),
+        )?;
+        fs::write(&metadata, &metadata_bytes)?;
+
+        let settings = host.state::<SettingsState>();
+        settings.0.lock().unwrap().kernel.kind = kind;
+        settings.0.lock().unwrap().last_proxy_selection.insert(
+            "next.yaml".to_owned(),
+            r#"{"group":"Pick","node":"aa"}"#.to_owned(),
+        );
+        let original = profile::start(host.clone(), "test.yaml".to_owned(), user_stop_count())
+            .await
+            .map_err(|issue| io::Error::other(format!("initial {issue:?}")))?
+            .run
+            .ok_or("no initial run")?;
+        delivered(mixed, b"one.invalid", &first)
+            .await
+            .map_err(io::Error::other)?;
+
+        Ok((
+            Receivers {
+                mixed,
+                first,
+                second,
+            },
+            original,
+        ))
+    }
+
+    async fn rejected(
+        host: &tauri::AppHandle,
+        receivers: &Receivers,
+        original: RunRef,
+    ) -> TestResult {
+        let expected = serde_json::from_value(serde_json::to_value(original)?)?;
+        assert!(profile::activate(
+            host.clone(),
+            "next.yaml".to_owned(),
+            &expected,
+            KernelKind::Mihomo,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+        .await
+        .is_err());
+        let state = host.state::<CoreState>();
+        let settings = host.state::<SettingsState>();
+        assert_eq!(state.0.lock().unwrap().run_ref(), Some(original));
+        assert_eq!(
+            settings.0.lock().unwrap().last_config.as_deref(),
+            Some("test.yaml")
+        );
+        delivered(receivers.mixed, b"one.invalid", &receivers.first)
+            .await
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    async fn check_conflicts(
+        host: &tauri::AppHandle,
+        receivers: &Receivers,
+        original: RunRef,
+    ) -> TestResult {
+        let paths = resolve_app_paths(host)?;
+        let path = paths.profiles_dir.join("next.yaml");
+        let next = fs::read(&path)?;
+        fs::write(&path, "rules: [")?;
+        rejected(host, receivers, original).await?;
+        let occupied = TcpListener::bind("127.0.0.1:0").await?;
+        let conflict = selector_source(
+            occupied.local_addr()?.port(),
+            receivers.first.local_addr()?.port(),
+            receivers.second.local_addr()?.port(),
+        );
+        fs::write(&path, conflict)?;
+        rejected(host, receivers, original).await?;
+        drop(occupied);
+        fs::write(path, next)?;
+        let draft = paths.core_dir.join("run_config.yaml");
+        fs::write(&draft, b"# unapplied draft\n")?;
+        rejected(host, receivers, original).await?;
+        assert!(fs::read(&draft)? == b"# unapplied draft\n");
+        fs::remove_file(&draft)?;
+        Ok(())
+    }
+
+    async fn bundled_activation(
+        host: &tauri::AppHandle,
+        kind: KernelKind,
+        case: BundledCase,
+    ) -> TestResult {
+        let (receivers, original) = start_source(host, kind).await?;
+        check_conflicts(host, &receivers, original).await?;
+        let expected = serde_json::from_value(serde_json::to_value(original)?)?;
+        let state = host.state::<CoreState>();
+        let settings = host.state::<SettingsState>();
+        let outcome = profile::activate(
+            host.clone(),
+            "next.yaml".to_owned(),
+            &expected,
+            KernelKind::Mihomo,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+        .await
+        .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+        let HandoffResult::Observing { run } = outcome else {
+            panic!("bundled target failed to activate")
+        };
+        assert_ne!(run, original);
+        assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+        assert_eq!(state.0.lock().unwrap().kernel(), KernelKind::Mihomo);
+        assert_eq!(settings.0.lock().unwrap().kernel.kind, kind);
+        assert!(startup::require_ordinary(host).is_err());
+        assert_eq!(
+            settings.0.lock().unwrap().last_config.as_deref(),
+            Some("next.yaml")
+        );
+        delivered(receivers.mixed, b"one.invalid", &receivers.second)
+            .await
+            .map_err(io::Error::other)?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), receivers.first.accept())
+                .await
+                .is_err()
+        );
+
+        match case {
+            BundledCase::Drift | BundledCase::Exit => {
+                rollback(host, &receivers, run, kind, case).await
+            }
+            BundledCase::Stable | BundledCase::NetworkChange => {
+                stable(host, &receivers, run, case).await
+            }
+        }
+    }
+
+    async fn rollback(
+        host: &tauri::AppHandle,
+        receivers: &Receivers,
+        run: RunRef,
+        kind: KernelKind,
+        case: BundledCase,
+    ) -> TestResult {
+        let paths = resolve_app_paths(host)?;
+        let home = paths.app_data_dir.join("kernels");
+        let state = host.state::<CoreState>();
+        let settings = host.state::<SettingsState>();
+        if matches!(case, BundledCase::Drift) {
+            use crate::kernel::supervisor::bundled;
+            let capture =
+                bundled::Capture::read(&state.0.lock().unwrap()).ok_or("missing target")?;
+            let exe = paths
+                .core_dir
+                .join(crate::core_manager::core::core_process::core_binary_name());
+            let proof = capture.verify(&paths.core_dir, &exe, &|| true)?;
+            bundled::tests::write(
+                &proof,
+                &zephyr_kernel::ClashRequest::select("Pick", "a"),
+                tokio::time::Instant::now() + Duration::from_secs(3),
+            )
+            .await?;
+        } else {
+            crate::kernel::supervisor::extension_tests::crash_foreground(&state.0, run, false)?;
+        }
         wait_for_stable(&home).await?;
         assert_eq!(state.0.lock().unwrap().kernel(), kind);
         assert!(state
@@ -860,42 +930,53 @@ async fn bundled_activation(kind: KernelKind, case: BundledCase) -> TestResult {
             Some("test.yaml")
         );
         assert!(startup::require_ordinary(host).is_err());
-        delivered(mixed, b"one.invalid", &first)
+        delivered(receivers.mixed, b"one.invalid", &receivers.first)
             .await
             .map_err(io::Error::other)?;
-        return stop_extension(host, &home);
+        stop_extension(host, &home)
     }
-    if matches!(case, BundledCase::NetworkChange) {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        crate::kernel::supervisor::network::invalidate();
-    }
-    let since = std::time::Instant::now();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while startup::require_ordinary(host).is_err() {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+
+    async fn stable(
+        host: &tauri::AppHandle,
+        receivers: &Receivers,
+        run: RunRef,
+        case: BundledCase,
+    ) -> TestResult {
+        let paths = resolve_app_paths(host)?;
+        let home = paths.app_data_dir.join("kernels");
+        let state = host.state::<CoreState>();
+        if matches!(case, BundledCase::NetworkChange) {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            crate::kernel::supervisor::network::invalidate();
         }
-    })
-    .await?;
-    if matches!(case, BundledCase::NetworkChange) {
-        assert!(since.elapsed() >= Duration::from_secs(10));
+        let since = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while startup::require_ordinary(host).is_err() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await?;
+        if matches!(case, BundledCase::NetworkChange) {
+            assert!(since.elapsed() >= Duration::from_secs(10));
+        }
+        assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+        assert!(zephyr_kernel_install::recovery::Store::acquire(&home)?
+            .read()?
+            .active()
+            .is_none());
+        let content = fs::read(paths.core_dir.join("run_config.yaml"))?;
+        let accepted = state
+            .0
+            .lock()
+            .unwrap()
+            .profile_input()
+            .ok_or("unconfirmed target")?;
+        assert!(content == accepted.delivered().as_bytes());
+        delivered(receivers.mixed, b"one.invalid", &receivers.second)
+            .await
+            .map_err(io::Error::other)?;
+        let child = state.0.lock().unwrap().take_process().ok_or("retired")?;
+        child.terminate()?;
+        Ok(())
     }
-    assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
-    assert!(zephyr_kernel_install::recovery::Store::acquire(&home)?
-        .read()?
-        .active()
-        .is_none());
-    let content = fs::read(paths.core_dir.join("run_config.yaml"))?;
-    let accepted = state
-        .0
-        .lock()
-        .unwrap()
-        .profile_input()
-        .ok_or("unconfirmed target")?;
-    assert!(content == accepted.delivered().as_bytes());
-    delivered(mixed, b"one.invalid", &second)
-        .await
-        .map_err(io::Error::other)?;
-    let child = state.0.lock().unwrap().take_process().ok_or("retired")?;
-    child.terminate()?;
-    Ok(())
 }

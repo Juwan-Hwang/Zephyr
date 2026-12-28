@@ -332,20 +332,41 @@ impl Reservation<super::bundled::Binding, super::bundled::Fallback> {
         store: &mut Store,
         retiring: Option<super::OwnedPid>,
         check: &FallbackCheck<'_>,
-    ) -> io::Result<Ready<super::bundled::Binding, super::bundled::Fallback>> {
-        self.preflight_with(store, check, |fallback| {
-            fallback.verify_for_admission(retiring).map(|()| None)
-        })
+    ) -> io::Result<Ready<super::bundled::Binding, super::bundled::Standby>> {
+        // Pin the actual run file (or its absence) while the old primary is
+        // still serving. A conflicting draft must never trigger retirement.
+        let target = match self.checked.bind(store, check.key, &|| {
+            matches!(store.stop_requested(), Ok(false))
+        }) {
+            Ok(target) => target,
+            Err(error) => {
+                store.cancel_reserved(&self.expected, self.change)?;
+                return Err(error);
+            }
+        };
+        Reservation {
+            expected: self.expected,
+            change: self.change,
+            owner: self.owner,
+            checked: target,
+            binding: self.binding,
+            base: self.base,
+        }
+        .preflight_with(store, check, |plan| plan.admit(retiring).map(|()| None))
     }
 }
 
 #[cfg(target_os = "linux")]
-impl Ready<super::bundled::Binding, super::bundled::Fallback> {
+impl Ready<super::bundled::Binding, super::bundled::Standby> {
     pub(crate) fn begin(
         self,
         store: &mut Store,
         retiring: Option<super::OwnedPid>,
-    ) -> io::Result<Applying<super::bundled::Binding, super::bundled::Fallback>> {
+    ) -> io::Result<Applying<super::bundled::Binding, super::bundled::Standby>> {
+        if let Err(error) = self.pending.checked.admit(retiring) {
+            self.cancel(store)?;
+            return Err(error);
+        }
         self.apply(store, retiring)
     }
 }
@@ -436,26 +457,24 @@ impl NativeApplying {
 }
 
 #[cfg(target_os = "linux")]
-impl Applying<super::bundled::Binding, super::bundled::Fallback> {
+impl Applying<super::bundled::Binding, super::bundled::Standby> {
     pub(crate) fn launch_bundled(
         self,
         store: &mut Store,
         supervisor: &Supervisor,
-        key: &[u8; 32],
         host: &mut impl SessionHost<super::bundled::Binding, super::bundled::Restored>,
     ) -> io::Result<(super::bundled::Restored, Journal)> {
         self.launch_pending(
             store,
             host,
-            |fallback, binding, owner, snapshot, journal_store, lifecycle| {
+            |standby, binding, owner, snapshot, journal_store, lifecycle| {
                 supervisor.start_bundled(
                     super::bundled::StartInput {
-                        fallback,
+                        standby,
                         binding: &binding,
                         owner,
                         snapshot,
                         store: journal_store,
-                        key,
                     },
                     lifecycle,
                 )

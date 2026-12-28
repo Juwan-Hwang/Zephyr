@@ -639,7 +639,7 @@ impl BundledPlan {
         let standby = applying.take_standby();
         let change = applying.change();
         let started = applying
-            .launch_bundled(&mut store, supervisor, &key, &mut host)
+            .launch_bundled(&mut store, supervisor, &mut host)
             .ok()
             .and_then(|(live, expected)| {
                 let window = crate::kernel::supervisor::observe::StabilityWindow::bundled(

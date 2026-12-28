@@ -627,11 +627,6 @@ impl Fallback {
         self.check.seal(&source, key, id)
     }
 
-    pub(crate) fn verify_for_admission(&self, retiring: Option<super::OwnedPid>) -> io::Result<()> {
-        super::native::check_listeners(&listeners(&self.text, &self.binding)?, retiring)?;
-        self.check.confirm()
-    }
-
     /// Before stopping the old process, prove that the reserved image
     /// actually contains the delivery checked outside lifecycle locks.
     fn verify_reserved(&self, store: &Store, key: &[u8; 32]) -> io::Result<AdmissionFiles> {
@@ -1102,12 +1097,11 @@ impl ClaimedRollback<'_> {
 }
 
 pub(crate) struct StartInput<'a> {
-    pub(crate) fallback: Fallback,
+    pub(crate) standby: Standby,
     pub(crate) binding: &'a Binding,
     pub(crate) owner: ProcessOwner,
     pub(crate) snapshot: Snapshot,
     pub(crate) store: &'a Store,
-    pub(crate) key: &'a [u8; 32],
 }
 
 impl super::Supervisor {
@@ -1117,23 +1111,19 @@ impl super::Supervisor {
         host: &mut impl SessionHost<Binding, Restored>,
     ) -> io::Result<Restored> {
         let StartInput {
-            fallback,
+            standby,
             binding,
             owner,
             snapshot,
             store,
-            key,
         } = input;
-        if fallback.snapshot() != snapshot || fallback.binding() != *binding {
+        if standby.binding.snapshot != snapshot || standby.binding != *binding {
             return Err(stale());
         }
         host.authorize(binding)?;
         if host.stopping() || store.stop_requested()? {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let standby = fallback.bind(store, key, &|| {
-            !host.stopping() && matches!(store.stop_requested(), Ok(false))
-        })?;
         let live = standby.launch(self, owner, snapshot, store, &|| {
             !host.stopping() && matches!(store.stop_requested(), Ok(false))
         })?;
