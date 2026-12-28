@@ -22,6 +22,7 @@ from loopback import HOST, TIMEOUT, receiver, request, tunnel
 
 clock = time.monotonic_ns
 PERIOD = 20_000_000
+COLD_LIMIT_NS = 10_000_000_000
 
 
 def pinned(directory):
@@ -89,9 +90,10 @@ def resources(pid):
     fields = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
     result = {'cpu_ms': (int(fields[11]) + int(fields[12])) * 1000 / os.sysconf('SC_CLK_TCK')}
     for name, wanted in [('status', 'VmHWM:'), ('smaps_rollup', 'Pss:')]:
-        for line in (proc / name).read_text().splitlines():
-            if line.startswith(wanted):
-                result[wanted[:-1] + '_KiB'] = int(line.split()[1])
+        matches = [line.split() for line in (proc / name).read_text().splitlines() if line.startswith(wanted)]
+        if len(matches) != 1 or len(matches[0]) != 3 or matches[0][2] != 'kB' or int(matches[0][1]) <= 0:
+            raise ValueError('missing or invalid memory reading')
+        result[wanted[:-1] + '_KiB'] = int(matches[0][1])
     return result
 
 
@@ -138,18 +140,24 @@ def handoff(samples, sent, acknowledged, deadline):
     return dict(row, reload_ms=(earliest - sent) / 1e6, gap_ms=(earliest - max(previous)) / 1e6)
 
 
-def measure(process, proxy, control, secret, updated, dest, start, force):
+def cold_start(process, proxy, dest, start):
     cold_attempts = 0
-    while clock() - start < 10_000_000_000 and process.poll() is None:
+    deadline = start + COLD_LIMIT_NS
+    while clock() < deadline and process.poll() is None:
         cold_attempts += 1
         first = sample(proxy, dest, clock())
         if first['route'] == 'A':
+            if first['end'] <= deadline:
+                return first, cold_attempts
             break
         if first['route'] != 'failed':
             raise ValueError('wrong initial route')
         time.sleep(0.005)
-    else:
-        raise TimeoutError
+    raise TimeoutError
+
+
+def measure(process, proxy, control, secret, updated, dest, start, force):
+    first, cold_attempts = cold_start(process, proxy, dest, start)
     pending = []
     stop = threading.Event()
     with tunnel(proxy, dest) as old:
@@ -198,8 +206,10 @@ def measure(process, proxy, control, secret, updated, dest, start, force):
 
 
 def run(binary, force):
+    # The fixture must not close the old tunnel while the 2 s reload deadline
+    # and the before/after sample windows elapse. Client timeouts stay fixed.
     with tempfile.TemporaryDirectory() as home, receiver(b'D') as direct, \
-            receiver(b'A', direct.port) as a, receiver(b'B', direct.port) as b:
+            receiver(b'A', direct.port, idle_timeout=3 * TIMEOUT) as a, receiver(b'B', direct.port) as b:
         try:
             with socket.socket() as p, socket.socket() as c:
                 p.bind((HOST, 0))
@@ -245,7 +255,7 @@ def summarize(rows):
 
     def distribution(group):
         values = {key: stats(row[key] for row in group if key in row)
-                  for key in ('cold_ms', 'reload_ms', 'gap_ms', 'cpu_ms', 'Pss_KiB', 'VmHWM_KiB')}
+                  for key in ('cold_ms', 'ack_ms', 'reload_ms', 'gap_ms', 'cpu_ms', 'Pss_KiB', 'VmHWM_KiB')}
         values['request_ms'] = stats((s['end'] - s['start']) / 1e6 for row in group
                                      for s in row.get('requests', []))
         return values

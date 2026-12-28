@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import Mock, patch
 
-from baseline import PERIOD, confirmed, coverage, handoff, summarize
+from baseline import COLD_LIMIT_NS, PERIOD, cold_start, confirmed, coverage, handoff, resources, summarize
 
 
 def sample(route, start, end):
@@ -13,6 +14,28 @@ def measure(*samples):
 
 
 class Measurement(unittest.TestCase):
+    @patch('baseline.clock', return_value=0)
+    @patch('baseline.sample')
+    def test_cold_deadline_covers_the_response_not_just_dispatch(self, probe, _clock):
+        process = Mock()
+        process.poll.return_value = None
+        probe.return_value = sample('A', 0, COLD_LIMIT_NS)
+        self.assertEqual(cold_start(process, 1, 2, 0), (probe.return_value, 1))
+        probe.return_value = sample('A', 0, COLD_LIMIT_NS + 1)
+        with self.assertRaises(TimeoutError):
+            cold_start(process, 1, 2, 0)
+
+    @patch('baseline.Path.read_text')
+    def test_missing_or_ambiguous_memory_is_not_a_complete_sample(self, read):
+        stat = '123 (example) ' + '0 ' * 13
+        peak = 'VmHWM: 20 kB'
+        read.side_effect = [stat, peak, 'Pss: 8 kB']
+        self.assertEqual(resources(123), {'cpu_ms': 0, 'VmHWM_KiB': 20, 'Pss_KiB': 8})
+        for invalid in ('', 'Pss: 0 kB', 'Pss: 9 MB', 'Pss: 1 kB\nPss: 2 kB'):
+            read.side_effect = [stat, peak, invalid]
+            with self.assertRaises(ValueError):
+                resources(123)
+
     def test_window_must_cover_both_sides_without_backlog(self):
         rows = [dict(sample(route, i * PERIOD + 1, i * PERIOD + 2), due=i * PERIOD)
                 for i, route in enumerate('AABB')]

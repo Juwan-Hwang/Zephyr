@@ -28,7 +28,7 @@ def receive(stream, count):
 class Receiver(socketserver.BaseRequestHandler):
     def handle(self):
         stream = self.request
-        stream.settimeout(TIMEOUT)
+        stream.settimeout(self.server.idle_timeout)
         stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         with self.server.lock:
             self.server.connections += 1
@@ -56,8 +56,9 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
     request_queue_size = 128
 
-    def __init__(self, label, destination):
+    def __init__(self, label, destination, idle_timeout=TIMEOUT):
         super().__init__((HOST, 0), Receiver)
+        self.idle_timeout = idle_timeout
         self.port = self.server_address[1]
         self.lock = threading.Lock()
         self.label = label
@@ -67,8 +68,8 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 @contextlib.contextmanager
-def receiver(label, destination=None):
-    with Server(label, destination) as server:
+def receiver(label, destination=None, *, idle_timeout=TIMEOUT):
+    with Server(label, destination, idle_timeout) as server:
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         try:
