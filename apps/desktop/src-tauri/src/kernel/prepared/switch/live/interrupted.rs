@@ -3,19 +3,22 @@
 use super::{selector_source, startup, stop_extension, unstarted, TestResult};
 use crate::{
     core_manager::{
-        core::{crypto, session::Mode},
+        core::{core_process, crypto, session::Mode},
         resolve_app_paths, CoreState,
     },
     kernel::{
         prepared::cold::host_revision,
         providers::recovery::{Binding, ProfileEdit},
-        state::RunRef,
-        supervisor::routed::{tests::delivered, Candidate},
+        state::{AcceptedText, RunRef},
+        supervisor::{
+            bundled,
+            routed::{tests::delivered, Candidate},
+        },
     },
     Settings, SettingsState,
 };
 use sha2::{Digest as _, Sha256};
-use std::{fs, io, os::unix::fs::MetadataExt as _, path::Path, time::Duration};
+use std::{fs, io, os::unix::fs::MetadataExt as _, path::Path, sync::Arc, time::Duration};
 use tauri::{AppHandle, Manager as _};
 use tokio::net::TcpListener;
 use zephyr_kernel::{
@@ -24,7 +27,7 @@ use zephyr_kernel::{
     KernelKind,
 };
 use zephyr_kernel_install::{
-    recovery::{SealedSnapshot, Store},
+    recovery::{BundledLaunch, SealedSnapshot, Store},
     VerifiedBuild,
 };
 
@@ -89,7 +92,70 @@ fn seal(
     )
 }
 
-fn write_journal(host: &AppHandle, boundary: Boundary, first: &str, second: &str) -> TestResult {
+fn seal_bundled(
+    app: &AppHandle,
+    source: &str,
+    settings: &Settings,
+    edit: ProfileEdit,
+    snapshot: Snapshot,
+) -> Result<SealedSnapshot, Box<dyn std::error::Error>> {
+    let paths = resolve_app_paths(app)?;
+    let exe = paths.core_dir.join(core_process::core_binary_name());
+    let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
+    fs::copy(Path::new(&releases).join("mihomo"), &exe)?;
+    let kind = KernelKind::Mihomo;
+    fs::write(
+        paths.profiles_dir.join("metadata.json"),
+        serde_json::to_vec(&serde_json::json!({"configs": {(B): {"kernel": kind}}}))?,
+    )?;
+    let host = host_revision(settings, B, Some(kind), kind).ok_or("target host")?;
+    let launch = Arc::new(BundledLaunch::verify(&paths.core_dir, &exe, &[], &|| true)?);
+    let controller_port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let secret = uuid::Uuid::new_v4().to_string();
+    let text = AcceptedText::new(format!(
+        "{source}external-controller: 127.0.0.1:{controller_port}\nsecret: {secret}\n"
+    ));
+    let activation = Binding {
+        profile: B.to_owned(),
+        build: Box::new(launch.identity().clone()),
+        scope: Sha256::digest(text.delivered().as_bytes()).into(),
+        source_revision: Sha256::digest(source.as_bytes()).into(),
+        host_revision: Some(host),
+        preference: None,
+        activation: Some(edit),
+        selection_revision: None,
+        intent_revision: snapshot.run.instance,
+    };
+    let input = bundled::TargetInput {
+        root: paths.app_data_dir.join("kernels"),
+        launch,
+        snapshot,
+        host,
+        profile: B.to_owned(),
+        original: source.to_owned(),
+        proxy: core_process::extract_configured_proxy_endpoint(text.delivered()).ok_or("proxy")?,
+        text: Arc::new(text),
+        dependencies: std::collections::BTreeMap::new(),
+        secret,
+        controller_port,
+        remembered: None,
+        activation,
+        speed: None,
+    };
+    let key = crypto::kernel_snapshot_key().ok_or("snapshot key")?;
+    let (_, sealed) = bundled::prepare_target(input, &key, &|| true)?;
+    Ok(sealed)
+}
+
+fn write_journal(
+    host: &AppHandle,
+    boundary: Boundary,
+    bundled: bool,
+    first: &str,
+    second: &str,
+) -> TestResult {
     let paths = resolve_app_paths(host)?;
     let home = paths.app_data_dir.join("kernels");
     for (name, text) in [(A, first), (B, second), (C, first)] {
@@ -120,7 +186,11 @@ fn write_journal(host: &AppHandle, boundary: Boundary, first: &str, second: &str
         previous_host: host_revision(&settings, A, None, KIND).ok_or("source host")?,
     };
     settings.last_config = Some(B.to_owned());
-    let new = seal(&home, B, second, &settings, Some(edit), target)?;
+    let new = if bundled {
+        seal_bundled(host, second, &settings, edit, target)?
+    } else {
+        seal(&home, B, second, &settings, Some(edit), target)?
+    };
     let mut writer = Store::acquire(&home)?;
     let pending = writer.reserve(&Journal::default(), change, Some(base), &[old, new])?;
     let applying = writer.apply_reserved(&pending, change, Some(base))?;
@@ -193,20 +263,22 @@ fn check_settings(
     Ok(())
 }
 
-async fn exercise(host: &AppHandle, boundary: Boundary) -> TestResult {
+async fn exercise(host: &AppHandle, boundary: Boundary, bundled: bool) -> TestResult {
     let paths = resolve_app_paths(host)?;
     let home = paths.app_data_dir.join("kernels");
     let file = paths.app_data_dir.join("settings.json");
     let a = TcpListener::bind("127.0.0.1:0").await?;
     let b = TcpListener::bind("127.0.0.1:0").await?;
-    let port = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let port = reserved.local_addr()?.port();
     let first = selector_source(port, a.local_addr()?.port(), b.local_addr()?.port());
     let second = selector_source(port, b.local_addr()?.port(), a.local_addr()?.port());
     let handle = host.clone();
     tokio::task::spawn_blocking(move || {
-        write_journal(&handle, boundary, &first, &second).map_err(|e| e.to_string())
+        write_journal(&handle, boundary, bundled, &first, &second).map_err(|e| e.to_string())
     })
     .await??;
+    drop(reserved);
     // Keep the old inode alive so an accidental atomic rewrite is observable.
     let original = fs::File::open(&file)?;
     let expected = host.state::<SettingsState>().0.lock().unwrap().clone();
@@ -248,11 +320,14 @@ async fn exercise(host: &AppHandle, boundary: Boundary) -> TestResult {
 // Each GUI fixture owns its own process. Run each ignored test separately.
 macro_rules! recovery_case {
     ($name:ident, $boundary:ident) => {
+        recovery_case!($name, $boundary, false);
+    };
+    ($name:ident, $boundary:ident, $bundled:literal) => {
         #[tokio::test]
-        #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and the pinned Linux Xray build"]
+        #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux kernel builds"]
         async fn $name() -> TestResult {
             let (_dir, app) = unstarted(KIND)?;
-            exercise(app.handle(), Boundary::$boundary).await
+            exercise(app.handle(), Boundary::$boundary, $bundled).await
         }
     };
 }
@@ -262,3 +337,8 @@ recovery_case!(official_interrupted_after_write, AfterWrite);
 recovery_case!(official_interrupted_observing, Observing);
 recovery_case!(official_interrupted_reversed, Reversed);
 recovery_case!(official_interrupted_third_choice, Changed);
+recovery_case!(official_bundled_interrupted_before_write, BeforeWrite, true);
+recovery_case!(official_bundled_interrupted_after_write, AfterWrite, true);
+recovery_case!(official_bundled_interrupted_observing, Observing, true);
+recovery_case!(official_bundled_interrupted_reversed, Reversed, true);
+recovery_case!(official_bundled_interrupted_third_choice, Changed, true);
