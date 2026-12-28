@@ -2,6 +2,7 @@
 import { cancelKernelPreflight, switchKernel } from '../../kernel-client.js';
 import { t } from '../../i18n.js';
 import { showNotification } from '../notifications.js';
+import { comparisonControls } from './comparison.js';
 
 /** Preparation never grants launch authority. A session change, timeout or
  * dismissal discards the plan. Once submitted, only the host can reconcile it.
@@ -46,7 +47,7 @@ export function reviewSwitch(root, current, prepare, reset) {
     };
     cancel.addEventListener('click', () => { if (!submitted) dismiss(); });
     apply.addEventListener('click', async () => {
-        if (submitted || !active() || !id || apply.hidden) return;
+        if (submitted || !active() || !id || apply.hidden || apply.disabled) return;
         submitted = apply.disabled = cancel.disabled = true;
         clearTimeout(timer);
         status.textContent = t('restartingCore');
@@ -75,6 +76,8 @@ export function reviewSwitch(root, current, prepare, reset) {
             summary.push(t('kernelChoiceCounts', { changed: choices.changed, missing: choices.missing, dropped }));
         }
         status.textContent = summary.join(' · ');
+        const comparison = comparisonControls(ready, apply, () => active() && !submitted);
+        if (comparison) root.insertBefore(comparison, buttons);
         apply.hidden = false;
         timer = setTimeout(dismiss, ready.expiresInSeconds * 1000);
     }).catch(error => {

@@ -405,6 +405,12 @@ export function cancelKernelPreflight(id) {
     return invoke(COMMANDS.CANCEL_KERNEL_PREFLIGHT, { id });
 }
 
+/** @param {string} planId @param {number} node Original zero-based source slot. */
+export function probeKernel(planId, node) {
+    if (!planId || !Number.isSafeInteger(node) || node < 0) throw new TypeError('Invalid probe');
+    return invoke(COMMANDS.PROBE_KERNEL, { planId, node });
+}
+
 /** Check the confirmed profile. Only the host can choose its source and grants.
  * @param {string} kind
  * @param {AbortSignal} [signal]
