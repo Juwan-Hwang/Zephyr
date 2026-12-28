@@ -516,7 +516,6 @@ impl BundledDelivery {
         if self.file.pin.get().is_none() {
             let paths = self.check.launch.paths();
             let home = &self.check.launch.installed.home;
-            self.confirm()?;
             if !active() {
                 return Err(io::ErrorKind::Interrupted.into());
             }

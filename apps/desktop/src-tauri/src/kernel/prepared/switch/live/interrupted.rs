@@ -35,6 +35,20 @@ const A: &str = "test.yaml";
 const B: &str = "next.yaml";
 const C: &str = "other.yaml";
 const KIND: KernelKind = KernelKind::Xray;
+const MARKER: &str = "zephyr-interrupted-trial-fixture-";
+
+fn assert_no_named_config(home: &Path) -> TestResult {
+    for entry in fs::read_dir(home)? {
+        let item = entry?;
+        if item.file_type()?.is_file() && item.file_name() != core_process::core_binary_name() {
+            let bytes = fs::read(item.path())?;
+            assert!(!bytes
+                .windows(MARKER.len())
+                .any(|part| part == MARKER.as_bytes()));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boundary {
@@ -113,7 +127,7 @@ fn seal_bundled(
     let controller_port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
-    let secret = uuid::Uuid::new_v4().to_string();
+    let secret = format!("{MARKER}{}", uuid::Uuid::new_v4());
     let mut text = AcceptedText::new(format!(
         "{source}external-controller: 127.0.0.1:{controller_port}\nsecret: {secret}\n"
     ));
@@ -202,6 +216,7 @@ fn write_journal(
         let key = crypto::kernel_snapshot_key().ok_or("snapshot key")?;
         let mut standby = candidate.bind(&writer, &key, &|| true)?;
         standby.stage_interrupted_trial()?;
+        assert_no_named_config(&paths.core_dir)?;
         assert!(!paths.core_dir.join("run_config.yaml").try_exists()?);
     }
     if matches!(boundary, Boundary::Observing | Boundary::Reversed) {
@@ -303,6 +318,9 @@ async fn exercise(host: &AppHandle, boundary: Boundary, bundled: bool) -> TestRe
             .is_err()
     );
     check_settings(host, boundary, &file, &original, expected)?;
+    if bundled {
+        assert_no_named_config(&paths.core_dir)?;
+    }
     if boundary == Boundary::Changed {
         assert!(!startup::can_enter(host));
         assert!(host

@@ -1,4 +1,4 @@
-//! A crashed handoff cannot rely on TempPath::drop. Only the promoted
+//! A crashed handoff cannot rely on `TempPath::drop`. Only the promoted
 //! delivery may acquire a directory entry; the startup image never does.
 use crate::invalid;
 use rustix::fs::{self, AtFlags, MemfdFlags, Mode, OFlags, SealFlags};
@@ -78,6 +78,8 @@ impl Trial {
         if (current.dev(), current.ino()) != (held.dev(), held.ino()) || held.nlink() != 1 {
             return Err(invalid());
         }
+        // Linking changed the inode metadata after the initial data sync.
+        self.file.sync_all()?;
         home.sync_all()
     }
 }

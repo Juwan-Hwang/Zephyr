@@ -861,6 +861,8 @@ impl Standby {
     pub(crate) fn stage_interrupted_trial(&mut self) -> io::Result<()> {
         self.delivery.after_retirement()?;
         self.delivery.install_trial(&|| true)?;
+        let startup = self.delivery.controller_only(&|| true)?;
+        startup.confirm()?;
         self.delivery.run_file().confirm_trial()
     }
 
