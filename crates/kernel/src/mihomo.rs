@@ -374,38 +374,44 @@ pub fn profile_selectors(
     }
     if let Some(route) = target {
         pins.insert("GLOBAL".into(), route.to_owned());
-        if route != "DIRECT" && !global_path(source, &pins) {
+        if route != "DIRECT" && global_path(source, &pins).is_none() {
             return None;
         }
     }
     wanted.is_none().then_some(pins)
 }
 
-fn global_path(
-    source: &serde_yaml::Value,
-    pins: &std::collections::BTreeMap<String, String>,
-) -> bool {
+fn global_path<'a>(
+    source: &'a serde_yaml::Value,
+    pins: &'a std::collections::BTreeMap<String, String>,
+) -> Option<()> {
+    let nodes = source.get("proxies")?.as_sequence()?;
     let mut name = "GLOBAL";
     for _ in 0..64 {
+        if matches!(name, "DIRECT" | "REJECT" | "PASS" | "COMPATIBLE") {
+            return None;
+        }
         if let Some(next) = pins.get(name) {
             name = next;
             continue;
         }
-        return !matches!(name, "DIRECT" | "REJECT" | "PASS" | "COMPATIBLE")
-            && source
-                .get("proxies")
-                .and_then(serde_yaml::Value::as_sequence)
-                .is_some_and(|nodes| {
-                    nodes
-                        .iter()
-                        .filter(|node| {
-                            node.get("name").and_then(serde_yaml::Value::as_str) == Some(name)
-                        })
-                        .count()
-                        == 1
-                });
+        let mut found = nodes
+            .iter()
+            .filter(|node| node.get("name").and_then(serde_yaml::Value::as_str) == Some(name));
+        let node = found.next()?;
+        let kind = node.get("type")?.as_str()?;
+        // YAML uses ss/ssr; the controller reports Shadowsocks/ShadowsocksR.
+        if found.next().is_some()
+            || !(matches!(kind, "ss" | "ssr") || choices::remote_adapter(kind))
+        {
+            return None;
+        }
+        match node.get("dialer-proxy") {
+            Some(dialer) => name = dialer.as_str()?,
+            None => return Some(()),
+        }
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -438,6 +444,28 @@ mod tests {
             profile_selectors(&explicit, false, Some((Some("Pick"), "aa"))),
             expected
         );
+        Ok(())
+    }
+
+    #[test]
+    fn global_checks_the_adapter_and_its_dialer_before_retirement() -> Result<(), serde_yaml::Error>
+    {
+        for (adapter, valid) in [
+            ("direct", false),
+            ("reject", false),
+            ("unknown", false),
+            ("socks5, dialer-proxy: LocalOut", false),
+            ("socks5, dialer-proxy: Pick", false),
+            ("ss, dialer-proxy: Remote", true),
+            ("ssr", true),
+        ] {
+            let source = format!("mode: global\nproxies: [{{name: LocalOut, type: direct}}, {{name: Remote, type: http}}, {{name: a, type: {adapter}}}]\nproxy-groups: [{{name: Pick, type: select, proxies: [a]}}]");
+            let doc = serde_yaml::from_str(&source)?;
+            assert_eq!(
+                profile_selectors(&doc, false, Some((Some("Pick"), "a"))).is_some(),
+                valid
+            );
+        }
         Ok(())
     }
 

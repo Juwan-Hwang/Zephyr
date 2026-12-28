@@ -1001,6 +1001,12 @@ mod bundled_cases {
         let next = fs::read(&path)?;
         fs::write(&path, "rules: [")?;
         rejected(host, receivers, original).await?;
+        let alias = format!(
+            "mixed-port: {}\nmode: global\nproxies: [{{name: aa, type: direct}}]\nproxy-groups: [{{name: Pick, type: select, proxies: [aa]}}]\nrules: ['MATCH,Pick']\n",
+            receivers.mixed
+        );
+        fs::write(&path, alias)?;
+        rejected(host, receivers, original).await?;
         let occupied = TcpListener::bind("127.0.0.1:0").await?;
         let conflict = selector_source(
             occupied.local_addr()?.port(),

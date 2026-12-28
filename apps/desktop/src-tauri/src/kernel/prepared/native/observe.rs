@@ -175,8 +175,10 @@ fn finish(
                 if result.is_ok() && access.is_none() && !stopping() {
                     #[cfg(target_os = "linux")]
                     if let Some(file) = window.trial_file() {
-                        file.publish_after_promotion()
+                        app.state::<super::startup::Startup>()
+                            .published(file.publish_after_promotion())
                             .map_err(|_error| Issue::Recovery)?;
+                        return Ok(result);
                     }
                     super::startup::ordinary(app);
                 }

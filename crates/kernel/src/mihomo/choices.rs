@@ -3,6 +3,7 @@
 mod route;
 use crate::control::unique;
 use crate::ClashRequest;
+pub(super) use route::remote_adapter;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use zephyr_core::config::sanitizer::merged_mapping_get;

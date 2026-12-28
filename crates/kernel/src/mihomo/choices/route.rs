@@ -123,7 +123,7 @@ fn verify<'a>(
     Some(())
 }
 
-fn remote_adapter(kind: &str) -> bool {
+pub(in crate::mihomo) fn remote_adapter(kind: &str) -> bool {
     matches!(
         kind.to_ascii_lowercase().as_str(),
         "socks5"

@@ -22,6 +22,24 @@ enum Status {
 
 pub(crate) struct Startup(watch::Sender<Status>);
 
+impl Startup {
+    fn can_enter(&self) -> bool {
+        !matches!(*self.0.borrow(), Status::Checking | Status::Repair)
+    }
+
+    // After journal promotion there is no longer a rollback claim. A failed
+    // publish must block managed handoffs as well as ordinary restarts.
+    #[cfg(target_os = "linux")]
+    pub(super) fn published(&self, result: std::io::Result<()>) -> std::io::Result<()> {
+        self.0.send_replace(if result.is_ok() {
+            Status::Ordinary
+        } else {
+            Status::Repair
+        });
+        result
+    }
+}
+
 impl Default for Startup {
     fn default() -> Self {
         Self(watch::channel(Status::Checking).0)
@@ -81,10 +99,7 @@ pub(crate) fn require_ordinary(app: &AppHandle) -> Result<(), String> {
 }
 
 pub(in crate::kernel::prepared) fn can_enter(app: &AppHandle) -> bool {
-    !matches!(
-        *app.state::<Startup>().0.borrow(),
-        Status::Checking | Status::Repair
-    )
+    app.state::<Startup>().can_enter()
 }
 
 pub(in crate::kernel::prepared) fn handoff(app: &AppHandle) {
@@ -431,6 +446,23 @@ fn recover_preference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn failed_publication_freezes_both_startup_paths() {
+        let gate = Startup::default();
+        gate.0.send_replace(Status::Extension);
+        assert!(gate.can_enter());
+        assert!(gate
+            .published(Err(std::io::ErrorKind::AlreadyExists.into()))
+            .is_err());
+        assert!(!gate.can_enter());
+        assert!(!settled(gate.0.subscribe(), false).await);
+        let fresh = Startup::default();
+        fresh.published(Ok(())).unwrap();
+        assert!(fresh.can_enter());
+        assert!(settled(fresh.0.subscribe(), false).await);
+    }
 
     #[tokio::test]
     async fn pending_and_repair_cannot_release_an_ordinary_start() {
