@@ -312,9 +312,61 @@ pub struct BundledDelivery {
 pub struct BundledRunFile {
     launch: Arc<BundledLaunch>,
     pin: Arc<std::sync::OnceLock<ProviderFile>>,
+    trial: Arc<std::sync::Mutex<Option<Trial>>>,
+}
+
+struct Trial {
+    temp: tempfile::NamedTempFile,
+    pin: ProviderFile,
+}
+
+impl Trial {
+    fn confirm(&self, home: &Path) -> io::Result<()> {
+        self.pin.require_private()?;
+        if !self.pin.same_file(self.temp.as_file())? {
+            return Err(invalid());
+        }
+        ProviderFile::confirm_batch(std::slice::from_ref(&self.pin), home)
+    }
 }
 
 impl BundledRunFile {
+    /// A draft appearing during observation invalidates promotion.
+    pub fn confirm_trial(&self) -> io::Result<()> {
+        self.launch.confirm()?;
+        let paths = self.launch.paths();
+        if paths.rendered.try_exists()? || paths.rendered.is_symlink() {
+            return Err(invalid());
+        }
+        let guard = self.trial.lock().map_err(|_lock| invalid())?;
+        guard.as_ref().ok_or_else(invalid)?.confirm(&paths.home)
+    }
+
+    /// The process starts from the separate controller-only file. Until the
+    /// journal releases the transition, no trial can occupy the ordinary path.
+    pub fn publish_after_promotion(&self) -> io::Result<()> {
+        let trial = self
+            .trial
+            .lock()
+            .map_err(|_lock| invalid())?
+            .take()
+            .ok_or_else(invalid)?;
+        self.launch.confirm()?;
+        let paths = self.launch.paths();
+        trial.confirm(&paths.home)?;
+        let installed = trial
+            .temp
+            .persist_noclobber(&paths.rendered)
+            .map_err(|e| e.error)?;
+        // A rename changes ctime; compare the new path to the retained handle.
+        let current = paths.rendered.symlink_metadata()?;
+        let held = installed.metadata()?;
+        if (current.dev(), current.ino()) != (held.dev(), held.ino()) || held.nlink() != 1 {
+            return Err(invalid());
+        }
+        self.launch.installed.home.sync_all()
+    }
+
     /// Only after confirmed retirement, under the configuration writer.
     pub fn retire(&self) -> io::Result<()> {
         if let Some(file) = self.pin.get() {
@@ -350,6 +402,7 @@ impl BundledCheck {
         let file = BundledRunFile {
             launch: Arc::clone(&self.launch),
             pin: Arc::new(pin),
+            trial: Arc::default(),
         };
         let delivery = BundledDelivery { check: self, file };
         delivery.confirm()?;
@@ -408,6 +461,12 @@ impl BundledDelivery {
     pub fn confirm(&self) -> io::Result<()> {
         self.check.confirm()?;
         let paths = self.check.launch.paths();
+        {
+            let guard = self.file.trial.lock().map_err(|_lock| invalid())?;
+            if let Some(trial) = guard.as_ref() {
+                trial.confirm(&paths.home)?;
+            }
+        }
         if let Some(file) = self.file.pin.get() {
             file.require_private()?;
             ProviderFile::confirm_batch(std::slice::from_ref(file), &paths.home)
@@ -433,6 +492,24 @@ impl BundledDelivery {
     /// Only after the recovery owner has proved retirement. A concurrent
     /// creator wins, even if it creates a file with the intended contents.
     pub fn install(&mut self, active: &dyn Fn() -> bool) -> io::Result<()> {
+        self.install_inner(active, false)
+    }
+
+    /// A new target is not an ordinary fallback. Keep its original bytes in
+    /// a private transaction file even after the controller opens listeners.
+    pub fn require_trial_slot(&self) -> io::Result<()> {
+        if self.file.pin.get().is_some() {
+            return Err(invalid());
+        }
+        self.confirm()
+    }
+
+    pub fn install_trial(&mut self, active: &dyn Fn() -> bool) -> io::Result<()> {
+        self.require_trial_slot()?;
+        self.install_inner(active, true)
+    }
+
+    fn install_inner(&mut self, active: &dyn Fn() -> bool, trial: bool) -> io::Result<()> {
         use std::io::Write as _;
         self.confirm()?;
         if !active() {
@@ -462,6 +539,11 @@ impl BundledDelivery {
             if !active() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
+            if trial {
+                *self.file.trial.lock().map_err(|_lock| invalid())? =
+                    Some(Trial { temp, pin: staged });
+                return self.confirm();
+            }
             let installed = temp
                 .persist_noclobber(&paths.rendered)
                 .map_err(|e| e.error)?;
@@ -480,7 +562,11 @@ impl BundledDelivery {
         if self.check.files.values().any(|pin| !pin.installed()) {
             return Err(invalid());
         }
-        self.file.pin.get().ok_or_else(invalid)?;
+        if self.file.pin.get().is_none()
+            && self.file.trial.lock().map_err(|_lock| invalid())?.is_none()
+        {
+            return Err(invalid());
+        }
         self.confirm()?;
         Ok(&self.check.launch)
     }

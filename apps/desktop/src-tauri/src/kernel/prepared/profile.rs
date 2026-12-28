@@ -658,7 +658,7 @@ impl BundledPlan {
                 let window = crate::kernel::supervisor::observe::StabilityWindow::bundled(
                     &live,
                     self.activation.clone(),
-                    file.clone(),
+                    file,
                 )?;
                 Some((live, window, expected))
             });
@@ -730,7 +730,6 @@ impl BundledPlan {
         let restored = native::restore(app, Some(rollback_standby), claim, host, || {
             cold::preference::rollback(app, &lifecycle_guard, &self.activation)
         })?;
-        let _ = lifecycle_guard.with_config(|| Ok(file.retire()));
         startup::released(app, &mut store, restored)?;
         drop(lifecycle_guard);
         Ok(HandoffResult::RolledBack { run: owner.run })

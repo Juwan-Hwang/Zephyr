@@ -98,7 +98,7 @@ fn seal_bundled(
     settings: &Settings,
     edit: ProfileEdit,
     snapshot: Snapshot,
-) -> Result<SealedSnapshot, Box<dyn std::error::Error>> {
+) -> Result<(bundled::Fallback, SealedSnapshot), Box<dyn std::error::Error>> {
     let paths = resolve_app_paths(app)?;
     let exe = paths.core_dir.join(core_process::core_binary_name());
     let releases = std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?;
@@ -145,8 +145,7 @@ fn seal_bundled(
         speed: None,
     };
     let key = crypto::kernel_snapshot_key().ok_or("snapshot key")?;
-    let (_, sealed) = bundled::prepare_target(input, &key, &|| true)?;
-    Ok(sealed)
+    Ok(bundled::prepare_target(input, &key, &|| true)?)
 }
 
 fn write_journal(
@@ -186,14 +185,21 @@ fn write_journal(
         previous_host: host_revision(&settings, A, None, KIND).ok_or("source host")?,
     };
     settings.last_config = Some(B.to_owned());
-    let new = if bundled {
-        seal_bundled(host, second, &settings, edit, target)?
+    let (trial, new) = if bundled {
+        let (trial, sealed) = seal_bundled(host, second, &settings, edit, target)?;
+        (Some(trial), sealed)
     } else {
-        seal(&home, B, second, &settings, Some(edit), target)?
+        (None, seal(&home, B, second, &settings, Some(edit), target)?)
     };
     let mut writer = Store::acquire(&home)?;
     let pending = writer.reserve(&Journal::default(), change, Some(base), &[old, new])?;
     let applying = writer.apply_reserved(&pending, change, Some(base))?;
+    if let Some(trial) = trial {
+        let key = crypto::kernel_snapshot_key().ok_or("snapshot key")?;
+        let mut standby = trial.bind(&writer, &key, &|| true)?;
+        standby.stage_interrupted_trial()?;
+        assert!(!paths.core_dir.join("run_config.yaml").try_exists()?);
+    }
     if matches!(boundary, Boundary::Observing | Boundary::Reversed) {
         let observing = writer.update(&applying, |j| j.verified(change))?;
         if boundary == Boundary::Reversed {
@@ -314,7 +320,48 @@ async fn exercise(host: &AppHandle, boundary: Boundary, bundled: bool) -> TestRe
     assert!(tokio::time::timeout(Duration::from_millis(100), b.accept())
         .await
         .is_err());
+    if bundled && boundary == Boundary::Observing {
+        return retry_bundled(host, port, &b).await;
+    }
     stop_extension(host, &home)
+}
+
+async fn retry_bundled(host: &AppHandle, port: u16, receiver: &TcpListener) -> TestResult {
+    use crate::kernel::prepared::{admission::HandoffResult, profile};
+    let state = host.state::<CoreState>();
+    let current = state.0.lock().unwrap().run_ref().ok_or("missing run")?;
+    let expected = serde_json::from_value(serde_json::to_value(current)?)?;
+    let result = profile::activate(
+        host.clone(),
+        B.to_owned(),
+        &expected,
+        KernelKind::Mihomo,
+        tauri::ipc::Channel::new(|_| Ok(())),
+    )
+    .await
+    .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+    let HandoffResult::Observing { run } = result else {
+        panic!("retry failed after interrupted observation")
+    };
+    assert!(run.instance > current.instance);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while startup::require_ordinary(host).is_err() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await?;
+    assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+    delivered(port, b"one.invalid", receiver)
+        .await
+        .map_err(io::Error::other)?;
+    let child = state
+        .0
+        .lock()
+        .unwrap()
+        .take_process()
+        .ok_or("missing trial")?;
+    child.terminate()?;
+    Ok(())
 }
 
 // Each GUI fixture owns its own process. Run each ignored test separately.

@@ -134,7 +134,19 @@ fn finish(
     if !window.evidence_current() {
         return Ok(Action::Recheck);
     }
-    match decision {
+    #[cfg(target_os = "linux")]
+    let effective = if matches!(decision, Health::Stable)
+        && window
+            .trial_file()
+            .is_some_and(|file| file.confirm_trial().is_err())
+    {
+        Health::Restore
+    } else {
+        decision
+    };
+    #[cfg(not(target_os = "linux"))]
+    let effective = decision;
+    match effective {
         Health::Pending => return Ok(Action::Recheck),
         Health::Stable => {
             if let Some(policy) = &access {
@@ -161,6 +173,11 @@ fn finish(
                     }
                 }
                 if result.is_ok() && access.is_none() && !stopping() {
+                    #[cfg(target_os = "linux")]
+                    if let Some(file) = window.trial_file() {
+                        file.publish_after_promotion()
+                            .map_err(|_error| Issue::Recovery)?;
+                    }
                     super::startup::ordinary(app);
                 }
                 Ok(result)
@@ -233,10 +250,6 @@ fn finish(
                 }
                 Ok(())
             })?;
-            #[cfg(target_os = "linux")]
-            if let Some(file) = window.rolled_back_file() {
-                let _ = lifecycle.with_config(|| Ok(file.retire()));
-            }
             super::startup::released(app, &mut store, restored)?;
             notify(app, change, "rolled_back");
         }

@@ -655,11 +655,15 @@ impl Fallback {
         active: &dyn Fn() -> bool,
     ) -> io::Result<Standby> {
         let files = self.verify_reserved(store, key)?;
+        let delivery = self.check.bind(active)?;
+        if self.binding.activation.is_some() {
+            delivery.require_trial_slot()?;
+        }
         let standby = Standby {
             pool: self.pool,
             sockets: listeners(&self.text, &self.binding)?,
             dns: effective_dns(&self.text, self.binding.overlay)?,
-            delivery: self.check.bind(active)?,
+            delivery,
             files,
             text: self.text,
             binding: self.binding,
@@ -853,6 +857,13 @@ impl Restored {
 }
 
 impl Standby {
+    #[cfg(test)]
+    pub(crate) fn stage_interrupted_trial(&mut self) -> io::Result<()> {
+        self.delivery.after_retirement()?;
+        self.delivery.install_trial(&|| true)?;
+        self.delivery.run_file().confirm_trial()
+    }
+
     pub(super) const fn run_file(&self) -> &zephyr_kernel_install::recovery::BundledRunFile {
         self.delivery.run_file()
     }
@@ -996,7 +1007,11 @@ impl Standby {
         self.delivery.after_retirement()?;
         self.admit(None)?;
         let lease = store.bundled_input()?;
-        self.delivery.install(active)?;
+        if self.binding.activation.is_some() {
+            self.delivery.install_trial(active)?;
+        } else {
+            self.delivery.install(active)?;
+        }
         let launch = self.delivery.installed()?;
         if linux::occupied(&launch.paths().exe, &launch.paths().home, None)? {
             return Err(stale());

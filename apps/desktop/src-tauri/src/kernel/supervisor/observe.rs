@@ -90,9 +90,7 @@ impl StabilityWindow {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn rolled_back_file(
-        &self,
-    ) -> Option<&zephyr_kernel_install::recovery::BundledRunFile> {
+    pub(crate) fn trial_file(&self) -> Option<&zephyr_kernel_install::recovery::BundledRunFile> {
         match &self.evidence {
             Evidence::Bundled(proof) => Some(&proof.2),
             Evidence::Native(_) | Evidence::Routed(_) | Evidence::Managed { .. } => None,

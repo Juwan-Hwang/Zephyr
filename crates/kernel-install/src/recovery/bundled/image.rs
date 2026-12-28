@@ -418,6 +418,30 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn trial_publication(
+        draft: &std::path::Path,
+        text: &str,
+        bind: impl Fn() -> io::Result<crate::recovery::BundledDelivery>,
+    ) -> io::Result<()> {
+        for content in [text.as_bytes(), b"new draft"] {
+            let mut trial = bind()?;
+            trial.install_trial(&|| true)?;
+            trial.run_file().confirm_trial()?;
+            assert!(!draft.try_exists()?);
+            crate::write_new_private_file(draft, content)?;
+            assert!(trial.run_file().confirm_trial().is_err());
+            assert!(trial.run_file().publish_after_promotion().is_err());
+            assert_eq!(std::fs::read(draft)?, content);
+            std::fs::remove_file(draft)?;
+        }
+        let mut trial = bind()?;
+        trial.install_trial(&|| true)?;
+        trial.run_file().publish_after_promotion()?;
+        assert_eq!(std::fs::read(draft)?, text.as_bytes());
+        std::fs::remove_file(draft)
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires the official baseline archive and unprivileged bubblewrap"]
     fn official_isolated_check() -> io::Result<()> {
@@ -468,6 +492,7 @@ mod tests {
         assert!(prepare(text, &pins)?.bind(&|| true).is_err());
         assert_eq!(fs::read(draft)?, b"unapplied");
         fs::remove_file(draft)?;
+        trial_publication(draft, text, || prepare(text, &pins)?.bind(&|| true))?;
         let mut delivery = prepare(text, &pins)?.bind(&|| true)?;
         assert!(delivery.installed().is_err());
         assert!(delivery.install(&|| false).is_err());
