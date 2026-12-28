@@ -671,3 +671,105 @@ async fn official_managed_profile_round_trip_preserves_the_original_route() -> T
         .map_err(io::Error::other)?;
     stop_extension(host, &dir.path().join("kernels"))
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Xvfb, isolated XDG_DATA_HOME and the pinned Linux Xray build"]
+async fn official_managed_profile_activation_to_bundled_mihomo_keeps_old_session_on_preflight_failure(
+) -> TestResult {
+    use super::super::profile;
+    use crate::core_manager::core::core_process::user_stop_count;
+    use crate::kernel::supervisor::routed::tests::delivered;
+    use tokio::net::TcpListener;
+
+    let (_dir, app) = fixture(KernelKind::Xray)?;
+    let host = app.handle();
+    startup::wait_for_ordinary(host).await?;
+    init_prism(host).await?;
+    let paths = resolve_app_paths(host)?;
+    let first = TcpListener::bind("127.0.0.1:0").await?;
+    let second = TcpListener::bind("127.0.0.1:0").await?;
+    let mixed = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+    let previous = selector_source(
+        mixed,
+        first.local_addr()?.port(),
+        second.local_addr()?.port(),
+    );
+    let next = selector_source(
+        mixed,
+        second.local_addr()?.port(),
+        first.local_addr()?.port(),
+    )
+    .replace("'MATCH,Pick'", "'NETWORK,UDP,REJECT','MATCH,Pick'");
+    fs::write(paths.profiles_dir.join("test.yaml"), &previous)?;
+    fs::write(paths.profiles_dir.join("next.yaml"), &next)?;
+    let metadata = paths.profiles_dir.join("metadata.json");
+    let metadata_bytes = serde_json::to_vec(
+        &serde_json::json!({"configs": {"next.yaml": {"kernel": KernelKind::Mihomo}}}),
+    )?;
+    fs::write(&metadata, &metadata_bytes)?;
+
+    let settings = host.state::<SettingsState>();
+    settings.0.lock().unwrap().kernel.kind = KernelKind::Xray;
+    let original = profile::start(host.clone(), "test.yaml".to_owned(), user_stop_count())
+        .await
+        .map_err(|issue| io::Error::other(format!("initial {issue:?}")))?
+        .run
+        .ok_or("no initial run")?;
+    delivered(mixed, b"one.invalid", &first)
+        .await
+        .map_err(io::Error::other)?;
+
+    let expected = serde_json::from_value(serde_json::to_value(original)?)?;
+    fs::write(paths.profiles_dir.join("next.yaml"), "rules: [")?;
+    assert!(profile::activate(
+        host.clone(),
+        "next.yaml".to_owned(),
+        &expected,
+        KernelKind::Mihomo,
+        tauri::ipc::Channel::new(|_| Ok(())),
+    )
+    .await
+    .is_err());
+    let state = host.state::<CoreState>();
+    assert_eq!(state.0.lock().unwrap().run_ref(), Some(original));
+    assert_eq!(
+        settings.0.lock().unwrap().last_config.as_deref(),
+        Some("test.yaml")
+    );
+    delivered(mixed, b"one.invalid", &first)
+        .await
+        .map_err(io::Error::other)?;
+
+    fs::write(paths.profiles_dir.join("next.yaml"), &next)?;
+    let outcome = profile::activate(
+        host.clone(),
+        "next.yaml".to_owned(),
+        &expected,
+        KernelKind::Mihomo,
+        tauri::ipc::Channel::new(|_| Ok(())),
+    )
+    .await
+    .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+    let HandoffResult::Observing { run } = outcome else {
+        panic!("bundled target failed to activate")
+    };
+    assert_ne!(run, original);
+    assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+    assert_eq!(state.0.lock().unwrap().kernel(), KernelKind::Mihomo);
+    assert_eq!(settings.0.lock().unwrap().kernel.kind, KernelKind::Xray);
+    assert_eq!(
+        settings.0.lock().unwrap().last_config.as_deref(),
+        Some("next.yaml")
+    );
+    delivered(mixed, b"one.invalid", &second)
+        .await
+        .map_err(io::Error::other)?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), first.accept())
+            .await
+            .is_err()
+    );
+
+    Ok(())
+}

@@ -32,7 +32,7 @@ pub(in crate::kernel::prepared) fn project(
     };
     if name == edit.previous
         || target.kind != kind
-        || kind == KernelKind::Mihomo
+        || (kind == KernelKind::Mihomo && !cfg!(target_os = "linux"))
         || settings.last_config.as_deref() != Some(&edit.previous)
     {
         return None;
@@ -199,7 +199,51 @@ pub(super) fn publish(app: &AppHandle, binding: &Binding, reverse: bool) -> io::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zephyr_kernel::{BuildIdentity, KernelVersion, Platform};
+    use zephyr_kernel::{BuildIdentity, KernelSelection, KernelVersion, Platform};
+
+    #[test]
+    fn profile_activation_projects_linux_bundled_mihomo_target() {
+        let original = Settings {
+            last_config: Some("singbox.yaml".into()),
+            kernel: KernelSelection {
+                kind: KernelKind::SingBox,
+                ..KernelSelection::default()
+            },
+            ..Settings::default()
+        };
+        let previous_host =
+            host_revision(&original, "singbox.yaml", None, KernelKind::SingBox).unwrap();
+        let edit = ProfileEdit {
+            previous: "singbox.yaml".into(),
+            previous_host,
+        };
+
+        let projected = project(
+            &original,
+            "mihomo.yaml",
+            Some(KernelKind::Mihomo),
+            KernelKind::Mihomo,
+            None,
+            &edit,
+        );
+        if cfg!(target_os = "linux") {
+            assert!(projected.is_some());
+        } else {
+            assert!(projected.is_none());
+        }
+
+        let mut changed_predecessor = original.clone();
+        changed_predecessor.webrtc_leak_protection = !changed_predecessor.webrtc_leak_protection;
+        assert!(project(
+            &changed_predecessor,
+            "mihomo.yaml",
+            Some(KernelKind::Mihomo),
+            KernelKind::Mihomo,
+            None,
+            &edit,
+        )
+        .is_none());
+    }
 
     #[test]
     fn profile_kernel_reversal_requires_the_committed_managed_host_and_both_choices() {
