@@ -352,49 +352,23 @@ enum KernelChannel {
     Latest,
 }
 
-/// Run the settings migration chain.
-///
-/// If the stored `schema_version` is older than `CURRENT_SCHEMA_VERSION`,
-/// apply each migration function in sequence (v0→v1, v1→v2, …).
-///
-/// Handle a corrupt settings.json: back it up, persist defaults, and return them.
-///
-/// This is called when JSON parsing or Settings deserialization fails.
-/// The corrupt file is renamed to `settings.corrupt.<timestamp>.json`
-/// so the user can recover their data manually if needed.
-fn handle_corrupt_settings(settings_file: &Path) -> Settings {
-    eprintln!("[Settings] Failed to parse settings.json");
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let backup_path = settings_file.with_extension(format!("corrupt.{ts}.json"));
-    if std::fs::rename(settings_file, &backup_path).is_err() {
-        eprintln!("[Settings] Failed to back up corrupt settings");
-    } else {
-        eprintln!("[Settings] Corrupt settings backed up");
+/// Only a missing file permits first-run defaults. Replacing an unreadable
+/// policy would silently revoke protection on this and subsequent launches.
+fn startup_settings(path: &Path) -> Result<Option<Settings>, &'static str> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(meta) if meta.is_file() => {}
+        _ => return Err("Cannot verify settings.json. Restore the settings file before startup."),
     }
-    let default_settings = Settings {
-        close_to_tray: true,
-        log_retention_days: default_log_retention_days(),
-        log_max_file_mb: default_log_max_file_mb(),
-        copy_env_format: default_copy_env_format(),
-        schema_version: CURRENT_SCHEMA_VERSION,
-        ..Default::default()
-    };
-    // Persist the default settings immediately so a valid settings.json
-    // always exists on disk, even if the user exits without saving.
-    if let Ok(json_str) = serde_json::to_string(&default_settings) {
-        let _ = core_manager::core::secure_io::write_file_secure_atomic(settings_file, &json_str);
-    }
-    default_settings
+    let bytes =
+        fs::read(path).map_err(|_io| "Cannot read settings.json. Check file permissions.")?;
+    // Deserializing via Value would accept duplicate policy keys (last wins).
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_parse| "Invalid settings.json. Repair or restore the file before startup.")
 }
 
-/// On any migration failure: back up the original `settings.json` to
-/// `settings.json.pre-migration.<timestamp>`, reset to `Settings::default()`
-/// with `CURRENT_SCHEMA_VERSION`, and log a warning. This guarantees the
-/// app always starts with a usable config — the user never gets locked
-/// out by a corrupt migration.
+/// Retain the parsed policy in memory even if persisting a migration fails.
 pub(crate) fn migrate_settings(mut settings: Settings, settings_file: &Path) -> Settings {
     // Fast path: already up to date
     if settings.schema_version >= CURRENT_SCHEMA_VERSION {
@@ -456,11 +430,7 @@ pub(crate) fn migrate_settings(mut settings: Settings, settings_file: &Path) -> 
     settings.schema_version = CURRENT_SCHEMA_VERSION;
     let Ok(json_str) = serde_json::to_string_pretty(&settings) else {
         eprintln!("[Settings] Failed to serialize migrated settings");
-        return Settings {
-            schema_version: CURRENT_SCHEMA_VERSION,
-            close_to_tray: true,
-            ..Default::default()
-        };
+        return settings;
     };
     if core_manager::core::secure_io::write_file_secure_atomic(settings_file, &json_str).is_err() {
         // The original settings file was successfully parsed (it is NOT
@@ -3098,52 +3068,18 @@ pub fn run() {
             let paths = core_manager::resolve_app_paths(app.handle())?;
             let config_dir = paths.app_data_dir;
             let settings_file = config_dir.join("settings.json");
-            // True only when settings.json parsed: every defaults fallback
-            // (unreadable, corrupt or missing file) says nothing about the
-            // profiles on disk, and its `encrypt_configs: false` must not
-            // decrypt them in the startup batch below.
-            let mut settings_authoritative = false;
-            let settings = if settings_file.exists() {
-                if let Ok(content) = fs::read_to_string(&settings_file) {
-                    // Deserialize to Value first, then convert to Settings.
-                    // This allows migrate_settings to handle schema upgrades
-                    // even if a future breaking change would prevent direct
-                    // deserialization into Settings.
-                    match serde_json::from_str::<serde_json::Value>(&content) {
-                        Ok(v) => match serde_json::from_value::<Settings>(v) {
-                            Ok(s) => {
-                                settings_authoritative = true;
-                                migrate_settings(s, &settings_file)
-                            }
-                            Err(_) => handle_corrupt_settings(&settings_file),
-                        },
-                        Err(_) => handle_corrupt_settings(&settings_file),
-                    }
-                } else {
-                    // Read failure (transient I/O, permission, etc.) — do
-                    // NOT treat as corruption. Return defaults without
-                    // touching the file so the user's settings survive.
-                    eprintln!("[Settings] Failed to read settings.json");
-                    Settings {
-                        close_to_tray: true,
-                        log_retention_days: default_log_retention_days(),
-                        log_max_file_mb: default_log_max_file_mb(),
-                        copy_env_format: default_copy_env_format(),
-                        schema_version: CURRENT_SCHEMA_VERSION,
-                        ..Default::default()
-                    }
-                }
-            } else {
-                Settings {
-                    close_to_tray: true, // 默认开启
-                    ui_scale: 1.0,
-                    log_retention_days: default_log_retention_days(),
-                    log_max_file_mb: default_log_max_file_mb(),
-                    copy_env_format: default_copy_env_format(),
-                    schema_version: CURRENT_SCHEMA_VERSION,
-                    ..Default::default()
-                }
-            };
+            // First-run defaults cannot authorize decrypting existing profiles.
+            let stored = startup_settings(&settings_file)?;
+            let settings_authoritative = stored.is_some();
+            let settings = stored.unwrap_or_else(|| Settings {
+                close_to_tray: true,
+                ui_scale: 1.0,
+                log_retention_days: default_log_retention_days(),
+                log_max_file_mb: default_log_max_file_mb(),
+                copy_env_format: default_copy_env_format(),
+                schema_version: CURRENT_SCHEMA_VERSION,
+                ..Default::default()
+            });
 
             // Run automatic settings migration if needed
             let migrated_settings = migrate_settings(settings, &settings_file);
@@ -3991,6 +3927,28 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn startup_never_resets_unreadable_or_ambiguous_policy() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        assert!(matches!(startup_settings(&path), Ok(None)));
+        let strict = Settings {
+            protect_during_disconnect: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&strict)?;
+        fs::write(&path, &json)?;
+        assert!(matches!(startup_settings(&path), Ok(Some(s)) if s.protect_during_disconnect));
+        let duplicate = json.replacen('{', r#"{"protect_during_disconnect":false,"#, 1);
+        for invalid in [duplicate.as_str(), r#"{"protect_during_disconnect":true,"#] {
+            fs::write(&path, invalid)?;
+            assert!(startup_settings(&path).is_err());
+            assert_eq!(fs::read_to_string(&path)?, invalid);
+        }
+        assert!(startup_settings(dir.path()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn full_save_keeps_choices_written_since_its_read() {
