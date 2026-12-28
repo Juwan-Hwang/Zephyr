@@ -174,8 +174,11 @@ impl Verified {
             )
             .await
         };
-        let proxies = read(ClashRequest::proxies()).await?;
-        let providers = read(ClashRequest::proxy_providers()).await?;
+        let (proxy_reply, provider_reply) = tokio::join!(
+            read(ClashRequest::proxies()),
+            read(ClashRequest::proxy_providers()),
+        );
+        let (proxies, providers) = (proxy_reply?, provider_reply?);
         let text = Arc::clone(&saved.text);
         let choices = tokio::task::spawn_blocking(move || {
             Choices::read(text.delivered(), &proxies, &providers)
@@ -201,18 +204,22 @@ impl Verified {
         }
         timeout_at(deadline, async {
             let request = ClashRequest::get_configs();
-            let settings = ready::read_primary(
-                peer,
-                capture.port,
-                &capture.secret,
-                &request,
-                64 * 1024,
-                deadline,
-                || capture.network == super::network::revision(),
-            )
-            .await?;
-            ready::reject_challenge(peer, capture.port, deadline).await?;
-            let configs: serde_json::Value = serde_json::from_slice(&settings).ok()?;
+            // Both connections must independently prove their accepted peer
+            // before replay can use either result.
+            let (settings, rejected) = tokio::join!(
+                ready::read_primary(
+                    peer,
+                    capture.port,
+                    &capture.secret,
+                    &request,
+                    64 * 1024,
+                    deadline,
+                    || capture.network == super::network::revision(),
+                ),
+                ready::reject_challenge(peer, capture.port, deadline),
+            );
+            rejected?;
+            let configs: serde_json::Value = serde_json::from_slice(&settings?).ok()?;
             let mut facts = RuntimeFacts::UNKNOWN.read_configs(ClashDialect::Mihomo, &configs);
             if !matches!(facts.mode, Fact::Kernel(_))
                 || facts.tun_enabled != Fact::Kernel(false)
@@ -896,6 +903,7 @@ impl Standby {
     ) -> io::Result<Observation> {
         let capture = &verified.capture;
         let current = || active() && network::revision() == self.network;
+        let mut retry_ms = 2;
         let sample = loop {
             if !current() || !capture.peer.current() || Instant::now() >= deadline {
                 return Err(stale());
@@ -903,7 +911,9 @@ impl Standby {
             if let Some(sample) = verified.sample(deadline, false).await {
                 break sample;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let next = Instant::now() + std::time::Duration::from_millis(retry_ms);
+            tokio::time::sleep_until(next.min(deadline)).await;
+            retry_ms = (retry_ms * 2).min(30);
         };
         let expected = &self.binding;
         if sample.facts.mode != Fact::Kernel(self.delivery.initial_mode()) {
