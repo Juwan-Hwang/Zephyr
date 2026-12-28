@@ -292,6 +292,10 @@ async fn exercise(host: &AppHandle, boundary: Boundary, bundled: bool) -> TestRe
     // Keep the old inode alive so an accidental atomic rewrite is observable.
     let original = fs::File::open(&file)?;
     let expected = host.state::<SettingsState>().0.lock().unwrap().clone();
+    if bundled && boundary == Boundary::Observing {
+        // Re-activation after recovery uses the normal profile override check.
+        super::init_prism(host).await?;
+    }
     startup::begin(host, true);
     assert!(
         tokio::time::timeout(Duration::from_secs(45), startup::wait_for_ordinary(host))
