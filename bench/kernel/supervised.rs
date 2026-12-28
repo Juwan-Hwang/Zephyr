@@ -475,14 +475,14 @@ impl Trial {
                     deadline,
                     exercise_selection(supervisor, child, run, targets),
                 )
-                .await??
+                .await??;
             }
             Self::Timeout => {
                 timeout(
                     Duration::from_secs(25),
                     exercise_timeout(supervisor, targets),
                 )
-                .await??
+                .await??;
             }
         }
         Ok(serde_json::Value::Null)
