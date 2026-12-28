@@ -87,7 +87,7 @@ impl InstalledBuild {
 }
 
 impl BuildIdentity {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         valid_sha256(&self.executable_sha256) && valid_sha256(&self.archive_sha256)
     }
 
