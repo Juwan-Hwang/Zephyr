@@ -272,6 +272,38 @@ async fn exercise(
         native?;
         drop(again?);
     }
+    let recovery_ms = exercise_crash(supervisor, targets, &mut old).await?;
+    sample["traffic"] = serde_json::json!({"cold_pair_ms":first_ms,"warm_us":warm_us,
+        "cold_spawn_us":ready.as_micros(),"first_request_us":ta.min(tb).as_micros(),
+        "recovery_ms":recovery_ms,"reclaimed":reclaim,"native_survived":true});
+    Ok(sample)
+}
+
+const fn explicit_rejection(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
+#[test]
+fn dependent_rejection_excludes_timeouts_and_wrong_replies() {
+    assert!(explicit_rejection(io::ErrorKind::ConnectionRefused));
+    assert!(explicit_rejection(io::ErrorKind::UnexpectedEof));
+    assert!(!explicit_rejection(io::ErrorKind::TimedOut));
+    assert!(!explicit_rejection(io::ErrorKind::InvalidData));
+}
+
+async fn exercise_crash(
+    supervisor: &Supervisor,
+    targets: &Targets,
+    old: &mut TcpStream,
+) -> Result<u128> {
+    let demand = || hit(targets.mixed, targets.extra, b'R');
     let failed = helpers(supervisor).pop().ok_or("helper disappeared")?;
     {
         let mut process = lock(&failed.0);
@@ -283,17 +315,10 @@ async fn exercise(
     let arrivals = &targets.arrivals;
     let previous = arrivals.extra.load(Ordering::SeqCst);
     let initial = arrivals.native.load(Ordering::SeqCst);
-    let (blocked, native) = tokio::join!(demand(), targets.native_pair(&mut old));
+    let (blocked, native) = tokio::join!(demand(), targets.native_pair(old));
     native?;
     assert!(
-        blocked.is_err_and(|error| matches!(
-            error.kind(),
-            io::ErrorKind::ConnectionRefused
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::BrokenPipe
-                | io::ErrorKind::ConnectionAborted
-        )),
+        blocked.is_err_and(|error| explicit_rejection(error.kind())),
         "expected explicit dependent-path rejection"
     );
     assert_eq!(arrivals.extra.load(Ordering::SeqCst), previous);
@@ -301,7 +326,7 @@ async fn exercise(
     let recovery = Instant::now();
     let ((restored, elapsed), native) = tokio::join!(
         async { (demand().await, recovery.elapsed()) },
-        targets.native_pair(&mut old),
+        targets.native_pair(old),
     );
     native?;
     drop(restored.map_err(|err| {
@@ -311,15 +336,11 @@ async fn exercise(
             err.kind()
         )
     })?);
-    let recovery_ms = elapsed.as_millis();
     assert_eq!(arrivals.extra.load(Ordering::SeqCst), previous + 1);
     assert_eq!(arrivals.native.load(Ordering::SeqCst), initial + 2);
-    ping(&mut old, b'N').await?;
+    ping(old, b'N').await?;
     assert_eq!(helpers(supervisor).len(), 1);
-    sample["traffic"] = serde_json::json!({"cold_pair_ms":first_ms,"warm_us":warm_us,
-        "cold_spawn_us":ready.as_micros(),"first_request_us":ta.min(tb).as_micros(),
-        "recovery_ms":recovery_ms,"reclaimed":reclaim,"native_survived":true});
-    Ok(sample)
+    Ok(elapsed.as_millis())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
