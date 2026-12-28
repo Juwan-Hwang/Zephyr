@@ -59,7 +59,7 @@ def run(directory, command, control, mixed):
                     time.sleep(0.03)
             else:
                 raise RuntimeError('failed to start local fixture')
-            yield
+            yield process
         finally:
             process.terminate()
             try:

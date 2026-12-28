@@ -82,6 +82,16 @@ def executable_digest(root):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def identity(root, scenario_path):
+    with scenario_path.open('rb') as stream:
+        if not os.fstat(stream.fileno()).st_size:
+            raise ValueError('empty scenario')
+        scenario = hashlib.file_digest(stream, 'sha256').hexdigest()
+    boot = Path('/proc/sys/kernel/random/boot_id').read_bytes()
+    return {'scenario': scenario, 'build': executable_digest(root), 'hz': os.sysconf('SC_CLK_TCK'),
+            'session': hashlib.sha256(scenario.encode() + boot).hexdigest()}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('pid', type=int)
@@ -92,14 +102,8 @@ def main():
         start = counters(root)[0]
         hz = os.sysconf('SC_CLK_TCK')
         if args.scenario:
-            with args.scenario.open('rb') as stream:
-                if not os.fstat(stream.fileno()).st_size:
-                    raise ValueError('empty scenario')
-                scenario = hashlib.file_digest(stream, 'sha256').hexdigest()
-            build = executable_digest(root)
-            boot = Path('/proc/sys/kernel/random/boot_id').read_bytes()
-            print(json.dumps({'scenario': scenario, 'build': build, 'hz': hz,
-                              'session': hashlib.sha256(scenario.encode() + boot).hexdigest()}), flush=True)
+            header = identity(root, args.scenario)
+            print(json.dumps(header), flush=True)
         time.sleep(60)
         expected = tree(root)
         if expected[root] != start or root.parent / str(os.getpid()) in expected:
@@ -110,7 +114,7 @@ def main():
             time.sleep(max(0, begin + index - time.monotonic()))
             rows.append(sample(root, expected))
             print(json.dumps(rows[-1]), flush=True)
-        if args.scenario and (executable_digest(root) != build or counters(root)[0] != start):
+        if args.scenario and (identity(root, args.scenario) != header or counters(root)[0] != start):
             raise ValueError('executable changed')
         print(json.dumps({'summary': summarize(rows, hz)}))
     except (OSError, ValueError, IndexError, KeyError) as error:

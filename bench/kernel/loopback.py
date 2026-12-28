@@ -43,21 +43,26 @@ class Receiver(socketserver.BaseRequestHandler):
                 if receive(stream, 10) != b'\x05\x01\x00' + address(self.server.destination):
                     raise ValueError
                 stream.sendall(b'\x05\x00\x00' + address(self.server.port))
-            while receive(stream, len(REQUEST)) == REQUEST:
-                stream.sendall(RESPONSE + self.server.label)
+            self.respond(stream)
         except (OSError, EOFError):
             pass
         except ValueError:
             with self.server.lock:
                 self.server.rejected += 1
 
+    def respond(self, stream):
+        while receive(stream, len(REQUEST)) == REQUEST:
+            stream.sendall(RESPONSE + self.server.label)
+
 
 class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
     request_queue_size = 128
 
-    def __init__(self, label, destination, idle_timeout=TIMEOUT):
-        super().__init__((HOST, 0), Receiver)
+    def __init__(self, label, destination, idle_timeout=TIMEOUT, *, port=0, handler=Receiver):
+        # Repeated GUI trials use the same node port after an active close.
+        self.allow_reuse_address = bool(port)
+        super().__init__((HOST, port), handler)
         self.idle_timeout = idle_timeout
         self.port = self.server_address[1]
         self.lock = threading.Lock()
@@ -68,8 +73,8 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 @contextlib.contextmanager
-def receiver(label, destination=None, *, idle_timeout=TIMEOUT):
-    with Server(label, destination, idle_timeout) as server:
+def receiver(label, destination=None, *, idle_timeout=TIMEOUT, port=0, handler=Receiver):
+    with Server(label, destination, idle_timeout, port=port, handler=handler) as server:
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         try:
