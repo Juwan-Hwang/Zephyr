@@ -107,6 +107,23 @@ def request_ok(sample, sent, acknowledged):
     return sample['route'] in ('A', 'B')
 
 
+def coverage(samples, sent, acknowledged, stopped):
+    # A delayed thread pool can queue requests across the whole outage and
+    # only issue them once the new listener is ready. Keep those raw timings,
+    # but never use such a round as evidence of uninterrupted service.
+    if not samples or samples[0]['due'] >= sent or samples[-1]['due'] + PERIOD < stopped:
+        return 'IncompleteWindow'
+    for index, item in enumerate(samples):
+        if item['due'] != samples[0]['due'] + index * PERIOD:
+            return 'MissingTick'
+        if not 0 <= item['start'] - item['due'] < PERIOD:
+            return 'LateTick'
+    if acknowledged is not None and not any(
+            item['start'] >= acknowledged and item['route'] == 'B' for item in samples):
+        return 'MissingAfterSample'
+    return None
+
+
 def handoff(samples, sent, acknowledged, deadline):
     for item in samples:
         item['ok'] = request_ok(item, sent, acknowledged)
@@ -116,7 +133,7 @@ def handoff(samples, sent, acknowledged, deadline):
     if earliest is None:
         return dict(row, error='ReloadTimeout')
     previous = [item['end'] for item in samples if item['route'] == 'A' and item['end'] <= earliest]
-    if not previous:
+    if not previous or min(previous) >= sent:
         return dict(row, error='MissingBeforeSample')
     return dict(row, reload_ms=(earliest - sent) / 1e6, gap_ms=(earliest - max(previous)) / 1e6)
 
@@ -152,19 +169,23 @@ def measure(process, proxy, control, secret, updated, dest, start, force):
                 ack['ack_ms'] = (acknowledged - sent) / 1e6
             except (OSError, ValueError, http.client.HTTPException) as error:
                 ack['control_error'] = type(error).__name__
-            try:
-                survived = request(old) == 'A'
-            except (OSError, ValueError, EOFError):
-                survived = False
             while clock() < deadline:
                 if any(f.done() and confirmed(f.result(), sent, deadline) for f in tuple(pending)):
                     break
                 time.sleep(0.005)
             time.sleep(0.12)
+            try:
+                survived = request(old) == 'A'
+            except (OSError, ValueError, EOFError):
+                survived = False
         finally:
+            stopped = clock()
             stop.set()
             worker.join()
     samples = [future.result() for future in pending]
+    invalid = coverage(samples, sent, acknowledged, stopped)
+    if invalid:
+        ack['sampling_error'] = invalid
     try:
         usage = resources(process.pid)
     except (OSError, ValueError, IndexError) as error:
@@ -215,7 +236,7 @@ def summarize(rows):
         return {f'p{p}': data[math.ceil(len(data) * p / 100) - 1] for p in (50, 95)}
 
     def incomplete(row):
-        return any(key in row for key in ('error', 'control_error', 'resource_error'))
+        return any(key in row for key in ('error', 'control_error', 'resource_error', 'sampling_error'))
 
     def success(row):
         return (not incomplete(row) and row.get('survived') and not row['failures']
@@ -235,6 +256,7 @@ def summarize(rows):
         summary[key] = sum(row[key] for row in rows)
     summary['survived'] = sum(row.get('survived', False) for row in rows)
     summary['incomplete_rounds'] = sum(incomplete(row) for row in rows)
+    summary['sampling_errors'] = sum('sampling_error' in row for row in rows)
     summary['reload_timeouts'] = sum(row.get('error') == 'ReloadTimeout' for row in rows)
     summary['failed_rounds'] = len(rows) - len(good)
     return summary

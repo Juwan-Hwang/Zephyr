@@ -1,6 +1,6 @@
 import unittest
 
-from baseline import confirmed, handoff, summarize
+from baseline import PERIOD, confirmed, coverage, handoff, summarize
 
 
 def sample(route, start, end):
@@ -13,6 +13,25 @@ def measure(*samples):
 
 
 class Measurement(unittest.TestCase):
+    def test_window_must_cover_both_sides_without_backlog(self):
+        rows = [dict(sample(route, i * PERIOD + 1, i * PERIOD + 2), due=i * PERIOD)
+                for i, route in enumerate('AABB')]
+
+        def check(items, stop=4 * PERIOD):
+            return coverage(items, PERIOD, 3 * PERIOD, stop)
+
+        self.assertIsNone(check(rows))
+        self.assertEqual(check(rows[1:]), 'IncompleteWindow')
+        self.assertEqual(check(rows[:-1]), 'IncompleteWindow')
+        self.assertEqual(check(rows[:-1], 3 * PERIOD), 'MissingAfterSample')
+        self.assertEqual(check(rows[:1] + rows[2:]), 'MissingTick')
+        rows[1].update(start=2 * PERIOD, end=2 * PERIOD + 1)
+        self.assertEqual(check(rows), 'LateTick')
+
+    def test_inflight_old_reply_alone_is_not_a_before_sample(self):
+        result = handoff([sample('A', 8, 11), sample('B', 12, 13)], 10, 12, 14)
+        self.assertEqual(result['error'], 'MissingBeforeSample')
+
     def test_only_timely_success_counts(self):
         self.assertTrue(confirmed(sample('B', 10, 25), 10, 25))
         self.assertFalse(confirmed(sample('B', 9, 24), 10, 25))
@@ -34,7 +53,8 @@ class Measurement(unittest.TestCase):
     def test_failed_rounds_cannot_improve_or_inflate_success_quantiles(self):
         good = measure(sample('B', 10, 9_000_010))
         for change in ({'survived': False}, {'bypass': 1}, {'rejected': 1}, {'failures': 1},
-                       {'control_error': 'TimeoutError'}, {'resource_error': 'OSError'}):
+                       {'control_error': 'TimeoutError'}, {'resource_error': 'OSError'},
+                       {'sampling_error': 'LateTick'}):
             bad = measure(sample('B', 10, 1_234_000_010))
             bad.update(change)
             totals = summarize([good, bad])
