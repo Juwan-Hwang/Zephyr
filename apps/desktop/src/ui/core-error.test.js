@@ -14,6 +14,28 @@ describe('core startup banner', () => {
         document.body.innerHTML = '<main id="app-main-container"><section data-page="home"><button id="home-control">Home</button></section><section data-page="console"></section></main><span id="proxy-status-text"></span>';
     });
 
+    it('keeps a blocked startup frozen until the host confirms and persists release', async () => {
+        const release = vi.fn().mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('private')).mockResolvedValueOnce(true);
+        const resumed = vi.fn();
+        const done = showCoreStartError('KERNEL_PROTECTION_UNAVAILABLE', release).then(resumed);
+        const card = document.getElementById('core-error-state');
+        expect(card?.textContent).toContain('kernelProtectionBlocked');
+        expect(card?.textContent).not.toContain('KERNEL_PROTECTION_UNAVAILABLE');
+        const action = /** @type {HTMLButtonElement} */ (card?.querySelector('.is-secondary'));
+        expect(action.textContent).toBe('kernelProtectionRelease');
+        action.click();
+        action.click();
+        expect(release).toHaveBeenCalledOnce();
+        await vi.waitFor(() => expect(action.disabled).toBe(false));
+        action.click();
+        await vi.waitFor(() => expect(action.disabled).toBe(false));
+        expect(card?.textContent).not.toContain('private');
+        expect(resumed).not.toHaveBeenCalled();
+        action.click();
+        await done;
+        expect(resumed).toHaveBeenCalledOnce();
+    });
+
     it('makes a lazily created console inert while leaving its retry action accessible', async () => {
         const home = /** @type {HTMLElement} */ (document.querySelector('[data-page="home"]'));
         vi.spyOn(home, 'getClientRects').mockReturnValue(/** @type {any} */ ([{}]));

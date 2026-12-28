@@ -24,6 +24,28 @@ enum Status {
 pub(crate) struct Startup(watch::Sender<Status>);
 
 impl Startup {
+    fn protection_blocked(&self) -> bool {
+        *self.0.borrow() == Status::ProtectionUnavailable
+    }
+
+    // Called under the settings lock, only after a host-owned confirmation.
+    // A successful write still needs journal reconciliation, not Ordinary.
+    fn release_requirement(
+        &self,
+        current: &mut crate::Settings,
+        persist: impl FnOnce(&crate::Settings) -> Result<(), String>,
+    ) -> Result<(), super::Issue> {
+        if !self.protection_blocked() || !current.protect_during_disconnect {
+            return Err(super::Issue::Stale);
+        }
+        let mut next = current.clone();
+        next.protect_during_disconnect = false;
+        persist(&next).map_err(|_io| super::Issue::Unavailable)?;
+        self.0.send_replace(Status::Checking);
+        *current = next;
+        Ok(())
+    }
+
     fn can_enter(&self) -> bool {
         matches!(
             *self.0.borrow(),
@@ -59,9 +81,12 @@ pub(crate) fn begin(app: &AppHandle, settings_authoritative: bool) {
             .send_replace(Status::ProtectionUnavailable);
         return;
     }
+    start_reconciliation(app, settings_authoritative, user_stop_count());
+}
+
+fn start_reconciliation(app: &AppHandle, settings_authoritative: bool, stop_epoch: u64) {
     let handle = app.clone();
     let worker = app.clone();
-    let stop_epoch = user_stop_count();
     tauri::async_runtime::spawn(async move {
         let task = tokio::task::spawn_blocking(move || {
             reconcile(&worker, stop_epoch, settings_authoritative)
@@ -82,6 +107,53 @@ pub(crate) fn begin(app: &AppHandle, settings_authoritative: bool) {
     });
 }
 
+const PROTECTION_UNAVAILABLE: &str = "KERNEL_PROTECTION_UNAVAILABLE";
+
+#[tauri::command]
+pub(crate) async fn release_disconnect_requirement(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> Result<bool, super::Issue> {
+    use super::{Issue, Previews};
+    use std::sync::Arc;
+    use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
+
+    super::super::require_main(&window)?;
+    let picker = Arc::clone(&app.state::<Previews>().picker)
+        .try_lock_owned()
+        .map_err(|_busy| Issue::Busy)?;
+    if !app.state::<Startup>().protection_blocked() {
+        return Err(Issue::Stale);
+    }
+    let stop = user_stop_count();
+    let host = app.clone();
+    let confirmed = super::super::worker(move || {
+        Ok(host.dialog()
+            .message("Disable the TUN disconnect protection requirement on this device and resume startup? Traffic may bypass the proxy if the tunnel disconnects.")
+            .title("Zephyr")
+            .buttons(MessageDialogButtons::OkCancel)
+            .blocking_show())
+    }).await?;
+    if !confirmed {
+        return Ok(false);
+    }
+    super::super::require_main(&window)?;
+    super::super::worker(move || {
+        let settings = app.state::<crate::SettingsState>();
+        let mut current = settings.0.lock().map_err(|_lock| Issue::Unavailable)?;
+        if user_stopped_since(stop) {
+            return Err(Issue::Stale);
+        }
+        app.state::<Startup>()
+            .release_requirement(&mut current, |next| crate::persist_settings(&app, next))?;
+        drop(current);
+        drop(picker);
+        start_reconciliation(&app, true, stop);
+        Ok(true)
+    })
+    .await
+}
+
 pub(crate) fn require_network(app: &AppHandle) -> Result<(), &'static str> {
     let settings = app.state::<crate::SettingsState>();
     let strict = settings
@@ -90,7 +162,7 @@ pub(crate) fn require_network(app: &AppHandle) -> Result<(), &'static str> {
         .map_err(|_lock| "KERNEL_SETTINGS_UNAVAILABLE")?
         .protect_during_disconnect;
     if strict {
-        return Err("KERNEL_PROTECTION_UNAVAILABLE");
+        return Err(PROTECTION_UNAVAILABLE);
     }
     Ok(())
 }
@@ -103,7 +175,10 @@ pub(crate) async fn wait_for_scheduler(app: &AppHandle) -> bool {
 
 async fn settled(mut rx: watch::Receiver<Status>, scheduler: bool) -> bool {
     let result = rx
-        .wait_for(|state| *state != Status::Checking && (!scheduler || *state != Status::Repair))
+        .wait_for(|state| {
+            *state != Status::Checking
+                && (!scheduler || !matches!(state, Status::Repair | Status::ProtectionUnavailable))
+        })
         .await;
     matches!(result, Ok(status) if *status == Status::Ordinary
         || (scheduler && matches!(*status, Status::Stopped | Status::Extension)))
@@ -112,10 +187,14 @@ async fn settled(mut rx: watch::Receiver<Status>, scheduler: bool) -> bool {
 const BLOCKED: &str = "Kernel requires a prepared handoff or recovery";
 
 pub(crate) async fn wait_for_ordinary(app: &AppHandle) -> Result<(), String> {
-    settled(app.state::<Startup>().0.subscribe(), false)
-        .await
-        .then_some(())
-        .ok_or_else(|| BLOCKED.to_owned())
+    let gate = app.state::<Startup>();
+    if settled(gate.0.subscribe(), false).await {
+        Ok(())
+    } else if gate.protection_blocked() {
+        Err(PROTECTION_UNAVAILABLE.to_owned())
+    } else {
+        Err(BLOCKED.to_owned())
+    }
 }
 
 pub(crate) fn require_ordinary(app: &AppHandle) -> Result<(), String> {
@@ -496,7 +575,39 @@ mod tests {
         gate.0.send_replace(Status::ProtectionUnavailable);
         assert!(!gate.can_enter());
         assert!(!settled(gate.0.subscribe(), false).await);
-        assert!(!settled(gate.0.subscribe(), true).await);
+        let mut settings = crate::Settings {
+            protect_during_disconnect: true,
+            ..Default::default()
+        };
+        let scheduler = settled(gate.0.subscribe(), true);
+        tokio::pin!(scheduler);
+        assert!(gate
+            .release_requirement(&mut settings, |_| Err("io".to_owned()))
+            .is_err());
+        assert!(gate.protection_blocked());
+        assert!(settings.protect_during_disconnect);
+        tokio::select! {
+            biased;
+            _ = &mut scheduler => panic!("scheduler must wait for confirmed release"),
+            () = std::future::ready(()) => (),
+        }
+        gate.release_requirement(&mut settings, |next| {
+            assert!(!next.protect_during_disconnect);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!settings.protect_during_disconnect);
+        assert!(!gate.can_enter());
+        assert!(gate
+            .release_requirement(&mut settings, |_| panic!("duplicate write"))
+            .is_err());
+        tokio::select! {
+            biased;
+            _ = &mut scheduler => panic!("scheduler must wait for recovery"),
+            () = std::future::ready(()) => (),
+        }
+        gate.0.send_replace(Status::Ordinary);
+        assert!(scheduler.await);
     }
 
     #[tokio::test]

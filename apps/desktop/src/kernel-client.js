@@ -77,6 +77,11 @@ export function getKernelInfo() {
     return invoke(COMMANDS.GET_KERNEL_INFO);
 }
 
+/** The native dialog owns consent. The caller cannot submit an approval. */
+export async function releaseDisconnectRequirement() {
+    return await invoke(COMMANDS.RELEASE_DISCONNECT_REQUIREMENT) === true;
+}
+
 /** The caller retains the run that supplied its visible group list. Never
  * resubmit an old member index to a replacement process or retry a write
  * after an ambiguous response.

@@ -41,7 +41,7 @@ import {
   attachStartedCore,
   setLatencyTestUrl,
 } from './api.js';
-import { connectTraffic, ownsResume, resumedSession, refreshKernelSession, reconcileKernelSession } from './kernel-client.js';
+import { connectTraffic, ownsResume, resumedSession, refreshKernelSession, reconcileKernelSession, releaseDisconnectRequirement } from './kernel-client.js';
 import {
   translations,
   applyTranslations,
@@ -93,7 +93,7 @@ import { initProxyToggle, refreshSysProxyStatus } from './ui/sysproxy.js';
 import { initWindowControls } from './ui/window-controls.js';
 import { initDeepLink } from './ui/deep-link.js';
 import { sendOSNotification } from './ui/os-notification.js';
-import { showCoreStartError, hideCoreStartError } from './ui/core-error.js';
+import { showCoreStartError, hideCoreStartError, PROTECTION_UNAVAILABLE } from './ui/core-error.js';
 import { initNoSubscriptionState } from './ui/no-subscription.js';
 import { initGlobalShortcut, registerDefaultShortcuts, initShortcutSettings } from './ui/global-shortcut.js';
 import { bind } from './ui/bind.js';
@@ -408,6 +408,7 @@ async function startCoreAndConfigure() {
     try {
       coreResult = await invoke(COMMANDS.START_CORE, startArgs);
     } catch (startErr) {
+      if (startErr === PROTECTION_UNAVAILABLE) throw startErr;
       // The ordinary scheduler declines to start over a recovered extension.
       // Only attach to the published run. Never apply the bundled overlays.
       const live = await refreshKernelSession();
@@ -455,7 +456,11 @@ async function startCoreAndConfigure() {
   } catch (err) {
     const message = err?.toString?.() || 'Core start failed';
     apiLogger.error('Failed to start core', err);
-    sendOSNotification('Zephyr', message).catch(() => {});
+    if (message === PROTECTION_UNAVAILABLE) {
+      await invoke(COMMANDS.SHOW_MAIN_WINDOW).catch(() => {});
+    } else {
+      sendOSNotification('Zephyr', message).catch(() => {});
+    }
     lastCoreStartError = message;
     return false;
   }
@@ -657,7 +662,7 @@ async function initApp() {
   // A failed start shows an error card with Retry instead of a native alert;
   // startup continues from here once a retry succeeds.
   while (!(await startCoreAndConfigure())) {
-    await showCoreStartError(lastCoreStartError);
+    await showCoreStartError(lastCoreStartError, releaseDisconnectRequirement);
   }
   hideCoreStartError();
 

@@ -3562,6 +3562,7 @@ pub fn run() {
             get_flatpak_mode,
             set_ui_scale,
             kernel::commands::get_kernel_info,
+            kernel::prepared::native::startup::release_disconnect_requirement,
             core_manager::core::kernel_preference::set_kernel_preference,
             kernel::commands::get_kernel_session,
             kernel::commands::balancer::kernel_balancer,

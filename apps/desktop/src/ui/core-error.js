@@ -19,6 +19,7 @@ const LOG_TAIL_LINES = 40;
 const LOG_TAIL_BYTES = 16 * 1024;
 
 const CARD_ID = 'core-error-state';
+export const PROTECTION_UNAVAILABLE = 'KERNEL_PROTECTION_UNAVAILABLE';
 const DOWN_CLASS = 'core-down';
 
 /** The dimmed sections behind the card (matches the `.core-down` rules in styles.css). */
@@ -123,10 +124,12 @@ export function relocateCoreStartError() {
 /**
  * Show the error card and resolve when the user presses Retry.
  * @param {string} message - raw error from start_core
+ * @param {() => Promise<boolean>} [requestRelease]
  * @returns {Promise<void>}
  */
-export function showCoreStartError(message) {
+export function showCoreStartError(message, requestRelease) {
     hideCoreStartError();
+    const blocked = message === PROTECTION_UNAVAILABLE;
     // The banner opens the home page that is showing (minimal or console);
     // on any other page it floats so its Retry is still reachable.
     const card = document.createElement('div');
@@ -140,11 +143,11 @@ export function showCoreStartError(message) {
 
     const title = document.createElement('h3');
     title.className = 'core-error-title';
-    title.textContent = t('coreStartFailedTitle');
+    title.textContent = t(blocked ? 'kernelProtection' : 'coreStartFailedTitle');
 
     const sub = document.createElement('p');
     sub.className = 'core-error-sub';
-    sub.textContent = t('coreStartFailedSub');
+    sub.textContent = t(blocked ? 'kernelProtectionBlocked' : 'coreStartFailedSub');
 
     const detail = document.createElement('code');
     detail.className = 'core-error-detail';
@@ -164,7 +167,16 @@ export function showCoreStartError(message) {
 
     const actions = document.createElement('div');
     actions.className = 'core-error-actions';
-    actions.append(retry, logsBtn);
+    actions.append(retry);
+    const release = document.createElement('button');
+    if (blocked && requestRelease) {
+        release.type = 'button';
+        release.className = 'btn-ghost core-error-retry is-secondary';
+        release.textContent = t('kernelProtectionRelease');
+        actions.append(release);
+    } else if (!blocked) {
+        actions.append(logsBtn);
+    }
 
     const log = document.createElement('pre');
     log.className = 'core-error-log custom-scrollbar';
@@ -191,7 +203,8 @@ export function showCoreStartError(message) {
 
     const text = document.createElement('div');
     text.className = 'core-error-text';
-    text.append(title, sub, detail);
+    text.append(title, sub);
+    if (!blocked) text.append(detail);
     card.append(icon, text, actions, log);
     placeCard(card);
     // Retry → Loading… at one width from the start, not from the first press.
@@ -227,12 +240,29 @@ export function showCoreStartError(message) {
     }
 
     return new Promise((resolve) => {
-        retry.addEventListener('click', () => {
+        const resume = () => {
+            release.disabled = true;
             retry.disabled = true;
             retry.setAttribute('aria-busy', 'true');
             setReservedLabel(retry, t('loading'), [t('retry')]);
             resolve();
-        }, { once: true });
+        };
+        retry.addEventListener('click', resume, { once: true });
+        release.addEventListener('click', async () => {
+            if (!requestRelease || release.disabled) return;
+            retry.disabled = release.disabled = true;
+            release.setAttribute('aria-busy', 'true');
+            try {
+                if (await requestRelease() && card.isConnected) {
+                    resume();
+                    return;
+                }
+            } catch {
+                sub.textContent = `${t('kernelProtectionBlocked')} ${t('kernelExtOperationError')}`;
+            }
+            release.removeAttribute('aria-busy');
+            retry.disabled = release.disabled = false;
+        });
     });
 }
 
