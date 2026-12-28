@@ -46,6 +46,16 @@ python3 -B bench/kernel/cold.py --proxy "$PROXY" --node "$NODE" --scenario "$SCE
 
 在同一次开机内按基线、候选、基线、候选顺序测量，用 `python3 -B bench/kernel/cold_compare.py "$LOG_DIR"/{base1,new1,base2,new2}-cold.jsonl` 复算。四个窗口不重叠，各至少 30 轮、轮数相同、场景与内核一致。按每轮首答耗时的最近秩计算 p50 和 p95，另列首答后进程树采样的 CPU 时间总和和最大 RSS、PSS。两批 p95 增幅均 ≤5% 退出 0，均超限退出 1，一批超限或记录无效（包括启动失败）退出 2。该项不覆盖交接或故障恢复。
 
+## Linux 桌面交接
+
+沿用热负载的隔离条件。准备两个只在 SOCKS5 节点端口不同的配置 A、B，分别指向 `OLD`、`NEW`。桌面程序已运行 A，交接前后使用同一回环入口。为每个被测 GUI 提供本地可信的自动化程序（绝对路径），须支持两个参数值：`prepare` 只准备并等候预览，`apply` 提交并等待应用确认，各限 10 秒。无独立预览时 `prepare` 不做操作并在场景清单中标明，不能将其当作无损准备的证据。驱动不得读取测量结果或代替应用收发流量。
+
+```sh
+python3 -B bench/kernel/handoff.py "$PID" --proxy "$PROXY" --old "$OLD" --new "$NEW" --scenario "$SCENARIO" --driver "$DRIVER" > "$LOG_DIR/$NAME-handoff-$ROUND.json"
+```
+
+每轮重置为 A 后独立执行，同一场景至少 30 轮。每 20 ms 发起一次新连接，记录原始收发时间、实际出口、失败和超时，准备结束及交接完成后复用原连接。`prepare_ms` 和 `ack_ms` 包含驱动调用成本，`reload_ms` 从提交到首个 B 应答，`gap_ms` 从此前最后一个 A 应答算起。采样延迟、错路、直连、旧流丢失、驱动或归属异常均退出 1，保留失败记录，不能剔除失败轮次。前后采样核验同一 GUI 根进程，允许子内核替换。独立系统服务不适用。CI 仅以裸核注入提前切换、直连及取消来验证检测器，不代表 GUI 实测。
+
 ## Linux 选组与模式切换
 
 将 ZEPHYR_RELEASE_DIR 指向清单指定的本机 mihomo 归档所在目录，再执行上面的命令。test_mode.py 校验归档并在临时目录启动内核。先设置目标组再切模式，逐次核实控制器读数、长连接原路存活和新连接到达方，同时断言直连收集端零次接收。该测试覆盖裸核控制顺序，桌面命令和界面的时序需要单独验证。
