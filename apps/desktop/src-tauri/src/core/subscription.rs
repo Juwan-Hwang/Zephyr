@@ -1,5 +1,6 @@
 pub(super) mod answers;
 mod private;
+
 use std::time::Duration;
 use tauri::{AppHandle, Manager as _, State};
 
@@ -24,6 +25,49 @@ use crate::kernel::{
     state::RunRef,
 };
 use zephyr_kernel::{control::GlobalRoute, mihomo::Choices, ClashDialect, ClashRequest};
+
+/// Exercise the production merge with two local response bodies. No request
+/// can leave the test process, even if the request policy regresses.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) async fn federated_answers(
+    primary: String,
+    secondary: String,
+) -> Result<String, String> {
+    use zephyr_kernel::{subscription::FetchPlan, KernelSelection};
+    let plan = FetchPlan::new(
+        Some("test-primary".into()),
+        super::FetchAs::Auto,
+        KernelSelection::MIHOMO,
+        None,
+        true,
+        || None,
+    );
+    let mut pending = [primary, secondary].into_iter().enumerate();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let saved = answers::fetch(&plan, deadline, |agent, until| {
+        let (index, body) = pending.next().expect("unexpected subscription request");
+        if index == 0 {
+            assert_eq!(agent, Some("test-primary"));
+            assert_eq!(until, deadline);
+        } else {
+            assert!(agent.is_some_and(|ua| ua.starts_with("SFM (")));
+            assert!(until < deadline);
+        }
+        std::future::ready(Ok((
+            body.into_bytes(),
+            index.to_string(),
+            String::new(),
+            None,
+        )))
+    })
+    .await?;
+    assert!(pending.next().is_none());
+    assert_eq!(saved.info, "0");
+    let report = saved.report.ok_or("missing subscription report")?;
+    assert_eq!(report.warning, None);
+    assert_eq!((report.added, report.variants), (1, 0));
+    Ok(saved.content)
+}
 
 fn build_http_client_with_proxy(
     user_agent: Option<&str>,
