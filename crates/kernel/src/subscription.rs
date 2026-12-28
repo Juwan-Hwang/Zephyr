@@ -43,7 +43,9 @@ impl FetchPlan {
                 flavor: effective.flavor,
             });
         let enabled = match mode {
-            FetchAs::Auto => federation || effective.kind == KernelKind::SingBox,
+            // A global opt-in does not authorize an extra request for a
+            // profile whose primary has no federation implementation.
+            FetchAs::Auto => federated_primary.is_some() || effective.kind == KernelKind::SingBox,
             FetchAs::ClashOnly => false,
             FetchAs::ClashAndSingBox => true,
         };
@@ -95,13 +97,14 @@ fn sfm(installed: Option<KernelVersion>) -> Option<Sfm> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::KernelKind::{Mihomo, SingBox};
+    use crate::KernelKind::{Mihomo, SingBox, Xray};
 
     #[test]
     fn plans_use_effective_family_and_opt_in_without_rewriting_first_header(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mihomo = KernelSelection::MIHOMO;
         let sing_box = mihomo.for_profile(Some(SingBox));
+        let xray = mihomo.for_profile(Some(Xray));
         for (default, family, federation, expected) in [
             (mihomo, None, false, false),
             (mihomo, None, true, true),
@@ -109,6 +112,11 @@ mod tests {
             (sing_box, Some(Mihomo), false, false),
             (sing_box, Some(Mihomo), true, true),
             (sing_box, None, false, true),
+            (mihomo, Some(Xray), true, false),
+            (sing_box, Some(Xray), true, false),
+            (xray, None, true, false),
+            (xray, Some(Mihomo), true, true),
+            (xray, Some(SingBox), false, true),
         ] {
             for (mode, second) in [
                 (FetchAs::Auto, expected),
