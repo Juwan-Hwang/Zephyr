@@ -214,7 +214,7 @@ jobs:
         run: |
           success=0
           for i in 1 2 3; do
-            if sudo apt-get update -y && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils xvfb xauth bubblewrap; then
+            if sudo apt-get update -y && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils xvfb xauth bubblewrap iproute2; then
               success=1
               break
             elif [ "$i" -lt 3 ]; then
@@ -286,6 +286,20 @@ jobs:
               | tee "$home/result.log"
             grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored' "$home/result.log"
           done
+
+      - name: Verify supervised federation in an isolated network
+        env:
+          ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/bench/kernel/isolated.sh
+        shell: bash
+        run: |
+          cargo llvm-cov --locked --no-report --lib -p Zephyr -j 2 -- \
+            --ignored --exact --color never --test-threads=1 \
+            kernel::supervisor::federation::supervised::official_supervised_federation \
+            kernel::supervisor::federation::supervised::official_supervised_selection \
+            kernel::supervisor::federation::supervised::official_supervised_start_timeout \
+            | tee "$RUNNER_TEMP/supervised.log"
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/supervised.log"
 
       - name: Run Rust tests (debug, with coverage)
         # cargo-llvm-cov runs the same test suite under coverage

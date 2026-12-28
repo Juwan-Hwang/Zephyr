@@ -16,6 +16,10 @@ split-debuginfo = "packed"
 inherits = "release"
 opt-level = "z"
 
+# Keep both full image checks inside the production first-request deadline.
+[profile.test.package."sha2@0.11.3"]
+opt-level = 3
+
 # =====================================================================
 # Workspace 统一 Lint 配置
 # ---------------------------------------------------------------------

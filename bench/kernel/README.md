@@ -132,9 +132,11 @@ ZEPHYR_RELEASE_DIR=/workspace/tools/kernels ZEPHYR_SINGBOX_DIR=/path/to/verified
 
 在隔离的 Linux 测试环境运行。设置 ZEPHYR_RELEASE_DIR 指向含清单固定的 mihomo 可执行文件和辅助核归档的目录，ZEPHYR_BRIDGE_LOCAL_IP 指向该测试网络命名空间的私有 IPv4 地址。测试只在本机收发数据，拒绝转发。辅助出口需要非回环地址，以实际验证联邦防递归约束。使用普通用户执行。
 
+CI 用 `bash bench/kernel/isolated.sh "$TEST_BINARY" --ignored --test-threads=1 official_supervised_` 运行三个功能场景。此方式只需指定 `ZEPHYR_RELEASE_DIR`，另需 `iproute2` 和免交互 sudo。仅为新建独立网络命名空间并配置其 lo 临时提权；恢复原用户身份后再启动测试程序。该空间没有外网路由，固定一个辅助节点（选组用两个），不参与性能验收。
+
 ```sh
 for slots in 0 1 10 100; do
-  ZEPHYR_BRIDGE_SLOTS=$slots cargo test --config 'profile.test.package."sha2@0.11.3".opt-level=3' --locked -p Zephyr --lib -j 1 -- \
+  ZEPHYR_BRIDGE_SLOTS=$slots cargo test --locked -p Zephyr --lib -j 1 -- \
     supervisor::federation::supervised::official_supervised_federation --ignored --nocapture --test-threads=1 || exit 1
 done
 ```
