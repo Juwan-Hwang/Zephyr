@@ -96,7 +96,7 @@ impl StabilityWindow {
     )> {
         match &self.evidence {
             Evidence::Bundled(proof) => Some((proof.0.verified(), &proof.1)),
-            _ => None,
+            Evidence::Native(_) | Evidence::Routed(_) | Evidence::Managed { .. } => None,
         }
     }
 

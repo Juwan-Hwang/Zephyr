@@ -127,18 +127,7 @@ fn finish(
     let state = app.state::<CoreState>();
     let stopping = || user_stopped_since(stop_epoch);
     let instance = change.target.run.instance;
-    #[cfg(target_os = "linux")]
-    let access = if let Some((proof, _)) = window.ordinary() {
-        let slot = state.0.lock().map_err(|_lock| Failure::Frozen)?;
-        if !proof.owns_slot(&slot) {
-            return Err(Failure::Stale);
-        }
-        None
-    } else {
-        Some(current(&state, change)?)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let access = Some(current(&state, change)?);
+    let access = current(&state, window)?;
     if stopping() {
         return Err(Failure::Stale);
     }
@@ -148,22 +137,9 @@ fn finish(
     match decision {
         Health::Pending => return Ok(Action::Recheck),
         Health::Stable => {
-            match &access {
-                None => Ok(()),
-                #[cfg(target_os = "linux")]
-                Some(RecoveryAccess::Bundled(_)) => return Err(Failure::Stale),
-                Some(RecoveryAccess::Native(binding)) => authorize(app, binding),
-                #[cfg(target_os = "linux")]
-                Some(RecoveryAccess::Managed {
-                    binding,
-                    access: policy,
-                    ..
-                }) => {
-                    super::eligible(app).map_err(|_guard| Failure::Frozen)?;
-                    (policy.authorize)(binding)
-                }
+            if let Some(policy) = &access {
+                authorize_extension(app, policy)?;
             }
-            .map_err(|_permission| Failure::Frozen)?;
             match lifecycle.with_config(|| {
                 if stopping() {
                     return Err(Issue::Stale.into());
@@ -258,8 +234,31 @@ fn finish(
     Ok(Action::Done)
 }
 
-fn current(state: &CoreState, change: Change) -> Result<RecoveryAccess, Failure> {
+fn authorize_extension(app: &AppHandle, access: &RecoveryAccess) -> Result<(), Failure> {
+    match access {
+        #[cfg(target_os = "linux")]
+        RecoveryAccess::Bundled(_) => return Err(Failure::Stale),
+        RecoveryAccess::Native(binding) => authorize(app, binding),
+        #[cfg(target_os = "linux")]
+        RecoveryAccess::Managed {
+            binding,
+            access: policy,
+            ..
+        } => {
+            super::eligible(app).map_err(|_guard| Failure::Frozen)?;
+            (policy.authorize)(binding)
+        }
+    }
+    .map_err(|_permission| Failure::Frozen)
+}
+
+fn current(state: &CoreState, window: &StabilityWindow) -> Result<Option<RecoveryAccess>, Failure> {
+    let change = window.change();
     let slot = state.0.lock().map_err(|_lock| Failure::Frozen)?;
+    #[cfg(target_os = "linux")]
+    if let Some((proof, _)) = window.ordinary() {
+        return proof.owns_slot(&slot).then_some(None).ok_or(Failure::Stale);
+    }
     let session = slot
         .extension_session()
         .filter(|session| {
@@ -271,5 +270,5 @@ fn current(state: &CoreState, change: Change) -> Result<RecoveryAccess, Failure>
         .ok_or(Failure::Stale)?;
     let policy = session.recovery_access();
     drop(slot);
-    Ok(policy)
+    Ok(Some(policy))
 }

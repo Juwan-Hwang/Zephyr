@@ -379,8 +379,8 @@ async fn claim(
 }
 
 enum ActivationPlan {
-    Managed(ManagedPlan),
-    Bundled(BundledPlan),
+    Managed(Box<ManagedPlan>),
+    Bundled(Box<BundledPlan>),
 }
 
 impl ActivationPlan {
@@ -632,7 +632,7 @@ impl BundledPlan {
                         .cancel(&mut store)
                         .map_err(|_error| Failure::Frozen)?;
                 }
-                return Err(HandoffError::Admission(issue.into()));
+                return Err(HandoffError::Admission(issue));
             }
         };
         startup::handoff(app);
@@ -746,12 +746,12 @@ fn verify(
         .map_err(preparation_issue)?;
     if bundled {
         let plan = BundledPlan::prepare(app, id, admission)?;
-        Ok((ActivationPlan::Bundled(plan), None))
+        Ok((ActivationPlan::Bundled(Box::new(plan)), None))
     } else {
         let plan = ManagedPlan::prepare(app, id, admission, Some(text), false)
             .map_err(preparation_issue)?;
         let access = plan.access(app)?;
-        Ok((ActivationPlan::Managed(plan), Some(access)))
+        Ok((ActivationPlan::Managed(Box::new(plan)), Some(access)))
     }
 }
 
