@@ -24,10 +24,10 @@ mod interrupted;
 #[ignore = "requires isolated XDG_DATA_HOME, Xvfb, local IPv4 and pinned Mihomo and sing-box"]
 async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResult {
     use crate::kernel::{
-        prepared::{comparison::probe, PreparedChange},
+        prepared::{comparison::probe, Issue, PreparedChange},
         supervisor::bundled::tests::switch_fixture_at,
     };
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
     let (_dir, app) = fixture(NATIVE)?;
     let app = app.handle();
@@ -55,38 +55,66 @@ async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResu
     .await
     .map_err(|issue| io::Error::other(serde_json::to_string(&issue).unwrap()))?;
     let id = Uuid::parse_str(&ready.plan_id)?;
-    assert!(probe(app.clone(), id, 1).await.is_err());
+    assert_eq!(
+        serde_json::to_value(&ready)?["managed"]["probeSlots"],
+        serde_json::json!([0])
+    );
+    assert!(matches!(
+        probe(app.clone(), id, 1).await,
+        Err(Issue::Selection)
+    ));
+    let accept = || async {
+        let (socket, from) = receiver.accept().await?;
+        assert_eq!(from.ip(), *address.ip());
+        let mut input = BufReader::new(socket.take(4096));
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(input.read_line(&mut headers).await? > 0);
+        }
+        assert!(headers.starts_with("CONNECT www.gstatic.com:443 HTTP/1."));
+        assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+        Ok::<_, io::Error>(input.into_inner().into_inner())
+    };
     let receive = async {
         for _ in 0..6 {
-            let (socket, from) = receiver.accept().await?;
-            assert_eq!(from.ip(), *address.ip());
-            let mut input = BufReader::new(socket);
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") {
-                assert!(headers.len() < 4096 && input.read_line(&mut headers).await? > 0);
-            }
-            assert!(headers.starts_with("CONNECT www.gstatic.com:443 HTTP/1."));
-            assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
-            input
-                .get_mut()
+            let mut socket = accept().await?;
+            socket
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 .await?;
         }
         Ok::<_, io::Error>(())
     };
-    let (report, received) = tokio::time::timeout(Duration::from_secs(100), async {
-        tokio::join!(probe(app.clone(), id, 0), receive)
+    let compare = async {
+        probe(app.clone(), id, 0)
+            .await
+            .map_err(|issue| io::Error::other(format!("{issue:?}")))
+    };
+    let (report, ()) = tokio::time::timeout(Duration::from_secs(100), async {
+        tokio::try_join!(compare, receive)
     })
-    .await?;
-    let report = report.map_err(|issue| io::Error::other(format!("{issue:?}")))?;
-    received?;
+    .await??;
     assert_eq!((report.current.attempts, report.candidate.attempts), (3, 3));
     assert_eq!(
         (report.current.successes, report.candidate.successes),
         (0, 0)
     );
     assert!(report.faster.is_none());
+    // Keep the next CONNECT unanswered. Cancellation must tear down the
+    // actual socket and retire the inspection without starting its peer.
+    let pending = probe(app.clone(), id, 0);
+    tokio::pin!(pending);
+    let mut socket = tokio::select! {
+        socket = tokio::time::timeout(Duration::from_secs(60), accept()) => socket??,
+        result = &mut pending => panic!("probe ended before CONNECT: {:?}", result.err()),
+    };
     assert!(PreparedChange::cancel(app, id).unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(matches!(pending.await, Err(Issue::Cancelled)));
+        assert_eq!(socket.read(&mut [0]).await?, 0);
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
     prove_stream(stream).await?;
     assert!(
         !fs::read_dir(paths.app_data_dir.join("kernels"))?.any(|entry| entry
