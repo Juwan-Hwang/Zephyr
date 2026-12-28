@@ -155,7 +155,10 @@ done
 
 ~~~sh
 python3 -B bench/kernel/supervised.py "$TEST_BINARY" --rounds 30 > "$LOG_DIR/b16-supervised.jsonl"
+python3 -B bench/kernel/supervised.py "$TEST_BINARY" --rounds 30 --verify "$LOG_DIR/b16-supervised.jsonl"
 ~~~
+
+`--verify` 只读取同版测试程序和记录，不运行内核。按本机内核版本、架构、程序摘要、清单和指定轮数检查文件头，逐轮检查四种规模的顺序、非重叠时间窗和实际回收所需的最短时长，从每条记录复算分位数和失败计数。记录截断、重复键、额外数据或汇总不符返回 2。此检查验证内部一致性，不证明采样环境可信。
 
 按规模分别报告 p50 和 p95。`failure_counts` 区分原生首请求、辅助首请求、预热、恢复、超时和缺样等失败，不把失败轮次当作零延迟。写入 JSONL 前校验测量字段和构建摘要，只保留清单中的构建标识，不转存夹具诊断或自由格式版本字符串。
 

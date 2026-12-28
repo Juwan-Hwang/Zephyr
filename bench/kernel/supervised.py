@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+import time
 import tomllib
 
 from federation import percentile
@@ -155,38 +156,99 @@ def revision(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def distinct_object(items):
+    obj = dict(items)
+    require(len(items) == len(obj))
+    return obj
+
+
+def replay(stream, identity):
+    def read():
+        line = stream.readline(64 * 1024)
+        require(line.endswith(b'\n'))
+        return json.loads(line, object_pairs_hook=distinct_object)
+
+    def same(actual, expected):
+        # JSON booleans must not stand in for integer counters or vice versa.
+        require(json.dumps(actual, sort_keys=True, allow_nan=False)
+                == json.dumps(expected, sort_keys=True, allow_nan=False))
+
+    same(read(), identity)
+    builds, rounds = identity['pins'], identity['rounds']
+    samples = {}
+    end = 0
+    for index in range(rounds):
+        for slots in SLOTS:
+            record = read()
+            require(isinstance(record, dict) and record.keys() == {
+                'round', 'slots', 'start_ns', 'end_ns', 'result'})
+            require(integer(record['round'], 0) == index and integer(record['slots'], 0) == slots)
+            start = integer(record['start_ns'])
+            require(start > end)
+            end = integer(record['end_ns'])
+            require(end > start)
+            row = public_sample(record['result'], slots, builds)
+            same(record['result'], row)
+            if slots and 'failure' not in row:
+                # The fixture retains a quiet stream for 62 s before starting
+                # its idle release clock. Both waits must fit in the trial.
+                require(end - start >= (62_000 + row['release_ms']) * 1_000_000)
+            samples[slots, index] = row
+    summary = summarize(samples, rounds, builds)
+    same(read(), summary)
+    require(not stream.read(1))
+    return summary
+
+
+def report(summary):
+    print(json.dumps(summary))
+    if any(g['failed_or_missing'] or g['exceeded'] for g in summary['groups']):
+        return 1
+    return 0 if summary['rounds'] >= 30 else 2
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('test_binary', type=Path)
     parser.add_argument('--rounds', type=int, default=30)
+    parser.add_argument('--verify', type=Path, help='recompute a saved JSONL run without executing the fixture')
     args = parser.parse_args()
     if args.rounds < 1 or platform.system() != 'Linux':
         parser.error('requires Linux and positive rounds')
-    for key in ('ZEPHYR_BRIDGE_LOCAL_IP', 'ZEPHYR_RELEASE_DIR'):
-        if not os.environ.get(key):
-            parser.error('missing ' + key)
     binary = args.test_binary.resolve(strict=True)
     builds = pins(platform.machine())
     with binary.open('rb') as stream:
         initial = revision(os.fstat(stream.fileno()))
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-    print(json.dumps({'runner_sha256': digest, 'os': platform.release(), 'arch': platform.machine(),
-                      'rounds': args.rounds, 'pins': builds, 'mode': MODE}), flush=True)
+    identity = {'runner_sha256': digest, 'os': platform.release(), 'arch': platform.machine(),
+                'rounds': args.rounds, 'pins': builds, 'mode': MODE}
+    if args.verify:
+        try:
+            with args.verify.open('rb') as stream:
+                summary = replay(stream, identity)
+            require(revision(binary.stat()) == initial)
+        except (OSError, ValueError, RecursionError):
+            print(json.dumps({'evidence': 'invalid', 'default_on': False}))
+            return 2
+        return report(summary)
+    for key in ('ZEPHYR_BRIDGE_LOCAL_IP', 'ZEPHYR_RELEASE_DIR'):
+        if not os.environ.get(key):
+            parser.error('missing ' + key)
+    print(json.dumps(identity), flush=True)
     samples = {}
     for index in range(args.rounds):
         for slots in SLOTS:
             if revision(binary.stat()) != initial:
                 raise SystemExit('test binary changed during benchmark')
+            start = time.monotonic_ns()
             row = public_sample(trial(binary, slots), slots, builds)
+            end = time.monotonic_ns()
             if revision(binary.stat()) != initial:
                 raise SystemExit('test binary changed during benchmark')
             samples[slots, index] = row
-            print(json.dumps({'round': index, 'slots': slots, 'result': row}), flush=True)
-    summary = summarize(samples, args.rounds, builds)
-    print(json.dumps(summary))
-    if any(g['failed_or_missing'] or g['exceeded'] for g in summary['groups']):
-        return 1
-    return 0 if args.rounds >= 30 else 2
+            print(json.dumps({'round': index, 'slots': slots, 'start_ns': start,
+                              'end_ns': end, 'result': row}), flush=True)
+    return report(summarize(samples, args.rounds, builds))
 
 
 if __name__ == '__main__':

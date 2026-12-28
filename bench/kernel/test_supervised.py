@@ -1,8 +1,10 @@
+import io
+import json
 import subprocess
 import unittest
 from unittest.mock import patch
 
-from supervised import MODE, SLOTS, metrics, pins, public_sample, summarize, trial
+from supervised import MODE, SLOTS, metrics, pins, public_sample, replay, summarize, trial
 
 
 BUILDS = pins('aarch64')
@@ -25,6 +27,30 @@ def sample(slots):
 class SupervisorReport(unittest.TestCase):
     def setUp(self):
         self.samples = {(slots, i): sample(slots) for i in range(30) for slots in SLOTS}
+
+    def test_replay_verifies_sequence_duration_identity_and_summary(self):
+        identity = dict(runner_sha256='a'*64, arch='aarch64', os='linux', rounds=1, pins=BUILDS, mode=MODE)
+        self.samples[10, 0] = {'failure': 'timeout'}
+        rows = [dict(round=0, slots=n, start_ns=i*130_000_000_000+1, end_ns=(i+1)*130_000_000_000,
+                     result=self.samples[n, 0]) for i, n in enumerate(SLOTS)]
+        summary = summarize(self.samples, 1, BUILDS)
+
+        def encode(records):
+            return b''.join(json.dumps(row).encode() + b'\n' for row in records)
+
+        records = [identity, *rows, summary]
+        raw = encode(records)
+        self.assertEqual(replay(io.BytesIO(raw), identity), summary)
+        for invalid in [raw[:-1], raw + b'{}\n', encode(records[:-1]),
+                        raw.replace(b'"round": 0', b'"round": 1, "round": 0', 1),
+                        encode([dict(identity, runner_sha256='b'*64), *records[1:]]),
+                        encode([identity, rows[0], *records[1:]]),
+                        encode([identity, rows[0], dict(rows[1], start_ns=1), *records[3:]]),
+                        encode([identity, rows[0], dict(rows[1], end_ns=135_000_000_000), *records[3:]]),
+                        encode([*records[:-1], dict(summary, default_on=0)]),
+                        encode([*records[:-1], dict(summary, groups=[])])]:
+            with self.assertRaises(ValueError):
+                replay(io.BytesIO(invalid), identity)
 
     def test_exact_limits_only_pass_the_measured_subset(self):
         result = summarize(self.samples, 30, BUILDS)
