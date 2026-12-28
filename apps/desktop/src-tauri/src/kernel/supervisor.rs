@@ -526,6 +526,7 @@ impl OwnedPid {
 /// Read-only weak reference to one primary generation. Never extend a child
 /// lifetime across a controller request, or use a discovered PID as authority.
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+#[derive(Clone)]
 pub(crate) struct PrimaryPeer {
     process: Weak<Mutex<Process>>,
     run: RunRef,

@@ -405,7 +405,11 @@ pub(crate) struct SessionOwner<'a, R: ForegroundRun> {
     revision: u64,
     active: Option<(ProcessOwner, Snapshot)>,
     #[cfg(target_os = "linux")]
-    bundled: Option<(&'a crate::kernel::supervisor::bundled::Verified, Snapshot)>,
+    bundled: Option<(
+        &'a crate::kernel::supervisor::bundled::Verified,
+        Snapshot,
+        Option<u64>,
+    )>,
     stopping: &'a dyn Fn() -> bool,
     allowed: &'a dyn Fn(&R::Binding) -> std::io::Result<()>,
     committed: Option<(ProcessOwner, Snapshot, R::Binding)>,
@@ -474,9 +478,22 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
         stopping: &'a dyn Fn() -> bool,
         allowed: &'a dyn Fn(&R::Binding) -> std::io::Result<()>,
     ) -> std::io::Result<Self> {
+        Self::capture_ordinary(slot, previous, snapshot, None, stopping, allowed)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_ordinary(
+        slot: &'a std::sync::Mutex<CoreData>,
+        previous: &'a crate::kernel::supervisor::bundled::Verified,
+        snapshot: Snapshot,
+        observing: Option<u64>,
+        stopping: &'a dyn Fn() -> bool,
+        allowed: &'a dyn Fn(&R::Binding) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
         let state = slot.lock().map_err(|_poison| changed())?;
         if stopping()
-            || !previous.current(&state)
+            || !previous.owns_slot(&state)
+            || (observing.is_none() && !previous.current(&state))
             || state.run_ref().and_then(|run| run.durable().ok()) != Some(snapshot.run)
         {
             return Err(changed());
@@ -487,7 +504,7 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
             slot,
             revision,
             active: None,
-            bundled: Some((previous, snapshot)),
+            bundled: Some((previous, snapshot, observing)),
             stopping,
             allowed,
             committed: None,
@@ -498,7 +515,7 @@ impl<'a, R: ForegroundRun> SessionOwner<'a, R> {
     #[must_use]
     pub fn snapshot(&self) -> Option<Snapshot> {
         #[cfg(target_os = "linux")]
-        if let Some((_, snapshot)) = self.bundled {
+        if let Some((_, snapshot, _)) = self.bundled {
             return Some(snapshot);
         }
         self.active.map(|(_, snapshot)| snapshot)
@@ -622,12 +639,22 @@ impl<R: ForegroundRun> SessionHost<R::Binding, R> for SessionOwner<'_, R> {
         }
         self.committed = None;
         #[cfg(target_os = "linux")]
-        if let Some((previous, snapshot)) = self.bundled {
-            if transition.stage != Stage::Applying
-                || transition.displaced != Some(snapshot)
-                || transition.fallback != Some(snapshot)
-                || !previous.current(&state)
-            {
+        if let Some((previous, snapshot, observing)) = self.bundled {
+            let owned = match observing {
+                Some(operation) => {
+                    transition.stage == Stage::Observing
+                        && transition.change.operation == operation
+                        && transition.change.target == snapshot
+                        && previous.owns_slot(&state)
+                }
+                None => {
+                    transition.stage == Stage::Applying
+                        && transition.displaced == Some(snapshot)
+                        && transition.fallback == Some(snapshot)
+                        && previous.current(&state)
+                }
+            };
+            if !owned {
                 return Err(changed());
             }
             let revision = self.revision.checked_add(1).ok_or_else(changed)?;

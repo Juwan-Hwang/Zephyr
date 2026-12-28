@@ -103,6 +103,24 @@ fn authorized(
     Ok((target.kind, stamp))
 }
 
+pub(super) fn confirm_published(
+    app: &AppHandle,
+    binding: &providers::recovery::Binding,
+) -> Result<(), Issue> {
+    let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
+    let family = kernel_preference::canonical_family(&paths, &binding.profile)
+        .map_err(|_profile| Issue::Read)?;
+    let state = app.state::<SettingsState>();
+    let settings = state.0.try_lock().map_err(|_lock| Issue::Busy)?;
+    let (kind, stamp) = authorized(&settings, &binding.profile, family)?;
+    let active = settings.last_config.as_deref() == Some(binding.profile.as_str());
+    drop(settings);
+    if !active || kind != KernelKind::Mihomo || Some(stamp) != binding.host_revision {
+        return Err(Issue::Stale);
+    }
+    Ok(())
+}
+
 pub(super) fn confirm(app: &AppHandle, request: &managed::Request) -> Result<(), Issue> {
     let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
     let family = kernel_preference::canonical_family(&paths, &request.profile)
@@ -620,8 +638,17 @@ impl BundledPlan {
         startup::handoff(app);
         let standby = applying.take_standby();
         let change = applying.change();
-        let started = applying.launch_bundled(&mut store, supervisor, &key, &mut host);
-        if let Ok(live) = started {
+        let started = applying
+            .launch_bundled(&mut store, supervisor, &key, &mut host)
+            .ok()
+            .and_then(|live| {
+                let window = crate::kernel::supervisor::observe::StabilityWindow::bundled(
+                    &live,
+                    self.activation.clone(),
+                )?;
+                Some((live, window))
+            });
+        if let Some((live, window)) = started {
             let run = live.owner.run;
             let publication = lifecycle_guard.with_config(|| {
                 if stopping() || !matches!(store.stop_requested(), Ok(false)) {
@@ -644,13 +671,9 @@ impl BundledPlan {
                 Ok(())
             });
             if publication.is_ok() {
-                let journal = store.read().map_err(|_disk| Failure::Frozen)?;
-                let released = journal
-                    .release_observing(change.target)
-                    .map_err(|_state| Failure::Frozen)?;
-                store
-                    .update(&journal, |_| Ok(released))
-                    .map_err(|_disk| Failure::Frozen)?;
+                drop(store);
+                drop(lifecycle_guard);
+                native::observe::schedule(app.clone(), window, base.stop_epoch, standby);
                 return Ok(HandoffResult::Observing { run });
             }
         }

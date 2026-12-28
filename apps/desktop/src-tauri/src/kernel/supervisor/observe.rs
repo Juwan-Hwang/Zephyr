@@ -6,6 +6,13 @@ use tokio::time::{sleep, Instant};
 use zephyr_kernel::recovery::{Change, Health, Observation, Snapshot};
 
 enum Evidence {
+    #[cfg(target_os = "linux")]
+    Bundled(
+        Box<(
+            super::bundled::Observation,
+            crate::kernel::providers::recovery::Binding,
+        )>,
+    ),
     Native(NativeObservation),
     #[cfg(target_os = "linux")]
     Routed(std::sync::Weak<zephyr_kernel::xray::render::Audited>),
@@ -19,6 +26,8 @@ enum Evidence {
 impl Evidence {
     fn current(&self, child: &ManagedChild, owner: ProcessOwner) -> bool {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Bundled(_) => child.bundled_current(owner.run),
             Self::Native(_) => child.native_current(owner),
             #[cfg(target_os = "linux")]
             Self::Routed(config) => config
@@ -33,6 +42,8 @@ impl Evidence {
 
     async fn healthy(&self, child: &ManagedChild, owner: ProcessOwner, deadline: Instant) -> bool {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Bundled(proof) => proof.0.reconfirm(deadline).await,
             #[cfg(target_os = "linux")]
             Self::Routed(_) => child.sample_routed(owner, deadline).await,
             Self::Native(expected) => {
@@ -63,6 +74,32 @@ pub struct StabilityWindow {
 }
 
 impl StabilityWindow {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bundled(
+        live: &super::bundled::Restored,
+        binding: crate::kernel::providers::recovery::Binding,
+    ) -> Option<Self> {
+        Self::begin(
+            &live.child,
+            live.owner,
+            live.snapshot,
+            Evidence::Bundled(Box::new((live.observation.clone(), binding))),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ordinary(
+        &self,
+    ) -> Option<(
+        &super::bundled::Verified,
+        &crate::kernel::providers::recovery::Binding,
+    )> {
+        match &self.evidence {
+            Evidence::Bundled(proof) => Some((proof.0.verified(), &proof.1)),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn native(live: &super::recovery::NativeRun) -> Option<Self> {
         Self::begin(
@@ -133,6 +170,10 @@ impl StabilityWindow {
 
     pub(crate) fn restart_observation(&mut self) {
         drop(self.network.borrow_and_update());
+        #[cfg(target_os = "linux")]
+        if let Evidence::Bundled(proof) = &mut self.evidence {
+            proof.0.reset_network();
+        }
         self.window = Observation::new(self.change, std::time::Instant::now());
         self.last_check = std::time::SystemTime::now();
     }
@@ -201,7 +242,13 @@ impl StabilityWindow {
         {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        store.update(&current, |j| j.promote(&self.window))?;
+        store.update(&current, |j| {
+            #[cfg(target_os = "linux")]
+            if self.ordinary().is_some() {
+                return j.promote_ordinary(&self.window, self.change.target);
+            }
+            j.promote(&self.window)
+        })?;
         Ok(())
     }
 }

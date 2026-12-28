@@ -41,6 +41,7 @@ fn stale() -> io::Error {
 
 /// Copy only small fields under the core mutex. The weak peer is not a
 /// signal capability. It expires on reload, replacement or user stop.
+#[derive(Clone)]
 pub struct Capture {
     peer: PrimaryPeer,
     network: u64,
@@ -252,8 +253,17 @@ impl Verified {
     /// No profile re-read or content hash while holding lifecycle locks.
     #[must_use]
     pub fn current(&self, core: &CoreData) -> bool {
+        self.owns_slot(core) && self.capture.matches(&self.launch)
+    }
+
+    /// A failed target may already have exited. Match the exact process
+    /// handle and accepted delivery without requiring a live controller.
+    pub(crate) fn owns_slot(&self, core: &CoreData) -> bool {
         let saved = &self.capture;
-        core.run_ref() == Some(saved.peer.run)
+        core.instance_revision() == saved.peer.run.instance
+            && !core.runtime_reload_unconfirmed()
+            && core.extension_session().is_none()
+            && core.run_ref() == Some(saved.peer.run)
             && core
                 .applied()
                 .is_some_and(|a| Arc::ptr_eq(&a.text, &saved.text))
@@ -266,10 +276,10 @@ impl Verified {
             && core.last_config_path() == Some(saved.profile.name.as_str())
             && core.last_proxy_endpoint() == Some(saved.proxy)
             && core.last_custom_args() == Some(saved.args.as_slice())
-            && saved.matches(&self.launch)
     }
 }
 
+#[derive(Clone)]
 pub struct Observation {
     verified: Verified,
     facts: RuntimeFacts,
@@ -277,6 +287,10 @@ pub struct Observation {
 }
 
 impl Observation {
+    pub(super) fn reset_network(&mut self) {
+        Arc::make_mut(&mut self.verified.capture).network = network::revision();
+    }
+
     /// Compare this complete authenticated readback with the accepted source
     /// projection. Call before acquiring any lifecycle guards.
     #[must_use]
@@ -823,6 +837,7 @@ impl RecoveryIntent<'_> {
 }
 
 pub struct Restored {
+    pub(super) observation: Observation,
     pub child: ManagedChild,
     pub owner: ProcessOwner,
     pub started_at: std::time::Instant,
@@ -866,7 +881,7 @@ impl Standby {
         verified: &Verified,
         active: &(dyn Fn() -> bool + Sync),
         deadline: Instant,
-    ) -> io::Result<RuntimeFacts> {
+    ) -> io::Result<Observation> {
         let capture = &verified.capture;
         let current = || active() && network::revision() == self.network;
         let sample = loop {
@@ -947,7 +962,7 @@ impl Standby {
         {
             return Err(stale());
         }
-        Ok(confirmed.facts)
+        Ok(confirmed)
     }
 
     pub(crate) fn launch(
@@ -1016,7 +1031,7 @@ impl Standby {
         };
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         let permitted = || closed.confirm().is_ok() && matches!(store.stop_requested(), Ok(false));
-        let facts = runtime.block_on(self.replay(&verified, &permitted, deadline))?;
+        let observation = runtime.block_on(self.replay(&verified, &permitted, deadline))?;
         self.confirm()?;
         let owner_pid = child.identity().ok_or_else(stale)?;
         if !linux::owns_listeners(owner_pid, &self.sockets)
@@ -1039,7 +1054,8 @@ impl Standby {
                 dns: self.dns,
             },
             network: self.network,
-            facts,
+            facts: observation.facts,
+            observation,
         })
     }
 }

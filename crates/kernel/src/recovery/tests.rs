@@ -225,12 +225,60 @@ fn stability_requires_fresh_local_success_and_two_consecutive_failures_are_final
     assert_eq!(samples.sample(b, at(10), false)?, Health::Restore);
     assert_eq!(samples.sample(b, at(11), true), Err(Error::Stale));
     assert_eq!(observing.promote(&samples), Err(Error::Frozen));
+    assert_eq!(
+        observing.promote_ordinary(&samples, b.target),
+        Err(Error::Frozen)
+    );
     let first_failure = observing.restore(b, change(3).target.run, false)?;
     assert_eq!(
         first_failure.active().map(|a| a.stage),
         Some(Stage::StartFailed)
     );
     restart(&first_failure, Resume::Repair)?;
+    Ok(())
+}
+
+#[test]
+fn ordinary_release_is_atomic_and_requires_the_exact_stable_generation() -> Test {
+    let b = change(2);
+    let c = change(3);
+    let now = Instant::now();
+    let mut samples = Observation::new(b, now);
+    let observing = Journal::default()
+        .prepare(b, None)?
+        .apply(b, None)?
+        .verified(b)?;
+    assert_eq!(
+        observing.promote_ordinary(&samples, b.target),
+        Err(Error::Frozen)
+    );
+    samples.sample(b, now + Duration::from_secs(10), true)?;
+    assert_eq!(
+        observing.stop()?.promote_ordinary(&samples, b.target),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        observing.promote_ordinary(&samples, c.target),
+        Err(Error::Stale)
+    );
+    let reserved = observing.prepare(c, Some(b.target))?;
+    assert_eq!(
+        reserved.promote_ordinary(&samples, b.target),
+        Err(Error::Stale)
+    );
+    let newer = reserved.apply(c, Some(b.target))?.verified(c)?;
+    assert_eq!(
+        newer.promote_ordinary(&samples, b.target),
+        Err(Error::Stale)
+    );
+    let released = observing.promote_ordinary(&samples, b.target)?;
+    assert_eq!(released.revision(), observing.revision() + 1);
+    assert!(released.active().is_none());
+    restart(&released, Resume::Normal)?;
+    assert_eq!(
+        released.promote_ordinary(&samples, b.target),
+        Err(Error::Stale)
+    );
     Ok(())
 }
 

@@ -127,7 +127,18 @@ fn finish(
     let state = app.state::<CoreState>();
     let stopping = || user_stopped_since(stop_epoch);
     let instance = change.target.run.instance;
-    let access = current(&state, change)?;
+    #[cfg(target_os = "linux")]
+    let access = if let Some((proof, _)) = window.ordinary() {
+        let slot = state.0.lock().map_err(|_lock| Failure::Frozen)?;
+        if !proof.owns_slot(&slot) {
+            return Err(Failure::Stale);
+        }
+        None
+    } else {
+        Some(current(&state, change)?)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let access = Some(current(&state, change)?);
     if stopping() {
         return Err(Failure::Stale);
     }
@@ -138,15 +149,16 @@ fn finish(
         Health::Pending => return Ok(Action::Recheck),
         Health::Stable => {
             match &access {
+                None => Ok(()),
                 #[cfg(target_os = "linux")]
-                RecoveryAccess::Bundled(_) => return Err(Failure::Stale),
-                RecoveryAccess::Native(binding) => authorize(app, binding),
+                Some(RecoveryAccess::Bundled(_)) => return Err(Failure::Stale),
+                Some(RecoveryAccess::Native(binding)) => authorize(app, binding),
                 #[cfg(target_os = "linux")]
-                RecoveryAccess::Managed {
+                Some(RecoveryAccess::Managed {
                     binding,
                     access: policy,
                     ..
-                } => {
+                }) => {
                     super::eligible(app).map_err(|_guard| Failure::Frozen)?;
                     (policy.authorize)(binding)
                 }
@@ -156,7 +168,20 @@ fn finish(
                 if stopping() {
                     return Err(Issue::Stale.into());
                 }
-                Ok(window.promote(&mut store))
+                #[cfg(target_os = "linux")]
+                if let Some((proof, binding)) = window.ordinary() {
+                    super::super::profile::confirm_published(app, binding)?;
+                    let slot = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
+                    if stopping() || !proof.owns_slot(&slot) {
+                        return Err(Issue::Stale.into());
+                    }
+                    drop(slot);
+                }
+                let result = window.promote(&mut store);
+                if result.is_ok() && access.is_none() && !stopping() {
+                    super::startup::ordinary(app);
+                }
+                Ok(result)
             }) {
                 Ok(Ok(())) => notify(app, change, "stable"),
                 Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {
@@ -182,14 +207,30 @@ fn finish(
                 supervisor,
             };
             let allowed = |binding: &super::NativeBinding| authorize(app, binding);
-            let mut host = NativeOwner::capture_for(
-                &state.0,
-                instance,
-                &stopping,
-                &allowed,
-                Some(change.target),
-            )
-            .map_err(|_owner| Failure::Stale)?;
+            let extension = || {
+                NativeOwner::capture_for(
+                    &state.0,
+                    instance,
+                    &stopping,
+                    &allowed,
+                    Some(change.target),
+                )
+            };
+            #[cfg(target_os = "linux")]
+            let captured = match window.ordinary() {
+                Some((proof, _)) => NativeOwner::capture_ordinary(
+                    &state.0,
+                    proof,
+                    change.target,
+                    Some(change.operation),
+                    &stopping,
+                    &allowed,
+                ),
+                None => extension(),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let captured = extension();
+            let mut host = captured.map_err(|_owner| Failure::Stale)?;
             let claim = match lifecycle.with_config(|| {
                 if !window.evidence_current() {
                     return Err(Issue::Stale.into());
@@ -203,7 +244,9 @@ fn finish(
             };
             let restored = super::restore(app, standby.take(), claim, host, || {
                 #[cfg(target_os = "linux")]
-                if let RecoveryAccess::Managed { binding, .. } = &access {
+                if let Some((_, binding)) = window.ordinary() {
+                    super::super::cold::preference::rollback(app, lifecycle, binding)?;
+                } else if let Some(RecoveryAccess::Managed { binding, .. }) = &access {
                     super::super::cold::preference::rollback(app, lifecycle, binding)?;
                 }
                 Ok(())

@@ -91,6 +91,10 @@ pub(in crate::kernel::prepared) fn handoff(app: &AppHandle) {
     app.state::<Startup>().0.send_replace(Status::Extension);
 }
 
+pub(super) fn ordinary(app: &AppHandle) {
+    app.state::<Startup>().0.send_replace(Status::Ordinary);
+}
+
 /// Called with the writer and lifecycle guards still held. Release the
 /// transition only after the verified ordinary generation was published.
 pub(in crate::kernel::prepared) fn released(
@@ -106,7 +110,7 @@ pub(in crate::kernel::prepared) fn released(
         store
             .update(&journal, |j| j.release_restored(snapshot))
             .map_err(|_io| Failure::Frozen)?;
-        app.state::<Startup>().0.send_replace(Status::Ordinary);
+        ordinary(app);
     }
     Ok(())
 }
