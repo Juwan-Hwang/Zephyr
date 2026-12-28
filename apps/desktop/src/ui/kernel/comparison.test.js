@@ -61,11 +61,29 @@ it('retires the plan once and discards results after cancellation', async () => 
     expect(output.value).not.toContain('23 ms');
 });
 
+it('distinguishes a sanitized prerelease from the same numeric release', async () => {
+    client.cancelKernelPreflight.mockResolvedValue(true);
+    const { start, output, dismiss } = await preview();
+    for (const suffix of ['alpha.1', 'beta', 'rc.1234', 'prerelease']) {
+        client.probeKernel.mockResolvedValueOnce({ ...result,
+            current: { ...result.current, version: '1.19.35' },
+            candidate: { ...result.candidate, version: `1.19.35-${suffix}` },
+        });
+        start.click();
+        await vi.waitFor(() => expect(output.value).toContain(`sing-box 1.19.35-${suffix} ·`));
+        expect(output.value).toContain('mihomo 1.19.35 ·');
+    }
+    dismiss();
+});
+
 it('keeps private errors and malformed banners out of the report', async () => {
     client.cancelKernelPreflight.mockResolvedValue(true);
-    client.probeKernel.mockRejectedValueOnce('private').mockResolvedValueOnce({ ...result, current: { ...result.current, version: 'private' } });
+    client.probeKernel.mockRejectedValueOnce('private');
     const { start, output, dismiss } = await preview();
-    for (let attempt = 0; attempt < 2; attempt++) {
+    start.click();
+    await vi.waitFor(() => expect(output.value).toBe('kernelExtOperationError'));
+    for (const version of ['private', '1.2.3+private', '1.2.3-alpha.1+private', '1.2.3-rc.12345', '1.2.3-private']) {
+        client.probeKernel.mockResolvedValueOnce({ ...result, current: { ...result.current, version } });
         start.click();
         await vi.waitFor(() => expect(output.value).toBe('kernelExtOperationError'));
     }

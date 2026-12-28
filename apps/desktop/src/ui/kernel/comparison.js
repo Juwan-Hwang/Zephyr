@@ -2,9 +2,12 @@
 import { probeKernel } from '../../kernel-client.js';
 import { t } from '../../i18n.js';
 
+// Only the sanitized form produced by zephyr_kernel::comparison::report_version.
+const reportVersion = /^\d{1,20}\.\d{1,20}\.\d{1,20}(?:-(?:prerelease|(?:alpha|beta|rc)(?:\.(?:0|[1-9]\d{0,3}))?))?$/;
+
 /** @param {any} side @param {string} kind */
 function summary(side, kind) {
-    if (side?.kind !== kind || typeof side.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(side.version)
+    if (side?.kind !== kind || typeof side.version !== 'string' || !reportVersion.test(side.version)
         || side.attempts !== 3 || !Number.isInteger(side.successes) || side.successes < 0 || side.successes > 3
         || (side.successes === 0 ? side.medianMs !== null
             : !Number.isInteger(side.medianMs) || side.medianMs < 1 || side.medianMs > 3000)) {
