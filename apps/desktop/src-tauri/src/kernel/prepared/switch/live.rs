@@ -17,6 +17,7 @@ use tauri::Manager as _;
 use zephyr_kernel::{extension::pinned_plan, KernelKind};
 use zephyr_kernel_install::StagedBuild;
 
+#[cfg(target_os = "linux")]
 mod interrupted;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
