@@ -717,12 +717,13 @@ pub async fn import_backup(app: AppHandle) -> Result<String, String> {
         let mut settings_guard = commit_settings_arc
             .as_ref()
             .map(|arc| arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        // Helper authorization stays local. A backup cannot enable a new
-        // helper or revoke the grant of a still-running delivery.
+        // Host policy stays local, including a strict requirement that this
+        // platform cannot enforce. Never infer permission from the archive.
         let mut validated_settings = validated_settings;
         if let Some(imported) = &mut validated_settings {
-            let grant = settings_guard.as_ref().and_then(|local| local.node_federation);
-            if keep_local_grant(&staging_dir, imported, grant).is_err() {
+            if settings_guard.as_deref().is_none_or(|local| {
+                keep_local_kernel_policy(&staging_dir, imported, local).is_err()
+            }) {
                 let _ = fs::remove_dir_all(&staging_dir);
                 return Err("Failed to preserve local kernel authorization".to_owned());
             }
@@ -1065,13 +1066,16 @@ pub async fn import_backup(app: AppHandle) -> Result<String, String> {
     })
 }
 
-fn keep_local_grant(
+fn keep_local_kernel_policy(
     staging: &std::path::Path,
     imported: &mut crate::Settings,
-    local: Option<bool>,
+    local: &crate::Settings,
 ) -> std::io::Result<()> {
-    if imported.node_federation != local {
-        imported.node_federation = local;
+    if imported.node_federation != local.node_federation
+        || imported.protect_during_disconnect != local.protect_during_disconnect
+    {
+        imported.node_federation = local.node_federation;
+        imported.protect_during_disconnect = local.protect_during_disconnect;
         fs::write(
             staging.join("settings.json"),
             serde_json::to_vec_pretty(imported)?,
@@ -1396,16 +1400,42 @@ mod tests {
     #[test]
     fn backup_cannot_transfer_or_revoke_helper_authority() -> std::io::Result<()> {
         let folder = tempfile::tempdir()?;
-        for local in [None, Some(false), Some(true)] {
-            let mut imported = crate::Settings {
-                node_federation: Some(local != Some(true)),
+        for grant in [None, Some(false), Some(true)] {
+            let local = crate::Settings {
+                node_federation: grant,
                 ..Default::default()
             };
-            keep_local_grant(folder.path(), &mut imported, local)?;
+            let mut imported = crate::Settings {
+                node_federation: Some(grant != Some(true)),
+                ..Default::default()
+            };
+            keep_local_kernel_policy(folder.path(), &mut imported, &local)?;
             let stored: crate::Settings =
                 serde_json::from_slice(&fs::read(folder.path().join("settings.json"))?)?;
-            assert_eq!(stored.node_federation, local);
-            assert_eq!(imported.node_federation, local);
+            assert_eq!(stored.node_federation, grant);
+            assert_eq!(imported.node_federation, grant);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backup_cannot_change_disconnect_protection_even_with_matching_grants() -> std::io::Result<()>
+    {
+        for strict in [false, true] {
+            let folder = tempfile::tempdir()?;
+            let local = crate::Settings {
+                protect_during_disconnect: strict,
+                ..Default::default()
+            };
+            let mut imported = crate::Settings {
+                protect_during_disconnect: !strict,
+                ..Default::default()
+            };
+            keep_local_kernel_policy(folder.path(), &mut imported, &local)?;
+            let stored: crate::Settings =
+                serde_json::from_slice(&fs::read(folder.path().join("settings.json"))?)?;
+            assert_eq!(stored.protect_during_disconnect, strict);
+            assert_eq!(imported.protect_during_disconnect, strict);
         }
         Ok(())
     }

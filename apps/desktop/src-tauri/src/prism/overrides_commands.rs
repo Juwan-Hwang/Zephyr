@@ -2411,7 +2411,7 @@ fn failed_apply_log(script_id: String, script_name: String, error: String) -> Ov
 /// Uses the unified `fetch_url_content` function from `fetch_util` for consistent
 /// security measures (SSRF protection, DNS pinning, redirect validation).
 async fn download_remote_content(app: &tauri::AppHandle, url: &str) -> Result<String, String> {
-    let mut content = fetch_url_content(url, Some(app)).await?;
+    let mut content = fetch_url_content(url, app).await?;
     // Strip UTF-8 BOM in-place to avoid interfering with content detection
     if content.starts_with('\u{feff}') {
         content.drain(..'\u{feff}'.len_utf8());

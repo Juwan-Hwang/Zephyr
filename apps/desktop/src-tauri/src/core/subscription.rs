@@ -2466,6 +2466,7 @@ pub(crate) async fn download_sub_inner_with_budget(
     new_allow_private_network: bool,
     budget: Duration,
 ) -> Result<DownloadSubResult, String> {
+    crate::kernel::prepared::native::startup::require_network(app)?;
     // The budget bounds download/preparation and admission to the save. Once
     // admitted, await the complete commit or rollback instead of reporting a
     // timeout while a detached blocking worker can still publish the profile.
@@ -4669,7 +4670,7 @@ pub struct BatchUpdateItem {
 
 #[tauri::command]
 pub async fn fetch_text(app: AppHandle, url: String) -> Result<String, String> {
-    fetch_url_content(&url, Some(&app)).await.map_err(|e| {
+    fetch_url_content(&url, &app).await.map_err(|e| {
         let safe_url = redact_url_in_string(url.clone());
         let safe_err = redact_url_in_string(e);
         crate::emit_error!(

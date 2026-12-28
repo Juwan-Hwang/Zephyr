@@ -474,7 +474,7 @@ pub(crate) async fn discover_kernel_release(
     kind: zephyr_kernel::KernelKind,
 ) -> Option<zephyr_kernel::compat::ReleaseHint> {
     let url = zephyr_kernel::compat::discovery_url(kind).ok()?;
-    let clients = build_update_clients(Some(app), || {
+    let clients = build_update_clients(app, || {
         reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -507,7 +507,7 @@ pub(crate) async fn extension_update(
     use zephyr_kernel::extension::{release_api, LatestRelease};
     use zephyr_kernel_install::transfer::Failure;
     let url = release_api(kind).map_err(|_manifest| Failure::Store)?;
-    let clients = build_update_clients(Some(app), || {
+    let clients = build_update_clients(app, || {
         reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -538,7 +538,7 @@ pub(crate) async fn download_extension(
     size: u64,
     mut progress: impl FnMut(u64) + Send,
 ) -> Result<(), ()> {
-    let clients = build_github_client(Some(app)).await.map_err(|_client| ())?;
+    let clients = build_github_client(app).await.map_err(|_client| ())?;
     let received = stream_asset_to_file(
         &clients,
         url,
@@ -553,7 +553,7 @@ pub(crate) async fn download_extension(
 }
 
 /// Build the clients used by *streamed* update/asset requests.
-async fn build_github_client(app: Option<&tauri::AppHandle>) -> Result<UpdateClients, String> {
+async fn build_github_client(app: &tauri::AppHandle) -> Result<UpdateClients, String> {
     build_update_clients(app, || {
         reqwest::Client::builder()
             .https_only(true)
@@ -586,7 +586,7 @@ async fn build_github_client(app: Option<&tauri::AppHandle>) -> Result<UpdateCli
 /// server that keeps trickling data never trips the per-read timeout, so
 /// `get_latest_version` would sit there for the whole asset budget before
 /// falling back to another source. A minute is generous for this traffic.
-async fn build_metadata_client(app: Option<&tauri::AppHandle>) -> Result<UpdateClients, String> {
+async fn build_metadata_client(app: &tauri::AppHandle) -> Result<UpdateClients, String> {
     build_update_clients(app, || {
         reqwest::Client::builder()
             .user_agent(format!("Zephyr/{}", env!("CARGO_PKG_VERSION")))
@@ -604,40 +604,35 @@ async fn build_metadata_client(app: Option<&tauri::AppHandle>) -> Result<UpdateC
 /// overall timeout). Everything else — resolving the endpoint and turning it into
 /// a proxied client — is the same for all update traffic and lives here, so the
 /// two call sites cannot drift apart on the part that matters for routing.
-async fn build_update_clients<F>(
-    app: Option<&tauri::AppHandle>,
-    base: F,
-) -> Result<UpdateClients, String>
+async fn build_update_clients<F>(app: &tauri::AppHandle, base: F) -> Result<UpdateClients, String>
 where
     F: Fn() -> reqwest::ClientBuilder,
 {
+    crate::kernel::prepared::native::startup::require_network(app)?;
     let direct = base().build().map_err(|e| e.to_string())?;
-    let via_core = match app {
-        Some(app_handle) => match managed_proxy_endpoint(app_handle).await {
-            Some(endpoint) => {
-                let proxy_url = endpoint.proxy_url();
-                // The managed-core route is the *optional* half of a direct-first
-                // policy, so failing to build it must not take the direct route
-                // down with it: an unusable proxy URL, or a client build error,
-                // would otherwise fail every update request before the direct
-                // client is ever used.
-                let built = reqwest::Proxy::all(&proxy_url)
-                    .map_err(|e| e.to_string())
-                    .and_then(|proxy| base().proxy(proxy).build().map_err(|e| e.to_string()));
-                match built {
-                    Ok(client) => Some(client),
-                    Err(e) => {
-                        crate::emit_warn!(
+    let via_core = match managed_proxy_endpoint(app).await {
+        Some(endpoint) => {
+            let proxy_url = endpoint.proxy_url();
+            // The managed-core route is the *optional* half of a direct-first
+            // policy, so failing to build it must not take the direct route
+            // down with it: an unusable proxy URL, or a client build error,
+            // would otherwise fail every update request before the direct
+            // client is ever used.
+            let built = reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| e.to_string())
+                .and_then(|proxy| base().proxy(proxy).build().map_err(|e| e.to_string()));
+            match built {
+                Ok(client) => Some(client),
+                Err(e) => {
+                    crate::emit_warn!(
                             Updater,
                             UPDATE_DOWNLOAD_FAILED,
                             "Managed-core update route unavailable ({proxy_url}): {e}; update traffic will use the direct route only"
                         );
-                        None
-                    }
+                    None
                 }
             }
-            None => None,
-        },
+        }
         None => None,
     };
     Ok(UpdateClients { direct, via_core })
@@ -789,7 +784,7 @@ async fn fetch_tag_from_atom_feed(client: UpdateClients) -> Result<String, Strin
     parse_tag_from_atom_feed(&text)
 }
 
-async fn fetch_latest_release(app: Option<&tauri::AppHandle>) -> Result<GithubRelease, String> {
+async fn fetch_latest_release(app: &tauri::AppHandle) -> Result<GithubRelease, String> {
     let client = build_metadata_client(app).await?;
 
     // ── Dual-source racing: REST API vs Atom Feed ──
@@ -884,7 +879,7 @@ async fn resolve_install(app: &tauri::AppHandle, url: &str) -> Result<InstallPla
             return Ok(plan.clone());
         }
     }
-    let client = build_metadata_client(Some(app)).await?;
+    let client = build_metadata_client(app).await?;
     let repo = zephyr_kernel::mihomo::DESCRIPTOR.source_repo;
     let api = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
     let body = client.get_text(&api).await?;
@@ -911,7 +906,7 @@ async fn download_release_asset(
         return Err("Untrusted download URL: only github.com is allowed".to_owned());
     }
 
-    let clients = build_github_client(Some(window.app_handle())).await?;
+    let clients = build_github_client(window.app_handle()).await?;
     emit_download_status_ext(window, Some(component), "Downloading from GitHub...", 24);
 
     stream_asset_to_file(
@@ -997,7 +992,7 @@ pub async fn get_latest_client_versions(app: tauri::AppHandle) -> Result<ClientV
     // Same policy as the other update traffic: direct first, then the app's own
     // managed core when the direct route fails. No ambient proxies on either.
     // Only the user agent and the (much shorter, metadata-only) timeout differ.
-    let client = build_update_clients(Some(&app), || {
+    let client = build_update_clients(&app, || {
         reqwest::Client::builder()
             .user_agent("Zephyr/Update-Checker")
             .timeout(Duration::from_secs(10))
@@ -1034,7 +1029,7 @@ pub async fn get_latest_client_versions(app: tauri::AppHandle) -> Result<ClientV
 
 #[command]
 pub async fn get_latest_version(app: tauri::AppHandle) -> Result<UpdateInfo, String> {
-    let release = fetch_latest_release(Some(&app)).await?;
+    let release = fetch_latest_release(&app).await?;
     let asset = release_asset(&release).map_err(|e| e.to_string())?;
     let version = release.tag_name.clone();
 
@@ -1729,11 +1724,11 @@ impl Drop for TempFileGuard {
 pub async fn update_geo_data(window: Window) -> Result<String, String> {
     let app = window.app_handle();
     let paths = core_manager::ensure_app_storage(app)?;
-    let client = build_github_client(Some(app)).await?;
+    let client = build_github_client(app).await?;
     // The checksum files are a few bytes: fetch them with the short-budget
     // metadata client so a trickling server cannot stall the update for the
     // streamed-asset ceiling before either data file starts downloading.
-    let meta_client = build_metadata_client(Some(app)).await?;
+    let meta_client = build_metadata_client(app).await?;
 
     let (geoip_url, geoip_sha_url) = geodata_urls("geoip.dat").map_err(|e| e.to_string())?;
     let (geosite_url, geosite_sha_url) = geodata_urls("geosite.dat").map_err(|e| e.to_string())?;
@@ -2092,7 +2087,7 @@ async fn require_upgrade(app: &tauri::AppHandle, target: &str) -> Result<(), Str
 /// `None` when that cannot be determined: no core installed, its version
 /// unreadable, or the release lookup failed.
 async fn core_update_available(app: &tauri::AppHandle) -> Option<bool> {
-    let latest = fetch_latest_release(Some(app)).await.ok()?;
+    let latest = fetch_latest_release(app).await.ok()?;
     compare_installed_core(app, &latest.tag_name)
         .await
         .ok()
@@ -2118,7 +2113,7 @@ async fn fetch_client_update_info(
     app: &tauri::AppHandle,
     variant: Option<ClientVariant>,
 ) -> Result<ClientUpdateInfo, String> {
-    let client = build_metadata_client(Some(app)).await?;
+    let client = build_metadata_client(app).await?;
 
     let body = client
         .get_text(ZEPHYR_RELEASE_API)
@@ -2281,7 +2276,7 @@ async fn update_client_inner(
     // A signature is metadata: the short metadata budget, not the 30-minute
     // asset window, so a trickling server cannot stall the update here.
     let sig_client = remove_on_err(
-        build_metadata_client(Some(window.app_handle()))
+        build_metadata_client(window.app_handle())
             .await
             .map_err(|e| {
                 format!(
