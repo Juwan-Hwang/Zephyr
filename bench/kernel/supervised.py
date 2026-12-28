@@ -104,6 +104,23 @@ def public_sample(row, slots, builds):
     return {**row, 'primary': builds[0], 'helper': builds[1] if slots else None}
 
 
+def timed_sample(row, slots, builds, elapsed_ns):
+    row = public_sample(row, slots, builds)
+    if 'failure' in row:
+        return row
+    minimum = row['native_first_us'] * 1000
+    if slots:
+        traffic, paired = row['traffic'], row['paired']
+        # Startup and first response overlap the concurrent cold pair. All
+        # warm requests, transfers, the quiet stream and recovery are serial.
+        minimum += max(traffic['cold_pair_ms'] * 1_000_000, traffic['first_request_us'] * 1000)
+        minimum += traffic['warm_us'] * 1000
+        minimum += sum(a + b for a, b in paired['warm_pairs_ns'])
+        minimum += paired['native']['elapsed_ns'] + paired['assisted']['elapsed_ns']
+        minimum += (62_000 + row['release_ms'] + traffic['recovery_ms']) * 1_000_000
+    return row if elapsed_ns >= minimum else {'failure': 'invalid sample'}
+
+
 def summarize(samples, rounds, builds):
     groups = []
     for slots in SLOTS:
@@ -187,12 +204,8 @@ def replay(stream, identity):
             require(start > end)
             end = integer(record['end_ns'])
             require(end > start)
-            row = public_sample(record['result'], slots, builds)
+            row = timed_sample(record['result'], slots, builds, end - start)
             same(record['result'], row)
-            if slots and 'failure' not in row:
-                # The fixture retains a quiet stream for 62 s before starting
-                # its idle release clock. Both waits must fit in the trial.
-                require(end - start >= (62_000 + row['release_ms']) * 1_000_000)
             samples[slots, index] = row
     summary = summarize(samples, rounds, builds)
     same(read(), summary)
@@ -241,8 +254,9 @@ def main():
             if revision(binary.stat()) != initial:
                 raise SystemExit('test binary changed during benchmark')
             start = time.monotonic_ns()
-            row = public_sample(trial(binary, slots), slots, builds)
+            result = trial(binary, slots)
             end = time.monotonic_ns()
+            row = timed_sample(result, slots, builds, end - start)
             if revision(binary.stat()) != initial:
                 raise SystemExit('test binary changed during benchmark')
             samples[slots, index] = row

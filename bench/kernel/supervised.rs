@@ -300,13 +300,18 @@ async fn blocked_request(mixed: u16, target: u16) -> io::Result<bool> {
         let mut stream = tunnel(mixed, target).await?;
         match ping(&mut stream, b'R').await {
             Ok(()) => Ok(false),
-            Err(error) => match error.kind() {
-                io::ErrorKind::ConnectionReset
-                | io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::BrokenPipe
-                | io::ErrorKind::ConnectionAborted => Ok(true),
-                _ => Err(error),
-            },
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(error),
         }
     })
     .await
@@ -498,14 +503,18 @@ async fn exercise_timeout(supervisor: &Supervisor, targets: &Targets) -> Result 
     let demand = || hit(targets.mixed, targets.extra, b'R');
     let during = async {
         started.notified().await;
-        let child = helpers(supervisor).pop().ok_or("missing delayed helper")?;
-        let owner = child.identity().ok_or("missing delayed process")?;
+        let child = helpers(supervisor)
+            .pop()
+            .ok_or_else(|| io::Error::other("missing delayed helper"))?;
+        let owner = child
+            .identity()
+            .ok_or_else(|| io::Error::other("missing delayed process"))?;
         drop(child);
         targets.native_pair(&mut old).await?;
-        Ok::<_, Box<dyn std::error::Error>>(owner)
+        io::Result::Ok(owner)
     };
-    let (blocked, owner) = tokio::join!(blocked_request(targets.mixed, targets.extra), during);
-    let owner = owner?;
+    let (blocked, observed) = tokio::join!(blocked_request(targets.mixed, targets.extra), during);
+    let owner = observed?;
     assert!(blocked?, "expected explicit dependent-path rejection");
     timeout(Duration::from_secs(6), async {
         while !helpers(supervisor).is_empty()

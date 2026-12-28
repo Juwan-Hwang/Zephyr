@@ -4,7 +4,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from supervised import MODE, SLOTS, metrics, pins, public_sample, replay, summarize, trial
+from supervised import MODE, SLOTS, metrics, pins, public_sample, replay, summarize, timed_sample, trial
 
 
 BUILDS = pins('aarch64')
@@ -45,12 +45,25 @@ class SupervisorReport(unittest.TestCase):
                         raw.replace(b'"round": 0', b'"round": 1, "round": 0', 1),
                         encode([dict(identity, runner_sha256='b'*64), *records[1:]]),
                         encode([identity, rows[0], *records[1:]]),
+                        encode([identity, dict(rows[0], end_ns=2), *records[2:]]),
+                        encode([identity, rows[0], dict(rows[1], end_ns=253_000_000_001), *records[3:]]),
                         encode([identity, rows[0], dict(rows[1], start_ns=1), *records[3:]]),
                         encode([identity, rows[0], dict(rows[1], end_ns=135_000_000_000), *records[3:]]),
                         encode([*records[:-1], dict(summary, default_on=0)]),
                         encode([*records[:-1], dict(summary, groups=[])])]:
             with self.assertRaises(ValueError):
                 replay(io.BytesIO(invalid), identity)
+
+    def test_serial_work_fits_without_double_counting_concurrent_demand(self):
+        for slots, minimum in [(0, 42_000), (1, 124_535_062_250)]:
+            row = sample(slots)
+            self.assertEqual(timed_sample(row, slots, BUILDS, minimum), row)
+            self.assertEqual(timed_sample(row, slots, BUILDS, minimum - 1), {'failure': 'invalid sample'})
+        row = sample(10)
+        row['traffic']['first_request_us'] = 506_001
+        self.assertEqual(timed_sample(row, 10, BUILDS, 124_535_063_250), row)
+        self.assertEqual(timed_sample(row, 10, BUILDS, 124_535_063_249), {'failure': 'invalid sample'})
+        self.assertEqual(timed_sample({'failure': 'timeout'}, 10, BUILDS, 1), {'failure': 'timeout'})
 
     def test_exact_limits_only_pass_the_measured_subset(self):
         result = summarize(self.samples, 30, BUILDS)
