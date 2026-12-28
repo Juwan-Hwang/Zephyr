@@ -1022,7 +1022,7 @@ impl Standby {
         command
             .stdin(lease)
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(closed.startup_stderr()?);
         if !active() || self.network != network::revision() {
             return Err(stale());
         }

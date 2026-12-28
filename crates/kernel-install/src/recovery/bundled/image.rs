@@ -407,13 +407,15 @@ mod tests {
         home: &std::path::Path,
     ) -> io::Result<()> {
         let parked = delivery.controller_only(&|| true)?;
-        let path = home.join(parked.command().args.last().ok_or_else(invalid)?);
-        assert_ne!(path, home.join("run_config.yaml"));
+        assert_eq!(
+            parked.command().args.last().ok_or_else(invalid)?,
+            "/proc/self/fd/2"
+        );
+        let reader = parked.startup_stderr()?;
+        assert!(reader.set_len(0).is_err());
         parked.confirm()?;
-        std::fs::write(&path, b"mixed-port: 6789")?;
-        assert!(parked.confirm().is_err());
         drop(parked);
-        assert!(!path.exists());
+        assert!(home.join("run_config.yaml").is_file());
         Ok(())
     }
 

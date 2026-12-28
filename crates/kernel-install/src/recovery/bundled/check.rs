@@ -16,12 +16,15 @@ use std::{
 };
 use zephyr_kernel::{mihomo::RollbackPorts, Kernel, LaunchMode};
 
+mod anonymous;
+use anonymous::{Startup, Trial};
+
 /// Non-serializable. Only this delivery and the files checked with it may
 /// take part in the handoff. Staging disappears before returning the receipt.
 pub struct BundledCheck {
     launch: Arc<BundledLaunch>,
     ports: RollbackPorts,
-    delivered: Box<[u8]>,
+    delivered: Arc<[u8]>,
     report: zephyr_kernel::RenderReport,
     files: BTreeMap<String, Leaf>,
     copies: BTreeMap<String, Vec<u8>>,
@@ -304,6 +307,8 @@ impl BundledCheck {
 pub struct BundledDelivery {
     check: BundledCheck,
     file: BundledRunFile,
+    staged: Option<Trial>,
+    startup: Arc<Startup>,
 }
 
 /// The handoff owner retains this receipt even if startup fails after
@@ -315,21 +320,6 @@ pub struct BundledRunFile {
     trial: Arc<std::sync::Mutex<Option<Trial>>>,
 }
 
-struct Trial {
-    temp: tempfile::NamedTempFile,
-    pin: ProviderFile,
-}
-
-impl Trial {
-    fn confirm(&self, home: &Path) -> io::Result<()> {
-        self.pin.require_private()?;
-        if !self.pin.same_file(self.temp.as_file())? {
-            return Err(invalid());
-        }
-        ProviderFile::confirm_batch(std::slice::from_ref(&self.pin), home)
-    }
-}
-
 impl BundledRunFile {
     /// A draft appearing during observation invalidates promotion.
     pub fn confirm_trial(&self) -> io::Result<()> {
@@ -339,7 +329,7 @@ impl BundledRunFile {
             return Err(invalid());
         }
         let guard = self.trial.lock().map_err(|_lock| invalid())?;
-        guard.as_ref().ok_or_else(invalid)?.confirm(&paths.home)
+        guard.as_ref().ok_or_else(invalid)?.confirm()
     }
 
     /// The process starts from the separate controller-only file. Until the
@@ -353,18 +343,7 @@ impl BundledRunFile {
             .ok_or_else(invalid)?;
         self.launch.confirm()?;
         let paths = self.launch.paths();
-        trial.confirm(&paths.home)?;
-        let installed = trial
-            .temp
-            .persist_noclobber(&paths.rendered)
-            .map_err(|e| e.error)?;
-        // A rename changes ctime; compare the new path to the retained handle.
-        let current = paths.rendered.symlink_metadata()?;
-        let held = installed.metadata()?;
-        if (current.dev(), current.ino()) != (held.dev(), held.ino()) || held.nlink() != 1 {
-            return Err(invalid());
-        }
-        self.launch.installed.home.sync_all()
+        trial.publish(&self.launch.installed.home, &paths.rendered)
     }
 
     /// Only after confirmed retirement, under the configuration writer.
@@ -404,7 +383,23 @@ impl BundledCheck {
             pin: Arc::new(pin),
             trial: Arc::default(),
         };
-        let delivery = BundledDelivery { check: self, file };
+        // Discover missing O_TMPFILE or memfd support before retirement.
+        // Do not fall back to a named file on unsupported filesystems.
+        let staged = if file.pin.get().is_none() {
+            Some(Trial::new(
+                &self.launch.installed.home,
+                Arc::clone(&self.delivered),
+            )?)
+        } else {
+            None
+        };
+        let startup = Arc::new(Startup::new(self.ports.closed())?);
+        let delivery = BundledDelivery {
+            check: self,
+            file,
+            staged,
+            startup,
+        };
         delivery.confirm()?;
         Ok(delivery)
     }
@@ -419,25 +414,18 @@ impl BundledDelivery {
     /// The caller keeps the private startup file alive through the first
     /// authenticated readback. The accepted run file remains unchanged.
     pub fn controller_only(&self, active: &dyn Fn() -> bool) -> io::Result<ControllerOnly> {
-        use std::io::Write as _;
         let launch = self.installed()?;
-        let home = &launch.paths().home;
-        let mut temp = tempfile::Builder::new()
-            .prefix(".restore-")
-            .suffix(".yaml")
-            .tempfile_in(home)?;
-        let bytes = self.check.ports.closed();
-        temp.write_all(bytes)?;
-        temp.as_file().sync_all()?;
-        let name = super::name(temp.path())?;
-        let pin = ProviderFile::verify(home, name, sha2::Sha256::digest(bytes).into(), active)?;
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let startup = Arc::clone(&self.startup);
         let mut command = launch.run().clone();
         let last = command.args.last_mut().ok_or_else(invalid)?;
         if *last != super::name(&launch.paths().rendered)? {
             return Err(invalid());
         }
-        *last = name.into();
-        let plan = ControllerOnly { temp, pin, command };
+        *last = Startup::PATH.into();
+        let plan = ControllerOnly { startup, command };
         plan.confirm()?;
         self.confirm()?;
         Ok(plan)
@@ -460,11 +448,15 @@ impl BundledDelivery {
 
     pub fn confirm(&self) -> io::Result<()> {
         self.check.confirm()?;
+        self.startup.confirm()?;
+        if let Some(staged) = &self.staged {
+            staged.confirm()?;
+        }
         let paths = self.check.launch.paths();
         {
             let guard = self.file.trial.lock().map_err(|_lock| invalid())?;
             if let Some(trial) = guard.as_ref() {
-                trial.confirm(&paths.home)?;
+                trial.confirm()?;
             }
         }
         if let Some(file) = self.file.pin.get() {
@@ -510,7 +502,6 @@ impl BundledDelivery {
     }
 
     fn install_inner(&mut self, active: &dyn Fn() -> bool, trial: bool) -> io::Result<()> {
-        use std::io::Write as _;
         self.confirm()?;
         if !active() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -524,32 +515,19 @@ impl BundledDelivery {
         self.confirm()?;
         if self.file.pin.get().is_none() {
             let paths = self.check.launch.paths();
-            let mut temp = tempfile::NamedTempFile::new_in(&paths.home)?;
-            temp.write_all(&self.check.delivered)?;
-            temp.as_file().sync_all()?;
-            let staged = ProviderFile::verify(
-                &paths.home,
-                super::name(temp.path())?,
-                sha2::Sha256::digest(&self.check.delivered).into(),
-                active,
-            )?;
+            let home = &self.check.launch.installed.home;
             self.confirm()?;
-            staged.require_private()?;
-            ProviderFile::confirm_batch(std::slice::from_ref(&staged), &paths.home)?;
             if !active() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
+            let staged = self.staged.take().ok_or_else(invalid)?;
             if trial {
-                *self.file.trial.lock().map_err(|_lock| invalid())? =
-                    Some(Trial { temp, pin: staged });
+                *self.file.trial.lock().map_err(|_lock| invalid())? = Some(staged);
                 return self.confirm();
             }
-            let installed = temp
-                .persist_noclobber(&paths.rendered)
-                .map_err(|e| e.error)?;
-            self.check.launch.installed.home.sync_all()?;
+            staged.publish(home, &paths.rendered)?;
             let pinned = self.check.pin(active)?;
-            if !pinned.same_file(&installed)? {
+            if !pinned.same_file(staged.file())? {
                 return Err(invalid());
             }
             self.file.pin.set(pinned).map_err(|_existing| invalid())?;
@@ -573,21 +551,19 @@ impl BundledDelivery {
 }
 
 pub struct ControllerOnly {
-    temp: tempfile::NamedTempFile,
-    pin: ProviderFile,
+    startup: Arc<Startup>,
     command: zephyr_kernel::LaunchSpec,
 }
 
 impl ControllerOnly {
     pub fn confirm(&self) -> io::Result<()> {
-        self.pin.require_private()?;
-        if !self.pin.same_file(self.temp.as_file())? {
-            return Err(invalid());
-        }
-        ProviderFile::confirm_batch(
-            std::slice::from_ref(&self.pin),
-            self.temp.path().parent().ok_or_else(invalid)?,
-        )
+        self.startup.confirm()
+    }
+
+    /// stdin holds the primary lease. The other inherited descriptor is
+    /// sealed against writes, including any attempted diagnostic output.
+    pub fn startup_stderr(&self) -> io::Result<fs::File> {
+        self.startup.reader()
     }
 
     #[must_use]
