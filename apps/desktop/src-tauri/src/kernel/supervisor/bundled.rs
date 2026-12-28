@@ -1160,7 +1160,7 @@ pub(crate) mod tests {
         write(verified, &ClashRequest::select("Route", member), until).await
     }
 
-    pub(in crate::kernel::supervisor) async fn write(
+    pub(in crate::kernel) async fn write(
         verified: &Verified,
         request: &ClashRequest,
         until: Instant,
