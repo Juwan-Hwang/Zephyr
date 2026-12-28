@@ -446,6 +446,48 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires the official baseline archive and unprivileged bubblewrap"]
+    fn official_anonymous_check() -> io::Result<()> {
+        use std::{cell::Cell, collections::BTreeMap, sync::Arc};
+
+        let root = tempfile::tempdir()?;
+        let live = tempfile::tempdir()?;
+        let exe = official(live.path())?;
+        let launch = Arc::new(BundledLaunch::verify(live.path(), &exe, &[], &|| true)?);
+        let observed = Cell::new(false);
+        let active = || {
+            let inspect = || -> io::Result<()> {
+                for dir in root.path().read_dir()? {
+                    assert_eq!(dir?.path().read_dir()?.count(), 0);
+                    observed.set(true);
+                }
+                Ok(())
+            };
+            inspect().is_ok()
+        };
+        let prepare = |text: &str| {
+            crate::recovery::BundledCheck::prepare(
+                root.path(),
+                Arc::clone(&launch),
+                &BundledSource {
+                    effective: text,
+                    delivered: text.as_bytes(),
+                    ..sample()
+                },
+                &BTreeMap::new(),
+                None,
+                &active,
+            )
+        };
+        prepare("secret: synthetic-check\nrules: ['MATCH,REJECT']\n")?;
+        assert!(observed.get());
+        assert!(prepare("rules: ['MATCH,missing']\n").is_err());
+        assert_eq!(root.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires the official baseline archive and unprivileged bubblewrap"]
     fn official_isolated_check() -> io::Result<()> {
         use crate::recovery::BundledCheck;
         use sha2::{Digest as _, Sha256};

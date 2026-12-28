@@ -30,15 +30,27 @@ pub struct BundledCheck {
     copies: BTreeMap<String, Vec<u8>>,
 }
 
-fn isolated(launch: &BundledLaunch, work: &Path, active: &dyn Fn() -> bool) -> io::Result<()> {
+fn isolated(
+    launch: &BundledLaunch,
+    work: &Path,
+    bytes: &[u8],
+    active: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    const CONFIG: &str = "/check.yaml";
     let wrapper = Path::new("/usr/bin/bwrap");
     let meta = wrapper.symlink_metadata()?;
     if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o6022 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let spec = Kernel::default()
+    let mut spec = Kernel::default()
         .launch(launch.paths(), LaunchMode::Check, &[])
         .map_err(|_args| invalid())?;
+    let last = spec.args.last_mut().ok_or_else(invalid)?;
+    if last != super::name(&launch.paths().rendered)? {
+        return Err(invalid());
+    }
+    *last = CONFIG.into();
+    let config = Startup::new(bytes)?.reader()?;
     // Bind the checked handle via the inherited descriptor. Keep all
     // profile text, dependency names and credentials off the command line.
     let mut child = Command::new(wrapper);
@@ -58,10 +70,24 @@ fn isolated(launch: &BundledLaunch, work: &Path, active: &dyn Fn() -> bool) -> i
             "--ro-bind",
         ])
         .arg(work)
-        .args(["/work", "--chdir", "/work", "--", "/kernel"])
+        // Bubblewrap closes fd 2 after copying it into the namespace.
+        // Go needs /dev/null to reopen that fd before entering main.
+        .args([
+            "/work",
+            "--dev-bind",
+            "/dev/null",
+            "/dev/null",
+            "--ro-bind-data",
+            "2",
+            CONFIG,
+            "--chdir",
+            "/work",
+            "--",
+            "/kernel",
+        ])
         .args(spec.args);
     launch.confirm()?;
-    isolated_check(&mut child, active)
+    isolated_check(&mut child, config, active)
 }
 
 impl BundledLaunch {
@@ -212,11 +238,9 @@ impl BundledCheck {
         launch.confirm()?;
         let directory = private_workspace(root, ".rollback-")?;
         let work = directory.path();
-        let filename = super::name(&launch.paths().rendered)?;
-        write_new_private_file(&work.join(filename), source.delivered)?;
         let Staging {
             live: files,
-            mut staged,
+            staged,
             copies,
         } = stage(&launch, work, dependencies, archived, active)?;
         if !zephyr_kernel::mihomo::rollback_rule_files_valid(source.delivered, &copies) {
@@ -224,20 +248,9 @@ impl BundledCheck {
         }
         // Check both the preserved delivery and the controller-only startup
         // against the same immutable attachments before retiring any child.
-        for (index, bytes) in [source.delivered, ports.closed()].into_iter().enumerate() {
-            if index != 0 {
-                fs::remove_file(work.join(filename))?;
-                write_new_private_file(&work.join(filename), bytes)?;
-            }
-            staged.push(ProviderFile::verify(
-                work,
-                filename,
-                sha2::Sha256::digest(bytes).into(),
-                active,
-            )?);
-            isolated(&launch, work, active)?;
+        for bytes in [source.delivered, ports.closed()] {
+            isolated(&launch, work, bytes, active)?;
             ProviderFile::confirm_batch(&staged, work)?;
-            drop(staged.pop());
         }
         drop(staged);
         directory.close()?;

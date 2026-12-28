@@ -296,10 +296,16 @@ pub fn version_output(command: &mut Command) -> io::Result<Output> {
     bounded_output(command, Duration::from_secs(3), &|| true)
 }
 
-/// The isolated primary check passes the verified executable as fd 0.
+/// The isolated primary check passes the verified executable as fd 0 and
+/// a read-only sealed configuration as fd 2. The wrapper consumes fd 2.
 /// Only the exit status may escape, never configuration diagnostics.
 #[cfg(target_os = "linux")]
-pub(crate) fn isolated_check(command: &mut Command, active: &dyn Fn() -> bool) -> io::Result<()> {
+pub(crate) fn isolated_check(
+    command: &mut Command,
+    config: std::fs::File,
+    active: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    command.stderr(config);
     if !collect_output(command, PROBE_TIMEOUT, active)?
         .status
         .success()
@@ -314,7 +320,7 @@ fn bounded_output(
     timeout: Duration,
     active: &dyn Fn() -> bool,
 ) -> io::Result<Output> {
-    command.stdin(Stdio::null());
+    command.stdin(Stdio::null()).stderr(Stdio::null());
     collect_output(command, timeout, active)
 }
 
@@ -323,7 +329,7 @@ fn collect_output(
     timeout: Duration,
     active: &dyn Fn() -> bool,
 ) -> io::Result<Output> {
-    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    command.stdout(Stdio::piped());
     check_active(active)?;
     let mut child = command.spawn()?;
     let result = collect(&mut child, timeout, active);
