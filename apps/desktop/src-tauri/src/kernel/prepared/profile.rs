@@ -442,6 +442,7 @@ impl BundledPlan {
             dependencies: std::collections::BTreeMap::new(),
             secret: request.input.secret.clone(),
             proxy,
+            controller_port: request.input.controller_port,
             speed: request.input.speed.clone(),
         };
         let (fallback, _) =

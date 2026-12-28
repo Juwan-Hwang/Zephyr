@@ -397,6 +397,7 @@ pub(crate) struct TargetInput {
     pub(crate) dependencies: BTreeMap<String, [u8; 32]>,
     pub(crate) secret: String,
     pub(crate) proxy: ProxyEndpoint,
+    pub(crate) controller_port: u16,
     pub(crate) speed: Option<Speed>,
 }
 
@@ -416,15 +417,16 @@ pub(crate) fn prepare_target(
         dependencies,
         secret,
         proxy,
+        controller_port: port,
         speed,
     } = target;
-    let port = proxy.port;
     if snapshot.run.session == [0; 16]
         || snapshot.run.instance == 0
         || host == [0; 32]
         || profile.is_empty()
         || original.is_empty()
         || port == 0
+        || port == proxy.port
         || secret.is_empty()
         || !active()
     {
@@ -822,14 +824,21 @@ impl Standby {
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         };
         let expected = &self.binding;
-        if topology(&sample.choices)? != expected.topology
-            || sample.facts.mode != Fact::Kernel(self.delivery.initial_mode())
-        {
+        if sample.facts.mode != Fact::Kernel(self.delivery.initial_mode()) {
+            return Err(stale());
+        }
+        let observed_topology = topology(&sample.choices)?;
+        let (target_topology, target_selections) = if expected.topology == [0; 32] {
+            (observed_topology, sample.choices.selections())
+        } else {
+            (expected.topology, expected.selections.clone())
+        };
+        if observed_topology != target_topology {
             return Err(stale());
         }
         let mut writes = sample
             .choices
-            .restore(&expected.selections)
+            .restore(&target_selections)
             .ok_or_else(stale)?;
         if sample.facts.mode != Fact::Kernel(expected.mode) {
             writes.push(ClashRequest::patch_mode(expected.mode.as_str()));
@@ -855,8 +864,8 @@ impl Standby {
         let closed = verified.sample(deadline, false).await.ok_or_else(stale)?;
         if !current()
             || closed.facts.mode != Fact::Kernel(expected.mode)
-            || topology(&closed.choices)? != expected.topology
-            || closed.choices.selections() != expected.selections
+            || topology(&closed.choices)? != target_topology
+            || closed.choices.selections() != target_selections
         {
             return Err(stale());
         }
@@ -876,8 +885,8 @@ impl Standby {
             .await
             .ok_or_else(stale)?;
         if !current()
-            || topology(&confirmed.choices)? != expected.topology
-            || confirmed.choices.selections() != expected.selections
+            || topology(&confirmed.choices)? != target_topology
+            || confirmed.choices.selections() != target_selections
         {
             return Err(stale());
         }
