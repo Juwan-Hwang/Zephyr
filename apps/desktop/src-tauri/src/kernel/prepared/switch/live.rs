@@ -712,6 +712,42 @@ mod bundled_cases {
         bundled_activation(app.handle(), KernelKind::Xray, BundledCase::Exit).await
     }
 
+    #[tokio::test]
+    #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
+    async fn official_bundled_settings_write_failure_restores_xray() -> TestResult {
+        let (_dir, app) = fixture(KernelKind::Xray)?;
+        let host = app.handle();
+        let (receivers, original) = start_source(host, KernelKind::Xray).await?;
+        let expected = serde_json::from_value(serde_json::to_value(original)?)?;
+        let root = resolve_app_paths(host)?.app_data_dir;
+        let home = root.join("kernels");
+        wait_for_stable(&home).await?;
+        // Force the real atomic rename to fail even when running as root.
+        let file = root.join("settings.json");
+        if file.is_file() {
+            fs::rename(&file, root.join("prior-settings.json"))?;
+        }
+        fs::create_dir(&file)?;
+        let outcome = profile::activate(
+            host.clone(),
+            "next.yaml".to_owned(),
+            &expected,
+            KernelKind::Mihomo,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+        .await
+        .map_err(|error| io::Error::other(serde_json::to_string(&error).unwrap()))?;
+        let HandoffResult::RolledBack { run } = outcome else {
+            panic!("failed settings write published the bundled target")
+        };
+        assert!(file.is_dir());
+        assert_eq!(
+            host.state::<CoreState>().0.lock().unwrap().run_ref(),
+            Some(run)
+        );
+        verify_restored(host, &receivers, original, KernelKind::Xray, &home).await
+    }
+
     #[derive(Clone, Copy)]
     enum BundledCase {
         Stable,
@@ -899,7 +935,6 @@ mod bundled_cases {
         let paths = resolve_app_paths(host)?;
         let home = paths.app_data_dir.join("kernels");
         let state = host.state::<CoreState>();
-        let settings = host.state::<SettingsState>();
         if matches!(case, BundledCase::Drift) {
             use crate::kernel::supervisor::bundled;
             let capture =
@@ -917,7 +952,19 @@ mod bundled_cases {
         } else {
             crate::kernel::supervisor::extension_tests::crash_foreground(&state.0, run, false)?;
         }
-        wait_for_stable(&home).await?;
+        verify_restored(host, receivers, run, kind, &home).await
+    }
+
+    async fn verify_restored(
+        host: &tauri::AppHandle,
+        receivers: &Receivers,
+        run: RunRef,
+        kind: KernelKind,
+        home: &Path,
+    ) -> TestResult {
+        let state = host.state::<CoreState>();
+        let settings = host.state::<SettingsState>();
+        wait_for_stable(home).await?;
         assert_eq!(state.0.lock().unwrap().kernel(), kind);
         assert!(state
             .0
@@ -933,7 +980,7 @@ mod bundled_cases {
         delivered(receivers.mixed, b"one.invalid", &receivers.first)
             .await
             .map_err(io::Error::other)?;
-        stop_extension(host, &home)
+        stop_extension(host, home)
     }
 
     async fn stable(
