@@ -14,7 +14,12 @@ use crate::{
     },
 };
 use sha2::{Digest as _, Sha256};
-use std::{collections::BTreeMap, io, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::time::{timeout_at, Instant};
 use zephyr_kernel::{
     control::{Fact, Mode, ProxyEndpoint, RuntimeFacts},
@@ -381,29 +386,45 @@ impl Observation {
 /// Prepare a new bundled primary from a profile while another kernel owns the
 /// foreground slot. The candidate is sealed before lifecycle admission; the
 /// old extension remains untouched until the journal admits this delivery.
+pub(crate) struct TargetInput {
+    pub(crate) root: PathBuf,
+    pub(crate) launch: Arc<BundledLaunch>,
+    pub(crate) snapshot: Snapshot,
+    pub(crate) host: [u8; 32],
+    pub(crate) profile: String,
+    pub(crate) original: String,
+    pub(crate) text: Arc<AcceptedText>,
+    pub(crate) dependencies: BTreeMap<String, [u8; 32]>,
+    pub(crate) secret: String,
+    pub(crate) proxy: ProxyEndpoint,
+    pub(crate) speed: Option<Speed>,
+}
+
 pub(crate) fn prepare_target(
-    root: &Path,
-    launch: Arc<BundledLaunch>,
-    snapshot: Snapshot,
-    host: [u8; 32],
-    profile: String,
-    original: String,
-    text: Arc<AcceptedText>,
-    dependencies: BTreeMap<String, [u8; 32]>,
-    port: u16,
-    secret: String,
-    proxy: ProxyEndpoint,
-    speed: Option<Speed>,
+    target: TargetInput,
     key: &[u8; 32],
     active: &dyn Fn() -> bool,
 ) -> io::Result<(Fallback, SealedSnapshot)> {
+    let TargetInput {
+        root,
+        launch,
+        snapshot,
+        host,
+        profile,
+        original,
+        text,
+        dependencies,
+        secret,
+        proxy,
+        speed,
+    } = target;
+    let port = proxy.port;
     if snapshot.run.session == [0; 16]
         || snapshot.run.instance == 0
         || host == [0; 32]
         || profile.is_empty()
         || original.is_empty()
         || port == 0
-        || proxy.port == 0
         || secret.is_empty()
         || !active()
     {
@@ -413,7 +434,7 @@ pub(crate) fn prepare_target(
     let yaml = serde_yaml::from_str(text.delivered()).map_err(|_yaml| stale())?;
     let dns = EffectiveDns::read(&yaml, false);
     let pool = dns
-        .checked_pool(root, &launch.paths().home)
+        .checked_pool(&root, &launch.paths().home)
         .map_err(|_error| stale())?;
     let binding = Binding {
         snapshot,
@@ -438,8 +459,8 @@ pub(crate) fn prepare_target(
         delivered: text.delivered().as_bytes(),
     };
     let check = BundledCheck::prepare(
-        root,
-        Arc::clone(&launch),
+        &root,
+        launch,
         &source,
         &dependencies,
         binding.speed.as_ref().map(Speed::proof).as_ref(),
@@ -998,21 +1019,33 @@ impl ClaimedRollback<'_> {
     }
 }
 
+pub(crate) struct StartInput<'a> {
+    pub(crate) fallback: Fallback,
+    pub(crate) binding: &'a Binding,
+    pub(crate) owner: ProcessOwner,
+    pub(crate) snapshot: Snapshot,
+    pub(crate) store: &'a Store,
+    pub(crate) key: &'a [u8; 32],
+}
+
 impl super::Supervisor {
     pub(crate) fn start_bundled(
         &self,
-        fallback: Fallback,
-        binding: Binding,
-        owner: ProcessOwner,
-        snapshot: Snapshot,
-        store: &Store,
-        key: &[u8; 32],
+        input: StartInput<'_>,
         host: &mut impl SessionHost<Binding, Restored>,
     ) -> io::Result<Restored> {
-        if fallback.snapshot() != snapshot || fallback.binding() != binding {
+        let StartInput {
+            fallback,
+            binding,
+            owner,
+            snapshot,
+            store,
+            key,
+        } = input;
+        if fallback.snapshot() != snapshot || fallback.binding() != *binding {
             return Err(stale());
         }
-        host.authorize(&binding)?;
+        host.authorize(binding)?;
         if host.stopping() || store.stop_requested()? {
             return Err(io::ErrorKind::Interrupted.into());
         }

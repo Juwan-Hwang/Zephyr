@@ -232,7 +232,7 @@ mod tests {
             assert!(projected.is_none());
         }
 
-        let mut changed_predecessor = original.clone();
+        let mut changed_predecessor = original;
         changed_predecessor.webrtc_leak_protection = !changed_predecessor.webrtc_leak_protection;
         assert!(project(
             &changed_predecessor,

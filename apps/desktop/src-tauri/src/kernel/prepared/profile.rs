@@ -10,7 +10,7 @@ use super::{
 };
 use crate::kernel::supervisor::{
     bundled,
-    recovery::{Candidate, Failure, Rollback, SessionHost},
+    recovery::{Candidate, Failure, Rollback, SessionHost as _},
     retry::FallbackCheck,
     ProcessOwner, Supervisor,
 };
@@ -374,7 +374,7 @@ impl ActivationPlan {
         match self {
             Self::Managed(plan) => plan.run(
                 app,
-                access.ok_or(HandoffError::Admission(Issue::Privilege.into()))?,
+                access.ok_or_else(|| HandoffError::Admission(Issue::Privilege.into()))?,
             ),
             Self::Bundled(plan) => plan.run(app),
         }
@@ -423,30 +423,28 @@ impl BundledPlan {
             .ok_or(Issue::RebuildProfile)?
             .original
             .clone();
-        let (fallback, _) = bundled::prepare_target(
-            &paths.app_data_dir.join("kernels"),
+        let target = bundled::TargetInput {
+            root: paths.app_data_dir.join("kernels"),
             launch,
             snapshot,
-            request.host_revision.ok_or(Issue::Stale)?,
-            request.profile.clone(),
+            host: request.host_revision.ok_or(Issue::Stale)?,
+            profile: request.profile.clone(),
             original,
             text,
-            std::collections::BTreeMap::new(),
-            proxy.port,
-            request.input.secret.clone(),
+            dependencies: std::collections::BTreeMap::new(),
+            secret: request.input.secret.clone(),
             proxy,
-            request.input.speed.clone(),
-            &key,
-            &|| true,
-        )
-        .map_err(|_error| Issue::Check)?;
+            speed: request.input.speed.clone(),
+        };
+        let (fallback, _) =
+            bundled::prepare_target(target, &key, &|| true).map_err(|_error| Issue::Check)?;
         let binding = fallback.binding();
         let candidate = Candidate::prepare_with_target(
             owner,
             binding,
             fallback,
             snapshot,
-            |_binding, fallback, id| fallback.seal(&key, id),
+            |_binding, prepared_fallback, id| prepared_fallback.seal(&key, id),
         )
         .map_err(|_error| Issue::Check)?;
         ticket.check().map_err(Issue::from)?;
@@ -476,35 +474,37 @@ impl BundledPlan {
             request.activation.is_some(),
         ));
         let allowed = {
-            let app = app.clone();
-            let request = Arc::clone(&request);
-            let pending = Arc::clone(&pending);
+            let authorization_app = app.clone();
+            let authorization_request = Arc::clone(&request);
+            let activation_pending = Arc::clone(&pending);
             move |binding: &bundled::Binding| {
                 if binding.host
-                    != request
+                    != authorization_request
                         .host_revision
                         .ok_or(std::io::ErrorKind::InvalidData)?
                 {
                     return Err(std::io::ErrorKind::InvalidData.into());
                 }
-                if pending.load(std::sync::atomic::Ordering::Acquire) {
-                    confirm(&app, &request)
+                if activation_pending.load(std::sync::atomic::Ordering::Acquire) {
+                    confirm(&authorization_app, &authorization_request)
                         .map_err(|_issue| std::io::ErrorKind::PermissionDenied.into())
                 } else {
-                    let paths = resolve_app_paths(&app)
+                    let paths = resolve_app_paths(&authorization_app)
                         .map_err(|_paths| std::io::ErrorKind::PermissionDenied)?;
-                    let settings = app.state::<SettingsState>();
+                    let settings = authorization_app.state::<SettingsState>();
                     let guard = settings
                         .0
                         .lock()
                         .map_err(|_lock| std::io::ErrorKind::PermissionDenied)?;
-                    let family = kernel_preference::canonical_family(&paths, &request.profile)
-                        .map_err(|_profile| std::io::ErrorKind::PermissionDenied)?;
-                    let (kind, host) = authorized(&guard, &request.profile, family)
+                    let family =
+                        kernel_preference::canonical_family(&paths, &authorization_request.profile)
+                            .map_err(|_profile| std::io::ErrorKind::PermissionDenied)?;
+                    let (kind, host) = authorized(&guard, &authorization_request.profile, family)
                         .map_err(|_issue| std::io::ErrorKind::PermissionDenied)?;
-                    (kind == KernelKind::Mihomo && Some(host) == request.host_revision)
+                    (kind == KernelKind::Mihomo
+                        && Some(host) == authorization_request.host_revision)
                         .then_some(())
-                        .ok_or(std::io::ErrorKind::PermissionDenied.into())
+                        .ok_or_else(|| std::io::ErrorKind::PermissionDenied.into())
                 }
             }
         };
@@ -516,10 +516,10 @@ impl BundledPlan {
         let stopping = || user_stopped_since(base.stop_epoch);
         let (mut host, fallback) = origin
             .capture::<bundled::Restored>(&state.0, &stopping, &allowed, &journal_before)
-            .map_err(|failure| HandoffError::Transition(failure))?;
+            .map_err(HandoffError::Transition)?;
         let retiring = {
-            let state = state.0.lock().map_err(|_lock| Failure::Frozen)?;
-            state
+            let current = state.0.lock().map_err(|_lock| Failure::Frozen)?;
+            current
                 .process()
                 .and_then(crate::kernel::supervisor::ManagedChild::identity)
         };
@@ -539,10 +539,10 @@ impl BundledPlan {
                 })
                 .map_err(|_error| HandoffError::Transition(Failure::Frozen))?,
         );
-        let lifecycle = tokio::runtime::Handle::current()
+        let lifecycle_guard = tokio::runtime::Handle::current()
             .block_on(Lifecycle::acquire(app))
             .map_err(|issue| HandoffError::Admission(issue.into()))?;
-        let mut applying = lifecycle
+        let mut applying = lifecycle_guard
             .with_config(|| {
                 origin.reconfirm()?;
                 let current = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
@@ -558,6 +558,7 @@ impl BundledPlan {
                     .map_err(|_error| Issue::Recovery)?)
             })
             .map_err(HandoffError::Admission)?;
+        drop(lifecycle_guard);
         startup::handoff(app);
         let standby = applying.take_standby();
         let change = applying.change();
@@ -605,7 +606,7 @@ impl BundledPlan {
             operation: change.operation,
             ..ProcessOwner::primary(instance)
         };
-        let standby = standby.ok_or(Failure::RecoveryFailed)?;
+        let rollback_standby = standby.ok_or(Failure::RecoveryFailed)?;
         let claim = Rollback {
             store: &mut store,
             expected: &journal,
@@ -613,7 +614,7 @@ impl BundledPlan {
             supervisor,
         }
         .claim(&mut host, false)?;
-        let restored = native::restore(app, Some(standby), claim, host, || Ok(()))?;
+        let restored = native::restore(app, Some(rollback_standby), claim, host, || Ok(()))?;
         startup::released(app, &mut store, restored)?;
         Ok(HandoffResult::RolledBack { run: owner.run })
     }
@@ -632,6 +633,7 @@ fn commit_profile_activation(app: &AppHandle, request: &managed::Request) -> Res
     next.last_config = Some(request.profile.clone());
     crate::persist_settings(app, &next).map_err(|_disk| Issue::Recovery)?;
     *settings = next;
+    drop(settings);
     Ok(())
 }
 

@@ -394,37 +394,38 @@ impl Operation {
         let app = self.app.clone();
         let base = self.base;
         let plan = self.plan;
-        let (request, text, identity) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
-            if !active() {
-                return Err(Issue::Cancelled.into());
-            }
-            base.require(Base::read(&app)?)?;
-            let paths = resolve_app_paths(&app).map_err(|_paths| Issue::Unavailable)?;
-            let exe = get_core_exe_path(&app).map_err(|_path| Issue::Unavailable)?;
-            let launch = BundledLaunch::verify(&paths.core_dir, &exe, &[], &active)
-                .map_err(|_error| Issue::Build)?;
-            let (original, _file) =
-                super::cold::read_profile(&paths.profiles_dir, &request.profile, &active)
-                    .map_err(|_error| Issue::Read)?;
-            if Sha256::digest(original.as_bytes()).as_slice() != request.source_revision {
-                return Err(Issue::Stale.into());
-            }
-            let mut text = AcceptedText::new(Arc::clone(&request.input.source));
-            text.profile = Some(Arc::new(ProfileSource {
-                name: request.profile.clone(),
-                original,
-            }));
-            Ok((request, Arc::new(text), launch.identity().clone()))
-        })
-        .await
-        .map_err(|_worker| Issue::Unavailable)??;
+        let (resolved_request, text, identity) =
+            tokio::task::spawn_blocking(move || -> Result<_, Error> {
+                if !active() {
+                    return Err(Issue::Cancelled.into());
+                }
+                base.require(Base::read(&app)?)?;
+                let paths = resolve_app_paths(&app).map_err(|_paths| Issue::Unavailable)?;
+                let exe = get_core_exe_path(&app).map_err(|_path| Issue::Unavailable)?;
+                let launch = BundledLaunch::verify(&paths.core_dir, &exe, &[], &active)
+                    .map_err(|_error| Issue::Build)?;
+                let (original, _file) =
+                    super::cold::read_profile(&paths.profiles_dir, &request.profile, &active)
+                        .map_err(|_error| Issue::Read)?;
+                if Sha256::digest(original.as_bytes()).as_slice() != request.source_revision {
+                    return Err(Issue::Stale.into());
+                }
+                let mut text = AcceptedText::new(Arc::clone(&request.input.source));
+                text.profile = Some(Arc::new(ProfileSource {
+                    name: request.profile.clone(),
+                    original,
+                }));
+                Ok((request, Arc::new(text), launch.identity().clone()))
+            })
+            .await
+            .map_err(|_worker| Issue::Unavailable)??;
         base.require(Base::read(&self.app)?)?;
         let deadline = self
             .work
             .publish(PreparedChange {
                 base,
                 delivery: Delivery::Bundled {
-                    request: Arc::new(request),
+                    request: Arc::new(resolved_request),
                     text,
                 },
             })

@@ -435,8 +435,18 @@ impl Applying<super::bundled::Binding, super::bundled::Fallback> {
         self.launch_with(
             store,
             host,
-            |fallback, binding, owner, snapshot, store, lifecycle| {
-                supervisor.start_bundled(fallback, binding, owner, snapshot, store, key, lifecycle)
+            |fallback, binding, owner, snapshot, journal_store, lifecycle| {
+                supervisor.start_bundled(
+                    super::bundled::StartInput {
+                        fallback,
+                        binding: &binding,
+                        owner,
+                        snapshot,
+                        store: journal_store,
+                        key,
+                    },
+                    lifecycle,
+                )
             },
         )
     }
