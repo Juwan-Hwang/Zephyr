@@ -145,6 +145,13 @@ impl Scope {
         // If the caller times out, an unclaimed result owns and reaps any
         // late child. The exclusive descriptor prevents overlapping starts.
         let child = timeout_at(deadline, launch).await.ok()?.ok()??;
+        #[cfg(test)]
+        if generation == 1 {
+            if let Some(started) = &self.supervisor.stall_first_helper {
+                started.notify_one();
+                sleep_until(deadline).await;
+            }
+        }
         child.confirm_helper(owner, &self.plan, deadline).await?;
         self.current().then_some(Running {
             child,

@@ -346,6 +346,54 @@ async fn exercise_crash(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires pinned releases and an isolated local IPv4 fixture address"]
 async fn official_supervised_federation() -> Result {
+    supervised_trial(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned releases and an isolated local IPv4 fixture address"]
+async fn official_supervised_start_timeout() -> Result {
+    supervised_trial(true).await
+}
+
+async fn exercise_timeout(supervisor: &Supervisor, targets: &Targets) -> Result {
+    let mut old = hit(targets.mixed, targets.native, b'N').await?;
+    let started = supervisor
+        .stall_first_helper
+        .as_ref()
+        .ok_or("missing fault")?;
+    let demand = || hit(targets.mixed, targets.extra, b'R');
+    let during = async {
+        started.notified().await;
+        let child = helpers(supervisor).pop().ok_or("missing delayed helper")?;
+        let owner = child.identity().ok_or("missing delayed process")?;
+        drop(child);
+        targets.native_pair(&mut old).await?;
+        Ok::<_, Box<dyn std::error::Error>>(owner)
+    };
+    let (blocked, owner) = tokio::join!(demand(), during);
+    let owner = owner?;
+    assert!(blocked.is_err_and(|error| explicit_rejection(error.kind())));
+    timeout(Duration::from_secs(6), async {
+        while !helpers(supervisor).is_empty()
+            || super::super::linux::identity(owner.pid) == Some(owner)
+        {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    assert!(supervisor.first_helper_ready.get().is_none());
+    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 0);
+    assert_eq!(targets.arrivals.native.load(Ordering::SeqCst), 2);
+    let (retry, native) = tokio::join!(demand(), targets.native_pair(&mut old));
+    native?;
+    drop(retry?);
+    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 1);
+    assert_eq!(targets.arrivals.native.load(Ordering::SeqCst), 3);
+    assert_eq!(helpers(supervisor).len(), 1);
+    Ok(())
+}
+
+async fn supervised_trial(stall: bool) -> Result {
     let home = tempfile::tempdir()?;
     let root = tempfile::tempdir()?;
     let count: usize = std::env::var("ZEPHYR_BRIDGE_SLOTS")
@@ -418,7 +466,11 @@ async fn official_supervised_federation() -> Result {
         dns: EffectiveDns::default(),
     };
     drop((mixed, control));
-    let (supervisor, _events) = Supervisor::channel();
+    let (mut supervisor, _events) = Supervisor::channel();
+    if stall {
+        assert!(count > 0);
+        supervisor.stall_first_helper = Some(Arc::default());
+    }
     let child = Supervisor::spawn(command)?;
     let owner = ProcessOwner {
         run: applied.run,
@@ -447,11 +499,20 @@ async fn official_supervised_federation() -> Result {
                 .ok_or("activation")
         })
         .transpose()?;
-    let mut sample = timeout(
-        Duration::from_secs(240),
-        exercise(&supervisor, &child, &targets, count),
-    )
-    .await??;
+    let mut sample = if stall {
+        timeout(
+            Duration::from_secs(25),
+            exercise_timeout(&supervisor, &targets),
+        )
+        .await??;
+        serde_json::Value::Null
+    } else {
+        timeout(
+            Duration::from_secs(240),
+            exercise(&supervisor, &child, &targets, count),
+        )
+        .await??
+    };
     assert!(child.bundled_current(applied.run));
     for listener in [&native, &extra, &dns] {
         assert_unused(listener).await;
@@ -464,6 +525,9 @@ async fn official_supervised_federation() -> Result {
         }
     })
     .await?;
+    if stall {
+        return Ok(());
+    }
     sample["primary"] = serde_json::to_value(primary_build)?;
     sample["helper"] = serde_json::to_value(helper_build)?;
     sample["mode"] = "linux-ordinary-rule-tcp4".into();
