@@ -1644,9 +1644,16 @@ pub(in crate::kernel) async fn check_http_route(
     let limit = Instant::now() + Duration::from_secs(5);
     if expected == b"HTTP/1.1 204" {
         let (mut peer, _) = tokio::time::timeout_at(limit, receiver.accept()).await??;
-        let mut head = [0; 12];
-        tokio::time::timeout_at(limit, peer.read_exact(&mut head)).await??;
-        assert_eq!(&head, b"GET /verify ");
+        // Closing with unread request bytes can reset the socket before the
+        // proxy receives the response. Drain the bounded GET headers first.
+        let mut head = [0; 8192];
+        let mut used = 0;
+        while !head[..used].ends_with(b"\r\n\r\n") {
+            let n = tokio::time::timeout_at(limit, peer.read(&mut head[used..])).await??;
+            assert_ne!(n, 0, "missing or oversized request headers");
+            used += n;
+        }
+        assert!(head[..used].starts_with(b"GET /verify "));
         peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
             .await?;
     }

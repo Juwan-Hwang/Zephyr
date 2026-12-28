@@ -103,6 +103,15 @@ fn authorized(
     Ok((target.kind, stamp))
 }
 
+// Ordinary Mihomo cold starts don't carry a managed predecessor to restore.
+fn require_dispatch(target: KernelKind, expected: Option<KernelKind>) -> Result<(), Issue> {
+    match expected {
+        Some(requested) if requested != target => Err(Issue::Stale),
+        None if target == KernelKind::Mihomo => Err(Issue::Selection),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn confirm_published(
     app: &AppHandle,
     binding: &providers::recovery::Binding,
@@ -224,20 +233,18 @@ fn prepare(
     let paths = resolve_app_paths(app).map_err(|_paths| Issue::Unavailable)?;
     let family =
         kernel_preference::canonical_family(&paths, &profile).map_err(|_profile| Issue::Read)?;
-    let source_profile = if let Some(requested) = expected {
+    let source_profile = if expected.is_some() {
         let origin = Previous::read(app, base, &profile)?;
         let old = kernel_preference::canonical_family(&paths, &origin.name)
             .map_err(|_profile| Issue::Read)?;
-        Some((origin, old, requested))
+        Some((origin, old))
     } else {
         None
     };
     let state = app.state::<SettingsState>();
     let mut settings = state.0.lock().map_err(|_lock| Issue::Unavailable)?.clone();
-    let activation = if let Some((previous, old, kind)) = source_profile {
-        if settings.kernel.for_profile(family).kind != kind {
-            return Err(Issue::Stale);
-        }
+    require_dispatch(settings.kernel.for_profile(family).kind, expected)?;
+    let activation = if let Some((previous, old)) = source_profile {
         let edit = previous.edit(&settings, old)?;
         settings.last_config = Some(profile.clone());
         Some(edit)
@@ -906,6 +913,22 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_cold_start_cannot_enter_the_managed_handoff() {
+        use KernelKind::{Mihomo, SingBox, Xray};
+        assert!(matches!(
+            require_dispatch(Mihomo, None),
+            Err(Issue::Selection)
+        ));
+        assert!(require_dispatch(Mihomo, Some(Mihomo)).is_ok());
+        assert!(matches!(
+            require_dispatch(Mihomo, Some(Xray)),
+            Err(Issue::Stale)
+        ));
+        assert!(require_dispatch(SingBox, None).is_ok());
+        assert!(require_dispatch(Xray, None).is_ok());
+    }
+
+    #[test]
     fn cold_activation_is_scoped_to_the_stored_profile_and_resolved_family() {
         let profile = "work.yaml";
         let mut settings = Settings {
@@ -917,7 +940,12 @@ mod tests {
             ..Settings::default()
         };
         assert!(authorized(&settings, "other.yaml", None).is_err());
-        assert!(authorized(&settings, profile, Some(KernelKind::Mihomo)).is_err());
+        let bundled = KernelKind::Mihomo;
+        let stamp = cold::host_revision(&settings, profile, Some(bundled), bundled).unwrap();
+        assert_eq!(
+            authorized(&settings, profile, Some(bundled)).unwrap(),
+            (bundled, stamp)
+        );
         assert_eq!(
             authorized(&settings, profile, None).unwrap().0,
             KernelKind::SingBox
