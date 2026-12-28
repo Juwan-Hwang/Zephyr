@@ -1,17 +1,18 @@
 import { afterEach, expect, it, vi } from 'vitest';
 
 const { api, notify } = vi.hoisted(() => ({
-    api: { grant: vi.fn(), list: vi.fn(), install: vi.fn(), cancel: vi.fn(), uninstall: vi.fn() },
+    api: { grant: vi.fn(), list: vi.fn(), install: vi.fn(), cancel: vi.fn(), uninstall: vi.fn(), open: vi.fn() },
     notify: vi.fn(),
 }));
 vi.mock('../../kernel-client.js', () => ({
     listKernels: api.list,
-setNodeFederation: api.grant,
+    setNodeFederation: api.grant,
     installKernel: api.install,
     cancelKernelInstall: api.cancel,
     uninstallKernel: api.uninstall,
 }));
 vi.mock('../../i18n.js', () => ({ t: key => key }));
+vi.mock('../../api.js', () => ({ openUrl: api.open }));
 vi.mock('../notifications.js', () => ({ showNotification: notify }));
 
 const { initKernelExtensions } = await import('./extensions.js');
@@ -38,18 +39,43 @@ it('explains unavailable balancer controls independently of installation status'
     dispose();
 });
 
-it('lists only extensions and starts the pinned install operation', async () => {
+it('shows pinned sources for all families but only offers extension installation', async () => {
     const root = mount();
     api.list.mockResolvedValue([
-        { kind: 'mihomo', bundled: true },
-        { kind: 'sing-box', bundled: false, pinnedVersion: '1.14.10', installed: false, progress: 'idle' },
+        { kind: 'mihomo', bundled: true, pinnedVersion: 'v1.19.35', license: 'Gpl3', sourceRepo: 'MetaCubeX/mihomo' },
+        { kind: 'sing-box', bundled: false, pinnedVersion: 'v1.14.10', license: 'Gpl3OrLaterWithNameClause',
+            sourceRepo: 'SagerNet/sing-box', installed: false, progress: 'idle', pinnedDownloadBytes: 1000, downloadBytes: 1 },
+        { kind: 'xray', bundled: false, pinnedVersion: 'v26.12.22', license: 'Mpl2', sourceRepo: 'XTLS/Xray-core', pinnedDownloadBytes: null },
     ]);
+    api.open.mockResolvedValue(undefined);
     api.install.mockResolvedValue('ticket');
     const dispose = initKernelExtensions();
     await vi.waitFor(() => expect(root.textContent).toContain('sing-box'));
-    expect(root.textContent).not.toContain('mihomo');
-    root.querySelector('button[data-action="install"]').click();
+    const [bundled, extension, unsupported] = root.children;
+    expect(bundled.textContent).toContain('GPL-3.0');
+    expect(bundled.querySelector('[data-action]')).toBeNull();
+    expect(extension.textContent).toContain('GPL-3.0-or-later (kernelNameClause)');
+    expect(unsupported.textContent).toContain('MPL-2.0');
+    expect(unsupported.querySelector('[data-action="install"]').disabled).toBe(true);
+    expect(api.open).not.toHaveBeenCalled();
+    extension.querySelector('button:not([data-action])').click();
+    expect(api.open).toHaveBeenCalledWith('https://github.com/SagerNet/sing-box/tree/v1.14.10');
+    const install = extension.querySelector('button[data-action="install"]');
+    expect(install.textContent).toContain('1.00 KB');
+    install.click();
     await vi.waitFor(() => expect(api.install).toHaveBeenCalledWith('sing-box'));
+    dispose();
+});
+
+it('never opens a custom URL or path from malformed source metadata', async () => {
+    const root = mount();
+    api.list.mockResolvedValue([
+        { kind: 'a', bundled: true, license: 'Mpl2', sourceRepo: 'evil.test@other.test/core', pinnedVersion: 'v1.2.3' },
+        { kind: 'b', bundled: true, license: 'Gpl3', sourceRepo: 'owner/core', pinnedVersion: 'v1.2.3/../../other' },
+    ]);
+    const dispose = initKernelExtensions();
+    await vi.waitFor(() => expect(root.children).toHaveLength(2));
+    expect(root.querySelector('button')).toBeNull();
     dispose();
 });
 

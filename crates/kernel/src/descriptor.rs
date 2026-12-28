@@ -40,6 +40,18 @@ pub enum License {
     Mpl2,
 }
 
+impl KernelKind {
+    /// Distribution terms are available even when the renderer is not built.
+    #[must_use]
+    pub const fn license(self) -> License {
+        match self {
+            Self::Mihomo => crate::mihomo::DESCRIPTOR.license,
+            Self::SingBox => License::Gpl3OrLaterWithNameClause,
+            Self::Xray => License::Mpl2,
+        }
+    }
+}
+
 impl KernelDescriptor {
     /// Executable names on `platform`, current name first.
     #[must_use]

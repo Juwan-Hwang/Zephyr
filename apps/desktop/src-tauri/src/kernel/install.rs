@@ -315,6 +315,8 @@ pub(crate) struct Listing {
     #[serde(skip_serializing_if = "Option::is_none")]
     balancer_access: Option<zephyr_kernel::xray::BalancerAccess>,
     pinned_version: String,
+    source_repo: String,
+    license: zephyr_kernel::License,
     compatibility: Compatibility,
     latest: Option<ReleaseHint>,
     requested_update: Option<String>,
@@ -411,6 +413,8 @@ pub(crate) async fn list_kernels(app: AppHandle) -> Result<Vec<Listing>, &'stati
                     )
                 }),
             pinned_version: entry.version.clone(),
+            source_repo: entry.repo.clone(),
+            license: kind.license(),
             compatibility: renderer_supports(kind, &version),
             latest,
             requested_update,

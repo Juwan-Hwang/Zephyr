@@ -3,8 +3,33 @@ import { cancelKernelInstall, installKernel, listKernels, setNodeFederation, uni
 import { Bus, Events } from '../events.js';
 import { appStore } from '../state.js';
 import { t } from '../../i18n.js';
+import { openUrl } from '../../api.js';
+import { formatBytes } from '../../utils/format.js';
 import { transferProgress } from './progress.js';
 import { showNotification } from '../notifications.js';
+
+/** @param {{sourceRepo?: string, pinnedVersion?: string, license?: string}} row */
+function pinnedSource({ sourceRepo, pinnedVersion, license }) {
+    if (!sourceRepo || !/^[a-z0-9-]+\/[a-z0-9-]+$/i.test(sourceRepo)
+        || !pinnedVersion || !/^v[0-9]+\.[0-9]+\.[0-9]+$/.test(pinnedVersion)) return null;
+    const terms = new Map([
+        ['Gpl3', 'GPL-3.0'], ['Mpl2', 'MPL-2.0'],
+        ['Gpl3OrLaterWithNameClause', `GPL-3.0-or-later (${t('kernelNameClause')})`],
+    ]).get(license ?? '');
+    if (!terms) return null;
+    const source = document.createElement('button');
+    source.type = 'button';
+    source.className = 'text-xs text-[var(--text-secondary)] underline';
+    source.textContent = `${t('kernelPinnedSource')} · ${pinnedVersion}`;
+    source.addEventListener('click', () => {
+        openUrl(`https://github.com/${sourceRepo}/tree/${pinnedVersion}`)
+            .catch(() => showNotification(t('kernelExtOperationError'), 'error'));
+    });
+    const metadata = document.createElement('p');
+    metadata.className = 'text-xs text-[var(--text-muted)]';
+    metadata.append(terms, ' · ', source);
+    return metadata;
+}
 
 /** Expose pinned, verified extension maintenance without enabling devtools. */
 export function initKernelExtensions() {
@@ -66,14 +91,20 @@ export function initKernelExtensions() {
             installed = rows.some(row => row?.federationHelper === true && row.installed === true && !row.inventoryIssue);
             root.replaceChildren();
             for (const row of rows) {
-                if (!row || row.bundled || typeof row.kind !== 'string') continue;
+                if (!row || typeof row.kind !== 'string') continue;
+                const source = pinnedSource(row);
                 const line = document.createElement('div');
                 line.className = 'flex flex-wrap items-center justify-between gap-3 border-t border-[var(--zephyr-bg-muted)] py-3';
                 const details = document.createElement('div');
                 details.className = 'min-w-0';
                 const title = document.createElement('p');
                 title.className = 'text-sm font-semibold text-[var(--text-primary)]';
-                title.textContent = `${row.kind} · ${row.pinnedVersion}`;
+                title.textContent = source ? row.kind : `${row.kind} · ${row.pinnedVersion}`;
+                details.append(title);
+                if (source) details.append(source);
+                line.append(details);
+                root.append(line);
+                if (row.bundled) continue;
                 const state = document.createElement('p');
                 state.className = 'text-2xs text-[var(--text-muted)]';
                 const ticket = tickets.get(row.kind);
@@ -89,7 +120,7 @@ export function initKernelExtensions() {
                 } else {
                     state.textContent = row.installed ? t('kernelExtInstalled') : t('kernelExtMissing');
                 }
-                details.append(title, state);
+                details.append(state);
                 if (row.balancerAccess === 'no_private_transport') {
                     const notice = document.createElement('p');
                     notice.className = 'text-xs text-[var(--text-secondary)]';
@@ -109,10 +140,12 @@ export function initKernelExtensions() {
                 } else {
                     action.dataset.action = 'install';
                     action.textContent = t('kernelExtInstall');
-                    action.dataset.unavailable = String(Boolean(row.inventoryIssue));
+                    if (Number.isSafeInteger(row.pinnedDownloadBytes) && row.pinnedDownloadBytes > 0) {
+                        action.textContent += ` · ${formatBytes(row.pinnedDownloadBytes)}`;
+                    }
+                    action.dataset.unavailable = String(Boolean(row.inventoryIssue) || row.pinnedDownloadBytes === null);
                 }
-                line.append(details, action);
-                root.append(line);
+                line.append(action);
                 if (['downloading', 'verifying', 'publishing', 'inspecting'].includes(progress)) polling = true;
                 else if (ticket) tickets.delete(row.kind);
             }
