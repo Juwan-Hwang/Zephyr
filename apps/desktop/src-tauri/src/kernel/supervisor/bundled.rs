@@ -9,7 +9,7 @@ use crate::{
     core_manager::CoreData,
     kernel::{
         control::ready,
-        providers::Speed,
+        providers::{recovery::Binding as ProfileBinding, Speed},
         state::{AcceptedText, AppliedConfig, EffectiveDns, ProfileSource},
     },
 };
@@ -348,6 +348,7 @@ impl Observation {
             speed: saved.text.speed.as_deref().cloned(),
             topology: Some(topology(&self.choices)?),
             selections: self.choices.selections(),
+            activation: None,
         };
         let bound = binding.encode()?;
         let source = BundledSource {
@@ -399,6 +400,7 @@ pub(crate) struct TargetInput {
     pub(crate) proxy: ProxyEndpoint,
     pub(crate) controller_port: u16,
     pub(crate) remembered: Option<(Option<String>, String)>,
+    pub(crate) activation: ProfileBinding,
     pub(crate) speed: Option<Speed>,
 }
 
@@ -420,6 +422,7 @@ pub(crate) fn prepare_target(
         proxy,
         controller_port: port,
         remembered,
+        activation,
         speed,
     } = target;
     if snapshot.run.session == [0; 16]
@@ -430,6 +433,11 @@ pub(crate) fn prepare_target(
         || port == 0
         || port == proxy.port
         || secret.is_empty()
+        || activation.activation.is_none()
+        || activation.host_revision != Some(host)
+        || activation.profile != profile
+        || activation.build.as_ref() != launch.identity()
+        || activation.source_revision != <[u8; 32]>::from(Sha256::digest(original.as_bytes()))
         || !active()
     {
         return Err(stale());
@@ -462,6 +470,7 @@ pub(crate) fn prepare_target(
         speed,
         topology: None,
         selections,
+        activation: Some(Box::new(activation)),
     };
     listeners(&text, &binding)?;
     let context = binding.encode()?;
@@ -516,9 +525,38 @@ pub struct Binding {
     pub(crate) speed: Option<Speed>,
     topology: Option<[u8; 32]>,
     selections: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation: Option<Box<ProfileBinding>>,
 }
 
 impl Binding {
+    /// A target is never a fallback grant. Only recover its conditional
+    /// settings edit after matching the independently resolved launch.
+    pub(crate) fn interrupted_edit(
+        image: &BundledImage,
+        launch: &BundledLaunch,
+        snapshot: Snapshot,
+        profile: &str,
+    ) -> io::Result<ProfileBinding> {
+        let context = image.context(launch, profile)?;
+        let (_, saved): (&str, Self) = serde_json::from_slice(context).map_err(|_json| stale())?;
+        let binding = Self::decode(context, snapshot, saved.host)?;
+        let activation = binding.activation.ok_or_else(stale)?;
+        let replay = image.replay(launch, profile, context)?;
+        if binding.topology.is_some()
+            || activation.activation.is_none()
+            || activation.preference.is_some()
+            || activation.host_revision != Some(binding.host)
+            || activation.profile != profile
+            || activation.build.as_ref() != launch.identity()
+            || activation.source_revision
+                != <[u8; 32]>::from(Sha256::digest(replay.source().original))
+        {
+            return Err(stale());
+        }
+        Ok(*activation)
+    }
+
     fn decode(context: &[u8], snapshot: Snapshot, host: [u8; 32]) -> io::Result<Self> {
         let (version, binding): (&str, Self) =
             serde_json::from_slice(context).map_err(|_json| stale())?;
@@ -733,6 +771,9 @@ impl RecoveryIntent<'_> {
         let image = BundledImage::open(store, key, self.snapshot.id)?;
         let context = image.context(&self.launch, &self.profile.name)?;
         let binding = Binding::decode(context, self.snapshot, self.host)?;
+        if binding.topology.is_none() || binding.activation.is_some() {
+            return Err(stale());
+        }
         let replay = image.replay(&self.launch, &self.profile.name, context)?;
         if replay.source().original != self.profile.original.as_bytes() || !active() {
             return Err(stale());

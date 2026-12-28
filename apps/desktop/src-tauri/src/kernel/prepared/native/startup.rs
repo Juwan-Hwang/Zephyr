@@ -242,8 +242,30 @@ fn reverse_activation(
         return Err(ErrorKind::Interrupted.into());
     }
     store.require_retired()?;
-    let target = Saved::open(&store, key, transition.change.target.id)?;
-    let binding = target.binding();
+    let target = transition.change.target;
+    let edit = if zephyr_kernel_install::recovery::BundledImage::identifies(&store, key, target.id)?
+    {
+        use crate::core_manager::{core::core_process::get_core_exe_path, resolve_app_paths};
+        use zephyr_kernel_install::recovery::{BundledImage, BundledLaunch};
+        let paths = resolve_app_paths(app).map_err(|_paths| ErrorKind::NotFound)?;
+        let exe = get_core_exe_path(app).map_err(|_exe| ErrorKind::NotFound)?;
+        let launch = BundledLaunch::verify(&paths.core_dir, &exe, &[], active)?;
+        let profile = app
+            .state::<crate::SettingsState>()
+            .0
+            .try_lock()
+            .map_err(|_lock| ErrorKind::WouldBlock)?
+            .last_config
+            .clone()
+            .ok_or(ErrorKind::InvalidData)?;
+        let image = BundledImage::open(&store, key, target.id)?;
+        crate::kernel::supervisor::bundled::Binding::interrupted_edit(
+            &image, &launch, target, &profile,
+        )?
+    } else {
+        Saved::open(&store, key, target.id)?.binding().clone()
+    };
+    let binding = &edit;
     let projection = activation::Return::prepare(app, binding, prior, active)?;
     let lifecycle = tokio::runtime::Handle::current()
         .block_on(Lifecycle::acquire(app))

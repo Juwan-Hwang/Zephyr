@@ -382,6 +382,7 @@ impl ActivationPlan {
 }
 
 struct BundledPlan {
+    activation: providers::recovery::Binding,
     ticket: AdmissionTicket<PreparedChange, super::NativeDraft>,
     base: Base,
     request: Arc<managed::Request>,
@@ -434,7 +435,19 @@ impl BundledPlan {
         let providers::Selections::Profile(remembered) = &request.input.selections else {
             return Err(Issue::Selection);
         };
+        let activation = providers::recovery::Binding {
+            profile: request.profile.clone(),
+            build: Box::new(launch.identity().clone()),
+            scope: Sha256::digest(text.delivered().as_bytes()).into(),
+            host_revision: request.host_revision,
+            preference: None,
+            activation: request.activation.clone(),
+            source_revision: request.source_revision,
+            selection_revision: None,
+            intent_revision: request.sequence,
+        };
         let target = bundled::TargetInput {
+            activation: activation.clone(),
             root: paths.app_data_dir.join("kernels"),
             launch,
             snapshot,
@@ -462,6 +475,7 @@ impl BundledPlan {
         .map_err(|_error| Issue::Check)?;
         ticket.check().map_err(Issue::from)?;
         Ok(Self {
+            activation,
             ticket,
             base,
             request,
@@ -570,24 +584,28 @@ impl BundledPlan {
                     return Err(HandoffError::Admission(issue.into()));
                 }
             };
-        let admission = lifecycle_guard.with_config(|| {
-            self.profile_file
-                .revalidate(&self.profiles_dir, &|| !stopping())
-                .map_err(|_error| Issue::Stale)?;
-            origin.reconfirm()?;
-            let current = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
-            if origin.current(&current)? != host.snapshot() {
-                return Err(Issue::Stale.into());
-            }
-            drop(current);
-            self.ticket.admit().map_err(Issue::from)?;
-            Ok(reserved
-                .take()
-                .ok_or(Issue::Stale)?
-                .begin(&mut store, retiring)
-                .map_err(|_error| Issue::Recovery)?)
-        });
-        drop(lifecycle_guard);
+        let admission = origin
+            .reconfirm()
+            .map_err(managed::Error::from)
+            .and_then(|()| {
+                lifecycle_guard.with_config(|| {
+                    self.profile_file
+                        .revalidate(&self.profiles_dir, &|| !stopping())
+                        .map_err(|_error| Issue::Stale)?;
+                    confirm(app, &request)?;
+                    let current = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
+                    if origin.current(&current)? != host.snapshot() {
+                        return Err(Issue::Stale.into());
+                    }
+                    drop(current);
+                    self.ticket.admit().map_err(Issue::from)?;
+                    Ok(reserved
+                        .take()
+                        .ok_or(Issue::Stale)?
+                        .begin(&mut store, retiring)
+                        .map_err(|_error| Issue::Recovery)?)
+                })
+            });
         let mut applying = match admission {
             Ok(applying) => applying,
             Err(issue) => {
@@ -605,14 +623,27 @@ impl BundledPlan {
         let started = applying.launch_bundled(&mut store, supervisor, &key, &mut host);
         if let Ok(live) = started {
             let run = live.owner.run;
-            let published = host.publish_with(live, ()).is_ok();
-            let settings_committed = published
-                && request
-                    .activation
-                    .as_ref()
-                    .is_none_or(|_| commit_profile_activation(app, &request).is_ok());
-            if published && settings_committed {
+            let publication = lifecycle_guard.with_config(|| {
+                if stopping() || !matches!(store.stop_requested(), Ok(false)) {
+                    return Err(Issue::Stale.into());
+                }
+                self.profile_file
+                    .revalidate(&self.profiles_dir, &|| !stopping())
+                    .map_err(|_source| Issue::Stale)?;
+                confirm(app, &request)?;
+                cold::activation::publish(app, &self.activation, false)
+                    .map_err(|_settings| Issue::Recovery)?;
                 pending.store(false, std::sync::atomic::Ordering::Release);
+                if !matches!(store.stop_requested(), Ok(false))
+                    || host.publish_with(live, ()).is_err()
+                {
+                    cold::activation::publish(app, &self.activation, true)
+                        .map_err(|_reverse| Issue::Recovery)?;
+                    return Err(Issue::Recovery.into());
+                }
+                Ok(())
+            });
+            if publication.is_ok() {
                 let journal = store.read().map_err(|_disk| Failure::Frozen)?;
                 let released = journal
                     .release_observing(change.target)
@@ -655,27 +686,12 @@ impl BundledPlan {
             supervisor,
         }
         .claim(&mut host, false)?;
-        let restored = native::restore(app, Some(rollback_standby), claim, host, || Ok(()))?;
+        let restored = native::restore(app, Some(rollback_standby), claim, host, || {
+            cold::preference::rollback(app, &lifecycle_guard, &self.activation)
+        })?;
         startup::released(app, &mut store, restored)?;
         Ok(HandoffResult::RolledBack { run: owner.run })
     }
-}
-
-fn commit_profile_activation(app: &AppHandle, request: &managed::Request) -> Result<(), Issue> {
-    let Some(edit) = &request.activation else {
-        return Ok(());
-    };
-    let state = app.state::<SettingsState>();
-    let mut settings = state.0.lock().map_err(|_lock| Issue::Unavailable)?;
-    if settings.last_config.as_deref() != Some(edit.previous.as_str()) {
-        return Err(Issue::Stale);
-    }
-    let mut next = settings.clone();
-    next.last_config = Some(request.profile.clone());
-    crate::persist_settings(app, &next).map_err(|_disk| Issue::Recovery)?;
-    *settings = next;
-    drop(settings);
-    Ok(())
 }
 
 fn verify(

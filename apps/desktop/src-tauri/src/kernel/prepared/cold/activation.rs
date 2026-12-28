@@ -178,7 +178,11 @@ impl Return {
     }
 }
 
-pub(super) fn publish(app: &AppHandle, binding: &Binding, reverse: bool) -> io::Result<()> {
+pub(in crate::kernel::prepared) fn publish(
+    app: &AppHandle,
+    binding: &Binding,
+    reverse: bool,
+) -> io::Result<()> {
     let edit = binding.activation.as_ref().ok_or_else(denied)?;
     let paths = resolve_app_paths(app).map_err(|_paths| denied())?;
     let _transform =
@@ -248,7 +252,7 @@ mod tests {
     #[test]
     fn profile_kernel_reversal_requires_the_committed_managed_host_and_both_choices() {
         for previous in [KernelKind::Xray, KernelKind::SingBox] {
-            for target in [KernelKind::SingBox, KernelKind::Xray] {
+            for target in [KernelKind::SingBox, KernelKind::Xray, KernelKind::Mihomo] {
                 let original = Settings {
                     last_config: Some("first.yaml".into()),
                     ..Settings::default()
