@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import time
 
-from idle_tree import executable_digest, identity, sample, tree
+from idle_tree import executable_digest, identity, sample, tree, validate_readings
 from loopback import Receiver, REQUEST, RESPONSE, receive, receiver, request, tunnel
 
 CHUNK = bytes(range(256)) * 256
@@ -72,8 +72,19 @@ def summarize(rows, hz):
         ordered = sorted(values)
         return {f'p{p}': ordered[math.ceil(len(ordered) * p / 100) - 1] for p in (50, 95)}
 
-    before, after = rows[0]['before'], rows[-1]['after']
+    for index, row in enumerate(rows, 1):
+        if (not isinstance(row, dict) or row.keys() != {'round', 'before', 'after', 'bulk_ns', 'latency_ns'}
+                or type(row['round']) is not int or row['round'] != index
+                or not isinstance(row['latency_ns'], list) or len(row['latency_ns']) != BURST
+                or any(type(ns) is not int or not 0 < ns < 2**63
+                       for ns in [row['bulk_ns'], *row['latency_ns']])):
+            raise ValueError('invalid round')
     usage = [row[k] for row in rows for k in ('before', 'after')]
+    validate_readings(usage)
+    for row in rows:
+        if sum(row['latency_ns']) + row['bulk_ns'] > row['after']['at_ns'] - row['before']['at_ns']:
+            raise ValueError('impossible timings')
+    before, after = usage[0], usage[-1]
     return {'rounds': len(rows), 'request_ms': stats(ns / 1e6 for r in rows for ns in r['latency_ns']),
             'mib_s': stats(CHUNKS * len(CHUNK) * 1e9 / (r['bulk_ns'] * 2**20) for r in rows),
             'cpu_seconds': (after['cpu_ticks'] - before['cpu_ticks']) / hz,

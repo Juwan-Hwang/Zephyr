@@ -53,17 +53,24 @@ def sample(root, expected):
             'rss_kib': rss, 'pss_kib': pss}
 
 
-def summarize(rows, hz):
-    if len(rows) != 301 or type(hz) is not int or hz <= 0:
-        raise ValueError('incomplete window')
+def validate_readings(rows):
     for row in rows:
         if (not isinstance(row, dict) or row.keys() != {'at_ns', 'members', 'cpu_ticks', 'rss_kib', 'pss_kib'}
                 or any(type(v) is not int or not 0 <= v < 2**63 for v in row.values())
                 or not row['members'] or not 0 < row['pss_kib'] <= row['rss_kib']):
             raise ValueError('invalid sample')
     for prev, row in zip(rows, rows[1:]):
-        if (not 500_000_000 <= row['at_ns'] - prev['at_ns'] <= 1_500_000_000
+        if (row['at_ns'] <= prev['at_ns']
                 or row['cpu_ticks'] < prev['cpu_ticks'] or row['members'] != prev['members']):
+            raise ValueError('invalid interval')
+
+
+def summarize(rows, hz):
+    if len(rows) != 301 or type(hz) is not int or hz <= 0:
+        raise ValueError('incomplete window')
+    validate_readings(rows)
+    for prev, row in zip(rows, rows[1:]):
+        if not 500_000_000 <= row['at_ns'] - prev['at_ns'] <= 1_500_000_000:
             raise ValueError('invalid interval')
     elapsed = (rows[-1]['at_ns'] - rows[0]['at_ns']) / 1e9
     if abs(elapsed - 300) > 0.5:

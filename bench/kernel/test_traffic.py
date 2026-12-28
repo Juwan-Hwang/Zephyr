@@ -11,6 +11,7 @@ from baseline import config
 from loopback import receiver
 from test_managed import HEALTH_RULE, MANIFEST, SECRET, ports, run, unpack
 import traffic
+from traffic_compare import compare
 
 
 class WarmTraffic(unittest.TestCase):
@@ -64,3 +65,53 @@ class WarmTraffic(unittest.TestCase):
                     self.assertEqual(header['bytes'], 128 * 2**20)
                     self.assertEqual(len(row['latency_ns']), 30)
                     self.assertGreater(totals['summary']['mib_s']['p95'], 0)
+
+
+class LoadComparison(unittest.TestCase):
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.paths = [Path(home) / str(i) for i in range(4)]
+        for index in range(4):
+            self.window(index)
+
+    def window(self, index, extra=0, slower=0, **changes):
+        new = index % 2
+        header = {'scenario': 'a' * 64, 'session': 'b' * 64, 'kernel': 'c' * 64,
+                  'build': ('d' if new else 'e') * 64, 'rounds': 30, 'hz': 100,
+                  'burst': 30, 'bytes': 128 * 2**20, **changes}
+
+        def reading(tick):
+            return {'at_ns': (100 * index + tick) * 10**9, 'members': 3,
+                    'cpu_ticks': tick, 'rss_kib': 4096, 'pss_kib': 1024}
+
+        rows = [{'round': i + 1, 'before': reading(i * 2), 'after': reading(i * 2 + 1),
+                 'latency_ns': [100_000 + new * 300_000 + extra] * 30,
+                 'bulk_ns': 97_000_000 + new * 3_000_000 + slower} for i in range(30)]
+        summary = traffic.summarize(rows, 100)
+        self.paths[index].write_text(''.join(json.dumps(item) + '\n'
+                                             for item in [header, *rows, {'summary': summary}]))
+        return rows
+
+    def test_thresholds_are_inclusive_and_compare_equal_bytes(self):
+        self.assertEqual(compare(self.paths)['warm_only'], 'within_limits')
+        self.window(1, extra=1)
+        self.assertEqual(compare(self.paths)['warm_only'], 'retest')
+        self.window(3, slower=1)
+        report = compare(self.paths)
+        self.assertEqual(report['warm_only'], 'blocked')
+        self.assertEqual([b['exceeded'] for b in report['batches']], [['request_p95'], ['throughput']])
+
+    def test_unmatched_or_incomplete_load_is_not_evidence(self):
+        with self.assertRaises(ValueError):
+            compare(self.paths[:2] * 2)
+        for change in ({'kernel': 'f' * 64}, {'rounds': 29}, {'bytes': 1024}, {'hz': True}):
+            self.window(1, **change)
+            with self.assertRaises(ValueError):
+                compare(self.paths)
+        rows = self.window(1)
+        rows[0]['bulk_ns'] = 10**9
+        with self.assertRaises(ValueError):
+            traffic.summarize(rows, 100)
+        rows[0]['latency_ns'].pop()
+        with self.assertRaisesRegex(ValueError, 'invalid round'):
+            traffic.summarize(rows, 100)
