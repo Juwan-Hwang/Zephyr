@@ -1,7 +1,7 @@
 //! A probe is never a primary or a helper. It has no production listener,
 //! output reader, recovery policy or shared working directory.
 use super::{lock, monitor, ManagedChild, ProcessOwner, ProcessRole, Registration, Supervisor};
-use crate::kernel::control::ready::get;
+use crate::kernel::control::ready::{child_health, get};
 use hyper::{body::Bytes, StatusCode};
 use std::{
     io,
@@ -61,6 +61,7 @@ pub(crate) struct Comparison {
 
 struct Probe {
     child: ManagedChild,
+    kind: KernelKind,
     secret: String,
     port: u16,
 }
@@ -113,6 +114,7 @@ impl Comparison {
         tauri::async_runtime::spawn(monitor(Arc::downgrade(&child.0)));
         Ok(Probe {
             child,
+            kind,
             secret,
             port,
         })
@@ -175,6 +177,35 @@ fn cancelled_caller_cannot_release_a_launch_workers_slot() {
 }
 
 impl Probe {
+    async fn authenticated(
+        &self,
+        until: Instant,
+        current: impl Fn() -> bool + Send + Sync + Copy,
+    ) -> Option<()> {
+        if self.kind == KernelKind::Mihomo {
+            // The version endpoint can answer before the fresh process has
+            // loaded the selected path. A probe must have no proxy listener.
+            return child_health(
+                &self.child,
+                self.port,
+                &self.secret,
+                None,
+                until.saturating_duration_since(Instant::now()),
+            )
+            .await
+            .then_some(());
+        }
+        let version = ClashRequest::version();
+        for (secret, status) in [
+            ("invalid-challenge", StatusCode::UNAUTHORIZED),
+            (self.secret.as_str(), StatusCode::OK),
+        ] {
+            let stream = self.child.connect_loopback(self.port, until).await?;
+            get(stream, secret, &version, status, 4096, current).await?;
+        }
+        Some(())
+    }
+
     async fn delay(
         &self,
         request: &ClashRequest,
@@ -185,27 +216,7 @@ impl Probe {
         let current = || active() && matches!(self.child.try_wait(), Ok(None));
         timeout_at(ready, async {
             while current() {
-                if let Some(stream) = self.child.connect_loopback(self.port, ready).await {
-                    let version = ClashRequest::version();
-                    get(
-                        stream,
-                        "invalid-challenge",
-                        &version,
-                        StatusCode::UNAUTHORIZED,
-                        4096,
-                        current,
-                    )
-                    .await?;
-                    let stream = self.child.connect_loopback(self.port, ready).await?;
-                    get(
-                        stream,
-                        &self.secret,
-                        &version,
-                        StatusCode::OK,
-                        4096,
-                        current,
-                    )
-                    .await?;
+                if self.authenticated(ready, current).await.is_some() && current() {
                     return Some(());
                 }
                 sleep(Duration::from_millis(30)).await;
