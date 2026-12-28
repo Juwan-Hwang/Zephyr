@@ -9,7 +9,7 @@ use crate::{
     kernel::{
         prepared::cold::host_revision,
         providers::recovery::{Binding, ProfileEdit},
-        state::{AcceptedText, RunRef},
+        state::{AcceptedText, ProfileSource, RunRef},
         supervisor::{
             bundled,
             routed::{tests::delivered, Candidate},
@@ -114,9 +114,13 @@ fn seal_bundled(
         .local_addr()?
         .port();
     let secret = uuid::Uuid::new_v4().to_string();
-    let text = AcceptedText::new(format!(
+    let mut text = AcceptedText::new(format!(
         "{source}external-controller: 127.0.0.1:{controller_port}\nsecret: {secret}\n"
     ));
+    text.profile = Some(Arc::new(ProfileSource {
+        name: B.to_owned(),
+        original: source.to_owned(),
+    }));
     let activation = Binding {
         profile: B.to_owned(),
         build: Box::new(launch.identity().clone()),
@@ -194,9 +198,9 @@ fn write_journal(
     let mut writer = Store::acquire(&home)?;
     let pending = writer.reserve(&Journal::default(), change, Some(base), &[old, new])?;
     let applying = writer.apply_reserved(&pending, change, Some(base))?;
-    if let Some(trial) = trial {
+    if let Some(candidate) = trial {
         let key = crypto::kernel_snapshot_key().ok_or("snapshot key")?;
-        let mut standby = trial.bind(&writer, &key, &|| true)?;
+        let mut standby = candidate.bind(&writer, &key, &|| true)?;
         standby.stage_interrupted_trial()?;
         assert!(!paths.core_dir.join("run_config.yaml").try_exists()?);
     }

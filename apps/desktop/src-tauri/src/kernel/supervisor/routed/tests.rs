@@ -11,7 +11,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 async fn upstream(
     listener: &TcpListener,
-    domain: &[u8],
+    address: &[u8],
     destination: u16,
 ) -> TestResult<TcpStream> {
     let (mut stream, _) = listener.accept().await?;
@@ -20,12 +20,12 @@ async fn upstream(
     stream.read_exact(&mut methods).await?;
     assert!(methods.contains(&0));
     stream.write_all(&[5, 0]).await?;
-    let mut header = [0; 5];
+    let mut header = [0; 3];
     stream.read_exact(&mut header).await?;
-    assert_eq!(header, [5, 1, 0, 3, u8::try_from(domain.len())?]);
-    let mut requested = vec![0; domain.len()];
+    assert_eq!(header, [5, 1, 0]);
+    let mut requested = vec![0; address.len()];
     stream.read_exact(&mut requested).await?;
-    assert_eq!(requested, domain);
+    assert_eq!(requested, address);
     assert_eq!(stream.read_u16().await?, destination);
     stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).await?;
     assert_eq!(stream.read_u8().await?, 42);
@@ -33,12 +33,12 @@ async fn upstream(
     Ok(stream)
 }
 
-async fn request(port: u16, domain: &[u8], destination: u16) -> TestResult<TcpStream> {
+async fn request(port: u16, address: &[u8], destination: u16) -> TestResult<TcpStream> {
     let mut proxy = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     proxy.write_all(&[5, 1, 0]).await?;
     assert_eq!(proxy.read_u16().await?, 0x0500);
-    let mut req = vec![5, 1, 0, 3, u8::try_from(domain.len())?];
-    req.extend_from_slice(domain);
+    let mut req = vec![5, 1, 0];
+    req.extend_from_slice(address);
     req.extend_from_slice(&destination.to_be_bytes());
     proxy.write_all(&req).await?;
     let mut reply = [0; 10];
@@ -54,8 +54,13 @@ pub(in crate::kernel) async fn connected(
     domain: &[u8],
     listener: &TcpListener,
 ) -> TestResult<(TcpStream, TcpStream)> {
+    let mut address = vec![3, u8::try_from(domain.len())?];
+    address.extend_from_slice(domain);
     tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::try_join!(request(port, domain, 443), upstream(listener, domain, 443))
+        tokio::try_join!(
+            request(port, &address, 443),
+            upstream(listener, &address, 443)
+        )
     })
     .await?
 }
@@ -63,11 +68,12 @@ pub(in crate::kernel) async fn connected(
 pub(in crate::kernel) async fn no_bypass(port: u16, listener: &TcpListener) -> TestResult {
     let direct = TcpListener::bind("127.0.0.1:0").await?;
     let destination = direct.local_addr()?.port();
-    let domain = b"localhost";
+    // Match the trap's exact address, independent of localhost DNS and IPv6.
+    let address = &[1, 127, 0, 0, 1];
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             _ = direct.accept() => panic!("unexpected direct connection"),
-            result = async {tokio::try_join!(request(port, domain, destination), upstream(listener, domain, destination))} => result,
+            result = async {tokio::try_join!(request(port, address, destination), upstream(listener, address, destination))} => result,
         }
     }).await??;
     assert!(
