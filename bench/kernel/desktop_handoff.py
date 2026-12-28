@@ -22,17 +22,22 @@ def drive(pipe, root, scenario):
     ports = struct.unpack('!HHH', receive(pipe, 6))
     if not all(ports) or len(set(ports)) != 3:
         raise ValueError('invalid test endpoints')
-    pipe.settimeout(10)
 
     def action(stage):
         command = {'prepare': b'P', 'apply': b'A'}[stage]
+        # Keep sampling a slow debug build after the 10 s acceptance deadline.
+        # handoff.observe still marks a late acknowledgement as a failure.
+        pipe.settimeout(45 if stage == 'apply' else 10)
         pipe.sendall(command)
         if receive(pipe, 1) != command:
             raise ValueError('unexpected activation stage')
 
     row = measure(root, *ports, scenario, action)
     if 'failed' not in row:
-        pipe.sendall(b'F')
+        try:
+            pipe.sendall(b'F')
+        except OSError:
+            row['driver_error'] = 'Disconnected'
     return row
 
 
@@ -53,8 +58,11 @@ def run(binary, source, scenario):
             try:
                 row = drive(pipe, Path('/proc') / str(process.pid), scenario)
                 pipe.close()
-                if process.wait(timeout=15) != 0:
-                    row['driver_error'] = 'TestFailed'
+                try:
+                    if process.wait(timeout=15) != 0:
+                        row.setdefault('driver_error', 'TestFailed')
+                except subprocess.TimeoutExpired:
+                    row['driver_error'] = 'ExitTimeout'
                 return row
             finally:
                 if process.poll() is None:

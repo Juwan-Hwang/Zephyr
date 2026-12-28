@@ -1,9 +1,12 @@
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
 import platform
 import socket
 import struct
+import subprocess
 import tempfile
 import time
 import tomllib
@@ -11,13 +14,20 @@ import unittest
 from unittest.mock import patch
 
 from baseline import config, handoff, PERIOD, replace, tick
-from desktop_handoff import drive
+from desktop_handoff import drive, main as desktop_main
 from handoff import failed, measure
 from handoff_report import check, report
 from test_managed import HEALTH_RULE, MANIFEST, SECRET, ports, run, unpack
 
 
 class Driver(unittest.TestCase):
+    def test_disconnect_after_sampling_keeps_request_evidence(self):
+        client, server = socket.socketpair()
+        with client, server, patch('desktop_handoff.measure', return_value={'requests': [1]}):
+            server.sendall(struct.pack('!HHH', 1, 2, 3))
+            server.close()
+            self.assertEqual(drive(client, None, None), {'requests': [1], 'driver_error': 'Disconnected'})
+
     def test_rejects_missing_or_duplicate_ports_before_sampling(self):
         for endpoints in [(1, 2, 1), (0, 2, 3)]:
             client, server = socket.socketpair()
@@ -71,12 +81,53 @@ class Batch(unittest.TestCase):
         self.assertEqual(data['all']['gap_ms']['p95'], 40)
         self.assertEqual(data['success']['gap_ms']['p95'], 20)
 
+    def test_driver_failure_preserves_the_row_but_invalidates_the_batch(self):
+        rows = [self.trial(i) for i in range(1, 31)]
+        with patch.dict(os.environ, ZEPHYR_RELEASE_DIR='.'), patch('desktop_handoff.pinned'), \
+                patch('sys.argv', ['bench', __file__, '--scenario', __file__, '--source', 'xray']):
+            for error in ('TestFailed', 'ExitTimeout'):
+                output = io.StringIO()
+                with self.subTest(error=error), patch('desktop_handoff.subprocess.Popen') as spawn, \
+                        patch('desktop_handoff.drive', return_value=dict(rows[-1])), \
+                        patch('desktop_handoff.os.killpg') as terminate, redirect_stdout(output):
+                    process = spawn.return_value.__enter__.return_value
+                    process.pid = 123
+                    if error == 'ExitTimeout':
+                        process.wait.side_effect = subprocess.TimeoutExpired('private', 15)
+                        process.poll.return_value = None
+                    else:
+                        process.wait.return_value = 1
+                        process.poll.return_value = 1
+                    self.assertEqual(desktop_main(), 2)
+                    self.assertEqual(terminate.called, error == 'ExitTimeout')
+                    last = json.loads(output.getvalue())
+                    self.assertEqual(last, dict(rows[-1], driver_error=error))
+                    with self.assertRaisesRegex(ValueError, 'driver'):
+                        report([*rows[:-1], last])
+
     def test_cannot_truncate_the_window_before_preparation(self):
         row = self.trial(1)
         row['requests'].pop(0)
         row['old_connections'] -= 1
         with self.assertRaisesRegex(ValueError, 'sampling error'):
             check(row)
+
+    def test_late_confirmation_cannot_pass_even_if_both_routes_worked(self):
+        row = self.trial(1)
+        ack = row['deadline'] + 1
+        last = row['requests'][-1]
+        for i in range(500):
+            offset = (i + 1) * PERIOD
+            row['requests'].append(dict(last, due=last['due'] + offset, start=last['start'] + offset,
+                                        end=last['end'] + offset))
+        row.update(handoff(row['requests'], row['sent'], ack, row['deadline']),
+                   stopped=row['stopped'] + offset, ack_ms=(ack - row['sent']) / 1e6, new_connections=503)
+        row['after']['usage']['at_ns'] += offset
+        with self.assertRaisesRegex(ValueError, 'sampling error'):
+            check(row)
+        row['sampling_error'] = 'LateAck'
+        check(row)
+        self.assertTrue(failed(row))
 
     def test_receiver_evidence_required_even_on_loss_or_bypass(self):
         row = self.trial(1, lost=True)

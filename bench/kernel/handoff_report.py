@@ -16,6 +16,8 @@ def uint(value):
 
 
 def check(row):
+    if 'driver_error' in row or 'failed' in row:
+        raise ValueError('incomplete driver run')
     before, after = row['before'], row['after']
     for snap in (before, after):
         validate_readings([snap['usage']])
