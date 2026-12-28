@@ -19,7 +19,9 @@ function summary(side, kind) {
 /** @param {any} ready @param {HTMLButtonElement} apply @param {() => boolean} current */
 export function comparisonControls(ready, apply, current) {
     const slots = ready.managed?.probeSlots;
-    if (ready.kind !== 'sing-box' || !Array.isArray(slots) || !slots.length
+    const candidate = ready.kind;
+    if (typeof candidate !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/.test(candidate)
+        || candidate === 'mihomo' || !Array.isArray(slots) || !slots.length
         || slots.some(slot => !Number.isSafeInteger(slot) || slot < 0)) return null;
     const controls = document.createElement('div');
     controls.className = 'flex flex-wrap items-center gap-2 mt-2 text-xs';
@@ -49,7 +51,7 @@ export function comparisonControls(ready, apply, current) {
             if (!current()) return;
             if (!Number.isSafeInteger(result?.elapsedMs) || result.elapsedMs < 0
                 || !['tun', 'different-semantics', 'incomplete'].includes(result.outcome)) throw new TypeError('Invalid report');
-            const lines = [summary(result.current, 'mihomo'), summary(result.candidate, 'sing-box')];
+            const lines = [summary(result.current, 'mihomo'), summary(result.candidate, candidate)];
             const reason = result.outcome === 'tun' ? 'TUN · ' : '';
             output.value = [`${reason}${t('kernelProbeSummary')} · ${result.elapsedMs} ms`, ...lines].join('\n');
         } catch (error) {

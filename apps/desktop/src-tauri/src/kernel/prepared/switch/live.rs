@@ -21,7 +21,7 @@ use zephyr_kernel_install::StagedBuild;
 mod interrupted;
 
 #[tokio::test]
-#[ignore = "requires isolated XDG_DATA_HOME, Xvfb, local IPv4 and pinned Mihomo and sing-box"]
+#[ignore = "requires isolated XDG_DATA_HOME, Xvfb, local IPv4 and pinned comparison builds"]
 async fn official_comparison_preserves_primary_and_reclaims_probes() -> TestResult {
     use crate::kernel::{
         prepared::{comparison::probe, Issue, PreparedChange},
@@ -862,11 +862,11 @@ mod bundled_cases {
             Ok(())
         }
 
-        let kind = match std::env::var("ZEPHYR_HANDOFF_SOURCE")?.as_str() {
-            "sing-box" => KernelKind::SingBox,
-            "xray" => KernelKind::Xray,
-            _ => return Err("unknown source".into()),
-        };
+        let source = std::env::var("ZEPHYR_HANDOFF_SOURCE")?;
+        let kind = [KernelKind::SingBox, KernelKind::Xray]
+            .into_iter()
+            .find(|kind| kind.id() == source)
+            .ok_or("unknown source")?;
         let mut pipe = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
         pipe.set_read_timeout(Some(Duration::from_secs(30)))?;
         pipe.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -921,7 +921,7 @@ mod bundled_cases {
     }
 
     #[tokio::test]
-    #[ignore = "requires Xvfb and pinned sing-box and Mihomo builds"]
+    #[ignore = "requires Xvfb and pinned extension and Mihomo builds"]
     async fn official_bundled_global_from_singbox() -> TestResult {
         let (_dir, app) = fixture(KernelKind::SingBox)?;
         bundled_activation(app.handle(), KernelKind::SingBox, BundledCase::Global).await
@@ -936,7 +936,7 @@ mod bundled_cases {
     }
 
     #[tokio::test]
-    #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux sing-box and Mihomo builds"]
+    #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux extension and Mihomo builds"]
     async fn official_singbox_to_bundled_mihomo_stable() -> TestResult {
         let (_dir, app) = fixture(KernelKind::SingBox)?;
         bundled_activation(
@@ -1150,7 +1150,7 @@ mod bundled_cases {
             second.local_addr()?.port(),
         );
         let next = previous.replace("'MATCH,Pick'", "'NETWORK,UDP,REJECT','MATCH,Pick'");
-        // sing-box requires explicit UDP rejection for the TCP-only selector.
+        // Explicitly reject UDP for this build's TCP-only selector.
         let source = if kind == KernelKind::SingBox {
             &next
         } else {

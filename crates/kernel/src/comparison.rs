@@ -1,5 +1,7 @@
 //! One user-requested comparison. Only the report crosses IPC. In particular,
 //! the target, node identity, raw version banners and build digests do not.
+#[cfg(feature = "singbox")]
+pub use crate::singbox::comparison::ProbePath;
 use crate::{bridge::SourceId, BuildIdentity, KernelKind};
 use serde::Serialize;
 use url::Url;

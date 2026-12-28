@@ -13,8 +13,7 @@ use std::{
 };
 use tauri::Manager as _;
 use zephyr_kernel::{
-    comparison::{Report, Scope},
-    singbox::comparison::ProbePath,
+    comparison::{ProbePath, Report, Scope},
     KernelKind,
 };
 use zephyr_kernel_install::recovery::BundledLaunch;

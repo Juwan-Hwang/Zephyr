@@ -84,6 +84,9 @@ it('keeps private errors and malformed banners out of the report', async () => {
     const { start, output, dismiss } = await preview();
     start.click();
     await vi.waitFor(() => expect(output.value).toBe('kernelExtOperationError'));
+    client.probeKernel.mockResolvedValueOnce({ ...result, candidate: { ...result.candidate, kind: 'xray' } });
+    start.click();
+    await vi.waitFor(() => expect(output.value).toBe('kernelExtOperationError'));
     for (const version of ['private', '1.2.3+private', '1.2.3-alpha.1+private', '1.2.3-rc.12345', '1.2.3-private']) {
         client.probeKernel.mockResolvedValueOnce({ ...result, current: { ...result.current, version } });
         start.click();

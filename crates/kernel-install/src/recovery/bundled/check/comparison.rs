@@ -8,7 +8,7 @@ use std::{
     process::{Command, Stdio},
     sync::Arc,
 };
-use zephyr_kernel::{singbox::comparison::ProbePath, BuildIdentity, KernelKind};
+use zephyr_kernel::{comparison::ProbePath, BuildIdentity, KernelKind};
 
 enum Binary {
     Bundled(Arc<BundledLaunch>),
@@ -27,6 +27,29 @@ fn require(active: &dyn Fn() -> bool) -> io::Result<()> {
     } else {
         Err(io::ErrorKind::Interrupted.into())
     }
+}
+
+// Keep the adapter's arguments, replacing only its declared configuration
+// file with the read-only descriptor inherited by this isolated process.
+fn extension_command(build: &ProbedBuild, check: bool) -> io::Result<Command> {
+    let spec = build
+        .build
+        .identity()
+        .kind
+        .extension_probe()
+        .ok_or_else(invalid)?;
+    let args = if check {
+        spec.check_args
+    } else {
+        spec.run_args
+    };
+    let (file, prefix) = args.split_last().ok_or_else(invalid)?;
+    if *file != spec.filename {
+        return Err(invalid());
+    }
+    let mut command = Command::new(build.build.executable().canonicalize()?);
+    command.args(prefix).arg(Startup::PATH);
+    Ok(command)
 }
 
 impl ProbeLaunch {
@@ -65,16 +88,15 @@ impl ProbeLaunch {
         }
         build.verify_ordinary()?;
         let bytes = path
-            .config(KernelKind::SingBox, port, secret)
+            .config(build.build.identity().kind, port, secret)
             .ok_or_else(invalid)?;
         let home = private_workspace(root, ".probe-")?;
         let config = Startup::new(&bytes)?;
-        let mut check = Command::new(build.build.executable().canonicalize()?);
+        let mut check = extension_command(&build, true)?;
         check
             .env_clear()
             .current_dir(home.path())
-            .stdin(Stdio::null())
-            .args(["check", "-c", Startup::PATH]);
+            .stdin(Stdio::null());
         crate::probe::isolated_check(&mut check, config.reader()?, active)?;
         Ok(Self {
             binary: Binary::Extension(build),
@@ -103,9 +125,7 @@ impl ProbeLaunch {
             }
             Binary::Extension(build) => {
                 build.verify_ordinary()?;
-                let mut command = Command::new(build.build.executable().canonicalize()?);
-                command.args(["run", "-c", Startup::PATH]);
-                command
+                extension_command(build, false)?
             }
         };
         command

@@ -491,7 +491,7 @@ mod tests {
     fn official_comparison_checks() -> Result<(), Box<dyn std::error::Error>> {
         use crate::{recovery::ProbeLaunch, StagedBuild};
         use std::{fs, path::PathBuf, sync::Arc};
-        use zephyr_kernel::{singbox::comparison::ProbePath, KernelKind};
+        use zephyr_kernel::{comparison::ProbePath, KernelKind};
 
         const SECRET: &str = "abcdefghijklmnopqrstuvwxyz012345";
         let assets = PathBuf::from(std::env::var_os("ZEPHYR_RELEASE_DIR").ok_or("release dir")?);

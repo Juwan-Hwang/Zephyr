@@ -15,8 +15,7 @@ use std::{
 };
 use tokio::time::{sleep, timeout_at, Instant};
 use zephyr_kernel::{
-    comparison::{Pair, Report, Scope, MAX_REPLY},
-    singbox::comparison::ProbePath,
+    comparison::{Pair, ProbePath, Report, Scope, MAX_REPLY},
     ClashRequest, KernelKind,
 };
 use zephyr_kernel_install::{
