@@ -1,5 +1,6 @@
 """Observe one Linux GUI transition with independent loopback traffic."""
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 import subprocess
@@ -8,7 +9,7 @@ import time
 
 from baseline import clock, confirmed, coverage, handoff, tick
 from idle_tree import executable_digest, identity, sample, tree
-from loopback import receiver, request, tunnel
+from loopback import TIMEOUT, receiver, request, tunnel
 from traffic import listener
 
 
@@ -23,11 +24,30 @@ def snapshot(root, proxy, scenario):
     return {**info, 'kernel': kernel, 'usage': usage}, members[root]
 
 
+def window(rows, begin, sent, ack, stop):
+    if not any(r['end'] <= begin and r['route'] == 'A' for r in rows):
+        return 'MissingBeforePreparation'
+    return coverage(rows, sent, ack, stop)
+
+
+def receiver_error(row):
+    # The original persistent A tunnel is not a tick. A timed-out request
+    # may have reached its receiver even without a reply at the client.
+    routes = Counter(r['route'] for r in row['requests'])
+    expected = (1 + routes['A'], routes['B'], routes['D'])
+    actual = (row['old_connections'], row['new_connections'], row['bypass'])
+    if any(count < minimum for count, minimum in zip(actual, expected)):
+        return 'MissingReceiver'
+    if not row['failures'] and actual != expected:
+        return 'UnexpectedTraffic'
+    return None
+
+
 def observe(proxy, dest, action):
     pending = []
     stop = threading.Event()
     failure = None
-    prepared = sent = None
+    begin = prepared = sent = None
     survived = False
     with tunnel(proxy, dest) as old:
         if request(old) != 'A':
@@ -35,6 +55,12 @@ def observe(proxy, dest, action):
         worker = threading.Thread(target=tick, args=(proxy, dest, pending, stop))
         worker.start()
         try:
+            stage = 'warmup'
+            until = time.monotonic() + TIMEOUT
+            while not any(f.done() and f.result()['route'] == 'A' for f in tuple(pending)):
+                if time.monotonic() >= until:
+                    raise TimeoutError
+                time.sleep(0.005)
             time.sleep(0.12)
             begin = clock()
             stage = 'prepare'
@@ -74,7 +100,7 @@ def observe(proxy, dest, action):
                   preparation_failures=sum(begin <= r['end'] < sent and r['route'] != 'A'
                                            for r in rows),
                   timeouts=sum(r['failure'] == 'TimeoutError' for r in rows))
-    invalid = coverage(rows, sent, ack, stopped)
+    invalid = window(rows, begin, sent, ack, stopped)
     if invalid or ack > deadline:
         result['sampling_error'] = invalid or 'LateAck'
     return result
@@ -94,9 +120,8 @@ def measure(root, proxy, old_port, new_port, scenario, action):
             row['ownership_error'] = type(error).__name__
         row.update(before=before, bypass=direct.connections, rejected=a.rejected + b.rejected,
                    old_connections=a.connections, new_connections=b.connections)
-        if not row['failures'] and (a.connections != 1 + sum(r['route'] == 'A' for r in row['requests'])
-                                    or b.connections != sum(r['route'] == 'B' for r in row['requests'])):
-            row['sampling_error'] = 'UnexpectedTraffic'
+        if invalid := receiver_error(row):
+            row.setdefault('sampling_error', invalid)
         return row
 
 

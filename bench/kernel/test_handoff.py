@@ -10,7 +10,7 @@ import tomllib
 import unittest
 from unittest.mock import patch
 
-from baseline import config, handoff, PERIOD, replace
+from baseline import config, handoff, PERIOD, replace, tick
 from desktop_handoff import drive
 from handoff import failed, measure
 from handoff_report import check, report
@@ -61,7 +61,7 @@ class Batch(unittest.TestCase):
         return dict(handoff(requests, sent, sent + 1000, sent + 10_000_000_000),
                     before=dict(identity, kernel='d'*64, usage=dict(usage, at_ns=start)),
                     after=dict(identity, kernel='e'*64, usage=dict(usage, at_ns=start + 7 * PERIOD)),
-                    begin=start + PERIOD, prepared=sent - PERIOD, stopped=start + 6 * PERIOD,
+                    begin=start + PERIOD + 1000, prepared=sent - PERIOD + 1000, stopped=start + 6 * PERIOD,
                     prepare_ms=20, ack_ms=0.001, old_connections=3, new_connections=3-int(lost),
                     timeouts=int(lost), bypass=0, rejected=0, survived=not lost, preparation_failures=0)
 
@@ -70,6 +70,27 @@ class Batch(unittest.TestCase):
         self.assertEqual((data['survived'], data['failed_rounds'], data['timeouts']), (28, 2, 2))
         self.assertEqual(data['all']['gap_ms']['p95'], 40)
         self.assertEqual(data['success']['gap_ms']['p95'], 20)
+
+    def test_cannot_truncate_the_window_before_preparation(self):
+        row = self.trial(1)
+        row['requests'].pop(0)
+        row['old_connections'] -= 1
+        with self.assertRaisesRegex(ValueError, 'sampling error'):
+            check(row)
+
+    def test_receiver_evidence_required_even_on_loss_or_bypass(self):
+        row = self.trial(1, lost=True)
+        check(dict(row, new_connections=row['new_connections'] + 1))
+        for key in ('old_connections', 'new_connections'):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'receiver'):
+                check(dict(row, **{key: 0}))
+        row = self.trial(1)
+        row['requests'][1]['route'] = 'D'
+        row.update(handoff(row['requests'], row['sent'], row['acknowledged'], row['deadline']),
+                   old_connections=2, preparation_failures=1)
+        with self.assertRaisesRegex(ValueError, 'receiver'):
+            check(row)
+        check(dict(row, bypass=1))
 
     def test_short_repeated_mismatched_and_edited_trials_are_invalid(self):
         rows = [self.trial(i) for i in range(1, 30)]
@@ -121,7 +142,13 @@ class Handoff(unittest.TestCase):
 
                 with self.subTest(during=during), run(home, [binary, '-d', '.', '-f', 'config.yaml'],
                                                        control, mixed) as process:
-                    row = measure(Path('/proc') / str(process.pid), mixed, old, new, scenario, action)
+                    def delayed(*args):
+                        time.sleep(0.2)
+                        tick(*args)
+
+                    with patch('handoff.tick', delayed if during == 'A' else tick):
+                        row = measure(Path('/proc') / str(process.pid), mixed, old, new, scenario, action)
+                    self.assertLessEqual(row['requests'][0]['end'], row['begin'])
                     self.assertTrue(row['survived'])
                     self.assertNotIn('ownership_error', row)
                     if during == 'cancel':

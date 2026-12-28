@@ -4,8 +4,8 @@ import json
 from pathlib import Path
 import re
 
-from baseline import coverage, handoff
-from handoff import failed
+from baseline import handoff
+from handoff import failed, receiver_error, window
 from idle_tree import validate_readings
 
 
@@ -46,11 +46,11 @@ def check(row):
                   timeouts=sum(r['failure'] == 'TimeoutError' for r in rows))
     if any(row.get(k) != result.get(k) for k in (*result, 'error', 'gap_ms', 'reload_ms')):
         raise ValueError('contradictory timings')
-    invalid = coverage(rows, sent, ack, stop)
+    invalid = window(rows, begin, sent, ack, stop)
     if (invalid or ack > result['deadline']) and not row.get('sampling_error'):
         raise ValueError('unreported sampling error')
-    if not failed(row) and (row['old_connections'] != 1 + sum(r['route'] == 'A' for r in rows)
-                            or row['new_connections'] != sum(r['route'] == 'B' for r in rows)):
+    issue = receiver_error(row)
+    if issue == 'MissingReceiver' or (issue and not failed(row)):
         raise ValueError('missing receiver evidence')
     identity = {k: before[k] for k in ('session', 'scenario', 'hz', 'build')}
     return dict(identity, old_kernel=before['kernel'], new_kernel=after['kernel']), start, end
