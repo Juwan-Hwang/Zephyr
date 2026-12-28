@@ -321,11 +321,23 @@ impl Process {
         self.requested = true;
         #[cfg(unix)]
         if graceful && unix::request_stop(&self.child) {
-            for _ in 0..5 {
-                std::thread::sleep(Duration::from_millis(100));
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            #[cfg(target_os = "linux")]
+            linux::wait_for_exit(
+                self.child.id(),
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            );
+            let mut pause = Duration::from_millis(2);
+            loop {
                 if self.try_wait()?.is_some() {
                     return Ok(());
                 }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(pause.min(remaining));
+                pause = (pause * 2).min(Duration::from_millis(50));
             }
         }
         #[cfg(not(unix))]
@@ -1099,6 +1111,34 @@ mod tests {
         let mut child = command.spawn().unwrap();
         let input = child.stdin.take().unwrap();
         (child.into(), input)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn graceful_retirement_reaps_the_handler_exit_once() -> std::io::Result<()> {
+        use std::io::Read as _;
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "trap 'exit 23' TERM; printf r; while :; do read line; done",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        Supervisor::configure(&mut command);
+        let mut process = command.spawn()?;
+        let _input = process.stdin.take().unwrap();
+        let mut output = process.stdout.take().unwrap();
+        let child = ManagedChild::from(process);
+        let (supervisor, mut exits) = Supervisor::channel();
+        supervisor.register(&child, ProcessOwner::primary(52), Kernel::default(), None);
+        output.read_exact(&mut [0])?;
+        child.terminate()?;
+        let report = exits.try_recv().unwrap().report;
+        assert!(report.requested);
+        assert_eq!(report.code, Some(23));
+        assert!(exits.try_recv().is_err());
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

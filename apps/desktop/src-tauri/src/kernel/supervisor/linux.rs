@@ -203,6 +203,25 @@ pub(super) fn pidfd(pid: u32) -> Option<OwnedFd> {
     Some(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
+/// Wait for a hint only. The process owner still reaps through Child and
+/// publishes the exit once, even when its async monitor wakes concurrently.
+pub(super) fn wait_for_exit(pid: u32, timeout: std::time::Duration) {
+    use std::os::fd::AsRawFd as _;
+
+    let Some(handle) = pidfd(pid) else {
+        return;
+    };
+    let mut descriptor = libc::pollfd {
+        fd: handle.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: descriptor is one writable pollfd and handle stays open for
+    // the call. EINTR and unsupported poll fall back to bounded try_wait.
+    unsafe { libc::poll(&raw mut descriptor, 1, millis) };
+}
+
 /// A bind conflict may be handed off only if the exact listening sockets
 /// belong to the child we are about to retire. Never connect to the port or
 /// infer ownership from the address in the previous configuration.
