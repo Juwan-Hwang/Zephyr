@@ -4,6 +4,8 @@ use std::io::{BufRead as _, BufReader};
 use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::path::Path;
 
+pub(crate) mod tun;
+
 // PR_SET_PDEATHSIG refers to the creating *thread*. A runtime worker can
 // retire long before the application exits. Keep one process-wide creator
 // asleep on a channel, and send only the final spawn and handle registration

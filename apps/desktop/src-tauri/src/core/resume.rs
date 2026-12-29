@@ -163,7 +163,39 @@ impl Wake {
         Some(())
     }
 
-    async fn proxy_current(&self, app: &AppHandle, state: &CoreState) -> bool {
+    #[cfg(target_os = "linux")]
+    async fn routes_current(&self, state: &CoreState) -> bool {
+        let text = Arc::clone(&self.text);
+        let owner = state
+            .0
+            .lock()
+            .ok()
+            .and_then(|core| core.process()?.identity());
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::task::spawn_blocking(move || {
+                if !zephyr_core::config::tun::extract_tun_enabled_from_yaml(text.delivered()) {
+                    return Some(());
+                }
+                crate::kernel::supervisor::linux::tun::sample(owner?)
+            }),
+        )
+        .await;
+        self.current(state) && matches!(result, Ok(Ok(Some(()))))
+    }
+
+    async fn network_current(&self, app: &AppHandle, state: &CoreState) -> bool {
+        #[cfg(target_os = "linux")]
+        if !self.routes_current(state).await {
+            if self.current(state) {
+                crate::emit_warn!(
+                    System,
+                    SYS_RESUMED_HEALTH_CHECK,
+                    "TUN ownership, dual-stack routes or resolver routes unconfirmed, keeping current process"
+                );
+            }
+            return false;
+        }
         let handle = app.clone();
         let proxy = self.proxy;
         let checked = tokio::time::timeout(
@@ -264,7 +296,7 @@ async fn check(app: &AppHandle, state: &CoreState, revision: u64) -> Option<Wake
         }
         match wake.probe(state).await {
             Health::Verified => {
-                if !wake.proxy_current(app, state).await {
+                if !wake.network_current(app, state).await {
                     return None;
                 }
                 crate::emit_info!(
@@ -282,7 +314,7 @@ async fn check(app: &AppHandle, state: &CoreState, revision: u64) -> Option<Wake
         return None;
     }
     if stalls == 3 {
-        return wake.proxy_current(app, state).await.then_some(wake);
+        return wake.network_current(app, state).await.then_some(wake);
     }
     crate::emit_warn!(
         System,
