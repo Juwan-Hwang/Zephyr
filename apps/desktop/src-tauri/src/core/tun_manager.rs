@@ -161,11 +161,15 @@ pub(crate) async fn apply_runtime_tun(
         #[cfg(target_os = "linux")]
         crate::kernel::supervisor::federation::require_standalone(host)?;
         let state = host.state::<super::CoreState>();
-        send_tun_patch(&state, writer, enable, || {
+        let result = send_tun_patch(&state, writer, enable, || {
             crate::speed_test::speed_test_cancel(None);
             crate::speed_test::lookup_exit_ip_cancel();
             crate::speed_test::notify_reloaded(host);
-        })
+        });
+        if result.is_ok() || result.as_ref().is_err_and(|error| error == TUN_UNKNOWN) {
+            schedule_tun_refresh(host);
+        }
+        result
     })
     .await
     .map_err(|error| match error.as_str() {
@@ -173,6 +177,15 @@ pub(crate) async fn apply_runtime_tun(
         commands::STALE_WRITE => TUN_RETIRED.to_owned(),
         _ => tun_config_lock_error(&error),
     })
+}
+
+// The webview can vanish before the IPC returns. Queue the repaint from the
+// native worker, but never wait for the menu thread under the lifecycle locks.
+fn schedule_tun_refresh(host: &AppHandle) {
+    let app = host.clone();
+    drop(tauri::async_runtime::spawn_blocking(move || {
+        refresh_tray_after_reconcile(&app);
+    }));
 }
 
 /// TUN state the running core has confirmed after an override hot-reload,
@@ -1118,6 +1131,7 @@ mod tests {
 
     #[test]
     fn acknowledged_tun_hides_prior_facts_until_native_readback() {
+        use crate::tray::TrayTun;
         use zephyr_kernel::control::{Fact, RuntimeFacts};
         let mut core = super::super::CoreData::new();
         core.set_confirmed_runtime_config(Some("tun: {enable: false}".to_owned()));
@@ -1128,12 +1142,16 @@ mod tests {
         let run = core.run_ref().unwrap();
         let state = super::super::CoreState(std::sync::Mutex::new(core));
         let facts = || state.0.lock().unwrap().runtime_facts().tun_enabled;
+        let tray = || TrayTun::snapshot(&state.0.lock().unwrap(), true);
+        assert_eq!(tray(), TrayTun::Running);
         for value in [Some(true), None, Some(false)] {
             let observed = acknowledged_tun(&state, run, || {
                 assert_eq!(facts(), Fact::Unknown);
+                assert_eq!(tray(), TrayTun::Patched(None));
                 value
             });
             assert_eq!(observed, Ok(value));
+            assert_eq!(tray(), TrayTun::Patched(value));
             assert_eq!(facts(), value.map_or(Fact::Unknown, Fact::Kernel));
             assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
         }
@@ -1146,6 +1164,7 @@ mod tests {
             Some(true)
         });
         assert_eq!(retired.unwrap_err(), TUN_RETIRED);
+        assert_eq!(tray(), TrayTun::Running);
         assert!(state
             .0
             .lock()
@@ -1193,6 +1212,10 @@ mod tests {
                 assert_eq!(observed, Ok(Some(enable)));
                 let core = state.0.lock().unwrap();
                 assert_eq!(core.runtime_facts().tun_enabled.confirmed(), Some(enable));
+                assert_eq!(
+                    crate::tray::TrayTun::snapshot(&core, true),
+                    crate::tray::TrayTun::Patched(Some(enable))
+                );
                 assert_eq!(Capture::read(&core).is_some(), !enable);
                 drop(core);
                 assert_eq!(interfaces(), 1 + usize::from(enable));
@@ -2168,6 +2191,7 @@ pub(crate) async fn record_tun_enabled(
                 .as_mut()
                 .ok_or(TUN_RETIRED)?
                 .record_tun_patch(Some(actual));
+            schedule_tun_refresh(host);
             if actual != enable {
                 return Err(UNKNOWN.to_owned());
             }

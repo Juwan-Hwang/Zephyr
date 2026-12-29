@@ -22,8 +22,26 @@
     clippy::panic
 )]
 mod tests {
-    use super::super::{format_proxy_env, resolve_proxy_format};
+    use super::super::{format_proxy_env, resolve_proxy_format, tun_item_label, TrayTun};
     use crate::core_manager::core::{ProxyEndpoint, ProxyScheme};
+
+    #[test]
+    fn tun_menu_never_guesses_a_pending_patch_from_stale_preferences() {
+        use crate::core_manager::core::CoreData;
+        for saved in [false, true] {
+            let shown = |tun: TrayTun| tun.resolve(|| Some(!saved), || saved);
+            assert_eq!(shown(TrayTun::Stopped), Some(saved));
+            assert_eq!(shown(TrayTun::Running), Some(!saved));
+            for value in [None, Some(false), Some(true)] {
+                assert_eq!(shown(TrayTun::Patched(value)), value);
+            }
+            let mut core = CoreData::new();
+            core.mark_runtime_reload_unconfirmed();
+            assert_eq!(shown(TrayTun::snapshot(&core, true)), None);
+            assert_eq!(shown(TrayTun::snapshot(&core, false)), Some(saved));
+        }
+        assert_eq!(tun_item_label("TUN", None), "? TUN");
+    }
 
     /// The listener these snapshots describe: an HTTP mixed-port endpoint.
     const HTTP_ENDPOINT: ProxyEndpoint = ProxyEndpoint {
