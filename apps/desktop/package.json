@@ -12,8 +12,10 @@
     "dev:uno": "pnpm run copy-tokens && unocss --config ./uno.config.js --watch",
     "build:css": "pnpm run copy-shared && pnpm run build:tokens && pnpm run build:uno",
     "build:cm6": "node scripts/build-cm6.mjs",
-    "build:frontend": "pnpm run build:css && pnpm run build:cm6",
-    "dev:frontend": "pnpm run build:cm6 && pnpm run dev:css",
+    "build:lenis": "node scripts/build-lenis.mjs",
+    "build:bundles": "pnpm run build:cm6 && pnpm run build:lenis",
+    "build:frontend": "pnpm run build:css && pnpm run build:bundles",
+    "dev:frontend": "pnpm run build:bundles && pnpm run dev:css",
     "dev:css": "pnpm run copy-shared && pnpm run build:tokens && pnpm run dev:uno",
     "lint": "eslint .",
     "test": "vitest run",
@@ -29,7 +31,8 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.2",
     "@tauri-apps/plugin-autostart": "2.7.0",
-    "@zephyr/shared": "workspace:*"
+    "@zephyr/shared": "workspace:*",
+    "lenis": "^1.3.32"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",

@@ -40,6 +40,7 @@ import { holdWidth, holdWidthSoon, releaseWidth } from './reserve-width.js';
 import { updateModeUI } from './modes.js';
 import { openUnlockForNode, openUnlockCompare, isUnlockLeaf, UNLOCK_ACTION_ICON } from './unlock/entry.js';
 import { reconcileUnlockResults } from './unlock/runner.js';
+import { tweenText, settleTween } from '../utils/number-tween.js';
 import { onSpeedTestChange, speedOf, reconcileSpeedResults, isSpeedTestRunning, isSpeedTestBusy, speedTestProgress, speedTestFraction, startSpeedTest, stopSpeedTest, sortBySpeed, readSpeedTestSettings, maxTrafficBytes } from './speed-test.js';
 
 /**
@@ -2452,10 +2453,10 @@ function applyNodeLatency(name, delay) {
     if (!latVal) return;
     const card = latVal.closest('.glass-card');
     if (ok) {
-        latVal.textContent = `${delay}ms`;
+        tweenText(/** @type {HTMLElement} */ (latVal), `${delay}ms`);
         latVal.className = `text-xs tabular-nums font-semibold ${getDelayColorClass(delay)}`;
     } else {
-        latVal.textContent = /** @type {any} */ (translations)[currentLang]?.timeout || 'Timeout';
+        tweenText(/** @type {HTMLElement} */ (latVal), /** @type {any} */ (translations)[currentLang]?.timeout || 'Timeout');
         latVal.className = 'text-xs tabular-nums font-semibold text-[var(--text-tertiary)]';
     }
     setCardDelayTier(card, value);
@@ -3871,7 +3872,10 @@ async function updateProxiesInPlace(container, proxies, data, current, canApply 
             const latVal = card.querySelector('[id^="latency-"]');
             if (latVal && wrapper.dataset.pending !== '1') {
                 latVal.className = `text-xs tabular-nums font-semibold ${delayColor}`;
-                latVal.textContent = !isInvalidDelay(shownDelay) ? `${shownDelay}ms` : (shownDelay === null ? '--' : (/** @type {any} */ (translations)[currentLang].timeout || 'Timeout'));
+                let latText = `${shownDelay}ms`;
+                if (shownDelay === null) latText = '--';
+                else if (isInvalidDelay(shownDelay)) latText = /** @type {any} */ (translations)[currentLang].timeout || 'Timeout';
+                tweenText(/** @type {HTMLElement} */ (latVal), latText);
                 setCardDelayTier(card, shownDelay);
             }
 
@@ -4044,7 +4048,9 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
             (/** @type {HTMLElement} */ (card)).dataset.latency = String(DELAY_INFINITE);
         } else {
             latVal.className = `text-xs tabular-nums font-semibold ${delayColor}`;
-            latVal.textContent = !isInvalidDelay(lastDelay) ? `${lastDelay}ms` : (lastDelay === null ? '--' : (/** @type {any} */ (translations)[currentLang].timeout || 'Timeout'));
+            // Through tweenText (the card is detached, so it lands at once) so
+            // the next measurement glides from this figure.
+            tweenText(latVal, !isInvalidDelay(lastDelay) ? `${lastDelay}ms` : (lastDelay === null ? '--' : (/** @type {any} */ (translations)[currentLang].timeout || 'Timeout')));
         }
         // Re-test just this node (hover/focus reveals it); never switches the node.
         const retest = document.createElement('button');
@@ -4139,6 +4145,8 @@ function buildProxyWrappers(container, proxies, data, current, mainGroup) {
             // Switching a node and a running latency test are independent: the test keeps going.
 
             card.classList.add('opacity-50', 'pointer-events-none');
+            // A latency glide in flight would be saved half-way: land it first.
+            settleTween(/** @type {HTMLElement | null} */ (latVal));
             const originalLatContent = latVal ? latVal.innerHTML : '';
             if (latVal) {
                 // eslint-disable-next-line no-unsanitized/property -- static SVG constant
@@ -5270,10 +5278,12 @@ function paintLiveFigure(wrapper, card, shownDelay, sortDelay) {
     const text = invalid ? (/** @type {any} */ (translations)[currentLang]?.timeout || 'Timeout') : `${shownDelay}ms`;
     // The classes the render gives the figure, so the two never toggle each other.
     const cls = `text-xs tabular-nums font-semibold ${getDelayColorClass(invalid ? 0 : shownDelay)}`;
-    if (latVal && (latVal.textContent !== text || latVal.className !== cls)) {
-        latVal.textContent = text;
+    if (latVal instanceof HTMLElement) {
+        if (latVal.textContent !== text || latVal.className !== cls) changed = true;
         latVal.className = cls;
-        changed = true;
+        // Always through tweenText, also when the text already reads `text`:
+        // a glide toward an older figure must not land over this one.
+        tweenText(latVal, text);
     }
     const dot = card.querySelector('.delay-dot');
     if (dot instanceof HTMLElement && dot.dataset.tier !== getDelayTier(value)) {
