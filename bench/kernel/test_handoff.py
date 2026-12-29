@@ -95,10 +95,38 @@ class Batch(unittest.TestCase):
                     timeouts=int(lost), bypass=0, rejected=0, survived=not lost, preparation_failures=0)
 
     def test_survival_and_timeouts_are_separate_from_success_timings(self):
-        data = report([self.trial(i, i > 28) for i in range(1, 31)])
+        data = report([self.trial(i, i > 28) for i in range(1, 31)], linux_unprivileged=True)
         self.assertEqual((data['survived'], data['failed_rounds'], data['timeouts']), (28, 2, 2))
         self.assertEqual(data['all']['gap_ms']['p95'], 40)
         self.assertEqual(data['success']['gap_ms']['p95'], 20)
+        self.assertEqual((data['lost_flows'], data['requests'], data['sampling_errors']), (2, 150, 0))
+        self.assertEqual((data['endpoint_rss_max_kib'], data['endpoint_pss_max_kib']), (100, 50))
+        self.assertFalse(data['linux_unprivileged']['passed'])
+
+    def test_first_response_target_is_independent_of_gap_and_inclusive(self):
+        def slow(index, extra):
+            row = self.trial(index * 10)
+            sent = row['sent']
+            requests = row['requests'][:2]
+            for i in range(53):
+                due = sent + i * PERIOD
+                requests.append(dict(due=due, start=due, end=due + extra,
+                                     route='A' if i < 50 else 'B', failure=None))
+            ack = sent + 50 * PERIOD
+            row.update(handoff(requests, sent, ack, row['deadline']), ack_ms=1000,
+                       stopped=ack + 3 * PERIOD, old_connections=53)
+            row['after']['usage']['at_ns'] = row['stopped'] + PERIOD
+            return row
+
+        rows = [slow(i, int(i == 30)) for i in range(1, 31)]
+        self.assertNotIn('linux_unprivileged', report(rows))
+        self.assertTrue(report(rows, linux_unprivileged=True)['linux_unprivileged']['passed'])
+        rows[-2] = slow(29, 1)
+        result = report(rows, linux_unprivileged=True)
+        self.assertEqual(result['failed_rounds'], 0)
+        self.assertEqual(result['all']['gap_ms']['p95'], 20)
+        self.assertFalse(result['linux_unprivileged']['passed'])
+        self.assertEqual(result['linux_unprivileged']['exceeded'], ['reload_ms'])
 
     def test_driver_failure_preserves_the_row_but_invalidates_the_batch(self):
         rows = [self.trial(i) for i in range(1, 31)]

@@ -61,7 +61,7 @@ def check(row):
     return dict(identity, old_kernel=before['kernel'], new_kernel=after['kernel']), start, end
 
 
-def report(rows):
+def report(rows, *, linux_unprivileged=False):
     identity = None
     previous = 0
     for row in rows:
@@ -82,23 +82,46 @@ def report(rows):
     good = [row for row in rows if not failed(row)]
     counts = {k: sum(row[k] for row in rows) for k in ('failures', 'timeouts', 'preparation_failures',
                                                       'survived', 'bypass', 'rejected')}
-    return dict(counts, **identity, rounds=len(rows), failed_rounds=len(rows) - len(good),
-                reload_timeouts=sum(row.get('error') == 'ReloadTimeout' for row in rows),
-                late_responses=sum('late_reload_ms' in row for row in rows),
-                late_acks=sum(row['acknowledged'] > row['deadline'] for row in rows),
-                all=stats(rows), success=stats(good))
+    # A replacement process has independent CPU counters. Only memory is
+    # comparable between these endpoint snapshots, not a CPU time difference.
+    usage = [row[stage]['usage'] for row in rows for stage in ('before', 'after')]
+    result = dict(counts, **identity, rounds=len(rows), failed_rounds=len(rows) - len(good),
+                  lost_flows=len(rows) - counts['survived'],
+                  requests=sum(len(row['requests']) for row in rows),
+                  sampling_errors=sum(bool(row.get('sampling_error')) for row in rows),
+                  reload_timeouts=sum(row.get('error') == 'ReloadTimeout' for row in rows),
+                  late_responses=sum('late_reload_ms' in row for row in rows),
+                  late_acks=sum(row['acknowledged'] > row['deadline'] for row in rows),
+                  endpoint_rss_max_kib=max(u['rss_kib'] for u in usage),
+                  endpoint_pss_max_kib=max(u['pss_kib'] for u in usage),
+                  all=stats(rows), success=stats(good))
+    if linux_unprivileged:
+        # A working old core can mask a slow commit in gap_ms alone. Include
+        # both clocks, and never infer a pass from the successful subset.
+        timings = ('reload_ms', 'gap_ms')
+        incomplete = any(key not in row for row in rows for key in timings)
+        exceeded = [key for key in timings if result['all'][key] and result['all'][key]['p95'] > 1000]
+        result['linux_unprivileged'] = dict(limit_ms=1000, exceeded=exceeded,
+                                            complete=not incomplete, passed=not (
+                                                incomplete or exceeded or result['failed_rounds']))
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--linux-unprivileged', action='store_true',
+                        help='also require warm p95 <= 1 s on Linux without TUN or privileged services')
     parser.add_argument('trials', type=Path, nargs='+')
     args = parser.parse_args()
     try:
-        result = report([json.loads(path.read_bytes()) for path in args.trials])
+        result = report([json.loads(path.read_bytes()) for path in args.trials],
+                        linux_unprivileged=args.linux_unprivileged)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         print(json.dumps({'handoff': 'invalid'}))
         return 2
     print(json.dumps(result))
+    if args.linux_unprivileged:
+        return int(not result['linux_unprivileged']['passed'])
     return int(result['failed_rounds'] > 0)
 
 

@@ -76,6 +76,8 @@ python3 -B bench/kernel/handoff.py "$PID" --proxy "$PROXY" --old "$OLD" --new "$
 
 将同一场景同一次开机的轮次按时间顺序传给 `python3 -B bench/kernel/handoff_report.py "$LOG_DIR"/trial-*.json`（文件名数字补零）。复核前后构建、单调时钟、逐次应答与接收次数；原始证据缺失、驱动异常或不足 30 轮退出 2，不得删去后重算。单列所有可测轮次及无失败轮次的 p50/p95、失败请求、超时与存活数；任一失败退出 1。此工具不做跨平台预算判定。
 
+仅对 Linux 非特权、无 TUN 的热切换，在复算时加 `--linux-unprivileged`。提交至新首答、旧末答至新首答两项均要求全部轮次 p95 ≤1 秒。旧核继续应答可能掩盖提交过慢，两者不可互代。任一超限、迟到、漏采、丢流或失败均退出 1；原始证据无效仍退出 2。`lost_flows` 为原长连接未存活轮数，`failures` 为失败请求数。内存只取交接前后快照最大值，并非整个交接期峰值；进程替换后不能将两次累计 CPU 直接相减。其他平台和模式单列基线，不套用此目标。
+
 ### Zephyr 宿主实核夹具
 
 `desktop_handoff.py` 单独测量桌面后端，不包含 WebView、对话框或点击时间，不能当成 GUI 排名。`DESKTOP_TEST` 指向 Linux 桌面 `cargo test -p Zephyr --lib --no-run` 生成的测试程序。`ZEPHYR_RELEASE_DIR` 须含清单固定的本机 mihomo 归档和解出的 `mihomo`，以及选定扩展的原始归档。使用支持匿名临时文件的隔离 `TMPDIR`，每轮自动创建独立 XDG 目录。分别以 `sing-box` 和 `xray` 为来源，切换到带有 Mihomo 覆盖和已记忆选择的另一配置。
