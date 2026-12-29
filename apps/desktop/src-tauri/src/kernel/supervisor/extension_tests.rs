@@ -1242,6 +1242,19 @@ fn check_managed_foreground(
     Ok(sample)
 }
 
+fn check_native_handoff(
+    state: &std::sync::Mutex<crate::core_manager::CoreData>,
+    previous: &super::foreground::Capture,
+) -> super::observe::ExtensionWake {
+    let wake =
+        super::observe::ExtensionWake::capture(&state.lock().unwrap(), super::network::revision())
+            .unwrap();
+    assert!(tokio::runtime::Handle::current().block_on(wake.probe(deadline())));
+    assert!(!previous.current(&state.lock().unwrap()));
+    assert!(previous.delivered(deadline()).is_none());
+    wake
+}
+
 fn check_retired_wake(
     state: &std::sync::Mutex<crate::core_manager::CoreData>,
     wake: &super::observe::ExtensionWake,
@@ -2016,14 +2029,7 @@ async fn managed_handoff(fake_ip: bool) -> TestResult {
         let trial_snapshot = trial.snapshot;
         let pid = trial.child.identity();
         displaced.publish_replacing(trial, (), fallback)?;
-        let native_wake = super::observe::ExtensionWake::capture(
-            &state.lock().unwrap(),
-            super::network::revision(),
-        )
-        .unwrap();
-        assert!(runtime.block_on(native_wake.probe(deadline())));
-        assert!(!sample.current(&state.lock().unwrap()));
-        assert!(sample.delivered(deadline()).is_none());
+        let native_wake = check_native_handoff(&state, &sample);
         let trial_stop = state
             .lock()
             .unwrap()

@@ -36,8 +36,8 @@ fn device(owner: OwnedPid) -> Option<Device> {
         return None;
     }
     let mut found = None;
-    for fd in fs::read_dir(format!("{directory}/fd")).ok()? {
-        let fd = fd.ok()?;
+    for entry in fs::read_dir(format!("{directory}/fd")).ok()? {
+        let fd = entry.ok()?;
         if !fs::read_link(fd.path()).is_ok_and(|p| p == Path::new("/dev/net/tun")) {
             continue;
         }
@@ -150,7 +150,7 @@ fn routes(device: &str, servers: &[IpAddr]) -> Option<()> {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             _ => {
                 let _ = child.kill();
