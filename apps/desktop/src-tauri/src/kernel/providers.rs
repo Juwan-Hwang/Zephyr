@@ -601,6 +601,9 @@ mod tests {
     use std::fs;
     use zephyr_kernel::managed::ProviderFormat;
 
+    #[cfg(target_os = "linux")]
+    mod continuity;
+
     #[tokio::test]
     async fn http_size_errors_retain_only_the_waiting_declaration() -> std::io::Result<()> {
         use managed::ProviderRef;
@@ -810,7 +813,7 @@ mod tests {
             selections: Selections::default(),
         });
         let body = r#"{"version":3,"rules":[{"domain":["remote.invalid"]}]}"#;
-        let receive = async move {
+        let receive = async {
             let (mut conn, _) = server.accept().await?;
             let mut request = [0; 2048];
             let _count = conn.read(&mut request).await?;
@@ -854,7 +857,8 @@ mod tests {
             fs::read(checked.working_directory().join(path))?,
             body.as_bytes()
         );
-        // Server is gone. This must be a fresh hit, while the file must be reread.
+        // A second request would have no responder. This must be a fresh hit,
+        // while the file must be reread.
         let probe = || VerifiedBuild::open(home.path(), kind)?.probe();
         let second = store
             .check(
@@ -898,7 +902,11 @@ mod tests {
             healthy: true,
             repair_pending: false,
         };
+        #[cfg(target_os = "linux")]
+        let mut same = Box::pin(continuity::exercise(&server, &policy, &second, refresh())).await?;
+        #[cfg(not(target_os = "linux"))]
         let mut same = refresh().await.map_err(|e| format!("warm {e:?}"))?;
+        drop(server);
         // Expire the old sample and fetch identical bytes once. Exercise the
         // retention decision itself and verify the next offline read is fresh.
         let rule = first.audited().manifest().keys().next().ok_or("rule key")?;
