@@ -269,7 +269,7 @@ impl Targets {
         Ok((quiet, ta.min(tb), ta.max(tb)))
     }
 
-    async fn reactivate(&self, old: &mut TcpStream) -> Result<u128> {
+    async fn reactivate(&self, old: &mut TcpStream) -> Result<(TcpStream, u128)> {
         let before = self.arrivals.extra.load(Ordering::SeqCst);
         let started = Instant::now();
         let (response, existing) = tokio::join!(
@@ -280,9 +280,9 @@ impl Targets {
             ping(old, b'N')
         );
         existing?;
-        drop(response.0?);
+        let stream = response.0?;
         assert_eq!(self.arrivals.extra.load(Ordering::SeqCst), before + 1);
-        Ok(response.1.as_micros())
+        Ok((stream, response.1.as_micros()))
     }
 
     async fn config(&self, count: usize, ip: Ipv4Addr, selection: bool) -> io::Result<String> {
@@ -396,13 +396,11 @@ async fn exercise(
     }
     drop(helper);
     let reclaim = std::env::var_os("ZEPHYR_VERIFY_RECLAIM").is_some();
-    if reclaim {
+    let reactivation = if reclaim {
         sleep(Duration::from_secs(62)).await;
         ping(&mut quiet, b'R').await?;
         ping(&mut old, b'N').await?;
-    }
-    drop(quiet);
-    let reactivation = if reclaim {
+        drop(quiet);
         let closed = Instant::now();
         let mut idle_peak = 0;
         timeout(Duration::from_secs(70), async {
@@ -424,14 +422,17 @@ async fn exercise(
         sample["idle_rss_kib"] = idle_peak.into();
         sample["helpers_reclaimed"] = 0.into();
         sample["release_ms"] = serde_json::json!(closed.elapsed().as_millis());
-        let measured = targets.native_during(targets.reactivate(&mut old)).await?;
+        let ((stream, micros), requests) =
+            targets.native_during(targets.reactivate(&mut old)).await?;
+        quiet = stream;
         ping(&mut old, b'N').await?;
-        Some(measured)
+        Some((micros, requests))
     } else {
         None
     };
+    ping(&mut quiet, b'R').await?;
     let (recovery_ms, native_requests) = targets
-        .native_during(exercise_crash(supervisor, targets, &mut old))
+        .native_during(exercise_crash(supervisor, targets, &mut old, &mut quiet))
         .await?;
     targets.native_pair(&mut old).await?;
     sample["traffic"] = serde_json::json!({"cold_pair_ms":pair.as_millis(),"warm_us":warm_us,
@@ -444,26 +445,30 @@ async fn exercise(
     Ok(sample)
 }
 
+async fn disconnected(stream: &mut TcpStream) -> io::Result<bool> {
+    match ping(stream, b'R').await {
+        Ok(()) => Ok(false),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn blocked_request(mixed: u16, target: u16) -> io::Result<bool> {
     timeout(Duration::from_secs(8), async {
         // The pinned primary acknowledges CONNECT before dialing. Only a
         // disconnect during the payload exchange is evidence of rejection.
         let mut stream = tunnel(mixed, target).await?;
-        match ping(&mut stream, b'R').await {
-            Ok(()) => Ok(false),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                Ok(true)
-            }
-            Err(error) => Err(error),
-        }
+        disconnected(&mut stream).await
     })
     .await
     .map_err(|_elapsed| io::ErrorKind::TimedOut)?
@@ -506,6 +511,7 @@ async fn exercise_crash(
     supervisor: &Supervisor,
     targets: &Targets,
     old: &mut TcpStream,
+    dependent: &mut TcpStream,
 ) -> Result<u128> {
     let demand = || hit(targets.mixed, targets.extra, b'R');
     let failed = helpers(supervisor).pop().ok_or("helper disappeared")?;
@@ -518,13 +524,15 @@ async fn exercise_crash(
     drop(failed);
     let arrivals = &targets.arrivals;
     let previous = arrivals.extra.load(Ordering::SeqCst);
-    let (blocked, native, datagrams) = tokio::join!(
+    let (blocked, native, datagrams, lost) = tokio::join!(
         blocked_request(targets.mixed, targets.extra),
         ping(old, b'N'),
         targets.check_datagrams(),
+        timeout(Duration::from_secs(8), disconnected(dependent)),
     );
     datagrams?;
     native?;
+    assert!(lost??, "old dependent stream survived helper termination");
     assert!(blocked?, "expected explicit dependent-path rejection");
     assert_eq!(arrivals.extra.load(Ordering::SeqCst), previous);
     let recovery = Instant::now();
