@@ -1025,8 +1025,6 @@ mod bundled_cases {
     #[ignore = "requires Xvfb, isolated XDG_DATA_HOME and pinned Linux Xray and Mihomo builds"]
     async fn official_bundled_stale_and_busy_preserve_stream_and_allow_retry() -> TestResult {
         use crate::kernel::prepared::{native::ActivationFailure, Issue};
-        use crate::kernel::supervisor::routed::tests::connected;
-        use tokio::io::AsyncWriteExt as _;
         use zephyr_kernel::recovery::Resume;
         use zephyr_kernel_install::recovery::Store;
 
@@ -1043,10 +1041,7 @@ mod bundled_cases {
                 tauri::ipc::Channel::new(|_| Ok(())),
             )
         };
-        let mut tunnel = connected(receivers.mixed, b"one.invalid", &receivers.first)
-            .await
-            .map_err(io::Error::other)?;
-        tunnel.0.write_all(b"before").await?;
+        let tunnel = source_stream(&receivers).await?;
         let paths = resolve_app_paths(host)?;
         let home = paths.app_data_dir.join("kernels");
         let target = paths.profiles_dir.join("next.yaml");
@@ -1263,18 +1258,26 @@ mod bundled_cases {
         Ok(())
     }
 
+    async fn source_stream(
+        receivers: &Receivers,
+    ) -> io::Result<(tokio::net::TcpStream, tokio::net::TcpStream)> {
+        // connected already verifies a 42/43 exchange on the selected SOCKS
+        // route. Leave both directions drained for prove_stream's next marker.
+        crate::kernel::supervisor::routed::tests::connected(
+            receivers.mixed,
+            b"one.invalid",
+            &receivers.first,
+        )
+        .await
+        .map_err(io::Error::other)
+    }
+
     async fn check_conflicts(
         host: &tauri::AppHandle,
         receivers: &Receivers,
         original: RunRef,
     ) -> TestResult {
-        use crate::kernel::supervisor::routed::tests::connected;
-        use tokio::io::AsyncWriteExt as _;
-
-        let mut tunnel = connected(receivers.mixed, b"one.invalid", &receivers.first)
-            .await
-            .map_err(io::Error::other)?;
-        tunnel.0.write_all(b"before").await?;
+        let tunnel = source_stream(receivers).await?;
         let paths = resolve_app_paths(host)?;
         let path = paths.profiles_dir.join("next.yaml");
         let next = fs::read(&path)?;
