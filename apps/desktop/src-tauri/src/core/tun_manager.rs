@@ -73,6 +73,8 @@ fn tun_config_lock_error(error: &str) -> String {
 }
 
 const TUN_RETIRED: &str = "TUN_RECORD_RETIRED: the observed core is no longer current";
+const TUN_UNKNOWN: &str = "TUN_UPDATE_UNCONFIRMED: controller did not confirm the change";
+const TUN_REFUSED: &str = "Core rejected TUN mode change";
 
 fn read_runtime_tun(writer: &crate::kernel::control::Writer<'_>) -> Option<bool> {
     let (status, bytes) = writer
@@ -113,8 +115,40 @@ fn acknowledged_tun(
     Ok(actual)
 }
 
-/// Serialize with handoff, mode recovery and config writes. A timed-out
-/// PATCH may still land, so revoke the affected delivery before unlocking.
+fn send_tun_patch(
+    state: &super::CoreState,
+    writer: &crate::kernel::control::Writer<'_>,
+    enable: bool,
+    on_unconfirmed: impl FnOnce(),
+) -> Result<Option<bool>, String> {
+    use crate::kernel::control::DispatchError;
+    let request = zephyr_kernel::ClashDialect::Mihomo
+        .patch_tun(enable)
+        .ok_or(TUN_RETIRED)?;
+    let expected = crate::backend_event::lock_best_effort(&state.0)
+        .run_ref()
+        .ok_or(TUN_RETIRED)?;
+    match writer.send(&request, Duration::from_secs(5)) {
+        Ok((status, _body)) if status.is_success() => {
+            acknowledged_tun(state, expected, || read_runtime_tun(writer))
+        }
+        Ok((_status, _body)) => Err(TUN_REFUSED.to_owned()),
+        Err(DispatchError::Unsent) => Err(TUN_RETIRED.to_owned()),
+        Err(DispatchError::Unconfirmed) => {
+            // A timed-out PATCH may still land. Revoke this delivery before unlocking.
+            let mut core = crate::backend_event::lock_best_effort(&state.0);
+            if core.run_ref() != Some(expected) {
+                return Err(TUN_RETIRED.to_owned());
+            }
+            core.mark_runtime_reload_unconfirmed();
+            drop(core);
+            on_unconfirmed();
+            Err(TUN_UNKNOWN.to_owned())
+        }
+    }
+}
+
+/// Serialize with handoff, mode recovery and config writes.
 #[tauri::command]
 pub(crate) async fn apply_runtime_tun(
     app: AppHandle,
@@ -122,42 +156,20 @@ pub(crate) async fn apply_runtime_tun(
     enable: bool,
     run: crate::kernel::commands::ExpectedRun,
 ) -> Result<Option<bool>, String> {
-    use crate::kernel::{commands, control::DispatchError};
-    const UNKNOWN: &str = "TUN_UPDATE_UNCONFIRMED: controller did not confirm the change";
-    const REFUSED: &str = "Core rejected TUN mode change";
-    let request = zephyr_kernel::ClashDialect::Mihomo
-        .patch_tun(enable)
-        .ok_or(TUN_RETIRED)?;
-    commands::write_bundled(app, window, run, UNKNOWN, move |host, writer| {
+    use crate::kernel::commands;
+    commands::write_bundled(app, window, run, TUN_UNKNOWN, move |host, writer| {
         #[cfg(target_os = "linux")]
         crate::kernel::supervisor::federation::require_standalone(host)?;
         let state = host.state::<super::CoreState>();
-        let expected = crate::backend_event::lock_best_effort(&state.0)
-            .run_ref()
-            .ok_or(TUN_RETIRED)?;
-        match writer.send(&request, Duration::from_secs(5)) {
-            Ok((status, _body)) if status.is_success() => {
-                acknowledged_tun(&state, expected, || read_runtime_tun(writer))
-            }
-            Ok((_status, _body)) => Err(REFUSED.to_owned()),
-            Err(DispatchError::Unsent) => Err(TUN_RETIRED.to_owned()),
-            Err(DispatchError::Unconfirmed) => {
-                let mut core = crate::backend_event::lock_best_effort(&state.0);
-                if core.run_ref() != Some(expected) {
-                    return Err(TUN_RETIRED.to_owned());
-                }
-                core.mark_runtime_reload_unconfirmed();
-                drop(core);
-                crate::speed_test::speed_test_cancel(None);
-                crate::speed_test::lookup_exit_ip_cancel();
-                crate::speed_test::notify_reloaded(host);
-                Err(UNKNOWN.to_owned())
-            }
-        }
+        send_tun_patch(&state, writer, enable, || {
+            crate::speed_test::speed_test_cancel(None);
+            crate::speed_test::lookup_exit_ip_cancel();
+            crate::speed_test::notify_reloaded(host);
+        })
     })
     .await
     .map_err(|error| match error.as_str() {
-        UNKNOWN | REFUSED | TUN_RETIRED => error,
+        TUN_UNKNOWN | TUN_REFUSED | TUN_RETIRED => error,
         commands::STALE_WRITE => TUN_RETIRED.to_owned(),
         _ => tun_config_lock_error(&error),
     })
@@ -1142,6 +1154,54 @@ mod tests {
             .unwrap()
             .tun_patch
             .is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires bench/kernel/tun_patch.sh and the pinned mihomo build"]
+    async fn official_tun_patch_without_webview() -> std::io::Result<()> {
+        use crate::kernel::{
+            control::{ClashApi, Writer},
+            supervisor::bundled::{tests::switch_fixture, Capture},
+        };
+        use std::{fs, sync::Mutex};
+        let parent = std::env::var_os("ZEPHYR_PARENT_NET").expect("use tun_patch.sh");
+        assert_ne!(fs::read_link("/proc/self/ns/net")?.as_os_str(), parent);
+        let home = tempfile::tempdir()?;
+        let core = switch_fixture(home.path(), 1, false, 1).await?;
+        let state = super::super::CoreState(Mutex::new(core));
+        tokio::task::spawn_blocking(move || {
+            let core = state.0.lock().unwrap();
+            let run = core.run_ref().unwrap();
+            let peer = core.process().unwrap().primary_peer(run);
+            let port = core.last_port().unwrap();
+            let secret = core.last_secret().to_owned();
+            drop(core);
+            let current = || state.0.lock().unwrap().run_ref() == Some(run);
+            let writer = Writer::new(ClashApi::new(port, &secret), &peer, &current);
+            let interfaces = || {
+                fs::read_to_string("/proc/net/dev")
+                    .unwrap()
+                    .lines()
+                    .skip(2)
+                    .count()
+            };
+            assert_eq!(interfaces(), 1);
+            assert_eq!(read_runtime_tun(&writer), Some(false));
+            for enable in [true, false] {
+                let observed = send_tun_patch(&state, &writer, enable, || {});
+                assert_eq!(observed, Ok(Some(enable)));
+                let core = state.0.lock().unwrap();
+                assert_eq!(core.runtime_facts().tun_enabled.confirmed(), Some(enable));
+                assert_eq!(Capture::read(&core).is_some(), !enable);
+                drop(core);
+                assert_eq!(interfaces(), 1 + usize::from(enable));
+                assert!(current());
+            }
+        })
+        .await
+        .unwrap();
+        Ok(())
     }
 
     #[test]

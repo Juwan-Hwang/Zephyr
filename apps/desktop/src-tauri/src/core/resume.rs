@@ -60,7 +60,7 @@ pub(super) struct Restart {
 }
 
 impl Restart {
-    pub(super) fn preferences(&self, prefs: &mut core_process::GlobalPreferences) {
+    pub(super) const fn preferences(&self, prefs: &mut core_process::GlobalPreferences) {
         // A successful PATCH can outlive the webview or a failed settings save.
         if self.patched {
             prefs.tun_enabled = Some(self.tun);

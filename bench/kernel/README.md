@@ -104,6 +104,12 @@ python3 -B bench/kernel/baseline.py "$KERNEL_DIR" --rounds 30 > "$LOG_DIR/mihomo
 
 这是 Linux 策略路由和观测器的对照实验，不运行桌面或代理内核，不测系统解析器，不证明生产环境具备独立断线保护。缺权限或设备时按未验证处理。
 
+## Linux 随包内核 TUN 开关
+
+将 `ZEPHYR_RELEASE_DIR` 指向含清单固定版本 `mihomo` 的目录，以普通用户执行 `bash bench/kernel/tun_patch.sh "$bin"`，其中 `bin` 为桌面库测试程序。需要免交互 sudo、iproute2、可用的用户命名空间和 TUN 支持。只在私有挂载中准备设备节点；降权后新建用户及网络命名空间，只有回环接口，不修改宿主设备权限或路由。
+
+不启动 WebView，也不调用保存偏好的命令。用原生写入路径依次开启、关闭 TUN，核对控制器读回、实际接口数、交接许可和运行代。该测试不代表重启、系统路由或断线保护已通过。
+
 ## Linux 双栈 STUN 路由
 
 按 CI 的固定版本准备 `ZEPHYR_RELEASE_DIR`、`ZEPHYR_SINGBOX_DIR`、`ZEPHYR_RENDER_FIXTURE`，执行 `python3 -B -m unittest discover -v -s bench/kernel -p test_datagrams.py -k stun`。要求测试通过而非跳过。分别在 mihomo 原文与 sing-box 译文下，通过 SOCKS5 发送 IPv4、IPv6 回环合成绑定请求。独立直连样例验证收集器，代理样例要求完整目的地址、事务号和指定应答均匹配，拒绝样例不得到达任一出口。测试只使用本地接收端和文档地址，不测浏览器、系统路由、TUN 或平台防火墙。
