@@ -4,6 +4,8 @@
  * Supports portal positioning, wheel event passthrough, and keyboard navigation.
  */
 
+import { scrollByDelta } from './smooth-scroll.js';
+
 /**
  * Whether an element is laid out (not display:none itself or through an ancestor,
  * and not visibility:hidden), so focus() on it can succeed.
@@ -135,9 +137,12 @@ export function initCustomDropdown({ wrapId, triggerId, menuId, labelId, selectI
                 } else if (e.deltaMode === 2) {  // DOM_DELTA_PAGE
                     dy *= target.clientHeight;
                 }
-                // Use 'auto' (not 'smooth') so successive wheel events apply
-                // immediately without queued animation conflicts.
-                target.scrollBy({ top: dy });
+                // A page that glides (ui/smooth-scroll.js) takes the delta on
+                // its own curve, so the page moves the same way under the
+                // menu as beside it; otherwise scrollBy 'auto' (not 'smooth')
+                // so successive wheel events apply immediately without
+                // queued animation conflicts.
+                scrollByDelta(/** @type {HTMLElement} */ (target), dy, e);
             }
         }
     }, { passive: false, signal });

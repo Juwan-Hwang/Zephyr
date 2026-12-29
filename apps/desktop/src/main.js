@@ -109,6 +109,8 @@ import { appStore } from './ui/state.js';
 import { Bus, Events } from './ui/events.js';
 import { normalizeVersion, isRemoteNewer } from './utils/version-utils.js';
 import { initInputModality } from './ui/input-modality.js';
+import { initSmoothScroll } from './ui/smooth-scroll.js';
+import { initEdgeFades } from './utils/edge-fade.js';
 import { invalidateSettingsCache } from './ui/cache.js';
 import { activeProfile, noteActiveProfile, noteRunningProfile } from './ui/active-profile.js';
 
@@ -653,6 +655,10 @@ async function initApp() {
       else if (key === 'onConsole') initConsoleHome();
     }])));
   registerCleanup(initNavTooltips());
+  // Page scrollers glide on the wheel (Windows/Linux, mouse wheels only) and
+  // lists fade at the edges they can still scroll past.
+  registerCleanup(initSmoothScroll());
+  registerCleanup(initEdgeFades());
   // Unlock check: the Home node card's row, the Proxies actions and its page.
   initUnlockEntries();
 
