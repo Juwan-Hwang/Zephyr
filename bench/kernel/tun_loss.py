@@ -38,8 +38,7 @@ def receive(fd):
     return dst, src_port, dst_port, packet[offset + 8:]
 
 
-def probe(stage, seq, sockets, tun, wan):
-    started = time.monotonic_ns()
+def send_batch(seq, sockets, allow_block):
     pending = set()
     blocked = 0
     for address, clients in sockets:
@@ -48,20 +47,25 @@ def probe(stage, seq, sockets, tun, wan):
             try:
                 client.send(payload)
             except OSError as error:
-                if stage != 'lost' or error.errno != errno.EACCES:
+                if not allow_block or error.errno != errno.EACCES:
                     raise
                 blocked += 1
             else:
                 pending.add((address, client.getsockname()[1], port, payload))
+    if len(pending) + blocked != 8:
+        raise RuntimeError('incomplete batch')
+    return pending, blocked
+
+
+def probe(stage, seq, sockets, tun, wan):
+    started = time.monotonic_ns()
+    pending, blocked = send_batch(seq, sockets, False)
     receiver = wan if stage in ('misrouted', 'released') else tun
-    if (blocked, len(pending)) != ((8, 0) if stage == 'lost' else (0, 8)):
-        raise RuntimeError(f'{stage}: missing delivery or explicit block')
     count = len(pending)
     delivered = None
     deadline = time.monotonic() + 1
     while True:
-        ready, _, _ = select.select([wan] if tun is None else [tun, wan], [], [],
-                                    0.05 if not pending else 0.5)
+        ready, _, _ = select.select([tun, wan], [], [], 0.05 if not pending else 0.5)
         if not ready and not pending:
             break
         if time.monotonic() > deadline:
@@ -78,6 +82,90 @@ def probe(stage, seq, sockets, tun, wan):
     print(json.dumps(dict(stage=stage, blocked=blocked, tun=count if receiver == tun else 0,
                           wan=count if receiver == wan else 0, burst_ns=delivered)),
           file=sys.stderr, flush=True)
+
+
+def transition(sockets, tun, wan):
+    """Send on the original sockets while the other process replaces the route."""
+    pending = set()
+    sent = blocked = arrived = 0
+    first_block = first_recovery = None
+    next_task = 'lost'
+    limit = time.monotonic_ns() + 8_000_000_000
+    previous = None
+    max_interval = 0
+    while True:
+        now = time.monotonic_ns()
+        if now > limit:
+            raise TimeoutError(next_task)
+        if previous is not None:
+            max_interval = max(max_interval, now - previous)
+        previous = now
+        batch, denied = send_batch(100 + sent, sockets, True)
+        pending.update(batch)
+        sent += 8
+        blocked += denied
+        if denied and first_block is None:
+            first_block = now
+        if next_task == 'down' and denied != 8:
+            raise RuntimeError('missing block after device removal')
+        if next_task == 'up' and denied:
+            raise RuntimeError('still blocked after route restoration')
+
+        # Keep reading the bypass device even when the tunnel no longer exists.
+        until = now + 20_000_000
+        while (remaining := until - time.monotonic_ns()) > 0:
+            readers = [wan] if tun is None else [tun, wan]
+            ready, _, _ = select.select(readers, [], [], remaining / 1e9)
+            for fd in ready:
+                try:
+                    event = receive(fd)
+                except OSError as error:
+                    if (fd != tun or next_task != 'lost'
+                            or error.errno not in (errno.EBADFD, errno.EIO, errno.ENODEV)):
+                        raise
+                    os.close(tun)
+                    tun = None
+                    continue
+                if event is None:
+                    continue
+                if fd == wan or event not in pending:
+                    raise RuntimeError('unexpected transition arrival')
+                pending.remove(event)
+                arrived += 1
+                if (next_task in ('recovered', 'up') and first_recovery is None
+                        and not denied and event in batch and not batch & pending):
+                    first_recovery = time.monotonic_ns()
+
+        if next_task == 'up':
+            if (first_block is None or first_recovery is None or batch & pending
+                    or sent != blocked + arrived + len(pending)):
+                raise RuntimeError('incomplete transition evidence')
+            print(json.dumps(dict(stage='transition', sent=sent, blocked=blocked,
+                                  tun=arrived, wan=0, unobserved=len(pending),
+                                  recovery_ns=first_recovery - first_block,
+                                  max_interval_ns=max_interval)), file=sys.stderr, flush=True)
+            return tun
+        if next_task == 'down':
+            print(json.dumps(dict(stage='lost', blocked=denied, tun=0, wan=0, burst_ns=None)),
+                  file=sys.stderr, flush=True)
+            print('ok', flush=True)
+            next_task = 'attach'
+        if not select.select([sys.stdin], [], [], 0)[0]:
+            continue
+        if input() != next_task:
+            raise RuntimeError('unexpected transition stage')
+        if next_task == 'lost':
+            if tun is not None:
+                os.close(tun)
+                tun = None
+            next_task = 'down'
+        elif next_task == 'attach':
+            tun = 5
+            attach(tun, b'z-tun')
+            print('ok', flush=True)
+            next_task = 'recovered'
+        else:
+            next_task = 'up'
 
 
 def connect_clients():
@@ -101,23 +189,19 @@ def main():
     attach(wan, b'z-wan')
     attach(tun, b'z-tun')
     print('ok', flush=True)
-    stages = ('active', 'lost', 'recovered', 'misrouted', 'repaired', 'released')
-    for seq, stage in enumerate(stages, 1):
+    if input() != 'active':
+        raise RuntimeError('expected active routes')
+    sockets = connect_clients()
+    probe('active', 1, sockets, tun, wan)
+    print('ok', flush=True)
+    tun = transition(sockets, tun, wan)
+    probe('recovered', 3, sockets, tun, wan)
+    print('ok', flush=True)
+    for seq, stage in enumerate(('misrouted', 'repaired', 'released'), 4):
         if input() != stage:
             raise RuntimeError('unexpected stage')
-        if stage == 'active':
-            sockets = connect_clients()
-        elif stage == 'lost':
-            os.close(tun)
-            tun = None
         probe(stage, seq, sockets, tun, wan)
         print('ok', flush=True)
-        if stage == 'lost':
-            if input() != 'attach':
-                raise RuntimeError('expected replacement device')
-            tun = 5
-            attach(tun, b'z-tun')
-            print('ok', flush=True)
 
 
 if __name__ == '__main__':
