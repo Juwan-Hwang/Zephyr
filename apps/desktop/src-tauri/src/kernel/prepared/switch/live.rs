@@ -21,6 +21,10 @@ use zephyr_kernel_install::StagedBuild;
 #[cfg(target_os = "linux")]
 mod interrupted;
 
+fn during(stage: &str) -> impl FnOnce(io::Error) -> io::Error + '_ {
+    move |err| io::Error::new(err.kind(), format!("{stage}: {err}"))
+}
+
 async fn while_serving<T>(
     mixed: u16,
     stage: &str,
@@ -31,7 +35,7 @@ async fn while_serving<T>(
     let request = move |sent| async move { prove_stream(open_stream(mixed, sent).await?).await };
     let (result, sent) = requests_during(Box::pin(operation), request)
         .await
-        .map_err(|err| io::Error::new(err.kind(), format!("{stage}: {err}")))?;
+        .map_err(during(stage))?;
     println!("PRIMARY_CONTINUITY {stage} requests={sent}");
     Ok(result)
 }
@@ -249,7 +253,9 @@ async fn preview(app: &tauri::AppHandle, scenario: Scenario, kind: KernelKind) -
     let mixed = core.last_proxy_endpoint().ok_or("missing endpoint")?.port;
     let state = app.state::<CoreState>();
     *state.0.lock().unwrap() = core;
-    let tunnel = preserved_stream(mixed).await?;
+    let tunnel = preserved_stream(mixed)
+        .await
+        .map_err(during("before preview: CONNECT"))?;
     let preflight = check::preflight(
         app.clone(),
         check::Intent::Preference {
@@ -283,9 +289,15 @@ async fn preview(app: &tauri::AppHandle, scenario: Scenario, kind: KernelKind) -
         app.state::<SettingsState>().0.lock().unwrap().kernel,
         zephyr_kernel::KernelSelection::MIHOMO
     );
-    prove_stream(tunnel).await?;
-    check_destination(mixed, &allowed, true).await?;
-    check_destination(mixed, &blocked, false).await?;
+    prove_stream(tunnel)
+        .await
+        .map_err(during("after preview: old stream"))?;
+    check_destination(mixed, &allowed, true)
+        .await
+        .map_err(during("after preview: allowed"))?;
+    check_destination(mixed, &blocked, false)
+        .await
+        .map_err(during("after preview: denied"))?;
     if let Some(change) = plan {
         verify_rollback(
             app,
@@ -337,7 +349,9 @@ async fn verify_rollback(
         app.state::<SettingsState>().0.lock().unwrap().kernel.kind,
         target
     );
-    check_destination(mixed, allowed, true).await?;
+    check_destination(mixed, allowed, true)
+        .await
+        .map_err(during("trial: allowed"))?;
     // Xray's HTTP inbound reports a blackholed route as 503. Keep the
     // exact status and the independent zero-accept assertion for each core.
     let denied = match target {
@@ -345,7 +359,9 @@ async fn verify_rollback(
         KernelKind::SingBox => b"HTTP/1.1 502",
         KernelKind::Mihomo => unreachable!("expected an extension"),
     };
-    check_http_route(mixed, blocked, denied).await?;
+    check_http_route(mixed, blocked, denied)
+        .await
+        .map_err(during("trial: denied"))?;
     match scenario {
         Scenario::Undo => undo_stable(app, trial, mixed, allowed).await?,
         Scenario::Crash => crash_extension(&app.state::<CoreState>().0, trial)?,
@@ -378,8 +394,12 @@ async fn verify_rollback(
             .await
             .is_err()
     );
-    check_destination(mixed, blocked, false).await?;
-    check_destination(mixed, allowed, true).await?;
+    check_destination(mixed, blocked, false)
+        .await
+        .map_err(during("restored: denied"))?;
+    check_destination(mixed, allowed, true)
+        .await
+        .map_err(during("restored: allowed"))?;
     Ok(())
 }
 

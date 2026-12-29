@@ -1707,11 +1707,51 @@ pub(in crate::kernel) async fn check_http_route(
             .await?;
     }
     let mut status = [0; 12];
-    tokio::time::timeout_at(limit, client.read_exact(&mut status)).await??;
+    let response = tokio::time::timeout_at(limit, client.read_exact(&mut status)).await;
+    // An early close can coincide with a forbidden or duplicate dial. Check
+    // the receiver even when the status line was missing or incomplete.
+    if let Ok(arrival) = timeout(Duration::from_millis(150), receiver.accept()).await {
+        arrival?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected HTTP receiver connection",
+        ));
+    }
+    response??;
     assert_eq!(&status, expected);
-    assert!(timeout(Duration::from_millis(150), receiver.accept())
-        .await
-        .is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_http_rejection_cannot_hide_a_forbidden_dial() -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use tokio::{
+        io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+        net::{TcpListener, TcpStream},
+    };
+
+    for (dial, expected) in [
+        (false, ErrorKind::UnexpectedEof),
+        (true, ErrorKind::InvalidData),
+    ] {
+        let receiver = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let check = check_http_route(proxy.local_addr()?.port(), &receiver, b"HTTP/1.1 503");
+        let reject = async {
+            let mut client = BufReader::new(proxy.accept().await?.0);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(client.read_line(&mut head).await? > 0);
+            }
+            if dial {
+                drop(TcpStream::connect(receiver.local_addr()?).await?);
+            }
+            client.get_mut().write_all(b"HTTP/1.1 ").await
+        };
+        let (result, sent) = tokio::join!(check, reject);
+        sent?;
+        assert_eq!(result.unwrap_err().kind(), expected);
+    }
     Ok(())
 }
 
