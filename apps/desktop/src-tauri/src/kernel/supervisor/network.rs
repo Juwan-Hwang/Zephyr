@@ -59,6 +59,16 @@ pub(crate) fn observe() -> watch::Receiver<Network> {
     NETWORK.subscribe()
 }
 
+/// Wait without a lifecycle guard or a journal lease. The caller retains the
+/// exit, not the watch channel, and must still recheck ownership on wake.
+pub(crate) async fn wait_until_awake(changes: &mut watch::Receiver<Network>) -> Option<u64> {
+    changes
+        .wait_for(|state| !state.sleeping)
+        .await
+        .ok()
+        .map(|state| state.revision)
+}
+
 #[must_use]
 pub(crate) fn revision() -> u64 {
     NETWORK.borrow().revision
@@ -110,6 +120,32 @@ mod tests {
         assert!(!latest.sleeping);
         assert_eq!((latest.wake, latest.revision), (7, 8));
         assert!(!changes.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn deferred_exit_waits_for_power_not_routes_and_does_not_miss_an_early_wake() {
+        let (events, mut changes) = watch::channel(Network::default());
+        events.send_modify(|state| state.power(true));
+        {
+            let ready = wait_until_awake(&mut changes);
+            tokio::pin!(ready);
+            for _ in 0..3 {
+                tokio::select! {
+                    biased;
+                    _ = &mut ready => panic!("recovery attempted during suspend"),
+                    () = std::future::ready(()) => events.send_modify(Network::advance),
+                }
+            }
+            events.send_modify(|state| state.power(false));
+            assert_eq!(ready.await, Some(5));
+        }
+        events.send_modify(|state| state.power(true));
+        events.send_modify(|state| state.power(false));
+        events.send_modify(Network::advance);
+        assert_eq!(wait_until_awake(&mut changes).await, Some(8));
+        events.send_modify(|state| state.power(true));
+        drop(events);
+        assert_eq!(wait_until_awake(&mut changes).await, None);
     }
 
     #[tokio::test]

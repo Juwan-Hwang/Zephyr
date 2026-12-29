@@ -10,6 +10,7 @@ use crate::{
         session::{RecoveryFallback, RecoverySources},
     },
     kernel::supervisor::{
+        network,
         retry::{Restart, RetryRequest},
         ExitReport,
     },
@@ -55,6 +56,10 @@ impl ExtensionExit {
     }
 
     async fn attempt(self, app: &AppHandle) -> Result<&'static str, Failure> {
+        let mut changes = network::observe();
+        network::wait_until_awake(&mut changes)
+            .await
+            .ok_or(Failure::Frozen)?;
         let root = install::root(app).map_err(|_root| Failure::Frozen)?;
         let schedule_app = app.clone();
         let (pending, retry, path) = tokio::task::spawn_blocking(move || {
@@ -69,9 +74,17 @@ impl ExtensionExit {
         if let Some(deadline) = due {
             tokio::time::sleep_until(deadline.into()).await;
         }
+        // A suspend can span the entire backoff. No readiness evidence has
+        // been collected yet; prepare from the new generation after wake.
+        let revision = network::wait_until_awake(&mut changes)
+            .await
+            .ok_or(Failure::Frozen)?;
         let check_app = app.clone();
         let (death, plan, home) = tokio::task::spawn_blocking(move || {
             let sources = pending.current(&check_app)?;
+            if !network::awake_at(revision) {
+                return Err(Failure::Stale);
+            }
             eligible(&check_app).map_err(|_permission| Failure::Frozen)?;
             let key = crypto::kernel_snapshot_key().ok_or(Failure::Frozen)?;
             let active = || !user_stopped_since(pending.stop_epoch);

@@ -74,7 +74,7 @@ impl Restart {
                 .map_err(|_limit| Failure::Stale)?;
             drop(writer);
             std::thread::sleep(permit.due().saturating_duration_since(Instant::now()));
-            if !active() || network::revision() != revision {
+            if !active() || !network::awake_at(revision) {
                 return Err(Failure::Stale);
             }
             request.purpose = Purpose::Restart(kind, permit);
@@ -420,7 +420,7 @@ impl RetryRequest {
     }
 
     fn require(&self, store: &Store, active: &dyn Fn() -> bool) -> Result<u64, Failure> {
-        let revision = network::revision();
+        let revision = network::awake_revision().ok_or(Failure::Stale)?;
         if store.read().map_err(|_error| Failure::Frozen)? != self.expected
             || store.stop_requested().map_err(|_io| Failure::Frozen)?
             || !active()
@@ -901,7 +901,7 @@ impl<B, D> PreparedRetry<B, D> {
         } = self.request;
         let transition = expected.active().ok_or(Failure::Stale)?;
         if store.read().map_err(|_error| Failure::Frozen)? != expected
-            || network::revision() != self.revision
+            || !network::awake_at(self.revision)
             || host.stopping()
         {
             return Err(Failure::Stale);
@@ -915,9 +915,9 @@ impl<B, D> PreparedRetry<B, D> {
             host.authorize(&material.binding)
                 .map_err(|_error| Failure::Frozen)?;
             check_listeners(&material.sockets, None).map_err(|_error| Failure::Frozen)?;
-            if network::revision() != self.revision || host.stopping() {
-                return Err(Failure::Stale);
-            }
+        }
+        if !network::awake_at(self.revision) || host.stopping() {
+            return Err(Failure::Stale);
         }
         let action = match purpose {
             Purpose::Restart(_, permit) => {
