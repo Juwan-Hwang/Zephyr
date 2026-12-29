@@ -148,13 +148,15 @@ ZEPHYR_RELEASE_DIR=/workspace/tools/kernels ZEPHYR_SINGBOX_DIR=/path/to/verified
 
 在隔离的 Linux 测试环境运行。设置 ZEPHYR_RELEASE_DIR 指向含清单固定的 mihomo 可执行文件和辅助核归档的目录，ZEPHYR_BRIDGE_LOCAL_IP 指向该测试网络命名空间的私有 IPv4 地址。测试只在本机收发数据，拒绝转发。辅助出口需要非回环地址，以实际验证联邦防递归约束。使用普通用户执行。
 
-CI 用 `bash bench/kernel/isolated.sh "$TEST_BINARY" --ignored --test-threads=1 official_supervised_` 运行六个功能场景。此方式只需指定 `ZEPHYR_RELEASE_DIR`，另需 `iproute2`、OpenSSL 3 和免交互 sudo。仅为新建独立网络和挂载命名空间、配置 lo 及挂载临时证书目录而提权，恢复原用户身份后再签发证书并启动测试程序。该空间没有外网路由，固定一个辅助节点（选组用两个），不参与性能验收。
+CI 用 `bash bench/kernel/isolated.sh "$TEST_BINARY" --ignored --test-threads=1 official_supervised_` 运行七个功能场景。此方式只需指定 `ZEPHYR_RELEASE_DIR`，另需 `iproute2`、OpenSSL 3 和免交互 sudo。仅为新建独立网络和挂载命名空间、配置 lo 及挂载临时证书目录而提权，恢复原用户身份后再签发证书并启动测试程序。该空间没有外网路由，默认一个辅助节点（选组用两个），不参与性能验收。
 
 `official_supervised_network` 在未命中和已有业务时注入网络代变化，核对旧许可失效、空闲时不启动、在用时不换进程、两条旧流与新请求均走原出口。撤销授权后再注入网络事件，辅助路径必须明确拒绝，原生流量继续。这里只检验监督器接收事件后的行为，不代表已在物理换网或系统休眠期间验证连续性。
 
 `official_supervised_subscription` 用本地响应代替下载，按 Auto 顺序验证两个 UA。次答的 Naive 节点与首答原生节点重名，合并后通过首答的选择组切到新名字。私有地址接收端核对真实 TLS ClientHello 的 SNI 并主动拒绝，验证该请求中断、原生新旧连接正常、直连与备用 DNS 均零到达。
 
 `official_supervised_subscription_traffic` 复用同一合并、未授权原生字段的预检与选择流程。仅在私有 tmpfs 证书库中信任本轮临时根，不修改宿主、订阅或辅助核验证选项。另起同一固定版本的 sing-box 作为测试服务端（不计入客户端辅助核），通过 Naive 入站把请求交给只检查原始 CONNECT 目标并返回标记的本地接收端。要求首次及同一连接后续应答正确、目标恰好收到一条连接，并复查原生流及直连、备用 DNS 零到达。
+
+`official_supervised_multi_ua` 在双答订阅上复跑四种规模。零槽要求两答相同、不嫁接；非零槽只选末尾重名后改名的 Naive 节点，其他每个节点有独立的禁止接收端。`first_request_us` 从发起该选择开始，包含就绪、写入、读回和首个正确业务字节。沿用原生长连接和每 20 ms 新请求检查，验证辅助核退出后明确拒绝及再次命中原出口。该模式使用独立标识，不能与同协议 HTTP 样本合并。
 
 ```sh
 for slots in 0 1 10 100; do

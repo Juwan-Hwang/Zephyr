@@ -199,8 +199,11 @@ impl Targets {
         existing.map_err(|_elapsed| io::ErrorKind::TimedOut)?
     }
 
-    async fn cold_pair(&self, old: &mut TcpStream) -> Result<(TcpStream, Duration, Duration)> {
-        let started = Instant::now();
+    async fn cold_pair(
+        &self,
+        old: &mut TcpStream,
+        started: Instant,
+    ) -> Result<(TcpStream, Duration, Duration)> {
         let timed = || async {
             let response = hit(self.mixed, self.extra, b'R').await;
             (response, started.elapsed())
@@ -279,6 +282,7 @@ async fn exercise(
     primary: &ManagedChild,
     targets: &Targets,
     count: usize,
+    selection: Option<RunRef>,
 ) -> Result<serde_json::Value> {
     let native_start = Instant::now();
     let mut old = hit(targets.mixed, targets.native, b'N')
@@ -292,8 +296,15 @@ async fn exercise(
         return Ok(sample);
     }
     let demand = || hit(targets.mixed, targets.extra, b'R');
-    let ((mut quiet, first, pair), cold_requests) =
-        targets.native_during(targets.cold_pair(&mut old)).await?;
+    let cold = async {
+        let started = if let Some(run) = selection {
+            choose(supervisor, primary, run, targets, "native 2").await?
+        } else {
+            Instant::now()
+        };
+        targets.cold_pair(&mut old, started).await
+    };
+    let ((mut quiet, first, pair), cold_requests) = targets.native_during(cold).await?;
     ping(&mut old, b'N').await?;
     let ready = supervisor
         .first_helper_ready
@@ -493,6 +504,12 @@ async fn official_supervised_subscription_traffic() -> Result {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned releases and the private CA from isolated.sh"]
+async fn official_supervised_multi_ua() -> Result {
+    supervised_trial(Trial::MultiUa).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires pinned releases and an isolated local IPv4 fixture address"]
 async fn official_supervised_network() -> Result {
     supervised_trial(Trial::Network).await
@@ -506,11 +523,23 @@ enum Trial {
     Selection,
     Subscription,
     SubscriptionTraffic,
+    MultiUa,
 }
 
 impl Trial {
+    const fn measurement_mode(self) -> Option<&'static str> {
+        match self {
+            Self::Rule => Some("linux-ordinary-rule-tcp4"),
+            Self::MultiUa => Some("linux-ordinary-multi-ua-select-naive-tcp4"),
+            _ => None,
+        }
+    }
+
     const fn subscription(self) -> bool {
-        matches!(self, Self::Subscription | Self::SubscriptionTraffic)
+        matches!(
+            self,
+            Self::Subscription | Self::SubscriptionTraffic | Self::MultiUa
+        )
     }
 
     fn slots(self) -> Result<usize> {
@@ -518,7 +547,7 @@ impl Trial {
             Self::Subscription | Self::SubscriptionTraffic | Self::Network => Ok(1),
             // aux1 exists but is not a member of the selector.
             Self::Selection => Ok(2),
-            Self::Rule | Self::Timeout => {
+            Self::Rule | Self::Timeout | Self::MultiUa => {
                 let count = std::env::var("ZEPHYR_BRIDGE_SLOTS")
                     .unwrap_or_else(|_| "1".into())
                     .parse()?;
@@ -535,9 +564,7 @@ impl Trial {
         count: usize,
     ) -> Result<(String, Option<TcpListener>)> {
         if self.subscription() {
-            let exit = TcpListener::bind((ip, 0)).await?;
-            let merged = subscription_source(targets, ip, exit.local_addr()?.port()).await?;
-            return Ok((merged, Some(exit)));
+            return subscription_source(targets, ip, count).await;
         }
         let source = targets.config(count, ip, self == Self::Selection).await?;
         Ok((source, None))
@@ -554,12 +581,26 @@ impl Trial {
     ) -> Result<serde_json::Value> {
         let deadline = Duration::from_secs(30);
         match self {
-            Self::Rule => {
-                return timeout(
+            Self::Rule | Self::MultiUa => {
+                let server = match naive {
+                    Some((exit, binary)) => Some(naive_server(&binary, exit, targets).await?),
+                    None => None,
+                };
+                let sample = timeout(
                     Duration::from_secs(240),
-                    exercise(supervisor, child, targets, count),
+                    exercise(
+                        supervisor,
+                        child,
+                        targets,
+                        count,
+                        (self == Self::MultiUa).then_some(run),
+                    ),
                 )
-                .await?
+                .await??;
+                if let Some((process, _home)) = server {
+                    process.terminate()?;
+                }
+                return Ok(sample);
             }
             Self::Subscription | Self::SubscriptionTraffic => {
                 let (exit, binary) = naive.ok_or("missing subscription receiver")?;
@@ -679,10 +720,26 @@ async fn select_helper(
     targets: &Targets,
     member: &str,
 ) -> Result<TcpStream> {
+    let mut old = hit(targets.mixed, targets.native, b'N').await?;
+    let (selection, native) = tokio::join!(
+        choose(supervisor, primary, run, targets, member),
+        targets.native_pair(&mut old)
+    );
+    selection?;
+    native?;
+    Ok(old)
+}
+
+async fn choose(
+    supervisor: &Supervisor,
+    primary: &ManagedChild,
+    run: RunRef,
+    targets: &Targets,
+    member: &str,
+) -> Result<Instant> {
     use crate::kernel::control::{ready, ClashApi, Writer};
     use zephyr_kernel::ClashRequest;
 
-    let mut old = hit(targets.mixed, targets.native, b'N').await?;
     let peer = primary.primary_peer(run);
     let access = lock(&primary.0)
         .bridge
@@ -712,9 +769,8 @@ async fn select_helper(
     drop(resolve("native").await?);
     assert!(helpers(supervisor).is_empty());
     assert!(supervisor.first_helper_ready.get().is_none());
-    let (pending, native) = tokio::join!(resolve(member), targets.native_pair(&mut old));
-    native?;
-    let permit = pending?;
+    let started = Instant::now();
+    let permit = resolve(member).await?;
     assert_eq!(helpers(supervisor).len(), 1);
     assert!(supervisor.first_helper_ready.get().is_some());
     assert_eq!(selected().await?, "native");
@@ -735,7 +791,7 @@ async fn select_helper(
     })?;
     drop(permit);
     assert_eq!(selected().await?, member);
-    Ok(old)
+    Ok(started)
 }
 
 async fn exercise_selection(
@@ -758,7 +814,11 @@ async fn exercise_selection(
 
 // The second answer deliberately collides with the native name. The only
 // route to the additional exit is through the expanded first-answer group.
-async fn subscription_source(targets: &Targets, ip: Ipv4Addr, port: u16) -> Result<String> {
+async fn subscription_source(
+    targets: &Targets,
+    ip: Ipv4Addr,
+    count: usize,
+) -> Result<(String, Option<TcpListener>)> {
     let native = receiver(ip, targets.native, b'N', Arc::clone(&targets.arrivals)).await?;
     let first = format!(
         "# preserve first answer\r\n\
@@ -768,22 +828,51 @@ async fn subscription_source(targets: &Targets, ip: Ipv4Addr, port: u16) -> Resu
          rules: ['NETWORK,UDP,REJECT', 'DST-PORT,{local},native', 'DST-PORT,{extra},pick', 'MATCH,REJECT']\r\n",
         dns = targets.dns, local = targets.native, extra = targets.extra
     );
-    let second = serde_json::json!({"outbounds":[{
-        "type":"naive","tag":"native","server":ip,"server_port":port,
-        "username":"fixture","password":"fixture",
-        "tls":{"enabled":true,"server_name":"edge.invalid"}
-    }]})
-    .to_string();
-    let merged = crate::core_manager::core::subscription::federated_answers(first, second).await?;
+    let mut exit = None;
+    let mut nodes = Vec::with_capacity(count);
+    for index in 0..count {
+        let (tag, port) = if index + 1 == count {
+            let listener = TcpListener::bind((ip, 0)).await?;
+            let port = listener.local_addr()?.port();
+            exit = Some(listener);
+            ("native".to_owned(), port)
+        } else {
+            let port = receiver(ip, targets.extra, b'X', Arc::clone(&targets.arrivals)).await?;
+            (format!("unused{index}"), port)
+        };
+        nodes.push(serde_json::json!({
+            "type":"naive","tag":tag,"server":ip,"server_port":port,
+            "username":"fixture","password":"fixture",
+            "tls":{"enabled":true,"server_name":"edge.invalid"}
+        }));
+    }
+    let second = if count == 0 {
+        first.clone()
+    } else {
+        serde_json::json!({"outbounds":nodes}).to_string()
+    };
+    let merged =
+        crate::core_manager::core::subscription::federated_answers(first, second, count).await?;
     assert!(merged.starts_with("# preserve first answer\r\n"));
     let mut source: serde_json::Value = serde_yaml::from_str(&merged)?;
-    assert_eq!(source["proxies"][1]["x-origin"], KernelKind::SingBox.id());
-    assert_eq!(source["proxy-groups"][0]["proxies"][1], "native 2");
+    let members = &source["proxy-groups"][0]["proxies"];
+    assert_eq!(members.as_array().ok_or("selector")?.len(), count + 1);
+    assert_eq!(members[0], "native");
+    for index in 1..=count {
+        assert_eq!(
+            source["proxies"][index]["x-origin"],
+            KernelKind::SingBox.id()
+        );
+        assert_eq!(members[index], source["proxies"][index]["name"]);
+    }
+    if count > 0 {
+        assert_eq!(members[count], "native 2");
+    }
     source["external-controller"] = format!("{LOCAL}:{}", targets.control).into();
     source["secret"] = targets.secret.clone().into();
     source["mixed-port"] = targets.mixed.into();
     source["log-level"] = "silent".into();
-    Ok(source.to_string())
+    Ok((source.to_string(), exit))
 }
 
 async fn exercise_subscription(
@@ -792,12 +881,21 @@ async fn exercise_subscription(
     run: RunRef,
     targets: &Targets,
     exit: TcpListener,
-    server: Option<PathBuf>,
+    binary_path: Option<PathBuf>,
 ) -> Result {
     let mut old = select_helper(supervisor, primary, run, targets, "native 2").await?;
     assert_unused(&exit).await;
-    if let Some(binary) = server {
-        subscription_traffic(&binary, exit, targets, &mut old).await?;
+    if let Some(binary) = binary_path {
+        let (server, _home) = naive_server(&binary, exit, targets).await?;
+        let (first, native) = tokio::join!(
+            hit(targets.mixed, targets.extra, b'R'),
+            targets.native_pair(&mut old)
+        );
+        native?;
+        let mut stream = first?;
+        ping(&mut stream, b'R').await?;
+        assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 1);
+        server.terminate()?;
     } else {
         subscription_rejection(exit, targets, &mut old).await?;
     }
@@ -809,12 +907,11 @@ async fn exercise_subscription(
 
 // The test server has only an HTTP CONNECT outbound. Its receiver accepts
 // the original target, replies with R and never forwards the request.
-async fn subscription_traffic(
+async fn naive_server(
     binary: &std::path::Path,
     exit: TcpListener,
     targets: &Targets,
-    old: &mut TcpStream,
-) -> Result {
+) -> Result<(ManagedChild, tempfile::TempDir)> {
     let address = exit.local_addr()?;
     let std::net::IpAddr::V4(ip) = address.ip() else {
         return Err("expected private IPv4 address".into());
@@ -850,16 +947,7 @@ async fn subscription_traffic(
         io::Result::Ok(())
     })
     .await??;
-    let (first, native) = tokio::join!(
-        hit(targets.mixed, targets.extra, b'R'),
-        targets.native_pair(old)
-    );
-    native?;
-    let mut stream = first?;
-    ping(&mut stream, b'R').await?;
-    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 1);
-    server.terminate()?;
-    Ok(())
+    Ok((server, home))
 }
 
 async fn subscription_rejection(
@@ -1075,12 +1163,12 @@ async fn supervised_trial(trial: Trial) -> Result {
         }
     })
     .await?;
-    if trial != Trial::Rule {
+    let Some(mode) = trial.measurement_mode() else {
         return Ok(());
-    }
+    };
+    sample["mode"] = mode.into();
     sample["primary"] = serde_json::to_value(primary_build)?;
     sample["helper"] = serde_json::to_value(helper_build)?;
-    sample["mode"] = "linux-ordinary-rule-tcp4".into();
     println!("B16_SAMPLE {sample}");
     Ok(())
 }

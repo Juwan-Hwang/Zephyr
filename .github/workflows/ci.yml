@@ -305,9 +305,10 @@ jobs:
             kernel::supervisor::federation::supervised::official_supervised_selection \
             kernel::supervisor::federation::supervised::official_supervised_subscription \
             kernel::supervisor::federation::supervised::official_supervised_subscription_traffic \
+            kernel::supervisor::federation::supervised::official_supervised_multi_ua \
             kernel::supervisor::federation::supervised::official_supervised_start_timeout \
             | tee "$RUNNER_TEMP/supervised.log"
-          grep -F 'test result: ok. 11 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/supervised.log"
+          grep -F 'test result: ok. 12 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/supervised.log"
 
       - name: Check desktop wake evidence against isolated TUN loss and misroutes
         env:

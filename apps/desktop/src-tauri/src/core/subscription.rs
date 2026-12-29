@@ -32,6 +32,7 @@ use zephyr_kernel::{control::GlobalRoute, mihomo::Choices, ClashDialect, ClashRe
 pub(crate) async fn federated_answers(
     primary: String,
     secondary: String,
+    expected_added: usize,
 ) -> Result<String, String> {
     use zephyr_kernel::{subscription::FetchPlan, KernelSelection};
     let plan = FetchPlan::new(
@@ -65,7 +66,7 @@ pub(crate) async fn federated_answers(
     assert_eq!(saved.info, "0");
     let report = saved.report.ok_or("missing subscription report")?;
     assert_eq!(report.warning, None);
-    assert_eq!((report.added, report.variants), (1, 0));
+    assert_eq!((report.added, report.variants), (expected_added, 0));
     Ok(saved.content)
 }
 
