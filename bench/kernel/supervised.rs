@@ -531,7 +531,16 @@ async fn exercise_network(
             .queue,
     );
     let mut native = hit(targets.mixed, targets.native, b'N').await?;
+    network::power(true);
     network::invalidate();
+    assert!(queue
+        .acquire(
+            SourceId::proxy_slot(1).ok_or("slot")?,
+            Instant::now() + Duration::from_secs(3)
+        )
+        .await
+        .is_none());
+    network::power(false);
     targets.native_pair(&mut native).await?;
     assert!(helpers(supervisor).is_empty());
     assert!(supervisor.first_helper_ready.get().is_none());

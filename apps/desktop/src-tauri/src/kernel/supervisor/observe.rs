@@ -70,7 +70,7 @@ pub struct StabilityWindow {
     evidence: Evidence,
     change: Change,
     window: Observation,
-    network: tokio::sync::watch::Receiver<u64>,
+    network: tokio::sync::watch::Receiver<super::network::Network>,
     last_check: std::time::SystemTime,
 }
 
@@ -171,7 +171,8 @@ impl StabilityWindow {
     /// A sleep may elapse on the wall clock while monotonic time is paused.
     /// A delayed callback or clock correction cannot establish stable health.
     fn interrupted(&self) -> bool {
-        self.network.has_changed().unwrap_or(true)
+        self.network.borrow().sleeping
+            || self.network.has_changed().unwrap_or(true)
             || !self
                 .last_check
                 .elapsed()
@@ -199,6 +200,9 @@ impl StabilityWindow {
         let child = ManagedChild(self.process.upgrade()?);
         if self.interrupted() {
             self.restart_observation();
+        }
+        if self.network.borrow().sleeping {
+            return Some(Health::Pending);
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         let status = tokio::select! {

@@ -69,7 +69,7 @@ impl Wake {
     }
 
     pub(super) fn current(&self, state: &CoreState) -> bool {
-        self.network == network::revision()
+        network::awake_at(self.network)
             && !core_process::user_stopped_since(self.stops)
             && state.0.lock().is_ok_and(|core| {
                 same_delivery(&core, self.run, self.started, self.port, &self.secret)
@@ -186,7 +186,7 @@ pub(crate) fn install(app: &AppHandle) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         while changes.changed().await.is_ok() {
-            let revision = *changes.borrow_and_update();
+            let revision = changes.borrow_and_update().revision;
             let state = handle.state::<CoreState>();
             let Some(Some(wake)) = network::sample(&changes, check(&state, revision)).await else {
                 continue;

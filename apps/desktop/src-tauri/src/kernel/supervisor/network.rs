@@ -3,27 +3,64 @@
 use std::sync::LazyLock;
 use tokio::sync::watch;
 
-static REVISION: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
-
-pub(crate) fn invalidate() {
-    REVISION.send_modify(|generation| *generation = generation.wrapping_add(1));
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Network {
+    pub revision: u64,
+    pub sleeping: bool,
 }
 
-pub(crate) fn observe() -> watch::Receiver<u64> {
-    REVISION.subscribe()
+static NETWORK: LazyLock<watch::Sender<Network>> =
+    LazyLock::new(|| watch::channel(Network::default()).0);
+
+impl Network {
+    fn advance(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn power(&mut self, sleeping: bool) {
+        self.sleeping = sleeping;
+        self.advance();
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn power(sleeping: bool) {
+    NETWORK.send_modify(|state| state.power(sleeping));
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn sleeping() -> bool {
+    NETWORK.borrow().sleeping
+}
+
+pub(crate) fn awake_at(revision: u64) -> bool {
+    let state = NETWORK.borrow();
+    !state.sleeping && state.revision == revision
+}
+
+pub(crate) fn invalidate() {
+    NETWORK.send_modify(Network::advance);
+}
+
+pub(crate) fn observe() -> watch::Receiver<Network> {
+    NETWORK.subscribe()
 }
 
 #[must_use]
 pub(crate) fn revision() -> u64 {
-    *REVISION.borrow()
+    NETWORK.borrow().revision
 }
 
 /// Cancellation uses an independent cursor so the owner cannot lose the
 /// event which cancelled its sample. Only wrap side-effect-free probes.
 pub(crate) async fn sample<T>(
-    observed: &watch::Receiver<u64>,
+    observed: &watch::Receiver<Network>,
     probe: impl std::future::Future<Output = T>,
 ) -> Option<T> {
+    if observed.borrow().sleeping {
+        return None;
+    }
     let mut cancel = observed.clone();
     tokio::select! {
         biased;
@@ -38,17 +75,36 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_a_sample_keeps_the_latest_event_for_the_owner() {
-        let (events, mut changes) = watch::channel(0);
+        let (events, mut changes) = watch::channel(Network::default());
         let stale = async {
-            events.send_replace(1);
-            events.send_replace(2);
+            events.send_modify(Network::advance);
+            events.send_modify(Network::advance);
             std::future::pending::<()>().await;
         };
         assert_eq!(sample(&changes, stale).await, None);
         assert!(changes.has_changed().unwrap());
         assert_eq!(sample(&changes, async { 0 }).await, None);
-        assert_eq!(*changes.borrow_and_update(), 2);
+        assert_eq!(changes.borrow_and_update().revision, 2);
         assert_eq!(sample(&changes, async { 2 }).await, Some(2));
         assert!(!changes.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn suspend_cancels_inflight_probe_and_network_events_cannot_resume_it() {
+        let (events, mut changes) = watch::channel(Network::default());
+        let stale = async {
+            events.send_modify(|state| state.power(true));
+            std::future::pending::<()>().await;
+        };
+        assert_eq!(sample(&changes, stale).await, None);
+        events.send_modify(Network::advance);
+        assert!(changes.borrow_and_update().sleeping);
+        assert_eq!(
+            sample(&changes, async { panic!("probe during sleep") }).await,
+            None::<()>
+        );
+        events.send_modify(|state| state.power(false));
+        assert_eq!(changes.borrow_and_update().revision, 3);
+        assert_eq!(sample(&changes, async { true }).await, Some(true));
     }
 }

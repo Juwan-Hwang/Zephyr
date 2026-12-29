@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::kernel::supervisor::network;
 use crate::network_coordinator::types::NetworkChangeReason;
 use tokio::sync::mpsc::Sender;
 
@@ -28,12 +29,60 @@ pub fn start_linux_listener(event_tx: Sender<NetworkChangeReason>, shutdown: Arc
         let resolver = watch_resolver(Path::new("/etc/resolv.conf"), move || {
             dispatch("linux_resolver");
         });
+        let power = gio::bus_get_future(gio::BusType::System)
+            .await
+            .ok()
+            .map(|bus| watch_power(&bus, event_tx.clone()));
         event_tx.closed().await;
+        if let Some(watcher) = power {
+            gio::bus_unwatch_name(watcher);
+            if network::sleeping() {
+                network::power(false);
+            }
+        }
         monitor.disconnect(id);
         if let Some(resolver) = resolver {
             resolver.cancel();
         }
     });
+}
+
+// Only trust the current system-bus owner. If login1 is replaced during a
+// suspend, it cannot deliver the paired wake: discard evidence and resample.
+fn watch_power(bus: &gio::DBusConnection, sender: Sender<NetworkChangeReason>) -> gio::WatcherId {
+    let subscription = std::rc::Rc::new(RefCell::new(None));
+    let active = std::rc::Rc::clone(&subscription);
+    gio::bus_watch_name_on_connection(
+        bus,
+        "org.freedesktop.login1",
+        gio::BusNameWatcherFlags::NONE,
+        move |connection, _, owner| {
+            let sender = sender.clone();
+            active.replace(Some(connection.subscribe_to_signal(
+                Some(owner),
+                Some("org.freedesktop.login1.Manager"),
+                Some("PrepareForSleep"),
+                Some("/org/freedesktop/login1"),
+                None,
+                gio::DBusSignalFlags::NONE,
+                move |signal| {
+                    if let Some((sleeping,)) = signal.parameters.get::<(bool,)>() {
+                        network::power(sleeping);
+                        if !sleeping {
+                            let _ = sender.try_send(NetworkChangeReason::NativeEvent(
+                                "linux_resume".to_owned(),
+                            ));
+                        }
+                    }
+                },
+            )));
+        },
+        move |_, _| {
+            if subscription.take().is_some() && network::sleeping() {
+                network::power(false);
+            }
+        },
+    )
 }
 
 // Watch both the entry (atomic replacements) and a symlink's current target

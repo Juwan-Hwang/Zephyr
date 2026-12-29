@@ -87,7 +87,7 @@ struct Scope {
 
 impl Scope {
     fn current(&self) -> bool {
-        self.verified_network.load(Ordering::Acquire) == network::revision() && self.authorized()
+        network::awake_at(self.verified_network.load(Ordering::Acquire)) && self.authorized()
     }
 
     fn authorized(&self) -> bool {
@@ -121,7 +121,7 @@ impl Scope {
         })
         .await
         .ok()??;
-        let current = || revision == network::revision() && self.authorized();
+        let current = || network::awake_at(revision) && self.authorized();
         let (facts, authentication) = ready::health(
             &secret,
             until,
@@ -247,7 +247,7 @@ impl HelperQueue {
         }
         let (requests, inbox) = mpsc::channel(128);
         let network_events = network::observe();
-        let revision = *network_events.borrow();
+        let revision = network_events.borrow().revision;
         let scope = Arc::new(Scope {
             supervisor: supervisor.clone(),
             primary: primary.primary_peer(run),
@@ -269,7 +269,7 @@ impl HelperQueue {
     /// The bounded queue holds concurrent first hits behind one checked
     /// launch. A cancelled caller cannot retain a pending or active lease.
     pub async fn acquire(&self, source: SourceId, deadline: Instant) -> Option<HelperPermit> {
-        if deadline <= Instant::now() {
+        if network::sleeping() || deadline <= Instant::now() {
             return None;
         }
         let (reply, result) = oneshot::channel();
@@ -327,7 +327,7 @@ impl Worker {
     // Network changes revoke permits, not the delivery. Keep the same queue,
     // process handles, session counts, retry ledger and reserved DNS listener.
     async fn reconcile(&self, revision: u64, deadline: Instant) -> Option<()> {
-        if !self.scope.authorized() || revision != network::revision() {
+        if !self.scope.authorized() || !network::awake_at(revision) {
             return None;
         }
         let until = deadline.min(Instant::now() + Duration::from_secs(4));
@@ -348,7 +348,7 @@ impl Worker {
             _ = grant.changed() => return None,
             result = timeout_at(until, network::sample(&observed, proof)) => result.ok()?.flatten()?,
         }
-        if revision != network::revision() || !self.scope.authorized() {
+        if !network::awake_at(revision) || !self.scope.authorized() {
             return None;
         }
         self.scope
@@ -360,7 +360,7 @@ impl Worker {
     async fn request(&mut self, request: Request) {
         if request.reply.is_closed()
             || request.deadline <= Instant::now()
-            || request.network != network::revision()
+            || !network::awake_at(request.network)
             || !matches!(
                 self.scope.plan.assignments().get(&request.source),
                 Some(Assignment::Helper { .. })
@@ -529,7 +529,7 @@ impl Worker {
 async fn serve(
     scope: Arc<Scope>,
     mut inbox: mpsc::Receiver<Request>,
-    mut network_events: watch::Receiver<u64>,
+    mut network_events: watch::Receiver<network::Network>,
 ) {
     let mut grant = scope.grant.clone();
     let (closed, mut releases) = mpsc::unbounded_channel();
@@ -551,7 +551,7 @@ async fn serve(
             event = network_events.changed() => {
                 if event.is_err() { break; }
                 if worker.running.is_some() {
-                    let revision = *network_events.borrow_and_update();
+                    let revision = network_events.borrow_and_update().revision;
                     let _ = worker.reconcile(revision, Instant::now() + Duration::from_secs(4)).await;
                 }
             }
