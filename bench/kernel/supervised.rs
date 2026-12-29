@@ -639,8 +639,8 @@ enum Trial {
 impl Trial {
     const fn measurement_mode(self) -> Option<&'static str> {
         match self {
-            Self::Rule => Some("linux-ordinary-rule-tcp4-v3"),
-            Self::MultiUa => Some("linux-ordinary-multi-ua-select-naive-tcp4-v4"),
+            Self::Rule => Some("linux-ordinary-rule-tcp4-v4"),
+            Self::MultiUa => Some("linux-ordinary-multi-ua-select-naive-tcp4-v5"),
             Self::Network
             | Self::Timeout
             | Self::Selection

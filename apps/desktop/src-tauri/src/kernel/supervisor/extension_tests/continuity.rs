@@ -93,7 +93,15 @@ async fn closed_tunnel_is_not_a_receiver_timeout() -> io::Result<()> {
     Ok(())
 }
 
-fn coverage(start: Instant, end: Instant, writes: &[Instant]) -> io::Result<()> {
+fn coverage(start: Instant, end: Instant, observed: &[Instant]) -> io::Result<()> {
+    // Discard both bookends even if the clock gives the opening write and
+    // the beginning of the operation the same timestamp.
+    let [opening, writes @ .., closing] = observed else {
+        return Err(io::Error::other("missing CONNECT write"));
+    };
+    if *opening > start || *closing < end {
+        return Err(io::Error::other("missing CONNECT write"));
+    }
     if end - start < PERIOD {
         return Ok(());
     }
@@ -103,8 +111,11 @@ fn coverage(start: Instant, end: Instant, writes: &[Instant]) -> io::Result<()> 
         let next = writes.partition_point(|&at| at < left);
         if writes.get(next).is_none_or(|&at| at >= right) {
             return Err(io::Error::other(format!(
-                "no CONNECT in 20 ms window at +{} ms",
-                (left - start).as_millis()
+                "no CONNECT in 20 ms window at +{} ns (duration {} ns, writes before/after {}/{})",
+                (left - start).as_nanos(),
+                (end - start).as_nanos(),
+                next,
+                writes.len() - next,
             )));
         }
         if right == end {
@@ -146,9 +157,9 @@ where
                 launch();
                 let mut window = None;
                 if let Ok(start) = started.await {
-                    // Aim for the middle of each slot. A missed slot cannot be
-                    // repaired by a burst of requests after a stall.
-                    let mut ticks = tokio::time::interval_at((start + PERIOD / 2).into(), PERIOD);
+                    // Stagger two probes per slot. A single midpoint probe has
+                    // no scheduling margin for the final, overlapping window.
+                    let mut ticks = tokio::time::interval_at(start.into(), PERIOD / 2);
                     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
                     loop {
                         tokio::select! {
@@ -175,7 +186,7 @@ where
                 let (start, end) = window.ok_or_else(|| io::Error::other("no sampling window"))?;
                 let mut actual: Vec<_> = writes.try_iter().collect();
                 actual.sort_unstable();
-                if actual.len() != count || actual[0] > start || actual[count - 1] < end {
+                if actual.len() != count {
                     return Err(io::Error::other("missing CONNECT write"));
                 }
                 coverage(start, end, &actual)?;
@@ -197,12 +208,27 @@ where
 fn rejects_late_bursts_and_missing_final_slots() {
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
-    let check = |ms: [u64; 4]| coverage(start, at(60), &ms.map(at));
+    let check = |[a, b, c, d]: [u64; 4]| coverage(start, at(60), &[0, a, b, c, d, 62].map(at));
     assert!(check([10, 30, 50, 61]).is_ok());
     assert!(check([10, 40, 41, 61]).is_err());
     assert!(check([10, 30, 60, 61]).is_err());
     assert!(check([60, 61, 62, 63]).is_err());
-    assert!(coverage(start, at(59), &[at(10), at(30), at(59)]).is_err());
+    assert!(coverage(start, at(59), &[start, at(10), at(30), at(59)]).is_err());
+}
+
+#[test]
+fn bookends_cannot_cover_the_first_slot_or_a_fractional_tail() {
+    let start = Instant::now();
+    let end = start + PERIOD;
+    let late = end + Duration::from_micros(500);
+    assert!(coverage(start, end, &[start, end]).is_err());
+    assert!(coverage(start, end, &[start, end, late]).is_err());
+    let early = start + Duration::from_micros(499);
+    let error = coverage(start, late, &[start, early, late]).unwrap_err();
+    assert!(error.to_string().contains("+500000 ns"));
+    assert!(coverage(start, late, &[start, early, end, late]).is_ok());
+    assert!(coverage(start, late, &[early, end, late]).is_err());
+    assert!(coverage(start, late, &[start, early, end]).is_err());
 }
 
 #[tokio::test]

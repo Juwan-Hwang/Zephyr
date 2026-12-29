@@ -66,8 +66,8 @@ class SupervisorReport(unittest.TestCase):
         self.assertEqual(public_sample(old, 1, BUILDS, MULTI_UA), {'failure': 'invalid sample'})
 
     def test_replay_rejects_queued_requests_and_short_windows(self):
-        for mode, previous in [(MODE, 'linux-ordinary-rule-tcp4-v2'),
-                               (MULTI_UA, 'linux-ordinary-multi-ua-select-naive-tcp4-v3')]:
+        for mode, previous in [(MODE, 'linux-ordinary-rule-tcp4-v3'),
+                               (MULTI_UA, 'linux-ordinary-multi-ua-select-naive-tcp4-v4')]:
             row = dict(sample(1), mode=previous)
             self.assertEqual(public_sample(row, 1, BUILDS, mode), {'failure': 'invalid sample'})
             row['mode'] = mode
@@ -219,7 +219,7 @@ class SupervisorReport(unittest.TestCase):
 
     @patch('supervised.subprocess.run')
     def test_sampling_gaps_fail_the_round_without_publishing_diagnostics(self, run):
-        for i, marker in enumerate((b'no CONNECT in 20 ms window at +391 ms', b'missing CONNECT write',
+        for i, marker in enumerate((b'no CONNECT in 20 ms window at +500000 ns', b'missing CONNECT write',
                                     b'initial CONNECT not sent', b'no sampling window')):
             diagnostic = b'Error: Custom { kind: Other, error: "' + marker + b'" }\nsecret'
             streams = (b'B16_SAMPLE {}', diagnostic)
