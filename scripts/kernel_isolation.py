@@ -7,7 +7,9 @@ from pathlib import Path
 
 PATTERN = re.compile(
     r'zephyr-mihomo|sing-box|/configs\?force|"-t",\s*"-f"|check -c|MetaCubeX|'
-    r'singbox\s*::|"check"\s*,\s*"-c"|\[\s*"version"\s*,?\s*\]'
+    r'singbox\s*::|"check"\s*,\s*"-c"|\[\s*"version"\s*,?\s*\]|'
+    r'XTLS/Xray-core|xray\.exe|/xray\.app\.|(?:Routing|Stats|Handler)Service/|'
+    r'''["']run["']\s*,\s*["']-(?:test|c|config)["']'''
 )
 # Only rustfmt's top-level test module. Stop at its unindented closing brace
 # to keep scanning any production code that follows it in the same file.
@@ -38,7 +40,10 @@ def violations(path, source):
 def check_guard():
     fixture = '#[cfg(test)]\nmod tests {\n    let name = "sing-box";\n}\n'
     for snippet in ['use zephyr_kernel::singbox\n    ::BuildFeatures;', '["version"]',
-                    '["check",\n    "-c", "minimal.json"]', '"-t",\n    "-f"']:
+                    '["check",\n    "-c", "minimal.json"]', '"-t",\n    "-f"',
+                    '["run",\n    "-test", "-c"]', "['run', '-c']", '"xray.exe"',
+                    '"https://github.com/XTLS/Xray-core/releases"',
+                    '"/xray.app.router.command."', '"RoutingService/GetBalancerInfo"']:
         if list(violations('control.rs', fixture + snippet)) != [5]:
             raise RuntimeError('kernel isolation missed a production item beside tests')
     labels = '    kernelRunNative: "Run sing-box",\n'
