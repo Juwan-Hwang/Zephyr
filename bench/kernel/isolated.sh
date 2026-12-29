@@ -29,6 +29,8 @@ exec sudo -n unshare --mount --propagation private --net -- /bin/sh -ec '
     if [ "$1" = desktop ]; then
         # The paired probe looks up its local receiver address via TEST-NET-1.
         ip route add 192.0.2.1/32 dev lo src 10.231.255.1
+        # Only the candidate test uses this home, including its pinned executable.
+        mount -t tmpfs -o "size=96M,nosuid,nodev,mode=700,uid=$SUDO_UID,gid=$SUDO_GID" zephyr-candidate /mnt
     elif [ "$1" = supervised ]; then
         # Only the supervised Naive fixture needs a private trust store.
         mount -t tmpfs -o "size=4M,nosuid,nodev,noexec,mode=700,uid=$SUDO_UID,gid=$SUDO_GID" tmpfs /etc/ssl/certs

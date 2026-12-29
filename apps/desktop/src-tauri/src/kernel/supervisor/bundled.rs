@@ -1583,48 +1583,71 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires ZEPHYR_RELEASE_DIR with the official unpacked baseline"]
+    #[ignore = "requires isolated.sh --xvfb with the pinned baseline and limited tmpfs"]
     async fn official_candidate_check_preserves_the_live_config_and_stream() -> io::Result<()> {
-        use super::super::extension_tests::{preserved_stream, prove_stream};
+        use super::super::extension_tests::{
+            continuity::while_serving, preserved_stream, prove_stream,
+        };
         use crate::kernel::launch::check_candidate;
-        let root = tempfile::tempdir()?;
+        use io::ErrorKind::{Interrupted, InvalidData, StorageFull};
+
+        // Never exercise ENOSPC in the normal temp directory or on a host volume.
+        assert!(fs::read_to_string("/proc/self/mounts")?
+            .lines()
+            .any(|line| {
+                line.strip_prefix("zephyr-candidate /mnt tmpfs ")
+                    .is_some_and(|opts| opts.split(',').any(|opt| opt == "size=98304k"))
+            }));
+        let root = tempfile::tempdir_in("/mnt")?;
         let (supervisor, _events) = Supervisor::channel();
         let (mut core, observation) = start(root.path(), &supervisor, 0).await?;
+        let run = core.run_ref().ok_or_else(stale)?;
         let verified = observation.verified();
         let proxy = verified.capture.proxy;
-        let active = verified.launch.paths().rendered.clone();
-        let exe = verified.launch.paths().exe.clone();
-        let bytes = fs::read(&active)?;
+        let active = &verified.launch.paths().rendered;
+        let bytes = fs::read(active)?;
         let stream = preserved_stream(proxy.port).await?;
-        let directory = root.path().to_owned();
-        tokio::task::spawn_blocking(move || -> io::Result<()> {
-            let home = directory.as_path();
-            check_candidate(&exe, home, &[], &bytes, || true)?;
-            let invalid = check_candidate(&exe, home, &[], b"rules: [", || true);
-            assert_eq!(
-                invalid.err().map(|e| e.kind()),
-                Some(io::ErrorKind::InvalidData)
-            );
-            let polls = std::cell::Cell::new(0);
-            let cancelled = check_candidate(&exe, home, &[], &bytes, || {
-                polls.set(polls.get() + 1);
-                polls.get() <= 2
-            });
-            assert_eq!(
-                cancelled.err().map(|e| e.kind()),
-                Some(io::ErrorKind::Interrupted)
-            );
-            assert!(fs::read(&active)? == bytes);
-            for entry in fs::read_dir(home)? {
+        for (stage, expected) in [
+            ("candidate-invalid", Some(InvalidData)),
+            ("candidate-cancel", Some(Interrupted)),
+            ("candidate-full", Some(StorageFull)),
+            ("candidate-retry", None),
+        ] {
+            let exe = verified.launch.paths().exe.clone();
+            let home = root.path().to_owned();
+            let candidate = match expected {
+                Some(InvalidData) => b"rules: [".to_vec(),
+                Some(StorageFull) => vec![0; 96 * 1024 * 1024],
+                _ => bytes.clone(),
+            };
+            let (result, polls) = while_serving(proxy.port, stage, async move {
+                tokio::task::spawn_blocking(move || {
+                    let polls = std::cell::Cell::new(0);
+                    let result = check_candidate(&exe, &home, &[], &candidate, || {
+                        polls.set(polls.get() + 1);
+                        expected != Some(Interrupted) || polls.get() <= 2
+                    });
+                    (result, polls.get())
+                })
+                .await
+            })
+            .await??;
+            assert_eq!(result.err().map(|e| e.kind()), expected, "{stage}");
+            // The second poll precedes spawn, the third follows it.
+            if expected == Some(StorageFull) {
+                assert_eq!(polls, 1);
+            } else if expected == Some(Interrupted) {
+                assert_eq!(polls, 3);
+            }
+            assert_eq!(core.run_ref(), Some(run));
+            assert!(fs::read(active)? == bytes);
+            for entry in fs::read_dir(root.path())? {
                 assert!(!entry?
                     .file_name()
                     .to_string_lossy()
                     .starts_with(".zephyr-check-"));
             }
-            Ok(())
-        })
-        .await
-        .map_err(io::Error::other)??;
+        }
         prove_stream(stream).await?;
         exercise_local_rule(proxy).await?;
         assert!(

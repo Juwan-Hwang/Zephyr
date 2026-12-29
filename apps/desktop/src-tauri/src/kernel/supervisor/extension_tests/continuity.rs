@@ -10,6 +10,23 @@ use tokio::{sync::oneshot, task::JoinSet, time::MissedTickBehavior};
 const PERIOD: Duration = Duration::from_millis(20);
 type Sent = Box<dyn FnOnce() + Send>;
 
+pub(in crate::kernel) async fn while_serving<T>(
+    mixed: u16,
+    stage: &str,
+    operation: impl Future<Output = T>,
+) -> io::Result<T> {
+    // Every CONNECT has its own receiver. A reply on another connection
+    // cannot satisfy the round trip, even if the operation finishes early.
+    let request = move |sent| async move {
+        super::prove_stream(super::open_stream(mixed, sent).await?).await
+    };
+    let (result, sent) = requests_during(Box::pin(operation), request)
+        .await
+        .map_err(|err| io::Error::new(err.kind(), format!("{stage}: {err}")))?;
+    println!("PRIMARY_CONTINUITY {stage} requests={sent}");
+    Ok(result)
+}
+
 async fn wait_for_payload(
     proxy: tokio::net::TcpListener,
 ) -> io::Result<(tokio::net::TcpStream, std::net::SocketAddrV4)> {
