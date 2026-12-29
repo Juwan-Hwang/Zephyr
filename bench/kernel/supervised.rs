@@ -277,6 +277,26 @@ impl Targets {
     }
 }
 
+fn cold_spawn(selection: Option<Instant>, (queued, ready): (Instant, Instant)) -> Result<Duration> {
+    let start = selection.unwrap_or(queued);
+    if start > queued || queued > ready {
+        return Err("invalid helper timing".into());
+    }
+    Ok(ready - start)
+}
+
+#[test]
+fn selection_cost_includes_resolution_but_ends_at_authenticated_readiness() -> Result {
+    let start = Instant::now();
+    let queued = start + Duration::from_millis(80);
+    let ready = queued + Duration::from_millis(450);
+    let first = ready + Duration::from_millis(15);
+    assert_eq!(cold_spawn(Some(start), (queued, ready))?.as_millis(), 530);
+    assert_eq!(cold_spawn(None, (queued, ready))?.as_millis(), 450);
+    assert!(cold_spawn(Some(first), (queued, ready)).is_err());
+    Ok(())
+}
+
 async fn exercise(
     supervisor: &Supervisor,
     primary: &ManagedChild,
@@ -297,19 +317,24 @@ async fn exercise(
     }
     let demand = || hit(targets.mixed, targets.extra, b'R');
     let cold = async {
-        let started = if let Some(run) = selection {
-            choose(supervisor, primary, run, targets, "native 2").await?
+        let selected = if let Some(run) = selection {
+            Some(choose(supervisor, primary, run, targets, "native 2").await?)
         } else {
-            Instant::now()
+            None
         };
-        targets.cold_pair(&mut old, started).await
+        let pair = targets
+            .cold_pair(&mut old, selected.unwrap_or_else(Instant::now))
+            .await?;
+        Ok((pair, selected))
     };
-    let ((mut quiet, first, pair), cold_requests) = targets.native_during(cold).await?;
+    let (((mut quiet, first, pair), selected), cold_requests) = targets.native_during(cold).await?;
     ping(&mut old, b'N').await?;
-    let ready = supervisor
+    let timing = supervisor
         .first_helper_ready
         .get()
         .ok_or("missing readiness time")?;
+    let ready = cold_spawn(selected, *timing)?;
+    assert!(ready <= first);
     assert_eq!(helpers(supervisor).len(), 1);
     let warm = Instant::now();
     drop(
@@ -530,7 +555,7 @@ impl Trial {
     const fn measurement_mode(self) -> Option<&'static str> {
         match self {
             Self::Rule => Some("linux-ordinary-rule-tcp4"),
-            Self::MultiUa => Some("linux-ordinary-multi-ua-select-naive-tcp4"),
+            Self::MultiUa => Some("linux-ordinary-multi-ua-select-naive-tcp4-v2"),
             Self::Network
             | Self::Timeout
             | Self::Selection

@@ -742,7 +742,7 @@ pub struct Supervisor {
     children: Arc<ChildRegistry>,
     exits: mpsc::UnboundedSender<PendingExit>,
     #[cfg(all(test, target_os = "linux"))]
-    first_helper_ready: Arc<OnceLock<Duration>>,
+    first_helper_ready: Arc<OnceLock<(tokio::time::Instant, tokio::time::Instant)>>,
     #[cfg(all(test, target_os = "linux"))]
     stall_first_helper: Option<Arc<tokio::sync::Notify>>,
 }

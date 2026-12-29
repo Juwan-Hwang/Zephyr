@@ -96,6 +96,8 @@ def report(rows, *, linux_unprivileged=False):
                   endpoint_pss_max_kib=max(u['pss_kib'] for u in usage),
                   all=stats(rows), success=stats(good))
     if linux_unprivileged:
+        if identity['build'] in (identity['old_kernel'], identity['new_kernel']):
+            raise ValueError('bare kernels are reference measurements only')
         # A working old core can mask a slow commit in gap_ms alone. Include
         # both clocks, and never infer a pass from the successful subset.
         timings = ('reload_ms', 'gap_ms')

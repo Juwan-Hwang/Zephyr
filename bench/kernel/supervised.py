@@ -16,7 +16,7 @@ from federation import percentile
 SLOTS = (0, 1, 10, 100)
 MAX_RECORD = 64 * 1024
 MODE = 'linux-ordinary-rule-tcp4'
-MULTI_UA = 'linux-ordinary-multi-ua-select-naive-tcp4'
+MULTI_UA = 'linux-ordinary-multi-ua-select-naive-tcp4-v2'
 FIXTURES = {MODE: 'official_supervised_federation', MULTI_UA: 'official_supervised_multi_ua'}
 STAGES = ('initial native request', 'first helper request', 'warm request', 'recovery request')
 FAILURES = (*STAGES, 'fixture', 'timeout', 'sample count', 'invalid sample')

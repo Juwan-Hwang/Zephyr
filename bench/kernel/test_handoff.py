@@ -103,6 +103,21 @@ class Batch(unittest.TestCase):
         self.assertEqual((data['endpoint_rss_max_kib'], data['endpoint_pss_max_kib']), (100, 50))
         self.assertFalse(data['linux_unprivileged']['passed'])
 
+    def test_host_must_be_distinct_from_each_listener_for_budget_only(self):
+        rows = [self.trial(i) for i in range(1, 31)]
+        for row in rows:
+            row['after']['kernel'] = row['before']['kernel']
+        self.assertTrue(report(rows, linux_unprivileged=True)['linux_unprivileged']['passed'])
+        for stages in [('before',), ('after',), ('before', 'after')]:
+            rows = [self.trial(i) for i in range(1, 31)]
+            for row in rows:
+                for stage in stages:
+                    row[stage]['kernel'] = row[stage]['build']
+                    row[stage]['usage']['members'] = 1
+            self.assertEqual(report(rows)['failed_rounds'], 0)
+            with self.assertRaises(ValueError):
+                report(rows, linux_unprivileged=True)
+
     def test_first_response_target_is_independent_of_gap_and_inclusive(self):
         def slow(index, extra):
             row = self.trial(index * 10)
