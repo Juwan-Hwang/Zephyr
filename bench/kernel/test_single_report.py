@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import gui_report
 import idle_tree
 import single_report
 import traffic
@@ -47,6 +48,41 @@ class SingleReport(unittest.TestCase):
 
     def run_report(self):
         return single_report.report(self.root, *self.files)
+
+    def gui(self, task, **changes):
+        suffix = {'idle': '', 'warm': '-load', 'cold': '-cold'}[task] + '.jsonl'
+        zephyr = ('zephyr', '1.2.0', self.files[1], self.root / ('new1' + suffix))
+        peer = ('v2rayn', 'v1.0', self.files[0], self.root / ('base1' + suffix))
+        args = dict(scenario=self.files[3], kernel=self.files[2], apps=[zephyr, peer])
+        return gui_report.report(task, **(args | changes))
+
+    def test_gui_comparison_is_per_task_and_lists_only_measured_peers(self):
+        self.window(1, idle=115, cold=80)
+        for task, metric, delta in [('idle', 'pss_p95_kib', 15), ('cold', 'p95_ns', -20),
+                                    ('warm', 'median_mib_s', 0)]:
+            with self.subTest(task=task):
+                result = self.gui(task)
+                self.assertEqual(result['status'], 'matched')
+                self.assertEqual(len(result['unmeasured']), 4)
+                self.assertEqual(result['comparison'][metric]['best_peers'], ['v2rayn'])
+                self.assertEqual(result['comparison'][metric]['zephyr_minus_peer'], delta)
+                self.assertNotIn(str(self.root), json.dumps(result))
+
+    def test_gui_refuses_bare_replayed_overlapping_or_unmatched_windows(self):
+        zephyr = ('zephyr', '1.0', self.files[1], self.root / 'new1.jsonl')
+        only = self.gui('idle', apps=[zephyr])
+        self.assertEqual((only['status'], only['comparison']), ('no_peer', None))
+        for peer in [('hiddify', '1.0', *zephyr[2:]), ('v2rayn', '1.0', self.files[2], self.root / 'base1.jsonl'),
+                     ('v2rayn', '1.0+private', self.files[0], self.root / 'base1.jsonl')]:
+            with self.assertRaises(ValueError):
+                self.gui('idle', apps=[zephyr, peer])
+        for change in ({'session': 'f'*64}, {'offset': 1000}, {'kernel': 'a'*64}):
+            self.window(0, **change)
+            with self.assertRaises(ValueError):
+                self.gui('warm')
+        (self.root / 'base1-cold.jsonl').write_text('{"failed":"TimeoutError"}\n')
+        with self.assertRaises(ValueError):
+            self.gui('cold')
 
     def test_two_whole_batches_even_when_different_tasks_regress(self):
         self.assertEqual(self.run_report()['single_kernel'], 'within_limits')

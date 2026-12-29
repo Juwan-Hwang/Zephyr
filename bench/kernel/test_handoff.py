@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from baseline import config, handoff, PERIOD, replace, tick
 from desktop_handoff import drive, main as desktop_main
+import gui_report
 from handoff import failed, measure
 from handoff_report import check, report
 from loopback import TIMEOUT, receiver
@@ -93,6 +94,26 @@ class Batch(unittest.TestCase):
                     begin=start + PERIOD + 1000, prepared=sent - PERIOD + 1000, stopped=start + 6 * PERIOD,
                     prepare_ms=20, ack_ms=0.001, old_connections=3, new_connections=3-int(lost),
                     timeouts=int(lost), bypass=0, rejected=0, survived=not lost, preparation_failures=0)
+
+    def test_gui_comparison_keeps_failed_handoffs_without_ranking(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        apps = []
+        for i, name in enumerate(('zephyr', 'clash-verge-rev')):
+            folder = root / name
+            folder.mkdir()
+            apps.append((name, '1.0', name, folder))
+            for j in range(1, 31):
+                row = self.trial(i * 30 + j, lost=i == 1 and j == 30)
+                for endpoint in ('before', 'after'):
+                    row[endpoint]['build'] = 'bf'[i]*64
+                (folder / f'{j:02}.json').write_text(json.dumps(row))
+        pins = {'scenario': 'c', 'old': 'd', 'new': 'e', 'zephyr': 'b', 'clash-verge-rev': 'f'}
+        with patch('gui_report.digest', side_effect=lambda path: pins[str(path)]*64):
+            result = gui_report.report('handoff', 'scenario', 'old', apps, 'new')
+            self.assertEqual((result['status'], result['comparison']), ('failed', None))
+            self.assertEqual(result['measured']['clash-verge-rev']['summary']['lost_flows'], 1)
+            with self.assertRaises(ValueError):
+                gui_report.report('handoff', 'scenario', 'new', apps, 'old')
 
     def test_survival_and_timeouts_are_separate_from_success_timings(self):
         data = report([self.trial(i, i > 28) for i in range(1, 31)], linux_unprivileged=True)
