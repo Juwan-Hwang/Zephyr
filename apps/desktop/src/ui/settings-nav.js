@@ -13,6 +13,7 @@
 
 import { Bus, Events } from './events.js';
 import { t } from '../i18n.js';
+import { jumpScrollTo, smoothScrollTo } from './smooth-scroll.js';
 
 const NAV_ID = 'settings-section-nav';
 
@@ -58,7 +59,9 @@ export function initSettingsNav() {
         btn.append(label, mark);
         btn.addEventListener('click', () => {
             const top = topInPage(page, section) - 24;
-            page.scrollTo({ top: Math.max(0, top), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+            // On the page's own glide curve where it has one (ui/smooth-scroll.js);
+            // native smooth, or instant under reduced motion, otherwise.
+            smoothScrollTo(page, top);
             setActive(section.id);
             // The rail sits after every section: move focus into the chosen one so the
             // next Tab continues there instead of in the rail.
@@ -195,7 +198,7 @@ function initSettingsSearch(page, sections, railButtons) {
         empty.classList.toggle('hidden', !q || anyShown);
         // A function replacement: `$&` and friends in the query stay literal.
         if (q && !anyShown) empty.textContent = t('settingsSearchEmpty').replace('@@query@@', () => input.value.trim());
-        if (q && queryChanged) page.scrollTop = 0;
+        if (q && queryChanged) jumpScrollTo(page, 0);
         // Already at the top fires no scroll event: re-pick the rail mark among the sections still shown.
         page.dispatchEvent(new Event('scroll'));
     }

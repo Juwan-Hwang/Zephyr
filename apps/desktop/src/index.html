@@ -93,7 +93,7 @@
             </div>
 
             <!-- Dashboard Page -->
-            <div data-page="home" class="flex-1 flex flex-col px-8 pt-4 gap-4 overflow-y-auto custom-scrollbar relative">
+            <div data-page="home" data-smooth-scroll class="flex-1 flex flex-col px-8 pt-4 gap-4 overflow-y-auto custom-scrollbar relative">
 
                 <!-- Switch strip: system proxy, mode, TUN -->
                 <div id="home-strip" class="glass-card home-strip relative z-10 shrink-0">
@@ -220,7 +220,7 @@
                     </div>
                 </header>
 
-                <div id="configs-list" class="flex-1 overflow-y-auto space-y-3 pt-2 -mt-2 custom-scrollbar relative z-10">
+                <div id="configs-list" data-smooth-scroll data-edge-fade class="flex-1 overflow-y-auto space-y-3 pt-2 -mt-2 custom-scrollbar relative z-10">
                     <!-- Subscriptions will be rendered here -->
                 </div>
 
@@ -285,7 +285,7 @@
                             </div>
                         </div>
                         <!-- Override cards list -->
-                        <div id="plugin-list" class="flex-1 overflow-y-auto overflow-x-hidden space-y-2 pb-1 custom-scrollbar">
+                        <div id="plugin-list" data-smooth-scroll data-edge-fade class="flex-1 overflow-y-auto overflow-x-hidden space-y-2 pb-1 custom-scrollbar">
                             <!-- Override cards rendered by plugins.js -->
                         </div>
                         <!-- Script editor area -->
@@ -374,7 +374,7 @@
                 <!-- Group Explanation Bar: shown when uiGroup differs from effectiveGroup -->
                 <div id="group-explanation-bar" class="group-mismatch-bar hidden relative z-10 shrink-0" role="status" data-flex-class="flex"></div>
                 <!-- Container added p-4 to prevent 3D scale clipping -->
-                <div id="proxies-list" role="listbox" aria-label="Proxy Nodes" class="grid gap-4 overflow-y-auto px-4 pt-4 pb-0 -mx-4 -mt-4 custom-scrollbar relative z-10">
+                <div id="proxies-list" data-smooth-scroll data-edge-fade role="listbox" aria-label="Proxy Nodes" class="grid gap-4 overflow-y-auto px-4 pt-4 pb-0 -mx-4 -mt-4 custom-scrollbar relative z-10">
                     <!-- Cards will be injected here -->
                 </div>
             </div>
@@ -408,13 +408,13 @@
                         </button>
                     </div>
                 </header>
-                <div id="rl-content" class="flex-1 overflow-y-auto custom-scrollbar pt-2 -mt-2 px-1 -mx-1 space-y-4 relative z-10">
+                <div id="rl-content" data-smooth-scroll data-edge-fade class="flex-1 overflow-y-auto custom-scrollbar pt-2 -mt-2 px-1 -mx-1 space-y-4 relative z-10">
                     <!-- Rendered by rule-library.js -->
                 </div>
             </div>
 
             <!-- Settings Page -->
-            <div data-page="settings" class="flex-1 hidden flex flex-col px-8 pt-4 pb-10 overflow-y-auto custom-scrollbar relative">
+            <div data-page="settings" data-smooth-scroll class="flex-1 hidden flex flex-col px-8 pt-4 pb-10 overflow-y-auto custom-scrollbar relative">
 
                 <h2 class="text-2xl font-light text-[var(--text-primary)] mb-6 relative z-10" data-i18n="settingsTitle">Settings</h2>
 
@@ -1458,7 +1458,7 @@
             </div>
 
             <!-- Advanced Page -->
-            <div data-page="advanced" class="flex-1 flex flex-col px-8 pt-4 pb-10 gap-6 overflow-y-auto hidden custom-scrollbar relative">
+            <div data-page="advanced" data-smooth-scroll class="flex-1 flex flex-col px-8 pt-4 pb-10 gap-6 overflow-y-auto hidden custom-scrollbar relative">
 
                 <header class="flex items-center gap-3 relative z-10">
                     <button type="button" id="btn-back-settings" class="btn-ghost shrink-0" data-i18n-title="backToSettings" title="Back to Settings" data-i18n-aria-label="backToSettings" aria-label="Back to Settings">
