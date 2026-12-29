@@ -74,13 +74,19 @@ impl Render {
     }
 
     fn same_rules(&self, batch: &Batch<RuleKey>) -> bool {
-        let manifest = self.template.manifest();
-        manifest.len() == batch.0.len()
+        batch.matches(&self.template)
+    }
+}
+
+impl Batch<RuleKey> {
+    fn matches(&self, template: &managed::AuditedConfig) -> bool {
+        let manifest = template.manifest();
+        manifest.len() == self.0.len()
             && manifest.iter().all(|(key, (_, path))| {
-                let Some(previous) = self.template.files().get(path) else {
+                let Some(previous) = template.files().get(path) else {
                     return false;
                 };
-                batch.0.get(key).is_some_and(|item| {
+                self.0.get(key).is_some_and(|item| {
                     Arc::ptr_eq(&item.sample.bytes, previous) || item.sample.bytes == *previous
                 })
             })
@@ -173,6 +179,33 @@ impl KeyInputs {
 }
 
 impl Store {
+    /// Only unchanged, already audited attachments may renew their cache
+    /// entries. Changed bytes need fresh compilation and native self-check.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn rules_changed(
+        &self,
+        policy: Arc<Policy>,
+        run: crate::kernel::state::RunRef,
+        audit: Arc<managed::AuditedConfig>,
+    ) -> Result<bool, Issue> {
+        if policy.run() != Some(run) || audit.profile_id() != policy.profile {
+            return Err(Failure::StaleRun.into());
+        }
+        policy.current()?;
+        let wanted = requests(audit.manifest());
+        let batch = self.batch(&policy, &wanted, Key::Rule, RULE_BYTES).await?;
+        let (identical, checked) =
+            tokio::task::spawn_blocking(move || (batch.matches(&audit), batch))
+                .await
+                .map_err(|_join| Failure::Cancelled)?;
+        policy.current()?;
+        super::Freshness::capture(checked.0.values()).require(false)?;
+        if identical {
+            checked.promote(self, Key::Rule);
+        }
+        Ok(!identical)
+    }
+
     /// The installer checks all files and permissions before accepting this
     /// process-local receipt for another operation.
     pub(crate) fn probe_evidence(&self) -> Option<ProbeEvidence> {

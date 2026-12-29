@@ -8,7 +8,10 @@ use crate::{
     kernel::supervisor::{idle::RefreshHandle, ProcessOwner},
 };
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tauri::Manager as _;
@@ -27,6 +30,51 @@ struct Notice {
 
 fn notify(app: &AppHandle, run: RunRef, state: &'static str) {
     crate::backend_event::emit_to_main(app, "kernel-refresh", Notice { run, state });
+}
+
+/// A queued refresh already re-reads every dependency at application time.
+/// Never poll the old origins after a new source has been queued.
+pub(crate) async fn rules(app: &AppHandle) {
+    let Some(target) = Target::read(app) else {
+        return;
+    };
+    let run = target.owner.run;
+    let Some(audit) = target.ruleset(app) else {
+        return;
+    };
+    if target.handle.pending().is_some() || super::native::startup::require_network(app).is_err() {
+        return;
+    }
+    let access = target.access.clone();
+    let binding = target.binding.clone();
+    let Ok(Ok(())) = tokio::task::spawn_blocking(move || (access.authorize)(&binding)).await else {
+        return;
+    };
+    let Ok(paths) = crate::core_manager::resolve_app_paths(app) else {
+        return;
+    };
+    let Ok(policy) = super::providers::Policy::capture(
+        app,
+        target.binding.profile.clone(),
+        paths.core_dir,
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    ) else {
+        return;
+    };
+    let store = app.state::<super::Previews>();
+    let changed = store
+        .dependencies
+        .rules_changed(Arc::new(policy), run, audit)
+        .await;
+    if !matches!(changed, Ok(true)) || target.handle.pending().is_some() {
+        return;
+    }
+    if Target::read(app).is_some_and(|live| {
+        live.owner == target.owner && Arc::ptr_eq(&live.access.authorize, &target.access.authorize)
+    }) {
+        target.submit(app, ReloadCause::RuleSetRefresh);
+    }
 }
 
 pub(super) async fn control(
@@ -73,6 +121,16 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    fn ruleset(&self, app: &AppHandle) -> Option<Arc<zephyr_kernel::managed::AuditedConfig>> {
+        let slot = app.try_state::<CoreState>()?;
+        let state = slot.0.lock().ok()?;
+        let session = state.extension_session()?;
+        let Mode::Managed { audited, .. } = &session.mode else {
+            return None;
+        };
+        (session.owner == self.owner && !audited.manifest().is_empty()).then(|| Arc::clone(audited))
+    }
+
     fn read(app: &AppHandle) -> Option<Self> {
         let slot = app.try_state::<CoreState>()?;
         let state = slot.0.lock().ok()?;

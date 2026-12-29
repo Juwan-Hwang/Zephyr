@@ -874,6 +874,8 @@ mod bundled_cases {
     use crate::kernel::{prepared::profile, state::RunRef, supervisor::routed::tests::delivered};
     use tokio::net::TcpListener;
 
+    mod scheduled;
+
     #[tokio::test]
     #[ignore = "requires bench/kernel/desktop_handoff.py, Xvfb and pinned Linux kernels"]
     async fn measured_activation() -> TestResult {

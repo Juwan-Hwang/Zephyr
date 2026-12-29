@@ -490,7 +490,7 @@ async fn check_and_update_subscriptions(
     let to_update =
         collect_due_subscription_updates(&metadata, &paths.profiles_dir, &global_user_agent, now);
 
-    if to_update.is_empty() {
+    if to_update.is_empty() && restore_timed_out {
         return Ok(0);
     }
 
@@ -594,6 +594,10 @@ async fn check_and_update_subscriptions(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if !state.should_shutdown() && !restore_timed_out {
+        crate::kernel::prepared::refresh::rules(app).await;
+    }
     Ok(updated)
 }
 
