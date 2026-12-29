@@ -13,6 +13,13 @@ use tokio::{
 use zephyr_kernel::{extension::pinned_plan, managed::NativeTrust, Kernel, KernelKind, Platform};
 use zephyr_kernel_install::{recovery::BundledLaunch, StagedBuild};
 
+mod datagrams {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../bench/kernel/supervised_datagrams.rs"
+    ));
+}
+
 mod measurement {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -151,9 +158,48 @@ struct Targets {
     extra: u16,
     dns: u16,
     secret: String,
+    audit: Option<datagrams::Audit>,
 }
 
 impl Targets {
+    async fn begin_audit(
+        &mut self,
+        trial: Trial,
+        supervisor: &Supervisor,
+        child: &ManagedChild,
+        run: RunRef,
+    ) -> Result {
+        if trial.measurement_mode().is_some() && std::env::var_os("ZEPHYR_BRIDGE_MEASURE").is_some()
+        {
+            return Ok(());
+        }
+        let audit = datagrams::Audit::new(child.primary_peer(run), self);
+        self.audit = Some(timeout(Duration::from_secs(3), audit).await??);
+        self.check_datagrams().await?;
+        assert!(helpers(supervisor).is_empty());
+        assert!(supervisor.first_helper_ready.get().is_none());
+        Ok(())
+    }
+
+    async fn check_datagrams(&self) -> Result {
+        if let Some(audit) = &self.audit {
+            timeout(Duration::from_secs(3), audit.check(self)).await??;
+        }
+        Ok(())
+    }
+
+    async fn check_sinks(&self, listeners: [&TcpListener; 3]) -> Result {
+        self.check_datagrams().await?;
+        for listener in listeners {
+            assert_unused(listener).await;
+        }
+        if let Some(audit) = &self.audit {
+            audit.assert_quiet()?;
+        }
+        assert_eq!(self.arrivals.unexpected.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
     // Drive new connections independently of response latency. Keep every
     // in-flight request until it finishes, including the last one at recovery.
     async fn native_during<T>(
@@ -472,10 +518,12 @@ async fn exercise_crash(
     drop(failed);
     let arrivals = &targets.arrivals;
     let previous = arrivals.extra.load(Ordering::SeqCst);
-    let (blocked, native) = tokio::join!(
+    let (blocked, native, datagrams) = tokio::join!(
         blocked_request(targets.mixed, targets.extra),
-        ping(old, b'N')
+        ping(old, b'N'),
+        targets.check_datagrams(),
     );
+    datagrams?;
     native?;
     assert!(blocked?, "expected explicit dependent-path rejection");
     assert_eq!(arrivals.extra.load(Ordering::SeqCst), previous);
@@ -679,6 +727,7 @@ async fn exercise_network(
     let mut native = hit(targets.mixed, targets.native, b'N').await?;
     network::power(true);
     network::invalidate();
+    targets.check_datagrams().await?;
     assert!(queue
         .acquire(
             SourceId::proxy_slot(1).ok_or("slot")?,
@@ -714,11 +763,13 @@ async fn exercise_network(
     ));
     assert_ne!(before, network::revision());
     assert!(!stale.current());
-    let (fresh, existing, unaffected) = tokio::join!(
+    let (fresh, existing, unaffected, datagrams) = tokio::join!(
         demand(),
         ping(&mut old, b'R'),
-        targets.native_pair(&mut native)
+        targets.native_pair(&mut native),
+        targets.check_datagrams(),
     );
+    datagrams?;
     drop(fresh?);
     existing?;
     unaffected?;
@@ -1036,7 +1087,9 @@ async fn delayed_start(supervisor: &Supervisor, targets: &Targets, old: &mut Tcp
             .ok_or_else(|| io::Error::other("missing delayed process"))?;
         drop(child);
         ping(old, b'N').await?;
-        io::Result::Ok(owner)
+        targets.check_datagrams().await?;
+        assert_eq!(super::super::linux::identity(owner.pid), Some(owner));
+        Result::Ok(owner)
     };
     let (blocked, observed) = tokio::join!(blocked_request(targets.mixed, targets.extra), during);
     let owner = observed?;
@@ -1089,7 +1142,7 @@ async fn supervised_trial(trial: Trial) -> Result {
         bind().await?,
         bind().await?,
     );
-    let targets = Targets {
+    let mut targets = Targets {
         arrivals: Arc::default(),
         mixed: mixed.local_addr()?.port(),
         control: control.local_addr()?.port(),
@@ -1097,6 +1150,7 @@ async fn supervised_trial(trial: Trial) -> Result {
         extra: extra.local_addr()?.port(),
         dns: dns.local_addr()?.port(),
         secret: uuid::Uuid::new_v4().to_string(),
+        audit: None,
     };
     let (source, exit) = trial.source(&targets, ip, count).await?;
     let mut text = AcceptedText::new(source.as_str());
@@ -1177,14 +1231,14 @@ async fn supervised_trial(trial: Trial) -> Result {
     } else {
         assert_eq!(count, 0);
     }
+    targets
+        .begin_audit(trial, &supervisor, &child, applied.run)
+        .await?;
     let mut sample = trial
         .run(&supervisor, &child, applied.run, &targets, count, naive)
         .await?;
+    targets.check_sinks([&native, &extra, &dns]).await?;
     assert!(child.bundled_current(applied.run));
-    for listener in [&native, &extra, &dns] {
-        assert_unused(listener).await;
-    }
-    assert_eq!(targets.arrivals.unexpected.load(Ordering::SeqCst), 0);
     child.terminate()?;
     timeout(Duration::from_secs(3), async {
         while !helpers(&supervisor).is_empty() {

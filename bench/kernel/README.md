@@ -174,6 +174,8 @@ CI 用 `bash bench/kernel/isolated.sh "$TEST_BINARY" --ignored --test-threads=1 
 
 `official_supervised_network` 在未命中和已有业务时注入网络代变化，核对旧许可失效、空闲时不启动、在用时不换进程、两条旧流与新请求均走原出口。撤销授权后再注入网络事件，辅助路径必须明确拒绝，原生流量继续。这里只检验监督器接收事件后的行为，不代表已在物理换网或系统休眠期间验证连续性。
 
+功能演练在原生、辅助和 DNS 目标端口各设 IPv4、IPv6 UDP 收集端。先直发对照包核实六个接收端，再通过主核 SOCKS5 UDP 关联分开发送普通报文、模拟 STUN Binding、DNS A 和 AAAA。未命中、强杀后、启动延迟中、休眠与换网代变化、场景结束分别核对本代主核 `NETWORK,UDP,REJECT` 恰好新增八次命中，收集端零到达。此处验证拒绝策略，不代表支持 UDP 联邦或系统级防漏。规则和双答的 `ZEPHYR_BRIDGE_MEASURE=1` 性能轮不注入这些额外流量，须另跑功能演练。
+
 `official_supervised_subscription` 用本地响应代替下载，按 Auto 顺序验证两个 UA。次答的 Naive 节点与首答原生节点重名，合并后通过首答的选择组切到新名字。私有地址接收端核对真实 TLS ClientHello 的 SNI 并主动拒绝，验证该请求中断、原生新旧连接正常、直连与备用 DNS 均零到达。
 
 `official_supervised_subscription_traffic` 复用同一合并、未授权原生字段的预检与选择流程。仅在私有 tmpfs 证书库中信任本轮临时根，不修改宿主、订阅或辅助核验证选项。另起同一固定版本的 sing-box 作为测试服务端（不计入客户端辅助核），通过 Naive 入站把请求交给只检查原始 CONNECT 目标并返回标记的本地接收端。要求首次及同一连接后续应答正确、目标恰好收到一条连接，并复查原生流及直连、备用 DNS 零到达。
