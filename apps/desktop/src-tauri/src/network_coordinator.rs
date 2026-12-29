@@ -56,23 +56,7 @@ pub async fn notify_network_change(app: AppHandle, source: Option<String>) -> Re
     let coordinator = app
         .try_state::<NetworkCoordinatorHandle>()
         .ok_or_else(|| "Network coordinator not registered".to_owned())?;
-    /// Maximum length of a caller-supplied source string to prevent unbounded log writes.
-    const MAX_SOURCE_LEN: usize = 64;
-    let reason = match source.as_deref() {
-        Some("browser_online" | "online" | "browser_offline" | "offline") => {
-            NetworkChangeReason::OnlineEvent
-        }
-        Some("resume" | "wake") => NetworkChangeReason::Resume,
-        Some("manual") | None => NetworkChangeReason::Manual,
-        Some(other) => {
-            // Truncate BEFORE sanitizing to avoid unbounded CPU work on
-            // large inputs — sanitize_text scans the entire string but
-            // the result is only used up to MAX_SOURCE_LEN chars.
-            let truncated: String = other.chars().take(MAX_SOURCE_LEN).collect();
-            let sanitized = types::sanitize_text(&truncated);
-            NetworkChangeReason::NativeEvent(sanitized)
-        }
-    };
+    let reason = NetworkChangeReason::from_notification(source.as_deref());
     if coordinator.is_shutdown() {
         return Err("Network coordinator is shutting down".to_owned());
     }

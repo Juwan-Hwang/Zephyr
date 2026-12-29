@@ -2,32 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Strip control, bidi-override, bidi-mark, zero-width, and BOM characters
-/// from a string to prevent log injection and text reordering via crafted inputs.
-#[must_use]
-pub fn sanitize_text(input: &str) -> String {
-    input
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{200B}'
-                        | '\u{200C}'
-                        | '\u{200D}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{061C}'
-                )
-                && !('\u{202A}'..='\u{202E}').contains(c)
-                && !('\u{2066}'..='\u{2069}').contains(c)
-                && *c != '\u{FEFF}'
-        })
-        .collect()
-}
-
 /// Type of network interface currently active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,37 +64,9 @@ impl NetworkState {
     #[must_use]
     pub fn masked(&self) -> String {
         match (&self.interface_type, &self.ssid) {
-            (InterfaceType::Wifi, Some(ssid)) => {
-                let masked_ssid = mask_ssid(ssid);
-                format!("wifi({masked_ssid})")
-            }
+            (InterfaceType::Wifi, Some(_)) => "wifi(***)".to_owned(),
             (itype, _) => format!("{itype}"),
         }
-    }
-}
-
-/// Mask SSID for diagnostic log privacy (e.g. "`MyHomeNetwork`" -> "`My***rk`").
-/// Strips control, bidi-override, zero-width, and BOM characters before masking
-/// to prevent log injection and text reordering via crafted SSIDs.
-fn mask_ssid(ssid: &str) -> String {
-    let chars: Vec<char> = sanitize_text(ssid).chars().collect();
-    let len = chars.len();
-    if len <= 2 {
-        "***".to_owned()
-    } else if len <= 6 {
-        let first = chars.first().copied().unwrap_or('*');
-        format!("{first}***")
-    } else {
-        let first: String = chars.iter().take(2).collect();
-        let last: String = chars
-            .iter()
-            .rev()
-            .take(2)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        format!("{first}***{last}")
     }
 }
 
@@ -163,10 +109,21 @@ pub enum NetworkChangeReason {
     Manual,
 }
 
+impl NetworkChangeReason {
+    pub(super) fn from_notification(source: Option<&str>) -> Self {
+        match source {
+            Some("browser_online" | "online" | "browser_offline" | "offline") => Self::OnlineEvent,
+            Some("resume" | "wake") => Self::Resume,
+            Some("manual") | None => Self::Manual,
+            Some(_) => Self::NativeEvent("other".to_owned()),
+        }
+    }
+}
+
 impl std::fmt::Display for NetworkChangeReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NativeEvent(src) => write!(f, "native_event({src})"),
+            Self::NativeEvent(_) => write!(f, "native_event"),
             Self::Polling => write!(f, "polling"),
             Self::Resume => write!(f, "resume"),
             Self::OnlineEvent => write!(f, "online_event"),
