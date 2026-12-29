@@ -244,3 +244,19 @@ describe('initNavigation in console home mode', () => {
         expect(calls).toEqual(['onLeaveConsole', 'onProxies']);
     });
 });
+
+describe('re-clicking the current page', () => {
+    it('brings the shown page back to the top instead of re-entering it', () => {
+        const { cbs, calls } = makeCallbacks();
+        nav.initNavigation(cbs);
+        const home = page('home');
+        home.setAttribute('data-smooth-scroll', '');
+        Object.defineProperty(home, 'scrollTop', { configurable: true, get: () => 240, set() {} });
+        home.scrollTo = vi.fn();
+        navBtn('home').click();
+        expect(calls).toEqual([]);
+        expect(visiblePages()).toEqual(['home']);
+        // Without Lenis (not initialised here) it is a native smooth scroll.
+        expect(home.scrollTo).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' });
+    });
+});

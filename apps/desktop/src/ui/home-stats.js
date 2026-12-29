@@ -19,6 +19,7 @@ import { createLogger } from '../utils/logger.js';
 import { appStore } from './state.js';
 import { t, currentLang } from '../i18n.js';
 import { Bus, Events } from './events.js';
+import { tweenText } from '../utils/number-tween.js';
 
 const logger = createLogger('HomeStats');
 const POLL_MS = 2000;
@@ -214,8 +215,9 @@ async function pollConnections(instance) {
 function paintConnectionStats() {
     if (!connectionStats) return;
     const { down, up, count: n } = connectionStats;
-    setText('home-total-down', t('homeDownloaded', { size: formatBytes(down) }));
-    setText('home-total-up', t('homeUploaded', { size: formatBytes(up) }));
+    // Running totals: a core restart resets them at once, without counting down.
+    tweenText(document.getElementById('home-total-down'), t('homeDownloaded', { size: formatBytes(down) }), { jumpDown: true });
+    tweenText(document.getElementById('home-total-up'), t('homeUploaded', { size: formatBytes(up) }), { jumpDown: true });
     const link = document.getElementById('home-conn-text');
     if (link) {
         // Until a poll succeeds it reads "Connections"; from now on, the count.
@@ -385,7 +387,7 @@ function paintNode() {
         if (ipButton && ip) setExitIpButtonInfo(ipButton, ip);
         if (ipButton && summary) ipButton.title = [summary.title, t('nodeDetailsView')].filter(Boolean).join('\n');
         const delay = subEl.querySelector('.home-ms-value');
-        if (delay && delay.textContent !== delayText) delay.textContent = delayText;
+        if (delay instanceof HTMLElement) tweenText(delay, delayText);
         paintAlts(stopped, switching ? null : state);
         return;
     }

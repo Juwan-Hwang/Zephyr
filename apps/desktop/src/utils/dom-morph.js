@@ -81,18 +81,45 @@ function kindOf(node) {
 function syncAttributes(from, to) {
     /** @type {Set<string>} */
     const changed = new Set();
+    const live = liveClasses(from);
     for (const attr of [...from.attributes]) {
         if (to.hasAttributeNS(attr.namespaceURI, attr.localName)) continue;
+        if (attr.name === 'class' && !attr.namespaceURI && live.length) {
+            if (attr.value !== live.join(' ')) {
+                from.setAttribute('class', live.join(' '));
+                changed.add(attr.name);
+            }
+            continue;
+        }
         from.removeAttributeNS(attr.namespaceURI, attr.localName);
         changed.add(attr.name);
     }
     for (const attr of to.attributes) {
-        if (from.getAttributeNS(attr.namespaceURI, attr.localName) === attr.value) continue;
-        if (attr.namespaceURI) from.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
-        else from.setAttribute(attr.name, attr.value);
+        let value = attr.value;
+        if (attr.name === 'class' && !attr.namespaceURI && live.length) {
+            const own = value.split(/\s+/).filter(Boolean);
+            value = [...own, ...live.filter((c) => !own.includes(c))].join(' ');
+        }
+        if (from.getAttributeNS(attr.namespaceURI, attr.localName) === value) continue;
+        if (attr.namespaceURI) from.setAttributeNS(attr.namespaceURI, attr.name, value);
+        else from.setAttribute(attr.name, value);
         changed.add(attr.name);
     }
     return changed;
+}
+
+/**
+ * Classes that runtime helpers toggle on a kept scroll container (the edge
+ * fades of utils/edge-fade.js, the scroll state of ui/smooth-scroll.js'
+ * Lenis). Markup never writes them, so a morph keeps them where they are
+ * instead of resetting the container to its markup's class list.
+ */
+const LIVE_CLASS = /^(?:fade-(?:top|bottom)|lenis(?:-[a-z]+)?)$/i;
+
+/** @param {Element} el @returns {string[]} */
+function liveClasses(el) {
+    if (!el.classList || el.classList.length === 0) return [];
+    return [...el.classList].filter((c) => LIVE_CLASS.test(c));
 }
 
 /** Input types whose live value detaches from the `value` attribute once

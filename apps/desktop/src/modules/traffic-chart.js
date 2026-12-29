@@ -12,6 +12,7 @@
  */
 
 import { getThemeColors, hexToRgb } from '../utils/color.js';
+import { tweenText } from '../utils/number-tween.js';
 
 /* ------------------------------------------------------------------ */
 /*  Constants                                                          */
@@ -341,14 +342,15 @@ export function updateTrafficData(data) {
   const downValEl = document.getElementById('speed-down-val');
   const downUnitEl = document.getElementById('speed-down-unit');
 
+  // The figures count to their new value; a unit change (KB/s → MB/s) jumps.
   if (upValEl && upUnitEl) {
     const parts = data.up.split(' ');
-    upValEl.textContent = parts[0] || '0';
+    tweenText(upValEl, parts[0] || '0', { key: parts[1] || 'KB/s' });
     upUnitEl.textContent = parts[1] || 'KB/s';
   }
   if (downValEl && downUnitEl) {
     const parts = data.down.split(' ');
-    downValEl.textContent = parts[0] || '0';
+    tweenText(downValEl, parts[0] || '0', { key: parts[1] || 'KB/s' });
     downUnitEl.textContent = parts[1] || 'KB/s';
   }
 }
