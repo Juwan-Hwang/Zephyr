@@ -122,6 +122,17 @@ class SupervisorReport(unittest.TestCase):
                 metrics(row, 1, BUILDS)
 
     @patch('supervised.subprocess.run')
+    def test_live_records_cannot_hide_duplicate_measurements_before_replay(self, run):
+        payload = json.dumps(sample(1)).encode()
+        for invalid in [payload.replace(b'"helpers_before": 0', b'"helpers_before": 1, "helpers_before": 0'),
+                        payload.replace(b'"cpu_ticks": 12', b'"cpu_ticks": 77, "cpu_ticks": 12'),
+                        b'[' * 2000 + b']' * 2000, b' ' * 65536 + payload]:
+            run.return_value = subprocess.CompletedProcess([], 0, b'B16_SAMPLE ' + invalid + b'\n', b'')
+            self.assertEqual(trial('fixture', 1), {'failure': 'invalid sample'})
+        run.return_value = subprocess.CompletedProcess([], 0, b'test fixture ... B16_SAMPLE ' + payload + b'\n', b'')
+        self.assertEqual(trial('fixture', 1), sample(1))
+
+    @patch('supervised.subprocess.run')
     def test_failure_discards_partial_records_and_sensitive_output(self, run):
         run.return_value = subprocess.CompletedProcess([], 101, b'B16_SAMPLE {}', b'first helper request: secret')
         self.assertEqual(trial('fixture', 10), {'failure': 'first helper request'})

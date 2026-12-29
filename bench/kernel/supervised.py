@@ -14,6 +14,7 @@ from federation import percentile
 
 
 SLOTS = (0, 1, 10, 100)
+MAX_RECORD = 64 * 1024
 MODE = 'linux-ordinary-rule-tcp4'
 STAGES = ('initial native request', 'first helper request', 'warm request', 'recovery request')
 FAILURES = (*STAGES, 'fixture', 'timeout', 'sample count', 'invalid sample')
@@ -164,8 +165,8 @@ def trial(binary, slots):
     if len(records) != 1:
         return {'failure': 'sample count'}
     try:
-        return json.loads(records[0])
-    except ValueError:
+        return parse_record(records[0])
+    except (ValueError, RecursionError):
         return {'failure': 'invalid sample'}
 
 
@@ -179,11 +180,18 @@ def distinct_object(items):
     return obj
 
 
+def parse_record(line):
+    require(len(line) < MAX_RECORD)
+    record = json.loads(line, object_pairs_hook=distinct_object)
+    require(isinstance(record, dict))
+    return record
+
+
 def replay(stream, identity):
     def read():
-        line = stream.readline(64 * 1024)
+        line = stream.readline(MAX_RECORD)
         require(line.endswith(b'\n'))
-        return json.loads(line, object_pairs_hook=distinct_object)
+        return parse_record(line[:-1])
 
     def same(actual, expected):
         # JSON booleans must not stand in for integer counters or vice versa.
