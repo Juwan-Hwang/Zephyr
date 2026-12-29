@@ -195,6 +195,34 @@ class Batch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'sampling error'):
             check(row)
 
+    def test_queued_tick_cannot_prove_preparation_continuity(self):
+        rows = [self.trial(i) for i in range(1, 31)]
+        row = rows[-1]
+        row['requests'][1].update(start=row['prepared'], end=row['prepared'] + 1)
+        row.update(handoff(row['requests'], row['sent'], row['acknowledged'], row['deadline']))
+        with self.assertRaisesRegex(ValueError, 'sampling error'):
+            check(row)
+        row['sampling_error'] = 'MissingPreparationSample'
+        data = report(rows, linux_unprivileged=True)
+        self.assertEqual(data['preparation']['rounds_without_starts'], 1)
+        self.assertFalse(data['linux_unprivileged']['passed'])
+        del row['sampling_error']
+        row.update(prepared=row['begin'], prepare_ms=0)
+        check(row)
+
+    def test_preparation_in_flight_at_apply_is_counted_separately(self):
+        rows = [self.trial(i) for i in range(1, 31)]
+        rows[0]['requests'][1]['end'] = rows[0]['sent']
+        row = rows[1]
+        row['requests'][1].update(end=row['acknowledged'] + 1, route='failed', failure='TimeoutError')
+        for trial in rows[:2]:
+            trial.update(handoff(trial['requests'], trial['sent'], trial['acknowledged'], trial['deadline']))
+        row.update(old_connections=2, timeouts=1)
+        data = report(rows)
+        self.assertEqual(data['preparation'], dict(started=30, rounds_without_starts=0,
+                                                   pending_at_apply=2, pending_failed=1))
+        self.assertEqual((data['preparation_failures'], data['failures'], data['failed_rounds']), (0, 1, 1))
+
     def late_trial(self, index, *, delayed_route):
         row = self.trial(index)
         ack = row['deadline'] + 1

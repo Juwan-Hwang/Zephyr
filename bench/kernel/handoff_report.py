@@ -51,7 +51,7 @@ def check(row):
     if any(row.get(k) != result.get(k) or (k in row) != (k in result)
            for k in (*result, 'error', *TIMINGS)):
         raise ValueError('contradictory timings')
-    invalid = window(rows, begin, sent, ack, stop)
+    invalid = window(rows, begin, ready, sent, ack, stop)
     if (invalid or ack > result['deadline']) and not row.get('sampling_error'):
         raise ValueError('unreported sampling error')
     issue = receiver_error(row)
@@ -82,10 +82,19 @@ def report(rows, *, linux_unprivileged=False):
     good = [row for row in rows if not failed(row)]
     counts = {k: sum(row[k] for row in rows) for k in ('failures', 'timeouts', 'preparation_failures',
                                                       'survived', 'bypass', 'rejected')}
+    # Requests still in flight at apply cannot be attributed to preparation alone.
+    preparation = dict(started=0, rounds_without_starts=0, pending_at_apply=0, pending_failed=0)
+    for row in rows:
+        starts = [r for r in row['requests'] if row['begin'] <= r['start'] < row['prepared']]
+        pending = [r for r in starts if r['end'] >= row['sent']]
+        preparation['started'] += len(starts)
+        preparation['rounds_without_starts'] += not starts
+        preparation['pending_at_apply'] += len(pending)
+        preparation['pending_failed'] += sum(not r['ok'] for r in pending)
     # A replacement process has independent CPU counters. Only memory is
     # comparable between these endpoint snapshots, not a CPU time difference.
     usage = [row[stage]['usage'] for row in rows for stage in ('before', 'after')]
-    result = dict(counts, **identity, rounds=len(rows), failed_rounds=len(rows) - len(good),
+    result = dict(counts, **identity, preparation=preparation, rounds=len(rows), failed_rounds=len(rows) - len(good),
                   lost_flows=len(rows) - counts['survived'],
                   requests=sum(len(row['requests']) for row in rows),
                   sampling_errors=sum(bool(row.get('sampling_error')) for row in rows),

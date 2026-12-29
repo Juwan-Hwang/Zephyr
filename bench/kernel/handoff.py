@@ -7,7 +7,7 @@ import subprocess
 import threading
 import time
 
-from baseline import clock, confirmed, coverage, handoff, tick
+from baseline import PERIOD, clock, confirmed, coverage, handoff, tick
 from idle_tree import executable_digest, identity, listener, sample, tree
 from loopback import TIMEOUT, receiver, request, tunnel
 
@@ -26,9 +26,12 @@ def snapshot(root, proxy, scenario):
     return {**info, 'kernel': kernel, 'usage': usage}, members[root]
 
 
-def window(rows, begin, sent, ack, stop):
+def window(rows, begin, prepared, sent, ack, stop):
     if not any(r['end'] <= begin and r['route'] == 'A' for r in rows):
         return 'MissingBeforePreparation'
+    # A tick due during preparation may only start once the driver returns.
+    if prepared - begin >= PERIOD and not any(begin <= r['start'] < prepared for r in rows):
+        return 'MissingPreparationSample'
     return coverage(rows, sent, ack, stop)
 
 
@@ -102,7 +105,7 @@ def observe(proxy, dest, action):
                   preparation_failures=sum(begin <= r['end'] < sent and r['route'] != 'A'
                                            for r in rows),
                   timeouts=sum(r['failure'] == 'TimeoutError' for r in rows))
-    invalid = window(rows, begin, sent, ack, stopped)
+    invalid = window(rows, begin, prepared, sent, ack, stopped)
     if invalid or ack > deadline:
         result['sampling_error'] = invalid or 'LateAck'
     return result
