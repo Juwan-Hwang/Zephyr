@@ -1,6 +1,6 @@
 // Compiled inside the desktop supervisor so this exercises the real process
 // handles, checks, authorization, gate, retry ledger and retirement worker.
-use super::super::{lock, ManagedChild, ProcessOwner, ProcessRole, Supervisor};
+use super::super::{lock, memory, ManagedChild, ProcessOwner, ProcessRole, Supervisor};
 use super::PreparedBridge;
 use crate::kernel::state::{AcceptedText, AppliedConfig, EffectiveDns, RunRef};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -408,7 +408,7 @@ async fn exercise(
                 if closed.elapsed() >= Duration::from_secs(2)
                     && closed.elapsed() < Duration::from_secs(60)
                 {
-                    let (rss, _, _) = measurement::memory(owner)?;
+                    let (rss, _, _) = memory::sample(owner)?;
                     idle_peak = idle_peak.max(rss);
                 }
                 sleep(Duration::from_millis(200)).await;

@@ -1,7 +1,7 @@
 // Used only by the Linux supervisor fixture. Count kernel process CPU, excluding
 // this test's load generator and receivers, and validate both process lifetimes.
 use super::{hit, Instant, ManagedChild, Result, Targets, TcpStream};
-use crate::kernel::supervisor::{linux, OwnedPid};
+use crate::kernel::supervisor::{memory, OwnedPid};
 use serde_json::{json, Value};
 use std::{fs, io};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -37,28 +37,6 @@ fn total_ticks(processes: &[OwnedPid]) -> Result<u64> {
         ticks = ticks.checked_add(value).ok_or("CPU overflow")?;
     }
     Ok(ticks)
-}
-
-fn kib(data: &str, key: &str) -> Option<u64> {
-    let mut words = data
-        .lines()
-        .find_map(|line| line.strip_prefix(key))?
-        .split_ascii_whitespace();
-    let amount = words.next()?.parse().ok()?;
-    (words.next()? == "kB" && words.next().is_none()).then_some(amount)
-}
-
-pub(super) fn memory(process: OwnedPid) -> Result<(u64, u64, u64)> {
-    let status = fs::read_to_string(format!("/proc/{}/status", process.pid))?;
-    let maps = fs::read_to_string(format!("/proc/{}/smaps_rollup", process.pid))?;
-    if linux::identity(process.pid) != Some(process) {
-        return Err("memory sample outlived worker".into());
-    }
-    Ok((
-        kib(&status, "VmRSS:").ok_or("missing RSS")?,
-        kib(&status, "VmHWM:").ok_or("missing peak RSS")?,
-        kib(&maps, "Pss:").ok_or("missing PSS")?,
-    ))
 }
 
 async fn bulk(stream: &mut TcpStream, marker: u8, processes: &[OwnedPid]) -> Result<Value> {
@@ -117,8 +95,8 @@ pub(super) async fn paired(
     if hz <= 0 {
         return Err("CPU frequency unavailable".into());
     }
-    let (_, peak, pss) = memory(processes[0])?;
-    let (_, helper_peak, helper_pss) = memory(processes[1])?;
+    let (_, peak, pss) = memory::sample(processes[0])?;
+    let (_, helper_peak, helper_pss) = memory::sample(processes[1])?;
     Ok(
         json!({"warm_pairs_ns": pairs, "native":direct,"assisted":assisted,"ticks_per_second":hz,
         "primary_peak_kib":peak,"primary_pss_kib":pss,"helper_peak_kib":helper_peak,"helper_pss_kib":helper_pss}),
@@ -126,11 +104,8 @@ pub(super) async fn paired(
 }
 
 #[test]
-fn sampling_rejects_reused_ids_and_wrong_units() {
+fn sampling_rejects_reused_ids() {
     let stat = b"91 (a) b) S 1 2 3 4 5 6 7 8 9 10 91 32 0 0 0 0 0 0 4321";
     assert_eq!(cpu_ticks(stat, 4321), Some(123));
     assert_eq!(cpu_ticks(stat, 1234), None);
-    assert_eq!(kib("VmRSS: 12 kB", "VmRSS:"), Some(12));
-    assert_eq!(kib("VmRSS: 12", "VmRSS:"), None);
-    assert_eq!(kib("VmRSS: 12 MB", "VmRSS:"), None);
 }

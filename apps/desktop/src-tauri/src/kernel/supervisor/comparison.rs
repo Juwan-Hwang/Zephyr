@@ -146,13 +146,30 @@ impl Comparison {
             };
             // Wait for actual exit before opening another home, even on failure.
             #[cfg(test)]
-            let monitor_ref = Arc::clone(&probe.child.0);
+            let (retiring, monitor_ref, peak, pss) = {
+                let retiring = std::time::Instant::now();
+                let owner = probe.child.identity().expect("missing probe identity");
+                let (_, peak, pss) = super::memory::sample(owner).expect("probe memory");
+                (retiring, Arc::clone(&probe.child.0), peak, pss)
+            };
             tokio::task::spawn_blocking(move || probe.child.terminate())
                 .await
                 .ok()?
                 .ok()?;
             #[cfg(test)]
-            assert!(lock(&monitor_ref).probe.is_none());
+            {
+                let mut process = lock(&monitor_ref);
+                assert!(process.probe.is_none() && process.child.try_wait().unwrap().is_some());
+                drop(process);
+                let elapsed = retiring.elapsed();
+                assert!(elapsed <= Duration::from_secs(5));
+                assert!(peak > 0 && pss > 0);
+                println!(
+                    "PROBE_SAMPLE {}",
+                    serde_json::json!({"kind": kind, "peak_rss_kib": peak,
+                        "pss_kib": pss, "retire_us": elapsed.as_micros()})
+                );
+            }
             if !(self.active)() {
                 return None;
             }

@@ -106,6 +106,17 @@ xvfb-run -a python3 -B bench/kernel/desktop_handoff.py "$DESKTOP_TEST" --source 
 
 `late_acks` 统计提交确认迟到；`reload_timeouts` 统计时限内未收到 B 应答，其中最终收到 B 的轮次另记 `late_responses`。仅在这些轮次中单列 `late_reload_ms` 及有完整 A 证据时的 `late_gap_ms`，不混入正常分位数，仍按失败处理。确认迟到和业务迟到分别按各自的时间戳计算。
 
+## Linux 成对探测
+
+使用固定构建和空的独立 `XDG_DATA_HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`，在隔离网络内运行：
+
+```sh
+bash bench/kernel/isolated.sh --xvfb "$TEST_BINARY" --ignored --exact --nocapture --test-threads=1 \
+  kernel::prepared::switch::live::official_comparison_preserves_primary_and_reclaims_probes
+```
+
+本地接收端拒绝两核交替的六次 CONNECT，再挂起第七次并取消。每次 `PROBE_SAMPLE` 只统计本次受监督的探测进程，按 PID 与启动时刻复核归属。`peak_rss_kib` 是结束探测、请求停止前的 VmHWM，`pss_kib` 是同时点 PSS；两者不含主核、自检或宿主。`retire_us` 从探测返回或收到取消开始，包含读取内存、等待进程退出及确认租约释放，逐次要求不超过 5 秒。另核对主核运行代和旧连接、取消时连接关闭及临时目录清理。此用例不比较真实公网延迟。
+
 ## Linux 选组与模式切换
 
 将 ZEPHYR_RELEASE_DIR 指向清单指定的本机 mihomo 归档所在目录，再执行上面的命令。test_mode.py 校验归档并在临时目录启动内核。先设置目标组再切模式，逐次核实控制器读数、长连接原路存活和新连接到达方，同时断言直连收集端零次接收。该测试覆盖裸核控制顺序，桌面命令和界面的时序需要单独验证。

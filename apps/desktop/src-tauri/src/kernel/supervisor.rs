@@ -129,6 +129,8 @@ pub mod idle;
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos_root;
+#[cfg(all(test, target_os = "linux"))]
+mod memory;
 pub mod native;
 pub(crate) mod network;
 pub mod observe;
