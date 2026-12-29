@@ -6,6 +6,7 @@ import os
 import select
 import socket
 import struct
+import subprocess
 import sys
 import time
 
@@ -180,6 +181,18 @@ def connect_clients():
     return sockets
 
 
+def wake(binary, tun, stage):
+    # Only the selected queue belongs to the sampler, never the WAN collector.
+    result = subprocess.run(
+        [binary, '--ignored', '--exact', '--color', 'never',
+         'kernel::supervisor::linux::tun::tests::isolated_route_sample'],
+        env={**os.environ, 'ZEPHYR_TUN_STAGE': stage}, pass_fds=(tun,),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, timeout=12)
+    if result.returncode or 'test result: ok. 1 passed; 0 failed; 0 ignored' not in result.stdout:
+        raise RuntimeError(f'{stage}: sampler failed: {result.stdout}')
+    print(json.dumps(dict(wake=stage, verified=True)), file=sys.stderr, flush=True)
+
+
 def main():
     if os.geteuid() == 0:
         raise PermissionError('traffic must run unprivileged')
@@ -193,14 +206,30 @@ def main():
         raise RuntimeError('expected active routes')
     sockets = connect_clients()
     probe('active', 1, sockets, tun, wan)
+    binary = sys.argv[1]
+    if binary:
+        wake(binary, tun, 'active')
+        retired = os.dup(tun)
     print('ok', flush=True)
     tun = transition(sockets, tun, wan)
     probe('recovered', 3, sockets, tun, wan)
+    if binary:
+        wake(binary, retired, 'retired')
+        os.close(retired)
+        wake(binary, tun, 'recovered')
     print('ok', flush=True)
+    if binary:
+        for stage in ('dns', 'ipv6'):
+            if input() != stage:
+                raise RuntimeError('unexpected route stage')
+            wake(binary, tun, stage)
+            print('ok', flush=True)
     for seq, stage in enumerate(('misrouted', 'repaired', 'released'), 4):
         if input() != stage:
             raise RuntimeError('unexpected stage')
         probe(stage, seq, sockets, tun, wan)
+        if binary:
+            wake(binary, tun, stage)
         print('ok', flush=True)
 
 

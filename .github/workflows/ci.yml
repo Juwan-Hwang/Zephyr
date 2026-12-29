@@ -308,6 +308,11 @@ jobs:
             | tee "$RUNNER_TEMP/supervised.log"
           grep -F 'test result: ok. 10 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/supervised.log"
 
+      - name: Check desktop wake evidence against isolated TUN loss and misroutes
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/bench/kernel/tun_loss.sh
+        run: cargo llvm-cov --locked --no-report --lib -p Zephyr -j 2
+
       - name: Run Rust tests (debug, with coverage)
         # cargo-llvm-cov runs the same test suite under coverage
         # instrumentation and writes an lcov report for Codecov.

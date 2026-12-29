@@ -186,15 +186,18 @@ impl Wake {
 
     async fn network_current(&self, app: &AppHandle, state: &CoreState) -> bool {
         #[cfg(target_os = "linux")]
-        if !self.routes_current(state).await {
-            if self.current(state) {
-                crate::emit_warn!(
-                    System,
-                    SYS_RESUMED_HEALTH_CHECK,
-                    "TUN ownership, dual-stack routes or resolver routes unconfirmed, keeping current process"
-                );
-            }
+        let routes = self.routes_current(state).await;
+        #[cfg(not(target_os = "linux"))]
+        let routes = true;
+        if !self.current(state) {
             return false;
+        }
+        if !routes {
+            crate::emit_warn!(
+                System,
+                SYS_RESUMED_HEALTH_CHECK,
+                "TUN ownership, dual-stack routes or resolver routes unconfirmed, keeping current process"
+            );
         }
         let handle = app.clone();
         let proxy = self.proxy;
@@ -212,7 +215,7 @@ impl Wake {
             );
             return false;
         }
-        current
+        current && routes
     }
 
     pub(super) async fn still_stalled(&self, state: &CoreState) -> bool {

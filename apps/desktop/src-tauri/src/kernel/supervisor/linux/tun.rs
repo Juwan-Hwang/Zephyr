@@ -2,19 +2,39 @@
 //! traffic. This is local wake evidence, never a kill-switch attestation.
 use super::{identity, OwnedPid};
 use std::{
+    ffi::CString,
     fmt::Write as _,
     fs,
     io::{Read as _, Write as _},
     net::IpAddr,
+    os::unix::fs::MetadataExt as _,
     path::Path,
     process::{Command, Stdio},
 };
 
-fn device(owner: OwnedPid) -> Option<String> {
+#[derive(PartialEq)]
+struct Device {
+    name: String,
+    index: u32,
+    namespace: (u64, u64),
+}
+
+fn namespace(path: &str) -> Option<(u64, u64)> {
+    let ns = fs::metadata(path).ok()?;
+    Some((ns.dev(), ns.ino()))
+}
+
+fn device(owner: OwnedPid) -> Option<Device> {
     if identity(owner.pid) != Some(owner) {
         return None;
     }
     let directory = format!("/proc/{}", owner.pid);
+    // Both if_nametoindex and the route subprocess use the calling thread's
+    // network namespace. Interface names and indices are local to it.
+    let local = namespace("/proc/thread-self/ns/net")?;
+    if namespace(&format!("{directory}/ns/net"))? != local {
+        return None;
+    }
     let mut found = None;
     for fd in fs::read_dir(format!("{directory}/fd")).ok()? {
         let fd = fd.ok()?;
@@ -32,7 +52,15 @@ fn device(owner: OwnedPid) -> Option<String> {
         }
         found = Some(name.to_owned());
     }
-    found
+    let name = found?;
+    let c_name = CString::new(name.as_str()).ok()?;
+    // SAFETY: c_name remains a valid NUL-terminated string during the call.
+    let index = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    (index != 0).then_some(Device {
+        name,
+        index,
+        namespace: local,
+    })
 }
 
 fn nameservers(text: &str) -> Option<Vec<IpAddr>> {
@@ -137,16 +165,45 @@ fn routes(device: &str, servers: &[IpAddr]) -> Option<()> {
 }
 
 pub(crate) fn sample(owner: OwnedPid) -> Option<()> {
-    let name = device(owner)?;
-    let servers = resolvers()?;
-    routes(&name, &servers)?;
-    (resolvers()? == servers && device(owner)? == name && identity(owner.pid) == Some(owner))
+    sample_with(owner, resolvers)
+}
+
+fn sample_with(owner: OwnedPid, read_servers: impl Fn() -> Option<Vec<IpAddr>>) -> Option<()> {
+    let before = device(owner)?;
+    let servers = read_servers()?;
+    routes(&before.name, &servers)?;
+    (read_servers()? == servers && device(owner)? == before && identity(owner.pid) == Some(owner))
         .then_some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires bench/kernel/tun_loss.sh with the desktop test executable"]
+    fn isolated_route_sample() {
+        let owner = identity(std::process::id()).unwrap();
+        let stage = std::env::var("ZEPHYR_TUN_STAGE").unwrap();
+        let confirmed = match stage.as_str() {
+            "active" | "recovered" | "repaired" => true,
+            "retired" | "dns" | "ipv6" | "misrouted" | "released" => false,
+            _ => panic!("unexpected fixture stage"),
+        };
+        let servers = || nameservers("nameserver 192.0.2.53\nnameserver 2001:db8::53");
+        assert_eq!(sample_with(owner, servers).is_some(), confirmed, "{stage}");
+        if confirmed {
+            let changed = std::cell::Cell::new(false);
+            assert!(sample_with(owner, || {
+                if changed.replace(true) {
+                    nameservers("nameserver 192.0.2.54")
+                } else {
+                    servers()
+                }
+            })
+            .is_none());
+        }
+    }
 
     #[test]
     fn resolvers_require_all_addresses_and_reject_indirection() {

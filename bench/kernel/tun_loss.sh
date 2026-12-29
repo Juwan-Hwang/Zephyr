@@ -2,8 +2,8 @@
 # Only fixed network operations run as root. The probe can acknowledge each
 # stage, but cannot supply names, routes or commands.
 set -euo pipefail
-if [[ $EUID == 0 || $# != 0 ]]; then
-    echo 'Run as an ordinary user without arguments.' >&2
+if [[ $EUID == 0 || $# -gt 1 || ( $# == 1 && ! -x $1 ) ]]; then
+    echo 'Run as an ordinary user with an optional desktop lib test executable.' >&2
     exit 2
 fi
 exec sudo -n unshare --net -- /bin/bash -euc '
@@ -23,12 +23,12 @@ exec sudo -n unshare --net -- /bin/bash -euc '
     coproc PROBE {
         exec 3<>/dev/net/tun 4<>/dev/net/tun 5<>/dev/net/tun
         exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
-            env -i PATH=/usr/bin:/bin python3 -IB "$1"
+            env -i PATH=/usr/bin:/bin "${@:3}" python3 -IB "$1" "$2"
     }
     pid=$PROBE_PID
     stage() {
         printf "%s\n" "$1" >&"${PROBE[1]}"
-        read -r -t 10 reply <&"${PROBE[0]}"
+        read -r -t 30 reply <&"${PROBE[0]}"
         [[ $reply == ok ]] || exit 1
     }
     # Attach both queues before publishing either route, including on first use.
@@ -50,6 +50,14 @@ exec sudo -n unshare --net -- /bin/bash -euc '
     ip link set dev z-tun up
     routes
     stage recovered
+    if [[ -n $2 ]]; then
+        ip route add table 709 192.0.2.53/32 dev z-wan src 10.47.0.1
+        stage dns
+        ip route del table 709 192.0.2.53/32
+        ip -6 route add table 709 2001:db8::99/128 dev z-wan src fd00:47::1
+        stage ipv6
+        ip -6 route del table 709 2001:db8::99/128
+    fi
     # Intentional wrong route while both rules still exist.
     ip route add table 709 192.0.2.99/32 dev z-wan src 10.47.0.1
     ip -6 route add table 709 2001:db8::99/128 dev z-wan src fd00:47::1
@@ -63,4 +71,6 @@ exec sudo -n unshare --net -- /bin/bash -euc '
     done
     stage released
     wait "$pid"
-' bash "$(dirname "$0")/tun_loss.py"
+' bash "$(dirname "$0")/tun_loss.py" "${1:-}" \
+    ${LLVM_PROFILE_FILE+"LLVM_PROFILE_FILE=$LLVM_PROFILE_FILE"} \
+    ${LD_LIBRARY_PATH+"LD_LIBRARY_PATH=$LD_LIBRARY_PATH"}
