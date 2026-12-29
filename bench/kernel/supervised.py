@@ -58,9 +58,10 @@ def metrics(row, slots, builds):
     if not slots:
         return result
     traffic, paired = row['traffic'], row['paired']
-    times = ('cold_spawn_us', 'first_request_us', 'recovery_ms', 'cold_pair_ms', 'warm_us')
+    times = ('cold_spawn_us', 'first_request_us', 'recovery_ms', 'cold_pair_ms', 'warm_us', 'reactivation_us')
+    counters = ('cold_native_requests', 'reactivation_native_requests', 'fault_native_requests')
     require(isinstance(traffic, dict) and traffic.keys() == {
-        *times, 'reclaimed', 'native_survived', 'fault_native_requests'})
+        *times, *counters, 'reclaimed', 'native_survived'})
     memory = ('primary_peak_kib', 'primary_pss_kib', 'helper_peak_kib', 'helper_pss_kib')
     require(isinstance(paired, dict) and paired.keys() == {
         *memory, 'native', 'assisted', 'ticks_per_second', 'warm_pairs_ns'})
@@ -68,9 +69,12 @@ def metrics(row, slots, builds):
     require(integer(row['helpers_reclaimed'], 0) == 0 and 60_000 <= integer(row['release_ms']) <= 70_000)
     for key in times:
         result[key] = [integer(traffic[key])]
-    requests = integer(traffic['fault_native_requests'], 2)
-    require(requests * 20 >= traffic['recovery_ms'])
-    result['fault_native_requests'] = [requests]
+    windows_us = (max(traffic['cold_pair_ms'] * 1000, traffic['first_request_us']),
+                  traffic['reactivation_us'], traffic['recovery_ms'] * 1000)
+    for counter, duration in zip(counters, windows_us, strict=True):
+        requests = integer(traffic[counter], 2)
+        require(requests * 20_000 >= duration)
+        result[counter] = [requests]
     require(traffic['cold_spawn_us'] <= traffic['first_request_us'] < (traffic['cold_pair_ms'] + 1) * 1000)
     result['idle_rss_kib'] = [integer(row['idle_rss_kib'])]
     for key in memory:
@@ -119,7 +123,7 @@ def timed_sample(row, slots, builds, elapsed_ns):
         # Startup and first response overlap the concurrent cold pair. All
         # warm requests, transfers, the quiet stream and recovery are serial.
         minimum += max(traffic['cold_pair_ms'] * 1_000_000, traffic['first_request_us'] * 1000)
-        minimum += traffic['warm_us'] * 1000
+        minimum += (traffic['warm_us'] + traffic['reactivation_us']) * 1000
         minimum += sum(a + b for a, b in paired['warm_pairs_ns'])
         minimum += paired['native']['elapsed_ns'] + paired['assisted']['elapsed_ns']
         minimum += (62_000 + row['release_ms'] + traffic['recovery_ms']) * 1_000_000

@@ -16,7 +16,8 @@ def sample(slots):
     if slots:
         row.update(helper=BUILDS[1].copy(), helpers_reclaimed=0, idle_rss_kib=65_536, release_ms=61_000,
                    traffic={'reclaimed': True, 'native_survived': True, 'cold_spawn_us': 500_000,
-                            'fault_native_requests': 50,
+                            'cold_native_requests': 27, 'fault_native_requests': 51,
+                            'reactivation_us': 240_001, 'reactivation_native_requests': 14,
                             'first_request_us': 505_010, 'cold_pair_ms': 506, 'recovery_ms': 999, 'warm_us': 17},
                    paired={'ticks_per_second': 100, 'warm_pairs_ns': [[51, 1_000_051]] * 30,
                            'primary_peak_kib': 9000, 'primary_pss_kib': 8192, 'helper_peak_kib': 65_536,
@@ -56,14 +57,14 @@ class SupervisorReport(unittest.TestCase):
                 replay(io.BytesIO(invalid), identity)
 
     def test_serial_work_fits_without_double_counting_concurrent_demand(self):
-        for slots, minimum in [(0, 42_000), (1, 124_535_062_250)]:
+        for slots, minimum in [(0, 42_000), (1, 124_775_063_250)]:
             row = sample(slots)
             self.assertEqual(timed_sample(row, slots, BUILDS, minimum), row)
             self.assertEqual(timed_sample(row, slots, BUILDS, minimum - 1), {'failure': 'invalid sample'})
         row = sample(10)
         row['traffic']['first_request_us'] = 506_001
-        self.assertEqual(timed_sample(row, 10, BUILDS, 124_535_063_250), row)
-        self.assertEqual(timed_sample(row, 10, BUILDS, 124_535_063_249), {'failure': 'invalid sample'})
+        self.assertEqual(timed_sample(row, 10, BUILDS, 124_775_064_250), row)
+        self.assertEqual(timed_sample(row, 10, BUILDS, 124_775_064_249), {'failure': 'invalid sample'})
         self.assertEqual(timed_sample({'failure': 'timeout'}, 10, BUILDS, 1), {'failure': 'timeout'})
 
     def test_exact_limits_only_pass_the_measured_subset(self):
@@ -116,11 +117,12 @@ class SupervisorReport(unittest.TestCase):
         self.assertFalse(group['within_measured_budgets'])
 
     def test_malformed_samples_are_not_zero_cost(self):
-        for count in [True, 0, 1, 49, 50.0]:
-            row = sample(1)
-            row['traffic']['fault_native_requests'] = count
-            with self.assertRaises(ValueError):
-                metrics(row, 1, BUILDS)
+        for phase, insufficient in [('cold', 25), ('reactivation', 12), ('fault', 49)]:
+            for count in [True, 0, 1, insufficient, 50.0]:
+                row = sample(1)
+                row['traffic'][phase + '_native_requests'] = count
+                with self.assertRaises(ValueError):
+                    metrics(row, 1, BUILDS)
         for key, value in [('helpers_reclaimed', False), ('idle_rss_kib', 0), ('release_ms', 59_999)]:
             row = sample(1)
             row[key] = value

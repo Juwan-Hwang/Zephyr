@@ -165,22 +165,27 @@ impl Targets {
         let mut clock = tokio::time::interval(Duration::from_millis(20));
         let (mixed, native) = (self.mixed, self.native);
         tokio::pin!(operation);
-        let mut sent = 0;
+        // Bracket even a sub-tick activation with fresh native requests.
+        let request = || async move { hit(mixed, native, b'N').await.map(drop) };
+        clock.tick().await;
+        requests.spawn(request());
+        let mut sent = 1;
         let result = loop {
             tokio::select! {
                 biased;
                 due = clock.tick() => {
                     assert!(due.elapsed() < Duration::from_millis(100), "native sampler stalled");
-                    requests.spawn(async move { hit(mixed, native, b'N').await.map(drop) });
+                    requests.spawn(request());
                     sent += 1;
                 }
                 result = &mut operation => break result?,
             }
         };
+        requests.spawn(request());
+        sent += 1;
         while let Some(response) = requests.join_next().await {
             response??;
         }
-        assert!(sent >= 2, "insufficient native traffic during fault");
         assert_eq!(self.arrivals.native.load(Ordering::SeqCst), before + sent);
         Ok((result, sent))
     }
@@ -192,6 +197,43 @@ impl Targets {
         );
         drop(fresh?);
         existing.map_err(|_elapsed| io::ErrorKind::TimedOut)?
+    }
+
+    async fn cold_pair(&self, old: &mut TcpStream) -> Result<(TcpStream, Duration, Duration)> {
+        let started = Instant::now();
+        let timed = || async {
+            let response = hit(self.mixed, self.extra, b'R').await;
+            (response, started.elapsed())
+        };
+        let ((a, ta), (b, tb), existing) = tokio::join!(timed(), timed(), ping(old, b'N'));
+        existing?;
+        let cold_error = |err: io::Error| {
+            format!(
+                "first helper request after {} ms: {}",
+                started.elapsed().as_millis(),
+                err.kind()
+            )
+        };
+        let quiet = a.map_err(cold_error)?;
+        drop(b.map_err(cold_error)?);
+        assert_eq!(self.arrivals.extra.load(Ordering::SeqCst), 2);
+        Ok((quiet, ta.min(tb), ta.max(tb)))
+    }
+
+    async fn reactivate(&self, old: &mut TcpStream) -> Result<u128> {
+        let before = self.arrivals.extra.load(Ordering::SeqCst);
+        let started = Instant::now();
+        let (response, existing) = tokio::join!(
+            async {
+                let response = hit(self.mixed, self.extra, b'R').await;
+                (response, started.elapsed())
+            },
+            ping(old, b'N')
+        );
+        existing?;
+        drop(response.0?);
+        assert_eq!(self.arrivals.extra.load(Ordering::SeqCst), before + 1);
+        Ok(response.1.as_micros())
     }
 
     async fn config(&self, count: usize, ip: Ipv4Addr, selection: bool) -> io::Result<String> {
@@ -250,26 +292,13 @@ async fn exercise(
         return Ok(sample);
     }
     let demand = || hit(targets.mixed, targets.extra, b'R');
-    let started = Instant::now();
-    let timed = || async { (demand().await, started.elapsed()) };
-    let ((a, ta), (b, tb), native) = tokio::join!(timed(), timed(), targets.native_pair(&mut old));
-    native?;
-    let cold_error = |err: io::Error| {
-        format!(
-            "first helper request after {} ms: {}",
-            started.elapsed().as_millis(),
-            err.kind()
-        )
-    };
-    let mut quiet = a.map_err(cold_error)?;
-    let other = b.map_err(cold_error)?;
-    assert_eq!(targets.arrivals.extra.load(Ordering::SeqCst), 2);
-    let first_ms = ta.max(tb).as_millis();
+    let ((mut quiet, first, pair), cold_requests) =
+        targets.native_during(targets.cold_pair(&mut old)).await?;
+    ping(&mut old, b'N').await?;
     let ready = supervisor
         .first_helper_ready
         .get()
         .ok_or("missing readiness time")?;
-    drop(other);
     assert_eq!(helpers(supervisor).len(), 1);
     let warm = Instant::now();
     drop(
@@ -291,7 +320,7 @@ async fn exercise(
         ping(&mut old, b'N').await?;
     }
     drop(quiet);
-    if reclaim {
+    let reactivation = if reclaim {
         let closed = Instant::now();
         let mut idle_peak = 0;
         timeout(Duration::from_secs(70), async {
@@ -313,16 +342,21 @@ async fn exercise(
         sample["idle_rss_kib"] = idle_peak.into();
         sample["helpers_reclaimed"] = 0.into();
         sample["release_ms"] = serde_json::json!(closed.elapsed().as_millis());
-        let (again, native) = tokio::join!(demand(), targets.native_pair(&mut old));
-        native?;
-        drop(again?);
-    }
+        let measured = targets.native_during(targets.reactivate(&mut old)).await?;
+        ping(&mut old, b'N').await?;
+        Some(measured)
+    } else {
+        None
+    };
     let (recovery_ms, native_requests) = targets
         .native_during(exercise_crash(supervisor, targets, &mut old))
         .await?;
     targets.native_pair(&mut old).await?;
-    sample["traffic"] = serde_json::json!({"cold_pair_ms":first_ms,"warm_us":warm_us,
-        "cold_spawn_us":ready.as_micros(),"first_request_us":ta.min(tb).as_micros(),
+    sample["traffic"] = serde_json::json!({"cold_pair_ms":pair.as_millis(),"warm_us":warm_us,
+        "cold_spawn_us":ready.as_micros(),"first_request_us":first.as_micros(),
+        "cold_native_requests":cold_requests,
+        "reactivation_us":reactivation.map(|(us, _)| us),
+        "reactivation_native_requests":reactivation.map(|(_, count)| count),
         "fault_native_requests":native_requests,
         "recovery_ms":recovery_ms,"reclaimed":reclaim,"native_survived":true});
     Ok(sample)
