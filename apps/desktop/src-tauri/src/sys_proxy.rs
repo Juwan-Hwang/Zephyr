@@ -5,6 +5,7 @@ use std::process::Command;
 use tauri::command;
 use tauri::AppHandle;
 use tauri::Manager as _;
+use zephyr_kernel::control::ProxyEndpoint;
 
 #[cfg(target_os = "windows")]
 use std::ptr;
@@ -86,6 +87,37 @@ pub(crate) fn ownership_absent(app: &AppHandle) -> bool {
         path.symlink_metadata()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     })
+}
+
+/// A wake may observe a foreign proxy, but must never restore or adopt it.
+/// Without a marker there is no Zephyr proxy obligation to reconcile.
+pub(crate) fn wake_matches(app: &AppHandle, proxy: Option<ProxyEndpoint>) -> bool {
+    ownership_path(app)
+        .is_some_and(|path| check_wake_marker(&path, proxy, collect_active_sys_proxy_endpoints))
+}
+
+fn check_wake_marker(
+    path: &std::path::Path,
+    proxy: Option<ProxyEndpoint>,
+    active: impl FnOnce() -> Option<Vec<String>>,
+) -> bool {
+    let marker = || match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() <= 512 => std::fs::read_to_string(path).map(Some),
+        Ok(_) => Err(std::io::ErrorKind::InvalidData.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let owned = match marker() {
+        Ok(None) => return true,
+        Ok(Some(server)) => server,
+        Err(_) => return false,
+    };
+    let Some(endpoint) = proxy.filter(|p| p.port != 0 && p.scheme.serves_http()) else {
+        return false;
+    };
+    owned == endpoint.host_port()
+        && active().is_some_and(|addresses| all_active_endpoints_owned(&addresses, &owned))
+        && marker().is_ok_and(|after| after.as_ref() == Some(&owned))
 }
 
 /// Restore the system proxy Zephyr owns (the ownership marker exists).
@@ -1733,6 +1765,40 @@ pub fn get_sys_proxy() -> Result<bool, String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_requires_the_live_http_listener_and_a_stable_owner() -> std::io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let marker = home.path().join(OWNERSHIP_FILE);
+        let proxy = ProxyEndpoint::http(7890);
+        let active = || Some(vec![proxy.host_port()]);
+        assert!(check_wake_marker(&marker, None, || panic!("unowned")));
+        std::fs::write(&marker, proxy.host_port())?;
+        assert!(check_wake_marker(&marker, Some(proxy), active));
+        for wrong in [
+            None,
+            Some(ProxyEndpoint::socks5h(7890)),
+            Some(ProxyEndpoint::http(7891)),
+        ] {
+            assert!(!check_wake_marker(&marker, wrong, active));
+        }
+        for reply in [
+            None,
+            Some(Vec::new()),
+            Some(vec![proxy.host_port(), "127.0.0.1:7891".into()]),
+        ] {
+            assert!(!check_wake_marker(&marker, Some(proxy), || reply));
+        }
+        assert!(!check_wake_marker(&marker, Some(proxy), || {
+            std::fs::write(&marker, "127.0.0.1:7891").unwrap();
+            active()
+        }));
+        assert_eq!(std::fs::read_to_string(&marker)?, "127.0.0.1:7891");
+        std::fs::remove_file(&marker)?;
+        std::fs::create_dir(&marker)?;
+        assert!(!check_wake_marker(&marker, Some(proxy), active));
+        Ok(())
+    }
 
     #[test]
     fn restore_prefers_the_running_core_address() {

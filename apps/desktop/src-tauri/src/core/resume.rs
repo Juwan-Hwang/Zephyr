@@ -2,14 +2,14 @@
 //! confirmation under the start lock, belongs to one published primary only.
 use super::{core_process, CoreData, CoreState};
 use crate::kernel::{
-    control::ready::{interactive, DispatchError},
-    state::RunRef,
+    control::ready::{bundled_facts, bundled_handshake, interactive, DispatchError},
+    state::{AcceptedText, RunRef},
     supervisor::{network, observe::ExtensionWake, PrimaryPeer},
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tauri::{AppHandle, Manager as _};
 use tokio::time::Instant;
-use zephyr_kernel::{ClashRequest, KernelKind};
+use zephyr_kernel::{control::ProxyEndpoint, ClashRequest, KernelKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Health {
@@ -38,6 +38,8 @@ pub(super) struct Wake {
     network: u64,
     run: RunRef,
     port: u16,
+    proxy: Option<ProxyEndpoint>,
+    text: Arc<AcceptedText>,
     secret: String,
     peer: PrimaryPeer,
 }
@@ -46,7 +48,8 @@ impl Wake {
     fn capture(state: &CoreState, revision: u64) -> Option<Self> {
         let stops = core_process::user_stop_count();
         let core = state.0.lock().ok()?;
-        let run = core.applied()?.run;
+        let applied = core.applied()?;
+        let run = applied.run;
         let peer = match core.process() {
             Some(child) => child.primary_peer(run),
             #[cfg(target_os = "macos")]
@@ -61,6 +64,8 @@ impl Wake {
             network: revision,
             run,
             port: core.last_port().filter(|port| *port != 0)?,
+            proxy: core.last_proxy_endpoint(),
+            text: Arc::clone(&applied.text),
             secret: core.last_secret().to_owned(),
             peer,
         };
@@ -73,6 +78,10 @@ impl Wake {
             && !core_process::user_stopped_since(self.stops)
             && state.0.lock().is_ok_and(|core| {
                 same_delivery(&core, self.run, self.started, self.port, &self.secret)
+                    && core.last_proxy_endpoint() == self.proxy
+                    && core
+                        .applied()
+                        .is_some_and(|applied| Arc::ptr_eq(&self.text, &applied.text))
                     && match core.process() {
                         Some(child) => self.peer.owns_child(child),
                         #[cfg(target_os = "macos")]
@@ -112,7 +121,66 @@ impl Wake {
                 return health;
             }
         }
-        Health::Verified
+        // A missing settings reply or a stale listener is not a controller stall.
+        match tokio::time::timeout_at(deadline, self.listeners(state, deadline)).await {
+            Ok(Some(())) if self.current(state) => Health::Verified,
+            _ => Health::Unknown,
+        }
+    }
+
+    async fn listeners(&self, state: &CoreState, deadline: Instant) -> Option<()> {
+        let (status, bytes) = interactive(
+            &self.peer,
+            self.port,
+            &self.secret,
+            &ClashRequest::get_configs(),
+            64 * 1024,
+            deadline,
+            || self.current(state),
+        )
+        .await
+        .ok()?;
+        if status != hyper::StatusCode::OK {
+            return None;
+        }
+        let (facts, authentication) = bundled_facts(&serde_json::from_slice(&bytes).ok()?);
+        if facts.endpoint.confirmed()? != self.proxy {
+            return None;
+        }
+        let text = Arc::clone(&self.text);
+        let tun = tokio::task::spawn_blocking(move || {
+            zephyr_core::config::tun::extract_tun_enabled_from_yaml(text.delivered())
+        })
+        .await
+        .ok()?;
+        if facts.tun_enabled.confirmed()? != tun || !self.current(state) {
+            return None;
+        }
+        if let Some(proxy) = self.proxy {
+            let socket = self.peer.connect(proxy.port, deadline).await?;
+            bundled_handshake(socket, proxy.scheme, authentication).await?;
+        }
+        Some(())
+    }
+
+    async fn proxy_current(&self, app: &AppHandle, state: &CoreState) -> bool {
+        let handle = app.clone();
+        let proxy = self.proxy;
+        let checked = tokio::time::timeout(
+            Duration::from_secs(6),
+            tokio::task::spawn_blocking(move || crate::sys_proxy::wake_matches(&handle, proxy)),
+        )
+        .await;
+        let current = self.current(state);
+        if current && !matches!(checked, Ok(Ok(true))) {
+            crate::emit_warn!(
+                System,
+                SYS_RESUMED_HEALTH_CHECK,
+                "System proxy ownership unconfirmed, keeping current process and proxy settings"
+            );
+            return false;
+        }
+        current
     }
 
     pub(super) async fn still_stalled(&self, state: &CoreState) -> bool {
@@ -196,10 +264,13 @@ async fn check(app: &AppHandle, state: &CoreState, revision: u64) -> Option<Wake
         }
         match wake.probe(state).await {
             Health::Verified => {
+                if !wake.proxy_current(app, state).await {
+                    return None;
+                }
                 crate::emit_info!(
                     System,
                     SYS_RESUMED_CORE_HEALTHY,
-                    "Primary controller verified after network change"
+                    "Primary controller and local listeners verified after network change"
                 );
                 return None;
             }
@@ -207,8 +278,11 @@ async fn check(app: &AppHandle, state: &CoreState, revision: u64) -> Option<Wake
             Health::Stalled => stalls += 1,
         }
     }
-    if stalls == 3 && wake.current(state) {
-        return Some(wake);
+    if !wake.current(state) {
+        return None;
+    }
+    if stalls == 3 {
+        return wake.proxy_current(app, state).await.then_some(wake);
     }
     crate::emit_warn!(
         System,
@@ -350,6 +424,22 @@ mod tests {
         assert_eq!(wake.probe(&state).await, Health::Verified);
         assert!(!wake.still_stalled(&state).await);
         assert!(Wake::capture(&state, revision.wrapping_sub(1)).is_none());
+
+        // A valid controller cannot confirm a different protocol on the same port.
+        let proxy = wake.proxy.unwrap();
+        assert!(proxy.scheme.serves_http());
+        state
+            .0
+            .lock()
+            .unwrap()
+            .set_last_proxy_endpoint(Some(ProxyEndpoint::socks5h(proxy.port)));
+        assert!(!wake.current(&state));
+        let mismatch = Wake::capture(&state, revision).unwrap();
+        assert_eq!(mismatch.probe(&state).await, Health::Unknown);
+        assert!(!mismatch.still_stalled(&state).await);
+        state.0.lock().unwrap().set_last_proxy_endpoint(Some(proxy));
+        assert!(!mismatch.current(&state));
+        assert_eq!(wake.probe(&state).await, Health::Verified);
 
         // The process is still alive, but this socket belongs to the test.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

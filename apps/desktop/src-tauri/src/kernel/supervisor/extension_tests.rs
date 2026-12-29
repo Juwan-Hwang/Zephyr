@@ -1243,6 +1243,14 @@ fn check_managed_foreground(
     Ok(sample)
 }
 
+fn check_retired_wake(
+    state: &std::sync::Mutex<crate::core_manager::CoreData>,
+    wake: &super::observe::ExtensionWake,
+) {
+    assert!(!wake.current(&state.lock().unwrap()));
+    assert!(!tokio::runtime::Handle::current().block_on(wake.probe(deadline())));
+}
+
 fn check_managed_publication(
     state: &std::sync::Mutex<crate::core_manager::CoreData>,
     first_run: RunRef,
@@ -2073,8 +2081,7 @@ async fn official_managed_handoff_rechecks_snapshot_after_commit_failure() -> Te
         )
         .map_err(|failure| std::io::Error::other(format!("restore {failure:?}")))?;
         let (restored, restored_config) = managed_restore(&state, base.id, 6);
-        assert!(!native_wake.current(&state.lock().unwrap()));
-        assert!(!runtime.block_on(native_wake.probe(deadline())));
+        check_retired_wake(&state, &native_wake);
         assert_rotation(&archived, &restored_config);
         assert_eq!(store.read()?.resume(), Resume::Normal);
         runtime.block_on(check_destination(mixed, &control, true))?;

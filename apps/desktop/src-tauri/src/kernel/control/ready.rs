@@ -250,6 +250,17 @@ pub(crate) async fn bundled_handshake(
     (response.as_slice() == CHALLENGE).then_some(())
 }
 
+pub(crate) fn bundled_facts(configs: &serde_json::Value) -> (RuntimeFacts, bool) {
+    let authentication = configs
+        .get("authentication")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|users| !users.is_empty());
+    (
+        RuntimeFacts::UNKNOWN.read_configs(ClashDialect::Mihomo, configs),
+        authentication,
+    )
+}
+
 pub(in crate::kernel) async fn health<F: std::future::Future<Output = Option<TcpStream>> + Send>(
     secret: &str,
     until: Instant,
@@ -281,16 +292,8 @@ pub(in crate::kernel) async fn health<F: std::future::Future<Output = Option<Tcp
         )
         .await?;
         let configs = serde_json::from_slice(&bytes).ok()?;
-        (live() && zephyr_kernel::mihomo::initial_routes_loaded(&configs)).then(|| {
-            let authentication = configs
-                .get("authentication")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|users| !users.is_empty());
-            (
-                RuntimeFacts::UNKNOWN.read_configs(ClashDialect::Mihomo, &configs),
-                authentication,
-            )
-        })
+        (live() && zephyr_kernel::mihomo::initial_routes_loaded(&configs))
+            .then(|| bundled_facts(&configs))
     })
     .await
     .ok()
