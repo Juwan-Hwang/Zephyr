@@ -13,6 +13,7 @@ import { invoke, readCoreLog } from '../api.js';
 import { appStore } from './state.js';
 import { dropSavedReservedArgs, reservedCoreArgOf } from './core-args.js';
 import { reserveLabelWidth, setReservedLabel } from './reserve-width.js';
+import { stopSmoothScrollAround } from './smooth-scroll.js';
 
 const LOG_TAIL_LINES = 40;
 
@@ -100,6 +101,8 @@ function placeCard(card) {
     if (page) {
         if (card.parentElement !== page || page.firstElementChild !== card) {
             page.prepend(card);
+            // A wheel glide on the page would carry on over the scroll below.
+            stopSmoothScrollAround(card);
             card.scrollIntoView?.({ block: 'nearest' });
         }
     } else {

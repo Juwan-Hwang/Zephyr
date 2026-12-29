@@ -87,6 +87,9 @@ describe('rule library page', () => {
             expect(document.getElementById('arl-groups-count').textContent).toContain('2');
             expect(prismMock.listRules).not.toHaveBeenCalled();
             expect(document.getElementById('arl-empty')).toBeNull();
+            // The tab's own scroller (not the overflow-hidden #rl-content) fades its edges.
+            const scroller = document.getElementById('arl-vs-lines')?.parentElement;
+            expect(scroller?.hasAttribute('data-edge-fade')).toBe(true);
         } finally { prismMock.listRuleSnapshot.mockResolvedValue({ groups: [], rules: [] }); }
     });
 

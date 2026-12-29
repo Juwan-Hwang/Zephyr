@@ -9,6 +9,8 @@
 import { setup3DEffect } from './3d-effect.js';
 import { appStore } from './state.js';
 import { relocateCoreStartError } from './core-error.js';
+import { releaseHiddenSmoothScroll, scrollPageToTop } from './smooth-scroll.js';
+import { refreshEdgeFades } from '../utils/edge-fade.js';
 
 /** @returns {boolean} */
 function prefersReducedMotion() {
@@ -62,6 +64,9 @@ export function switchPage(pageId) {
             dropPageEnterListener(p);
         }
     });
+
+    // Scrollers of the pages just hidden stop gliding and drop their observers.
+    releaseHiddenSmoothScroll();
 
     // A core-start error card follows the user to the page now showing.
     relocateCoreStartError();
@@ -289,6 +294,9 @@ export function initNavigation(callbacks = {}) {
         fireEnterCallback(normalizedPage);
         // Entry may lazily construct the console after switchPage placed the banner.
         relocateCoreStartError();
+        // Edge fades of the page now showing: its lists may have been laid
+        // out while hidden (no scroll event to report their overflow).
+        refreshEdgeFades(pageEl);
     }
 
     // Expose for programmatic navigation (e.g. HOME_PAGE_MODE_CHANGED handler)
@@ -316,7 +324,14 @@ export function initNavigation(callbacks = {}) {
         item.addEventListener('click', () => {
             // navigateToInternal() applies the home → console redirect.
             const targetPage = /** @type {HTMLElement} */ (item).dataset.nav ?? null;
-            if (targetPage) navigateToInternal(targetPage);
+            if (!targetPage) return;
+            // Clicking the item of the page already shown brings it back to
+            // the top (the familiar tab-bar gesture) instead of doing nothing.
+            if (normalizePage(targetPage) === currentPage) {
+                scrollPageToTop(document.querySelector(`[data-page="${currentPage}"]`));
+                return;
+            }
+            navigateToInternal(targetPage);
         });
     });
 }
