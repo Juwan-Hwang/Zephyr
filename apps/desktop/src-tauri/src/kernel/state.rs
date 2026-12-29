@@ -35,6 +35,7 @@ impl RunRef {
 
 /// Decrypted source before injection, always paired with the profile that
 /// supplied it. Contains secrets. Never log or expose it to the webview.
+#[derive(PartialEq, Eq)]
 pub struct ProfileSource {
     pub name: String,
     pub original: String,

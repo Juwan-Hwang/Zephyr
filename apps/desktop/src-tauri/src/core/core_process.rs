@@ -2629,6 +2629,7 @@ struct StartBasis {
     network: u64,
     instance: u64,
     run: Option<crate::kernel::state::RunRef>,
+    tun_patch: Option<crate::kernel::state::TunPatch>,
     live: bool,
     uncertain: bool,
 }
@@ -2641,6 +2642,7 @@ impl StartBasis {
                 .ok_or(CORE_START_SUPERSEDED)?,
             instance: core.instance_revision(),
             run: core.run_ref(),
+            tun_patch: core.applied().and_then(|config| config.tun_patch),
             live: core.started_at().is_some() || core.process().is_some(),
             uncertain: core.runtime_reload_unconfirmed(),
         })
@@ -2672,11 +2674,7 @@ struct AuthorizedProfile {
 
 impl AuthorizedProfile {
     fn matches(&self, profile: Option<&ProfileSource>) -> bool {
-        match (self.source.as_deref(), profile) {
-            (None, None) => true,
-            (Some(before), Some(now)) => before.name == now.name && before.original == now.original,
-            _ => false,
-        }
+        self.source.as_deref() == profile
     }
 }
 
@@ -3095,9 +3093,20 @@ async fn start_core_locked(
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(settings.to_global_prefs())
+        settings.to_global_prefs()
     };
 
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    let (worker_prefs, restart) = if let StartAdmission::Wake(_, wake) = &admission {
+        let expected = wake.restart().await.ok_or(CORE_START_SUPERSEDED)?;
+        let mut prefs = global_prefs.clone();
+        expected.preferences(&mut prefs);
+        (prefs, Some(expected))
+    } else {
+        (global_prefs.clone(), None)
+    };
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    let worker_prefs = global_prefs.clone();
     // The blocking worker owns the only delivery buffer. A cancelled caller
     // drops its interest and the worker will reap its own check process.
     let permit = intent.permit().await.ok_or(CORE_START_SUPERSEDED)?;
@@ -3106,7 +3115,6 @@ async fn start_core_locked(
         let exe = exe_path.clone();
         let worker_paths = paths.clone();
         let custom = safe_custom_args.clone();
-        let worker_prefs = global_prefs.clone();
         move || {
             let _permit = permit;
             let active = || {
@@ -3121,7 +3129,7 @@ async fn start_core_locked(
                 &worker_paths,
                 &resolved_config_name,
                 &resolved_secret,
-                worker_prefs.as_ref(),
+                Some(&worker_prefs),
                 &active,
             )?;
             #[cfg(target_os = "macos")]
@@ -3136,10 +3144,7 @@ async fn start_core_locked(
             let mut speed_test_listener = crate::speed_test::route_from_config(&prepared_config);
 
             #[cfg(target_os = "linux")]
-            let bridge = if worker_prefs
-                .as_ref()
-                .is_some_and(|prefs| prefs.node_federation)
-            {
+            let bridge = if worker_prefs.node_federation {
                 crate::kernel::supervisor::federation::PreparedBridge::for_start(
                     &prepared_config,
                     &worker_paths,
@@ -3168,6 +3173,17 @@ async fn start_core_locked(
                 std::borrow::Cow::Borrowed(_) => prepared_config,
                 std::borrow::Cow::Owned(derived) => derived,
             };
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+            if restart.as_ref().is_some_and(|expected| {
+                !expected.accepts(profile.as_ref().map(|item| &item.source), &config_to_write)
+            }) {
+                emit_warn!(
+                    System,
+                    SYS_RESUMED_HEALTH_CHECK,
+                    "Wake candidate changed profile, TUN or proxy endpoint, keeping current process"
+                );
+                return Err(CORE_START_SUPERSEDED.to_owned());
+            }
             if projected {
                 speed_test_listener.dns =
                     crate::speed_test::route_from_config(&config_to_write).dns;
@@ -3336,7 +3352,7 @@ async fn start_core_locked(
         .state::<crate::SettingsState>()
         .0
         .lock()
-        .is_ok_and(|settings| Some(settings.to_global_prefs()) == global_prefs);
+        .is_ok_and(|settings| settings.to_global_prefs() == global_prefs);
     installed
         .confirm(&paths.core_dir, &exe_path)
         .map_err(|_io| "Kernel changed during preflight. Retry the start.")?;
@@ -5016,6 +5032,22 @@ mod tests {
             .unwrap()
             .set_confirmed_runtime_config(Some("mode: rule".into()));
         assert!(started.confirm(&state).is_err());
+        let patch = |enabled| {
+            state
+                .0
+                .lock()
+                .unwrap()
+                .applied
+                .as_mut()
+                .unwrap()
+                .record_tun_patch(enabled);
+        };
+        patch(Some(false));
+        let before = StartBasis::capture(&state).unwrap();
+        patch(None);
+        assert!(before.confirm(&state).is_err());
+        patch(Some(false));
+        assert!(before.confirm(&state).is_err());
     }
 
     #[test]

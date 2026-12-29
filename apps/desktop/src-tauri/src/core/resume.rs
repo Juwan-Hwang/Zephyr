@@ -3,7 +3,7 @@
 use super::{core_process, CoreData, CoreState};
 use crate::kernel::{
     control::ready::{bundled_facts, bundled_handshake, interactive, DispatchError},
-    state::{AcceptedText, RunRef, TunPatch},
+    state::{AcceptedText, ProfileSource, RunRef, TunPatch},
     supervisor::{network, observe::ExtensionWake, PrimaryPeer},
 };
 use std::{sync::Arc, time::Duration};
@@ -35,14 +35,45 @@ fn challenge(
 /// Missing settings default to off. A failed parse or a non-boolean switch
 /// must not exempt a stalled controller from route verification.
 fn delivered_tun(text: &str) -> Option<bool> {
-    use zephyr_core::config::sanitizer::merged_mapping_get;
     let document = serde_yaml::from_str::<serde_yaml::Value>(text).ok()?;
+    document_tun(&document)
+}
+
+fn document_tun(document: &serde_yaml::Value) -> Option<bool> {
+    use zephyr_core::config::sanitizer::merged_mapping_get;
     let Some(tun) = merged_mapping_get(document.as_mapping()?, "tun", 0) else {
         return Some(false);
     };
     match merged_mapping_get(tun.as_mapping()?, "enable", 0) {
         Some(value) => value.as_bool(),
         None => Some(false),
+    }
+}
+
+/// A wake may recover the current delivery, not activate a pending profile
+/// update or change the listener used by the system proxy.
+pub(super) struct Restart {
+    source: Option<Arc<ProfileSource>>,
+    proxy: Option<ProxyEndpoint>,
+    tun: bool,
+    patched: bool,
+}
+
+impl Restart {
+    pub(super) fn preferences(&self, prefs: &mut core_process::GlobalPreferences) {
+        // A successful PATCH can outlive the webview or a failed settings save.
+        if self.patched {
+            prefs.tun_enabled = Some(self.tun);
+        }
+    }
+
+    pub(super) fn accepts(&self, source: Option<&ProfileSource>, delivery: &str) -> bool {
+        self.source.as_deref() == source
+            && serde_yaml::from_str::<serde_yaml::Value>(delivery).is_ok_and(|document| {
+                document_tun(&document) == Some(self.tun)
+                    && core_process::extract_configured_proxy_endpoint_from_yaml(&document)
+                        == self.proxy
+            })
     }
 }
 
@@ -197,6 +228,15 @@ impl Wake {
                     .ok()?
             })
             .await
+    }
+
+    pub(super) async fn restart(&self) -> Option<Restart> {
+        Some(Restart {
+            source: self.text.profile.clone(),
+            proxy: self.proxy,
+            tun: self.tun_enabled().await?,
+            patched: self.tun_patch.is_some(),
+        })
     }
 
     async fn routes_current(&self, state: &CoreState) -> bool {
@@ -455,6 +495,61 @@ mod tests {
     }
 
     #[test]
+    fn wake_restart_keeps_the_live_patch_without_changing_saved_preferences() {
+        for tun in [true, false] {
+            let source = ProfileSource {
+                name: "live.yaml".into(),
+                original: format!("mixed-port: 7890\ntun: {{enable: {}}}", !tun),
+            };
+            let restart = Restart {
+                source: Some(Arc::new(source)),
+                tun,
+                patched: true,
+                proxy: Some(ProxyEndpoint::http(7890)),
+            };
+            let profile = restart.source.as_deref().unwrap();
+            let saved = core_process::GlobalPreferences {
+                tun_enabled: Some(!tun),
+                ..Default::default()
+            };
+            let mut prefs = saved.clone();
+            restart.preferences(&mut prefs);
+            let (candidate, _, _) =
+                core_process::prepare_runtime_config(&profile.original, "test", Some(&prefs))
+                    .unwrap();
+            assert_eq!(saved.tun_enabled, Some(!tun));
+            assert!(restart.accepts(Some(profile), &candidate));
+            assert!(!restart.accepts(Some(profile), &profile.original));
+            assert!(!restart.accepts(None, &candidate));
+            let updated = ProfileSource {
+                name: profile.name.clone(),
+                original: "mixed-port: 7890".into(),
+            };
+            assert!(!restart.accepts(Some(&updated), &candidate));
+        }
+    }
+
+    #[test]
+    fn wake_restart_rejects_changed_or_unreadable_delivery() {
+        let restart = Restart {
+            source: None,
+            tun: false,
+            patched: false,
+            proxy: Some(ProxyEndpoint::http(7890)),
+        };
+        assert!(restart.accepts(None, "<<: {mixed-port: 7890}"));
+        for candidate in [
+            "socks-port: 7890",
+            "mixed-port: 7891",
+            "mixed-port: 7890\ntun: {enable: 'no'}",
+            "mixed-port: 7890\ntun: {enable: true}",
+            "mixed-port: 7890\ntun: [",
+        ] {
+            assert!(!restart.accepts(None, candidate));
+        }
+    }
+
+    #[test]
     fn a_replaced_controller_or_failed_challenge_never_counts_as_a_stall() {
         assert_eq!(
             challenge(Err(DispatchError::Unsent), StatusCode::OK),
@@ -565,6 +660,9 @@ mod tests {
         patch(Some(true));
         assert!(Capture::read(&state.0.lock().unwrap()).is_none());
         let patched = Wake::capture(&state, revision).unwrap();
+        let restart = patched.restart().await.unwrap();
+        assert!(restart.tun && restart.patched);
+        assert!(!restart.accepts(patched.text.profile.as_deref(), patched.text.delivered()));
         assert_eq!(patched.probe(&state).await, Health::Unknown);
         assert!(!patched.routes_current(&state).await);
         patch(Some(false));
