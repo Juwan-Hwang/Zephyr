@@ -595,8 +595,8 @@ fn tun_item_state(text: &str, enabled: Option<bool>) -> (String, bool) {
 // case the webview never sends another full menu. Read at repaint time.
 fn repaint_full_menu_tun(app: &AppHandle) {
     let state = app.state::<TrayState>();
-    let current = crate::backend_event::lock_best_effort(&state.1).clone();
-    if let Some(current) = current {
+    let installed = crate::backend_event::lock_best_effort(&state.1).clone();
+    if let Some(current) = installed {
         let (label, enabled) = tun_item_state(&current.label, tray_tun_shown_enabled(app));
         let _ = current.item.set_text(label);
         let _ = current.item.set_enabled(enabled);
