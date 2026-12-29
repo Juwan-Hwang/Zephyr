@@ -167,6 +167,22 @@ impl AdmissionFiles {
     /// Confirm all paths and handles, including replacement, chmod and
     /// in-place edits. Only OS-protected contents may skip rehashing.
     pub fn confirm(&self) -> io::Result<()> {
+        self.check_entries(|entry, current| {
+            if !entry.immutable && digest(current)? != entry.digest {
+                return Err(invalid());
+            }
+            Ok(())
+        })
+    }
+
+    /// Reject changed paths before the launch verifier opens them. It reads
+    /// mutable contents itself; the final confirmation still rehashes them.
+    pub(crate) fn launch_pass(&self) -> io::Result<Pass<'_>> {
+        self.check_entries(|_, _| Ok(()))?;
+        Ok(Pass::Launch(self))
+    }
+
+    fn check_entries(&self, check: impl Fn(&Held, &File) -> io::Result<()>) -> io::Result<()> {
         #[cfg(feature = "singbox")]
         if let Some(cache) = &self.cache {
             cache.confirm()?;
@@ -186,10 +202,11 @@ impl AdmissionFiles {
         }
         for entry in &self.held {
             let current = self.open(&entry.name)?;
-            if Version::read(&current)? != entry.version
-                || Version::read(&entry.file)? != entry.version
-                || (!entry.immutable && digest(&current)? != entry.digest)
-            {
+            if Version::read(&current)? != entry.version {
+                return Err(invalid());
+            }
+            check(entry, &current)?;
+            if Version::read(&entry.file)? != entry.version {
                 return Err(invalid());
             }
         }
@@ -207,7 +224,7 @@ impl VerifiedBuild {
             .iter()
             .map(|(name, hash)| {
                 let mut pin = [0; 32];
-                hex::decode_to_slice(hash.as_str(), &mut pin).map_err(|_| invalid())?;
+                hex::decode_to_slice(hash.as_str(), &mut pin).map_err(|_hex| invalid())?;
                 Ok((name.as_str(), pin))
             })
             .collect::<io::Result<Vec<_>>>()?;

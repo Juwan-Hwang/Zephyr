@@ -537,9 +537,8 @@ impl CheckedConfig {
     pub fn run_command(&mut self) -> io::Result<(std::process::Command, RuntimeLease)> {
         use std::process::Stdio;
         if let Some(pins) = &self.launch {
-            pins.confirm()?;
             let [build, candidate] = &pins.files;
-            self.verify_with(Pass::Launch(build), Pass::Launch(candidate))?;
+            self.verify_with(build.launch_pass()?, candidate.launch_pass()?)?;
             pins.confirm()?;
         } else {
             self.verify()?;
@@ -937,7 +936,7 @@ mod tests {
         assert_eq!(HASHED.replace(0), size);
         held.confirm()?;
         assert_eq!(HASHED.replace(0), if cfg!(windows) { 0 } else { size });
-        candidate.verify_with(Pass::Launch(&held))?;
+        candidate.verify_with(held.launch_pass()?)?;
         assert_eq!(HASHED.replace(0), if cfg!(windows) { 0 } else { size });
         drop(held);
         candidate.verify()?;
@@ -1338,7 +1337,7 @@ mod tests {
         drop(receipt.primary_command()?);
         let launch = crate::admission::HASHED.replace(0);
         eprintln!("admission_bytes={} launch_bytes={launch}", full + mutable);
-        assert_eq!(launch, 3 * mutable);
+        assert_eq!(launch, 2 * mutable);
         #[cfg(unix)]
         {
             // Identical bytes with a new identity after retirement must fail.
