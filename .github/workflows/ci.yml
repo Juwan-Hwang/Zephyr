@@ -313,6 +313,12 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/bench/kernel/tun_loss.sh
         run: cargo llvm-cov --locked --no-report --lib -p Zephyr -j 2
 
+      - name: Verify bundled TUN readback without a webview in an isolated network
+        env:
+          ZEPHYR_RELEASE_DIR: ${{ runner.temp }}/kernels
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash ${{ github.workspace }}/bench/kernel/tun_patch.sh
+        run: cargo llvm-cov --locked --no-report --lib -p Zephyr -j 2
+
       - name: Run Rust tests (debug, with coverage)
         # cargo-llvm-cov runs the same test suite under coverage
         # instrumentation and writes an lcov report for Codecov.

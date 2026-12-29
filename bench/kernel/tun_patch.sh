@@ -11,8 +11,11 @@ exec sudo -n unshare --mount --propagation private -- /bin/bash -euc '
     mount -t tmpfs -o nosuid,noexec,mode=755 tmpfs /dev/net
     mknod -m 600 /dev/net/tun c 10 200
     chown "$SUDO_UID:$SUDO_GID" /dev/net/tun
+    # The ordinary bundled launcher rejects uid 0, including namespace root.
     exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
-        unshare --user --map-root-user --net -- "$@"
+        unshare --user --map-current-user --keep-caps --net -- \
+        setpriv --bounding-set=-all,+net_admin --inh-caps=-all,+net_admin \
+            --ambient-caps=-all,+net_admin -- "$@"
 ' bash /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR="${TMPDIR:-/tmp}" \
     ZEPHYR_RELEASE_DIR="$ZEPHYR_RELEASE_DIR" ZEPHYR_PARENT_NET="$(readlink /proc/self/ns/net)" \
     ${LLVM_PROFILE_FILE+"LLVM_PROFILE_FILE=$LLVM_PROFILE_FILE"} \
