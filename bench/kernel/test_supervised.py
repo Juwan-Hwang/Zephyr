@@ -57,13 +57,22 @@ class SupervisorReport(unittest.TestCase):
             row['mode'] = MULTI_UA
             if row['slots']:
                 row['traffic'].update(cold_spawn_us=530_000, first_request_us=545_000,
-                                      cold_pair_ms=546, cold_native_requests=28)
+                                      cold_pair_ms=546, cold_native_requests=29)
         groups = summarize(self.samples, 30, BUILDS, MULTI_UA)['groups']
         for group in groups[1:]:
             self.assertEqual(group['exceeded'], ['cold_spawn_us'])
             self.assertEqual(group['metrics']['first_request_us']['p95'], 545_000)
         old = dict(self.samples[1, 0], mode='linux-ordinary-multi-ua-select-naive-tcp4')
         self.assertEqual(public_sample(old, 1, BUILDS, MULTI_UA), {'failure': 'invalid sample'})
+
+    def test_replay_rejects_queued_requests_and_short_windows(self):
+        for mode, previous in [(MODE, 'linux-ordinary-rule-tcp4'),
+                               (MULTI_UA, 'linux-ordinary-multi-ua-select-naive-tcp4-v2')]:
+            row = dict(sample(1), mode=previous)
+            self.assertEqual(public_sample(row, 1, BUILDS, mode), {'failure': 'invalid sample'})
+            row['mode'] = mode
+            row['traffic']['cold_native_requests'] -= 1
+            self.assertEqual(public_sample(row, 1, BUILDS, mode), {'failure': 'invalid sample'})
 
     def test_replay_requires_one_protocol_even_for_identical_answers(self):
         identity = dict(runner_sha256='a'*64, arch='aarch64', os='linux', rounds=1, pins=BUILDS, mode=MULTI_UA)

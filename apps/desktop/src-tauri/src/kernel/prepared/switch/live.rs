@@ -6,8 +6,8 @@ use crate::{
     kernel::supervisor::{
         bundled::tests::{restart_switch_fixture, switch_fixture},
         extension_tests::{
-            check_destination, check_http_route, crash_extension, preserved_stream, prove_stream,
-            requests_during,
+            check_destination, check_http_route, continuity::requests_during, crash_extension,
+            open_stream, preserved_stream, prove_stream,
         },
         Supervisor,
     },
@@ -28,8 +28,10 @@ async fn while_serving<T>(
 ) -> io::Result<T> {
     // Every CONNECT has its own receiver. A reply on another connection
     // cannot satisfy the round trip, even if the operation finishes early.
-    let request = || async move { prove_stream(preserved_stream(mixed).await?).await };
-    let (result, sent) = requests_during(Box::pin(operation), request).await?;
+    let request = move |sent| async move { prove_stream(open_stream(mixed, sent).await?).await };
+    let (result, sent) = requests_during(Box::pin(operation), request)
+        .await
+        .map_err(|err| io::Error::new(err.kind(), format!("{stage}: {err}")))?;
     println!("PRIMARY_CONTINUITY {stage} requests={sent}");
     Ok(result)
 }

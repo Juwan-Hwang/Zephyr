@@ -15,8 +15,8 @@ from federation import percentile
 
 SLOTS = (0, 1, 10, 100)
 MAX_RECORD = 64 * 1024
-MODE = 'linux-ordinary-rule-tcp4'
-MULTI_UA = 'linux-ordinary-multi-ua-select-naive-tcp4-v2'
+MODE = 'linux-ordinary-rule-tcp4-v2'
+MULTI_UA = 'linux-ordinary-multi-ua-select-naive-tcp4-v3'
 FIXTURES = {MODE: 'official_supervised_federation', MULTI_UA: 'official_supervised_multi_ua'}
 STAGES = ('initial native request', 'first helper request', 'warm request', 'recovery request')
 FAILURES = (*STAGES, 'fixture', 'timeout', 'sample count', 'invalid sample')
@@ -75,7 +75,8 @@ def metrics(row, slots, builds, mode=MODE):
                   traffic['reactivation_us'], traffic['recovery_ms'] * 1000)
     for counter, duration in zip(counters, windows_us, strict=True):
         requests = integer(traffic[counter], 2)
-        require(requests * 20_000 >= duration)
+        # Opening and closing writes cannot cover an in-operation slot.
+        require(requests >= 2 + duration // 20_000)
         result[counter] = [requests]
     require(traffic['cold_spawn_us'] <= traffic['first_request_us'] < (traffic['cold_pair_ms'] + 1) * 1000)
     result['idle_rss_kib'] = [integer(row['idle_rss_kib'])]

@@ -107,10 +107,11 @@ async fn ping(stream: &mut TcpStream, expected: u8) -> io::Result<()> {
 
 const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
 
-async fn tunnel(mixed: u16, target: u16) -> io::Result<TcpStream> {
+async fn tunnel(mixed: u16, target: u16, sent: impl FnOnce()) -> io::Result<TcpStream> {
     let mut stream = TcpStream::connect((LOCAL, mixed)).await?;
     let request = format!("CONNECT {LOCAL}:{target} HTTP/1.1\r\nHost: {LOCAL}:{target}\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
+    sent();
     if header(&mut stream).await? != ESTABLISHED {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -118,8 +119,17 @@ async fn tunnel(mixed: u16, target: u16) -> io::Result<TcpStream> {
 }
 
 async fn hit(mixed: u16, target: u16, expected: u8) -> io::Result<TcpStream> {
+    sampled_hit(mixed, target, expected, || {}).await
+}
+
+async fn sampled_hit(
+    mixed: u16,
+    target: u16,
+    expected: u8,
+    sent: impl FnOnce(),
+) -> io::Result<TcpStream> {
     timeout(Duration::from_secs(8), async {
-        let mut stream = tunnel(mixed, target).await?;
+        let mut stream = tunnel(mixed, target, sent).await?;
         ping(&mut stream, expected).await?;
         Ok(stream)
     })
@@ -206,8 +216,10 @@ impl Targets {
     ) -> Result<(T, usize)> {
         let before = self.arrivals.native.load(Ordering::SeqCst);
         let (mixed, native) = (self.mixed, self.native);
-        let request = || async move { hit(mixed, native, b'N').await.map(drop) };
-        let (result, sent) = super::super::extension_tests::requests_during(operation, request).await?;
+        let request =
+            move |sent| async move { sampled_hit(mixed, native, b'N', sent).await.map(drop) };
+        let (result, sent) =
+            super::super::extension_tests::continuity::requests_during(operation, request).await?;
         let outcome = result?;
         assert_eq!(self.arrivals.native.load(Ordering::SeqCst), before + sent);
         Ok((outcome, sent))
@@ -444,7 +456,7 @@ async fn blocked_request(mixed: u16, target: u16) -> io::Result<bool> {
     timeout(Duration::from_secs(8), async {
         // The pinned primary acknowledges CONNECT before dialing. Only a
         // disconnect during the payload exchange is evidence of rejection.
-        let mut stream = tunnel(mixed, target).await?;
+        let mut stream = tunnel(mixed, target, || {}).await?;
         disconnected(&mut stream).await
     })
     .await
@@ -587,8 +599,8 @@ enum Trial {
 impl Trial {
     const fn measurement_mode(self) -> Option<&'static str> {
         match self {
-            Self::Rule => Some("linux-ordinary-rule-tcp4"),
-            Self::MultiUa => Some("linux-ordinary-multi-ua-select-naive-tcp4-v2"),
+            Self::Rule => Some("linux-ordinary-rule-tcp4-v2"),
+            Self::MultiUa => Some("linux-ordinary-multi-ua-select-naive-tcp4-v3"),
             Self::Network
             | Self::Timeout
             | Self::Selection

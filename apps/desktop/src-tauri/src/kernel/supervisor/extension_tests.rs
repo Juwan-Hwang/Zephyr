@@ -13,6 +13,8 @@ use zephyr_kernel_install::StagedBuild;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+pub(in crate::kernel) mod continuity;
+
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(45)
 }
@@ -2515,77 +2517,27 @@ async fn official_cold_retry_reauthorizes_previous_snapshot_at_limit() -> TestRe
 
 type StreamPair = (tokio::net::TcpStream, tokio::net::TcpStream);
 
-// Drive new connections independently of response latency. Bracket short
-// operations too, and account for every in-flight request before returning.
-pub(in crate::kernel) async fn requests_during<T, F>(
-    operation: impl std::future::Future<Output = T>,
-    request: impl Fn() -> F,
-) -> std::io::Result<(T, usize)>
-where
-    F: std::future::Future<Output = std::io::Result<()>> + Send + 'static,
-{
-    let mut requests = tokio::task::JoinSet::new();
-    let mut clock = tokio::time::interval(Duration::from_millis(20));
-    tokio::pin!(operation);
-    clock.tick().await;
-    requests.spawn(request());
-    let result = loop {
-        tokio::select! {
-            biased;
-            due = clock.tick() => {
-                assert!(due.elapsed() < Duration::from_millis(100), "native sampler stalled");
-                requests.spawn(request());
-            }
-            result = &mut operation => break result,
-        }
-    };
-    requests.spawn(request());
-    let sent = requests.len();
-    while let Some(response) = requests.join_next().await {
-        response??;
-    }
-    Ok((result, sent))
-}
-
-#[tokio::test(start_paused = true)]
-async fn continuity_sampler_counts_overlapping_requests_and_late_failures() {
-    use tokio::time::sleep;
-
-    let slow = || async {
-        sleep(Duration::from_millis(80)).await;
-        Ok(())
-    };
-    let (_, sent) = requests_during(sleep(Duration::from_millis(55)), slow)
-        .await
-        .unwrap();
-    assert_eq!(sent, 4); // 0, 20, 40 ms and the closing request.
-
-    let attempts = std::cell::Cell::new(0);
-    let late_failure = || {
-        attempts.set(attempts.get() + 1);
-        let last = attempts.get() == 2;
-        async move {
-            if last {
-                sleep(Duration::from_millis(80)).await;
-                return Err(std::io::ErrorKind::ConnectionReset.into());
-            }
-            Ok(())
-        }
-    };
-    let error = requests_during(async {}, late_failure).await.unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
-}
-
 pub(in crate::kernel) async fn preserved_stream(mixed: u16) -> std::io::Result<StreamPair> {
+    open_stream(mixed, || {}).await
+}
+
+pub(in crate::kernel) async fn open_stream(
+    mixed: u16,
+    sent: impl FnOnce(),
+) -> std::io::Result<StreamPair> {
+    use std::io::{Error, ErrorKind};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     let receiver = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let target = receiver.local_addr()?;
-    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mixed)).await?;
-    client
-        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
-        .await?;
+    let mut phase = "connect to primary";
     timeout(Duration::from_secs(5), async {
-        let (peer, _) = receiver.accept().await?;
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mixed)).await?;
+        phase = "write CONNECT";
+        client
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await?;
+        sent();
+        phase = "read CONNECT reply";
         let mut response = BufReader::new(client);
         let mut headers = String::new();
         while !headers.ends_with("\r\n\r\n") {
@@ -2593,12 +2545,18 @@ pub(in crate::kernel) async fn preserved_stream(mixed: u16) -> std::io::Result<S
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
         }
-        assert!(headers.starts_with("HTTP/1.1 200 "));
+        if !headers.starts_with("HTTP/1.1 200 ") {
+            return Err(Error::new(ErrorKind::InvalidData, "CONNECT rejected"));
+        }
+        phase = "accept after CONNECT 200";
+        let (peer, _) = receiver.accept().await?;
         let mut client = response.into_inner();
+        phase = "write initial marker";
         client.write_all(b"before").await?;
         Ok((client, peer))
     })
-    .await?
+    .await
+    .map_err(|_elapsed| Error::new(ErrorKind::TimedOut, phase))?
 }
 
 pub(in crate::kernel) async fn prove_stream(
@@ -2615,7 +2573,8 @@ pub(in crate::kernel) async fn prove_stream(
         assert_eq!(&marker[..3], b"ack");
         Ok(())
     })
-    .await?
+    .await
+    .map_err(|_elapsed| std::io::Error::new(std::io::ErrorKind::TimedOut, "stream round trip"))?
 }
 
 fn published_info(core: &crate::core_manager::CoreData) -> serde_json::Value {
