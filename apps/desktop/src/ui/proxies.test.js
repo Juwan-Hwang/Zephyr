@@ -58,6 +58,14 @@ vi.mock('../utils/sanitize.js', () => ({ escapeHtml: vi.fn(s => s) }));
 vi.mock('../utils/format.js', () => ({ getDelayColorClass: vi.fn(() => '') }));
 vi.mock('../utils/array.js', () => ({ buildLatencyPriorityQueue: vi.fn(() => []) }));
 vi.mock('../utils/debounce.js', () => ({ debounce: vi.fn(fn => fn) }));
+// The figures land at once: these tests check what a card ends up showing, and
+// the glide between two figures (utils/number-tween.js, tested on its own)
+// would only delay it.
+vi.mock('../utils/number-tween.js', () => ({
+    tweenText: (/** @type {HTMLElement | null} */ el, /** @type {string} */ text) => { if (el) el.textContent = text; },
+    settleTween: () => {},
+    cancelTween: () => {},
+}));
 vi.mock('../i18n.js', () => ({
     translations: { en: {}, zh: {} },
     currentLang: 'en',
