@@ -8,7 +8,7 @@ use tokio::sync::mpsc::Sender;
 
 /// A route or resolver change can leave the SSID and link state identical.
 /// Revoke old readiness even when the debounced actor's queue is already full.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(crate) fn notify_native(
     tx: &Sender<NetworkChangeReason>,
     source: &'static str,

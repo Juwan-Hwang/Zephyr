@@ -126,6 +126,12 @@ winreg = "0.56"
 webview2-com = "=0.39.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSString"] }
+system-configuration = "0.7"
 # process_icon: reads CFBundleIconFile from XML and binary Info.plist files
 # (already in the tree via tauri, so no new crate).
 plist = "1"

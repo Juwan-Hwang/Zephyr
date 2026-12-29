@@ -18,7 +18,7 @@ impl Network {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    #[cfg(any(test, target_os = "linux", target_os = "windows"))]
+    #[cfg(any(test, target_os = "linux", target_os = "windows", target_os = "macos"))]
     fn power(&mut self, sleeping: bool) {
         self.sleeping = sleeping;
         self.advance();
@@ -28,12 +28,12 @@ impl Network {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub(crate) fn power(sleeping: bool) {
     NETWORK.send_modify(|state| state.power(sleeping));
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub(crate) fn sleeping() -> bool {
     NETWORK.borrow().sleeping
 }
@@ -76,6 +76,21 @@ pub(crate) async fn sample<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalescing_across_two_sleep_cycles_preserves_only_the_latest_wake() {
+        let (events, mut changes) = watch::channel(Network::default());
+        for _ in 0..2 {
+            events.send_modify(|state| state.power(true));
+            events.send_modify(Network::advance);
+            events.send_modify(|state| state.power(false));
+            events.send_modify(Network::advance);
+        }
+        let latest = *changes.borrow_and_update();
+        assert!(!latest.sleeping);
+        assert_eq!((latest.wake, latest.revision), (7, 8));
+        assert!(!changes.has_changed().unwrap());
+    }
 
     #[tokio::test]
     async fn cancelling_a_sample_keeps_the_latest_event_for_the_owner() {
