@@ -347,6 +347,8 @@ pub mod codes {
     pub const SYS_WEBVIEW_GPU_CRASH_LOOP: u16 = 6028;
     /// Start at sign-in could not use its logon task (Windows).
     pub const SYS_AUTOSTART_TASK_FAILED: u16 = 6029;
+    /// A `clash://` link was rejected and not imported.
+    pub const SYS_DEEP_LINK_REJECTED: u16 = 6030;
 
     // Updater: 7000-7999
     pub const UPDATE_CHECK_FAILED: u16 = 7001;
@@ -430,6 +432,20 @@ pub fn emit_to_main<S: Serialize + Clone>(app: &AppHandle, event: &str, payload:
 /// Always prints to stderr; pushes to frontend when `AppHandle` is ready.
 /// Message is automatically redacted to remove sensitive paths.
 pub fn emit_backend_event(event: &BackendEvent) {
+    let redacted_event = record_backend_event(event);
+
+    // Tauri emit — direct eval dispatch to main webview.
+    if let Some(handle) = APP_HANDLE.get() {
+        emit_to_main(handle, "backend-event", &redacted_event);
+    }
+}
+
+/// Write a backend event to stderr and, when app log persistence is active,
+/// to the app log, without pushing it to the page; returns the redacted
+/// event for the caller to hand to the page later. For events that can
+/// happen before the page listens (dispatch has no buffering), so the caller
+/// can hold them until it does.
+pub fn record_backend_event(event: &BackendEvent) -> BackendEvent {
     // Redact message to remove sensitive paths
     let redacted_message = redact_error_message(&event.message);
     let redacted_event = BackendEvent {
@@ -455,11 +471,6 @@ pub fn emit_backend_event(event: &BackendEvent) {
         redacted_event.code,
         redacted_event.message,
     );
-
-    // Tauri emit — direct eval dispatch to main webview.
-    if let Some(handle) = APP_HANDLE.get() {
-        emit_to_main(handle, "backend-event", &redacted_event);
-    }
 
     // Persist to disk if app log persistence is active
     if APP_LOG_ACTIVE.load(Ordering::Relaxed) {
@@ -496,6 +507,8 @@ pub fn emit_backend_event(event: &BackendEvent) {
             }
         }
     }
+
+    redacted_event
 }
 
 // ── Frontend Log Forwarding ────────────────────────────────────────────────
