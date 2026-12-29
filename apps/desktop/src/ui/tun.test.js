@@ -101,6 +101,7 @@ beforeEach(() => {
     mGetConfig.mockResolvedValue({ tun: { enable: false } });
     mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
         if (cmd === 'get_core_instance_revision') return 1;
+        if (cmd === 'apply_runtime_tun') return false;
         if (cmd === 'is_process_elevated') return false;
         return null;
     });
@@ -150,7 +151,7 @@ describe('console TUN switch follows the home toggle', () => {
 
     it.each([false, true])('retires follow-up recording without leaving a configuring status (replacementPainted=%s)', async (replacementPainted) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        mGetConfig.mockRejectedValueOnce(new Error('read unavailable')).mockResolvedValue({ tun: { enable: true } });
+        mGetConfig.mockResolvedValue({ tun: { enable: true } });
         let finish;
         mInvoke.mockImplementation(async (command) => {
             if (command === 'get_core_instance_revision') return 1;
@@ -174,10 +175,10 @@ describe('console TUN switch follows the home toggle', () => {
     });
     it.each([false, true])('keeps native uncertainty sticky when recording an acknowledged TUN write (followup=%s)', async (followup) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        if (followup) mGetConfig.mockRejectedValueOnce(new Error('temporarily unreadable'));
         mGetConfig.mockResolvedValue({ tun: { enable: true } });
         mInvoke.mockImplementation(async (command) => {
             if (command === 'get_core_instance_revision') return 1;
+            if (command === 'apply_runtime_tun') return followup ? null : true;
             if (command === 'record_tun_enabled') throw new Error('TUN_UPDATE_UNCONFIRMED');
             return null;
         });
@@ -190,7 +191,7 @@ describe('console TUN switch follows the home toggle', () => {
         expect(home.checked).toBe(false);
         expect(mirror.checked).toBe(false);
         expect(home.dataset.tunUnconfirmedInstance).toBe('1');
-        expect(mGetConfig).toHaveBeenCalledTimes(followup ? 2 : 1);
+        expect(mGetConfig).toHaveBeenCalledTimes(followup ? 1 : 0);
         expect(mInvoke.mock.calls.filter(([command]) => command === 'record_tun_enabled')).toHaveLength(1);
         expect(mNotify).not.toHaveBeenCalledWith(t.tunEnabled, 'success');
         expect(mNotify).not.toHaveBeenCalledWith(t.tunPrefSaveFailed, 'warning');
@@ -201,7 +202,8 @@ describe('console TUN switch follows the home toggle', () => {
     });
     it('does not persist an opposite value returned by follow-up confirmation', async () => {
         setPlatform('Mozilla/5.0 (X11; FreeBSD amd64)', 'FreeBSD amd64');
-        mGetConfig.mockRejectedValueOnce(new Error('temporary read failure')).mockResolvedValue({ tun: { enable: false } });
+        mInvoke.mockImplementation(async command => command === 'get_core_instance_revision' ? 1 : null);
+        mGetConfig.mockResolvedValue({ tun: { enable: false } });
         const { home } = mount();
         click(home);
         await settle();
@@ -212,8 +214,7 @@ describe('console TUN switch follows the home toggle', () => {
     });
     it.each(['TUN_UPDATE_UNCONFIRMED', 'TUN_RECORD_UNCONFIRMED', 'preference save failed'])('publishes a follow-up TUN observation only after native validation: %s', async (recordError) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        mGetConfig.mockRejectedValueOnce(new Error('first read unavailable'))
-            .mockResolvedValueOnce({ tun: { enable: true } });
+        mGetConfig.mockResolvedValueOnce({ tun: { enable: true } });
         let rejectRecord;
         mInvoke.mockImplementation(async (command) => {
             if (command === 'get_core_instance_revision') return 1;
@@ -253,6 +254,7 @@ describe('console TUN switch follows the home toggle', () => {
             if (command === 'apply_runtime_tun') {
                 if (instance === 1) throw new Error('permission denied');
                 if (outcome === 'unknown') throw new Error('TUN_UPDATE_UNCONFIRMED');
+                return true;
             }
             if (command === 'get_settings') return { last_config: 'a.yaml', custom_args: [] };
             if (command === 'grant_linux_tun_permission') return 14;
@@ -288,10 +290,14 @@ describe('console TUN switch follows the home toggle', () => {
         }
     });
 
-    it('does not persist a TUN observation across native instance replacement', async () => {
+    it.each([false, true])('does not persist a TUN observation across native instance replacement (duringRead=%s)', async (duringRead) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
         let instance = 1;
-        mInvoke.mockImplementation(async (command) => command === 'get_core_instance_revision' ? instance : null);
+        mInvoke.mockImplementation(async command => {
+            if (command === 'get_core_instance_revision') return instance;
+            if (command === 'apply_runtime_tun' && !duringRead) instance = 2;
+            return null;
+        });
         mGetConfig.mockImplementationOnce(async () => { instance = 2; return { tun: { enable: true } }; });
         const { home } = mount();
         click(home);
@@ -327,8 +333,8 @@ describe('console TUN switch follows the home toggle', () => {
     });
     it.each(['TUN_UPDATE_BUSY', 'Core rejected request'])('keeps unreadable TUN unknown after retry refusal: %s', async (retryError) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        mGetConfig.mockRejectedValueOnce(new Error('unreadable after accepted write'))
-            .mockRejectedValueOnce(new Error('unreadable confirmation'));
+        mInvoke.mockImplementation(async command => command === 'get_core_instance_revision' ? 1 : null);
+        mGetConfig.mockRejectedValueOnce(new Error('unreadable confirmation'));
         const { home, mirror } = mount();
         click(home);
         await settle();
@@ -353,7 +359,7 @@ describe('console TUN switch follows the home toggle', () => {
 
     it.each([false, true])('keeps a successful TUN write unknown until the follow-up read succeeds: %s', async (readable) => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        mGetConfig.mockRejectedValueOnce(new Error('controller unavailable'));
+        mInvoke.mockImplementation(async command => command === 'get_core_instance_revision' ? 1 : null);
         if (readable) mGetConfig.mockResolvedValueOnce({ tun: { enable: true } });
         else mGetConfig.mockRejectedValueOnce(new Error('still unavailable'));
         const { home } = mount();
@@ -368,9 +374,10 @@ describe('console TUN switch follows the home toggle', () => {
 
     it('does not record TUN when the core changes after a successful write', async () => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
-        mGetConfig.mockImplementationOnce(async () => {
-            vi.mocked(coreReplacements).mockReturnValue(1);
-            return { tun: { enable: true } };
+        mInvoke.mockImplementation(async command => {
+            if (command === 'get_core_instance_revision') return 1;
+            if (command === 'apply_runtime_tun') vi.mocked(coreReplacements).mockReturnValue(1);
+            return true;
         });
         const { home } = mount();
         click(home);
@@ -400,6 +407,7 @@ describe('console TUN switch follows the home toggle', () => {
 
     it('discards a TUN observation returned by a replaced core', async () => {
         setPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64');
+        mInvoke.mockImplementation(async command => command === 'get_core_instance_revision' ? 1 : null);
         let answer = (/** @type {any} */ _value) => {};
         mGetConfig.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
         const { home } = mount();
@@ -483,7 +491,7 @@ describe('console TUN switch follows the home toggle', () => {
 
     it('stays on when the core accepts TUN', async () => {
         setPlatform('Mozilla/5.0 (X11; FreeBSD amd64)', 'FreeBSD amd64');
-        mGetConfig.mockResolvedValue({ tun: { enable: true } });
+        mInvoke.mockImplementation(async command => command === 'get_core_instance_revision' ? 1 : true);
         const { home, mirror } = mount();
 
         click(mirror);
@@ -493,6 +501,7 @@ describe('console TUN switch follows the home toggle', () => {
         expect(home.checked).toBe(true);
         expect(mirror.checked).toBe(true);
         expect(mInvoke).toHaveBeenCalledWith('apply_runtime_tun', { enable: true, run: { session: 'local', instance: 1, apply: 1 } });
+        expect(mGetConfig).not.toHaveBeenCalled();
         expect(mInvoke).toHaveBeenCalledWith('record_tun_enabled', { enable: true, alreadyApplied: true, expectedInstance: 1, run: { session: 'local', instance: 1, apply: 1 } });
     });
 
@@ -578,6 +587,7 @@ describe('Windows: TUN without administrator rights', () => {
         mConfirm.mockResolvedValue(true);
         mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
         if (cmd === 'get_core_instance_revision') return 1;
+            if (cmd === 'apply_runtime_tun') return false;
             if (cmd === 'is_process_elevated') return false;
             // Tauri rejects with the command's error string, not an Error.
             // eslint-disable-next-line no-throw-literal
@@ -602,6 +612,7 @@ describe('Windows: TUN without administrator rights', () => {
         mConfirm.mockResolvedValue(true);
         mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
         if (cmd === 'get_core_instance_revision') return 1;
+            if (cmd === 'apply_runtime_tun') return false;
             if (cmd === 'is_process_elevated') return false;
             if (cmd === 'restart_as_admin_cmd') throw reason;
             return null;
@@ -621,6 +632,7 @@ describe('Windows: TUN without administrator rights', () => {
         setPlatform(WIN_UA, 'Win32');
         mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
         if (cmd === 'get_core_instance_revision') return 1;
+            if (cmd === 'apply_runtime_tun') return false;
             if (cmd === 'is_process_elevated') return false;
             if (cmd === 'can_elevate_as_self') return false;
             return null;
@@ -668,6 +680,7 @@ describe('Windows: TUN without administrator rights', () => {
         setPlatform(WIN_UA, 'Win32');
         mInvoke.mockImplementation(async (/** @type {string} */ cmd) => {
         if (cmd === 'get_core_instance_revision') return 1;
+            if (cmd === 'apply_runtime_tun') return false;
             if (cmd === 'is_process_elevated') return true;
             return null;
         });

@@ -3,7 +3,7 @@
 use super::{core_process, CoreData, CoreState};
 use crate::kernel::{
     control::ready::{bundled_facts, bundled_handshake, interactive, DispatchError},
-    state::{AcceptedText, RunRef},
+    state::{AcceptedText, RunRef, TunPatch},
     supervisor::{network, observe::ExtensionWake, PrimaryPeer},
 };
 use std::{sync::Arc, time::Duration};
@@ -54,7 +54,7 @@ pub(super) struct Wake {
     port: u16,
     proxy: Option<ProxyEndpoint>,
     text: Arc<AcceptedText>,
-    tun_patch: Option<(u64, bool)>,
+    tun_patch: Option<TunPatch>,
     delivered_tun: tokio::sync::OnceCell<Option<bool>>,
     secret: String,
     peer: PrimaryPeer,
@@ -65,6 +65,12 @@ impl Wake {
         let stops = core_process::user_stop_count();
         let core = state.0.lock().ok()?;
         let applied = core.applied()?;
+        if applied
+            .tun_patch
+            .is_some_and(|patch| patch.enabled.is_none())
+        {
+            return None;
+        }
         let run = applied.run;
         let peer = match core.process() {
             Some(child) => child.primary_peer(run),
@@ -179,8 +185,8 @@ impl Wake {
     }
 
     async fn tun_enabled(&self) -> Option<bool> {
-        if let Some((_, enabled)) = self.tun_patch {
-            return Some(enabled);
+        if let Some(patch) = self.tun_patch {
+            return patch.enabled;
         }
         *self
             .delivered_tun
@@ -478,12 +484,12 @@ mod tests {
         let source = "tun: {enable: false}";
         core.set_confirmed_runtime_config(Some(source.to_owned()));
         let run = core.run_ref().unwrap();
-        core.applied.as_mut().unwrap().confirm_tun_patch(true);
+        core.applied.as_mut().unwrap().record_tun_patch(Some(true));
         let first = core.applied().unwrap().tun_patch;
         assert_eq!(core.runtime_facts().tun_enabled.confirmed(), Some(true));
-        core.applied.as_mut().unwrap().confirm_tun_patch(false);
+        core.applied.as_mut().unwrap().record_tun_patch(Some(false));
         assert_eq!(core.runtime_facts().tun_enabled.confirmed(), Some(false));
-        core.applied.as_mut().unwrap().confirm_tun_patch(true);
+        core.applied.as_mut().unwrap().record_tun_patch(Some(true));
         assert_ne!(core.applied().unwrap().tun_patch, first);
         assert_eq!(core.run_ref(), Some(run));
         assert_eq!(core.confirmed_runtime_config(), Some(source));
@@ -550,14 +556,19 @@ mod tests {
                 .applied
                 .as_mut()
                 .unwrap()
-                .confirm_tun_patch(enabled);
+                .record_tun_patch(enabled);
         };
-        patch(true);
+        patch(None);
         assert!(!wake.current(&state));
+        assert!(Wake::capture(&state, revision).is_none());
+        assert!(Capture::read(&state.0.lock().unwrap()).is_none());
+        patch(Some(true));
+        assert!(Capture::read(&state.0.lock().unwrap()).is_none());
         let patched = Wake::capture(&state, revision).unwrap();
         assert_eq!(patched.probe(&state).await, Health::Unknown);
         assert!(!patched.routes_current(&state).await);
-        patch(false);
+        patch(Some(false));
+        assert!(Capture::read(&state.0.lock().unwrap()).is_some());
         assert!(!patched.current(&state));
         assert!(!wake.current(&state));
         let wake = Wake::capture(&state, revision).unwrap();

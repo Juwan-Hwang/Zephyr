@@ -10,7 +10,7 @@ use crate::{
     kernel::{
         control::ready,
         providers::{recovery::Binding as ProfileBinding, Speed},
-        state::{AcceptedText, AppliedConfig, EffectiveDns, ProfileSource},
+        state::{AcceptedText, AppliedConfig, EffectiveDns, ProfileSource, TunPatch},
     },
 };
 use sha2::{Digest as _, Sha256};
@@ -46,6 +46,7 @@ pub struct Capture {
     peer: PrimaryPeer,
     network: u64,
     text: Arc<AcceptedText>,
+    tun_patch: Option<TunPatch>,
     profile: Arc<ProfileSource>,
     args: Vec<String>,
     port: u16,
@@ -65,6 +66,9 @@ impl Capture {
             || core.last_config_path() != Some(profile.name.as_str())
             || core.runtime_reload_unconfirmed()
             || core.run_ref() != Some(applied.run)
+            || applied
+                .tun_patch
+                .is_some_and(|patch| patch.enabled != Some(false))
             || core.last_secret().is_empty()
             || (core.dns_overlay_applied() && applied.text.dns_input.is_none())
         {
@@ -74,6 +78,7 @@ impl Capture {
             peer: core.process()?.primary_peer(applied.run),
             network: network::awake_revision()?,
             text: Arc::clone(&applied.text),
+            tun_patch: applied.tun_patch,
             profile: Arc::clone(profile),
             args: core.last_custom_args()?.to_vec(),
             overlay: core.dns_overlay_applied(),
@@ -269,9 +274,9 @@ impl Verified {
             && !core.runtime_reload_unconfirmed()
             && core.extension_session().is_none()
             && core.run_ref() == Some(saved.peer.run)
-            && core
-                .applied()
-                .is_some_and(|a| Arc::ptr_eq(&a.text, &saved.text))
+            && core.applied().is_some_and(|a| {
+                Arc::ptr_eq(&a.text, &saved.text) && a.tun_patch == saved.tun_patch
+            })
             && core
                 .process()
                 .is_some_and(|p| saved.peer.process.ptr_eq(&Arc::downgrade(&p.0)))
@@ -1054,6 +1059,7 @@ impl Standby {
             peer: child.primary_peer(owner.run),
             network: self.network,
             text: Arc::clone(&self.text),
+            tun_patch: None,
             profile: self.text.profile.clone().ok_or_else(stale)?,
             args: Vec::new(),
             port: self.binding.port,

@@ -72,6 +72,47 @@ fn tun_config_lock_error(error: &str) -> String {
     format!("{marker}: {error}")
 }
 
+const TUN_RETIRED: &str = "TUN_RECORD_RETIRED: the observed core is no longer current";
+
+fn read_runtime_tun(writer: &crate::kernel::control::Writer<'_>) -> Option<bool> {
+    let (status, bytes) = writer
+        .send(
+            &zephyr_kernel::ClashRequest::get_configs(),
+            Duration::from_secs(5),
+        )
+        .ok()?;
+    if !status.is_success() {
+        return None;
+    }
+    reported_tun_value(&bytes)
+}
+
+/// The webview can disappear after the PATCH. Invalidate prior observations
+/// before the GET, without holding the state mutex during controller I/O.
+fn acknowledged_tun(
+    state: &super::CoreState,
+    expected: crate::kernel::state::RunRef,
+    read: impl FnOnce() -> Option<bool>,
+) -> Result<Option<bool>, String> {
+    let publish = |value| {
+        let mut core = crate::backend_event::lock_best_effort(&state.0);
+        let applied = core
+            .applied
+            .as_mut()
+            .filter(|config| config.run == expected)
+            .ok_or(TUN_RETIRED)?;
+        applied.record_tun_patch(value);
+        drop(core);
+        Ok::<_, &str>(())
+    };
+    publish(None)?;
+    let actual = read();
+    if actual.is_some() {
+        publish(actual)?;
+    }
+    Ok(actual)
+}
+
 /// Serialize with handoff, mode recovery and config writes. A timed-out
 /// PATCH may still land, so revoke the affected delivery before unlocking.
 #[tauri::command]
@@ -80,29 +121,30 @@ pub(crate) async fn apply_runtime_tun(
     window: tauri::WebviewWindow,
     enable: bool,
     run: crate::kernel::commands::ExpectedRun,
-) -> Result<(), String> {
+) -> Result<Option<bool>, String> {
     use crate::kernel::{commands, control::DispatchError};
     const UNKNOWN: &str = "TUN_UPDATE_UNCONFIRMED: controller did not confirm the change";
     const REFUSED: &str = "Core rejected TUN mode change";
-    const RETIRED: &str = "TUN_RECORD_RETIRED: the observed core is no longer current";
     let request = zephyr_kernel::ClashDialect::Mihomo
         .patch_tun(enable)
-        .ok_or(RETIRED)?;
+        .ok_or(TUN_RETIRED)?;
     commands::write_bundled(app, window, run, UNKNOWN, move |host, writer| {
         #[cfg(target_os = "linux")]
         crate::kernel::supervisor::federation::require_standalone(host)?;
         let state = host.state::<super::CoreState>();
         let expected = crate::backend_event::lock_best_effort(&state.0)
             .run_ref()
-            .ok_or(RETIRED)?;
+            .ok_or(TUN_RETIRED)?;
         match writer.send(&request, Duration::from_secs(5)) {
-            Ok((status, _body)) if status.is_success() => Ok(()),
+            Ok((status, _body)) if status.is_success() => {
+                acknowledged_tun(&state, expected, || read_runtime_tun(writer))
+            }
             Ok((_status, _body)) => Err(REFUSED.to_owned()),
-            Err(DispatchError::Unsent) => Err(RETIRED.to_owned()),
+            Err(DispatchError::Unsent) => Err(TUN_RETIRED.to_owned()),
             Err(DispatchError::Unconfirmed) => {
                 let mut core = crate::backend_event::lock_best_effort(&state.0);
                 if core.run_ref() != Some(expected) {
-                    return Err(RETIRED.to_owned());
+                    return Err(TUN_RETIRED.to_owned());
                 }
                 core.mark_runtime_reload_unconfirmed();
                 drop(core);
@@ -115,8 +157,8 @@ pub(crate) async fn apply_runtime_tun(
     })
     .await
     .map_err(|error| match error.as_str() {
-        UNKNOWN | REFUSED | RETIRED => error,
-        commands::STALE_WRITE => RETIRED.to_owned(),
+        UNKNOWN | REFUSED | TUN_RETIRED => error,
+        commands::STALE_WRITE => TUN_RETIRED.to_owned(),
         _ => tun_config_lock_error(&error),
     })
 }
@@ -1048,18 +1090,58 @@ mod tests {
     #[test]
     fn tun_evidence_requires_the_exact_boolean_in_a_complete_response() {
         let enabled = br#"{"tun":{"enable":true}}"#;
-        assert!(confirmed_tun_value(enabled, true));
-        assert!(!confirmed_tun_value(enabled, false));
-        assert!(confirmed_tun_value(br#"{"tun":{"enable":false}}"#, false));
+        assert_eq!(reported_tun_value(enabled), Some(true));
+        assert_eq!(
+            reported_tun_value(br#"{"tun":{"enable":false}}"#),
+            Some(false)
+        );
         for invalid in [
             "{}",
             r#"{"tun":{"enable":"true"}}"#,
             r#"{"tun":{"enable":true}"#,
         ] {
-            for target in [true, false] {
-                assert!(!confirmed_tun_value(invalid.as_bytes(), target));
-            }
+            assert_eq!(reported_tun_value(invalid.as_bytes()), None);
         }
+    }
+
+    #[test]
+    fn acknowledged_tun_hides_prior_facts_until_native_readback() {
+        use zephyr_kernel::control::{Fact, RuntimeFacts};
+        let mut core = super::super::CoreData::new();
+        core.set_confirmed_runtime_config(Some("tun: {enable: false}".to_owned()));
+        core.set_runtime_facts(RuntimeFacts {
+            tun_enabled: Fact::Kernel(false),
+            ..RuntimeFacts::UNKNOWN
+        });
+        let run = core.run_ref().unwrap();
+        let state = super::super::CoreState(std::sync::Mutex::new(core));
+        let facts = || state.0.lock().unwrap().runtime_facts().tun_enabled;
+        for value in [Some(true), None, Some(false)] {
+            let observed = acknowledged_tun(&state, run, || {
+                assert_eq!(facts(), Fact::Unknown);
+                value
+            });
+            assert_eq!(observed, Ok(value));
+            assert_eq!(facts(), value.map_or(Fact::Unknown, Fact::Kernel));
+            assert_eq!(state.0.lock().unwrap().run_ref(), Some(run));
+        }
+        let retired = acknowledged_tun(&state, run, || {
+            state
+                .0
+                .lock()
+                .unwrap()
+                .set_confirmed_runtime_config(Some("rules: []".to_owned()));
+            Some(true)
+        });
+        assert_eq!(retired.unwrap_err(), TUN_RETIRED);
+        assert!(state
+            .0
+            .lock()
+            .unwrap()
+            .applied()
+            .unwrap()
+            .tun_patch
+            .is_none());
     }
 
     #[test]
@@ -1883,7 +1965,7 @@ fn require_current_tun_record(
 ) -> Result<(), String> {
     if expected_instance != Some(core.instance_revision()) || (enable && core.last_port().is_none())
     {
-        return Err("TUN_RECORD_RETIRED: the observed core is no longer current".to_owned());
+        return Err(TUN_RETIRED.to_owned());
     }
     require_confirmed_tun_runtime(core)
 }
@@ -2001,40 +2083,34 @@ pub(crate) async fn record_tun_enabled(
     run: Option<crate::kernel::commands::ExpectedRun>,
 ) -> Result<(), String> {
     use crate::kernel::commands;
-    const RETIRED: &str = "TUN_RECORD_RETIRED: the observed core is no longer current";
     const UNKNOWN: &str = "TUN_RECORD_UNCONFIRMED: controller state unavailable";
     if let Some(expected) = run {
         if !already_applied {
-            return Err(RETIRED.to_owned());
+            return Err(TUN_RETIRED.to_owned());
         }
         return commands::write_bundled(app, window, expected, UNKNOWN, move |host, writer| {
-            let (status, bytes) = writer
-                .send(
-                    &zephyr_kernel::ClashRequest::get_configs(),
-                    Duration::from_secs(5),
-                )
-                .map_err(|_dispatch| UNKNOWN)?;
-            if !status.is_success() || !confirmed_tun_value(&bytes, enable) {
-                return Err(UNKNOWN.to_owned());
-            }
+            let actual = read_runtime_tun(writer).ok_or(UNKNOWN)?;
             let _cleanup = super::core_process::RUN_CONFIG_CLEANUP_LOCK
                 .lock()
                 .map_err(|_lock| UNKNOWN)?;
             if !writer.current() {
-                return Err(RETIRED.to_owned());
+                return Err(TUN_RETIRED.to_owned());
             }
             let state = host.state::<super::CoreState>();
             let mut core = crate::backend_event::lock_best_effort(&state.0);
             require_current_tun_record(&core, expected_instance, enable)?;
             if core.last_port().is_none() {
-                return Err(RETIRED.to_owned());
+                return Err(TUN_RETIRED.to_owned());
             }
             // The kernel already confirmed this value. A later disk error
             // must not make the original YAML authoritative for wake checks.
             core.applied
                 .as_mut()
-                .ok_or(RETIRED)?
-                .confirm_tun_patch(enable);
+                .ok_or(TUN_RETIRED)?
+                .record_tun_patch(Some(actual));
+            if actual != enable {
+                return Err(UNKNOWN.to_owned());
+            }
             let runtime_saved = resolve_app_paths(host).and_then(|paths| {
                 let path = paths.core_dir.join("run_config.yaml");
                 let source = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
@@ -2059,13 +2135,15 @@ pub(crate) async fn record_tun_enabled(
             if error.starts_with("TUN_") {
                 error
             } else if error == commands::STALE_WRITE {
-                RETIRED.to_owned()
+                TUN_RETIRED.to_owned()
             } else {
                 UNKNOWN.to_owned()
             }
         });
     }
-    let start = super::CORE_START_LOCK.try_lock().map_err(|_busy| RETIRED)?;
+    let start = super::CORE_START_LOCK
+        .try_lock()
+        .map_err(|_busy| TUN_RETIRED)?;
     tokio::task::spawn_blocking(move || {
         let _start = start;
         let _config = crate::config_manager::lock_run_config_within(Duration::from_secs(5))
@@ -2078,7 +2156,7 @@ pub(crate) async fn record_tun_enabled(
             || core.extension_session().is_some()
             || crate::prism::pipeline::core_start_in_progress()
         {
-            return Err(RETIRED.to_owned());
+            return Err(TUN_RETIRED.to_owned());
         }
         if already_applied {
             require_current_tun_record(&core, expected_instance, enable)?;
@@ -2095,10 +2173,8 @@ pub(crate) async fn record_tun_enabled(
     .map_err(|_join| UNKNOWN.to_owned())?
 }
 
-fn confirmed_tun_value(bytes: &[u8], enable: bool) -> bool {
-    serde_json::from_slice(bytes).is_ok_and(|live| {
-        zephyr_kernel::ClashDialect::Mihomo.config_tun_enabled(&live) == Some(enable)
-    })
+fn reported_tun_value(bytes: &[u8]) -> Option<bool> {
+    zephyr_kernel::ClashDialect::Mihomo.config_tun_enabled(&serde_json::from_slice(bytes).ok()?)
 }
 
 /// Reconcile the live TUN state with the `tun.enable` the running core

@@ -307,21 +307,15 @@ export function initTunToggle() {
             if (!run || run.instance !== instance) throw new Error('TUN_RECORD_RETIRED');
             tunWriteInstance = instance;
             if (!currentTunWrite()) throw new Error('TUN_RECORD_RETIRED');
-            await invoke(COMMANDS.APPLY_RUNTIME_TUN, { enable, run });
+            // The native writer reads the switch before releasing the config lock.
+            // A null result acknowledges the PATCH, but needs a follow-up read.
+            const actual = await invoke(COMMANDS.APPLY_RUNTIME_TUN, { enable, run });
             tunWriteAcknowledged = true;
-
-            const observation = await readTunObservation().catch((error) => {
-                if (String(error).includes('TUN_RECORD_RETIRED')) throw error;
-                throw new Error('TUN_UPDATE_UNCONFIRMED: the applied state could not be read');
-            });
-            if (!currentTunWrite()) throw new Error('TUN_RECORD_RETIRED');
-            if (observation.instance !== instance) throw new Error('TUN_RECORD_RETIRED');
-            /** @type {{tun?: {enable?: boolean}}} */
-            const typedConfig = /** @type {{tun?: {enable?: boolean}}} */ (observation.config);
-            if (typeof typedConfig?.tun?.enable !== 'boolean') {
+            if (!currentTunWrite() || !ownsWriteRun(run)) throw new Error('TUN_RECORD_RETIRED');
+            if (typeof actual !== 'boolean') {
                 throw new Error('TUN_UPDATE_UNCONFIRMED: the applied state could not be read');
             }
-            if (typedConfig?.tun?.enable !== enable) {
+            if (actual !== enable) {
                 throw new Error(t.tunRejected || "Core rejected TUN mode change");
             }
             // Recorded only now that the core has confirmed the change.
@@ -336,7 +330,7 @@ export function initTunToggle() {
             // the toggle would make it disagree with the running core. Same
             // handling as the macOS branch.
             try {
-                await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true, expectedInstance: observation.instance, run });
+                await invoke(RECORD_TUN_ENABLED, { enable, alreadyApplied: true, expectedInstance: instance, run });
             } catch (recordErr) {
                 tunRuntimeUnconfirmed = String(recordErr).includes('TUN_UPDATE_UNCONFIRMED');
                 if (tunRuntimeUnconfirmed) throw recordErr;
@@ -528,13 +522,13 @@ export function initTunToggle() {
                     showNotification(`${t.unknown || 'Unknown'}\n${t.requireRestart || 'Restart the core, then retry.'}`, 'warning');
                     return;
                 }
-                // A write may have landed on the previous core. Display the
-                // current core's observation, or unknown, without guessing.
+                // Never credit the previous write with a replacement's answer.
                 if (coreReplacementInProgress()) { showUnknown(); return; }
                 const coreAtRead = coreReplacements();
                 const observation = await readTunObservation().catch(() => null);
                 const actual = /** @type {any} */ (observation?.config)?.tun?.enable;
-                if (coreReplacementInProgress() || coreReplacements() !== coreAtRead) {
+                if (coreReplacementInProgress() || coreReplacements() !== coreAtRead
+                    || !initialRun || !ownsWriteRun(initialRun) || (observation && observation.instance !== tunWriteInstance)) {
                     if (statusText?.dataset.i18n === 'configuringTun') showUnknown();
                     return;
                 }

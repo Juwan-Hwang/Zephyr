@@ -95,6 +95,14 @@ impl AcceptedText {
     }
 }
 
+/// An acknowledged PATCH invalidates the previous observation even when the
+/// controller cannot yet report the new value. Never fall back to the YAML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TunPatch {
+    serial: u64,
+    pub(crate) enabled: Option<bool>,
+}
+
 /// The accepted base is retained in memory for DNS overlay disable/reapply.
 /// It contains credentials. Never derive Debug or Serialize for this type.
 pub struct AppliedConfig {
@@ -102,15 +110,14 @@ pub struct AppliedConfig {
     pub report: RenderReport,
     pub text: std::sync::Arc<AcceptedText>,
     pub(crate) dns: EffectiveDns,
-    /// A confirmed runtime PATCH supersedes only the delivered TUN bit. The
-    /// serial prevents an off/on cycle from validating an earlier wake probe.
-    pub(crate) tun_patch: Option<(u64, bool)>,
+    pub(crate) tun_patch: Option<TunPatch>,
 }
 
 impl AppliedConfig {
-    pub(crate) fn confirm_tun_patch(&mut self, enabled: bool) {
-        let serial = self.tun_patch.map_or(0, |(n, _)| n.wrapping_add(1));
-        self.tun_patch = Some((serial, enabled));
+    pub(crate) fn record_tun_patch(&mut self, enabled: Option<bool>) {
+        // An off/on cycle must not validate an earlier wake or handoff probe.
+        let serial = self.tun_patch.map_or(0, |last| last.serial.wrapping_add(1));
+        self.tun_patch = Some(TunPatch { serial, enabled });
     }
 }
 

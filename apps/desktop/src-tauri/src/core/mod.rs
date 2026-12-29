@@ -206,8 +206,8 @@ impl CoreData {
     }
     pub(crate) fn runtime_facts(&self) -> RuntimeFacts {
         let mut facts = self.runtime_facts;
-        if let Some((_, enabled)) = self.applied().and_then(|config| config.tun_patch) {
-            facts.tun_enabled = Fact::Kernel(enabled);
+        if let Some(patch) = self.applied().and_then(|config| config.tun_patch) {
+            facts.tun_enabled = patch.enabled.map_or(Fact::Unknown, Fact::Kernel);
         }
         facts
     }
