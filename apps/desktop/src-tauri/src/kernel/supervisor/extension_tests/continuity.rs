@@ -10,6 +10,72 @@ use tokio::{sync::oneshot, task::JoinSet, time::MissedTickBehavior};
 const PERIOD: Duration = Duration::from_millis(20);
 type Sent = Box<dyn FnOnce() + Send>;
 
+async fn wait_for_payload(
+    proxy: tokio::net::TcpListener,
+) -> io::Result<(tokio::net::TcpStream, std::net::SocketAddrV4)> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let mut stream = BufReader::new(proxy.accept().await?.0);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert!(stream.read_line(&mut headers).await? > 0);
+    }
+    let target: std::net::SocketAddrV4 = headers
+        .split_ascii_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(target.ip().is_loopback());
+    stream
+        .get_mut()
+        .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+        .await?;
+    let mut initial = [0; 6];
+    stream.read_exact(&mut initial).await?;
+    assert_eq!(&initial, b"before");
+    Ok((stream.into_inner(), target))
+}
+
+#[tokio::test]
+async fn opening_marker_precedes_dial_and_reaches_receiver_before_operation() -> io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mixed = proxy.local_addr()?.port();
+    let relay = async {
+        let (mut upstream, target) = wait_for_payload(proxy).await?;
+        let mut peer = tokio::net::TcpStream::connect(target).await?;
+        peer.write_all(b"before").await?;
+        tokio::io::copy_bidirectional(&mut upstream, &mut peer).await?;
+        io::Result::Ok(())
+    };
+    let operation = async {
+        let pair = super::preserved_stream(mixed).await?;
+        let mut byte = [0];
+        assert_eq!(
+            pair.1.try_read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        super::prove_stream(pair).await
+    };
+    tokio::try_join!(relay, operation)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_tunnel_is_not_a_receiver_timeout() -> io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mixed = proxy.local_addr()?.port();
+    let close = async { wait_for_payload(proxy).await?.0.shutdown().await };
+    let (closed, opening) = tokio::join!(close, super::preserved_stream(mixed));
+    closed?;
+    assert_eq!(opening.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    Ok(())
+}
+
 fn coverage(start: Instant, end: Instant, writes: &[Instant]) -> io::Result<()> {
     if end - start < PERIOD {
         return Ok(());

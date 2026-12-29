@@ -2526,7 +2526,7 @@ pub(in crate::kernel) async fn open_stream(
     sent: impl FnOnce(),
 ) -> std::io::Result<StreamPair> {
     use std::io::{Error, ErrorKind};
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
     let receiver = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let target = receiver.local_addr()?;
     let mut phase = "connect to primary";
@@ -2548,12 +2548,27 @@ pub(in crate::kernel) async fn open_stream(
         if !headers.starts_with("HTTP/1.1 200 ") {
             return Err(Error::new(ErrorKind::InvalidData, "CONNECT rejected"));
         }
-        phase = "accept after CONNECT 200";
-        let (peer, _) = receiver.accept().await?;
-        let mut client = response.into_inner();
+        // A CONNECT 200 may precede the outbound dial. Supply the payload
+        // immediately and distinguish an abandoned dial from a stalled one.
         phase = "write initial marker";
-        client.write_all(b"before").await?;
-        Ok((client, peer))
+        response.get_mut().write_all(b"before").await?;
+        phase = "accept after CONNECT 200";
+        let (mut peer, _) = tokio::select! {
+            biased;
+            reply = response.fill_buf() => {
+                return if reply?.is_empty() {
+                    Err(Error::new(ErrorKind::UnexpectedEof, "tunnel closed before receiver accepted"))
+                } else {
+                    Err(Error::new(ErrorKind::InvalidData, "unexpected data before receiver accepted"))
+                };
+            }
+            accepted = receiver.accept() => accepted?,
+        };
+        phase = "receive initial marker";
+        let mut marker = [0; 6];
+        peer.read_exact(&mut marker).await?;
+        assert_eq!(&marker, b"before");
+        Ok((response.into_inner(), peer))
     })
     .await
     .map_err(|_elapsed| Error::new(ErrorKind::TimedOut, phase))?
@@ -2565,9 +2580,9 @@ pub(in crate::kernel) async fn prove_stream(
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     timeout(Duration::from_secs(5), async {
         client.write_all(b"after").await?;
-        let mut marker = [0; 11];
+        let mut marker = [0; 5];
         peer.read_exact(&mut marker).await?;
-        assert_eq!(&marker, b"beforeafter");
+        assert_eq!(&marker, b"after");
         peer.write_all(b"ack").await?;
         client.read_exact(&mut marker[..3]).await?;
         assert_eq!(&marker[..3], b"ack");
